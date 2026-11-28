@@ -239,6 +239,12 @@ class OutputExpectations:
     stderr: str | None = None
     files: tuple[tuple[str, str], ...] = ()
     exit_code: int | None = None
+    absent_files: tuple[str, ...] = ()
+
+    def file_assertions(self):
+        yield from self.files
+        for target in self.absent_files:
+            yield target, None
 
     @property
     def expected_exit_code(self) -> int:
@@ -426,7 +432,7 @@ def _output_expectations(raw: object, entries: dict[str, SnapshotEntry]) -> Outp
     # The assertion selects a normal process status; raw observations remain
     # unchanged. It does not certify clean completion inside the engine.
     # Explicit null and empty assertions fail closed.
-    if not isinstance(raw, dict) or set(raw) - {"stdout", "stderr", "files", "exit_code"}:
+    if not isinstance(raw, dict) or set(raw) - {"stdout", "stderr", "files", "exit_code", "absent_files"}:
         raise ValueError("invalid or unknown output expectation fields")
     if "exit_code" in raw and (type(raw["exit_code"]) is not int or not 0 <= raw["exit_code"] <= 255):
         raise ValueError("expected exit_code must be an integer from 0 to 255")
@@ -434,15 +440,22 @@ def _output_expectations(raw: object, entries: dict[str, SnapshotEntry]) -> Outp
         if stream in raw:
             _expectation_bytes(entries, raw[stream])
     files = raw.get("files", {})
-    if not isinstance(files, dict) or len(files) > MAX_EXPECTED_FILES:
+    absent = raw.get("absent_files", [])
+    if not isinstance(absent, list):
+        raise ValueError("absent_files must be an array of project-relative paths")
+    if not isinstance(files, dict) or len(files) + len(absent) > MAX_EXPECTED_FILES:
         raise ValueError("at most 64 file output expectations per test")
     for target, fixture in files.items():
         _canonical_test_path(target, EXECUTION_EXCLUSIONS)
         _expectation_bytes(entries, fixture)
-    if "exit_code" not in raw and not any(stream in raw for stream in ("stdout", "stderr")) and not files:
+    for target in absent:
+        _canonical_test_path(target, EXECUTION_EXCLUSIONS)
+    if len(set(absent)) != len(absent) or files.keys() & set(absent):
+        raise ValueError("duplicate or contradictory absent file expectation")
+    if not ({"exit_code", "stdout", "stderr"} & raw.keys() or files or absent):
         raise ValueError("explicit output expectations must not be empty")
     return OutputExpectations(raw.get("stdout"), raw.get("stderr"), tuple(sorted(files.items())),
-                              raw.get("exit_code"))
+                              raw.get("exit_code"), tuple(sorted(absent)))
 
 
 def captured_test_inventory(capture: list[SnapshotEntry], *,
@@ -521,6 +534,10 @@ def matched_test_execution(baseline: TestInventory, migration: TestInventory,
         raise ValueError("test execution settings differ between original and candidate")
     if baseline.max_concurrent_tests != migration.max_concurrent_tests:
         raise ValueError("test concurrency differs between original and candidate")
+    absent_targets = {path for settings in baseline.values() for path in settings.expectations.absent_files}
+    for path in sorted(absent_targets):
+        if baseline_entries.get(path) != migration_entries.get(path):
+            raise ValueError(f"initial absent-file target differs between original and candidate: {path}")
     for name, settings in baseline.items():
         if _test_input(settings, baseline_entries) != _test_input(migration[name], migration_entries):
             raise ValueError("captured test stdin bytes differ between original and candidate")
@@ -942,7 +959,7 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
             # _validate_file_outputs already checked each measured target.
             # Historical file assertions without measurements remain inspectable
             # and are separately refused for execution by _require_file_output_evidence.
-            for target, _ in expectations.files:
+            for target, _ in expectations.file_assertions():
                 mismatch = {"channel": leg, "path": target, "reason": "expected_file_mismatch"}
                 if mismatch in row["divergences"]:
                     divergences.append(mismatch)
@@ -1099,11 +1116,8 @@ def _require_fix_reference(report: dict, snapshots: dict) -> None:
                 if (actual["bytes_observed"] != len(expected)
                         or actual["sha256"] != hashlib.sha256(expected).hexdigest()):
                     raise ValueError("original reference violates a captured output expectation")
-        for target, fixture in expectations.files:
-            expected = _expectation_bytes(entries, fixture)
-            actual = reference["file_outputs"][target]
-            if (actual["state"] != "regular" or actual["bytes_observed"] != len(expected)
-                    or actual["sha256"] != hashlib.sha256(expected).hexdigest()):
+        for target, fixture in expectations.file_assertions():
+            if not _file_assertion_matches(reference["file_outputs"][target], entries, fixture):
                 raise ValueError("original reference violates a captured file expectation")
 
 
@@ -1416,7 +1430,7 @@ def _validate_delta_summary(summary: dict) -> None:
 
 def _pin_output_workspace(workspace: Path, expectations: OutputExpectations) -> int | None:
     """Pin before the guest starts; a later path replacement cannot redirect reads."""
-    if not expectations.files:
+    if not (expectations.files or expectations.absent_files):
         return None
     return os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
 
@@ -1424,6 +1438,14 @@ def _pin_output_workspace(workspace: Path, expectations: OutputExpectations) -> 
 def _file_observation(state: str, count: int = 0, digest: str | None = None) -> dict:
     return {"state": state, "bytes_observed": count, "sha256": digest,
             "complete": state in {"regular", "missing"}}
+
+
+def _file_assertion_matches(actual: dict, entries: dict[str, SnapshotEntry], fixture: str | None) -> bool:
+    if fixture is None:
+        return actual["state"] == "missing"
+    expected = _expectation_bytes(entries, fixture)
+    return (actual["state"] == "regular" and actual["bytes_observed"] == len(expected)
+            and actual["sha256"] == hashlib.sha256(expected).hexdigest())
 
 
 def _validate_file_outputs(capture: dict, expectations: OutputExpectations,
@@ -1435,9 +1457,11 @@ def _validate_file_outputs(capture: dict, expectations: OutputExpectations,
     _require_file_output_evidence. Interrupted rows may retain a strict subset.
     """
     if "file_outputs" not in capture:
+        if expectations.absent_files and row["status"] != "ERROR":
+            raise ValueError("absent file assertions require recorded file output evidence")
         return
     observed = capture["file_outputs"]
-    fixtures = dict(expectations.files)
+    fixtures = dict(expectations.file_assertions())
     if (not isinstance(observed, dict) or observed.keys() - fixtures.keys()
             or (row["status"] != "ERROR" and observed.keys() != fixtures.keys())):
         raise ValueError("replay file output inventory disagrees with captured expectations")
@@ -1456,9 +1480,7 @@ def _validate_file_outputs(capture: dict, expectations: OutputExpectations,
                 or (state == "missing" and (count != 0 or digest is not None))):
             raise ValueError("invalid replay file output measurement")
         if row["status"] != "ERROR":
-            expected = _expectation_bytes(entries, fixtures[target])
-            matched = (state == "regular" and count == len(expected)
-                       and digest == hashlib.sha256(expected).hexdigest())
+            matched = _file_assertion_matches(value, entries, fixtures[target])
             mismatch = {"channel": leg, "path": target, "reason": "expected_file_mismatch"}
             if (mismatch in row["divergences"]) == matched or (row["status"] == "PASS" and not matched):
                 raise ValueError("replay file output evidence contradicts assertion outcomes")
@@ -1470,7 +1492,7 @@ def _require_file_output_evidence(report: dict, snapshots: dict,
     for role in roles:
         inventory = captured_test_inventory(snapshots[role], discovery_version=recorded_discovery(report))
         for row in report["validation_results"]:
-            targets = dict(inventory[row["test"]].expectations.files)
+            targets = dict(inventory[row["test"]].expectations.file_assertions())
             if not targets:
                 continue
             capture = row.get(role)
@@ -1483,7 +1505,7 @@ def _require_file_output_evidence(report: dict, snapshots: dict,
                 raise ValueError("incomplete file output observations cannot certify reproduction")
 
 
-def _matches_output_file(workspace: int, target: str, expected: bytes, deadline: float,
+def _matches_output_file(workspace: int, target: str, expected: bytes | None, deadline: float,
                          cancellation: CancellationState | None, *, observation: dict | None = None) -> bool:
     """Read only bounded regular output through retained, no-follow directory FDs.
 
@@ -1510,6 +1532,14 @@ def _matches_output_file(workspace: int, target: str, expected: bytes, deadline:
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
             if index + 1 < len(parts):
                 flags |= os.O_DIRECTORY
+            elif expected is None:
+                # A dangling link and a directory are both present. Avoid
+                # opening special files. Retain a bounded fingerprint for a
+                # regular unexpected file, as for other failed assertions.
+                leaf = os.stat(part, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISREG(leaf.st_mode):
+                    return record("not_regular")
+                record("unavailable")  # A racing unlink is ambiguous.
             descriptor = os.open(part, flags, dir_fd=parent)
             handles.callback(os.close, descriptor)
             parent = descriptor
@@ -1533,7 +1563,7 @@ def _matches_output_file(workspace: int, target: str, expected: bytes, deadline:
             chunk = os.read(descriptor, min(8192, MAX_EXPECTATION_BYTES - offset + 1))
             if not chunk:
                 break
-            if chunk != expected[offset:offset + len(chunk)]:
+            if expected is None or chunk != expected[offset:offset + len(chunk)]:
                 matched = False
             offset += len(chunk)
             digest.update(chunk)
@@ -1543,7 +1573,7 @@ def _matches_output_file(workspace: int, target: str, expected: bytes, deadline:
         if offset != before.st_size or _file_version(before) != _file_version(os.fstat(descriptor)):
             return record("changed", offset, digest.hexdigest())
         record("regular", offset, digest.hexdigest())
-        return matched and offset == len(expected)
+        return expected is not None and matched and offset == len(expected)
 
 
 def _stream_expectation_divergences(expectations: OutputExpectations, entries: dict[str, SnapshotEntry],
@@ -1562,17 +1592,17 @@ def _check_output_expectations(expectations: OutputExpectations, entries: dict[s
                                cancellation: CancellationState | None = None) -> list[dict]:
     """Check each measured leg against the immutable captured fixtures."""
     mismatches = _stream_expectation_divergences(expectations, entries, capture, leg)
-    for target, fixture in expectations.files:
+    for target, fixture in expectations.file_assertions():
         if workspace is None:
             raise ValueError("file output expectation workspace was not pinned")
-        expected = _expectation_bytes(entries, fixture)
+        expected = None if fixture is None else _expectation_bytes(entries, fixture)
         observation = {}
         try:
             matches = _matches_output_file(workspace, target, expected, deadline, cancellation,
                                            observation=observation)
         except FileNotFoundError:
             observation = observation or _file_observation("missing")
-            matches = False
+            matches = fixture is None and observation["state"] == "missing"
         except OSError as error:
             # TimeoutError is also OSError. It is infrastructure failure, not
             # evidence that the guest produced an ordinary differing file.
@@ -1907,7 +1937,7 @@ def _execute_test_pair(index: int, test: str, *, root: Path,
                     input_bytes=_test_input(settings, by_path[leg]), cancellation=cancellation,
                     stdin_mode=settings.stdin_mode)
                 result.captures[leg] = capture
-                if settings.expectations.files:
+                if settings.expectations.files or settings.expectations.absent_files:
                     # Share the evidence map with the row before checking any
                     # files, preserving earlier observations on interruption.
                     capture["file_outputs"] = {}

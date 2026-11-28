@@ -63,6 +63,45 @@ class FileEvidenceTests(unittest.TestCase):
     def evidence(self, report, role="baseline", target="output"):
         return report["validation_results"][0][role]["file_outputs"][target]
 
+    def test_cleanup_and_missing_parent_replay_against_captured_inputs(self):
+        self.manifest["expectations"]["probe.cjs"] = {"absent_files": ["stale", "missing/child"]}
+        self.save_manifest()
+        (self.project / "stale").write_text("retained in original")
+        (self.project / "probe.cjs").write_text("require('fs').unlinkSync('stale')")
+        report = self.capture()
+        self.assertEqual(report["summary"]["verdict"], "PASS", report)
+        for target in ("stale", "missing/child"):
+            self.assertEqual(self.evidence(report, target=target), runner._file_observation("missing"))
+        self.assertTrue((self.project / "stale").is_file())
+        edit, _ = self.rewrite_bundle(report, lambda manifest:
+            manifest["report"]["validation_results"][0]["baseline"].pop("file_outputs"))
+        with self.assertRaisesRegex(ValueError, "absent file assertions"):
+            runner.read_replay_bundle(edit)
+        self.project.rename(self.root / "relocated")
+        self.assertEqual(self.replay(report)["replay_outcome"], "REPRODUCED")
+
+    def test_cleanup_failure_retains_actual_regular_file_for_replay(self):
+        self.manifest["expectations"]["probe.cjs"] = {"absent_files": ["output"]}
+        self.save_manifest()
+        report = self.capture()
+        self.assertEqual(report["summary"]["verdict"], "FAIL", report)
+        self.assertEqual(self.evidence(report)["sha256"], hashlib.sha256(b"wrong-one").hexdigest())
+        self.external.write_bytes(b"wrong-two")
+        self.assertEqual(self.replay(report)["replay_outcome"], "CHANGED")
+
+    def test_missing_target_is_never_inferred_through_a_link_or_regular_parent(self):
+        self.manifest["expectations"]["probe.cjs"] = {"absent_files":
+            ["dangling", "directory", "directory-link/absent", "file/absent", "pipe"]}
+        self.save_manifest()
+        (self.project / "probe.cjs").write_text(
+            "const fs=require('fs'); fs.mkdirSync('directory'); fs.writeFileSync('file','');"
+            "fs.symlinkSync('missing','dangling'); fs.symlinkSync('directory','directory-link');"
+            "require('child_process').execFileSync('mkfifo',['pipe'])")
+        report = self.capture()
+        self.assertEqual(report["summary"]["verdict"], "FAIL", report)
+        for entry in self.manifest["expectations"]["probe.cjs"]["absent_files"]:
+            self.assertNotEqual(self.evidence(report, target=entry)["state"], "missing", entry)
+
     def test_different_wrong_file_is_changed_not_reproduced(self):
         report = self.capture()
         self.assertEqual(report["summary"]["verdict"], "FAIL", report)

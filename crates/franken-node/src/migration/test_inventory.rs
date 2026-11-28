@@ -7,9 +7,10 @@ use super::{
     is_declaration, is_test, is_test_source,
 };
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat};
+use rustix::io::Errno;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
@@ -75,6 +76,23 @@ struct Expectations {
     stderr: Option<String>,
     #[serde(default, deserialize_with = "execution::unique_map")]
     files: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "absent_file_paths")]
+    absent_files: BTreeSet<String>,
+}
+
+fn absent_file_paths<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let names = Vec::<String>::deserialize(deserializer)?;
+    let count = names.len();
+    let unique: BTreeSet<_> = names.into_iter().collect();
+    if unique.len() != count {
+        return Err(serde::de::Error::custom(
+            "duplicate absent file expectation",
+        ));
+    }
+    Ok(unique)
 }
 
 fn expectation_field<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
@@ -170,14 +188,22 @@ impl Expectations {
             self.exit_code.is_some()
                 || self.stdout.is_some()
                 || self.stderr.is_some()
-                || !self.files.is_empty(),
+                || !self.files.is_empty()
+                || !self.absent_files.is_empty(),
             "explicit output expectations must not be empty"
         );
         ensure!(
-            self.files.len() <= MAX_EXPECTED_FILES,
+            self.files.len() + self.absent_files.len() <= MAX_EXPECTED_FILES,
             "at most 64 file output expectations per test"
         );
-        for target in self.files.keys() {
+        ensure!(
+            !self
+                .files
+                .keys()
+                .any(|target| self.absent_files.contains(target)),
+            "a file output cannot be required and absent"
+        );
+        for target in self.files.keys().chain(&self.absent_files) {
             // Targets are workspace-root-relative, not relative to a harness's
             // cwd. They may be created by the guest, so need not be captured.
             expectation_path(target)?;
@@ -220,7 +246,7 @@ impl Expectations {
     }
 
     fn pin_workspace(&self, workspace: &Path) -> Result<Option<File>> {
-        if self.files.is_empty() {
+        if self.files.is_empty() && self.absent_files.is_empty() {
             return Ok(None);
         }
         // Pin the directory BEFORE guest execution. A later rename or symlink
@@ -240,7 +266,7 @@ impl Expectations {
         workspace: Option<&File>,
         deadline: Instant,
     ) -> Result<()> {
-        if self.files.is_empty() {
+        if self.files.is_empty() && self.absent_files.is_empty() {
             return Ok(());
         }
         let workspace = workspace.context("output expectation workspace was not pinned")?;
@@ -249,8 +275,43 @@ impl Expectations {
             check_output_file(workspace, target, expected, deadline)
                 .with_context(|| format!("file output expectation failed: {target}"))?;
         }
+        for target in &self.absent_files {
+            check_absent_output(workspace, target, deadline)
+                .with_context(|| format!("absent file expectation failed: {target}"))?;
+        }
         Ok(())
     }
+}
+
+fn check_absent_output(workspace: &File, name: &str, deadline: Instant) -> Result<()> {
+    let path = expectation_path(name)?;
+    let mut parent = workspace.try_clone()?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        ensure!(
+            Instant::now() < deadline,
+            "file output expectation budget exhausted"
+        );
+        if parts.peek().is_none() {
+            // Inspect the entry itself. A dangling link is present and a FIFO
+            // must never be opened.
+            return match statat(&parent, part.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => Ok(()),
+                Err(error) => Err(error).context("inspect absent file expectation"),
+                Ok(_) => bail!("expected path still exists"),
+            };
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(&parent, part.as_os_str(), flags, Mode::empty()) {
+            Ok(fd) => parent = File::from(fd),
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .context("absent file expectation requires ordinary directory parents");
+            }
+        }
+    }
+    bail!("absent file expectation requires a nonempty relative path")
 }
 
 fn check_output_file(
@@ -503,6 +564,21 @@ pub(super) fn matched_execution(original: &Snapshot, candidate: &Snapshot) -> Re
         reference == native,
         "test execution settings differ between original and candidate"
     );
+    // A candidate must not "fix" cleanup by removing or replacing the staged
+    // input before the test ever starts. Compare each captured seed once.
+    let targets: BTreeSet<_> = reference
+        .tests
+        .values()
+        .flat_map(|settings| &settings.expectations.absent_files)
+        .map(Path::new)
+        .collect();
+    for path in targets {
+        ensure!(
+            original.entries.get(path) == candidate.entries.get(path),
+            "initial absent-file target differs between original and candidate: {}",
+            path.display()
+        );
+    }
     for settings in reference.tests.values() {
         ensure!(
             execution::input(&settings.execution, original)?

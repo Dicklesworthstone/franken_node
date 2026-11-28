@@ -332,3 +332,90 @@ fn artifact_paths_are_root_relative_even_with_a_harness_working_directory() {
     let report = pair(&capture(root.path()));
     assert_eq!(report.verdict, "PASS", "{report:#?}");
 }
+
+fn absent_manifest(root: &Path, assertions: serde_json::Value) {
+    put(
+        root,
+        MANIFEST_PATH,
+        serde_json::json!({
+            "schema_version": MANIFEST_SCHEMA, "tests": [TEST], "expectations": {(TEST): assertions}
+        })
+        .to_string(),
+    );
+}
+
+#[test]
+fn captured_cleanup_contract_checks_final_absence_for_both_processes() {
+    let root = project("require('fs').unlinkSync('stale');");
+    put(root.path(), "stale", b"original");
+    absent_manifest(
+        root.path(),
+        serde_json::json!({"absent_files": ["stale", "missing/nested"]}),
+    );
+    assert_eq!(pair(&capture(root.path())).verdict, "PASS");
+    assert_eq!(fs::read(root.path().join("stale")).unwrap(), b"original");
+    put(root.path(), TEST, "// both programs keep stale");
+    let report = pair(&capture(root.path()));
+    assert_eq!(report.verdict, "ERROR", "{report:#?}");
+    assert!(
+        report.cases[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("absent file expectation"))
+    );
+}
+
+#[test]
+fn absence_checks_require_missing_entries_and_never_follow_parent_or_leaf_links() {
+    let root = tempfile::tempdir().unwrap();
+    let fd = File::open(root.path()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    fs::create_dir(root.path().join("directory")).unwrap();
+    put(root.path(), "ordinary", b"");
+    symlink("missing", root.path().join("dangling")).unwrap();
+    symlink("directory", root.path().join("linkdir")).unwrap();
+    for name in [
+        "directory",
+        "ordinary",
+        "dangling",
+        "linkdir/no-file",
+        "ordinary/no-file",
+    ] {
+        assert!(check_absent_output(&fd, name, deadline).is_err(), "{name}");
+    }
+    assert!(check_absent_output(&fd, "directory/missing/nested", deadline).is_ok());
+}
+
+#[test]
+fn absent_declarations_are_bounded_canonical_and_immutable() {
+    let root = project("");
+    for declaration in [
+        serde_json::json!({"absent_files": null}),
+        serde_json::json!({"absent_files": []}),
+        serde_json::json!({"absent_files": ["../stale"]}),
+        serde_json::json!({"absent_files": ["stale", "stale"]}),
+        serde_json::json!({"files":{"out":"fixtures/result.bin"}, "absent_files":["out"]}),
+        serde_json::json!({"files":{"out":"fixtures/result.bin"},
+            "absent_files":(0..64).map(|i| format!("path-{i}")).collect::<Vec<_>>()}),
+    ] {
+        absent_manifest(root.path(), declaration);
+        assert!(discover(&capture(root.path()).entries).is_err());
+    }
+    absent_manifest(root.path(), serde_json::json!({"absent_files":["before"]}));
+    let original = capture(root.path());
+    absent_manifest(root.path(), serde_json::json!({"absent_files":["after"]}));
+    assert!(matched_tests(&original, &capture(root.path())).is_err());
+}
+
+#[test]
+fn a_candidate_cannot_predelete_or_replace_the_captured_cleanup_input() {
+    let root = project("");
+    absent_manifest(root.path(), serde_json::json!({"absent_files":["stale"]}));
+    let absent = capture(root.path());
+    put(root.path(), "stale", b"first");
+    let original = capture(root.path());
+    put(root.path(), "stale", b"other");
+    for changed in [absent, capture(root.path())] {
+        assert!(matched_tests(&original, &changed).is_err());
+    }
+}

@@ -106,6 +106,25 @@ class OutputExpectationsTests(unittest.TestCase):
                                       "reason": "expected_output_mismatch"}])
         self.assertIn({"channel": "stdout", "reason": "byte_mismatch"}, self.reasons(result))
 
+    def test_absence_declarations_are_bounded_canonical_and_immutable(self):
+        for invalid in (None, [], {}, ["x", "x"], ["../x"], ["node_modules/x"],
+                        [f"out-{i}" for i in range(65)]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.manifest(expectations={"probe.cjs": {"absent_files": invalid}})
+                self.inventory()
+        with self.assertRaises(ValueError):
+            self.manifest(expectations={"probe.cjs": {"absent_files": ["out"],
+                "files": {"out": "fixtures/stdout.bin"}}})
+            self.inventory()
+        self.manifest(expectations={"probe.cjs": {"absent_files": ["original"]}})
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        self.configure(candidate, expectations={"probe.cjs": {"absent_files": ["other"]}})
+        with mock.patch.object(runner, "run_command") as launch:
+            report = self.validate(migrated_project=candidate)
+        launch.assert_not_called()
+        self.assertEqual(report["summary"]["verdict"], "ERROR")
+
     def test_candidate_fixture_change_is_rejected_before_execution(self):
         candidate = self.root / "candidate"
         candidate.mkdir()

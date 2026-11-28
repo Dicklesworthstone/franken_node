@@ -131,14 +131,14 @@ pub struct SuiteReport {
     pub failure_capture: Option<FailureCapture>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum EntryData {
     Directory,
     File(Vec<u8>),
     Link(PathBuf),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Entry {
     mode: u32,
     data: EntryData,

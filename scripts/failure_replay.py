@@ -471,7 +471,7 @@ def _validate_capsule_observations(expected: dict, snapshots: dict, options: dic
                             or stream["sha256"] != hashlib.sha256(data).hexdigest()):
                         divergences.append({"channel": leg, "stream": channel, "reason": "expected_output_mismatch"})
             runner._validate_file_outputs(outcome, expectations, indices[leg], case, leg)
-            for target, _ in expectations.files:
+            for target, _ in expectations.file_assertions():
                 reason = {"channel": leg, "path": target, "reason": "expected_file_mismatch"}
                 if reason in case["divergences"]:
                     divergences.append(reason)

@@ -68,6 +68,26 @@ class CapsuleFileEvidenceTests(unittest.TestCase):
         (path / "helper.cjs").write_text("module.exports='expected';\n")
         return path
 
+    def test_source_fix_must_execute_cleanup_from_the_same_staged_input(self):
+        self.manifest["expectations"]["probe.cjs"] = {"absent_files": ["stale"]}
+        for project in (self.baseline, self.migration):
+            (project / runner.MIGRATION_TEST_MANIFEST).write_text(json.dumps(self.manifest))
+            (project / "stale").write_bytes(b"seed")
+            (project / "probe.cjs").write_text("require('./helper.cjs')")
+        cleanup = "require('fs').unlinkSync('stale');"
+        (self.baseline / "helper.cjs").write_text(cleanup)
+        (self.migration / "helper.cjs").write_text("// leaves stale behind")
+        artifact = self.capture()
+        self.assertEqual(self.run_capsule(artifact)["verdict"], "REPRODUCED")
+        candidate = self.candidate()
+        (candidate / "stale").unlink()
+        with self.assertRaisesRegex(ValueError, "initial absent-file target"):
+            self.run_capsule(artifact, verify_fix=True, candidate_project=candidate)
+        (candidate / "stale").write_bytes(b"seed")
+        (candidate / "helper.cjs").write_text(cleanup)
+        self.assertEqual(self.run_capsule(artifact, verify_fix=True, candidate_project=candidate)["verdict"],
+                         "FIX_VERIFIED")
+
     def test_different_wrong_file_is_diverged_in_json_replay(self):
         artifact = self.capture()
         self.ambient.write_bytes(b"wrong-two")

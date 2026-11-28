@@ -44,6 +44,37 @@ Use trusted projects only. Execution still has the ambient/external authority
 described by the migration validator; these assertions do not create an OS
 sandbox. The standalone operator also needs its normal reference Node runtime.
 
+## Assert cleanup and absence
+
+A migration test for a cleanup command can require a path to be absent at the
+end of each runtime leg. Add this entry to the manifest's `expectations` object:
+
+```json
+{
+  "scripts/cleanup.cjs": {
+    "absent_files": ["out/stale-index.json", "work/transaction.lock"]
+  }
+}
+```
+
+To exercise removal, include the stale file in the captured project and have
+the test invoke the cleanup command. Each runtime starts with its own copy.
+A path that was already absent also satisfies this final-state assertion.
+A missing parent directory satisfies it. An existing leaf of any kind,
+including a directory, FIFO or dangling symlink, fails it. A symlink or
+ordinary file used as a parent prevents verification. The check begins at
+the pinned workspace root and requires no full filesystem comparison.
+
+`files` and `absent_files` share the 64-target limit per test. The absence
+list must contain unique, canonical, project-relative paths. A target cannot
+also appear in `files`. Original and candidate must declare the same targets
+and start with matching captured entries at those paths, including the bytes
+of an existing regular file. A candidate cannot satisfy a cleanup test by
+removing its staged input before execution.
+The Python runner records the measured state for each leg, including the
+bounded digest of an unexpected ordinary file when fully readable. Portable
+replay compares these observations and requires complete evidence.
+
 ## Expected application error exits
 
 A CLI test can assert its intended rejection status directly. For example, a
@@ -105,9 +136,9 @@ snapshot or a check of every transient/external effect.
 Comparisons are byte-exact. No UTF-8 decoding, newline conversion, whitespace
 trimming, JSON normalization, wildcard expansion or shell evaluation occurs.
 An empty fixture asserts an empty output; omission means that stream is not
-independently asserted. An explicit expectations object must assert at least
-one stream, generated file or normal exit code. Null values, unknown fields and duplicate keys
-are rejected rather than silently disabling an assertion.
+independently asserted. An explicit expectations object must assert at least one
+stream, file content, absent path or normal exit code. Null values, unknown
+fields and duplicate keys are rejected rather than silently disabling an assertion.
 
 The original and candidate must have the same assertion declarations **and the
 same captured expected bytes**. Checked rewrites, paired validation, product
