@@ -22,7 +22,7 @@ This selects standalone harnesses; it does not install packages, interpret `pack
 
 Manifests are limited to 64 KiB and 1,024 cases. Unknown fields/schema versions, duplicate entries, missing files, noncanonical or escaping paths, symlinks, and selections inside vendor dependencies or reserved metadata fail closed. A malformed explicit manifest never falls back to a smaller implicit suite.
 
-Without a manifest, existing discovery remains unchanged: supported `*.test.*`/`*.spec.*` files and supported files under `test` or `__tests__`, excluding `node_modules`, `.git`, `.migrate-backup` and `.franken-node`. Projects with no selected tests cannot pass this operator.
+Without a manifest, the validator selects `test`, `test-*`, `*-test`, `*_test`, `*.test` and `*.spec` filenames with a supported JavaScript or TypeScript extension. It also selects supported files anywhere under `test` or `__tests__`. Discovery skips TypeScript declarations and the `node_modules`, `.git`, `.migrate-backup` and `.franken-node` directories. An explicit manifest selects exactly its listed tests. New captures record their discovery rules so that inspecting or replaying older captures preserves their original case selection. Projects with no selected tests cannot pass this operator.
 
 ## Inspect before granting execution permission
 

@@ -24,6 +24,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[path = "workspace_effects.rs"]
@@ -144,6 +145,8 @@ struct Entry {
 }
 
 struct Snapshot {
+    legacy_test_discovery: bool,
+    admitted_tests: OnceLock<test_inventory::Inventory>,
     entries: BTreeMap<PathBuf, Entry>,
     digest: String,
     // Local control ancestry is not project content or archived authority.
@@ -183,7 +186,7 @@ fn is_test_source(path: &Path) -> bool {
             })
 }
 
-fn is_test(path: &Path) -> bool {
+fn is_test(path: &Path, legacy: bool) -> bool {
     if excluded_from_discovery(path) {
         return false;
     }
@@ -192,8 +195,15 @@ fn is_test(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or("");
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let node_name = !legacy
+        && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
+            stem == "test"
+                || stem.starts_with("test-")
+                || stem.ends_with("-test")
+                || stem.ends_with("_test")
+        });
     is_test_source(path)
-        && (name
+        && (node_name || name
             .strip_suffix(extension)
             .is_some_and(|stem| stem.ends_with(".test.") || stem.ends_with(".spec."))
             || path.parent().is_some_and(|parent| {
@@ -500,6 +510,8 @@ impl Snapshot {
             }
         }
         Self {
+            legacy_test_discovery: false,
+            admitted_tests: OnceLock::new(),
             entries,
             digest: hex::encode(hash.finalize()),
             origin: None,
@@ -509,11 +521,8 @@ impl Snapshot {
     fn with_entries(&self, entries: BTreeMap<PathBuf, Entry>) -> Self {
         let mut snapshot = Self::from_entries(entries);
         snapshot.origin = self.origin.clone();
+        snapshot.legacy_test_discovery = self.legacy_test_discovery;
         snapshot
-    }
-
-    fn tests(&self) -> Result<Vec<PathBuf>> {
-        test_inventory::discover(&self.entries)
     }
 
     fn with_dependency_inputs<T>(
