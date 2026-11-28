@@ -7370,8 +7370,8 @@ pub struct NativeSessionInventoryCompactReport {
     pub recovered_signed_outcomes: usize,
     pub finalized_orphaned_pending: usize,
     pub archived_clean_sessions: usize,
-    /// Previously archived sessions whose interrupted hot-file retirement
-    /// completed in this invocation; these are not newly archived DB rows.
+    /// Previously archived sessions whose interrupted row or sidecar retirement
+    /// completed in this invocation; these are not newly archived sessions.
     #[serde(default)]
     pub retired_archived_sessions: usize,
     /// Actual per-session files removed while resuming prior retirement.
@@ -8273,8 +8273,8 @@ fn validate_cold_archive_export_directory(protected_root: &Path, directory: &Pat
 ///    non-incident sessions into an Ed25519-signed Merkle cold-archive bundle,
 ///    verifies the persisted bundle from disk, and atomically removes only those
 ///    verified clean rows from `native_sessions`. Previously archived sessions
-///    whose rows are already absent resume exact hot-sidecar retirement first,
-///    sharing the requested session bound with newly archived sessions.
+///    resume row and sidecar retirement from their protected archives, sharing
+///    the requested session bound with newly archived sessions.
 pub fn compact_native_session_inventory_at(
     protected_root: &Path,
     request: &NativeSessionInventoryCompactRequest,
@@ -8521,7 +8521,7 @@ fn compact_inventory_with_archive_limit(
             )
         })?;
         validate_cold_archive_export_directory(protected_root, archive_dir)?;
-        let all_records = retry_snapshot_conflict(|| {
+        let mut all_records = retry_snapshot_conflict(|| {
             let connection = open_inventory_unlocked(protected_root, false)?
                 .context("native-session inventory disappeared before cold-archive scan")?;
             let tx = connection.transaction()?;
@@ -8531,7 +8531,7 @@ fn compact_inventory_with_archive_limit(
         // supervisor receipt, and never archive/delete unproven rows.
         let authority = authenticate_inventory_records(protected_root, &all_records)?;
         let max_archive = request.max_sessions_to_archive.unwrap_or(usize::MAX);
-        let retained = if max_archive > 0 {
+        let mut retained = if max_archive > 0 {
             read_retained_cold_archives(protected_root, &verifying_key)?
         } else {
             RetainedColdArchiveEvidence::default()
@@ -8551,7 +8551,19 @@ fn compact_inventory_with_archive_limit(
             archive_byte_limit.min(MAX_RETAINED_COLD_ARCHIVE_BYTES - retained.retained_bytes);
         let remaining_sessions = MAX_RETAINED_COLD_ARCHIVE_SESSIONS - retained.archived_sessions;
         let archive_slot_available = retained.archive_count < MAX_RETAINED_COLD_ARCHIVES;
-        drop(retained);
+        // If a previous compactor published and retained its archive but did
+        // not commit the SQL deletion, finish those sessions first. This also
+        // works when no space remains to publish another archive.
+        if !retained.entries.is_empty() {
+            all_records.sort_by_key(|record| {
+                !retained
+                    .entries
+                    .contains_key(&record.admission.session_nonce)
+            });
+        }
+        let mut already_archived = Vec::new();
+        let mut archives_to_sync = BTreeSet::new();
+        let mut resumed_bytes = 0usize;
         let archived_at = Utc::now();
         let mut bundle = NativeSessionColdArchiveBundle {
             schema_version: NATIVE_SESSION_COLD_ARCHIVE_SCHEMA.to_string(),
@@ -8571,7 +8583,7 @@ fn compact_inventory_with_archive_limit(
         let mut leaves = Vec::new();
         let mut skipped_for_size = false;
         for record in all_records {
-            if bundle.session_count >= max_archive {
+            if bundle.session_count + already_archived.len() >= max_archive {
                 break;
             }
             if protected_sessions.contains(&record.admission.session_nonce) {
@@ -8629,6 +8641,20 @@ fn compact_inventory_with_archive_limit(
                 outcome,
                 identity_capture: Some(capture),
             };
+            if let Some((path, previous)) = retained.entries.remove(&entry.session_nonce) {
+                if previous != entry {
+                    bail!("authenticated hot session disagrees with its retained cold archive");
+                }
+                validate_archived_hot_residue(
+                    protected_root,
+                    &verifying_key,
+                    &entry,
+                    &mut resumed_bytes,
+                )?;
+                archives_to_sync.insert(path);
+                already_archived.push(entry);
+                continue;
+            }
             let next_count = bundle.session_count + 1;
             let next_bytes = cold_archive_size_after_entry(
                 encoded_bytes,
@@ -8636,6 +8662,9 @@ fn compact_inventory_with_archive_limit(
                 serde_json::to_vec(&entry)?.len(),
             );
             if !archive_slot_available || remaining_sessions == 0 {
+                if !already_archived.is_empty() {
+                    break;
+                }
                 bail!(
                     "retained native-session cold archives have no remaining file or session capacity"
                 );
@@ -8654,8 +8683,16 @@ fn compact_inventory_with_archive_limit(
             bundle.session_count = next_count;
             bundle.entries.push(entry);
         }
-        if skipped_for_size && bundle.entries.is_empty() {
+        drop(retained);
+        if skipped_for_size && bundle.entries.is_empty() && already_archived.is_empty() {
             bail!("no eligible native session fits the remaining cold archive byte budget");
+        }
+        for path in archives_to_sync {
+            sync_retained_cold_archive(protected_root, &path)?;
+            let bytes = read_runtime_evidence_private_file(&path, MAX_COLD_ARCHIVE_BYTES)?;
+            if retained_cold_archive_path(protected_root, &bytes) != path {
+                bail!("retained native-session cold archive changed before row retirement");
+            }
         }
         if !bundle.entries.is_empty() {
             let merkle_root_sha256 = compute_cold_archive_merkle_root(&leaves);
@@ -8726,26 +8763,35 @@ fn compact_inventory_with_archive_limit(
                 &verifying_key,
             )?;
 
-            let archived_sessions: Vec<(String, PathBuf)> = verified_bundle
-                .entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.session_nonce.clone(),
-                        entry.admission.identity_capture_path.clone(),
-                    )
-                })
-                .collect();
+            archive_path_out = Some(final_path);
+            archive_merkle_root_out = Some(merkle_root_sha256);
+        }
+        if !already_archived.is_empty() || !bundle.entries.is_empty() {
             let retirement_directories = archive_retirement_directories(protected_root)?;
             let surviving_captures: BTreeSet<PathBuf> = retry_snapshot_conflict(|| {
                 let connection = open_inventory_unlocked(protected_root, false)?
                     .context("native-session inventory disappeared before row deletion")?;
                 let mut tx = connection.transaction()?;
-                for (nonce, _) in &archived_sessions {
+                for entry in already_archived.iter().chain(&bundle.entries) {
+                    let nonce = SqliteValue::Text(entry.session_nonce.clone().into());
+                    let rows = tx.query_with_params(
+                        "SELECT admission_json, outcome_json FROM native_sessions WHERE session_nonce = ?1;",
+                        std::slice::from_ref(&nonce),
+                    )?;
+                    let Some([admission, outcome]) = rows.first().map(|row| row.values()) else {
+                        bail!("archived native session disappeared before row retirement");
+                    };
+                    if parse_json::<NativeSessionAdmission>(admission, MAX_ADMISSION_BYTES)?
+                        != entry.admission
+                        || parse_json::<NativeSessionOutcome>(outcome, MAX_OUTCOME_BYTES)?
+                            != entry.outcome
+                    {
+                        bail!("archived native session changed before row retirement");
+                    }
                     tx.execute_with_params(
                         "DELETE FROM native_sessions
                          WHERE session_nonce = ?1 AND outcome_json IS NOT NULL;",
-                        &[SqliteValue::Text(nonce.clone().into())],
+                        &[nonce],
                     )?;
                 }
                 let remaining = read_records_in_transaction_matching(&tx, false)?;
@@ -8761,26 +8807,30 @@ fn compact_inventory_with_archive_limit(
             // paths and directory durability barrier. Shared source capsules
             // are never removed, and surviving admissions keep their captures.
             finish_archive_retirement(&retirement_directories, || {
-                for (nonce, capture_path) in &archived_sessions {
-                    retire_archived_session_sidecars(
+                for (index, entry) in already_archived.iter().chain(&bundle.entries).enumerate() {
+                    let removed = retire_archived_session_sidecars(
                         protected_root,
-                        nonce,
-                        capture_path,
+                        &entry.session_nonce,
+                        &entry.admission.identity_capture_path,
                         &surviving_captures,
                     )?;
+                    if index < already_archived.len() {
+                        retired_archived_sidecars += removed;
+                    }
                 }
                 Ok(())
             })?;
 
-            archived_clean_sessions = archived_sessions.len();
-            archive_path_out = Some(final_path);
-            archive_merkle_root_out = Some(merkle_root_sha256);
-            tracing::info!(
-                event_code = "NSI_ARCHIVE_SIGNED",
-                archived_clean_sessions,
-                merkle_root = ?archive_merkle_root_out,
-                "verified signed Merkle cold archive and reclaimed clean completed session rows"
-            );
+            archived_clean_sessions = bundle.entries.len();
+            retired_archived_sessions += already_archived.len();
+            if archived_clean_sessions > 0 {
+                tracing::info!(
+                    event_code = "NSI_ARCHIVE_SIGNED",
+                    archived_clean_sessions,
+                    merkle_root = ?archive_merkle_root_out,
+                    "verified signed Merkle cold archive and reclaimed clean completed session rows"
+                );
+            }
         }
     }
 
@@ -15881,6 +15931,72 @@ mod tests {
         let forensics = read_native_session_forensics_at(&root, None).unwrap();
         assert!(forensics.source_errors.is_empty());
         assert_eq!(forensics.records.len(), 2);
+    }
+
+    #[test]
+    fn compact_resumes_published_archive_before_sql_retirement_without_reexport() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let (fresh, _) = clean_test_cold_archive(&root, 106);
+        let (hot, bundle) = clean_test_cold_archive(&root, 107);
+        let key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+        let original = serde_json::to_vec_pretty(&bundle).unwrap();
+        let protected_copy = retain_cold_archive(&root, &original, &bundle, &key).unwrap();
+        let export = temp.path().join("new-export");
+        let mut request = compaction_request(Some(export.clone()), false);
+        request.max_sessions_to_archive = Some(1);
+        // No new archive can fit. The archive retained before the interrupted
+        // SQL commit already contains the authenticated session.
+        let resumed = compact_inventory_with_archive_limit(&root, &request, 1).unwrap();
+        assert_eq!(resumed.retired_archived_sessions, 1);
+        assert!(resumed.retired_archived_sidecars > 0);
+        assert_eq!(resumed.archived_clean_sessions, 0);
+        assert!(resumed.archive_path.is_none());
+        assert_eq!(resumed.after.retained_sessions, 1);
+        assert!(!hot.identity_capture_path.exists());
+        assert!(fresh.identity_capture_path.exists());
+        assert_eq!(std::fs::read_dir(&export).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&protected_copy).unwrap(), original);
+        assert_eq!(
+            std::fs::read_dir(root.join(COLD_ARCHIVE_DIRECTORY))
+                .unwrap()
+                .count(),
+            1
+        );
+        let next = compact_native_session_inventory_at(&root, &request).unwrap();
+        assert_eq!(next.retired_archived_sessions, 0);
+        assert_eq!(next.archived_clean_sessions, 1);
+        let forensic = read_native_session_forensics_at(&root, None).unwrap();
+        assert!(forensic.source_errors.is_empty());
+        assert_eq!(forensic.records.len(), 2);
+    }
+
+    #[test]
+    fn compact_refuses_conflicting_published_observation_before_retiring_hot_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let (hot, mut bundle) = clean_test_cold_archive(&root, 108);
+        bundle.entries[0].outcome.observed_at += chrono::Duration::seconds(1);
+        reseal_test_cold_archive(&root, &mut bundle);
+        let key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+        retain_cold_archive(&root, &serde_json::to_vec(&bundle).unwrap(), &bundle, &key).unwrap();
+        let export = temp.path().join("archive");
+        let request = compaction_request(Some(export.clone()), false);
+        let error = compact_native_session_inventory_at(&root, &request).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("disagrees with its retained cold archive")
+        );
+        assert_eq!(read_inventory_at(&root, None).unwrap().records.len(), 1);
+        assert!(hot.identity_capture_path.exists());
+        assert_eq!(std::fs::read_dir(export).unwrap().count(), 0);
     }
 
     #[test]
