@@ -911,6 +911,8 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
         "const fs = require('fs'); const path = require('path'); fs.readFileSync(path.join('.', 'a')); eval('1+1');\n",
     )
     .expect("write index.js");
+    std::fs::write(scan_proj.join("package.json"), r#"{"dependencies":{"sharp":"^0.33"}}"#)
+        .expect("write package.json");
     let kit_with_proj = json_ok(
         dir.path(),
         &[
@@ -931,6 +933,12 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
             >= 3
     );
     assert_eq!(kit_with_proj["project_scanner"]["readiness"], "not-ready");
+    let findings = &kit_with_proj["project_scanner"]["findings"];
+    assert_eq!(findings["native_dependencies"][0]["name"], "sharp");
+    assert_eq!(findings["high_or_critical_apis"][0]["api_name"], "eval");
+    assert_eq!(findings["high_or_critical_apis"][0]["line_number"], 1);
+    assert_eq!(findings["omitted_apis"], 0);
+    assert_eq!(findings["omitted_dependencies"], 0);
     assert!(
         kit_with_proj["project_scanner"]["risk_distribution"]["critical"]
             .as_u64()

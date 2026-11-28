@@ -48600,25 +48600,26 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         && artifact_contract_ok
         && tree_tx_ok;
 
-    let scanner_registry =
-        supply_chain::project_scanner::load_default_registry().unwrap_or_default();
-    let scan_project_dir = args.project_path.as_deref().filter(|path| path.is_dir());
+    let scanner_registry = supply_chain::project_scanner::load_default_registry()?;
+    let project_scan = args
+        .project_path
+        .as_deref()
+        .map(|project_dir| {
+            supply_chain::project_scanner::scan_project_with_registry_at(
+                project_dir,
+                &scanner_registry,
+                chrono::Utc::now().to_rfc3339(),
+            )
+        })
+        .transpose()?;
     let (scanner_source, scanner_apis_detected, scanner_risk, scanner_readiness) =
-        match scan_project_dir {
-            Some(project_dir) => {
-                let report = supply_chain::project_scanner::scan_project_with_registry_at(
-                    project_dir,
-                    &scanner_registry,
-                    chrono::Utc::now().to_rfc3339(),
-                )
-                .map_err(|err| anyhow::anyhow!("project scanner failed: {err}"))?;
-                (
-                    "project_path",
-                    report.summary.total_apis_detected,
-                    report.summary.risk_distribution,
-                    report.summary.migration_readiness,
-                )
-            }
+        match &project_scan {
+            Some(report) => (
+                "project_path",
+                report.summary.total_apis_detected,
+                report.summary.risk_distribution.clone(),
+                report.summary.migration_readiness,
+            ),
             None => {
                 let usages = supply_chain::project_scanner::scan_text(
                     "archetype-probe.js",
@@ -48687,6 +48688,44 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         },
         "audit_records": mke.audit_log().len(),
     });
+    if let Some(scan) = &project_scan {
+        // Retain a bounded list from each category so a large set of API
+        // findings cannot hide the native dependencies that also block a move.
+        const FINDING_LIMIT: usize = 64;
+        use supply_chain::project_scanner::RiskLevel::{Critical, High};
+        let mut affected_apis = scan
+            .api_usage
+            .iter()
+            .filter(|api| matches!(api.risk_level, Critical | High));
+        let mut native_dependencies = scan.dependencies.iter().filter(|dep| dep.has_native_addon);
+        let apis: Vec<_> = affected_apis.by_ref().take(FINDING_LIMIT).collect();
+        let deps: Vec<_> = native_dependencies.by_ref().take(FINDING_LIMIT).collect();
+        let omitted_apis = affected_apis.count();
+        let omitted_dependencies = native_dependencies.count();
+        payload["project_scanner"]["findings"] = serde_json::json!({
+            "high_or_critical_apis": apis,
+            "native_dependencies": deps,
+            "omitted_apis": omitted_apis,
+            "omitted_dependencies": omitted_dependencies,
+            "recommendations": scan.recommendations,
+        });
+        if !args.json {
+            println!("Project migration readiness: {:?}", scan.summary.migration_readiness);
+            for dep in deps {
+                println!("  Native dependency: {} {}", dep.name, dep.version.as_deref().unwrap_or(""));
+            }
+            for api in apis {
+                let location = match api.line_number {
+                    Some(line) => format!("{}:{line}", api.source_file),
+                    None => api.source_file.clone(),
+                };
+                println!("  {:?}: {}.{} in {location}", api.risk_level, api.api_family, api.api_name);
+            }
+            if omitted_apis > 0 || omitted_dependencies > 0 {
+                println!("  Additional findings omitted: {} APIs, {} dependencies", omitted_apis, omitted_dependencies);
+            }
+        }
+    }
     if let Some(inspection) = source_fix_inspection {
         payload["source_fix_inspection"] = inspection;
     }
