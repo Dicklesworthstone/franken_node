@@ -34,4 +34,5 @@ tree-sitter-javascript = "0.25.0"
 tree-sitter-typescript = "=0.23.2"
 
 [dev-dependencies]
+base64 = "0.22.1"
 tempfile = "3.19"

@@ -583,6 +583,24 @@ operator text or the archival timestamp, which may be re-attested over the
 same population. `artifact_sha256` and `facts.archive_sha256` identify the exact
 transported bytes.
 
+To locate an individual run after compaction, supply the session nonce and
+`admission_sha256` from its original admission receipt. This works for v1
+and v2 archives, including when the operator has retained only the receipt and
+the archive. The verifier checks every leaf and the signed population before
+returning the matching leaf commitment in `facts.matched_session`.
+
+```sh
+franken-verifier verify --format native-session-cold-archive \
+  --trusted-key-hex "$ENROLLED_PRODUCT_ROOT_HEX" \
+  --expected-session-nonce "$RECORDED_SESSION_NONCE" \
+  --expected-admission-sha256 "$RECORDED_ADMISSION_SHA256" < archive.json
+```
+
+Both admission flags are required together. Add `--expected-archive-root-sha256`
+when the particular archive population also matters. A different admission
+signed by the same product root fails the lookup. The Rust entry point is
+`native_session::verify_native_session_cold_archive_with_expected_admission`.
+
 Rust callers use `native_session::verify_native_session_cold_archive(bytes,
 &trusted_root)` or
 `native_session::verify_native_session_cold_archive_with_expected_root(bytes,

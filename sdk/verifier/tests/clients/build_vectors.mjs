@@ -180,9 +180,13 @@ function nondeterminismTrace() {
     deterministic_witness: { event_count: 0, digest: 0xcbf29ce484222325n },
   };
 }
+const historicalWitness = JSON.parse(readFileSync(join(dirname(sourceCapsulesPath), "native_completed_ir4.json"), "utf8"));
 function captured(state) {
   const expected = { terminal_state: state, trace_id: "trace-vector-1", console_output: [] };
-  if (state === "completed") Object.assign(expected, { ir4_witness: {}, execution_value: "42", instructions_executed: 7, nondeterminism_trace: nondeterminismTrace(), lane: "deterministic", exit_code: null, decisions: null });
+  if (state === "completed") {
+    const witness = clone(historicalWitness);
+    Object.assign(expected, { ir4_witness: witness, execution_value: "42", instructions_executed: witness.instructions_executed, nondeterminism_trace: nondeterminismTrace(), lane: "deterministic", exit_code: null, decisions: null });
+  }
   if (state === "uncaught_exception") expected.exception_value = "";
   if (state === "engine_failure") Object.assign(expected, { reason: { kind: "instruction_budget_exhausted", budget: 100 }, diagnostic: "PRIVATE-DIAGNOSTIC-SENTINEL" });
   return { package: { extension_id: "test", source: "PRIVATE-SOURCE-SENTINEL", capabilities: ["builtin"] }, orchestrator: {}, runtime: { execution: { deterministic_budget: 100, throughput_budget: 200 } }, ambient_authority: "deny_all", host_io_exception_provenance: "provider_internal", process_argv: ["PRIVATE-ARGV-SENTINEL"], host_effect_transcript: [], expected };
@@ -220,6 +224,15 @@ for (const state of ["completed", "uncaught_exception", "engine_failure"]) {
     expected[field] = mutate(nondeterminismTrace());
     add(`capture_trace_${state}_${name}`, "incident-bundle", withCapture(canonical(candidate)), "EVIDENCE_INVALID");
   }
+}
+for (const [name, change] of [
+  ["missing_witness", (expected) => { expected.ir4_witness = {}; }],
+  ["wrong_outcome", (expected) => { expected.ir4_witness.outcome = "Timeout"; }],
+  ["work_mismatch", (expected) => { expected.instructions_executed += 1; }],
+]) {
+  const candidate = captured("completed");
+  change(candidate.expected);
+  add(`capture_ir4_${name}`, "incident-bundle", withCapture(canonical(candidate)), "EVIDENCE_INVALID");
 }
 const rawCapture = canonical(captured("completed"));
 add("unsupported_signed_capture", "incident-bundle", withCapture(rawCapture, { schema_version: "franken-node/native-replay-capture/v99" }), "EVIDENCE_INVALID");
@@ -1520,6 +1533,23 @@ const singleArchive = coldArchives.cases.find((fixture) => fixture.name === "sin
 const tripleArchive = coldArchives.cases.find((fixture) => fixture.name === "triple");
 const singleArchiveWire = coldArchiveWire(singleArchive);
 const tripleArchiveWire = coldArchiveWire(tripleArchive);
+function archivedAdmission(canonicalJson, leaf) {
+  return {
+    session_nonce: JSON.parse(canonicalJson).session_nonce,
+    admission_sha256: hash(frame("franken-node/native-session-admission/v1\0", Buffer.from(canonicalJson))),
+    leaf_sha256: leaf,
+  };
+}
+const targetEntry = tripleArchive.expected.entries[1];
+const archivedTarget = archivedAdmission(targetEntry.canonical_admission_json, targetEntry.leaf_sha256);
+const archivePins = { expected_session_nonce: archivedTarget.session_nonce, expected_admission_sha256: archivedTarget.admission_sha256 };
+add("cold_archive_original_admission", "native-session-cold-archive", tripleArchiveWire, "verified", {
+  ...archivePins, archive_facts: { ...coldArchiveFacts(tripleArchive, tripleArchiveWire), matched_session: archivedTarget },
+});
+add("cold_archive_other_admission_commitment", "native-session-cold-archive", tripleArchiveWire,
+  "EXPECTED_NATIVE_IDENTITY_MISMATCH", { ...archivePins, expected_admission_sha256: "0".repeat(64) });
+add("cold_archive_admission_absent", "native-session-cold-archive", singleArchiveWire,
+  "EXPECTED_NATIVE_IDENTITY_MISMATCH", archivePins);
 assert(tripleArchiveWire.includes('"security_epoch":18446744073709551615'));
 assert(tripleArchiveWire.includes('"admission_generation":18446744073709551615'));
 const reattestedArchiveTime = "2026-11-26T00:01:00Z";
@@ -1593,6 +1623,11 @@ add("cold_archive_v2_identity", "native-session-cold-archive", coldArchiveV2, "v
   { archive_facts: coldArchiveV2Facts });
 add("cold_archive_v2_pinned_identity", "native-session-cold-archive", coldArchiveV2, "verified",
   { archive_facts: coldArchiveV2Facts, expected_archive_root_sha256: coldArchiveV2Root });
+const v2Target = archivedAdmission(ordered(coldArchiveV2Admission), coldArchiveV2Root);
+add("cold_archive_v2_admission_and_population", "native-session-cold-archive", coldArchiveV2, "verified", {
+  expected_session_nonce: v2Target.session_nonce, expected_admission_sha256: v2Target.admission_sha256,
+  expected_archive_root_sha256: coldArchiveV2Root, archive_facts: { ...coldArchiveV2Facts, matched_session: v2Target },
+});
 add("cold_archive_v2_wrong_population_pin", "native-session-cold-archive", coldArchiveV2,
   "EXPECTED_ARCHIVE_ROOT_MISMATCH", { expected_archive_root_sha256: singleArchive.expected.merkle_root_sha256 });
 for (const [name, mutate, reseal, expected] of [

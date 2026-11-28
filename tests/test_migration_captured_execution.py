@@ -72,6 +72,28 @@ class CapturedExecutionTests(unittest.TestCase):
         self.assertEqual(list(self.inventory()), ["__tests__/nested/t.cjs", "__tests__/view.tsx",
                          "a.test.mts", "app.spec.ts", "app.test.js", "b.spec.cts", "test/one.mjs", "view.test.jsx"])
 
+    def test_node_conventions_and_manifest_precedence(self):
+        selected = ["pkg/test.js", "test-entry.cjs", "unit/parse-test.mjs", "math_test.ts",
+                    "forms/test-component.tsx", "worker-test.cts", "types.spec.mts"]
+        ignored = ["testable.js", "unit.latest.mjs", "ordinary_test.json", "test-types.d.ts",
+                   ".migrate-backup/test-entry.cjs", "node_modules/test-hidden.js"]
+        for name in selected + ignored:
+            self.put(name, "// fixture")
+        self.assertEqual(list(self.inventory()), sorted(selected))
+        self.manifest(["pkg/test.js"])
+        self.assertEqual(list(self.inventory()), ["pkg/test.js"])
+
+    @unittest.skipUnless(NODE, "Node is required to execute JavaScript")
+    def test_previously_omitted_node_test_changes_migration_verdict(self):
+        before, after = self.root / "before", self.root / "after"
+        for root, value in ((before, "original"), (after, "changed")):
+            self.put("smoke.test.js", "console.log('same')", root)
+            self.put("lib/test-parser.cjs", f"console.log('{value}')", root)
+        report = self.validate(before, executable=NODE, migrated_project=after)
+        self.assertEqual(report["summary"]["verdict"], "FAIL", report)
+        self.assertEqual([(row["test"], row["status"]) for row in report["validation_results"]],
+                         [("lib/test-parser.cjs", "FAIL"), ("smoke.test.js", "PASS")])
+
     def test_explicit_inventory_accepts_every_executable_extension(self):
         names = [f"scripts/check.{extension}" for extension in
                  ("js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx")]

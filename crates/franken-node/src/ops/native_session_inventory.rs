@@ -2564,9 +2564,9 @@ struct WalFileFingerprint {
 }
 
 /// Content-and-metadata fingerprint of `native-sessions.db` and its WAL.
-/// Used strictly as an in-memory acceleration proof between `admit` and
-/// `finish` inside one supervisor process; any mismatch or missing proof falls
-/// back to the full SQL aggregate query.
+/// Used by the in-memory admission/outcome cache and signed advisory usage
+/// hints. Any mismatch or missing proof falls back to the full SQL aggregate
+/// query.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DatabaseStateFingerprint {
@@ -2736,9 +2736,9 @@ fn database_state_fingerprint(protected_root: &Path) -> Option<DatabaseStateFing
 #[cfg(unix)]
 const INVENTORY_USAGE_HINT_FILE: &str = "native-sessions.usage-hint.json";
 #[cfg(unix)]
-const INVENTORY_USAGE_HINT_SCHEMA: &str = "franken-node/native-session-usage-hint/v1";
+const INVENTORY_USAGE_HINT_SCHEMA: &str = "franken-node/native-session-usage-hint/v2";
 #[cfg(unix)]
-const INVENTORY_USAGE_HINT_DOMAIN: &[u8] = b"franken-node:native-session-usage-hint:v1:";
+const INVENTORY_USAGE_HINT_DOMAIN: &[u8] = b"franken-node:native-session-usage-hint:v2:";
 #[cfg(unix)]
 const MAX_INVENTORY_USAGE_HINT_BYTES: u64 = 4096;
 
@@ -2748,9 +2748,10 @@ const MAX_INVENTORY_USAGE_HINT_BYTES: u64 = 4096;
 struct InventoryUsageHintPayload {
     schema_version: String,
     product_root_key_id: String,
-    db_dev: u64,
-    db_ino: u64,
-    db_len: u64,
+    // Include modification/change timestamps, as the in-memory cache does.
+    // Equal-size writes outside the SQLite header need not change the inode,
+    // header or WAL. The old partial identity could reuse stale usage totals.
+    db_identity: PrivateFileIdentity,
     db_header_hex: String,
     wal_identity: Option<PrivateFileIdentity>,
     wal_sha256_hex: Option<String>,
@@ -2776,8 +2777,8 @@ fn inventory_usage_hint_signing_bytes(payload: &InventoryUsageHintPayload) -> Op
 }
 
 /// Persists a non-authoritative, Ed25519-signed reservation-usage hint bound to
-/// the exact post-commit `DatabaseStateFingerprint` (DB header + bounded WAL
-/// SHA-256). Intentionally performs zero `fsync`s: if lost, corrupted, stale,
+/// the exact post-commit `DatabaseStateFingerprint` (DB identity/header +
+/// bounded WAL SHA-256). Intentionally performs zero `fsync`s: if lost, corrupted, stale,
 /// or mismatched on the next `admit`, admission transparently falls back to the
 /// full SQL `inventory_reservation_usage` query.
 #[cfg(unix)]
@@ -2812,9 +2813,7 @@ fn write_inventory_usage_hint(
     let payload = InventoryUsageHintPayload {
         schema_version: INVENTORY_USAGE_HINT_SCHEMA.to_owned(),
         product_root_key_id: product_root_key_id.to_owned(),
-        db_dev: fp.db_identity.0,
-        db_ino: fp.db_identity.1,
-        db_len: fp.db_identity.2,
+        db_identity: fp.db_identity,
         db_header_hex: hex::encode(&fp.db_header),
         wal_identity: fp.wal.as_ref().map(|w| w.identity),
         wal_sha256_hex: fp.wal.as_ref().map(|w| hex::encode(w.sha256)),
@@ -2844,7 +2843,10 @@ fn write_inventory_usage_hint(
 /// Reads and verifies the signed advisory usage hint against the live
 /// `DatabaseStateFingerprint`. Returns `Some((count, bytes))` only when the
 /// file is private/owned, validly Ed25519-signed by `verifying_key`, and bound
-/// byte-for-byte to the current DB header and full WAL SHA-256.
+/// to the complete current DB identity/header and full WAL SHA-256. Older
+/// hints do not carry that identity and must fall back to the SQL aggregate.
+/// A fresh fsqlite open can itself rewrite the DB; that also invalidates the
+/// hint. Do not rebind cached totals to changed files without querying SQL.
 #[cfg(unix)]
 fn read_verified_inventory_usage_hint(
     protected_root: &Path,
@@ -2895,9 +2897,7 @@ fn read_verified_inventory_usage_hint(
         .verify_strict(&signing_bytes, &signature)
         .ok()?;
     let current_fp = database_state_fingerprint(protected_root)?;
-    if envelope.payload.db_dev != current_fp.db_identity.0
-        || envelope.payload.db_ino != current_fp.db_identity.1
-        || envelope.payload.db_len != current_fp.db_identity.2
+    if envelope.payload.db_identity != current_fp.db_identity
         || envelope.payload.db_header_hex != hex::encode(&current_fp.db_header)
         || envelope.payload.wal_identity != current_fp.wal.as_ref().map(|w| w.identity)
         || envelope.payload.wal_sha256_hex != current_fp.wal.as_ref().map(|w| hex::encode(w.sha256))
@@ -4432,41 +4432,59 @@ fn check_retained_drain_byte_budget(tx: &Transaction<'_>) -> Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InventoryFileFingerprint {
     #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
+    identity: PrivateFileIdentity,
+    #[cfg(not(unix))]
     len: u64,
+    #[cfg(not(unix))]
     mtime: Option<std::time::SystemTime>,
 }
 
 impl InventoryFileFingerprint {
     fn same_identity_and_len(&self, other: &Self) -> bool {
         #[cfg(unix)]
-        let same_inode = self.dev == other.dev && self.ino == other.ino;
+        {
+            self.identity.0 == other.identity.0
+                && self.identity.1 == other.identity.1
+                && self.identity.2 == other.identity.2
+        }
         #[cfg(not(unix))]
-        let same_inode = true;
-        same_inode && self.len == other.len
+        {
+            self.len == other.len
+        }
     }
 }
 
 fn inventory_file_fingerprint(path: &Path) -> Option<InventoryFileFingerprint> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return None;
-    }
     #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt as _;
-        (metadata.dev(), metadata.ino())
-    };
-    Some(InventoryFileFingerprint {
-        #[cfg(unix)]
-        dev,
-        #[cfg(unix)]
-        ino,
-        len: metadata.len(),
-        mtime: metadata.modified().ok(),
-    })
+    {
+        Some(InventoryFileFingerprint {
+            identity: capture_private_file_identity(path, rustix::process::geteuid().as_raw())?,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        Some(InventoryFileFingerprint {
+            len: metadata.len(),
+            mtime: metadata.modified().ok(),
+        })
+    }
+}
+
+fn inventory_file_matches_fingerprint(
+    path: &Path,
+    expected: Option<InventoryFileFingerprint>,
+) -> bool {
+    match expected {
+        Some(fingerprint) => inventory_file_fingerprint(path) == Some(fingerprint),
+        // An absent WAL and an unsafe/unreadable WAL both lack a fingerprint.
+        // Only true absence may preserve a pre-opened no-WAL snapshot.
+        None => std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+    }
 }
 
 /// Pre-opened handle to an already-existing `native-sessions.db`, validated
@@ -4484,8 +4502,8 @@ impl PreopenedNativeSessionInventory {
     fn is_fresh(&self) -> bool {
         let database_path = self.protected_root.join(INVENTORY_FILE);
         let wal_path = self.protected_root.join(format!("{INVENTORY_FILE}-wal"));
-        inventory_file_fingerprint(&database_path) == Some(self.db_fp)
-            && inventory_file_fingerprint(&wal_path) == self.wal_fp
+        inventory_file_matches_fingerprint(&database_path, Some(self.db_fp))
+            && inventory_file_matches_fingerprint(&wal_path, self.wal_fp)
     }
 }
 
@@ -7352,8 +7370,8 @@ pub struct NativeSessionInventoryCompactReport {
     pub recovered_signed_outcomes: usize,
     pub finalized_orphaned_pending: usize,
     pub archived_clean_sessions: usize,
-    /// Previously archived sessions whose interrupted hot-file retirement
-    /// completed in this invocation; these are not newly archived DB rows.
+    /// Previously archived sessions whose interrupted row or sidecar retirement
+    /// completed in this invocation; these are not newly archived sessions.
     #[serde(default)]
     pub retired_archived_sessions: usize,
     /// Actual per-session files removed while resuming prior retirement.
@@ -7460,6 +7478,20 @@ fn cold_archive_signature_preimage(bundle: &NativeSessionColdArchiveBundle) -> R
     Ok(preimage)
 }
 
+/// Size of the compact JSON envelope after appending one encoded entry.
+/// The empty entries array already contributes both brackets; only a comma
+/// between entries and any new decimal digit in session_count add overhead.
+fn cold_archive_size_after_entry(
+    current_bytes: usize,
+    session_count: usize,
+    entry_bytes: usize,
+) -> usize {
+    let count_growth = (session_count + 1).ilog10() - session_count.max(1).ilog10();
+    current_bytes
+        .saturating_add(entry_bytes)
+        .saturating_add(usize::from(session_count > 0) + count_growth as usize)
+}
+
 /// Independently verify every archived session leaf digest, the binary Merkle
 /// root, and the strict Ed25519 signature over the archive metadata.
 pub fn verify_native_session_cold_archive(
@@ -7535,6 +7567,8 @@ pub fn verify_native_session_cold_archive(
 struct RetainedColdArchiveEvidence {
     entries: BTreeMap<String, (PathBuf, NativeSessionColdArchiveEntry)>,
     archived_sessions: usize,
+    archive_count: usize,
+    retained_bytes: usize,
 }
 
 fn retained_cold_archive_path(protected_root: &Path, bytes: &[u8]) -> PathBuf {
@@ -7565,14 +7599,16 @@ fn read_retained_cold_archives(
         bail!("retained native-session cold archives exceed their file bound");
     }
     paths.sort();
-    let mut evidence = RetainedColdArchiveEvidence::default();
-    let mut retained_bytes = 0usize;
+    let mut evidence = RetainedColdArchiveEvidence {
+        archive_count: paths.len(),
+        ..Default::default()
+    };
     let mut capture_owners = BTreeMap::new();
     let capture_directory = protected_root.join(RUNTIME_EVIDENCE_CAPTURE_DIR_RELATIVE_PATH);
     for path in paths {
         let bytes = read_runtime_evidence_private_file(&path, MAX_COLD_ARCHIVE_BYTES)?;
-        retained_bytes = retained_bytes.saturating_add(bytes.len());
-        if retained_bytes > MAX_RETAINED_COLD_ARCHIVE_BYTES {
+        evidence.retained_bytes = evidence.retained_bytes.saturating_add(bytes.len());
+        if evidence.retained_bytes > MAX_RETAINED_COLD_ARCHIVE_BYTES {
             bail!("retained native-session cold archives exceed their aggregate byte bound");
         }
         if path != retained_cold_archive_path(protected_root, &bytes) {
@@ -8106,12 +8142,9 @@ fn resume_archived_sidecar_retirement(
     protected_sessions: &BTreeSet<String>,
     key: &ed25519_dalek::VerifyingKey,
     max_sessions: usize,
+    archived: &RetainedColdArchiveEvidence,
 ) -> Result<ArchivedSidecarRetirement> {
-    if max_sessions == 0 {
-        return Ok(ArchivedSidecarRetirement::default());
-    }
-    let archived = read_retained_cold_archives(protected_root, key)?;
-    if archived.entries.is_empty() {
+    if max_sessions == 0 || archived.entries.is_empty() {
         return Ok(ArchivedSidecarRetirement::default());
     }
     let directories = archive_retirement_directories(protected_root)?;
@@ -8240,11 +8273,19 @@ fn validate_cold_archive_export_directory(protected_root: &Path, directory: &Pat
 ///    non-incident sessions into an Ed25519-signed Merkle cold-archive bundle,
 ///    verifies the persisted bundle from disk, and atomically removes only those
 ///    verified clean rows from `native_sessions`. Previously archived sessions
-///    whose rows are already absent resume exact hot-sidecar retirement first,
-///    sharing the requested session bound with newly archived sessions.
+///    resume row and sidecar retirement from their protected archives, sharing
+///    the requested session bound with newly archived sessions.
 pub fn compact_native_session_inventory_at(
     protected_root: &Path,
     request: &NativeSessionInventoryCompactRequest,
+) -> Result<NativeSessionInventoryCompactReport> {
+    compact_inventory_with_archive_limit(protected_root, request, MAX_COLD_ARCHIVE_BYTES)
+}
+
+fn compact_inventory_with_archive_limit(
+    protected_root: &Path,
+    request: &NativeSessionInventoryCompactRequest,
+    archive_byte_limit: usize,
 ) -> Result<NativeSessionInventoryCompactReport> {
     use ed25519_dalek::Signer as _;
     use std::io::Write as _;
@@ -8480,7 +8521,7 @@ pub fn compact_native_session_inventory_at(
             )
         })?;
         validate_cold_archive_export_directory(protected_root, archive_dir)?;
-        let all_records = retry_snapshot_conflict(|| {
+        let mut all_records = retry_snapshot_conflict(|| {
             let connection = open_inventory_unlocked(protected_root, false)?
                 .context("native-session inventory disappeared before cold-archive scan")?;
             let tx = connection.transaction()?;
@@ -8490,20 +8531,59 @@ pub fn compact_native_session_inventory_at(
         // supervisor receipt, and never archive/delete unproven rows.
         let authority = authenticate_inventory_records(protected_root, &all_records)?;
         let max_archive = request.max_sessions_to_archive.unwrap_or(usize::MAX);
+        let mut retained = if max_archive > 0 {
+            read_retained_cold_archives(protected_root, &verifying_key)?
+        } else {
+            RetainedColdArchiveEvidence::default()
+        };
         let retired = resume_archived_sidecar_retirement(
             protected_root,
             &all_records,
             &protected_sessions,
             &verifying_key,
             max_archive,
+            &retained,
         )?;
         retired_archived_sessions = retired.sessions;
         retired_archived_sidecars = retired.sidecars;
         let max_archive = max_archive.saturating_sub(retired_archived_sessions);
-        let mut entries = Vec::new();
+        let byte_budget =
+            archive_byte_limit.min(MAX_RETAINED_COLD_ARCHIVE_BYTES - retained.retained_bytes);
+        let remaining_sessions = MAX_RETAINED_COLD_ARCHIVE_SESSIONS - retained.archived_sessions;
+        let archive_slot_available = retained.archive_count < MAX_RETAINED_COLD_ARCHIVES;
+        // If a previous compactor published and retained its archive but did
+        // not commit the SQL deletion, finish those sessions first. This also
+        // works when no space remains to publish another archive.
+        if !retained.entries.is_empty() {
+            all_records.sort_by_key(|record| {
+                !retained
+                    .entries
+                    .contains_key(&record.admission.session_nonce)
+            });
+        }
+        let mut already_archived = Vec::new();
+        let mut archives_to_sync = BTreeSet::new();
+        let mut resumed_bytes = 0usize;
+        let archived_at = Utc::now();
+        let mut bundle = NativeSessionColdArchiveBundle {
+            schema_version: NATIVE_SESSION_COLD_ARCHIVE_SCHEMA.to_string(),
+            archived_at,
+            operator_id: operator_id.clone(),
+            reason: reason.clone(),
+            session_count: 0,
+            // The real digest and signature have these same JSON byte lengths.
+            merkle_root_sha256: "0".repeat(64),
+            signing_public_key_hex: hex::encode(verifying_key.as_bytes()),
+            signature_hex: "0".repeat(128),
+            entries: Vec::new(),
+        };
+        // Compact JSON lets us charge each entry exactly once, including escapes,
+        // the separating comma and growth of the decimal session count.
+        let mut encoded_bytes = serde_json::to_vec(&bundle)?.len();
         let mut leaves = Vec::new();
+        let mut skipped_for_size = false;
         for record in all_records {
-            if entries.len() >= max_archive {
+            if bundle.session_count + already_archived.len() >= max_archive {
                 break;
             }
             if protected_sessions.contains(&record.admission.session_nonce) {
@@ -8554,37 +8634,77 @@ pub fn compact_native_session_inventory_at(
             verify_capture_for_admission(&record.admission, &capture, &verifying_key)?;
             let leaf_sha256 =
                 cold_archive_leaf_sha256(&record.admission, &outcome, Some(&capture))?;
-            leaves.push(leaf_sha256.clone());
-            entries.push(NativeSessionColdArchiveEntry {
+            let entry = NativeSessionColdArchiveEntry {
                 session_nonce: record.admission.session_nonce.clone(),
                 leaf_sha256,
                 admission: record.admission,
                 outcome,
                 identity_capture: Some(capture),
-            });
-        }
-        if !entries.is_empty() {
-            let merkle_root_sha256 = compute_cold_archive_merkle_root(&leaves);
-            let archived_at = Utc::now();
-            let mut bundle = NativeSessionColdArchiveBundle {
-                schema_version: NATIVE_SESSION_COLD_ARCHIVE_SCHEMA.to_string(),
-                archived_at,
-                operator_id: operator_id.clone(),
-                reason: reason.clone(),
-                session_count: entries.len(),
-                merkle_root_sha256: merkle_root_sha256.clone(),
-                signing_public_key_hex: hex::encode(verifying_key.as_bytes()),
-                signature_hex: String::new(),
-                entries,
             };
+            if let Some((path, previous)) = retained.entries.remove(&entry.session_nonce) {
+                if previous != entry {
+                    bail!("authenticated hot session disagrees with its retained cold archive");
+                }
+                validate_archived_hot_residue(
+                    protected_root,
+                    &verifying_key,
+                    &entry,
+                    &mut resumed_bytes,
+                )?;
+                archives_to_sync.insert(path);
+                already_archived.push(entry);
+                continue;
+            }
+            let next_count = bundle.session_count + 1;
+            let next_bytes = cold_archive_size_after_entry(
+                encoded_bytes,
+                bundle.session_count,
+                serde_json::to_vec(&entry)?.len(),
+            );
+            if !archive_slot_available || remaining_sessions == 0 {
+                if !already_archived.is_empty() {
+                    break;
+                }
+                bail!(
+                    "retained native-session cold archives have no remaining file or session capacity"
+                );
+            }
+            if next_count > remaining_sessions {
+                break;
+            }
+            if next_bytes > byte_budget {
+                // A large session must not prevent a later smaller one from
+                // reclaiming capacity. All skipped rows and sidecars stay hot.
+                skipped_for_size = true;
+                continue;
+            }
+            encoded_bytes = next_bytes;
+            leaves.push(entry.leaf_sha256.clone());
+            bundle.session_count = next_count;
+            bundle.entries.push(entry);
+        }
+        drop(retained);
+        if skipped_for_size && bundle.entries.is_empty() && already_archived.is_empty() {
+            bail!("no eligible native session fits the remaining cold archive byte budget");
+        }
+        for path in archives_to_sync {
+            sync_retained_cold_archive(protected_root, &path)?;
+            let bytes = read_runtime_evidence_private_file(&path, MAX_COLD_ARCHIVE_BYTES)?;
+            if retained_cold_archive_path(protected_root, &bytes) != path {
+                bail!("retained native-session cold archive changed before row retirement");
+            }
+        }
+        if !bundle.entries.is_empty() {
+            let merkle_root_sha256 = compute_cold_archive_merkle_root(&leaves);
+            bundle.merkle_root_sha256 = merkle_root_sha256.clone();
             let preimage = cold_archive_signature_preimage(&bundle)?;
             bundle.signature_hex = hex::encode(root_key.sign(&preimage).to_bytes());
             verify_native_session_cold_archive(&bundle, &verifying_key)?;
 
-            let encoded = serde_json::to_vec_pretty(&bundle)
+            let encoded = serde_json::to_vec(&bundle)
                 .context("serialize native-session cold archive bundle")?;
-            if encoded.len() > MAX_COLD_ARCHIVE_BYTES {
-                bail!("native-session cold archive exceeds its retained byte bound");
+            if encoded.len() != encoded_bytes || encoded.len() > byte_budget {
+                bail!("native-session cold archive size disagrees with its bounded selection");
             }
             let file_name = format!(
                 "native-session-archive-{}-{}.json",
@@ -8643,26 +8763,35 @@ pub fn compact_native_session_inventory_at(
                 &verifying_key,
             )?;
 
-            let archived_sessions: Vec<(String, PathBuf)> = verified_bundle
-                .entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.session_nonce.clone(),
-                        entry.admission.identity_capture_path.clone(),
-                    )
-                })
-                .collect();
+            archive_path_out = Some(final_path);
+            archive_merkle_root_out = Some(merkle_root_sha256);
+        }
+        if !already_archived.is_empty() || !bundle.entries.is_empty() {
             let retirement_directories = archive_retirement_directories(protected_root)?;
             let surviving_captures: BTreeSet<PathBuf> = retry_snapshot_conflict(|| {
                 let connection = open_inventory_unlocked(protected_root, false)?
                     .context("native-session inventory disappeared before row deletion")?;
                 let mut tx = connection.transaction()?;
-                for (nonce, _) in &archived_sessions {
+                for entry in already_archived.iter().chain(&bundle.entries) {
+                    let nonce = SqliteValue::Text(entry.session_nonce.clone().into());
+                    let rows = tx.query_with_params(
+                        "SELECT admission_json, outcome_json FROM native_sessions WHERE session_nonce = ?1;",
+                        std::slice::from_ref(&nonce),
+                    )?;
+                    let Some([admission, outcome]) = rows.first().map(|row| row.values()) else {
+                        bail!("archived native session disappeared before row retirement");
+                    };
+                    if parse_json::<NativeSessionAdmission>(admission, MAX_ADMISSION_BYTES)?
+                        != entry.admission
+                        || parse_json::<NativeSessionOutcome>(outcome, MAX_OUTCOME_BYTES)?
+                            != entry.outcome
+                    {
+                        bail!("archived native session changed before row retirement");
+                    }
                     tx.execute_with_params(
                         "DELETE FROM native_sessions
                          WHERE session_nonce = ?1 AND outcome_json IS NOT NULL;",
-                        &[SqliteValue::Text(nonce.clone().into())],
+                        &[nonce],
                     )?;
                 }
                 let remaining = read_records_in_transaction_matching(&tx, false)?;
@@ -8678,26 +8807,30 @@ pub fn compact_native_session_inventory_at(
             // paths and directory durability barrier. Shared source capsules
             // are never removed, and surviving admissions keep their captures.
             finish_archive_retirement(&retirement_directories, || {
-                for (nonce, capture_path) in &archived_sessions {
-                    retire_archived_session_sidecars(
+                for (index, entry) in already_archived.iter().chain(&bundle.entries).enumerate() {
+                    let removed = retire_archived_session_sidecars(
                         protected_root,
-                        nonce,
-                        capture_path,
+                        &entry.session_nonce,
+                        &entry.admission.identity_capture_path,
                         &surviving_captures,
                     )?;
+                    if index < already_archived.len() {
+                        retired_archived_sidecars += removed;
+                    }
                 }
                 Ok(())
             })?;
 
-            archived_clean_sessions = archived_sessions.len();
-            archive_path_out = Some(final_path);
-            archive_merkle_root_out = Some(merkle_root_sha256);
-            tracing::info!(
-                event_code = "NSI_ARCHIVE_SIGNED",
-                archived_clean_sessions,
-                merkle_root = ?archive_merkle_root_out,
-                "verified signed Merkle cold archive and reclaimed clean completed session rows"
-            );
+            archived_clean_sessions = bundle.entries.len();
+            retired_archived_sessions += already_archived.len();
+            if archived_clean_sessions > 0 {
+                tracing::info!(
+                    event_code = "NSI_ARCHIVE_SIGNED",
+                    archived_clean_sessions,
+                    merkle_root = ?archive_merkle_root_out,
+                    "verified signed Merkle cold archive and reclaimed clean completed session rows"
+                );
+            }
         }
     }
 
@@ -9675,7 +9808,112 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn signed_inventory_usage_hint_accelerates_admit_and_rejects_tamper_or_raw_sql() {
+    fn signed_inventory_usage_hint_rejects_in_place_database_mutation() {
+        use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let database_path = root.join(INVENTORY_FILE);
+        // Isolate the file-fingerprint contract from SQL parsing: a body write
+        // must invalidate the hint even when the first 100 bytes are unchanged.
+        std::fs::write(&database_path, [0_u8; 4096]).unwrap();
+        std::fs::set_permissions(&database_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let product_root = ed25519_dalek::SigningKey::from_bytes(&[42_u8; 32]);
+        let verifying_key = product_root.verifying_key();
+        let key_id = format!("ed25519:{}", hex::encode(verifying_key.as_bytes()));
+        write_inventory_usage_hint(root, &key_id, &product_root, 7, 1024).unwrap();
+        assert_eq!(
+            read_verified_inventory_usage_hint(root, &key_id, &verifying_key),
+            Some((7, 1024))
+        );
+        let before = database_state_fingerprint(root).unwrap();
+
+        let database = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&database_path)
+            .unwrap();
+        database.write_all_at(&[1_u8], 128).unwrap();
+        // Force a distinct mtime even on filesystems with coarse timestamp
+        // resolution; no sleeps or wall-clock race are needed for this test.
+        let changed_time =
+            database.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        database
+            .set_times(std::fs::FileTimes::new().set_modified(changed_time))
+            .unwrap();
+        let after = database_state_fingerprint(root).unwrap();
+        assert_eq!(before.db_header, after.db_header);
+        assert_eq!(before.wal, after.wal);
+        assert_eq!(before.db_identity.0, after.db_identity.0);
+        assert_eq!(before.db_identity.1, after.db_identity.1);
+        assert_eq!(before.db_identity.2, after.db_identity.2);
+        assert_ne!(before.db_identity, after.db_identity);
+        assert_eq!(
+            read_verified_inventory_usage_hint(root, &key_id, &verifying_key),
+            None,
+            "same-size body writes must invalidate an otherwise valid signed usage hint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_inventory_usage_hint_rejects_legacy_partial_database_identity() {
+        use ed25519_dalek::Signer as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[derive(Serialize)]
+        struct LegacyPayload<'a> {
+            schema_version: &'a str,
+            product_root_key_id: &'a str,
+            db_dev: u64,
+            db_ino: u64,
+            db_len: u64,
+            db_header_hex: String,
+            wal_identity: Option<PrivateFileIdentity>,
+            wal_sha256_hex: Option<String>,
+            count: usize,
+            bytes: usize,
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let database_path = root.join(INVENTORY_FILE);
+        std::fs::write(&database_path, [0_u8; 4096]).unwrap();
+        std::fs::set_permissions(&database_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let product_root = ed25519_dalek::SigningKey::from_bytes(&[43_u8; 32]);
+        let verifying_key = product_root.verifying_key();
+        let key_id = format!("ed25519:{}", hex::encode(verifying_key.as_bytes()));
+        let fp = database_state_fingerprint(root).unwrap();
+        let payload = LegacyPayload {
+            schema_version: "franken-node/native-session-usage-hint/v1",
+            product_root_key_id: &key_id,
+            db_dev: fp.db_identity.0,
+            db_ino: fp.db_identity.1,
+            db_len: fp.db_identity.2,
+            db_header_hex: hex::encode(&fp.db_header),
+            wal_identity: None,
+            wal_sha256_hex: None,
+            count: 7,
+            bytes: 1024,
+        };
+        let mut signing_bytes = b"franken-node:native-session-usage-hint:v1:".to_vec();
+        signing_bytes.extend_from_slice(&serde_json::to_vec(&payload).unwrap());
+        let envelope = serde_json::json!({
+            "payload": payload,
+            "signature_hex": hex::encode(product_root.sign(&signing_bytes).to_bytes()),
+        });
+        let hint_path = root.join(INVENTORY_USAGE_HINT_FILE);
+        std::fs::write(&hint_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        std::fs::set_permissions(&hint_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_verified_inventory_usage_hint(root, &key_id, &verifying_key),
+            None,
+            "a signed v1 hint lacks complete database identity and must use SQL accounting"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_inventory_usage_hint_matches_sql_and_rejects_tamper_or_raw_sql() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let temp = tempfile::tempdir().unwrap();
@@ -9704,11 +9942,12 @@ mod tests {
             load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
                 .unwrap();
         let vk = product_root.verifying_key();
-        let conn = open_inventory_unlocked(&root, false).unwrap().unwrap();
-        let tx = conn.transaction().unwrap();
+        // Query the already-open supervisor connection. Opening a second
+        // fsqlite connection may rewrite the DB header and must invalidate the
+        // advisory hint even when its SQL totals happen to remain unchanged.
+        let tx = guard1.connection.transaction().unwrap();
         let sql_usage_1 = inventory_reservation_usage(&tx).unwrap();
         drop(tx);
-        drop(conn);
         assert_eq!(
             read_verified_inventory_usage_hint(&root, &admission1.product_root_key_id, &vk),
             Some(sql_usage_1)
@@ -9737,7 +9976,7 @@ mod tests {
             Some(sql_usage_1)
         );
 
-        // Clean admit #2 consumes the verified hint and updates it on finish.
+        // Clean admit #2 publishes updated SQL-derived usage on finish.
         let (admission2, _) = frozen_source_fixture(&root, 158);
         let mut guard2 = NativeSessionInventoryGuard::admit(&root, admission2.clone(), 0).unwrap();
         guard2.worker_started();
@@ -9746,8 +9985,7 @@ mod tests {
             NativeSessionOutcomeKind::Completed,
             successful_ledger_observation(),
         );
-        let conn = open_inventory_unlocked(&root, false).unwrap().unwrap();
-        let tx = conn.transaction().unwrap();
+        let tx = guard2.connection.transaction().unwrap();
         let sql_usage_2 = inventory_reservation_usage(&tx).unwrap();
         drop(tx);
         assert_eq!(sql_usage_2.0, 2);
@@ -9757,7 +9995,7 @@ mod tests {
         );
 
         // Raw SQL insert invalidates the hint; admit #3 falls back to SQL and observes count == 4.
-        let mut tx = conn.transaction().unwrap();
+        let mut tx = guard2.connection.transaction().unwrap();
         tx.execute_with_params(
             "INSERT INTO native_sessions(session_nonce, admission_json, outcome_json) VALUES (?1, ?2, ?3);",
             &[
@@ -9769,7 +10007,6 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         drop(tx);
-        drop(conn);
         assert_eq!(
             read_verified_inventory_usage_hint(&root, &admission2.product_root_key_id, &vk),
             None
@@ -15649,6 +15886,120 @@ mod tests {
     }
 
     #[test]
+    fn compact_selects_a_verifiable_batch_by_encoded_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let export = temp.path().join("export");
+        let mut request = compaction_request(Some(export.clone()), false);
+        request.reason = Some("maintenance \"with\" escaped\nmetadata".into());
+        let (first, specimen) = clean_test_cold_archive(&root, 104);
+        let (second, _) = clean_test_cold_archive(&root, 105);
+        let trusted =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+
+        let error = compact_inventory_with_archive_limit(&root, &request, 1).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+        assert_eq!(std::fs::read_dir(&export).unwrap().count(), 0);
+        assert_eq!(read_inventory_at(&root, None).unwrap().records.len(), 2);
+        assert!(first.identity_capture_path.exists() && second.identity_capture_path.exists());
+
+        // Leave room for either complete signed session and its enclosing JSON.
+        let limit = serde_json::to_vec(&specimen).unwrap().len() + 256;
+        let mut archived = BTreeSet::new();
+        for remaining in [1, 0] {
+            let report = compact_inventory_with_archive_limit(&root, &request, limit).unwrap();
+            assert_eq!(report.archived_clean_sessions, 1);
+            assert_eq!(report.after.retained_sessions, remaining);
+            let bytes = std::fs::read(report.archive_path.unwrap()).unwrap();
+            assert!(bytes.len() <= limit);
+            let portable =
+                frankenengine_verifier_sdk::native_session::verify_native_session_cold_archive(
+                    &bytes, &trusted,
+                )
+                .unwrap();
+            assert_eq!(portable.identity_captures_verified, 1);
+            let bundle: NativeSessionColdArchiveBundle = serde_json::from_slice(&bytes).unwrap();
+            assert!(archived.insert(bundle.entries[0].session_nonce.clone()));
+        }
+        assert_eq!(
+            archived,
+            BTreeSet::from([first.session_nonce, second.session_nonce])
+        );
+        assert_eq!(std::fs::read_dir(export).unwrap().count(), 2);
+        let forensics = read_native_session_forensics_at(&root, None).unwrap();
+        assert!(forensics.source_errors.is_empty());
+        assert_eq!(forensics.records.len(), 2);
+    }
+
+    #[test]
+    fn compact_resumes_published_archive_before_sql_retirement_without_reexport() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let (fresh, _) = clean_test_cold_archive(&root, 106);
+        let (hot, bundle) = clean_test_cold_archive(&root, 107);
+        let key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+        let original = serde_json::to_vec_pretty(&bundle).unwrap();
+        let protected_copy = retain_cold_archive(&root, &original, &bundle, &key).unwrap();
+        let export = temp.path().join("new-export");
+        let mut request = compaction_request(Some(export.clone()), false);
+        request.max_sessions_to_archive = Some(1);
+        // No new archive can fit. The archive retained before the interrupted
+        // SQL commit already contains the authenticated session.
+        let resumed = compact_inventory_with_archive_limit(&root, &request, 1).unwrap();
+        assert_eq!(resumed.retired_archived_sessions, 1);
+        assert!(resumed.retired_archived_sidecars > 0);
+        assert_eq!(resumed.archived_clean_sessions, 0);
+        assert!(resumed.archive_path.is_none());
+        assert_eq!(resumed.after.retained_sessions, 1);
+        assert!(!hot.identity_capture_path.exists());
+        assert!(fresh.identity_capture_path.exists());
+        assert_eq!(std::fs::read_dir(&export).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&protected_copy).unwrap(), original);
+        assert_eq!(
+            std::fs::read_dir(root.join(COLD_ARCHIVE_DIRECTORY))
+                .unwrap()
+                .count(),
+            1
+        );
+        let next = compact_native_session_inventory_at(&root, &request).unwrap();
+        assert_eq!(next.retired_archived_sessions, 0);
+        assert_eq!(next.archived_clean_sessions, 1);
+        let forensic = read_native_session_forensics_at(&root, None).unwrap();
+        assert!(forensic.source_errors.is_empty());
+        assert_eq!(forensic.records.len(), 2);
+    }
+
+    #[test]
+    fn compact_refuses_conflicting_published_observation_before_retiring_hot_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let (hot, mut bundle) = clean_test_cold_archive(&root, 108);
+        bundle.entries[0].outcome.observed_at += chrono::Duration::seconds(1);
+        reseal_test_cold_archive(&root, &mut bundle);
+        let key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+        retain_cold_archive(&root, &serde_json::to_vec(&bundle).unwrap(), &bundle, &key).unwrap();
+        let export = temp.path().join("archive");
+        let request = compaction_request(Some(export.clone()), false);
+        let error = compact_native_session_inventory_at(&root, &request).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("disagrees with its retained cold archive")
+        );
+        assert_eq!(read_inventory_at(&root, None).unwrap().records.len(), 1);
+        assert!(hot.identity_capture_path.exists());
+        assert_eq!(std::fs::read_dir(export).unwrap().count(), 0);
+    }
+
+    #[test]
     fn compact_resumes_archived_retirement_reclaims_capacity_and_shares_session_limit() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-evidence");
@@ -16270,6 +16621,82 @@ mod tests {
         )
         .expect_err("DB outcome disagreeing with signed receipt must fail closed");
         assert!(err.to_string().contains("disagrees with its signed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_file_fingerprint_rejects_restored_mtime_and_unsafe_files() {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(INVENTORY_FILE);
+        std::fs::write(&path, [0_u8; 4096]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = inventory_file_fingerprint(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let original_mtime = metadata.modified().unwrap();
+        let original_ctime = (metadata.ctime(), metadata.ctime_nsec());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            file.write_all_at(&[1_u8], 128).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+                .unwrap();
+            let metadata = file.metadata().unwrap();
+            if (metadata.ctime(), metadata.ctime_nsec()) != original_ctime {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "filesystem ctime must eventually reflect an in-place write"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let after = inventory_file_fingerprint(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), original_mtime);
+        assert!(before.same_identity_and_len(&after));
+        assert_ne!(
+            before, after,
+            "restoring mtime must not hide an equal-size write from a pre-opened connection"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(inventory_file_fingerprint(&path).is_none());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(inventory_file_fingerprint(&path).is_some());
+        let alias = temp.path().join("inventory-alias");
+        symlink(&path, &alias).unwrap();
+        assert!(inventory_file_fingerprint(&alias).is_none());
+        std::fs::hard_link(&path, temp.path().join("inventory-hardlink")).unwrap();
+        assert!(inventory_file_fingerprint(&path).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_inventory_fingerprint_distinguishes_absence_from_unsafe_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("inventory-wal");
+        assert!(inventory_file_matches_fingerprint(&path, None));
+        std::fs::write(&path, b"wal").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let fingerprint = inventory_file_fingerprint(&path).unwrap();
+        assert!(inventory_file_matches_fingerprint(&path, Some(fingerprint)));
+        assert!(!inventory_file_matches_fingerprint(&path, None));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(!inventory_file_matches_fingerprint(
+            &path,
+            Some(fingerprint)
+        ));
+        assert!(!inventory_file_matches_fingerprint(&path, None));
+        let alias = temp.path().join("inventory-wal-symlink");
+        symlink(&path, &alias).unwrap();
+        assert!(!inventory_file_matches_fingerprint(&alias, None));
+        assert!(!inventory_file_matches_fingerprint(
+            &alias,
+            Some(fingerprint)
+        ));
     }
 
     #[test]

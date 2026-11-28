@@ -26,8 +26,9 @@ mod archive;
 pub use archive::{
     MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_SESSIONS,
     NATIVE_SESSION_COLD_ARCHIVE_SCHEMA, NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA,
-    NativeSessionColdArchiveError, VerifiedNativeSessionColdArchive,
-    verify_native_session_cold_archive, verify_native_session_cold_archive_with_expected_root,
+    NativeSessionColdArchiveError, VerifiedArchivedAdmission, VerifiedNativeSessionColdArchive,
+    verify_native_session_cold_archive, verify_native_session_cold_archive_with_expected_admission,
+    verify_native_session_cold_archive_with_expected_root,
 };
 
 pub const NATIVE_SESSION_FORENSICS_SCHEMA: &str = "franken-node/native-session-forensics/v1";

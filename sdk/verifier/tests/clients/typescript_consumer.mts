@@ -41,6 +41,20 @@ try {
 } catch (error: unknown) {
   if (!(error instanceof VerifierError) || error.code !== "SIGNER_UNTRUSTED") throw error;
 }
+const completion = cases.find((item) => item.name === "capture_metadata_completed")!;
+const recorded = await verifyArtifact(Buffer.from(completion.input_hex, "hex"), completion.anchor,
+  { verifier: resolve("verifier"), format: "incident-bundle" });
+if (recorded.format !== "incident-bundle" || recorded.scope !== "authenticated_recorded_incident"
+    || recorded.facts.native_capture?.captured_terminal_state !== "completed") {
+  throw new Error("TypeScript native completion metadata mismatch");
+}
+const invalidWitnesses = ["capture_ir4_missing_witness", "capture_ir4_wrong_outcome", "capture_ir4_work_mismatch"];
+for (const name of invalidWitnesses) {
+  const candidate = cases.find((item) => item.name === name)!;
+  await assert.rejects(verifyArtifact(Buffer.from(candidate.input_hex, "hex"), candidate.anchor,
+    { verifier: resolve("verifier"), format: "incident-bundle" }),
+    (error: unknown) => error instanceof VerifierError && error.code === "EVIDENCE_INVALID", name);
+}
 const original = cases.find((item) => item.name === "producer_signed_run_origin")!;
 const strong: Verification = await verifyArtifact(Buffer.from(original.input_hex, "hex"), original.anchor,
   { verifier: resolve("verifier"), trustedRunPublicKeyHex: original.run_anchor });
@@ -397,11 +411,16 @@ for (const archive of cases.filter((item) => item.format === "native-session-col
     const verified = await verifyArtifact(Buffer.from(archive.input_hex, "hex"), archive.anchor, {
       verifier: resolve("verifier"), format: "native-session-cold-archive",
       expectedArchiveRootSha256: archive.expected_archive_root_sha256,
+      expectedSessionNonce: archive.expected_session_nonce, expectedAdmissionSha256: archive.expected_admission_sha256,
     });
     if (archive.expected !== "verified" || verified.format !== "native-session-cold-archive"
         || verified.scope !== "authenticated_archived_supervisor_observations") throw new Error("archive scope mismatch");
     const facts: NativeSessionColdArchiveFacts = verified.facts;
     assert.deepEqual(facts, archive.archive_facts, archive.name);
+    if (archive.expected_session_nonce !== undefined) {
+      assert.equal(facts.matched_session?.session_nonce, archive.expected_session_nonce);
+      assert.equal(facts.matched_session?.admission_sha256, archive.expected_admission_sha256);
+    }
     assert.equal(facts.archive_sha256, archive.artifact_sha256);
     const originals: false = facts.original_receipt_signatures_verified;
     const replay: false = facts.replay_certified;
@@ -424,9 +443,9 @@ for (const archive of cases.filter((item) => item.format === "native-session-col
     archiveNegative += 1;
   }
 }
-// V2 adds two authenticated identities and seven typed refusals to the v1
-// population. Require the complete reviewed matrix, including both versions.
-assert.deepEqual([archivePositive, archiveNegative], [9, 22],
+// Includes both archive versions and four original-admission pin cases
+// (two verified matches and two identity mismatches).
+assert.deepEqual([archivePositive, archiveNegative], [11, 24],
   "archive population and authority matrix must execute");
 let sessionPositive = 0;
 let sessionNegative = 0;
@@ -520,12 +539,13 @@ for (const candidate of allCases.filter((item): item is EpochCase => item.format
   }
 }
 assert(epochPositive >= 6 && epochNegative >= 30, "independent epoch commit and authority controls must execute");
-console.log(JSON.stringify({ consumer: "typescript", positive: 8 + graphPositive + incidentGraphPositive + trustPositive + nativePositive + archivePositive + sessionPositive + identityPositive + ltvPositive + fleetPositive + epochPositive,
-  negative: 2 + graphNegative + incidentGraphNegative + trustNegative + nativeNegative + archiveNegative + sessionNegative + identityNegative + ltvNegative + fleetNegative + epochNegative, publisher_trust_cases: trustPositive + trustNegative,
+console.log(JSON.stringify({ consumer: "typescript", positive: 9 + graphPositive + incidentGraphPositive + trustPositive + nativePositive + archivePositive + sessionPositive + identityPositive + ltvPositive + fleetPositive + epochPositive,
+  negative: 2 + invalidWitnesses.length + graphNegative + incidentGraphNegative + trustNegative + nativeNegative + archiveNegative + sessionNegative + identityNegative + ltvNegative + fleetNegative + epochNegative, publisher_trust_cases: trustPositive + trustNegative,
   publisher_identity_cases: identityPositive + identityNegative,
   publisher_graph_cases: graphPositive + graphNegative,
   incident_graph_cases: incidentGraphPositive + incidentGraphNegative,
   native_session_cases: nativePositive + nativeNegative, signed_session_cases: sessionPositive + sessionNegative,
+  completed_witness_cases: 1 + invalidWitnesses.length,
   cold_archive_cases: archivePositive + archiveNegative,
   ltv_policy_cases: ltvPositive + ltvNegative,
   fleet_observation_cases: fleetPositive + fleetNegative,

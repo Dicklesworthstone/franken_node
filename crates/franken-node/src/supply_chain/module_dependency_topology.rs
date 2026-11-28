@@ -135,7 +135,7 @@ struct TrustPin {
     integrity: Option<String>,
 }
 
-fn requested_package_name<'a>(
+pub(crate) fn requested_package_name<'a>(
     installed_as: &'a str,
     requested_range: &'a str,
 ) -> ModuleResolutionGraphResult<&'a str> {

@@ -299,3 +299,27 @@ capture metadata to the original input bytes, preserving the selected exporter,
 run-authority, or product-root scope. The same report-byte binding applies to
 publisher-source verification. Neither client opens paths recorded inside the
 artifact or source graph.
+
+## Inspect an authenticated timeline offline
+
+```sh
+franken-verifier verify --format incident-bundle \
+  --trusted-key-hex "$TRUSTED_BUNDLE_PUBLIC_KEY" \
+  --trusted-run-key-hex "$TRUSTED_RUN_PUBLIC_KEY" \
+  --timeline-from 1 < incident.fnbundle
+```
+
+The verifier checks the entire bundle and the requested signing authorities before
+returning up to 32 events in `facts.timeline_page.events`. Each row gives the
+original sequence, UTC timestamp, event type and causal parent. A row with a
+verified effect receipt also includes its effect kind, policy outcome, receipt
+hash and chain hash. A denied effect was refused by policy. A failed effect was
+authorized but failed at the host. Event payloads, denial reasons and private
+arguments stay out of the page.
+
+Pass `next_sequence` as the next `--timeline-from` value until it is null.
+Read all pages from the same artifact and compare `artifact_sha256` across
+responses. For an empty timeline, sequence 1 returns an empty page. Sequence
+numbers beyond the signed timeline fail with `TIMELINE_SEQUENCE_OUT_OF_RANGE`.
+The optional run key, runtime key and source-graph witness retain their existing
+meaning. The Rust entry point is `incident_bundle::inspect_incident_bundle`.

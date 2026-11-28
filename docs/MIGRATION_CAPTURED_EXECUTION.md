@@ -306,9 +306,14 @@ signature, authenticity proof, or proof of equivalent external side effects.
 
 ## Verified inspection and real re-execution
 
-Inspection validates the archive, object hashes, captured paths, contained
-symlink graph, snapshot digests and stream accounting. It does not stage files,
-execute commands, import project code, or print raw captured output:
+Inspection verifies the archive, objects, captured paths and snapshot digests.
+It checks each completed test's verdict, severity and divergence list against
+both recorded process outcomes, retained stdout and stderr, captured stream
+fixtures and the recorded file observations. When workspace comparison was
+enabled, it compares both delta summaries and recomputes each digest whose
+full change list was retained. It also checks the suite verdict against its
+case counts and execution errors. Partial error captures remain inspectable.
+Run the following command to inspect a bundle offline.
 
 ```sh
 python3 scripts/migration_validation_runner.py \

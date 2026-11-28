@@ -57,6 +57,8 @@ struct StoredEntry {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSnapshot {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    node_test_filenames: bool,
     input_sha256: String,
     entries: Vec<StoredEntry>,
 }
@@ -347,6 +349,7 @@ fn store_snapshot(
         });
     }
     Ok(StoredSnapshot {
+        node_test_filenames: !snapshot.legacy_test_discovery,
         input_sha256: snapshot.digest.clone(),
         entries,
     })
@@ -449,7 +452,8 @@ fn restore_snapshot(
             check_link(path, target, &entries, deadline)?;
         }
     }
-    let snapshot = Snapshot::from_entries(entries);
+    let mut snapshot = Snapshot::from_entries(entries);
+    snapshot.legacy_test_discovery = !stored.node_test_filenames;
     ensure!(
         snapshot.digest == stored.input_sha256,
         "capsule snapshot digest mismatch"
@@ -1073,6 +1077,46 @@ mod tests {
         mutation(&mut capsule);
         capsule.content_sha256 = payload_hash(&capsule.payload).unwrap();
         fs::write(path, serde_json::to_vec(&capsule).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stored_snapshots_preserve_the_captured_discovery_rules() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "known.test.js", "// both versions");
+        write(root.path(), "test.js", "// selected by current discovery");
+        let snapshot = Snapshot::capture(root.path(), deadline()).unwrap();
+        let mut encoded = BTreeMap::new();
+        let stored = store_snapshot(&snapshot, &mut encoded, &mut 0, &mut 0, deadline()).unwrap();
+        let blobs = encoded.into_iter()
+            .map(|(sha, text)| (sha, hex::decode(text).unwrap()))
+            .collect();
+        let restore = |stored: &StoredSnapshot| {
+            restore_snapshot(stored, &blobs, &mut BTreeSet::new(), &mut 0, &mut 0, deadline()).unwrap()
+        };
+        let current = restore(&stored);
+        assert_eq!(current.tests().unwrap(), [PathBuf::from("known.test.js"), PathBuf::from("test.js")]);
+
+        // Serialize the exact historical field order and shape. Hashing uses
+        // canonical struct serialization, so an added false field would also
+        // invalidate the original content pin.
+        #[derive(Serialize)]
+        struct HistoricalSnapshot<'a> {
+            input_sha256: &'a str,
+            entries: &'a [StoredEntry],
+        }
+        let historical_bytes = serde_json::to_vec(&HistoricalSnapshot {
+            input_sha256: &stored.input_sha256,
+            entries: &stored.entries,
+        }).unwrap();
+        let historical: StoredSnapshot = serde_json::from_slice(&historical_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&historical).unwrap(), historical_bytes);
+        let restored = restore(&historical);
+        assert_eq!(restored.digest, current.digest);
+        assert_eq!(restored.tests().unwrap(), [PathBuf::from("known.test.js")]);
+        let derived = restored.with_entries(restored.entries.clone());
+        assert_eq!(derived.tests().unwrap(), restored.tests().unwrap());
+        let restaged = store_snapshot(&derived, &mut BTreeMap::new(), &mut 0, &mut 0, deadline()).unwrap();
+        assert_eq!(serde_json::to_vec(&restaged).unwrap(), historical_bytes);
     }
 
     #[test]

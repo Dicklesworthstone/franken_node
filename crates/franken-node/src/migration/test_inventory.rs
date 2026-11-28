@@ -54,7 +54,7 @@ struct TestSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Inventory {
+pub(super) struct Inventory {
     tests: BTreeMap<PathBuf, TestSettings>,
     max_concurrent_tests: usize,
 }
@@ -319,17 +319,40 @@ fn check_output_file(
     bail!("file output requires a nonempty relative path")
 }
 
-pub(super) fn discover(entries: &BTreeMap<PathBuf, Entry>) -> Result<Vec<PathBuf>> {
+impl Snapshot {
+    // Admission runs before parallel scheduling. Publish a successful result on
+    // this exact capture, preserving admission errors and their cause chains.
+    // Capturing or deriving new entry bytes always starts with a fresh cell.
+    fn admitted_inventory(&self) -> Result<&Inventory> {
+        if let Some(inventory) = self.admitted_tests.get() {
+            return Ok(inventory);
+        }
+        let parsed = inventory_with_discovery(&self.entries, self.legacy_test_discovery)?;
+        Ok(self.admitted_tests.get_or_init(|| parsed))
+    }
+
+    pub(super) fn tests(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.admitted_inventory()?.tests.keys().cloned().collect())
+    }
+}
+
+#[cfg(test)]
+fn discover(entries: &BTreeMap<PathBuf, Entry>) -> Result<Vec<PathBuf>> {
     Ok(inventory(entries)?.tests.into_keys().collect())
 }
 
 /// Read the execution bound from the same immutable manifest as the inventory.
 /// Never consult an environment variable or recapture a mutable manifest.
 pub(super) fn concurrency(snapshot: &Snapshot) -> Result<usize> {
-    Ok(inventory(&snapshot.entries)?.max_concurrent_tests)
+    Ok(snapshot.admitted_inventory()?.max_concurrent_tests)
 }
 
+#[cfg(test)]
 fn inventory(entries: &BTreeMap<PathBuf, Entry>) -> Result<Inventory> {
+    inventory_with_discovery(entries, false)
+}
+
+fn inventory_with_discovery(entries: &BTreeMap<PathBuf, Entry>, legacy: bool) -> Result<Inventory> {
     // Capture deliberately does not descend through symlinks. Do not silently
     // ignore a manifest hidden behind a linked configuration directory.
     ensure!(
@@ -341,7 +364,7 @@ fn inventory(entries: &BTreeMap<PathBuf, Entry>) -> Result<Inventory> {
     let Some(entry) = entries.get(Path::new(MANIFEST_PATH)) else {
         let tests: BTreeMap<_, _> = entries
             .iter()
-            .filter(|(path, entry)| !matches!(entry.data, EntryData::Directory) && is_test(path))
+            .filter(|(path, entry)| !matches!(entry.data, EntryData::Directory) && is_test(path, legacy))
             .map(|(path, entry)| {
                 // Match explicit manifest admission. Silently dropping a
                 // test-looking link could turn an incomplete suite into PASS;
@@ -474,8 +497,8 @@ fn inventory(entries: &BTreeMap<PathBuf, Entry>) -> Result<Inventory> {
 /// input request, working directory or configuration that defines the test.
 /// Used by live runs, checked preparation, imported capsules and reduction.
 pub(super) fn matched_execution(original: &Snapshot, candidate: &Snapshot) -> Result<()> {
-    let reference = inventory(&original.entries)?;
-    let native = inventory(&candidate.entries)?;
+    let reference = original.admitted_inventory()?;
+    let native = candidate.admitted_inventory()?;
     ensure!(
         reference == native,
         "test execution settings differ between original and candidate"
@@ -494,10 +517,11 @@ pub(super) fn matched_execution(original: &Snapshot, candidate: &Snapshot) -> Re
 /// Expected normal exits are derived only from the immutable test manifest.
 /// Callers must bind imported report fields to this independently captured map.
 pub(super) fn expected_exit_codes(snapshot: &Snapshot) -> Result<BTreeMap<PathBuf, u8>> {
-    Ok(inventory(&snapshot.entries)?
+    Ok(snapshot
+        .admitted_inventory()?
         .tests
-        .into_iter()
-        .map(|(path, settings)| (path, settings.expectations.exit_code.unwrap_or(0)))
+        .iter()
+        .map(|(path, settings)| (path.clone(), settings.expectations.exit_code.unwrap_or(0)))
         .collect())
 }
 
@@ -607,7 +631,7 @@ pub(super) fn run_test_guarded(
     let deadline = Instant::now()
         .checked_add(timing.0)
         .context("test execution deadline overflow")?;
-    let tests = inventory(&snapshot.entries)?;
+    let tests = snapshot.admitted_inventory()?;
     let settings = tests
         .tests
         .get(test)
@@ -771,6 +795,58 @@ mod tests {
 
     fn snapshot(root: &Path) -> Snapshot {
         Snapshot::capture(root, Instant::now() + Duration::from_secs(60)).unwrap()
+    }
+
+    #[test]
+    fn discovers_node_filename_forms_for_all_supported_project_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for ext in ["js", "cjs", "mjs", "jsx", "ts", "cts", "mts", "tsx"] {
+            for stem in ["test", "test-example", "example-test", "example_test", "test-"] {
+                let name = format!("pkg/{stem}.{ext}");
+                write(root.path(), &name, "// harness");
+                expected.push(PathBuf::from(name));
+            }
+        }
+        for name in [
+            "pkg/testing.js", "pkg/test_example.tsx", "pkg/contest.ts", "pkg/test.d.ts",
+            "pkg/test-task.d.cts", "pkg/example_test.txt", "node_modules/dep/test.js",
+            ".migrate-backup/test.tsx", ".franken-node/test-a.js",
+        ] {
+            write(root.path(), name, "// excluded");
+        }
+        expected.sort();
+        let snap = snapshot(root.path());
+        assert_eq!(snap.tests().unwrap(), expected);
+        assert!(inventory_with_discovery(&snap.entries, true).unwrap().tests.is_empty());
+    }
+
+    #[test]
+    fn repeated_legs_share_the_admitted_inventory_but_derived_snapshots_readmit() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "a.test.js", "// captured");
+        manifest(root.path(), &["a.test.js"]);
+        let original = snapshot(root.path());
+        assert!(original.admitted_tests.get().is_none());
+        assert_eq!(original.tests().unwrap(), [PathBuf::from("a.test.js")]);
+        let admitted = original.admitted_tests.get().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..MAX_CONCURRENT_TESTS {
+                scope.spawn(|| {
+                    assert!(std::ptr::eq(original.admitted_inventory().unwrap(), admitted));
+                    assert_eq!(concurrency(&original).unwrap(), 1);
+                    assert_eq!(expected_exit_codes(&original).unwrap()[Path::new("a.test.js")], 0);
+                });
+            }
+        });
+
+        let mut entries = original.entries.clone();
+        entries.remove(Path::new("a.test.js"));
+        let derived = original.with_entries(entries);
+        assert!(derived.admitted_tests.get().is_none());
+        assert!(derived.tests().is_err());
+        assert!(derived.admitted_tests.get().is_none());
+        assert!(std::ptr::eq(original.admitted_inventory().unwrap(), admitted));
     }
 
     #[test]

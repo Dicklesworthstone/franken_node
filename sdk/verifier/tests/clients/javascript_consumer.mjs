@@ -532,7 +532,7 @@ for (const untrusted of [null, "", "aa", false]) {
 for (const [options, expected] of [
   [{ graphReport: "PRIVATE-missing-report" }, "INPUT_INVALID"],
   [{ signatureHex: "00".repeat(64) }, "INPUT_INVALID"],
-  [{ expectedSessionNonce: "0199abcd-1234-7000-8000-123456789abc", expectedAdmissionSha256: "a".repeat(64) }, "EXPECTED_NATIVE_IDENTITY_INVALID"],
+  [{ expectedSessionNonce: "0199abcd-1234-7000-8000-123456789abc" }, "EXPECTED_NATIVE_IDENTITY_INVALID"],
   [{ expectedManifestSha256: "sha256:" + "a".repeat(64) }, "EXPECTED_IDENTITY_INVALID"],
 ]) {
   await assert.rejects(verifyArtifact(Buffer.from("{}"), cases[0].anchor,
@@ -584,6 +584,19 @@ await assert.rejects(verifyArtifact(new Uint8Array(MAX_NATIVE_SESSION_COLD_ARCHI
 (error) => error instanceof VerifierError && error.code === "INPUT_TOO_LARGE" && error.exitCode === null);
 archiveClientCases += 1;
 // END cold archive protocol controls.
+const archivedPins = { expectedSessionNonce: "0199abcd-1234-7000-8000-123456789abc", expectedAdmissionSha256: "a".repeat(64) };
+for (const [control, pins, errorCode] of [
+  ["admission_forwarded", archivedPins, null], ["valid", archivedPins, "PROTOCOL_INVALID"],
+  ["admission_unrequested", {}, "PROTOCOL_INVALID"], ["admission_bad_leaf", archivedPins, "PROTOCOL_INVALID"],
+  ["admission_extra_field", archivedPins, "PROTOCOL_INVALID"], ["admission_wrong_nonce", archivedPins, "EXPECTED_NATIVE_IDENTITY_MISMATCH"],
+  ["admission_wrong_hash", archivedPins, "EXPECTED_NATIVE_IDENTITY_MISMATCH"],
+]) {
+  const attempt = verifyArtifact(Buffer.from(JSON.stringify({ protocol_control: "archive_" + control })), cases[0].anchor,
+    { verifier: resolve("fake_verifier"), format: "native-session-cold-archive", ...pins });
+  if (errorCode === null) assert.equal((await attempt).facts.matched_session.leaf_sha256, "c".repeat(64));
+  else await assert.rejects(attempt, (error) => error instanceof VerifierError && error.code === errorCode);
+  archiveProtocolCases += 1;
+}
 
 // Check exact transport limits without launching a process or retaining a huge
 // serialized fixture. Oversized inputs in every other format still fail above.

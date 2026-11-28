@@ -283,7 +283,17 @@ class _NativeSessionSourceFacts(TypedDict, total=False):
     graph_report: SourceGraphCommitment
 
 
-class NativeSessionColdArchiveFacts(TypedDict):
+class ArchivedAdmission(TypedDict):
+    session_nonce: str
+    admission_sha256: str
+    leaf_sha256: str
+
+
+class _ArchiveAdmissionBinding(TypedDict, total=False):
+    matched_session: ArchivedAdmission
+
+
+class NativeSessionColdArchiveFacts(_ArchiveAdmissionBinding):
     """Product-root-authenticated compaction observations, not original receipts."""
 
     schema_version: Literal["franken-node/native-session-cold-archive/v1",
@@ -907,7 +917,7 @@ def _native_journal_valid(journal: Any, facts: dict[str, Any]) -> bool:
     )
 
 
-def _native_archive_valid(facts: Any, anchor: str) -> bool:
+def _native_archive_valid(facts: Any, anchor: str, admission_requested: bool) -> bool:
     return (
         isinstance(facts, dict)
         and set(facts) == {
@@ -915,8 +925,14 @@ def _native_archive_valid(facts: Any, anchor: str) -> bool:
             "archived_at", "session_count", "source_bound_sessions", "identity_captures_verified",
             "merkle_root_sha256",
             "original_receipt_signatures_verified", "replay_certified", "quiescence_certified",
-            "historical_completeness",
+            "historical_completeness", *(["matched_session"] if admission_requested else []),
         }
+        and (not admission_requested or (
+            isinstance(facts["matched_session"], dict)
+            and set(facts["matched_session"]) == {"session_nonce", "admission_sha256", "leaf_sha256"}
+            and isinstance(facts["matched_session"]["leaf_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", facts["matched_session"]["leaf_sha256"]) is not None
+        ))
         and facts["schema_version"] in ("franken-node/native-session-cold-archive/v1",
                                         "franken-node/native-session-cold-archive/v2")
         and facts["scope"] == "authenticated_archived_supervisor_observations"
@@ -1261,11 +1277,12 @@ def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
                  runtime_anchor: str | None, revocation_anchor: str | None = None,
                  provenance_anchor: str | None = None, evaluation_time: str | None = None,
                  max_age: str | None = None, incident_anchor: str | None = None,
-                 expected_baseline: str | None = None, graph_report_requested: bool = False) -> bool:
+                 expected_baseline: str | None = None, graph_report_requested: bool = False,
+                 archive_admission_requested: bool = False) -> bool:
     if format == "native-session-forensics":
         return _native_session_valid(facts, anchor, graph_report_requested)
     if format == "native-session-cold-archive":
-        return _native_archive_valid(facts, anchor)
+        return _native_archive_valid(facts, anchor, archive_admission_requested)
     if format == "publisher-source-trust":
         return _publisher_source_trust_valid(
             facts, anchor, revocation_anchor, provenance_anchor, evaluation_time, max_age,
@@ -1525,6 +1542,8 @@ def verify_artifact(
     ordered session population with 64 lowercase hex digits, without ``sha256:``.
     The pin does not fix archive metadata or establish freshness. The returned
     archive SHA-256 always identifies the exact input bytes.
+    Supply the session nonce and admission commitment together to require
+    membership of an original admission. Its verified leaf is in matched_session.
     Publisher-source trust requires an independent revocation authority, an
     explicit RFC3339 evaluation time, and a positive decimal u64 freshness window.
     An optional independent provenance authority requires matching chain evidence.
@@ -1639,7 +1658,7 @@ def verify_artifact(
     ):
         raise VerifierError("EXPECTED_IDENTITY_INVALID", "publisher identity pins require an exact manifest SHA-256 and canonical optional source commitments")
     if expected_session_nonce is not None or expected_admission_sha256 is not None:
-        if (format != "native-session-forensics"
+        if (format not in ("native-session-forensics", "native-session-cold-archive")
                 or not isinstance(expected_session_nonce, str)
                 or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", expected_session_nonce) is None
                 or expected_session_nonce == "00000000-0000-0000-0000-000000000000"
@@ -1742,7 +1761,7 @@ def verify_artifact(
                     _facts_valid(result.get("facts"), format, anchor, run_anchor, runtime_anchor,
                                  revocation_anchor, provenance_anchor, evaluation_time, max_revocation_age_secs,
                                  incident_anchor, expected_baseline_integrity_hash,
-                                 graph_report_path is not None))
+                                 graph_report_path is not None, expected_session_nonce is not None))
             or (format == "ltv-evidence" and not _ltv_policy_matches(result["facts"], data))):
         raise VerifierError("PROTOCOL_INVALID", "verification response does not match the request")
     if graph_report_path is not None:
@@ -1763,9 +1782,8 @@ def verify_artifact(
                 or (expected_source_artifact_sha256 is not None and source["artifact_sha256"] != expected_source_artifact_sha256)
                 or (expected_graph_input_hash is not None and source["capsule"]["graph_input_hash"] != expected_graph_input_hash)):
             raise VerifierError("EXPECTED_IDENTITY_MISMATCH", "authenticated publisher source does not match the expected identity")
-    if expected_session_nonce is not None and (
-        result["facts"]["session_nonce"] != expected_session_nonce
-        or result["facts"]["admission_sha256"] != expected_admission_sha256
-    ):
-        raise VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission")
+    if expected_session_nonce is not None:
+        admission = result["facts"]["matched_session"] if format == "native-session-cold-archive" else result["facts"]
+        if admission["session_nonce"] != expected_session_nonce or admission["admission_sha256"] != expected_admission_sha256:
+            raise VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission")
     return result

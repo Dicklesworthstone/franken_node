@@ -11,6 +11,13 @@ candidate. Fixtures are trusted programs, not sandboxed by this runner.
 Use --corpus-dir fixtures/compatibility/projects to execute the full project
 collection. Every case keeps its original id and expected outputs; duplicate
 ids or an invalid manifest reject the collection before any runtime starts.
+Use --project-dir with --project-contract to capture selected files and
+installed packages from a local project. The saved corpus.json can be replayed
+without access to the original project.
+Select --policy all to compare balanced, strict and legacy-risky against the
+same reference observations. Each policy receives a fresh native project and
+state directory. The matrix reports the balanced result separately and exits
+successfully only when every selected project passes under every policy.
 
 The artifact directory must be new. Exit 0 means every selected case passed;
 1 means a case/setup/reference failure or inconclusive reference disagreement;
@@ -20,6 +27,7 @@ all completed runtime observations and do not stop later cases.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -45,7 +53,10 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CORPUS = ROOT / "fixtures" / "compatibility" / "projects" / "corpus.json"
 SCHEMA = "franken-node/project-compat-corpus/v1"
+CAPTURE_SCHEMA = "franken-node/project-compat-capture/v1"
 REPORT_SCHEMA = "franken-node/project-compat-report/v1"
+MATRIX_REPORT_SCHEMA = "franken-node/project-compat-matrix-report/v1"
+POLICIES = ("balanced", "strict", "legacy-risky")
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_PROJECT_BYTES = 1024 * 1024
 MAX_FILES = 256
@@ -169,12 +180,87 @@ def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def load_corpus(path: Path) -> dict[str, Any]:
+def read_manifest(path: Path) -> Any:
     with path.open("rb") as source:
         data = source.read(MAX_MANIFEST_BYTES + 1)
     if len(data) > MAX_MANIFEST_BYTES:
         raise ValueError("corpus manifest exceeds size limit")
-    return validate_corpus(json.loads(data, object_pairs_hook=unique_pairs))
+    return json.loads(data, object_pairs_hook=unique_pairs)
+
+
+def load_corpus(path: Path) -> dict[str, Any]:
+    return validate_corpus(read_manifest(path))
+
+
+def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
+    """Freeze selected on-disk UTF-8 inputs into a replayable ordinary project corpus."""
+    contract = read_manifest(contract_path)
+    _keys(contract, {"schema_version", "id", "category", "entry", "sources", "expected"},
+          {"args", "stdin", "description"}, "capture contract")
+    if contract.pop("schema_version") != CAPTURE_SCHEMA:
+        raise ValueError(f"capture schema_version must be {CAPTURE_SCHEMA}")
+    sources = contract.pop("sources")
+    if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_FILES:
+        raise ValueError(f"sources needs 1..{MAX_FILES} project-relative file or directory names")
+    paths = [PurePosixPath(relative_path(value)) for value in sources]
+    selected = set(paths)
+    if len(paths) != len(selected) or any(selected.intersection(path.parents) for path in paths):
+        raise ValueError("capture sources overlap")
+    files: dict[str, str] = {}
+    remaining = MAX_PROJECT_BYTES
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def capture(parent: int, path: PurePosixPath) -> None:
+        nonlocal remaining
+        name = relative_path(str(path))
+        before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISDIR(before.st_mode):
+            fd = os.open(path.name, dir_flags, dir_fd=parent)
+            try:
+                if identity(os.fstat(fd)) != identity(before):
+                    raise ValueError(f"project directory changed during capture: {name}")
+                with os.scandir(fd) as entries:
+                    file_count = len(files)
+                    for entry in entries:
+                        capture(fd, path / entry.name)
+                    if len(files) == file_count:
+                        raise ValueError(f"empty directory cannot be staged: {name}")
+            finally:
+                os.close(fd)
+        elif stat.S_ISREG(before.st_mode):
+            if len(files) >= MAX_FILES or before.st_size > remaining:
+                raise ValueError("captured project exceeds the file count or byte limit")
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as source:
+                if identity(os.fstat(fd)) != identity(before):
+                    raise ValueError(f"project file changed during capture: {name}")
+                data = source.read(before.st_size + 1)
+                if len(data) != before.st_size or identity(os.fstat(fd)) != identity(before):
+                    raise ValueError(f"project file changed during capture: {name}")
+            try:
+                files[name] = data.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError(f"project file is not UTF-8: {name}") from error
+            remaining -= len(data)
+        else:
+            raise ValueError(f"capture requires regular files and directories: {name}")
+        if identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != identity(before):
+            raise ValueError(f"project input changed during capture: {name}")
+
+    with ExitStack() as root_stack:
+        root = os.open(directory, dir_flags)
+        root_stack.callback(os.close, root)
+        for path in paths:
+            with ExitStack() as parents:
+                parent = root
+                for part in path.parts[:-1]:
+                    parent = os.open(part, dir_flags, dir_fd=parent)
+                    parents.callback(os.close, parent)
+                capture(parent, path)
+    return validate_corpus({"schema_version": SCHEMA, "cases": [{**contract, "files": files}]})
 
 
 def executable(name: str) -> Path:
@@ -217,7 +303,7 @@ def load_reference_baseline(path: Path, bun: bool) -> dict[str, Any]:
     if len(data) > MAX_MANIFEST_BYTES:
         raise ValueError("baseline report exceeds size limit")
     report = json.loads(data, object_pairs_hook=unique_pairs)
-    if not isinstance(report, dict) or report.get("schema_version") != REPORT_SCHEMA:
+    if not isinstance(report, dict) or report.get("schema_version") not in (REPORT_SCHEMA, MATRIX_REPORT_SCHEMA):
         raise ValueError("baseline must be a project compatibility report")
     oracle = "node-bun-native" if bun else "node-native"
     if report.get("oracle") != oracle:
@@ -262,6 +348,34 @@ def runtime_version(binary: Path, directory: Path, limits: dict[str, Any]) -> di
                        and receipt["stdin_delivery_complete"]
                        and bool(result["stdout"].strip() or result["stderr"].strip()))
     return result
+
+
+def probe_source_revision(binary: Path, directory: Path, expected: dict[str, str],
+                          limits: dict[str, Any]) -> dict[str, Any]:
+    """Compare the candidate's compiled revisions in an empty working directory."""
+    directory.mkdir()
+    receipt = supervise([str(binary), "ops", "health-check", "--json"], directory / "execution",
+                        cwd=directory, wall_time_ms=min(limits["wall_time_ms"], 5000),
+                        max_output_bytes=min(limits["max_output_bytes"], 16384),
+                        cancellation=limits["cancellation"])
+    probe = observation(receipt)
+    probe["expected"] = expected
+    probe["matched"] = False
+    if (probe["outcome"] != "completed" or probe["exit_code"] != 0
+            or not probe["output_complete"] or not probe["stdin_delivery_complete"]):
+        return probe
+    try:
+        health = json.loads(Path(receipt["stdout_path"]).read_text(encoding="utf-8"),
+                            object_pairs_hook=unique_pairs)
+    except (ValueError, RecursionError):
+        return probe
+    if (isinstance(health, dict) and health.get("command") == "ops.health-check"
+            and health.get("schema_version") == "franken-node/ops-health-check-cli/v1"):
+        probe["observed"] = health.get("source_revision")
+        probe["git_sha"] = health.get("git_sha")
+        probe["matched"] = (probe["observed"] == expected
+                            and probe["git_sha"] == expected["franken_node_commit"])
+    return probe
 
 
 def stage(case: dict[str, Any], workspace: Path) -> None:
@@ -390,85 +504,93 @@ def reject_runtime_overrides() -> None:
         raise ValueError("unset ambient runtime overrides before comparison: " + ", ".join(present))
 
 
+def observe_project(case: dict[str, Any], command: list[str], directory: Path,
+                    limits: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
+    workspace = directory / "project"
+    stdin = case.get("stdin")
+    receipt = supervise(command, directory / "execution", cwd=workspace, env=env,
+                        stdin_data=stdin.encode("utf-8") if stdin is not None else None, **limits)
+    observed = observation(receipt)
+    observed["differences"] = differences(receipt, case["expected"])
+    observed["files"] = {}
+    for name, expected in case["expected"].get("files", {}).items():
+        file = inspect_output_file(workspace, name, expected)
+        observed["files"][name] = file
+        if not file["matches"]:
+            observed["differences"].append("file:" + name)
+    return observed
+
+
+def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
+                      policy: str, limits: dict[str, Any], reference_verdict: str) -> dict[str, Any]:
+    candidate = directory / "candidate"
+    workspace = candidate / "project"
+    stage(case, workspace)
+    state_home = (candidate / "state").resolve()
+    state_home.mkdir(mode=0o700)
+    env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
+    setup = supervise([str(binary), "init", "--profile", policy, "--out-dir", "."],
+                      directory / "setup", cwd=workspace, env=env, **limits)
+    result = {"verdict": "ERROR", "setup": observation(setup)}
+    if setup["outcome"] != "completed":
+        result["detail"] = "candidate initialization failed"
+        return result
+    for name, text in case["files"].items():
+        target = workspace / name
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != text.encode("utf-8"):
+            result["detail"] = f"candidate initialization changed fixture input: {name}"
+            return result
+    command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
+    if case.get("args"):
+        command.extend(["--", *case["args"]])
+    result["candidate"] = observe_project(case, command, candidate, limits, env)
+    result["verdict"] = reference_verdict
+    if reference_verdict == "PASS" and result["candidate"]["differences"]:
+        result["verdict"] = "FAIL"
+    return result
+
+
 def run_case(case: dict[str, Any], binary: Path, node: Path, bun: Path | None,
              directory: Path, policy: str, limits: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
-                              "case_sha256": digest(encoded(case)), "verdict": "ERROR"}
+                              "case_sha256": digest(encoded(case))}
     directory.mkdir()
     (directory / "case.json").write_bytes(encoded(case))
-    runtimes = ("reference", "bun", "candidate") if bun is not None else ("reference", "candidate")
-    # Independent workspaces prevent either reference from seeding another role.
-    # None of the processes executes from the source checkout.
-    for runtime in runtimes:
-        stage(case, directory / runtime / "project")
     entry = "." if case["entry"] == "." else "./" + case["entry"]
-    args = case.get("args", [])
-    commands = {
-        "reference": [str(node), entry, *args],
-        "candidate": [str(binary), "run", entry, "--policy", policy,
-                      "--runtime", "franken-engine", "--console-only",
-                      *(["--", *args] if args else [])],
-    }
-    if bun is not None:
-        commands["bun"] = [str(bun), entry, *args]
-    stdin = case.get("stdin")
-    candidate_env: dict[str, str] | None = None
-    for runtime in runtimes:
-        if runtime == "candidate":
-            # Isolate protected native-session evidence outside the guest
-            # project root so repeated multi-file corpus sweeps do not exhaust
-            # the operator's global `~/.local/state/franken-node` store.
-            state_home = (directory / "candidate" / "state").resolve()
-            state_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-            candidate_env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
-            # Retain independent reference observations even when candidate
-            # initialization fails. Setup failure remains an ERROR, never a
-            # successful comparison or a substitute native execution.
-            native_cwd = directory / "candidate" / "project"
-            setup = supervise([str(binary), "init", "--profile", policy, "--out-dir", "."],
-                              directory / "setup", cwd=native_cwd, env=candidate_env, **limits)
-            result["setup"] = observation(setup)
-            if setup["outcome"] != "completed":
-                result["detail"] = "candidate initialization failed"
-                return result
-            # init must not silently replace captured inputs (for example a
-            # fixture that conflicts with generated project configuration).
-            for name, text in case["files"].items():
-                target = native_cwd / name
-                if (target.is_symlink() or not target.is_file()
-                        or target.read_bytes() != text.encode("utf-8")):
-                    result["detail"] = f"candidate initialization changed fixture input: {name}"
-                    return result
-        command = commands[runtime]
-        receipt = supervise(command, directory / runtime / "execution",
-                            cwd=directory / runtime / "project",
-                            stdin_data=stdin.encode("utf-8") if stdin is not None else None,
-                            env=candidate_env if runtime == "candidate" else None,
-                            **limits)
-        result[runtime] = observation(receipt)
-        result[runtime]["differences"] = differences(receipt, case["expected"])
-        result[runtime]["files"] = {}
-        for name, expected in case["expected"].get("files", {}).items():
-            observed = inspect_output_file(directory / runtime / "project", name, expected)
-            result[runtime]["files"][name] = observed
-            if not observed["matches"]:
-                result[runtime]["differences"].append("file:" + name)
+    reference_verdict = "PASS"
+    for role, executable in (("reference", node), ("bun", bun)):
+        if executable is None:
+            continue
+        stage(case, directory / role / "project")
+        command = [str(executable), entry, *case.get("args", [])]
+        result[role] = observe_project(case, command, directory / role, limits)
+        if result[role]["differences"]:
+            reference_verdict = "REFERENCE_FAILED"
     if bun is not None:
         result["reference_disagreements"] = reference_disagreements(result["reference"], result["bun"])
         if result["reference_disagreements"]:
-            result["verdict"] = "INCONCLUSIVE"
-        elif result["reference"]["differences"] or result["bun"]["differences"]:
-            result["verdict"] = "REFERENCE_FAILED"
-        elif result["candidate"]["differences"]:
-            result["verdict"] = "FAIL"
-        else:
-            result["verdict"] = "PASS"
-    elif result["reference"]["differences"]:
-        result["verdict"] = "REFERENCE_FAILED"
-    elif result["candidate"]["differences"]:
-        result["verdict"] = "FAIL"
+            reference_verdict = "INCONCLUSIVE"
+
+    # Retain the original single-policy report and artifact layout. A matrix
+    # stores common observations once and isolates every native setup and run.
+    if policy != "all":
+        result.update(observe_candidate(case, binary, entry, directory, policy, limits, reference_verdict))
     else:
-        result["verdict"] = "PASS"
+        profiles = result["profiles"] = {}
+        for profile in POLICIES:
+            if limits["cancellation"].signum is not None:
+                break
+            try:
+                profiles[profile] = observe_candidate(
+                    case, binary, entry, directory / profile, profile, limits, reference_verdict)
+            except (OSError, ValueError) as error:
+                profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
+        if limits["cancellation"].signum is not None:
+            result["verdict"] = "CANCELLED"
+        else:
+            verdicts = {row["verdict"] for row in profiles.values()}
+            result["verdict"] = next(value for value in ("ERROR", "REFERENCE_FAILED", "FAIL", "INCONCLUSIVE", "PASS")
+                                     if value in verdicts)
     return result
 
 
@@ -477,10 +599,19 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                expected_corpus_sha256: str | None = None,
+               expected_source: Sequence[str] | None = None,
                baseline_report: Path | None = None,
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    revision = None
+    if expected_source is not None:
+        if (len(expected_source) != 2
+                or any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in expected_source)):
+            raise ValueError("--expect-source requires full lowercase product and engine Git SHAs")
+        revision = {"schema_version": "franken-node/source-revision/v1",
+                    "franken_node_commit": expected_source[0],
+                    "franken_engine_commit": expected_source[1]}
     corpus_sha256 = digest(encoded(corpus))
     if expected_corpus_sha256 is not None and not hmac.compare_digest(
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
@@ -488,7 +619,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     unknown = set(selected) - {case["id"] for case in corpus["cases"]}
     if unknown:
         raise ValueError(f"unknown case ids: {sorted(unknown)}")
-    if policy not in ("strict", "balanced", "legacy-risky"):
+    if policy not in (*POLICIES, "all"):
         raise ValueError("invalid policy")
     positive_ms(str(wall_time_ms))
     positive_bytes(str(max_output_bytes))
@@ -511,7 +642,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     (artifacts / "corpus.json").write_bytes(encoded(corpus))
     cases = [case for case in corpus["cases"] if not selected or case["id"] in selected]
     report: dict[str, Any] = {
-        "schema_version": REPORT_SCHEMA, "verdict": "RUNNING", "policy": policy,
+        "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
+        "verdict": "RUNNING", "policy": policy,
         "oracle": "node-bun-native" if bun is not None else "node-native",
         "corpus_sha256": corpus_sha256, "corpus_case_count": len(corpus["cases"]),
         "selected_case_count": len(cases), "candidate": native_identity,
@@ -530,6 +662,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     }
     if bun_identity is not None:
         report["bun_reference"] = bun_identity
+    if policy == "all":
+        report["policies"] = list(POLICIES)
+        report["headline_policy"] = "balanced"
     cancellation = cancellation or Cancellation()
     limits = {"wall_time_ms": wall_time_ms, "max_output_bytes": max_output_bytes,
               "cancellation": cancellation}
@@ -549,6 +684,17 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         if not version["valid"]:
             report["provenance_errors"].append(f"{role} version probe failed")
         publish_report(report_path, report)
+    if revision is not None and cancellation.signum is None:
+        report["candidate_source_binding"] = "unverified"
+        try:
+            probe = probe_source_revision(binary, artifacts / ".candidate-source", revision, limits)
+            report["source_probe"] = probe
+            if probe["matched"]:
+                report["candidate_source_binding"] = "matched_embedded_revisions"
+            else:
+                report["provenance_errors"].append("candidate did not report the expected source pair")
+        except (OSError, ValueError) as error:
+            report["provenance_errors"].append(f"candidate source probe failed: {error}")
     if baseline is not None:
         drift = []
         for role, previous in baseline["references"].items():
@@ -580,18 +726,6 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         report["results"].append(result)
         publish_report(report_path, report)
-    report["categories"] = {}
-    for row in report["results"]:
-        counts = report["categories"].setdefault(
-            row["category"], {"total": 0, "passed": 0, "inconclusive": 0})
-        counts["total"] += 1
-        counts["passed"] += row["verdict"] == "PASS"
-        counts["inconclusive"] += row["verdict"] == "INCONCLUSIVE"
-    report["passing_cases"] = sum(row["verdict"] == "PASS" for row in report["results"])
-    report["inconclusive_cases"] = sum(
-        row["verdict"] == "INCONCLUSIVE" for row in report["results"])
-    report["failing_cases"] = sum(
-        row["verdict"] in ("FAIL", "REFERENCE_FAILED", "ERROR") for row in report["results"])
     for role, identity in identities.items():
         try:
             if fingerprint(Path(identity["path"])) != identity:
@@ -599,13 +733,35 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         except OSError as error:
             report["provenance_errors"].append(f"{role} binary unavailable after campaign: {error}")
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
-    # Definite measured failures outrank uncertainty. Otherwise one unrelated
-    # reference disagreement could hide a known native or oracle failure.
-    report["verdict"] = (
-        "CANCELLED" if cancellation.signum is not None else
-        "FAIL" if report["failing_cases"] or report["provenance_errors"] else
-        "INCONCLUSIVE" if report["inconclusive_cases"] else
-        "PASS" if report["passing_cases"] == len(cases) else "FAIL")
+
+    def summarize(profile: str | None = None) -> dict[str, Any]:
+        categories: dict[str, dict[str, int]] = {}
+        passed = failed = inconclusive = 0
+        for row in report["results"]:
+            # A shared reference/staging error applies to every profile. A
+            # missing profile within an interrupted case has no observation.
+            verdict = row["verdict"]
+            if profile is not None and "profiles" in row:
+                if profile not in row["profiles"]:
+                    continue
+                verdict = row["profiles"][profile]["verdict"]
+            counts = categories.setdefault(row["category"], {"total": 0, "passed": 0, "inconclusive": 0})
+            counts["total"] += 1
+            counts["passed"] += verdict == "PASS"
+            counts["inconclusive"] += verdict == "INCONCLUSIVE"
+            passed += verdict == "PASS"
+            failed += verdict in ("FAIL", "REFERENCE_FAILED", "ERROR")
+            inconclusive += verdict == "INCONCLUSIVE"
+        verdict = ("CANCELLED" if cancellation.signum is not None else
+                   "FAIL" if failed or report["provenance_errors"] else
+                   "INCONCLUSIVE" if inconclusive else
+                   "PASS" if passed == len(cases) else "FAIL")
+        return {"verdict": verdict, "passing_cases": passed, "failing_cases": failed,
+                "inconclusive_cases": inconclusive, "categories": categories}
+
+    report.update(summarize())
+    if policy == "all":
+        report["policy_summaries"] = {profile: summarize(profile) for profile in POLICIES}
     publish_report(report_path, report)
     return report
 
@@ -615,32 +771,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--corpus", type=Path, help="one project manifest (the default corpus when omitted)")
     inputs.add_argument("--corpus-dir", type=Path, help="all JSON project manifests in this directory")
+    inputs.add_argument("--project-dir", type=Path, help="capture selected inputs from this project on disk")
+    parser.add_argument("--project-contract", type=Path, help="capture contract with sources, entry and expected observations")
     parser.add_argument("--bin", default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", default="node")
     parser.add_argument("--bun", help="optional second reference; disagreements make the case inconclusive")
     parser.add_argument("--expect-corpus-sha256", help="require this digest when rerunning a retained corpus")
+    parser.add_argument("--expect-source", nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
+                        help="require these full embedded commits before executing any project")
     parser.add_argument("--baseline-report", type=Path, help="require unchanged reference hashes and versions")
     parser.add_argument("--reference-change", help="explicit reason for accepting reference drift from the baseline")
     parser.add_argument("--artifacts-dir", required=True, type=Path)
-    parser.add_argument("--policy", default="balanced", choices=["strict", "balanced", "legacy-risky"])
+    parser.add_argument("--policy", default="balanced", choices=[*POLICIES, "all"],
+                        help="one native policy, or all three with shared Node/Bun references")
     parser.add_argument("--case", action="append", default=[], dest="selected")
     parser.add_argument("--wall-time-ms", type=positive_ms, default=10000)
     parser.add_argument("--max-output-bytes", type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)
     try:
-        corpus_value = (load_corpus_directory(args.corpus_dir) if args.corpus_dir is not None
-                        else load_corpus(args.corpus or DEFAULT_CORPUS))
+        if (args.project_dir is None) != (args.project_contract is None):
+            raise ValueError("--project-dir and --project-contract must be supplied together")
+        if args.project_dir is not None:
+            corpus_value = capture_project(args.project_dir, args.project_contract)
+        elif args.corpus_dir is not None:
+            corpus_value = load_corpus_directory(args.corpus_dir)
+        else:
+            corpus_value = load_corpus(args.corpus or DEFAULT_CORPUS)
         with cancellation_signals() as cancellation:
             report = run_corpus(
                 corpus_value, executable(args.bin), executable(args.node), args.artifacts_dir,
                 bun=executable(args.bun) if args.bun else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
-                expected_corpus_sha256=args.expect_corpus_sha256,
+                expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)
     except (OSError, ValueError) as error:
-        print(json.dumps({"schema_version": REPORT_SCHEMA, "verdict": "ERROR", "detail": str(error)}))
+        schema = MATRIX_REPORT_SCHEMA if args.policy == "all" else REPORT_SCHEMA
+        print(json.dumps({"schema_version": schema, "verdict": "ERROR", "detail": str(error)}))
         return 2
     print(json.dumps(report, sort_keys=True))
     return 0 if report["verdict"] == "PASS" else 1

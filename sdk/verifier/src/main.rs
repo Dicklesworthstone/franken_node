@@ -23,12 +23,12 @@ use frankenengine_verifier_sdk::fleet_quiescence::{
 use frankenengine_verifier_sdk::incident_bundle::{
     CapturedNativeTerminalState, IncidentBundleError, MAX_INCIDENT_BUNDLE_BYTES,
     VerifiedIncidentBundle, VerifiedRunOrigin, VerifiedRuntimeOrigin, decode_evidence_json,
-    verify_incident_bundle, verify_incident_bundle_with_graph_report,
-    verify_incident_bundle_with_run_key, verify_incident_bundle_with_runtime_keys,
+    inspect_incident_bundle,
 };
 use frankenengine_verifier_sdk::native_session::{
     MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_NATIVE_SESSION_FORENSICS_V3_BYTES,
     NativeSessionExpectedIdentity, NativeSessionForensicError, verify_native_session_cold_archive,
+    verify_native_session_cold_archive_with_expected_admission,
     verify_native_session_cold_archive_with_expected_root, verify_native_session_forensics,
     verify_native_session_forensics_with_expected_identity,
     verify_native_session_forensics_with_graph_report,
@@ -65,7 +65,7 @@ const COUNTERFACTUAL_PROMOTION_INPUT_SCHEMA: &str =
 const LTV_INPUT_SCHEMA: &str = "franken-verifier/ltv-evidence-input/v1";
 const LTV_WITNESS_ANCHOR_DOMAIN: &[u8] = b"franken-verifier/ltv-witness-anchor/v1:";
 const MAX_LTV_WITNESS_ANCHOR_BYTES: usize = 64 * 1024;
-const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--graph-report FILE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
+const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
 
 #[derive(Debug)]
 struct PublisherTrustRequest {
@@ -88,6 +88,7 @@ struct Request {
     expected_native_identity: Option<NativeSessionExpectedIdentity>,
     expected_archive_root: Option<String>,
     graph_report: Option<GraphReportRequest>,
+    timeline_from: Option<std::num::NonZeroUsize>,
     session_policy: Option<SessionPolicyRequest>,
     fleet_policy: Option<FleetPolicyRequest>,
 }
@@ -329,6 +330,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
     let mut fleet_policy_path = None;
     let mut session_policy_path = None;
     let mut graph_report_path = None;
+    let mut timeline_from = None;
     let (mut coordinator_id, mut coordinator_key) = (None, None);
     let (options, remainder) = args[1..].as_chunks::<2>();
     for option in options {
@@ -353,6 +355,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
             "--trusted-fleet-policy" => &mut fleet_policy_path,
             "--trusted-session-policy" => &mut session_policy_path,
             "--graph-report" => &mut graph_report_path,
+            "--timeline-from" => &mut timeline_from,
             "--trusted-coordinator-id" => &mut coordinator_id,
             "--trusted-coordinator-key-hex" => &mut coordinator_key,
             _ => return Err(usage()),
@@ -385,6 +388,12 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
     ) {
         return Err(failure("UNSUPPORTED_FORMAT", "unsupported evidence format"));
     }
+    let timeline_from = timeline_from.map(|text| {
+        if format != "incident-bundle" || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(usage());
+        }
+        text.parse::<std::num::NonZeroUsize>().map_err(|_| usage())
+    }).transpose()?;
     if graph_report_path.is_some()
         && !matches!(
             format.as_str(),
@@ -654,7 +663,9 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         .transpose()?;
     let expected_native_identity = match (expected_native_nonce, expected_admission) {
         (None, None) => None,
-        (Some(session_nonce), Some(admission_sha256)) if format == "native-session-forensics" => {
+        (Some(session_nonce), Some(admission_sha256))
+            if matches!(format.as_str(), "native-session-forensics" | "native-session-cold-archive") =>
+        {
             let expected = NativeSessionExpectedIdentity {
                 session_nonce,
                 admission_sha256,
@@ -665,7 +676,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         _ => {
             return Err(failure(
                 "EXPECTED_NATIVE_IDENTITY_INVALID",
-                "native-session identity pins require both a session nonce and admission SHA-256 and apply only to native-session-forensics",
+                "admission pins require both a session nonce and admission SHA-256 for native-session-forensics or native-session-cold-archive",
             ));
         }
     };
@@ -697,6 +708,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         expected_native_identity,
         expected_archive_root,
         graph_report,
+        timeline_from,
         session_policy,
         fleet_policy,
     })
@@ -712,6 +724,7 @@ fn incident_failure(error: &IncidentBundleError) -> Failure {
         IncidentBundleError::SignatureInvalid => "SIGNATURE_INVALID",
         IncidentBundleError::IntegrityMismatch { .. } => "INTEGRITY_MISMATCH",
         IncidentBundleError::DecisionSequenceMismatch { .. } => "DECISION_SEQUENCE_MISMATCH",
+        IncidentBundleError::TimelineSequenceOutOfRange => "TIMELINE_SEQUENCE_OUT_OF_RANGE",
         IncidentBundleError::SourceGraphMissing => "GRAPH_REPORT_MISSING",
         IncidentBundleError::SourceGraphInvalid => "GRAPH_REPORT_INVALID",
         IncidentBundleError::RunOriginMissing => "RUN_ORIGIN_MISSING",
@@ -1035,11 +1048,17 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
             Ok(json!({"scope": "authenticated_verification_session", "facts": facts}))
         }
         "native-session-cold-archive" => {
-            let verified = match request.expected_archive_root.as_deref() {
-                Some(root) => {
+            let verified = match (
+                &request.expected_native_identity,
+                request.expected_archive_root.as_deref(),
+            ) {
+                (Some(expected), root) => verify_native_session_cold_archive_with_expected_admission(
+                    bytes, trusted_key, expected, root,
+                ),
+                (None, Some(root)) => {
                     verify_native_session_cold_archive_with_expected_root(bytes, trusted_key, root)
                 }
-                None => verify_native_session_cold_archive(bytes, trusted_key),
+                (None, None) => verify_native_session_cold_archive(bytes, trusted_key),
             }
             .map_err(|error| {
                 failure(
@@ -1179,58 +1198,18 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
             )
         }
         "incident-bundle" => {
-            if let Some(report) = &request.graph_report {
-                let verified = verify_incident_bundle_with_graph_report(
-                    bytes,
-                    trusted_key,
-                    request.run_anchor.as_ref(),
-                    request.runtime_anchor.as_ref(),
-                    &report.bytes,
-                )
-                .map_err(|error| incident_failure(&error))?;
-                let mut response = incident_verification_response(
-                    verified.bundle,
-                    verified.run_origin,
-                    verified.runtime_origin,
-                );
-                response["facts"]["graph_report"] = json!(verified.graph_report);
-                return Ok(response);
+            let verified = inspect_incident_bundle(
+                bytes, trusted_key, request.run_anchor.as_ref(), request.runtime_anchor.as_ref(),
+                request.graph_report.as_ref().map(|report| report.bytes.as_slice()), request.timeline_from,
+            ).map_err(|error| incident_failure(&error))?;
+            let mut response = incident_verification_response(verified.bundle, verified.run_origin, verified.runtime_origin);
+            if let Some(report) = verified.graph_report {
+                response["facts"]["graph_report"] = json!(report);
             }
-            let (verified, run_origin, runtime_origin) =
-                match (&request.run_anchor, &request.runtime_anchor) {
-                    (Some(run_anchor), Some(runtime_anchor)) => {
-                        let verified = verify_incident_bundle_with_runtime_keys(
-                            bytes,
-                            trusted_key,
-                            run_anchor,
-                            runtime_anchor,
-                        )
-                        .map_err(|error| incident_failure(&error))?;
-                        (
-                            verified.bundle,
-                            Some(verified.run_origin),
-                            Some(verified.runtime_origin),
-                        )
-                    }
-                    (Some(run_anchor), None) => {
-                        let verified =
-                            verify_incident_bundle_with_run_key(bytes, trusted_key, run_anchor)
-                                .map_err(|error| incident_failure(&error))?;
-                        (verified.bundle, Some(verified.run_origin), None)
-                    }
-                    (None, None) => (
-                        verify_incident_bundle(bytes, trusted_key)
-                            .map_err(|error| incident_failure(&error))?,
-                        None,
-                        None,
-                    ),
-                    (None, Some(_)) => return Err(failure("USAGE", USAGE)),
-                };
-            Ok(incident_verification_response(
-                verified,
-                run_origin,
-                runtime_origin,
-            ))
+            if let Some(page) = verified.timeline_page {
+                response["facts"]["timeline_page"] = json!(page);
+            }
+            Ok(response)
         }
         "capsule" => {
             let value = decode_evidence_json(bytes).map_err(|error| incident_failure(&error))?;
@@ -1676,6 +1655,33 @@ mod tests {
     }
 
     #[test]
+    fn timeline_cli_preserves_requested_run_authority_and_omits_private_payloads() {
+        let bundle = include_bytes!("../tests/fixtures/run_origin_protocol/producer-run.fnbundle");
+        let exporter = include_str!("../tests/fixtures/run_origin_protocol/bundle-authority.pub").trim();
+        let authority = include_str!("../tests/fixtures/run_origin_protocol/run-authority.pub").trim();
+        let mut request = args("incident-bundle", exporter);
+        assert!(run(&request, &mut &bundle[..]).unwrap()["facts"].get("timeline_page").is_none());
+        request.extend(["--timeline-from".into(), "1".into(), "--trusted-run-key-hex".into(), authority.into()]);
+        let result = run(&request, &mut &bundle[..]).unwrap();
+        assert_eq!(result["scope"], "authenticated_run_incident");
+        let row = &result["facts"]["timeline_page"]["events"][0];
+        assert_eq!(row["effect"]["effect_kind"], "fs_read");
+        assert_eq!(row["effect"]["outcome"], "allowed");
+        assert_eq!(row["sequence_number"], 1);
+        assert!(row.get("payload").is_none());
+        *request.last_mut().unwrap() = exporter.into();
+        assert_eq!(run(&request, &mut &bundle[..]).unwrap_err().code, "RUN_ORIGIN_SIGNATURE_INVALID");
+        for (format, cursor) in [("incident-bundle", "0"), ("incident-bundle", "+1"), ("signed-session", "1")] {
+            let mut options = args(format, ANCHOR);
+            options.extend(["--timeline-from".into(), cursor.into()]);
+            assert_eq!(arguments(&options).unwrap_err().code, "USAGE");
+        }
+        let mut outside = args("incident-bundle", exporter);
+        outside.extend(["--timeline-from".into(), "2".into()]);
+        assert_eq!(run(&outside, &mut &bundle[..]).unwrap_err().code, "TIMELINE_SEQUENCE_OUT_OF_RANGE");
+    }
+
+    #[test]
     fn cold_archive_cli_authenticates_the_requested_population_without_promoting_scope() {
         let fixtures: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/native_session_cold_archives.json"
@@ -1729,6 +1735,74 @@ mod tests {
             .unwrap_err()
             .code,
             "ARCHIVE_SESSION_INVALID"
+        );
+    }
+
+    #[test]
+    fn cold_archive_matches_original_admission_only_after_verifying_the_whole_population() {
+        let fixtures: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/native_session_cold_archives.json"
+        ))
+        .unwrap();
+        let case = fixtures["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "triple")
+            .unwrap();
+        let mut archive = case["archive"].clone();
+        // Hash of the fixture signer's canonical admission and receipt-domain framing.
+        let nonce = "018f03f2-7938-70d5-8b64-19b7f2a5b6c1";
+        let hash = "9772af055bcbe454630e32be9f863d2103eed38c9dc72a9ed3e36ca96fa85bb3";
+        let bytes = serde_json::to_vec(&archive).unwrap();
+        let mut arguments = args("native-session-cold-archive", ANCHOR);
+        assert!(
+            run(&arguments, &mut bytes.as_slice()).unwrap()["facts"]
+                .get("matched_session")
+                .is_none()
+        );
+        arguments.extend([
+            "--expected-session-nonce".into(),
+            nonce.into(),
+            "--expected-admission-sha256".into(),
+            hash.into(),
+        ]);
+        let facts = run(&arguments, &mut bytes.as_slice()).unwrap();
+        assert_eq!(
+            facts["facts"]["matched_session"],
+            json!({
+                "session_nonce": nonce, "admission_sha256": hash,
+                "leaf_sha256": case["expected"]["entries"][1]["leaf_sha256"],
+            })
+        );
+        for (flag, incorrect) in [
+            (
+                "--expected-session-nonce",
+                "018f03f2-7938-70d5-8b64-19b7f2a5b6c2".to_owned(),
+            ),
+            ("--expected-admission-sha256", "a".repeat(64)),
+        ] {
+            let mut changed = arguments.clone();
+            let index = changed
+                .iter()
+                .position(|argument| argument == flag)
+                .unwrap();
+            changed[index + 1] = incorrect;
+            assert_eq!(
+                run(&changed, &mut bytes.as_slice()).unwrap_err().code,
+                "EXPECTED_NATIVE_IDENTITY_MISMATCH"
+            );
+        }
+        arguments.extend([
+            "--expected-archive-root-sha256".into(),
+            archive["merkle_root_sha256"].as_str().unwrap().into(),
+        ]);
+        assert!(run(&arguments, &mut bytes.as_slice()).is_ok());
+        archive["entries"][2]["leaf_sha256"] = json!("a".repeat(64));
+        let tampered = serde_json::to_vec(&archive).unwrap();
+        assert_eq!(
+            run(&arguments, &mut tampered.as_slice()).unwrap_err().code,
+            "ARCHIVE_LEAF_MISMATCH"
         );
     }
 
@@ -1849,6 +1923,7 @@ mod tests {
             expected_native_identity: None,
             expected_archive_root: None,
             graph_report: None,
+            timeline_from: None,
             session_policy: None,
             fleet_policy: Some(FleetPolicyRequest {
                 policy: parse_fleet_quiescence_policy(&policy_bytes).unwrap(),

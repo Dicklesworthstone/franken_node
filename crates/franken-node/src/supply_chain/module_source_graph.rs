@@ -1968,8 +1968,9 @@ impl<'source> ConstStringBindings<'source> {
                     let mut inference_budget = FiniteStringBudget::default();
                     for (spelling, value, available_after, scope_end, declaration) in candidates {
                         if non_reads.get(spelling) == Some(&Some(declaration))
-                            && let Some(alternatives) =
-                                finite_strings(value, source, &bindings, &mut inference_budget, 0)
+                            && let Some(alternatives) = finite_strings(
+                                value, source, &bindings, &mut inference_budget, 0, None,
+                            )
                         {
                             bindings.values.insert(
                                 spelling,
@@ -2551,7 +2552,7 @@ fn scan(
                 && !erased
                 && !lookup_paths
                 && matches!(kind, LoadKind::Require | LoadKind::RequireResolve)
-                && let Some(request) = capture_dirname_request(argument, text, &strings)
+                && let Some(requests) = capture_dirname_requests(argument, text, &strings)
             {
                 let stable = match directory_origin_stable {
                     Some(stable) => stable,
@@ -2562,7 +2563,7 @@ fn scan(
                     }
                 };
                 if stable {
-                    specifiers = Some(vec![request]);
+                    specifiers = Some(requests);
                     dirname_request = true;
                 } else {
                     issue = Some(("MUTABLE_DIRNAME_REQUEST",
@@ -2795,22 +2796,23 @@ fn capture_search_options(
     Some(Some(roots))
 }
 
+fn module_directory_origin(node: Node<'_>, source: &str) -> bool {
+    let node = runtime_operand(node);
+    (node.kind() == "identifier" && node.utf8_text(source.as_bytes()) == Ok("__dirname"))
+        || (named_member(node, "dirname", source)
+            && node.child_by_field_name("object").is_some_and(|object| {
+                let object = runtime_operand(object);
+                object.kind() == "meta_property" && keyword(object, "import")
+            }))
+}
+
 fn search_root(
     node: Node<'_>,
     source: &str,
     strings: &ConstStringBindings<'_>,
 ) -> Option<SearchRoot> {
     let node = runtime_operand(node);
-    let directory_origin = |node: Node<'_>| {
-        let node = runtime_operand(node);
-        (node.kind() == "identifier" && node.utf8_text(source.as_bytes()) == Ok("__dirname"))
-            || (named_member(node, "dirname", source)
-                && node.child_by_field_name("object").is_some_and(|object| {
-                    let object = runtime_operand(object);
-                    object.kind() == "meta_property" && keyword(object, "import")
-                }))
-    };
-    if directory_origin(node) {
+    if module_directory_origin(node, source) {
         return Some(SearchRoot {
             importer_relative: true,
             text: String::new(),
@@ -2819,7 +2821,7 @@ fn search_root(
     if node.kind() == "binary_expression"
         && node.child_by_field_name("operator")
             .is_some_and(|operator| operator.utf8_text(source.as_bytes()) == Ok("+"))
-        && node.child_by_field_name("left").is_some_and(directory_origin)
+        && node.child_by_field_name("left").is_some_and(|left| module_directory_origin(left, source))
     {
         let values = request_literals(node.child_by_field_name("right")?, source, strings)?;
         let [suffix] = values.as_slice() else {
@@ -3160,14 +3162,7 @@ impl<'source> PathFunctionBindings<'source> {
         let mut arguments = arguments.named_children(&mut cursor)
             .filter(|argument| argument.kind() != "comment");
         let origin = runtime_operand(arguments.next()?);
-        let own_dirname = (origin.kind() == "identifier"
-            && origin.utf8_text(source.as_bytes()) == Ok("__dirname"))
-            || (named_member(origin, "dirname", source)
-                && origin.child_by_field_name("object").is_some_and(|object| {
-                    let object = runtime_operand(object);
-                    object.kind() == "meta_property" && keyword(object, "import")
-                }));
-        if !own_dirname { return None; }
+        if !module_directory_origin(origin, source) { return None; }
         let mut values = BTreeSet::from([".".to_owned()]);
         let mut copied = MAX_STRING_EXPRESSION_BYTES;
         for (index, argument) in arguments.enumerate() {
@@ -3204,28 +3199,57 @@ impl<'source> PathFunctionBindings<'source> {
 /// Keep the exact suffix spelling: a captured dirname request is not a grant
 /// for an equivalent ordinary relative string, nor for every absolute path to
 /// the selected module. Only bounded, immutable string suffixes are admitted.
-fn capture_dirname_request(
+fn capture_dirname_requests(
     node: Node<'_>,
     source: &str,
     strings: &ConstStringBindings<'_>,
-) -> Option<String> {
+) -> Option<Vec<String>> {
+    fn route(suffix: String) -> Option<String> {
+        (suffix.starts_with('/') && suffix.len() < super::MAX_PATH).then(|| format!(".{suffix}"))
+    }
     let node = runtime_operand(node);
-    if node.kind() != "binary_expression"
-        || !node.child_by_field_name("operator")
-            .is_some_and(|operator| operator.utf8_text(source.as_bytes()) == Ok("+"))
-        || !node.child_by_field_name("left").is_some_and(|left| {
-            let left = runtime_operand(left);
-            left.kind() == "identifier" && left.utf8_text(source.as_bytes()) == Ok("__dirname")
-        })
+    // Keep the exact-literal fast path and its suffix-only budget for the
+    // original two-operand form.
+    if node.kind() == "binary_expression"
+        && node.child_by_field_name("operator")?.kind() == "+"
+        && node.child_by_field_name("left").is_some_and(|left| module_directory_origin(left, source))
     {
-        return None;
+        return request_literals(node.child_by_field_name("right")?, source, strings)?
+            .into_iter()
+            .map(route)
+            .collect();
     }
-    let suffixes = request_literals(node.child_by_field_name("right")?, source, strings)?;
-    let [suffix] = suffixes.as_slice() else { return None; };
-    if !suffix.starts_with('/') || suffix.len() >= super::MAX_PATH {
-        return None;
+    // Prove that the unchanged dirname is the first string operand on every
+    // path. Only this exact AST node may stand for the relocatable prefix.
+    // A later dirname, tagged template or arbitrary computed prefix is opaque.
+    let mut first = node;
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        first = match first.kind() {
+            _ if module_directory_origin(first, source) => {
+                let mut budget = FiniteStringBudget::default();
+                return finite_strings(node, source, strings, &mut budget, 0, Some(first.id()))?
+                    .into_iter()
+                    .map(|units| route(String::from_utf16(&units).ok()?))
+                    .collect();
+            }
+            "binary_expression" if first.child_by_field_name("operator")?.kind() == "+" => {
+                runtime_operand(first.child_by_field_name("left")?)
+            }
+            "template_string" => {
+                let part = first.named_child(0)?;
+                if part.kind() != "template_substitution"
+                    || part.start_byte() != first.start_byte() + 1
+                {
+                    return None;
+                }
+                let mut cursor = part.walk();
+                let operand = part.named_children(&mut cursor).find(|child| child.kind() != "comment")?;
+                runtime_operand(operand)
+            }
+            _ => return None,
+        };
     }
-    Some(format!(".{suffix}"))
+    None
 }
 
 /// A dirname origin is trusted only if every binding/write is absent. Reject
@@ -3784,7 +3808,7 @@ fn request_literals(
         return Some(vec![value]);
     }
     let mut budget = FiniteStringBudget::default();
-    finite_strings(node, source, bindings, &mut budget, 0)?
+    finite_strings(node, source, bindings, &mut budget, 0, None)?
         .into_iter()
         .map(|units| {
             let value = String::from_utf16(&units).ok()?;
@@ -3842,18 +3866,26 @@ fn finite_strings(
     bindings: &ConstStringBindings<'_>,
     budget: &mut FiniteStringBudget,
     depth: usize,
+    dirname_prefix: Option<usize>,
 ) -> Option<StringAlternatives> {
     if depth > MAX_STRING_EXPRESSION_DEPTH {
         return None;
     }
     budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
+    if dirname_prefix == Some(node.id()) {
+        // The caller records a separate dirname route; enumerate only the
+        // suffix and never embed the producer's absolute directory.
+        return Some(BTreeSet::from([Vec::new()]));
+    }
     match node.kind() {
         "parenthesized_expression"
         | "as_expression"
         | "satisfies_expression"
         | "non_null_expression"
         | "type_assertion" => {
-            finite_strings(wrapper_operand(node)?, source, bindings, budget, depth + 1)
+            finite_strings(
+                wrapper_operand(node)?, source, bindings, budget, depth + 1, dirname_prefix,
+            )
         }
         "identifier" => {
             let value = bindings
@@ -3877,6 +3909,7 @@ fn finite_strings(
                 bindings,
                 budget,
                 depth + 1,
+                dirname_prefix,
             )?;
             let alternative = finite_strings(
                 node.child_by_field_name("alternative")?,
@@ -3884,6 +3917,7 @@ fn finite_strings(
                 bindings,
                 budget,
                 depth + 1,
+                dirname_prefix,
             )?;
             values.extend(alternative);
             (values.len() <= MAX_STRING_ALTERNATIVES).then_some(values)
@@ -3899,6 +3933,7 @@ fn finite_strings(
                 bindings,
                 budget,
                 depth + 1,
+                dirname_prefix,
             )?;
             let right = finite_strings(
                 node.child_by_field_name("right")?,
@@ -3906,6 +3941,7 @@ fn finite_strings(
                 bindings,
                 budget,
                 depth + 1,
+                dirname_prefix,
             )?;
             concatenate_strings(left, right, budget)
         }
@@ -3950,8 +3986,9 @@ fn finite_strings(
                                 return None;
                             }
                         }
-                        let choices =
-                            finite_strings(expression?, source, bindings, budget, depth + 1)?;
+                        let choices = finite_strings(
+                            expression?, source, bindings, budget, depth + 1, dirname_prefix,
+                        )?;
                         values = concatenate_strings(values, choices, budget)?;
                         start = part.end_byte();
                     }

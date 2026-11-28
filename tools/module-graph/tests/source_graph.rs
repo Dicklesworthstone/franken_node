@@ -565,7 +565,7 @@ fn extracted_metadata_resolvers_keep_unproved_binding_and_search_paths_incomplet
         ("app.mjs", "locate('./asset.cjs'); const locate=import.meta.resolve;"),
         ("app.mjs", "const next=locate; const locate=import.meta.resolve; next('./asset.cjs');"),
         ("app.cjs", "const lookup=load.resolve; const load=require; lookup('./asset.cjs');"),
-        ("app.cjs", "const lookup=require.resolve; lookup('./asset.cjs',{paths:['./elsewhere']});"),
+        ("app.cjs", "const lookup=require.resolve; lookup('./asset.cjs',{paths:[chooseRoot()]});"),
         ("app.mjs", "const {resolve:locate,url}=import.meta; locate('./asset.cjs');"),
     ] {
         put(root.path(), entry, source);
@@ -577,6 +577,38 @@ fn extracted_metadata_resolvers_keep_unproved_binding_and_search_paths_incomplet
             "{source}: {report}");
         assert_eq!(report["execution_performed"], false);
     }
+}
+
+#[test]
+fn extracted_resolver_pins_absence_under_a_literal_search_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let entry = "app.cjs";
+    put(&project, entry, "const lookup=require.resolve; lookup('./asset.cjs',{paths:['./elsewhere']});");
+    put(&project, "asset.cjs", "throw Error('must not fall back to the entry directory');");
+    let capsule = temp.path().join("lookup.fnsc");
+    let (code, missing) = export_capsule(&project, entry, &capsule, &[]);
+    assert_eq!(code, 1, "{missing}");
+    let graph = &missing["source_graph"];
+    assert_eq!(paths(&missing), [entry]);
+    assert_eq!(graph["diagnostics"], serde_json::json!([]));
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
+    let edge = &graph["edges"][0];
+    assert_eq!(edge["kind"], "require_resolve");
+    assert_eq!(edge["commonjs_search"], serde_json::json!({"kind":"paths","paths":["elsewhere"]}));
+    assert_eq!(edge["error"]["code"], "MODULE_NOT_FOUND");
+    assert!(edge["target"].is_null());
+
+    put(&project, "elsewhere/asset.cjs", "throw Error('metadata target must not execute');");
+    let (code, present) = run(&project, entry, &[]);
+    assert_eq!(code, 0, "{present}");
+    assert_eq!(paths(&present), [entry]);
+    assert_eq!(present["source_graph"]["edges"][0]["target"]["path"], "elsewhere/asset.cjs");
+    assert_ne!(present["input_hash"], missing["input_hash"]);
+    let (code, replayed) = replay_capsule(&capsule, missing["capsule_hash"].as_str().unwrap(), &project);
+    assert_eq!(code, 1, "{replayed}");
+    assert_eq!(replayed["source_graph"], *graph);
+    assert_eq!(replayed["replay_verified"], true);
 }
 
 #[test]

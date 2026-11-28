@@ -98,6 +98,8 @@ MAX_REPLAY_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_REPLAY_OBJECTS = 60_000
 TEST_EXTENSIONS = frozenset({"js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"})
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+DISCOVERY_LEGACY = "conventions-v1"
+DISCOVERY_CURRENT = "node-test-filenames-v2"
 DISCOVERY_EXCLUSIONS = frozenset({"node_modules", ".git", ".migrate-backup", ".franken-node"})
 EXECUTION_EXCLUSIONS = DISCOVERY_EXCLUSIONS | {".beads", ".franken-rewrite"}
 PRIVATE_RUNTIME_VARIABLES = (
@@ -164,13 +166,23 @@ def raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def _is_discovered_test(name: str) -> bool:
+def recorded_discovery(report: dict) -> str:
+    discovery = report.get("test_discovery")
+    if not isinstance(discovery, dict):
+        raise ValueError("invalid recorded test discovery")
+    return discovery.get("version", DISCOVERY_LEGACY)
+
+
+def _is_discovered_test(name: str, discovery_version: str) -> bool:
     path = Path(name)
     extension = path.suffix.removeprefix(".")
     return (not (set(path.parts) & DISCOVERY_EXCLUSIONS)
             and extension in TEST_EXTENSIONS
             and not path.name.endswith(DECLARATION_SUFFIXES)
             and (path.name.endswith((f".test.{extension}", f".spec.{extension}"))
+                 or (discovery_version == DISCOVERY_CURRENT and
+                     (path.stem == "test" or path.stem.startswith("test-")
+                      or path.stem.endswith(("-test", "_test"))))
                  or bool(set(path.parts[:-1]) & {"test", "__tests__"})))
 
 
@@ -433,8 +445,11 @@ def _output_expectations(raw: object, entries: dict[str, SnapshotEntry]) -> Outp
                               raw.get("exit_code"))
 
 
-def captured_test_inventory(capture: list[SnapshotEntry]) -> TestInventory:
+def captured_test_inventory(capture: list[SnapshotEntry], *,
+                            discovery_version: str = DISCOVERY_CURRENT) -> TestInventory:
     """Interpret only immutable captured bytes; never read live project files."""
+    if discovery_version not in (DISCOVERY_CURRENT, DISCOVERY_LEGACY):
+        raise ValueError("unsupported migration test discovery version")
     entries = {entry.path: entry for entry in capture}
     if len(entries) != len(capture):
         raise ValueError("duplicate captured project path")
@@ -444,7 +459,7 @@ def captured_test_inventory(capture: list[SnapshotEntry]) -> TestInventory:
     manifest = entries.get(MIGRATION_TEST_MANIFEST)
     if manifest is None:
         tests = {entry.path: ExecutionSettings() for entry in capture
-                 if (entry.data is not None or entry.link is not None) and _is_discovered_test(entry.path)}
+                 if (entry.data is not None or entry.link is not None) and _is_discovered_test(entry.path, discovery_version)}
         if len(tests) > MAX_TEST_FILES:
             raise ValueError(f"test discovery exceeds {MAX_TEST_FILES} files")
         return TestInventory(tests)
@@ -800,7 +815,9 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
     if (not isinstance(report, dict) or report.get("schema_version") != "migration-validation-v1"
             or not isinstance(report.get("inputs"), dict)):
         raise ValueError("invalid replay report")
-    inventories = {role: captured_test_inventory(entries) for role, entries in snapshots.items()}
+    discovery_version = recorded_discovery(report)
+    inventories = {role: captured_test_inventory(entries, discovery_version=discovery_version)
+                   for role, entries in snapshots.items()}
     snapshot_indices = {role: {entry.path: entry for entry in entries}
                         for role, entries in snapshots.items()}
     matched_test_execution(inventories["baseline"], inventories["migration"],
@@ -838,6 +855,8 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
                 or row.get("status") not in {"PASS", "FAIL", "ERROR"}
                 or row.get("band") not in {"core", "high-value", "edge"}):
             raise ValueError("duplicate or unselected replay test row")
+        if not isinstance(row.get("divergences"), list):
+            raise ValueError("invalid replay divergence inventory")
         expected_exit = inventories["baseline"][name].expectations.expected_exit_code
         if type(row.get("expected_exit_code", 0)) is not int or row.get("expected_exit_code", 0) != expected_exit:
             raise ValueError("replay exit expectation disagrees with captured manifest")
@@ -850,10 +869,14 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
             or any(summary[counter] != sum(row["status"] == status for row in rows)
                    for counter, status in (("passed", "PASS"), ("failed", "FAIL"), ("errored", "ERROR")))):
         raise ValueError("replay summary disagrees with recorded test outcomes")
+    if (type(report.get("filesystem_comparison")) is not bool or not isinstance(report.get("errors"), list)
+            or summary["verdict"] != _suite_verdict(report)):
+        raise ValueError("replay suite verdict contradicts execution errors or recorded test outcomes")
     observations = manifest["observations"]
     if not isinstance(observations, list) or len(observations) != len(expected):
         raise ValueError("replay output inventory is incomplete")
     seen: set[tuple[str, str]] = set()
+    retained = {}
     for observation in observations:
         _bundle_keys(observation, {"test", "leg", "stdout", "stderr"}, "output")
         if not isinstance(observation["test"], str) or not isinstance(observation["leg"], str):
@@ -881,11 +904,13 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
             snapshot_indices[key[1]], rows_by_test[key[0]], key[1])
         streams = capture.get("streams")
         _bundle_keys(streams, {"stdout", "stderr"}, "streams")
+        retained[key] = {}
         for channel in ("stdout", "stderr"):
             digest = observation[channel]
             if not _digest_string(digest) or digest not in objects:
                 raise ValueError("missing replay output object")
             used.add(digest)
+            retained[key][channel] = objects[digest]
             stream = streams[channel]
             _bundle_keys(stream, {"bytes_observed", "retained_bytes", "sha256", "complete"}, "stream")
             if (type(stream["retained_bytes"]) is not int or type(stream["bytes_observed"]) is not int
@@ -896,9 +921,41 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
                 raise ValueError("invalid replay stream accounting")
             if rows_by_test[key[0]]["status"] == "PASS" and not stream["complete"]:
                 raise ValueError("passing replay row contains incomplete output")
+            if stream["complete"] != (capture["termination"] in {"exited", "signal"}):
+                raise ValueError("replay stream completeness contradicts process termination")
             if stream["complete"] and (stream["sha256"] != digest
                                         or stream["bytes_observed"] != len(objects[digest])):
                 raise ValueError("complete replay stream digest mismatch")
+    for name, row in rows_by_test.items():
+        if row["status"] == "ERROR":
+            continue  # Interrupted pairs can have partial or missing observations.
+        expectations = inventories["baseline"][name].expectations
+        divergences = []
+        captures = {}
+        for leg in ("baseline", "migration"):
+            if (name, leg) not in retained:
+                raise ValueError("completed replay row requires both runtime observations")
+            capture = {**row[leg], **retained[name, leg]}
+            captures[leg] = capture
+            divergences.extend(_stream_expectation_divergences(
+                expectations, snapshot_indices[leg], capture, leg))
+            # _validate_file_outputs already checked each measured target.
+            # Historical file assertions without measurements remain inspectable
+            # and are separately refused for execution by _require_file_output_evidence.
+            for target, _ in expectations.files:
+                mismatch = {"channel": leg, "path": target, "reason": "expected_file_mismatch"}
+                if mismatch in row["divergences"]:
+                    divergences.append(mismatch)
+        if report["filesystem_comparison"]:
+            for capture in captures.values():
+                _validate_delta_summary(capture.get("workspace_delta"))
+        elif any("workspace_delta" in capture for capture in captures.values()):
+            raise ValueError("unexpected replay workspace delta for a process-only comparison")
+        workspace_matches = captures["baseline"].get("workspace_delta") == captures["migration"].get("workspace_delta")
+        divergences.extend(_pair_divergences(captures, expectations.expected_exit_code, workspace_matches))
+        if (row["divergences"] != divergences or row["status"] != ("FAIL" if divergences else "PASS")
+                or row.get("severity") != classify_divergence_severity(divergences, row["band"])):
+            raise ValueError("replay divergences or verdict contradict the captured runtime observations")
     if used != set(objects):
         raise ValueError("replay archive contains unreferenced objects")
     return snapshots
@@ -1025,7 +1082,7 @@ def _require_fix_reference(report: dict, snapshots: dict) -> None:
             or not any(row["status"] == "FAIL" for row in report["validation_results"])):
         raise ValueError("fix verification requires a recorded failing migration")
     _require_file_output_evidence(report, snapshots, ("baseline",))
-    inventory = captured_test_inventory(snapshots["baseline"])
+    inventory = captured_test_inventory(snapshots["baseline"], discovery_version=recorded_discovery(report))
     entries = {entry.path: entry for entry in snapshots["baseline"]}
     for row in report["validation_results"]:
         reference = row["baseline"]
@@ -1130,6 +1187,7 @@ def replay_captured_bundle(path: Path, *, expected_sha256: str,
                 timeout_seconds=limits["per_leg_seconds"], total_timeout_seconds=limits["total_seconds"],
                 max_output_bytes=limits["per_stream_bytes"], band=band,
                 compare_filesystem=original["filesystem_comparison"],
+                discovery_version=recorded_discovery(original),
                 cancellation=cancellation,
                 _replay_constraints={"inputs": original["inputs"],
                     "runtime_identities": admitted_identities,
@@ -1345,6 +1403,17 @@ def summarize_delta(delta: dict) -> dict:
             "details_truncated": len(delta) > 20}
 
 
+def _validate_delta_summary(summary: dict) -> None:
+    _bundle_keys(summary, {"sha256", "changed_paths", "changes", "details_truncated"}, "workspace delta")
+    count, changes = summary["changed_paths"], summary["changes"]
+    if (not _digest_string(summary["sha256"]) or type(count) is not int
+            or not 0 <= count <= MAX_PROJECT_FILES * 2 or not isinstance(changes, dict)
+            or len(changes) != min(count, 20) or summary["details_truncated"] is not (count > 20)):
+        raise ValueError("invalid replay workspace delta summary")
+    if count <= 20 and summary != summarize_delta(changes):
+        raise ValueError("replay workspace delta digest contradicts its recorded changes")
+
+
 def _pin_output_workspace(workspace: Path, expectations: OutputExpectations) -> int | None:
     """Pin before the guest starts; a later path replacement cannot redirect reads."""
     if not expectations.files:
@@ -1399,7 +1468,7 @@ def _require_file_output_evidence(report: dict, snapshots: dict,
                                   roles: tuple[str, ...] = ("baseline", "migration")) -> None:
     """Missing/partial measurements are not reproducible content observations."""
     for role in roles:
-        inventory = captured_test_inventory(snapshots[role])
+        inventory = captured_test_inventory(snapshots[role], discovery_version=recorded_discovery(report))
         for row in report["validation_results"]:
             targets = dict(inventory[row["test"]].expectations.files)
             if not targets:
@@ -1477,21 +1546,22 @@ def _matches_output_file(workspace: int, target: str, expected: bytes, deadline:
         return matched and offset == len(expected)
 
 
-def _check_output_expectations(expectations: OutputExpectations, entries: dict[str, SnapshotEntry],
-                               capture: dict, workspace: int | None, deadline: float, leg: str,
-                               cancellation: CancellationState | None = None) -> list[dict]:
-    """Both runtime legs must independently satisfy the same immutable fixtures.
-
-    This adds requirements; it never excuses a failed process, unequal streams,
-    timeout, incomplete capture, or differing workspace deltas. Reports contain
-    mismatch channels and target paths, never expected or observed content.
-    """
+def _stream_expectation_divergences(expectations: OutputExpectations, entries: dict[str, SnapshotEntry],
+                                    capture: dict, leg: str) -> list[dict]:
     mismatches = []
     for stream, fixture in (("stdout", expectations.stdout), ("stderr", expectations.stderr)):
         if fixture is not None:
             expected = _expectation_bytes(entries, fixture)
             if not capture["streams"][stream]["complete"] or capture[stream] != expected:
                 mismatches.append({"channel": leg, "stream": stream, "reason": "expected_output_mismatch"})
+    return mismatches
+
+
+def _check_output_expectations(expectations: OutputExpectations, entries: dict[str, SnapshotEntry],
+                               capture: dict, workspace: int | None, deadline: float, leg: str,
+                               cancellation: CancellationState | None = None) -> list[dict]:
+    """Check each measured leg against the immutable captured fixtures."""
+    mismatches = _stream_expectation_divergences(expectations, entries, capture, leg)
     for target, fixture in expectations.files:
         if workspace is None:
             raise ValueError("file output expectation workspace was not pinned")
@@ -1773,6 +1843,29 @@ class TestPairResult:
     error: dict | None = None
 
 
+def _pair_divergences(captures: dict, expected_exit_code: int, workspace_matches: bool) -> list[dict]:
+    divergences = []
+    for leg in ("baseline", "migration"):
+        capture = captures[leg]
+        if capture["termination"] != "exited" or capture["exit_code"] != expected_exit_code:
+            divergences.append({"channel": leg, "reason": capture["termination"],
+                                "exit_code": capture["exit_code"]})
+    baseline, migration = captures["baseline"], captures["migration"]
+    for channel in ("stdout", "stderr"):
+        if baseline[channel] != migration[channel]:
+            divergences.append({"channel": channel, "reason": "byte_mismatch"})
+    if not workspace_matches:
+        divergences.append({"channel": "filesystem", "reason": "workspace_delta_mismatch"})
+    return divergences
+
+
+def _suite_verdict(report: dict) -> str:
+    summary = report["summary"]
+    if report["errors"] or summary["errored"] or summary["skipped"] or report.get("cancellation"):
+        return "ERROR"
+    return "FAIL" if summary["failed"] else "PASS"
+
+
 def _execute_test_pair(index: int, test: str, *, root: Path,
                        snapshots: dict[str, list[SnapshotEntry]],
                        by_path: dict[str, dict[str, SnapshotEntry]], inventory: TestInventory,
@@ -1826,16 +1919,9 @@ def _execute_test_pair(index: int, test: str, *, root: Path,
                     final_entries, _ = capture_project(workspace, deadline, cancellation=cancellation)
                     deltas[leg] = workspace_delta(entries, final_entries)
                     row[leg]["workspace_delta"] = summarize_delta(deltas[leg])
-            for leg, capture in result.captures.items():
-                if (capture["termination"] != "exited"
-                        or capture["exit_code"] != settings.expectations.expected_exit_code):
-                    row["divergences"].append({"channel": leg, "reason": capture["termination"],
-                                               "exit_code": capture["exit_code"]})
-            for channel in ("stdout", "stderr"):
-                if result.captures["baseline"][channel] != result.captures["migration"][channel]:
-                    row["divergences"].append({"channel": channel, "reason": "byte_mismatch"})
-            if compare_filesystem and deltas["baseline"] != deltas["migration"]:
-                row["divergences"].append({"channel": "filesystem", "reason": "workspace_delta_mismatch"})
+            workspace_matches = not compare_filesystem or deltas["baseline"] == deltas["migration"]
+            row["divergences"].extend(_pair_divergences(result.captures, settings.expectations.expected_exit_code,
+                                                       workspace_matches))
             row["severity"] = classify_divergence_severity(row["divergences"], band)
             row["status"] = "FAIL" if row["divergences"] else "PASS"
     except Exception as error:
@@ -1931,6 +2017,7 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
                      timeout_seconds: float = 30.0, total_timeout_seconds: float = 300.0,
                      max_output_bytes: int = 1_048_576, band: str = "core",
                      compare_filesystem: bool = False, bundle_path: Path | None = None,
+                     discovery_version: str = DISCOVERY_CURRENT,
                      _replay_constraints: dict | None = None,
                      cancellation: CancellationState | None = None) -> dict:
     """Execute a nonempty test set; FAIL/ERROR/NO_TESTS can never yield PASS."""
@@ -1941,7 +2028,7 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
               "validation_scope": "test-process-and-workspace-delta" if compare_filesystem else "test-process-stdout-stderr-exit",
               "comparison_mode": "exact-bytes", "release_certification": False,
               "filesystem_comparison": compare_filesystem, "filesystem_exclusions": [".git"],
-              "test_discovery": {"test_files_found": 0, "test_files": []},
+              "test_discovery": {"version": discovery_version, "test_files_found": 0, "test_files": []},
               "validation_results": [], "errors": [],
               "summary": {"total_tests": 0, "passed": 0, "failed": 0, "skipped": 0,
                           "errored": 0, "verdict": "ERROR"}}
@@ -1980,15 +2067,15 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
             migration_entries, migration_digest = capture_project(migration_root, deadline, cancellation=cancellation)
         with tempfile.TemporaryDirectory(prefix="franken-migration-") as temporary:
             root = Path(temporary)
-            baseline_inventory = captured_test_inventory(baseline_entries)
-            migration_inventory = captured_test_inventory(migration_entries)
+            baseline_inventory = captured_test_inventory(baseline_entries, discovery_version=discovery_version)
+            migration_inventory = captured_test_inventory(migration_entries, discovery_version=discovery_version)
             report["scheduling"] = _scheduling_contract(baseline_inventory.max_concurrent_tests)
             baseline_by_path = {entry.path: entry for entry in baseline_entries}
             migration_by_path = {entry.path: entry for entry in migration_entries}
             baseline_tests = set(baseline_inventory)
             migration_tests = set(migration_inventory)
             tests = sorted(baseline_tests | migration_tests)
-            report["test_discovery"] = {"test_files_found": len(tests), "test_files": tests,
+            report["test_discovery"] = {"version": discovery_version, "test_files_found": len(tests), "test_files": tests,
                                         "missing_baseline": sorted(migration_tests - baseline_tests),
                                         "missing_migration": sorted(baseline_tests - migration_tests)}
             summary.update(total_tests=len(tests), skipped=len(tests))
@@ -2050,8 +2137,7 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
             _run_scheduled_tests(tests, baseline_inventory.max_concurrent_tests, execute,
                                  report, bundle, deadline, cancellation, band=band)
             check_cancellation(cancellation)
-            summary["verdict"] = ("ERROR" if report["errors"] or summary["errored"] or summary["skipped"]
-                                  else "FAIL" if summary["failed"] else "PASS")
+            summary["verdict"] = _suite_verdict(report)
     except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.SubprocessError) as error:
         report["errors"].append({"type": type(error).__name__, "message": str(error)})
         summary["verdict"] = "ERROR"

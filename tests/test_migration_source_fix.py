@@ -75,6 +75,24 @@ class SourceFixTests(unittest.TestCase):
             baseline_command=self.command, migration_command=options.pop("migration_command", self.command),
             expected_sha256=artifact["content_sha256"], candidate_project=self.fixed, **options)
 
+    def test_capsule_discovery_pins_selection_during_fix_verification(self):
+        for project, value in ((self.before, "good"), (self.after, "bad"), (self.fixed, "good")):
+            (project / runner.MIGRATION_TEST_MANIFEST).unlink()
+            (project / "case.test.js").write_text("console.log(require('./answer.js'))")
+            (project / "answer.js").write_text(f"module.exports = '{value}'")
+            (project / "test-new.cjs").write_text("console.log('newly discovered')")
+        current = self.capture()
+        self.assertEqual([case["test"] for case in current["expected"]["cases"]],
+                         ["case.test.js", "test-new.cjs"])
+        self.assertEqual(self.verify(current)["verdict"], "FIX_VERIFIED")
+        old = self.capture(discovery_version=runner.DISCOVERY_LEGACY)
+        del old["options"]["discovery_version"]
+        old = replay.seal(old)
+        self.assertEqual(replay.inspect_capsule(old, old["content_sha256"])["test_count"], 1)
+        result = self.verify(old)
+        self.assertEqual(result["verdict"], "FIX_VERIFIED", result)
+        self.assertEqual(result["execution"]["test_discovery"]["test_files"], ["case.test.js"])
+
     def test_repaired_library_passes_all_captured_cases_with_original_reference(self):
         artifact = self.capture(compare_filesystem=True)
         original = copy.deepcopy(artifact)
@@ -99,6 +117,30 @@ class SourceFixTests(unittest.TestCase):
         self.before.rename(self.root / "before-unavailable")
         self.after.rename(self.root / "after-unavailable")
         self.assertEqual(self.verify(artifact)["verdict"], "FIX_VERIFIED")
+
+    def test_captured_cli_error_contract_can_verify_a_repaired_application(self):
+        for project in (self.before, self.after, self.fixed):
+            with (project / "probe.cjs").open("a") as harness:
+                harness.write("process.exitCode = require('./lib.cjs').code;\n")
+            with (project / "lib.cjs").open("a") as library:
+                library.write("exports.code = 64;\n")
+            self.manifest(project, lambda m: m["expectations"]["probe.cjs"].update(exit_code=64))
+        artifact = self.capture()
+        self.assertEqual(artifact["expected"]["validation_verdict"], "FAIL")
+        result = self.verify(artifact)
+        self.assertEqual(result["verdict"], "FIX_VERIFIED", result)
+        probe = next(case for case in result["execution"]["validation_results"] if case["test"] == "probe.cjs")
+        self.assertEqual([probe[role]["exit_code"] for role in replay.LEGS], [64, 64])
+        with (self.fixed / "lib.cjs").open("a") as library:
+            library.write("exports.code = 0;\n")
+        self.assertEqual(self.verify(artifact)["verdict"], "FIX_NOT_VERIFIED")
+        with (self.before / "lib.cjs").open("a") as library:
+            library.write("exports.code = 0;\n")
+        unexpected = self.capture()
+        with mock.patch.object(replay, "runtime_bindings") as lookup, self.assertRaisesRegex(
+                ValueError, "complete reference"):
+            self.verify(unexpected)
+        lookup.assert_not_called()
 
     def test_incorrect_source_and_previously_passing_regression_do_not_verify(self):
         artifact = self.capture()
@@ -278,9 +320,9 @@ class SourceFixTests(unittest.TestCase):
         passing = self.capture()
         (self.before / "lib.cjs").write_text(self.bad)
         failed_reference = self.capture()
-        for artifact in (passing, failed_reference):
+        for artifact, reason in ((passing, "recorded failing migration"), (failed_reference, "reference violates")):
             with self.subTest(verdict=artifact["expected"]["validation_verdict"]), \
-                 mock.patch.object(replay, "runtime_bindings") as lookup, self.assertRaisesRegex(ValueError, "successful complete reference"):
+                 mock.patch.object(replay, "runtime_bindings") as lookup, self.assertRaisesRegex(ValueError, reason):
                 self.verify(artifact)
             lookup.assert_not_called()
 

@@ -25,7 +25,7 @@ export interface VerifierOptions {
   expectedGraphInputHash?: string;
   /** Bounded regular SourceGraphReport file for incident-bundle, native-session-forensics or publisher-source formats. Binds caller-read bytes and authenticated sources without upgrading proof scope or reconstructing resolver semantics. */
   graphReport?: string;
-  /** Independently retained native admission nonce. Requires expectedAdmissionSha256; native-session-forensics only. */
+  /** Independently retained native admission nonce for native-session-forensics or native-session-cold-archive. Requires expectedAdmissionSha256. */
   expectedSessionNonce?: string;
   /** Original receipt's domain-separated admission commitment: 64 lowercase hex digits, without sha256:. Requires expectedSessionNonce. Does not prove outcome freshness. */
   expectedAdmissionSha256?: string;
@@ -176,6 +176,8 @@ export interface NativeSessionColdArchiveFacts {
   /** Original product-root-signed identities matched to admissions; zero for v1. */
   identity_captures_verified: number;
   merkle_root_sha256: string;
+  /** Present only when both original admission pins match a verified archive entry. */
+  matched_session?: { session_nonce: string; admission_sha256: string; leaf_sha256: string };
   original_receipt_signatures_verified: false;
   replay_certified: false;
   quiescence_certified: false;

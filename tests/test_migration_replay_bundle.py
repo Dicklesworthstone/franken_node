@@ -246,6 +246,21 @@ class ReplayBundleTests(unittest.TestCase):
             for name, content in members.items():
                 archive.writestr(name, content)
 
+    def test_unversioned_bundle_keeps_its_original_case_selection(self):
+        for root in (self.before, self.after):
+            (root / "test-extra.js").write_text("raise AssertionError('previously unselected')\n")
+        captured = self.execute(discovery_version=runner.DISCOVERY_LEGACY)
+        self.assertEqual(captured["summary"]["verdict"], "PASS", captured)
+        self.rewrite_archive(lambda manifest, _: manifest["report"]["test_discovery"].pop("version"))
+        result = self.replay()
+        self.assertEqual(result["replay_outcome"], "REPRODUCED", result)
+        self.assertEqual(result["execution"]["test_discovery"]["test_files"], ["case.test.js"])
+        self.rewrite_archive(lambda manifest, _: manifest["report"]["test_discovery"].update(version="unknown"))
+        with patch.object(runner, "run_command", side_effect=AssertionError("must not execute")):
+            result = self.replay()
+        self.assertEqual(result["replay_outcome"], "ERROR", result)
+        self.assertIn("discovery version", result["errors"][0]["message"])
+
     def test_round_trip_reexecutes_failure_after_original_projects_are_gone(self):
         (self.after / "case.test.js").write_text("print('different')\n")
         report = self.execute(compare_filesystem=True)
@@ -525,6 +540,70 @@ class ReplayBundleTests(unittest.TestCase):
         self.rewrite_archive(lambda manifest, members: manifest["report"]["summary"].update(passed=999))
         with patch.object(runner, "run_command", side_effect=AssertionError("must not execute")):
             self.assertEqual(self.replay()["replay_outcome"], "ERROR")
+
+    @unittest.skipUnless(shutil.which("node"), "real Node executable required")
+    def test_offline_verdict_requires_observed_streams_files_and_both_runtime_legs(self):
+        self.command = [shutil.which("node"), "{test}"]
+        for root, value in ((self.before, "one"), (self.after, "two")):
+            (root / "case.test.js").write_text(
+                f"require('fs').writeFileSync('output', '{value}');"
+                f"process.stdout.write('{value}'); process.stderr.write('wrong on both');")
+            (root / "expected").write_bytes(b"golden")
+            (root / ".franken-node").mkdir()
+            (root / runner.MIGRATION_TEST_MANIFEST).write_text(json.dumps({
+                "schema_version": runner.MIGRATION_TEST_SCHEMA, "tests": ["case.test.js"],
+                "expectations": {"case.test.js": {"stderr": "expected"}}}))
+        report = self.execute(compare_filesystem=True)
+        self.assertEqual(report["summary"]["verdict"], "FAIL", report)
+        self.assertEqual(runner.inspect_replay_bundle(self.bundle)["original_summary"], report["summary"])
+        original = self.bundle.read_bytes()
+
+        def declare_pass(manifest):
+            row = manifest["report"]["validation_results"][0]
+            row.update(status="PASS", severity="none", divergences=[])
+            manifest["report"]["summary"].update(passed=1, failed=0, verdict="PASS")
+
+        def omit_leg(manifest):
+            del manifest["report"]["validation_results"][0]["migration"]
+            manifest["observations"] = [o for o in manifest["observations"] if o["leg"] == "baseline"]
+
+        def omit_divergence(index):
+            return lambda manifest: manifest["report"]["validation_results"][0]["divergences"].pop(index)
+
+        mutations = (declare_pass, omit_leg, omit_divergence(0), omit_divergence(1),
+                     omit_divergence(2), omit_divergence(3),
+                     lambda m: m["report"]["summary"].update(verdict="PASS"),
+                     lambda m: m["report"]["validation_results"][0]["baseline"]["workspace_delta"].update(
+                         sha256="0" * 64))
+        for i, mutate in enumerate(mutations):
+            with self.subTest(mutation=i):
+                self.bundle.write_bytes(original)
+                self.rewrite_archive(lambda m, members: mutate(m))
+                digest = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+                with self.assertRaises(ValueError):
+                    runner.inspect_replay_bundle(self.bundle, expected_sha256=digest)
+                with patch.object(runner, "stage_project") as stage:
+                    self.assertEqual(self.replay(digest)["replay_outcome"], "ERROR")
+                    stage.assert_not_called()
+
+    def test_pass_requires_two_observations_and_failure_requires_a_measured_divergence(self):
+        report = self.execute()
+        self.assertEqual(report["summary"]["verdict"], "PASS", report)
+        original = self.bundle.read_bytes()
+        def remove_one_leg(manifest, _members):
+            del manifest["report"]["validation_results"][0]["migration"]
+            manifest["observations"].pop()
+        self.rewrite_archive(remove_one_leg)
+        with self.assertRaisesRegex(ValueError, "both runtime observations"):
+            runner.inspect_replay_bundle(self.bundle)
+        self.bundle.write_bytes(original)
+        def declare_failure(manifest, _members):
+            manifest["report"]["validation_results"][0].update(status="FAIL", severity="critical",
+                divergences=[{"channel": "stdout", "reason": "byte_mismatch"}])
+            manifest["report"]["summary"].update(passed=0, failed=1, verdict="FAIL")
+        self.rewrite_archive(declare_failure)
+        with self.assertRaisesRegex(ValueError, "contradict"):
+            runner.inspect_replay_bundle(self.bundle)
 
     def test_same_runtime_name_with_different_bytes_is_not_accepted_by_recorded_name(self):
         self.execute()

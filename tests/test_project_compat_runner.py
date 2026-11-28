@@ -27,6 +27,12 @@ def corpus(*cases: dict) -> dict:
     return {"schema_version": runner.SCHEMA, "cases": list(cases) or [case()]}
 
 
+def contract(path: Path, sources: list[str]) -> Path:
+    value = {key: val for key, val in case().items() if key != "files"}
+    path.write_bytes(runner.encoded({**value, "schema_version": runner.CAPTURE_SCHEMA, "sources": sources}))
+    return path
+
+
 class ValidationTests(unittest.TestCase):
     def test_valid_project_and_stable_fingerprint(self):
         value = corpus()
@@ -82,6 +88,46 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "executable not found"):
             runner.executable("/definitely-not-installed/franken-node")
 
+    def test_project_capture_enforces_tree_and_text_bounds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            (project / "main.js").write_bytes(b"42\r\n")
+            (project / "empty").mkdir()
+            (project / "binary").write_bytes(b"\xff")
+            (project / "nul").write_bytes(b"a\x00b")
+            (project / "outside").symlink_to(root)
+            os.mkfifo(project / "pipe")
+            for sources in (["../outside"], [".git"], ["main.js", "main.js"],
+                            ["empty", "empty/file"], ["empty"], ["binary"], ["nul"],
+                            ["outside"], ["outside/project/main.js"], ["pipe"], ["absent"]):
+                with self.subTest(sources=sources), self.assertRaises((OSError, ValueError)):
+                    runner.capture_project(project, contract(root / "case.json", sources))
+            with patch.object(runner, "MAX_PROJECT_BYTES", 3), self.assertRaisesRegex(ValueError, "byte limit"):
+                runner.capture_project(project, contract(root / "case.json", ["main.js"]))
+            (project / "src").mkdir()
+            (project / "src" / "a").write_text("one")
+            (project / "src" / "b").write_text("two")
+            with patch.object(runner, "MAX_FILES", 1), self.assertRaisesRegex(ValueError, "file count"):
+                runner.capture_project(project, contract(root / "case.json", ["src"]))
+
+    def test_project_capture_rejects_replaced_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "main.js").write_text("original")
+            (root / "replacement").write_text("changed!")
+            request = contract(root / "case.json", ["main.js"])
+            real_open = os.open
+
+            def replace_before_open(path, *args, **kwargs):
+                if path == "main.js" and kwargs.get("dir_fd") is not None:
+                    (root / "replacement").replace(root / "main.js")
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=replace_before_open), self.assertRaisesRegex(ValueError, "changed"):
+                runner.capture_project(root, request)
+
     def test_committed_project_collection_is_executable(self):
         directory = ROOT / "fixtures/compatibility/projects"
         combined = runner.load_corpus_directory(directory)
@@ -132,7 +178,14 @@ class ExecutionTests(unittest.TestCase):
         # An explicitly synthetic command adapter. This does not execute JS and
         # its PASS results test the harness, not franken-engine compatibility.
         self.native.write_text(f"#!{sys.executable}\n" + '''
-import pathlib, sys, time
+import json, pathlib, sys, time
+if sys.argv[1:] == ['ops', 'health-check', '--json']:
+    print(json.dumps({"schema_version": "franken-node/ops-health-check-cli/v1",
+                      "command": "ops.health-check", "git_sha": "1" * 40,
+                      "pass": False, "source_revision": {
+                          "schema_version": "franken-node/source-revision/v1",
+                          "franken_node_commit": "1" * 40, "franken_engine_commit": "2" * 40}}))
+    raise SystemExit(0)
 if sys.argv[1:] == ['--version']:
     print('candidate-test-double 1')
     raise SystemExit(0)
@@ -200,6 +253,37 @@ else:
         self.assertTrue(report["host"]["system"])
         self.assertEqual(report["candidate_source_binding"], "not_established_by_this_runner")
 
+    def test_source_pinned_campaign_records_matching_probe_before_execution(self):
+        report = self.run_cases(case(), expected_source=["1" * 40, "2" * 40])
+        self.assertEqual(report["verdict"], "PASS", report)
+        self.assertEqual(report["candidate_source_binding"], "matched_embedded_revisions")
+        probe = report["source_probe"]
+        self.assertTrue(probe["matched"])
+        self.assertEqual(probe["observed"], probe["expected"])
+        self.assertEqual(json.loads(Path(probe["receipt_path"]).read_text())["command"],
+                         [str(self.native), "ops", "health-check", "--json"])
+
+    def test_engine_mismatch_stops_before_staging_any_project(self):
+        report = self.run_cases(case(), expected_source=["1" * 40, "3" * 40])
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertFalse(report["source_probe"]["matched"])
+        self.assertEqual(report["results"], [])
+        self.assertFalse((self.root / "artifacts/answer").exists())
+
+    def test_missing_embedded_pair_cannot_qualify_by_git_sha_alone(self):
+        self.native.write_text(self.native.read_text().replace('"source_revision": {', '"ignored": {'))
+        report = self.run_cases(case(), expected_source=["1" * 40, "2" * 40])
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["source_probe"]["git_sha"], "1" * 40)
+        self.assertIsNone(report["source_probe"]["observed"])
+        self.assertEqual(report["results"], [])
+
+    def test_incomplete_or_abbreviated_source_pins_refused_before_campaign(self):
+        for pins in (["1" * 40], ["1" * 12, "2" * 40], ["1" * 40, "A" * 40]):
+            with self.subTest(pins=pins), self.assertRaisesRegex(ValueError, "--expect-source"):
+                self.run_cases(case(), expected_source=pins)
+        self.assertFalse((self.root / "artifacts").exists())
+
     def test_directory_operand_reaches_each_runtime_without_preresolution(self):
         root = case("root-directory")
         root.update(entry=".", files={"index.js": "console.log(42);"})
@@ -215,6 +299,39 @@ else:
                     argv = json.loads(receipt.read_text())["command"]
                     self.assertEqual(argv[2 if role == "candidate" else 1], operand)
 
+    def test_project_capture_executes_installed_package_and_replays_without_source(self):
+        package = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("npm-packages.corpus.json"))["cases"][0]
+        project = self.root / "application"
+        runner.stage(package, project)
+        (project / "main.js").write_bytes(b"console.log(require('is-number')('42') ? 42 : 0);\r\n")
+        (project / "unselected.txt").write_text("never captured")
+        request = contract(self.root / "capture.json", ["main.js", "package.json", "node_modules/is-number"])
+        args = ["--bin", str(self.native), "--node", str(self.node), "--bun", str(self.bun)]
+        artifacts = self.root / "captured"
+        with patch("sys.stdout"):
+            status = runner.main([*args, "--project-dir", str(project), "--project-contract", str(request),
+                                  "--artifacts-dir", str(artifacts)])
+        self.assertEqual(status, 0)
+        report = json.loads((artifacts / "report.json").read_bytes())
+        self.assertEqual(report["results"][0]["reference"]["differences"], [])
+        captured = runner.load_corpus(artifacts / "corpus.json")
+        files = captured["cases"][0]["files"]
+        expected = {"main.js", "package.json", *(name for name in package["files"] if name.startswith("node_modules/is-number/"))}
+        self.assertEqual(set(files), expected)
+        for name in files:
+            self.assertEqual(files[name].encode("utf-8"), (project / name).read_bytes())
+        self.assertEqual(report["corpus_sha256"], runner.digest(runner.encoded(captured)))
+        self.assertEqual(report["results"][0]["case_sha256"], runner.digest(runner.encoded(captured["cases"][0])))
+        (project / "main.js").write_text("console.log(0);")
+        with patch("sys.stdout"):
+            self.assertEqual(runner.main([*args, "--project-dir", str(project), "--project-contract", str(request),
+                                          "--expect-corpus-sha256", report["corpus_sha256"],
+                                          "--artifacts-dir", str(self.root / "stale")]), 2)
+        self.assertFalse((self.root / "stale").exists())
+        project.rename(self.root / "unavailable")
+        self.assertEqual(runner.run_corpus(captured, self.native, self.node, self.root / "replay",
+                                           expected_corpus_sha256=report["corpus_sha256"])["verdict"], "PASS")
+
     def test_three_runtime_reference_agreement_is_recorded(self):
         report = self.run_triad(case())
         self.assertEqual(report["verdict"], "PASS")
@@ -227,6 +344,101 @@ else:
         self.assertTrue((self.root / "artifacts/answer/reference/project/main.js").is_file())
         self.assertTrue((self.root / "artifacts/answer/bun/project/main.js").is_file())
         self.assertTrue((self.root / "artifacts/answer/candidate/project/main.js").is_file())
+
+    def test_policy_matrix_runs_each_reference_once_and_isolates_candidate_profiles(self):
+        self.native.write_text(f"#!{sys.executable}\n" + '''
+import os, pathlib, sys
+if sys.argv[1:] == ["--version"]:
+    print("profile-sensitive test candidate")
+elif sys.argv[1] == "init":
+    profile = sys.argv[sys.argv.index("--profile") + 1]
+    for marker in [pathlib.Path("profile.txt"), pathlib.Path(os.environ["XDG_STATE_HOME"]) / "profile.txt"]:
+        with marker.open("x") as output:
+            output.write(profile)
+else:
+    profile = sys.argv[sys.argv.index("--policy") + 1]
+    assert pathlib.Path("profile.txt").read_text() == profile
+    assert (pathlib.Path(os.environ["XDG_STATE_HOME"]) / "profile.txt").read_text() == profile
+    print(0 if profile == "strict" else 42)
+''')
+        manifest = self.root / "corpus.json"
+        manifest.write_bytes(runner.encoded(corpus(case("chosen"), case("omitted"))))
+        artifacts = self.root / "matrix"
+        with patch("sys.stdout"):
+            status = runner.main(["--corpus", str(manifest), "--bin", str(self.native),
+                                  "--node", str(self.node), "--bun", str(self.bun), "--policy", "all",
+                                  "--artifacts-dir", str(artifacts), "--case", "chosen"])
+        self.assertEqual(status, 1)
+        commands = [json.loads(path.read_text())["command"] for path in artifacts.rglob("watchdog.json")]
+        self.assertEqual(commands.count([str(self.node), "./main.js"]), 1)
+        self.assertEqual(commands.count([str(self.bun), "./main.js"]), 1)
+        report = json.loads((artifacts / "report.json").read_text())
+        self.assertEqual(report["schema_version"], runner.MATRIX_REPORT_SCHEMA)
+        self.assertEqual((report["corpus_case_count"], report["selected_case_count"]), (2, 1))
+        self.assertEqual(report["headline_policy"], "balanced")
+        self.assertEqual(report["verdict"], "FAIL")
+        summaries = report["policy_summaries"]
+        self.assertEqual({p: s["verdict"] for p, s in summaries.items()},
+                         {"balanced": "PASS", "strict": "FAIL", "legacy-risky": "PASS"})
+        self.assertEqual(summaries["strict"]["failing_cases"], 1)
+        self.assertEqual(summaries["balanced"]["categories"]["commonjs"]["passed"], 1)
+        row = report["results"][0]
+        self.assertEqual(row["verdict"], "FAIL")
+        for profile, measurement in row["profiles"].items():
+            receipt = json.loads(Path(measurement["candidate"]["receipt_path"]).read_text())
+            self.assertEqual(receipt["command"][3:8], ["--policy", profile, "--runtime", "franken-engine", "--console-only"])
+            self.assertEqual(measurement["candidate"]["differences"], ["stdout"] if profile == "strict" else [])
+        self.assertEqual(runner.load_reference_baseline(artifacts / "report.json", True)["references"]["bun"]["sha256"],
+                         runner.fingerprint(self.bun)["sha256"])
+
+    def test_policy_matrix_retains_setup_error_and_continues_other_profiles(self):
+        self.native.write_text(f"#!{sys.executable}\n" + '''
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("setup failure test candidate")
+elif sys.argv[1] == "init":
+    raise SystemExit(7 if "balanced" in sys.argv else 0)
+else:
+    print(42)
+''')
+        report = self.run_cases(case(), policy="all")
+        row = report["results"][0]
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(row["reference"]["differences"], [])
+        self.assertEqual(row["verdict"], "ERROR")
+        balanced = row["profiles"]["balanced"]
+        self.assertEqual((balanced["verdict"], balanced["setup"]["exit_code"]), ("ERROR", 7))
+        self.assertNotIn("candidate", balanced)
+        self.assertEqual(row["profiles"]["strict"]["verdict"], "PASS")
+        self.assertEqual(row["profiles"]["legacy-risky"]["verdict"], "PASS")
+
+    def test_policy_matrix_disagreement_applies_to_every_profile(self):
+        self.native.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "if sys.argv[1] != 'init': print(42)\n")
+        self.bun.write_text(f"#!{sys.executable}\nprint(41)\n")
+        report = self.run_triad(case(), policy="all")
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertEqual(report["inconclusive_cases"], 1)
+        self.assertEqual(report["results"][0]["reference_disagreements"], ["stdout"])
+        self.assertTrue(all(row["inconclusive_cases"] == 1 and row["verdict"] == "INCONCLUSIVE"
+                            for row in report["policy_summaries"].values()))
+
+    def test_matrix_requires_complete_campaign_and_valid_final_binary_identity(self):
+        self.native.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "if sys.argv[1] != 'init': print(42)\n")
+        first = self.run_cases(case(), policy="all")
+        self.assertEqual(first["verdict"], "PASS")
+        self.assertEqual(len(first["policy_summaries"]), 3)
+        self.assertEqual(first["passing_cases"], 1)
+        self.assertTrue(all(row["verdict"] == "PASS" for row in first["policy_summaries"].values()))
+        with self.native.open("a") as script:
+            script.write("if sys.argv[1:3] == ['run', './main.js'] and 'legacy-risky' in sys.argv:\n"
+                         "    with open(__file__, 'a') as target: target.write('\\n# changed late\\n')\n")
+        second = runner.run_corpus(corpus(), self.native, self.node, self.root / "changed", policy="all")
+        self.assertEqual(second["verdict"], "FAIL")
+        self.assertIn("candidate binary changed during campaign", second["provenance_errors"])
+        self.assertTrue(all(row["verdict"] == "FAIL" for row in second["policy_summaries"].values()))
+        self.assertEqual(second["results"][0]["verdict"], "PASS")
 
     def test_bun_reference_disagreement_is_inconclusive_not_native_failure(self):
         disagreeing = self.root / "bun-disagreement-test-double"

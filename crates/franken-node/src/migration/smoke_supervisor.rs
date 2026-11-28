@@ -444,7 +444,6 @@ pub(super) fn run_command_guarded(
     control: &dyn Fn() -> Result<()>,
 ) -> Result<Output> {
     check_cancellation(cancellation)?;
-    control()?;
     if pipe_input {
         capture_command_controlled(
             command,
@@ -508,13 +507,17 @@ fn run_bounded_input_controlled(
     control: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<Output> {
     check_cancellation(cancellation)?;
-    check_control(control)?;
     if timeout.is_zero() || drain_timeout.is_zero() || limit == 0 || limit > MAX_STREAM_BYTES {
         bail!("runtime smoke requires positive bounded time and output limits");
     }
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("runtime smoke deadline overflow")?;
+    check_control(control)?;
+    check_cancellation(cancellation)?;
+    if Instant::now() >= deadline {
+        bail!("runtime smoke timed out before preparing captured stdin");
+    }
     let stdin = if let Some(bytes) = input {
         if bytes.len() > MAX_INPUT_BYTES {
             bail!("captured stdin exceeds 1 MiB");
@@ -526,13 +529,12 @@ fn run_bounded_input_controlled(
     } else {
         InputTransport::Null
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    if Instant::now() >= deadline {
         bail!("runtime smoke timed out preparing captured stdin");
     }
-    capture_command_controlled(
+    capture_command_until(
         command,
-        remaining,
+        (deadline, timeout),
         drain_timeout,
         limit,
         stdin,
@@ -570,10 +572,38 @@ fn capture_command_controlled(
     cancellation: Option<&CancellationToken>,
     control: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<Output> {
-    check_control(control)?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .context("runtime smoke deadline overflow")?;
+    capture_command_until(
+        command,
+        (deadline, timeout),
+        drain_timeout,
+        limit,
+        input,
+        cancellation,
+        control,
+    )
+}
+
+/// Preserve the caller's original deadline across input setup, trusted control
+/// reads, child supervision and the final admission check. A slow check must
+/// never renew the guest's allowance or turn an expired leg into a match.
+fn capture_command_until(
+    command: &mut Command,
+    timing: (Instant, Duration),
+    drain_timeout: Duration,
+    limit: usize,
+    input: InputTransport<'_>,
+    cancellation: Option<&CancellationToken>,
+    control: Option<&dyn Fn() -> Result<()>>,
+) -> Result<Output> {
+    let (deadline, timeout) = timing;
+    check_cancellation(cancellation)?;
     if timeout.is_zero() || drain_timeout.is_zero() || limit == 0 || limit > MAX_STREAM_BYTES {
         bail!("runtime smoke requires positive bounded time and output limits");
     }
+    check_control(control)?;
     let requested = match &input {
         InputTransport::Pipe(bytes) => Some(bytes.len()),
         InputTransport::Null | InputTransport::Redirected(_) => None,
@@ -592,27 +622,22 @@ fn capture_command_controlled(
         Stream::Stdout => stdout.receive(bytes),
         Stream::Stderr => stderr.receive(bytes),
     };
-    let (completion, queued) = match input {
-        // The null-input convenience path uses the same observer entrypoint
-        // as compatibility capture, rather than leaving it unused in the
-        // standalone operators. Input/cleanup semantics are unchanged.
-        InputTransport::Null if cancellation.is_none() && control.is_none() => (
-            supervise_with_observer(command, timeout, drain_timeout, |_| Ok(()), observer)?,
-            0,
-        ),
-        input => supervise_with_input_controlled(
-            command,
-            timeout,
-            drain_timeout,
-            input,
-            |_| Ok(()),
-            observer,
-            cancellation,
-            control,
-        )?,
-    };
+    let (mut completion, queued) = supervise_with_input_until(
+        command,
+        deadline,
+        drain_timeout,
+        input,
+        |_| Ok(()),
+        observer,
+        cancellation,
+        control,
+    )?;
     check_cancellation(cancellation)?;
     check_control(control)?;
+    check_cancellation(cancellation)?;
+    if completion.reason == StopReason::Exited && Instant::now() >= deadline {
+        completion.reason = StopReason::RuntimeTimeout;
+    }
     match completion.reason {
         StopReason::RuntimeTimeout => bail!(
             "runtime smoke command timed out after {}ms",
@@ -752,13 +777,13 @@ fn supervise_with_input_controlled(
     control: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<(Completion, usize)> {
     check_cancellation(cancellation)?;
-    check_control(control)?;
     if timeout.is_zero() || drain_timeout.is_zero() {
         bail!("runtime smoke requires positive bounded time and output limits");
     }
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("runtime smoke deadline overflow")?;
+    check_control(control)?;
     supervise_with_input_until(
         command,
         deadline,
@@ -799,6 +824,7 @@ fn supervise_with_input_until(
     };
     check_cancellation(cancellation)?;
     check_control(control)?;
+    check_cancellation(cancellation)?;
     if Instant::now() >= deadline {
         bail!("runtime smoke timed out before spawn");
     }
@@ -852,6 +878,8 @@ fn supervise_with_input_until(
                 check_control(control)?;
                 last_control_check = Some(Instant::now());
             }
+            check_cancellation(cancellation)?;
+            let now = Instant::now();
             if now >= deadline {
                 return Ok(StopReason::RuntimeTimeout);
             }
@@ -872,6 +900,10 @@ fn supervise_with_input_until(
                 if exited_at.is_none() || (stdout.eof && stderr.eof) {
                     check_control(control)?;
                     last_control_check = Some(Instant::now());
+                }
+                check_cancellation(cancellation)?;
+                if Instant::now() >= deadline {
+                    return Ok(StopReason::RuntimeTimeout);
                 }
                 if stdout.eof && stderr.eof {
                     return Ok(StopReason::Exited);
@@ -1398,6 +1430,150 @@ mod tests {
         .unwrap();
         assert_eq!(result.reason, StopReason::RuntimeTimeout);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn delayed_control_reads_cannot_certify_an_expired_execution() {
+        for delayed_check in [1, 2] {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let leader = std::cell::Cell::new(None::<Pid>);
+            let checks_after_exit = std::cell::Cell::new(0);
+            let delayed = std::cell::Cell::new(false);
+            let (completion, _) = supervise_with_input_until(
+                &mut shell("exit 0"),
+                deadline,
+                Duration::from_millis(100),
+                InputTransport::Null,
+                |raw| {
+                    let pid = Pid::from_raw(i32::try_from(raw).unwrap()).unwrap();
+                    leader.set(Some(pid));
+                    // Observe a real successful child without stealing wait
+                    // ownership. Both output pipes are at EOF before polling.
+                    while waitid(
+                        WaitId::Pid(pid),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                    )?
+                    .is_none()
+                    {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(POLL_INTERVAL);
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(()),
+                None,
+                Some(&|| {
+                    if leader.get().is_some() {
+                        let count = checks_after_exit.get() + 1;
+                        checks_after_exit.set(count);
+                        if count == delayed_check {
+                            delayed.set(true);
+                            thread::sleep(
+                                deadline.saturating_duration_since(Instant::now())
+                                    + Duration::from_millis(5),
+                            );
+                        }
+                    }
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            assert!(delayed.get());
+            assert_eq!(completion.status.code(), Some(0));
+            assert_eq!(completion.reason, StopReason::RuntimeTimeout);
+            assert!(matches!(
+                waitid(
+                    WaitId::Pid(leader.get().unwrap()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                ),
+                Err(Errno::CHILD)
+            ));
+        }
+    }
+
+    #[test]
+    fn final_capture_control_cannot_return_success_after_its_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("leader.pid");
+        let mut command = shell("printf '%s' \"$$\" > \"$1\"; exit 0");
+        command.arg("smoke-deadline").arg(&pid_file);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let delayed = std::cell::Cell::new(false);
+        let result = run_command_guarded(
+            &mut command,
+            (Duration::from_millis(500), Duration::from_millis(100)),
+            None,
+            false,
+            None,
+            &|| {
+                if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                    && let Some(pid) = raw.parse::<i32>().ok().and_then(Pid::from_raw)
+                    && matches!(
+                        waitid(
+                            WaitId::Pid(pid),
+                            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
+                        ),
+                        Err(Errno::CHILD)
+                    )
+                {
+                    // This is the capture wrapper's post-cleanup read, not
+                    // a guessed callback count or a simulated child result.
+                    delayed.set(true);
+                    thread::sleep(
+                        deadline.saturating_duration_since(Instant::now())
+                            + Duration::from_millis(20),
+                    );
+                }
+                Ok(())
+            },
+        );
+        assert!(delayed.get());
+        let error = result.expect_err("expired capture cannot establish successful execution");
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+    }
+
+    #[test]
+    fn slow_preflight_control_cannot_renew_the_execution_budget_or_spawn_a_guest() {
+        for transport in ["file", "pipe", "observer"] {
+            let directory = tempfile::tempdir().unwrap();
+            let sentinel = directory.path().join("guest-ran");
+            let mut command = shell("printf ran > \"$1\"");
+            command.arg("smoke-preflight").arg(&sentinel);
+            let delayed = std::cell::Cell::new(false);
+            let control = || {
+                if !delayed.replace(true) {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Ok(())
+            };
+            let result = if transport == "observer" {
+                supervise_with_observer_guarded(
+                    &mut command,
+                    Duration::from_millis(50),
+                    Duration::from_millis(100),
+                    &control,
+                    |_, _| Ok(()),
+                )
+                .map(|_| ())
+            } else {
+                run_command_guarded(
+                    &mut command,
+                    (Duration::from_millis(50), Duration::from_millis(100)),
+                    Some(b""),
+                    transport == "pipe",
+                    None,
+                    &control,
+                )
+                .map(|_| ())
+            };
+            assert!(delayed.get());
+            assert!(
+                !sentinel.exists(),
+                "expired {transport} admission must not execute guest bytes"
+            );
+            let error = result.expect_err("preflight consumed the complete execution budget");
+            assert!(error.to_string().contains("timed out"), "{error:#}");
+        }
     }
 
     #[test]

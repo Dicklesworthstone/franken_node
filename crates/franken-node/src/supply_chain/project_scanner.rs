@@ -1,3 +1,4 @@
+use super::module_resolution_graph::{ModuleResolutionGraphError, dependency_topology};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +24,7 @@ pub enum ProjectScanError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    DependencyTopology(ModuleResolutionGraphError),
     InvalidTimestamp,
 }
 
@@ -35,6 +37,7 @@ impl fmt::Display for ProjectScanError {
             ProjectScanError::Json { path, source } => {
                 write!(f, "failed parsing JSON from {}: {source}", path.display())
             }
+            ProjectScanError::DependencyTopology(source) => write!(f, "invalid dependency topology: {source}"),
             ProjectScanError::InvalidTimestamp => write!(f, "scan timestamp must not be blank"),
         }
     }
@@ -45,6 +48,7 @@ impl std::error::Error for ProjectScanError {
         match self {
             ProjectScanError::Io { source, .. } => Some(source),
             ProjectScanError::Json { source, .. } => Some(source),
+            ProjectScanError::DependencyTopology(source) => Some(source),
             ProjectScanError::InvalidTimestamp => None,
         }
     }
@@ -178,7 +182,10 @@ pub fn default_registry_path() -> PathBuf {
 }
 
 pub fn load_default_registry() -> Result<CompatibilityRegistry, ProjectScanError> {
-    load_registry(default_registry_path())
+    parse_registry(
+        Path::new("docs/COMPATIBILITY_REGISTRY.json"),
+        include_str!("../../../../docs/COMPATIBILITY_REGISTRY.json"),
+    )
 }
 
 pub fn load_registry(path: impl AsRef<Path>) -> Result<CompatibilityRegistry, ProjectScanError> {
@@ -193,7 +200,11 @@ pub fn load_registry(path: impl AsRef<Path>) -> Result<CompatibilityRegistry, Pr
             source,
         }
     })?;
-    let value: Value = serde_json::from_str(&text).map_err(|source| ProjectScanError::Json {
+    parse_registry(path, &text)
+}
+
+fn parse_registry(path: &Path, text: &str) -> Result<CompatibilityRegistry, ProjectScanError> {
+    let value: Value = serde_json::from_str(text).map_err(|source| ProjectScanError::Json {
         path: path.to_path_buf(),
         source,
     })?;
@@ -276,10 +287,8 @@ pub fn scan_project_with_registry_at(
     }
 
     let mut api_usage = Vec::new();
-    if project_dir.is_dir() {
-        for source_file in collect_source_files(project_dir)? {
-            api_usage.extend(scan_file(&source_file, registry)?);
-        }
+    for source_file in collect_source_files(project_dir)? {
+        api_usage.extend(scan_file(&source_file, registry)?);
     }
     api_usage.sort_by(|left, right| {
         (
@@ -395,44 +404,77 @@ pub fn scan_text(
 pub fn scan_dependencies(
     project_dir: impl AsRef<Path>,
 ) -> Result<Vec<DependencyRisk>, ProjectScanError> {
-    let package_json_path = project_dir.as_ref().join("package.json");
-    if !package_json_path.exists() {
-        return Ok(Vec::new());
+    let project_dir = project_dir.as_ref();
+    // Preserve manifest-only scans for package managers outside the native
+    // topology reader. A present npm/Bun authority must parse successfully.
+    for name in ["npm-shrinkwrap.json", "package-lock.json", "bun.lock", "bun.lockb"] {
+        let path = project_dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return locked_dependencies(project_dir),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(ProjectScanError::Io { path, source }),
+        }
     }
 
-    let text = crate::bounded_read_to_string(&package_json_path, MAX_PACKAGE_JSON_BYTES).map_err(
-        |source| ProjectScanError::Io {
-            path: package_json_path.clone(),
-            source,
-        },
-    )?;
-    let package: Value = serde_json::from_str(&text).map_err(|source| ProjectScanError::Json {
-        path: package_json_path.clone(),
-        source,
-    })?;
-
+    let path = project_dir.join("package.json");
+    let text = match crate::bounded_read_to_string(&path, MAX_PACKAGE_JSON_BYTES) {
+        Ok(text) => text,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(ProjectScanError::Io { path, source }),
+    };
+    let package: Value = serde_json::from_str(&text)
+        .map_err(|source| ProjectScanError::Json { path, source })?;
     let mut versions = BTreeMap::new();
-    collect_dependencies(package.get("dependencies"), &mut versions);
-    collect_dependencies(package.get("devDependencies"), &mut versions);
-
-    let mut dependencies = Vec::new();
+    for section in ["peerDependencies", "dependencies", "devDependencies", "optionalDependencies"] {
+        collect_dependencies(package.get(section), &mut versions);
+    }
+    let mut packages = BTreeSet::new();
     for (name, version) in versions {
-        let has_native_addon = is_native_addon_package(&name);
-        dependencies.push(DependencyRisk {
-            name,
-            version,
-            has_native_addon,
-            risk_level: if has_native_addon {
-                RiskLevel::Critical
-            } else {
-                RiskLevel::Low
-            },
-            notes: has_native_addon
-                .then(|| "Native addon - requires port or replacement".to_string()),
-        });
+        let actual = dependency_topology::requested_package_name(&name, version.as_deref().unwrap_or(""))
+            .map_err(dependency_error)?;
+        packages.insert((actual.to_owned(), version));
+    }
+    Ok(packages.into_iter().map(|(name, version)| dependency_risk(name, version)).collect())
+}
+
+fn locked_dependencies(project_dir: &Path) -> Result<Vec<DependencyRisk>, ProjectScanError> {
+    let topology = dependency_topology::build(project_dir).map_err(dependency_error)?;
+    let requirements = topology
+        .trust_dependencies(".", true)
+        .map_err(dependency_error)?;
+    // Count a shared package/version once when several importers reach it.
+    let mut packages = BTreeSet::new();
+    for requirement in requirements {
+        let version = requirement
+            .pinned_version
+            .or(requirement.override_request)
+            .unwrap_or(requirement.requested_range);
+        packages.insert((requirement.package_name, version));
     }
 
-    Ok(dependencies)
+    Ok(packages
+        .into_iter()
+        .map(|(name, version)| dependency_risk(name, Some(version)))
+        .collect())
+}
+
+fn dependency_risk(name: String, version: Option<String>) -> DependencyRisk {
+    let has_native_addon = is_native_addon_package(&name);
+    DependencyRisk {
+        name,
+        version,
+        has_native_addon,
+        risk_level: if has_native_addon { RiskLevel::Critical } else { RiskLevel::Low },
+        notes: has_native_addon.then(|| "Native addon - requires port or replacement".to_string()),
+    }
+}
+
+fn dependency_error(error: ModuleResolutionGraphError) -> ProjectScanError {
+    match error {
+        ModuleResolutionGraphError::Io { path, source } => ProjectScanError::Io { path, source },
+        ModuleResolutionGraphError::Json { path, source } => ProjectScanError::Json { path, source },
+        other => ProjectScanError::DependencyTopology(other),
+    }
 }
 
 pub fn verification_report_at(
