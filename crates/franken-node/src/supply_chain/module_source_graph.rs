@@ -2177,6 +2177,7 @@ fn scan(
     let mut strings_discovered = false;
     let mut directory_origin_stable = None;
     let mut path_bindings = None;
+    let mut function_methods = None;
     let mut loads = Vec::new();
     let mut notices = Vec::new();
     let mut cursor = tree.walk();
@@ -2366,7 +2367,21 @@ fn scan(
                         "INDIRECT_REQUIRE",
                         "require is bound, passed or used indirectly; scope/alias analysis is not implemented",
                     ));
-                } else if matches!(spelling, "eval" | "Function" | "createRequire") {
+                } else if spelling == "Function" {
+                    if function_methods.is_none() {
+                        function_methods = Some(PassiveFunctionMethods::discover(
+                            tree.root_node(), text, language, budget,
+                        )?);
+                    }
+                    if !function_methods.as_ref().is_some_and(|methods| {
+                        methods.valid && methods.allowed.contains(&node.id())
+                    }) {
+                        issue = Some((
+                            "DYNAMIC_CODE_OR_LOADER",
+                            "dynamic code or loader factory requires runtime analysis",
+                        ));
+                    }
+                } else if matches!(spelling, "eval" | "createRequire") {
                     issue = Some((
                         "DYNAMIC_CODE_OR_LOADER",
                         "dynamic code or loader factory requires runtime analysis",
@@ -3466,6 +3481,327 @@ fn loader_typeof_probe(mut node: Node<'_>) -> bool {
         } else {
             return false;
         }
+    }
+    false
+}
+
+/// Passive Function prototype methods are invocation/inspection helpers, not
+/// the dynamic Function constructor. Small npm helpers export them directly.
+/// This is a syntactic source-capture exception, not proof of an untouched
+/// intrinsic or a grant of execution, module-loading or code-generation authority.
+/// Every other subtree remains subject to the ordinary scanner.
+#[derive(Default)]
+struct PassiveFunctionMethods {
+    allowed: BTreeSet<usize>,
+    valid: bool,
+}
+
+impl PassiveFunctionMethods {
+    fn discover(
+        root: Node<'_>,
+        source: &str,
+        language: SourceLanguage,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut result = Self {
+            valid: true,
+            ..Self::default()
+        };
+        let mut aliases = BTreeMap::<&str, (usize, usize)>::new();
+        let mut declarations = BTreeSet::new();
+        let mut initializers = BTreeSet::new();
+        let mut mutable_initializers = Vec::new();
+        let mut statements = root.walk();
+        for statement in root.named_children(&mut statements) {
+            if !loader_declaration(statement) {
+                continue;
+            }
+            let mut children = statement.walk();
+            for declaration in statement.named_children(&mut children) {
+                if declaration.kind() != "variable_declarator" {
+                    continue;
+                }
+                let (Some(name), Some(value)) = (
+                    declaration.child_by_field_name("name"),
+                    declaration.child_by_field_name("value"),
+                ) else {
+                    continue;
+                };
+                let value = runtime_operand(value);
+                let alias = value.kind() == "identifier"
+                    && value.utf8_text(source.as_bytes()).ok().is_some_and(|name| {
+                        aliases
+                            .get(name)
+                            .is_some_and(|(_, end)| *end <= value.start_byte())
+                    });
+                if passive_method_source(value, source).is_none() && !alias {
+                    continue;
+                }
+                if name.kind() != "identifier" {
+                    result.valid = false;
+                    continue;
+                }
+                let spelling = name.utf8_text(source.as_bytes()).unwrap_or("");
+                if spelling.contains('\\')
+                    || matches!(spelling, "Function" | "eval" | "require" | "createRequire")
+                    || aliases.contains_key(spelling)
+                {
+                    result.valid = false;
+                    continue;
+                }
+                if aliases.len() >= MAX_SITES {
+                    return Err(limit());
+                }
+                aliases.insert(spelling, (name.id(), declaration.end_byte()));
+                declarations.insert(declaration.id());
+                initializers.insert(value.id());
+                if !keyword(statement, "const") {
+                    mutable_initializers.push(declaration.end_byte());
+                }
+            }
+        }
+        // A hoisted callback must not read a var/let helper before its
+        // initializer. Use the same prelude discipline as require aliases.
+        let mut prelude_end = 0;
+        let mut statements = root.walk();
+        for statement in root.named_children(&mut statements) {
+            let admitted = match statement.kind() {
+                "import_statement"
+                | "comment"
+                | "empty_statement"
+                | "function_declaration"
+                | "generator_function_declaration" => true,
+                "expression_statement" => statement
+                    .named_child(0)
+                    .is_some_and(|expression| expression.kind() == "string"),
+                _ if loader_declaration(statement) => {
+                    let mut children = statement.walk();
+                    statement.named_children(&mut children).all(|declaration| {
+                        declaration.kind() == "comment" || declarations.contains(&declaration.id())
+                    })
+                }
+                _ => false,
+            };
+            if !admitted {
+                break;
+            }
+            prelude_end = statement.end_byte();
+        }
+        result.valid &= mutable_initializers.iter().all(|end| *end <= prelude_end);
+
+        let mut cursor = root.walk();
+        let mut type_context = vec![false];
+        loop {
+            budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
+            if budget.ast_nodes > MAX_AST_NODES {
+                return Err(limit());
+            }
+            let node = cursor.node();
+            let erased = language.is_typescript()
+                && (*type_context.last().expect("root context") || erased_region(node));
+            if !erased
+                && matches!(
+                    node.kind(),
+                    "identifier"
+                        | "type_identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                )
+            {
+                let spelling = node.utf8_text(source.as_bytes()).unwrap_or("");
+                if spelling.contains('\\') {
+                    // Escaped bindings need decoded general scope analysis.
+                    result.valid = false;
+                } else if spelling == "Function" {
+                    if let Some(method) = passive_method_for_constructor(node, source)
+                        && (initializers.contains(&method.id())
+                            || passive_method_use(method, source))
+                    {
+                        result.allowed.insert(node.id());
+                    } else {
+                        result.valid = false;
+                    }
+                } else if let Some((declaration, available_after)) = aliases.get(spelling)
+                    && node.id() != *declaration
+                    && !initializers.contains(&node.id())
+                {
+                    result.valid &=
+                        node.start_byte() >= *available_after && passive_method_use(node, source);
+                }
+            }
+            if !erased
+                && matches!(node.kind(), "member_expression" | "subscript_expression")
+                && node.child_by_field_name("object").is_some_and(|object| {
+                    let object = runtime_operand(object);
+                    object.kind() == "identifier"
+                        && object.utf8_text(source.as_bytes()).is_ok_and(|name| {
+                            matches!(name, "globalThis" | "global" | "window" | "self")
+                        })
+                })
+                && named_member(node, "Function", source)
+            {
+                result.valid = false;
+            }
+            if cursor.goto_first_child() {
+                type_context.push(erased);
+                continue;
+            }
+            loop {
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return Ok(result);
+                }
+                type_context.pop();
+            }
+        }
+    }
+}
+
+fn passive_method_optional(node: Node<'_>) -> bool {
+    let mut children = node.walk();
+    node.children(&mut children)
+        .any(|child| matches!(child.kind(), "optional_chain" | "?."))
+}
+
+fn passive_method_member(node: Node<'_>, source: &str) -> bool {
+    let node = runtime_operand(node);
+    !passive_method_optional(node)
+        && ["call", "apply", "bind", "toString"]
+            .iter()
+            .any(|name| named_member(node, name, source))
+}
+
+fn passive_method_source<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    let method = runtime_operand(node);
+    if !passive_method_member(method, source) {
+        return None;
+    }
+    let prototype = runtime_operand(method.child_by_field_name("object")?);
+    if !named_member(prototype, "prototype", source) || passive_method_optional(prototype) {
+        return None;
+    }
+    let constructor = runtime_operand(prototype.child_by_field_name("object")?);
+    (constructor.kind() == "identifier"
+        && constructor.utf8_text(source.as_bytes()) == Ok("Function"))
+    .then_some(constructor)
+}
+
+fn passive_method_for_constructor<'tree>(
+    mut node: Node<'tree>,
+    source: &str,
+) -> Option<Node<'tree>> {
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let parent = node.parent()?;
+        if wrapper_operand(parent).is_some_and(|operand| operand.id() == node.id()) {
+            node = parent;
+            continue;
+        }
+        if !parent
+            .child_by_field_name("object")
+            .is_some_and(|object| object.id() == node.id())
+        {
+            return None;
+        }
+        if passive_method_source(parent, source).is_some() {
+            return Some(parent);
+        }
+        if !named_member(parent, "prototype", source) {
+            return None;
+        }
+        node = parent;
+    }
+    None
+}
+
+fn passive_method_use(mut node: Node<'_>, source: &str) -> bool {
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if wrapper_operand(parent).is_some_and(|operand| operand.id() == node.id()) {
+            node = parent;
+            continue;
+        }
+        if passive_method_member(parent, source)
+            && parent
+                .child_by_field_name("object")
+                .is_some_and(|object| object.id() == node.id())
+        {
+            node = parent;
+            continue;
+        }
+        if parent.kind() == "call_expression"
+            && !passive_method_optional(parent)
+            && parent
+                .child_by_field_name("function")
+                .is_some_and(|callee| callee.id() == node.id())
+        {
+            // Do not admit property/constructor extraction from a call result,
+            // including a bind result. Call results otherwise remain ordinary
+            // guest values; this is not a whole-language information-flow proof.
+            let mut result = parent;
+            for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+                let Some(use_site) = result.parent() else {
+                    return true;
+                };
+                if wrapper_operand(use_site).is_some_and(|operand| operand.id() == result.id()) {
+                    result = use_site;
+                    continue;
+                }
+                if use_site.kind() == "call_expression"
+                    && !passive_method_optional(use_site)
+                    && use_site
+                        .child_by_field_name("function")
+                        .is_some_and(|callee| callee.id() == result.id())
+                {
+                    result = use_site;
+                    continue;
+                }
+                return !matches!(
+                    use_site.kind(),
+                    "member_expression" | "subscript_expression" | "new_expression"
+                );
+            }
+            return false;
+        }
+        if loader_typeof_probe(node) {
+            return true;
+        }
+        if parent.kind() == "assignment_expression"
+            && keyword(parent, "=")
+            && parent
+                .child_by_field_name("right")
+                .is_some_and(|right| right.id() == node.id())
+            && parent.child_by_field_name("left").is_some_and(|left| {
+                named_member(left, "exports", source)
+                    && !passive_method_optional(runtime_operand(left))
+                    && runtime_operand(left)
+                        .child_by_field_name("object")
+                        .is_some_and(|object| {
+                            let object = runtime_operand(object);
+                            object.kind() == "identifier"
+                                && object.utf8_text(source.as_bytes()) == Ok("module")
+                        })
+            })
+        {
+            // The export must discard its assignment result. In particular,
+            // `(module.exports = Function.prototype.call).constructor` is not
+            // a passive terminal export.
+            let mut export = parent;
+            for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+                let Some(statement) = export.parent() else {
+                    return false;
+                };
+                if wrapper_operand(statement).is_some_and(|operand| operand.id() == export.id()) {
+                    export = statement;
+                    continue;
+                }
+                return statement.kind() == "expression_statement";
+            }
+        }
+        return false;
     }
     false
 }
@@ -8703,6 +9039,267 @@ else{module.exports=load('./library.cjs');}
                 "ERR_MODULE_REGISTRY_ROUTE"
             );
         }
+    }
+
+    #[test]
+    fn passive_function_methods_accept_exact_reads_and_proved_local_aliases() {
+        // ECMA-262 20.2.3: these methods invoke/inspect existing functions;
+        // selecting one is not a call to the Function constructor.
+        for source in [
+            "module.exports = Function.prototype.call;",
+            "module.exports = Function.prototype.apply;",
+            "module.exports = Function.prototype.bind;",
+            "module.exports = Function.prototype.toString;",
+            "module['exports'] = ((Function['prototype']['c' + 'all']));",
+            "console.log(typeof Function.prototype.call);",
+            "Function.prototype.call.call(function(a,b){return a+b}, null, 40, 2);",
+            "Function.prototype.apply.call(function(a,b){return a+b}, null, [40,2]);",
+            "Function.prototype.bind.call(function(a,b){return a+b}, null, 40)(2);",
+            "Function.prototype.toString.call(function add(a,b){return a+b});",
+            "const invoke = Function.prototype.call; invoke.call(fn, null, 42);",
+            "const invoke = Function.prototype.call; const alias = invoke; module.exports = alias;",
+            "'use strict'; var invoke = Function.prototype.call; var alias = invoke; module.exports = alias;",
+            "interface Types { Function: Function; } const invoke = (Function.prototype.call as Callable); (invoke as Callable).call(fn, null);",
+        ] {
+            let (loads, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::TypeScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed, "{source}");
+            assert!(
+                loads.is_empty(),
+                "a method read creates no module request: {source}"
+            );
+            assert!(notices.is_empty(), "{source}: {notices:?}");
+        }
+    }
+
+    #[test]
+    fn passive_function_methods_refuse_codegen_mutation_shadowing_and_escape() {
+        for source in [
+            "Function('return 1')();",
+            "new Function('return 1');",
+            "module.exports = Function;",
+            "module.exports = Function.prototype;",
+            "const prototype = Function.prototype; prototype.call(fn);",
+            "Function.prototype.constructor('return 1')();",
+            "(Function.prototype.call).constructor('return 1')();",
+            "Function.prototype.call['con' + 'structor']('return 1')();",
+            "Function.prototype.call.bind(fn).constructor('return 1')();",
+            "Function.prototype.call.bind(fn)().constructor('return 1')();",
+            "(module.exports = Function.prototype.call).constructor('return 1')();",
+            "module.exports = Function.prototype[method];",
+            "module.exports = Function.prototype.call[method];",
+            "Function.prototype.call = replacement;",
+            "delete Function.prototype.call;",
+            "Function.prototype.call++;",
+            "([Function.prototype.call] = values);",
+            "({value: Function.prototype.call} = record);",
+            "for (Function.prototype.call of values) {}",
+            "const Function = replacement; module.exports = Function.prototype.call;",
+            "function nested(Function) { return typeof Function.prototype.call; }",
+            "globalThis.Function = replacement; module.exports = Function.prototype.call;",
+            "const invoke = Function.prototype.call; invoke = replacement;",
+            "let invoke = Function.prototype.call; invoke++;",
+            "const invoke = Function.prototype.call; ({invoke} = record);",
+            "const invoke = Function.prototype.call; invoke.call = replacement;",
+            "const invoke = Function.prototype.call; function nested(invoke) { invoke(); }",
+            "const invoke = Function.prototype.call; invoke.constructor('return 1')();",
+            "const invoke = Function.prototype.call; save(invoke);",
+            "const invoke = Function.prototype.call; function escape() { return invoke; }",
+            "const invoke = Function.prototype.call; module.exports = {invoke};",
+            "const alias = invoke; const invoke = Function.prototype.call; module.exports = alias;",
+            "early(); var invoke = Function.prototype.call; function early() { invoke.call(fn); }",
+            r"const invoke = Function.prototype.call; const \u0069nvoke = replacement;",
+            "module.exports = Function?.prototype.call;",
+            "module.exports = Function.prototype?.call;",
+            "Function.prototype.call?.(fn);",
+            "save(Function.prototype.call);",
+        ] {
+            let (_, notices, _) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::TypeScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(
+                notices
+                    .iter()
+                    .any(|notice| notice.code == "DYNAMIC_CODE_OR_LOADER"),
+                "unproved Function use became admissible: {source}: {notices:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn passive_function_methods_preserve_actual_and_unbounded_module_requests() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "value.cjs", "module.exports = 42;");
+        put(
+            root.path(),
+            "app.cjs",
+            "Function.prototype.call.call(function() { return require('./value.cjs'); }, null);",
+        );
+        let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(
+            captured.report().fully_resolved,
+            "{:?}",
+            captured.report().diagnostics
+        );
+        assert_eq!(paths(&captured), ["app.cjs", "value.cjs"]);
+        assert_eq!(captured.report().edges.len(), 1);
+        assert_eq!(captured.report().edges[0].kind, LoadKind::Require);
+        assert_eq!(captured.report().edges[0].state, EdgeState::Resolved);
+
+        for source in [
+            "module.exports = Function.prototype.call; require(name);",
+            "Function.prototype.call.call(function() { return import(name); }, null);",
+            "Function.prototype.call.call(require, null, './value.cjs');",
+            "Function.prototype.call.call(eval, null, 'require(name)');",
+            "Function.prototype.call.call(Function, null, 'return require(name)');",
+        ] {
+            put(root.path(), "app.cjs", source);
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!captured.report().fully_resolved, "{source}");
+            assert!(
+                !captured.report().diagnostics.is_empty()
+                    || captured
+                        .report()
+                        .edges
+                        .iter()
+                        .any(|edge| edge.state == EdgeState::NonLiteral),
+                "method recognition must not hide an unproved loader: {source}",
+            );
+        }
+    }
+
+    fn put_passive_function_package(root: &Path) {
+        put(
+            root,
+            "node_modules/function-helpers/package.json",
+            r#"{
+            "name":"function-helpers",
+            "exports":{"./call":"./call.cjs","./apply":"./apply.cjs",
+                "./bind":"./bind.cjs","./toString":"./toString.cjs"}
+        }"#,
+        );
+        // Same direct export shape as the real call-bind-apply-helpers package:
+        // https://github.com/ljharb/call-bind-apply-helpers/blob/main/functionCall.js
+        for method in ["call", "apply", "bind", "toString"] {
+            put(
+                root,
+                &format!("node_modules/function-helpers/{method}.cjs"),
+                &format!("'use strict';\nmodule.exports = Function.prototype.{method};\n"),
+            );
+        }
+        put(
+            root,
+            "app.cjs",
+            r#"
+const call = require('function-helpers/call');
+const apply = require('function-helpers/apply');
+const bind = require('function-helpers/bind');
+const inspect = require('function-helpers/toString');
+function add(a, b) { return this.base + a + b; }
+const receiver = {base: 10};
+console.log(call.call(add, receiver, 20, 12),
+    apply.call(add, receiver, [20, 12]),
+    bind.call(add, receiver, 20)(12),
+    inspect.call(add).startsWith('function add'));
+"#,
+        );
+    }
+
+    #[test]
+    fn passive_function_methods_admit_real_package_export_shape_without_new_authority() {
+        let root = tempfile::tempdir().unwrap();
+        put_passive_function_package(root.path());
+        let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(
+            captured.report().fully_resolved,
+            "{:?}",
+            captured.report().diagnostics
+        );
+        assert_eq!(captured.report().modules.len(), 5);
+        assert_eq!(captured.report().edges.len(), 4);
+        assert!(
+            captured.report().edges.iter().all(|edge| {
+                edge.kind == LoadKind::Require && edge.state == EdgeState::Resolved
+            })
+        );
+        assert!(!captured.report().runtime_completeness);
+        assert!(!captured.report().execution_performed);
+        assert!(!captured.report().release_certification);
+        let pin = captured.report().input_hash.clone();
+        assert!(registry::PinnedModuleRegistry::new(captured, &pin).is_ok());
+    }
+
+    #[test]
+    fn passive_function_methods_package_observation_matches_live_node() {
+        let root = tempfile::tempdir().unwrap();
+        put_passive_function_package(root.path());
+        let output = match std::process::Command::new("node")
+            .arg("app.cjs")
+            .current_dir(root.path())
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("live Node observation not run: node is not installed");
+                return;
+            }
+            Err(error) => panic!("failed to execute live Node observation: {error}"),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"42 42 42 true\n");
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn passive_function_methods_bound_reference_proof_work() {
+        let source = format!(
+            "Function.prototype.call{}(fn);",
+            ".call".repeat(MAX_STRING_EXPRESSION_DEPTH + 1)
+        );
+        let (_, notices, _) = scan(
+            &mut Parser::new(),
+            source.as_bytes(),
+            SourceLanguage::JavaScript,
+            &mut Budget::default(),
+        )
+        .unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.code == "DYNAMIC_CODE_OR_LOADER")
+        );
+        let mut budget = Budget {
+            ast_nodes: MAX_AST_NODES - 1,
+            ..Budget::default()
+        };
+        assert_eq!(
+            scan(
+                &mut Parser::new(),
+                b"module.exports = Function.prototype.call;",
+                SourceLanguage::JavaScript,
+                &mut budget
+            )
+            .unwrap_err()
+            .code,
+            "ERR_MODULE_RESOLUTION_LIMIT"
+        );
     }
 
     #[test]
