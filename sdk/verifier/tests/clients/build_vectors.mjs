@@ -180,9 +180,13 @@ function nondeterminismTrace() {
     deterministic_witness: { event_count: 0, digest: 0xcbf29ce484222325n },
   };
 }
+const historicalWitness = JSON.parse(readFileSync(join(dirname(sourceCapsulesPath), "native_completed_ir4.json"), "utf8"));
 function captured(state) {
   const expected = { terminal_state: state, trace_id: "trace-vector-1", console_output: [] };
-  if (state === "completed") Object.assign(expected, { ir4_witness: {}, execution_value: "42", instructions_executed: 7, nondeterminism_trace: nondeterminismTrace(), lane: "deterministic", exit_code: null, decisions: null });
+  if (state === "completed") {
+    const witness = clone(historicalWitness);
+    Object.assign(expected, { ir4_witness: witness, execution_value: "42", instructions_executed: witness.instructions_executed, nondeterminism_trace: nondeterminismTrace(), lane: "deterministic", exit_code: null, decisions: null });
+  }
   if (state === "uncaught_exception") expected.exception_value = "";
   if (state === "engine_failure") Object.assign(expected, { reason: { kind: "instruction_budget_exhausted", budget: 100 }, diagnostic: "PRIVATE-DIAGNOSTIC-SENTINEL" });
   return { package: { extension_id: "test", source: "PRIVATE-SOURCE-SENTINEL", capabilities: ["builtin"] }, orchestrator: {}, runtime: { execution: { deterministic_budget: 100, throughput_budget: 200 } }, ambient_authority: "deny_all", host_io_exception_provenance: "provider_internal", process_argv: ["PRIVATE-ARGV-SENTINEL"], host_effect_transcript: [], expected };
@@ -220,6 +224,15 @@ for (const state of ["completed", "uncaught_exception", "engine_failure"]) {
     expected[field] = mutate(nondeterminismTrace());
     add(`capture_trace_${state}_${name}`, "incident-bundle", withCapture(canonical(candidate)), "EVIDENCE_INVALID");
   }
+}
+for (const [name, change] of [
+  ["missing_witness", (expected) => { expected.ir4_witness = {}; }],
+  ["wrong_outcome", (expected) => { expected.ir4_witness.outcome = "Timeout"; }],
+  ["work_mismatch", (expected) => { expected.instructions_executed += 1; }],
+]) {
+  const candidate = captured("completed");
+  change(candidate.expected);
+  add(`capture_ir4_${name}`, "incident-bundle", withCapture(canonical(candidate)), "EVIDENCE_INVALID");
 }
 const rawCapture = canonical(captured("completed"));
 add("unsupported_signed_capture", "incident-bundle", withCapture(rawCapture, { schema_version: "franken-node/native-replay-capture/v99" }), "EVIDENCE_INVALID");

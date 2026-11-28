@@ -4,7 +4,7 @@
 //! Ed25519 anchor and replay-structure checks. Raw JSON is signed as a string:
 //! outer duplicate-key checks cannot see duplicate members inside that string.
 //! This module checks its own envelope/digest, embedded source-capsule byte
-//! integrity, terminal declaration and nondeterminism transcript structure, not
+//! integrity, completion witness linkage, terminal declaration and recorded trace structure, not
 //! graph resolution, IR correctness, event values, provider outcomes, cleanup
 //! certification or replayability.
 //! Frozen captures also bind the package's portable entry identity and active
@@ -481,6 +481,98 @@ fn validate_failure_context(value: &Value) -> Result<()> {
     Ok(())
 }
 
+// Both IR3 hashes are commitments from the recorder. Verify their linkage
+// and the IR4 wire records without recompiling or executing any guest code.
+fn validate_completed_witness(payload: &Value) -> Result<()> {
+    const FIELD: &str = ".payload.expected.ir4_witness";
+    let expected = &payload["expected"];
+    let witness = &expected["ir4_witness"];
+    let header = &witness["header"];
+    let hash = &witness["executed_ir3_hash"];
+    let byte_digest = |value: &Value| {
+        value.as_array().is_some_and(|bytes| {
+            bytes.len() == 32
+                && bytes
+                    .iter()
+                    .all(|byte| byte.as_u64().is_some_and(|n| n <= 255))
+        })
+    };
+    let u32_field = |value: &Value| value.as_u64().is_some_and(|n| u32::try_from(n).is_ok());
+
+    if header["level"] != "Ir4"
+        || !["major", "minor", "patch"]
+            .iter()
+            .all(|name| u32_field(&header["schema_version"][*name]))
+        || !header["source_label"].is_string()
+        || !byte_digest(hash)
+        || &header["source_hash"] != hash
+        || witness["outcome"] != "Completed"
+        || witness["instructions_executed"].as_u64().is_none()
+        || witness["instructions_executed"] != expected["instructions_executed"]
+        || witness["duration_ticks"].as_u64().is_none()
+        || !array(&witness["active_specialization_ids"], FIELD)?
+            .iter()
+            .all(Value::is_string)
+    {
+        return Err(invalid(
+            FIELD,
+            "invalid completed witness header, outcome or counters",
+        ));
+    }
+    let mut previous = None;
+    for event in array(&witness["events"], FIELD)? {
+        let sequence = event["seq"]
+            .as_u64()
+            .ok_or_else(|| invalid(FIELD, "invalid witness event sequence"))?;
+        if previous.is_some_and(|last| last >= sequence)
+            || !u32_field(&event["instruction_index"])
+            || !byte_digest(&event["payload_hash"])
+            || event["timestamp_tick"].as_u64().is_none()
+            || !matches!(
+                event["kind"].as_str(),
+                Some(
+                    "HostcallDispatched"
+                        | "CapabilityChecked"
+                        | "ExceptionRaised"
+                        | "GcTriggered"
+                        | "ExecutionCompleted"
+                        | "FlowLabelChecked"
+                        | "DeclassificationRequested"
+                        | "ContainmentAction"
+                )
+            )
+        {
+            return Err(invalid(FIELD, "invalid or unordered witness event"));
+        }
+        previous = Some(sequence);
+    }
+    for decision in array(&witness["hostcall_decisions"], FIELD)? {
+        let tag = text(&decision["capability"], FIELD)?;
+        if decision["seq"].as_u64().is_none()
+            || !decision["allowed"].is_boolean()
+            || !u32_field(&decision["instruction_index"])
+        {
+            return Err(invalid(FIELD, "invalid witness hostcall decision"));
+        }
+        if payload.get("module_sources").is_none()
+            && matches!(
+                tag,
+                "module_load"
+                    | "module:require"
+                    | "module:import"
+                    | "module.import"
+                    | "module:dynamic_import"
+            )
+        {
+            return Err(invalid(
+                FIELD,
+                "module hostcall requires captured module sources",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn terminal(payload: &Value) -> Result<CapturedNativeTerminalState> {
     let expected = &payload["expected"];
     object(expected, ".payload.expected")?;
@@ -495,7 +587,7 @@ fn terminal(payload: &Value) -> Result<CapturedNativeTerminalState> {
                 COMPLETED_FIELDS,
                 &["exit_code"],
             )?;
-            object(&expected["ir4_witness"], ".payload.expected.ir4_witness")?;
+            validate_completed_witness(payload)?;
             validate_nondeterminism_trace(
                 &expected["nondeterminism_trace"],
                 ".payload.expected.nondeterminism_trace",
@@ -505,12 +597,6 @@ fn terminal(payload: &Value) -> Result<CapturedNativeTerminalState> {
                 ".payload.expected.execution_value",
             )?;
             text(&expected["lane"], ".payload.expected.lane")?;
-            if expected["instructions_executed"].as_u64().is_none() {
-                return Err(invalid(
-                    ".payload.expected.instructions_executed",
-                    "expected unsigned integer",
-                ));
-            }
             if let Some(exit) = expected.get("exit_code")
                 && !exit.is_null()
                 && !exit
@@ -1064,9 +1150,16 @@ pub(in crate::incident_bundle) mod tests {
         let mut expected = json!({"terminal_state":state,"trace_id":"trace-1","console_output":[]});
         match state {
             "completed" => {
-                expected["ir4_witness"] = json!({});
+                // IR4 field from the pinned engine's perf_h2/run_output.golden.json
+                // (ed33d8b563bba2a445cc12439ee3b7de960a87c9). The enclosing
+                // synthetic incident is not a replay of that benchmark.
+                let witness: Value = serde_json::from_str(include_str!(
+                    "../tests/fixtures/native_completed_ir4.json"
+                ))
+                .unwrap();
+                expected["instructions_executed"] = witness["instructions_executed"].clone();
+                expected["ir4_witness"] = witness;
                 expected["execution_value"] = json!("42");
-                expected["instructions_executed"] = json!(7);
                 expected["nondeterminism_trace"] = empty_nondeterminism_trace();
                 expected["lane"] = json!("deterministic");
                 expected["exit_code"] = Value::Null;
@@ -1182,6 +1275,56 @@ pub(in crate::incident_bundle) mod tests {
         }
         value["package"]["capabilities"] = json!(["fs_read"]);
         reject(&value);
+    }
+
+    #[test]
+    fn completed_incident_authenticates_consistent_ir4_witness_metadata() {
+        use super::super::verify_incident_bundle;
+        let anchor = signing_key().verifying_key();
+        let verify_signed = |value: &Value| {
+            let mut initial = with_run_context("completed");
+            initial["native_replay"] = captured(value)["native_replay"].clone();
+            verify_incident_bundle(&signed_bundle(initial), &anchor)
+        };
+        let valid = payload("completed");
+        verify_signed(&valid).unwrap();
+        let witness = &valid["expected"]["ir4_witness"];
+        let event = &witness["events"][0];
+        for (path, replacement) in [
+            ("", json!({})),
+            ("/header/level", json!("Ir3")),
+            ("/header/source_hash", json!(vec![0; 32])),
+            ("/executed_ir3_hash", json!([256])),
+            ("/outcome", json!("Exception")),
+            ("/instructions_executed", json!(0)),
+            ("/events", json!([event, event])),
+            ("/events/0/payload_hash", json!(false)),
+            ("/hostcall_decisions", json!([{}])),
+        ] {
+            let mut value = valid.clone();
+            *value["expected"]["ir4_witness"].pointer_mut(path).unwrap() = replacement;
+            assert!(
+                matches!(verify_signed(&value), Err(IncidentBundleError::Structure {path, ..})
+                if path.ends_with(".payload.expected.ir4_witness"))
+            );
+        }
+
+        for tag in [
+            "module_load",
+            "module:require",
+            "module:import",
+            "module.import",
+            "module:dynamic_import",
+        ] {
+            let mut value = valid.clone();
+            value["expected"]["ir4_witness"]["hostcall_decisions"] = json!([{
+                "seq": 1, "instruction_index": 4, "allowed": true, "capability": tag
+            }]);
+            assert!(verify_signed(&value).is_err(), "{tag}");
+            value["module_sources"] = module_capsule::tests::producer_sources();
+            value["package"] = module_capsule::tests::producer_package();
+            verify_signed(&value).unwrap();
+        }
     }
 
     #[test]
@@ -2008,7 +2151,8 @@ pub(in crate::incident_bundle) mod tests {
         let vector = &vectors["vectors"][vector_index];
         let mut initial = with_run_context(state);
         let mut payload: Value =
-            serde_json::from_str(initial["native_replay"]["payload_json"].as_str().unwrap()).unwrap();
+            serde_json::from_str(initial["native_replay"]["payload_json"].as_str().unwrap())
+                .unwrap();
         payload["module_sources"] = vector["module_sources"].clone();
         payload["package"]["source"] = vector["project_files"]["app.mjs"].clone();
         payload["package"]["module_root"] = json!("/captured");
@@ -2037,7 +2181,8 @@ pub(in crate::incident_bundle) mod tests {
         let foreign = incident_with_graph_sources(0, "completed");
         verify_incident_bundle(&foreign, &key).unwrap();
         assert_eq!(
-            verify_incident_bundle_with_graph_report(&foreign, &key, None, None, report).unwrap_err(),
+            verify_incident_bundle_with_graph_report(&foreign, &key, None, None, report)
+                .unwrap_err(),
             IncidentBundleError::SourceGraphInvalid
         );
         let bytes = incident_with_graph_sources(2, "completed");
