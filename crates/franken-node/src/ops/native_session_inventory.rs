@@ -2733,6 +2733,180 @@ fn database_state_fingerprint(protected_root: &Path) -> Option<DatabaseStateFing
     })
 }
 
+#[cfg(unix)]
+const INVENTORY_USAGE_HINT_FILE: &str = "native-sessions.usage-hint.json";
+#[cfg(unix)]
+const INVENTORY_USAGE_HINT_SCHEMA: &str = "franken-node/native-session-usage-hint/v1";
+#[cfg(unix)]
+const INVENTORY_USAGE_HINT_DOMAIN: &[u8] = b"franken-node:native-session-usage-hint:v1:";
+#[cfg(unix)]
+const MAX_INVENTORY_USAGE_HINT_BYTES: u64 = 4096;
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct InventoryUsageHintPayload {
+    schema_version: String,
+    product_root_key_id: String,
+    db_dev: u64,
+    db_ino: u64,
+    db_len: u64,
+    db_header_hex: String,
+    wal_identity: Option<PrivateFileIdentity>,
+    wal_sha256_hex: Option<String>,
+    count: usize,
+    bytes: usize,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedInventoryUsageHint {
+    payload: InventoryUsageHintPayload,
+    signature_hex: String,
+}
+
+#[cfg(unix)]
+fn inventory_usage_hint_signing_bytes(payload: &InventoryUsageHintPayload) -> Option<Vec<u8>> {
+    let encoded = serde_json::to_vec(payload).ok()?;
+    let mut message = Vec::with_capacity(INVENTORY_USAGE_HINT_DOMAIN.len() + encoded.len());
+    message.extend_from_slice(INVENTORY_USAGE_HINT_DOMAIN);
+    message.extend_from_slice(&encoded);
+    Some(message)
+}
+
+/// Persists a non-authoritative, Ed25519-signed reservation-usage hint bound to
+/// the exact post-commit `DatabaseStateFingerprint` (DB header + bounded WAL
+/// SHA-256). Intentionally performs zero `fsync`s: if lost, corrupted, stale,
+/// or mismatched on the next `admit`, admission transparently falls back to the
+/// full SQL `inventory_reservation_usage` query.
+#[cfg(unix)]
+fn write_inventory_usage_hint(
+    protected_root: &Path,
+    product_root_key_id: &str,
+    product_root: &ed25519_dalek::SigningKey,
+    count: usize,
+    bytes: usize,
+) -> Option<()> {
+    use ed25519_dalek::Signer as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let expected_uid = rustix::process::geteuid().as_raw();
+    let hint_path = protected_root.join(INVENTORY_USAGE_HINT_FILE);
+    match std::fs::symlink_metadata(&hint_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || (meta.permissions().mode() & 0o077) != 0
+                || meta.nlink() != 1
+                || meta.uid() != expected_uid
+            {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    let fp = database_state_fingerprint(protected_root)?;
+    let payload = InventoryUsageHintPayload {
+        schema_version: INVENTORY_USAGE_HINT_SCHEMA.to_owned(),
+        product_root_key_id: product_root_key_id.to_owned(),
+        db_dev: fp.db_identity.0,
+        db_ino: fp.db_identity.1,
+        db_len: fp.db_identity.2,
+        db_header_hex: hex::encode(&fp.db_header),
+        wal_identity: fp.wal.as_ref().map(|w| w.identity),
+        wal_sha256_hex: fp.wal.as_ref().map(|w| hex::encode(w.sha256)),
+        count,
+        bytes,
+    };
+    let signing_bytes = inventory_usage_hint_signing_bytes(&payload)?;
+    let signature = product_root.sign(&signing_bytes);
+    let envelope = SignedInventoryUsageHint {
+        payload,
+        signature_hex: hex::encode(signature.to_bytes()),
+    };
+    let serialized = serde_json::to_vec(&envelope).ok()?;
+    if serialized.len() as u64 > MAX_INVENTORY_USAGE_HINT_BYTES {
+        return None;
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(protected_root).ok()?;
+    staged
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .ok()?;
+    staged.write_all(&serialized).ok()?;
+    staged.persist(&hint_path).ok()?;
+    Some(())
+}
+
+/// Reads and verifies the signed advisory usage hint against the live
+/// `DatabaseStateFingerprint`. Returns `Some((count, bytes))` only when the
+/// file is private/owned, validly Ed25519-signed by `verifying_key`, and bound
+/// byte-for-byte to the current DB header and full WAL SHA-256.
+#[cfg(unix)]
+fn read_verified_inventory_usage_hint(
+    protected_root: &Path,
+    expected_key_id: &str,
+    verifying_key: &ed25519_dalek::VerifyingKey,
+) -> Option<(usize, usize)> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let expected_uid = rustix::process::geteuid().as_raw();
+    let hint_path = protected_root.join(INVENTORY_USAGE_HINT_FILE);
+    let file = std::fs::File::from(
+        open(
+            &hint_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || (meta.permissions().mode() & 0o077) != 0
+        || meta.nlink() != 1
+        || meta.uid() != expected_uid
+        || meta.len() > MAX_INVENTORY_USAGE_HINT_BYTES
+    {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_INVENTORY_USAGE_HINT_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_INVENTORY_USAGE_HINT_BYTES {
+        return None;
+    }
+    let envelope: SignedInventoryUsageHint = serde_json::from_slice(&raw).ok()?;
+    if envelope.payload.schema_version != INVENTORY_USAGE_HINT_SCHEMA
+        || envelope.payload.product_root_key_id != expected_key_id
+    {
+        return None;
+    }
+    let sig_bytes = hex::decode(&envelope.signature_hex).ok()?;
+    let sig_array: [u8; 64] = sig_bytes.try_into().ok()?;
+    let signature = ed25519_dalek::Signature::from_bytes(&sig_array);
+    let signing_bytes = inventory_usage_hint_signing_bytes(&envelope.payload)?;
+    verifying_key
+        .verify_strict(&signing_bytes, &signature)
+        .ok()?;
+    let current_fp = database_state_fingerprint(protected_root)?;
+    if envelope.payload.db_dev != current_fp.db_identity.0
+        || envelope.payload.db_ino != current_fp.db_identity.1
+        || envelope.payload.db_len != current_fp.db_identity.2
+        || envelope.payload.db_header_hex != hex::encode(&current_fp.db_header)
+        || envelope.payload.wal_identity != current_fp.wal.as_ref().map(|w| w.identity)
+        || envelope.payload.wal_sha256_hex != current_fp.wal.as_ref().map(|w| hex::encode(w.sha256))
+    {
+        return None;
+    }
+    Some((envelope.payload.count, envelope.payload.bytes))
+}
+
 struct CachedOutcomeSigningContext {
     product_root: ed25519_dalek::SigningKey,
     verifying_key: ed25519_dalek::VerifyingKey,
@@ -2855,7 +3029,7 @@ fn write_observed_outcome_with_verified_usage(
     outcome: &NativeSessionOutcome,
     count: usize,
     bytes: usize,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
     let rows = tx.query_with_params(
         "SELECT admission_json, outcome_json FROM native_sessions WHERE session_nonce = ?1;",
         &[SqliteValue::Text(
@@ -2899,7 +3073,8 @@ fn write_observed_outcome_with_verified_usage(
             bytes
         }
     };
-    check_reservation_usage(count, post_bytes, MAX_STORED_SESSIONS, MAX_RESERVED_BYTES)
+    check_reservation_usage(count, post_bytes, MAX_STORED_SESSIONS, MAX_RESERVED_BYTES)?;
+    Ok((count, post_bytes))
 }
 
 /// Combined single-query outcome persistence and reservation bounds check for
@@ -2910,7 +3085,7 @@ fn write_observed_outcome_and_check_bounds(
     tx: &mut Transaction<'_>,
     expected_admission: &NativeSessionAdmission,
     outcome: &NativeSessionOutcome,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
     let rows = tx.query_with_params(
         &format!(
             "SELECT
@@ -2974,7 +3149,8 @@ fn write_observed_outcome_and_check_bounds(
             bytes
         }
     };
-    check_reservation_usage(count, post_bytes, MAX_STORED_SESSIONS, MAX_RESERVED_BYTES)
+    check_reservation_usage(count, post_bytes, MAX_STORED_SESSIONS, MAX_RESERVED_BYTES)?;
+    Ok((count, post_bytes))
 }
 
 fn write_observed_outcome(
@@ -3388,6 +3564,12 @@ impl NativeSessionInventoryGuard {
         // transaction retries. Its receipt is issued only after this unique
         // insertion commits, so a duplicate/losing admission cannot create a
         // false never-spawned receipt for an already running worker.
+        #[cfg(unix)]
+        let pre_admit_usage_hint = read_verified_inventory_usage_hint(
+            protected_root,
+            &admission.product_root_key_id,
+            &verifying_key,
+        );
         let mut refused_outcome = None;
         let mut commit_attempt = 0_u32;
         let (admitted, recovered_sessions, committed_usage) = retry_snapshot_conflict(|| {
@@ -3442,7 +3624,23 @@ impl NativeSessionInventoryGuard {
                     outcome,
                 ],
             )?;
-            let (count, bytes) = inventory_reservation_usage(&tx)?;
+            #[cfg(unix)]
+            let hinted_usage = (commit_attempt == 1)
+                .then_some(pre_admit_usage_hint)
+                .flatten()
+                .and_then(|(prev_count, prev_bytes)| {
+                    let next_count = prev_count.checked_add(1)?;
+                    let added_bytes = admission_json.len().checked_add(outcome_bytes)?;
+                    let next_bytes = prev_bytes.checked_add(added_bytes)?;
+                    (next_count <= MAX_STORED_SESSIONS && next_bytes <= MAX_RESERVED_BYTES)
+                        .then_some((next_count, next_bytes))
+                });
+            #[cfg(not(unix))]
+            let hinted_usage: Option<(usize, usize)> = None;
+            let (count, bytes) = match hinted_usage {
+                Some(usage) => usage,
+                None => inventory_reservation_usage(&tx)?,
+            };
             let recovered_sessions = if count <= MAX_STORED_SESSIONS && bytes > MAX_RESERVED_BYTES {
                 recover_admission_capacity(
                     protected_root,
@@ -3765,22 +3963,23 @@ impl NativeSessionInventoryGuard {
             let active_conn = fresh.as_ref().unwrap_or(&self.connection);
             let mut tx = active_conn.transaction()?;
             #[cfg(unix)]
-            if let Some((count, bytes)) = verified_usage.filter(|_| current_attempt == 0) {
-                write_observed_outcome_with_verified_usage(
-                    &mut tx,
-                    &self.admission,
-                    outcome,
-                    count,
-                    bytes,
-                )?;
-            } else {
-                write_observed_outcome_and_check_bounds(&mut tx, &self.admission, outcome)?;
-            }
+            let (post_count, post_bytes) =
+                if let Some((count, bytes)) = verified_usage.filter(|_| current_attempt == 0) {
+                    write_observed_outcome_with_verified_usage(
+                        &mut tx,
+                        &self.admission,
+                        outcome,
+                        count,
+                        bytes,
+                    )?
+                } else {
+                    write_observed_outcome_and_check_bounds(&mut tx, &self.admission, outcome)?
+                };
             #[cfg(not(unix))]
-            {
+            let (post_count, post_bytes) = {
                 let _ = current_attempt;
-                write_observed_outcome_and_check_bounds(&mut tx, &self.admission, outcome)?;
-            }
+                write_observed_outcome_and_check_bounds(&mut tx, &self.admission, outcome)?
+            };
             tx.commit()?;
             drop(tx);
             // Keep the WAL bounded so subsequent opens do not replay hundreds
@@ -3796,6 +3995,18 @@ impl NativeSessionInventoryGuard {
                 let _ = active_conn.query("PRAGMA wal_checkpoint(TRUNCATE);");
             }
             protect_sidecars(&self.protected_root)?;
+            #[cfg(unix)]
+            if let Some(cached) = self.cached_root.as_ref() {
+                let _ = write_inventory_usage_hint(
+                    &self.protected_root,
+                    &self.admission.product_root_key_id,
+                    &cached.product_root,
+                    post_count,
+                    post_bytes,
+                );
+            }
+            #[cfg(not(unix))]
+            let _ = (post_count, post_bytes);
             Ok(())
         })
     }
@@ -9460,6 +9671,119 @@ mod tests {
         );
         guard.finished = true;
         drop(guard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_inventory_usage_hint_accelerates_admit_and_rejects_tamper_or_raw_sql() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let (admission1, _) = frozen_source_fixture(&root, 157);
+        let mut guard1 = NativeSessionInventoryGuard::admit(&root, admission1.clone(), 0).unwrap();
+        guard1.worker_started();
+        guard1.worker_reaped();
+        guard1.finish(
+            NativeSessionOutcomeKind::Completed,
+            successful_ledger_observation(),
+        );
+
+        let hint_path = root.join(INVENTORY_USAGE_HINT_FILE);
+        assert!(
+            hint_path.is_file(),
+            "finish must persist advisory usage hint"
+        );
+        assert_eq!(
+            std::fs::metadata(&hint_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Verify hint matches exact SQL reservation usage.
+        let product_root =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap();
+        let vk = product_root.verifying_key();
+        let conn = open_inventory_unlocked(&root, false).unwrap().unwrap();
+        let tx = conn.transaction().unwrap();
+        let sql_usage_1 = inventory_reservation_usage(&tx).unwrap();
+        drop(tx);
+        drop(conn);
+        assert_eq!(
+            read_verified_inventory_usage_hint(&root, &admission1.product_root_key_id, &vk),
+            Some(sql_usage_1)
+        );
+
+        // Weakening hint permissions fails closed to None.
+        std::fs::set_permissions(&hint_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_verified_inventory_usage_hint(&root, &admission1.product_root_key_id, &vk),
+            None
+        );
+        std::fs::set_permissions(&hint_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Tampering with hint count invalidates Ed25519 signature.
+        let original_hint = std::fs::read(&hint_path).unwrap();
+        let mut parsed: SignedInventoryUsageHint = serde_json::from_slice(&original_hint).unwrap();
+        parsed.payload.count = 0;
+        std::fs::write(&hint_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert_eq!(
+            read_verified_inventory_usage_hint(&root, &admission1.product_root_key_id, &vk),
+            None
+        );
+        std::fs::write(&hint_path, &original_hint).unwrap();
+        assert_eq!(
+            read_verified_inventory_usage_hint(&root, &admission1.product_root_key_id, &vk),
+            Some(sql_usage_1)
+        );
+
+        // Clean admit #2 consumes the verified hint and updates it on finish.
+        let (admission2, _) = frozen_source_fixture(&root, 158);
+        let mut guard2 = NativeSessionInventoryGuard::admit(&root, admission2.clone(), 0).unwrap();
+        guard2.worker_started();
+        guard2.worker_reaped();
+        guard2.finish(
+            NativeSessionOutcomeKind::Completed,
+            successful_ledger_observation(),
+        );
+        let conn = open_inventory_unlocked(&root, false).unwrap().unwrap();
+        let tx = conn.transaction().unwrap();
+        let sql_usage_2 = inventory_reservation_usage(&tx).unwrap();
+        drop(tx);
+        assert_eq!(sql_usage_2.0, 2);
+        assert_eq!(
+            read_verified_inventory_usage_hint(&root, &admission2.product_root_key_id, &vk),
+            Some(sql_usage_2)
+        );
+
+        // Raw SQL insert invalidates the hint; admit #3 falls back to SQL and observes count == 4.
+        let mut tx = conn.transaction().unwrap();
+        tx.execute_with_params(
+            "INSERT INTO native_sessions(session_nonce, admission_json, outcome_json) VALUES (?1, ?2, ?3);",
+            &[
+                SqliteValue::Text("01900000-0000-7000-8000-000000000998".into()),
+                SqliteValue::Text("{}".into()),
+                SqliteValue::Text("{}".into()),
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(tx);
+        drop(conn);
+        assert_eq!(
+            read_verified_inventory_usage_hint(&root, &admission2.product_root_key_id, &vk),
+            None
+        );
+        let (admission3, _) = frozen_source_fixture(&root, 159);
+        let mut guard3 = NativeSessionInventoryGuard::admit(&root, admission3, 0).unwrap();
+        let (_, observed_count, _) = guard3.post_admit_usage.clone().unwrap();
+        assert_eq!(observed_count, 4);
+        guard3.worker_started();
+        guard3.worker_reaped();
+        guard3.finish(
+            NativeSessionOutcomeKind::Completed,
+            successful_ledger_observation(),
+        );
     }
 
     #[cfg(unix)]
@@ -15318,6 +15642,7 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
+        drop(tx);
         drop(connection);
         protect_sidecars(root).unwrap();
         retained
@@ -15707,6 +16032,7 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
+        drop(tx);
         drop(connection);
         protect_sidecars(&root).unwrap();
 
