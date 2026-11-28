@@ -911,6 +911,69 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn timeline_pages_preserve_parent_links_and_verify_the_unreturned_suffix() {
+        use crate::incident_bundle::inspect_incident_bundle;
+        let key = fixture_key().verifying_key();
+        let inspect = |bytes: &[u8], first| {
+            inspect_incident_bundle(bytes, &key, None, None, None, std::num::NonZeroUsize::new(first))
+                .map(|v| v.timeline_page.unwrap())
+        };
+        let mut bundle = fixture();
+        let prototype = &bundle["timeline"][0];
+        let events: Vec<Value> = (1_usize..=33).map(|seq| {
+            let mut event = prototype.clone();
+            event["payload"] = serde_json::json!({"private": "PRIVATE-PAYLOAD"});
+            event["sequence_number"] = seq.into();
+            event["causal_parent"] = if seq == 1 { Value::Null } else { (seq - 1).into() };
+            event
+        }).collect();
+        bundle["timeline"] = Value::Array(events);
+        refresh_timeline_metadata(&mut bundle);
+        set_chunks(&mut bundle, std::slice::from_ref(&(0..33)));
+        let bytes = resign(&mut bundle);
+        let first = inspect(&bytes, 1).unwrap();
+        assert_eq!(first.events.len(), 32);
+        assert_eq!(first.next_sequence, Some(33));
+        assert!(!serde_json::to_string(&first).unwrap().contains("PRIVATE-PAYLOAD"));
+        let last = inspect(&bytes, 33).unwrap();
+        assert_eq!(last.events.len(), 1);
+        assert_eq!(last.events[0].causal_parent, Some(32));
+        assert_eq!(last.next_sequence, None);
+        assert_eq!(inspect(&bytes, 34), Err(IncidentBundleError::TimelineSequenceOutOfRange));
+        bundle["chunks"][0]["events"][32]["payload"] = Value::Null;
+        assert!(inspect(&resign(&mut bundle), 1).is_err());
+        bundle["timeline"] = serde_json::json!([]);
+        refresh_timeline_metadata(&mut bundle);
+        set_chunks(&mut bundle, std::slice::from_ref(&(0..0)));
+        let empty = inspect(&resign(&mut bundle), 1).unwrap();
+        assert!(empty.events.is_empty());
+        assert_eq!(empty.next_sequence, None);
+    }
+
+    #[test]
+    fn timeline_projects_verified_receipts_with_distinct_denied_and_failed_outcomes() {
+        let mut bundle = run_bundle();
+        let verified = crate::incident_bundle::inspect_incident_bundle(
+            &resign(&mut bundle), &fixture_key().verifying_key(), None, None, None,
+            std::num::NonZeroUsize::new(1),
+        ).unwrap();
+        let rows = verified.timeline_page.unwrap().events;
+        let mut outcomes = Vec::new();
+        for (row, event) in rows.iter().zip(bundle["timeline"].as_array().unwrap()) {
+            let effect = row.effect.as_ref().unwrap();
+            let entry = &event["payload"]["effect_receipt_chain_entry"];
+            assert_eq!(effect.receipt_hash, entry["receipt_hash"].as_str().unwrap());
+            assert_eq!(effect.chain_hash, entry["chain_hash"].as_str().unwrap());
+            assert_eq!(effect.outcome, entry["receipt"]["policy_outcome"]["outcome"].as_str().unwrap());
+            assert_eq!(serde_json::to_value(effect.effect_kind).unwrap(), entry["receipt"]["effect_kind"]);
+            assert_eq!(serde_json::to_value(effect).unwrap().as_object().unwrap().len(), 4);
+            outcomes.push(effect.outcome);
+        }
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, ["allowed", "denied", "failed"]);
+    }
+
+    #[test]
     fn oversized_single_event_is_not_hidden_by_compression_claims() {
         // The producer rejects event JSON >= MAX_CHUNK_BYTES - 2, even if an
         // attacker supplies a tiny compressed_size_bytes in the signed envelope.

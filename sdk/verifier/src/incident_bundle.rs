@@ -147,6 +147,44 @@ pub struct VerifiedIncidentBundleWithSourceGraph {
     pub graph_report: SourceGraphCommitment,
 }
 
+/// An authenticated incident and the additional evidence requested by the verifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedIncidentInspection {
+    pub bundle: VerifiedIncidentBundle,
+    pub run_origin: Option<VerifiedRunOrigin>,
+    pub runtime_origin: Option<VerifiedRuntimeOrigin>,
+    pub graph_report: Option<SourceGraphCommitment>,
+    pub timeline_page: Option<IncidentTimelinePage>,
+}
+
+/// A bounded view of the signed chronology. Sequence numbers are one-based.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IncidentTimelinePage {
+    pub first_sequence: usize,
+    pub next_sequence: Option<usize>,
+    pub events: Vec<IncidentTimelineEvent>,
+}
+
+/// Public event metadata. Arbitrary event payloads are never included.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncidentTimelineEvent {
+    pub sequence_number: usize,
+    pub timestamp: String,
+    pub event_type: String,
+    pub causal_parent: Option<usize>,
+    #[serde(skip_deserializing)]
+    pub effect: Option<IncidentTimelineEffect>,
+}
+
+/// Identity and disposition of an independently chain-checked effect receipt.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IncidentTimelineEffect {
+    pub effect_kind: crate::bundle::EffectKind,
+    pub outcome: &'static str,
+    pub receipt_hash: String,
+    pub chain_hash: String,
+}
+
 /// Why a bundle failed independent verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncidentBundleError {
@@ -177,6 +215,7 @@ pub enum IncidentBundleError {
     RuntimeOriginSignerNotTrusted,
     RuntimeOriginCaptureSignatureInvalid,
     RuntimeOriginLedgerSignatureInvalid,
+    TimelineSequenceOutOfRange,
     SourceGraphMissing,
     SourceGraphInvalid,
 }
@@ -184,6 +223,7 @@ pub enum IncidentBundleError {
 impl std::fmt::Display for IncidentBundleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::TimelineSequenceOutOfRange => write!(f, "timeline sequence is outside this incident"),
             Self::TooLarge { bytes } => {
                 write!(f, "incident bundle exceeds size limit ({bytes} bytes)")
             }
@@ -556,7 +596,44 @@ pub fn verify_incident_bundle_with_graph_report(
     trusted_product_root: Option<&VerifyingKey>,
     graph_report_bytes: &[u8],
 ) -> Result<VerifiedIncidentBundleWithSourceGraph, IncidentBundleError> {
-    if graph_report_bytes.is_empty() || graph_report_bytes.len() > MAX_SOURCE_GRAPH_REPORT_BYTES {
+    let verified = inspect_incident_bundle(
+        bytes,
+        trusted_bundle_signer,
+        trusted_run_signer,
+        trusted_product_root,
+        Some(graph_report_bytes),
+        None,
+    )?;
+    Ok(VerifiedIncidentBundleWithSourceGraph {
+        bundle: verified.bundle,
+        run_origin: verified.run_origin,
+        runtime_origin: verified.runtime_origin,
+        graph_report: verified.graph_report.ok_or(IncidentBundleError::SourceGraphMissing)?,
+    })
+}
+
+/// Authenticate the entire incident once and expose the requested evidence.
+/// Optional keys have the same independent authority scopes as
+/// [`verify_incident_bundle_with_runtime_keys`]. An optional graph witness
+/// must match the authenticated capture. A nonzero timeline cursor returns up
+/// to 32 events starting at that sequence, including their original causal
+/// parents and any verified effect-receipt identity and outcome. An empty
+/// incident accepts cursor 1. A cursor beyond the last event otherwise fails.
+///
+/// # Errors
+///
+/// Fails if any requested authority or evidence check fails, including for
+/// events outside the requested page. Returns [`IncidentBundleError::TimelineSequenceOutOfRange`]
+/// for a cursor outside the authenticated chronology.
+pub fn inspect_incident_bundle(
+    bytes: &[u8],
+    trusted_bundle_signer: &VerifyingKey,
+    trusted_run_signer: Option<&VerifyingKey>,
+    trusted_product_root: Option<&VerifyingKey>,
+    graph_report_bytes: Option<&[u8]>,
+    timeline_from: Option<std::num::NonZeroUsize>,
+) -> Result<VerifiedIncidentInspection, IncidentBundleError> {
+    if graph_report_bytes.is_some_and(|report| report.is_empty() || report.len() > MAX_SOURCE_GRAPH_REPORT_BYTES) {
         return Err(IncidentBundleError::SourceGraphInvalid);
     }
     if trusted_product_root.is_some() && trusted_run_signer.is_none() {
@@ -572,13 +649,49 @@ pub fn verify_incident_bundle_with_graph_report(
     let runtime_origin = trusted_product_root
         .map(|key| runtime_origin::verify(&value, key))
         .transpose()?;
-    let graph_report =
-        native_capture::verify_graph_report(&value["initial_state_snapshot"], graph_report_bytes)?;
-    Ok(VerifiedIncidentBundleWithSourceGraph {
-        bundle,
-        run_origin,
-        runtime_origin,
-        graph_report,
+    let graph_report = graph_report_bytes
+        .map(|report| native_capture::verify_graph_report(&value["initial_state_snapshot"], report))
+        .transpose()?;
+    let timeline_page = timeline_from
+        .map(|first| timeline_page(&value["timeline"], first.get()))
+        .transpose()?;
+    Ok(VerifiedIncidentInspection { bundle, run_origin, runtime_origin, graph_report, timeline_page })
+}
+
+fn timeline_page(value: &Value, first_sequence: usize) -> Result<IncidentTimelinePage, IncidentBundleError> {
+    use crate::bundle::{EffectPolicyOutcome, EffectReceiptChainEntry};
+
+    let timeline = value.as_array().ok_or(IncidentBundleError::WrongType { field: "timeline" })?;
+    let offset = first_sequence - 1;
+    if first_sequence > timeline.len().max(1) {
+        return Err(IncidentBundleError::TimelineSequenceOutOfRange);
+    }
+    let end = (offset + 32).min(timeline.len());
+    let mut events = Vec::with_capacity(end - offset);
+    for event in &timeline[offset..end] {
+        let mut row = IncidentTimelineEvent::deserialize(event)
+            .map_err(|_| IncidentBundleError::WrongType { field: "timeline" })?;
+        if let Some(entry) = event["payload"].get("effect_receipt_chain_entry") {
+            let entry = EffectReceiptChainEntry::deserialize(entry)
+                .map_err(|_| IncidentBundleError::WrongType { field: "effect_receipt_chain_entry" })?;
+            let outcome = match entry.receipt.policy_outcome {
+                EffectPolicyOutcome::Allowed { .. } => "allowed",
+                EffectPolicyOutcome::Denied { .. } => "denied",
+                EffectPolicyOutcome::Failed { .. } => "failed",
+            };
+            row.effect = Some(IncidentTimelineEffect {
+                effect_kind: entry.receipt.effect_kind,
+                outcome,
+                receipt_hash: entry.receipt_hash,
+                chain_hash: entry.chain_hash,
+            });
+        }
+        events.push(row);
+    }
+    Ok(IncidentTimelinePage {
+        first_sequence,
+        next_sequence: (end < timeline.len()).then_some(end + 1),
+        events,
     })
 }
 
