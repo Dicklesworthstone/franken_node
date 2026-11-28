@@ -1,0 +1,48 @@
+{
+  "summary_id": "runtime-supervision-absolute-deadline",
+  "contract_version": "1.0",
+  "change_summary": {
+    "intent": "Preserve one execution deadline through runtime preflight, stdin setup, trusted control reads and final capture admission.",
+    "scope": {
+      "subsystems": ["franken_node.migration.smoke_supervisor", "franken_node.runtime.lockstep_harness"],
+      "modules": ["crates/franken-node/src/migration/smoke_supervisor.rs"]
+    },
+    "surface_area_delta": {"new_apis": [], "removed_apis": [], "changed_signatures": []},
+    "affected_contracts": {
+      "beads": ["bd-2djfa", "bd-reality-20260923-26n9r.35"],
+      "documents": ["docs/plans/PLAN_TO_CREATE_FRANKEN_NODE.md", "docs/progress/REALITY_CHECK_AND_BRIDGE_PLAN.md"]
+    },
+    "operational_impact": {
+      "operator_notes": "Commands cannot gain a fresh allowance after slow preflight checks. Supervision rechecks elapsed time and cancellation after trusted controls, and captured commands cannot report success after the final control exceeds the deadline.",
+      "required_actions": ["Rebuild the binary; callers retain their existing execution and pipe-drain limits."],
+      "rollout_notes": "Expired work is reported as a timeout even if the child exits zero. Child ownership, process-group termination and the separate bounded cleanup allowance are retained. Trusted synchronous callbacks remain cooperative and are not forcibly interrupted."
+    },
+    "risk_delta": {
+      "previous_tier": "high",
+      "new_tier": "high",
+      "rationale": "Closes reproduced late-spawn and false-success paths in shared runtime supervision without claiming complete lockstep equivalence or adversarial release qualification."
+    },
+    "compatibility": {
+      "backward_compatibility": "compatible",
+      "forward_compatibility": "neutral",
+      "details": "Public function signatures and output structures remain unchanged. Work that previously exceeded its configured budget while returning success now returns the existing timeout outcome."
+    },
+    "dependency_changes": {"added": [], "removed": [], "updated": []}
+  },
+  "validation": {
+    "base_commit": "f0dd53b4af1edcd9600a798a58ec0dea9a6867ea",
+    "toolchain": "nightly-2026-09-21",
+    "passed": [
+      "All 47 production supervisor module tests: 47 passed, zero failed or ignored, with real child processes and the source included directly by path.",
+      "All three new deadline regressions first failed against the original production module and pass with this repair.",
+      "Focused pinned Clippy on the complete production module with -D warnings; this is not full-workspace Clippy.",
+      "Pinned rustfmt --check on the changed Rust file and git diff --check.",
+      "Change-summary contract validation against this commit's changed-file list."
+    ],
+    "scope": "The isolated harness includes the complete production supervisor module and executes real child processes. It does not qualify the full migration CLI or native compatibility corpus.",
+    "limitations": [
+      "Full workspace check and Clippy could not complete under shared-host storage pressure and repeated environment resets.",
+      "The broader release contract requires independent benchmark, threat, expected-loss, rollout and rollback evidence; no release certification or verification-bead closure is claimed."
+    ]
+  }
+}
