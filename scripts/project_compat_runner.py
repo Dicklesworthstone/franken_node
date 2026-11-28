@@ -270,6 +270,34 @@ def runtime_version(binary: Path, directory: Path, limits: dict[str, Any]) -> di
     return result
 
 
+def probe_source_revision(binary: Path, directory: Path, expected: dict[str, str],
+                          limits: dict[str, Any]) -> dict[str, Any]:
+    """Compare the candidate's compiled revisions in an empty working directory."""
+    directory.mkdir()
+    receipt = supervise([str(binary), "ops", "health-check", "--json"], directory / "execution",
+                        cwd=directory, wall_time_ms=min(limits["wall_time_ms"], 5000),
+                        max_output_bytes=min(limits["max_output_bytes"], 16384),
+                        cancellation=limits["cancellation"])
+    probe = observation(receipt)
+    probe["expected"] = expected
+    probe["matched"] = False
+    if (probe["outcome"] != "completed" or probe["exit_code"] != 0
+            or not probe["output_complete"] or not probe["stdin_delivery_complete"]):
+        return probe
+    try:
+        health = json.loads(Path(receipt["stdout_path"]).read_text(encoding="utf-8"),
+                            object_pairs_hook=unique_pairs)
+    except (ValueError, RecursionError):
+        return probe
+    if (isinstance(health, dict) and health.get("command") == "ops.health-check"
+            and health.get("schema_version") == "franken-node/ops-health-check-cli/v1"):
+        probe["observed"] = health.get("source_revision")
+        probe["git_sha"] = health.get("git_sha")
+        probe["matched"] = (probe["observed"] == expected
+                            and probe["git_sha"] == expected["franken_node_commit"])
+    return probe
+
+
 def stage(case: dict[str, Any], workspace: Path) -> None:
     workspace.mkdir(parents=True, exist_ok=False)
     for name, text in sorted(case["files"].items()):
@@ -491,10 +519,19 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                expected_corpus_sha256: str | None = None,
+               expected_source: Sequence[str] | None = None,
                baseline_report: Path | None = None,
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    revision = None
+    if expected_source is not None:
+        if (len(expected_source) != 2
+                or any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in expected_source)):
+            raise ValueError("--expect-source requires full lowercase product and engine Git SHAs")
+        revision = {"schema_version": "franken-node/source-revision/v1",
+                    "franken_node_commit": expected_source[0],
+                    "franken_engine_commit": expected_source[1]}
     corpus_sha256 = digest(encoded(corpus))
     if expected_corpus_sha256 is not None and not hmac.compare_digest(
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
@@ -567,6 +604,17 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         if not version["valid"]:
             report["provenance_errors"].append(f"{role} version probe failed")
         publish_report(report_path, report)
+    if revision is not None and cancellation.signum is None:
+        report["candidate_source_binding"] = "unverified"
+        try:
+            probe = probe_source_revision(binary, artifacts / ".candidate-source", revision, limits)
+            report["source_probe"] = probe
+            if probe["matched"]:
+                report["candidate_source_binding"] = "matched_embedded_revisions"
+            else:
+                report["provenance_errors"].append("candidate did not report the expected source pair")
+        except (OSError, ValueError) as error:
+            report["provenance_errors"].append(f"candidate source probe failed: {error}")
     if baseline is not None:
         drift = []
         for role, previous in baseline["references"].items():
@@ -648,6 +696,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--node", default="node")
     parser.add_argument("--bun", help="optional second reference; disagreements make the case inconclusive")
     parser.add_argument("--expect-corpus-sha256", help="require this digest when rerunning a retained corpus")
+    parser.add_argument("--expect-source", nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
+                        help="require these full embedded commits before executing any project")
     parser.add_argument("--baseline-report", type=Path, help="require unchanged reference hashes and versions")
     parser.add_argument("--reference-change", help="explicit reason for accepting reference drift from the baseline")
     parser.add_argument("--artifacts-dir", required=True, type=Path)
@@ -666,7 +716,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bun=executable(args.bun) if args.bun else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
-                expected_corpus_sha256=args.expect_corpus_sha256,
+                expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)
     except (OSError, ValueError) as error:
         schema = MATRIX_REPORT_SCHEMA if args.policy == "all" else REPORT_SCHEMA

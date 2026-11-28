@@ -132,7 +132,14 @@ class ExecutionTests(unittest.TestCase):
         # An explicitly synthetic command adapter. This does not execute JS and
         # its PASS results test the harness, not franken-engine compatibility.
         self.native.write_text(f"#!{sys.executable}\n" + '''
-import pathlib, sys, time
+import json, pathlib, sys, time
+if sys.argv[1:] == ['ops', 'health-check', '--json']:
+    print(json.dumps({"schema_version": "franken-node/ops-health-check-cli/v1",
+                      "command": "ops.health-check", "git_sha": "1" * 40,
+                      "pass": False, "source_revision": {
+                          "schema_version": "franken-node/source-revision/v1",
+                          "franken_node_commit": "1" * 40, "franken_engine_commit": "2" * 40}}))
+    raise SystemExit(0)
 if sys.argv[1:] == ['--version']:
     print('candidate-test-double 1')
     raise SystemExit(0)
@@ -199,6 +206,37 @@ else:
         self.assertLessEqual(report["started_at"], report["finished_at"])
         self.assertTrue(report["host"]["system"])
         self.assertEqual(report["candidate_source_binding"], "not_established_by_this_runner")
+
+    def test_source_pinned_campaign_records_matching_probe_before_execution(self):
+        report = self.run_cases(case(), expected_source=["1" * 40, "2" * 40])
+        self.assertEqual(report["verdict"], "PASS", report)
+        self.assertEqual(report["candidate_source_binding"], "matched_embedded_revisions")
+        probe = report["source_probe"]
+        self.assertTrue(probe["matched"])
+        self.assertEqual(probe["observed"], probe["expected"])
+        self.assertEqual(json.loads(Path(probe["receipt_path"]).read_text())["command"],
+                         [str(self.native), "ops", "health-check", "--json"])
+
+    def test_engine_mismatch_stops_before_staging_any_project(self):
+        report = self.run_cases(case(), expected_source=["1" * 40, "3" * 40])
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertFalse(report["source_probe"]["matched"])
+        self.assertEqual(report["results"], [])
+        self.assertFalse((self.root / "artifacts/answer").exists())
+
+    def test_missing_embedded_pair_cannot_qualify_by_git_sha_alone(self):
+        self.native.write_text(self.native.read_text().replace('"source_revision": {', '"ignored": {'))
+        report = self.run_cases(case(), expected_source=["1" * 40, "2" * 40])
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["source_probe"]["git_sha"], "1" * 40)
+        self.assertIsNone(report["source_probe"]["observed"])
+        self.assertEqual(report["results"], [])
+
+    def test_incomplete_or_abbreviated_source_pins_refused_before_campaign(self):
+        for pins in (["1" * 40], ["1" * 12, "2" * 40], ["1" * 40, "A" * 40]):
+            with self.subTest(pins=pins), self.assertRaisesRegex(ValueError, "--expect-source"):
+                self.run_cases(case(), expected_source=pins)
+        self.assertFalse((self.root / "artifacts").exists())
 
     def test_directory_operand_reaches_each_runtime_without_preresolution(self):
         root = case("root-directory")

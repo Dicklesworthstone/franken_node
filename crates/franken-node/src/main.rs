@@ -477,6 +477,7 @@ struct OpsHealthCheckReport {
     last_successful_evidence_ledger_flush_timestamp: Option<String>,
     build_version: String,
     git_sha: String,
+    source_revision: Option<ops::SourceRevision>,
     pass: bool,
     /// `pass` is compiled git SHA plus a local ledger/receipt file, not per-surface liveness.
     pass_source: &'static str,
@@ -13173,6 +13174,9 @@ fn ops_health_check_report(project_root: &Path) -> Result<OpsHealthCheckReport> 
         pass_source: OPS_HEALTH_PASS_SOURCE,
         last_successful_evidence_ledger_flush_timestamp,
         build_version: env!("CARGO_PKG_VERSION").to_string(),
+        // Health remains available for development and single-SHA builds.
+        // Only a complete, validated compile-time pair qualifies a campaign.
+        source_revision: ops::embedded_source_revision().ok().flatten(),
         git_sha,
     })
 }

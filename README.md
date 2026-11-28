@@ -3991,6 +3991,12 @@ python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/pro
   --policy all --artifacts-dir /tmp/franken-node-project-results
 ```
 
+To qualify a particular build, append `--expect-source PRODUCT_SHA ENGINE_SHA`
+with the two full lowercase Git commits from the build record. The runner checks
+the candidate's compiled source pair with `ops health-check --json` before it
+stages a project and records the probe, expected commits and binary digest.
+This check compares build metadata and does not attest the build itself.
+
 The artifact directory must be new. Omitting both `--corpus-dir` and `--corpus`
 selects only `projects/corpus.json`; it does not run the other project manifests.
 The full collection currently contains 175 cases in 27 manifests. The first
