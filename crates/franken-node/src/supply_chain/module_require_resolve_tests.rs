@@ -943,6 +943,22 @@ fn dirname_string_choices_capture_every_target_or_refuse_the_entire_expression()
 
 #[test]
 fn esm_created_require_accepts_templates_from_an_unchanged_import_meta_dirname() {
+    let admit = |graph: CapturedModuleGraph| {
+        let pin = graph.report().input_hash.clone();
+        PinnedModuleRegistry::new_with_kind_resolver(
+            graph,
+            &pin,
+            |module, _, _| match module.format_hint.as_str() {
+                "commonjs" => Ok(registry::ModuleKind::CommonJs),
+                "module" => Ok(registry::ModuleKind::EsModule),
+                _ => Err(error("ERR_TEST_MODULE_KIND", "unexpected fixture format")),
+            },
+            |specifier, style| Ok(
+                (specifier == "node:module" && style == RequestStyle::Import)
+                    .then_some("node:module"),
+            ),
+        )
+    };
     let root = tempfile::tempdir().unwrap();
     put(root.path(), "nested/dep.cjs", "module.exports='captured';");
     let source = r#"import {createRequire} from 'node:module';
@@ -952,16 +968,24 @@ console.log(load(`${import.meta.dirname}/${stem}.cjs`));
 "#;
     put(root.path(), "nested/app.mjs", source);
     let graph = capture(root.path(), "nested/app.mjs", GraphOptions::default()).unwrap();
-    assert!(graph.report().fully_resolved, "{:?}", graph.report().diagnostics);
-    let pin = graph.report().input_hash.clone();
-    let registry = PinnedModuleRegistry::new(graph, &pin).ok().unwrap();
+    let report = graph.report();
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    // node:module is an engine-provided terminal, not a captured source file.
+    assert!(!report.fully_resolved);
+    assert_eq!(report.edges.len(), 2);
+    assert_eq!(report.edges[0].specifier.as_deref(), Some("node:module"));
+    assert_eq!(report.edges[0].state, EdgeState::RuntimeRequired);
+    assert_eq!(report.edges[1].state, EdgeState::Resolved);
+    assert!(report.edges[1].dirname_request);
+    assert_eq!(report.edges[1].target.as_ref().unwrap().path, "nested/dep.cjs");
+    let registry = admit(graph).unwrap();
     let dependency = registry.lookup_dirname(Some(registry.entrypoint()), "./dep.cjs").unwrap();
     assert_eq!(dependency.source(), "module.exports='captured';");
     let changed = source.replace("const stem=", "import.meta.dirname='/other'; const stem=");
     put(root.path(), "nested/app.mjs", &changed);
     let graph = capture(root.path(), "nested/app.mjs", GraphOptions::default()).unwrap();
-    let pin = graph.report().input_hash.clone();
-    assert!(PinnedModuleRegistry::new(graph, &pin).is_err());
+    assert!(graph.report().diagnostics.iter().any(|notice| notice.code == "MUTABLE_CREATE_REQUIRE_ORIGIN"));
+    assert_eq!(admit(graph).err().unwrap().code, "ERR_MODULE_REGISTRY_INCOMPLETE");
 }
 
 #[test]
