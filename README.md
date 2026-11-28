@@ -3988,15 +3988,20 @@ For the complete multi-file compatibility project collection:
 python3 -m unittest discover -s tests -p test_project_compat_corpus.py
 python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/projects \
   --bin ./target/release/franken-node --node /path/to/node --bun /path/to/bun \
-  --artifacts-dir /tmp/franken-node-project-results
+  --policy all --artifacts-dir /tmp/franken-node-project-results
 ```
 
 The artifact directory must be new. Omitting both `--corpus-dir` and `--corpus`
 selects only `projects/corpus.json`; it does not run the other project manifests.
-The full collection currently contains 170 cases in 26 manifests. The first
+The full collection currently contains 175 cases in 27 manifests. The first
 command checks real Node against every frozen expectation. The runner executes
 distinct Node, Bun and native binaries with separate workspaces, retaining their
-hashes, exact streams, statuses and expected file observations. Reference-version
+hashes, exact streams, statuses and expected file observations. With
+`--policy all`, the runner compares all three native policies against the same
+Node and Bun observations. Each policy has its own project, configuration and session
+state. In `report.json`, `policy_summaries.balanced` gives the default-profile
+result. The overall matrix passes when all three profiles pass every selected
+case. Omit `--policy all` to run only the default balanced profile. Reference-version
 differences remain non-pass outcomes. In particular, Node 24/26 differ from the
 pinned Node 22.14.0 on some Blob, dotenv and Web stream cases; no one version is
 currently qualified for the whole collection. These project results are separate

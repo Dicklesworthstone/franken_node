@@ -228,6 +228,101 @@ else:
         self.assertTrue((self.root / "artifacts/answer/bun/project/main.js").is_file())
         self.assertTrue((self.root / "artifacts/answer/candidate/project/main.js").is_file())
 
+    def test_policy_matrix_runs_each_reference_once_and_isolates_candidate_profiles(self):
+        self.native.write_text(f"#!{sys.executable}\n" + '''
+import os, pathlib, sys
+if sys.argv[1:] == ["--version"]:
+    print("profile-sensitive test candidate")
+elif sys.argv[1] == "init":
+    profile = sys.argv[sys.argv.index("--profile") + 1]
+    for marker in [pathlib.Path("profile.txt"), pathlib.Path(os.environ["XDG_STATE_HOME"]) / "profile.txt"]:
+        with marker.open("x") as output:
+            output.write(profile)
+else:
+    profile = sys.argv[sys.argv.index("--policy") + 1]
+    assert pathlib.Path("profile.txt").read_text() == profile
+    assert (pathlib.Path(os.environ["XDG_STATE_HOME"]) / "profile.txt").read_text() == profile
+    print(0 if profile == "strict" else 42)
+''')
+        manifest = self.root / "corpus.json"
+        manifest.write_bytes(runner.encoded(corpus(case("chosen"), case("omitted"))))
+        artifacts = self.root / "matrix"
+        with patch("sys.stdout"):
+            status = runner.main(["--corpus", str(manifest), "--bin", str(self.native),
+                                  "--node", str(self.node), "--bun", str(self.bun), "--policy", "all",
+                                  "--artifacts-dir", str(artifacts), "--case", "chosen"])
+        self.assertEqual(status, 1)
+        commands = [json.loads(path.read_text())["command"] for path in artifacts.rglob("watchdog.json")]
+        self.assertEqual(commands.count([str(self.node), "./main.js"]), 1)
+        self.assertEqual(commands.count([str(self.bun), "./main.js"]), 1)
+        report = json.loads((artifacts / "report.json").read_text())
+        self.assertEqual(report["schema_version"], runner.MATRIX_REPORT_SCHEMA)
+        self.assertEqual((report["corpus_case_count"], report["selected_case_count"]), (2, 1))
+        self.assertEqual(report["headline_policy"], "balanced")
+        self.assertEqual(report["verdict"], "FAIL")
+        summaries = report["policy_summaries"]
+        self.assertEqual({p: s["verdict"] for p, s in summaries.items()},
+                         {"balanced": "PASS", "strict": "FAIL", "legacy-risky": "PASS"})
+        self.assertEqual(summaries["strict"]["failing_cases"], 1)
+        self.assertEqual(summaries["balanced"]["categories"]["commonjs"]["passed"], 1)
+        row = report["results"][0]
+        self.assertEqual(row["verdict"], "FAIL")
+        for profile, measurement in row["profiles"].items():
+            receipt = json.loads(Path(measurement["candidate"]["receipt_path"]).read_text())
+            self.assertEqual(receipt["command"][3:8], ["--policy", profile, "--runtime", "franken-engine", "--console-only"])
+            self.assertEqual(measurement["candidate"]["differences"], ["stdout"] if profile == "strict" else [])
+        self.assertEqual(runner.load_reference_baseline(artifacts / "report.json", True)["references"]["bun"]["sha256"],
+                         runner.fingerprint(self.bun)["sha256"])
+
+    def test_policy_matrix_retains_setup_error_and_continues_other_profiles(self):
+        self.native.write_text(f"#!{sys.executable}\n" + '''
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("setup failure test candidate")
+elif sys.argv[1] == "init":
+    raise SystemExit(7 if "balanced" in sys.argv else 0)
+else:
+    print(42)
+''')
+        report = self.run_cases(case(), policy="all")
+        row = report["results"][0]
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(row["reference"]["differences"], [])
+        self.assertEqual(row["verdict"], "ERROR")
+        balanced = row["profiles"]["balanced"]
+        self.assertEqual((balanced["verdict"], balanced["setup"]["exit_code"]), ("ERROR", 7))
+        self.assertNotIn("candidate", balanced)
+        self.assertEqual(row["profiles"]["strict"]["verdict"], "PASS")
+        self.assertEqual(row["profiles"]["legacy-risky"]["verdict"], "PASS")
+
+    def test_policy_matrix_disagreement_applies_to_every_profile(self):
+        self.native.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "if sys.argv[1] != 'init': print(42)\n")
+        self.bun.write_text(f"#!{sys.executable}\nprint(41)\n")
+        report = self.run_triad(case(), policy="all")
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertEqual(report["inconclusive_cases"], 1)
+        self.assertEqual(report["results"][0]["reference_disagreements"], ["stdout"])
+        self.assertTrue(all(row["inconclusive_cases"] == 1 and row["verdict"] == "INCONCLUSIVE"
+                            for row in report["policy_summaries"].values()))
+
+    def test_matrix_requires_complete_campaign_and_valid_final_binary_identity(self):
+        self.native.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "if sys.argv[1] != 'init': print(42)\n")
+        first = self.run_cases(case(), policy="all")
+        self.assertEqual(first["verdict"], "PASS")
+        self.assertEqual(len(first["policy_summaries"]), 3)
+        self.assertEqual(first["passing_cases"], 1)
+        self.assertTrue(all(row["verdict"] == "PASS" for row in first["policy_summaries"].values()))
+        with self.native.open("a") as script:
+            script.write("if sys.argv[1:3] == ['run', './main.js'] and 'legacy-risky' in sys.argv:\n"
+                         "    with open(__file__, 'a') as target: target.write('\\n# changed late\\n')\n")
+        second = runner.run_corpus(corpus(), self.native, self.node, self.root / "changed", policy="all")
+        self.assertEqual(second["verdict"], "FAIL")
+        self.assertIn("candidate binary changed during campaign", second["provenance_errors"])
+        self.assertTrue(all(row["verdict"] == "FAIL" for row in second["policy_summaries"].values()))
+        self.assertEqual(second["results"][0]["verdict"], "PASS")
+
     def test_bun_reference_disagreement_is_inconclusive_not_native_failure(self):
         disagreeing = self.root / "bun-disagreement-test-double"
         disagreeing.write_text(f"#!{sys.executable}\nprint('41')\n")
