@@ -1,0 +1,52 @@
+{
+  "summary_id": "native-inventory-cache-identity",
+  "contract_version": "1.0",
+  "change_summary": {
+    "intent": "Refuse stale native-session usage hints and preopened inventory snapshots after database mutation or unsafe file replacement.",
+    "scope": {
+      "subsystems": ["franken_node.ops.native_session_inventory"],
+      "modules": ["crates/franken-node/src/ops/native_session_inventory.rs"]
+    },
+    "surface_area_delta": {
+      "new_apis": [],
+      "removed_apis": [],
+      "changed_signatures": ["Advisory usage-hint schema and signing domain advance to v2 with complete private database identity."]
+    },
+    "affected_contracts": {
+      "beads": ["bd-reality-20260923-26n9r.40", "bd-reality-20260923-26n9r.41"],
+      "documents": ["docs/plans/PLAN_TO_CREATE_FRANKEN_NODE.md", "docs/progress/REALITY_CHECK_AND_BRIDGE_PLAN.md"]
+    },
+    "operational_impact": {
+      "operator_notes": "Signed hints now include database modification and change timestamps. Preopened inventory reuse checks the same private file identity and distinguishes an absent WAL from an unsafe WAL. Mismatches trigger existing authoritative SQL accounting or a fresh database open.",
+      "required_actions": ["Rebuild the binary; no inventory or evidence-store migration is required."],
+      "rollout_notes": "Legacy v1 advisory hints are ignored and replaced after normal successful inventory activity. A fresh fsqlite open can itself change database metadata and force SQL fallback. No admission-speed improvement or full database-content integrity proof is claimed."
+    },
+    "risk_delta": {
+      "previous_tier": "high",
+      "new_tier": "high",
+      "rationale": "Closes reproduced cache-freshness errors without claiming independent saturation, incident-retention or release qualification."
+    },
+    "compatibility": {
+      "backward_compatibility": "compatible",
+      "forward_compatibility": "neutral",
+      "details": "Public APIs and authoritative database schemas are unchanged. Advisory v1 and v2 hints are intentionally not interchangeable; readers fall back to SQL when the hint is unsupported or stale."
+    },
+    "dependency_changes": {"added": [], "removed": [], "updated": []}
+  },
+  "validation": {
+    "base_commit": "f0dd53b4af1edcd9600a798a58ec0dea9a6867ea",
+    "toolchain": "nightly-2026-09-21",
+    "passed": [
+      "All four exact-source helper regressions pass with real filesystem metadata and Ed25519 signatures.",
+      "The three applicable regressions fail against the original helper implementations: same-size database mutation, signed v1 hint acceptance and restored-mtime cache reuse.",
+      "Independent review verified all extracted production blocks and regression bodies match the production source.",
+      "Pinned rustfmt --check on the changed Rust file and git diff --check.",
+      "Change-summary contract validation against this commit's changed-file list."
+    ],
+    "scope": "Production helper regressions use real filesystem metadata and Ed25519 signatures. They do not execute SQLite admission, native guests or independent retention certification.",
+    "limitations": [
+      "Full workspace check and Clippy could not complete under shared-host storage pressure and repeated environment resets.",
+      "The broader release contract requires independent benchmark, threat, expected-loss, rollout and rollback evidence; this focused correctness repair does not fabricate that evidence or close the related verification bead."
+    ]
+  }
+}

@@ -2564,9 +2564,9 @@ struct WalFileFingerprint {
 }
 
 /// Content-and-metadata fingerprint of `native-sessions.db` and its WAL.
-/// Used strictly as an in-memory acceleration proof between `admit` and
-/// `finish` inside one supervisor process; any mismatch or missing proof falls
-/// back to the full SQL aggregate query.
+/// Used by the in-memory admission/outcome cache and signed advisory usage
+/// hints. Any mismatch or missing proof falls back to the full SQL aggregate
+/// query.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DatabaseStateFingerprint {
@@ -2736,9 +2736,9 @@ fn database_state_fingerprint(protected_root: &Path) -> Option<DatabaseStateFing
 #[cfg(unix)]
 const INVENTORY_USAGE_HINT_FILE: &str = "native-sessions.usage-hint.json";
 #[cfg(unix)]
-const INVENTORY_USAGE_HINT_SCHEMA: &str = "franken-node/native-session-usage-hint/v1";
+const INVENTORY_USAGE_HINT_SCHEMA: &str = "franken-node/native-session-usage-hint/v2";
 #[cfg(unix)]
-const INVENTORY_USAGE_HINT_DOMAIN: &[u8] = b"franken-node:native-session-usage-hint:v1:";
+const INVENTORY_USAGE_HINT_DOMAIN: &[u8] = b"franken-node:native-session-usage-hint:v2:";
 #[cfg(unix)]
 const MAX_INVENTORY_USAGE_HINT_BYTES: u64 = 4096;
 
@@ -2748,9 +2748,10 @@ const MAX_INVENTORY_USAGE_HINT_BYTES: u64 = 4096;
 struct InventoryUsageHintPayload {
     schema_version: String,
     product_root_key_id: String,
-    db_dev: u64,
-    db_ino: u64,
-    db_len: u64,
+    // Include modification/change timestamps, as the in-memory cache does.
+    // Equal-size writes outside the SQLite header need not change the inode,
+    // header or WAL. The old partial identity could reuse stale usage totals.
+    db_identity: PrivateFileIdentity,
     db_header_hex: String,
     wal_identity: Option<PrivateFileIdentity>,
     wal_sha256_hex: Option<String>,
@@ -2776,8 +2777,8 @@ fn inventory_usage_hint_signing_bytes(payload: &InventoryUsageHintPayload) -> Op
 }
 
 /// Persists a non-authoritative, Ed25519-signed reservation-usage hint bound to
-/// the exact post-commit `DatabaseStateFingerprint` (DB header + bounded WAL
-/// SHA-256). Intentionally performs zero `fsync`s: if lost, corrupted, stale,
+/// the exact post-commit `DatabaseStateFingerprint` (DB identity/header +
+/// bounded WAL SHA-256). Intentionally performs zero `fsync`s: if lost, corrupted, stale,
 /// or mismatched on the next `admit`, admission transparently falls back to the
 /// full SQL `inventory_reservation_usage` query.
 #[cfg(unix)]
@@ -2812,9 +2813,7 @@ fn write_inventory_usage_hint(
     let payload = InventoryUsageHintPayload {
         schema_version: INVENTORY_USAGE_HINT_SCHEMA.to_owned(),
         product_root_key_id: product_root_key_id.to_owned(),
-        db_dev: fp.db_identity.0,
-        db_ino: fp.db_identity.1,
-        db_len: fp.db_identity.2,
+        db_identity: fp.db_identity,
         db_header_hex: hex::encode(&fp.db_header),
         wal_identity: fp.wal.as_ref().map(|w| w.identity),
         wal_sha256_hex: fp.wal.as_ref().map(|w| hex::encode(w.sha256)),
@@ -2844,7 +2843,10 @@ fn write_inventory_usage_hint(
 /// Reads and verifies the signed advisory usage hint against the live
 /// `DatabaseStateFingerprint`. Returns `Some((count, bytes))` only when the
 /// file is private/owned, validly Ed25519-signed by `verifying_key`, and bound
-/// byte-for-byte to the current DB header and full WAL SHA-256.
+/// to the complete current DB identity/header and full WAL SHA-256. Older
+/// hints do not carry that identity and must fall back to the SQL aggregate.
+/// A fresh fsqlite open can itself rewrite the DB; that also invalidates the
+/// hint. Do not rebind cached totals to changed files without querying SQL.
 #[cfg(unix)]
 fn read_verified_inventory_usage_hint(
     protected_root: &Path,
@@ -2895,9 +2897,7 @@ fn read_verified_inventory_usage_hint(
         .verify_strict(&signing_bytes, &signature)
         .ok()?;
     let current_fp = database_state_fingerprint(protected_root)?;
-    if envelope.payload.db_dev != current_fp.db_identity.0
-        || envelope.payload.db_ino != current_fp.db_identity.1
-        || envelope.payload.db_len != current_fp.db_identity.2
+    if envelope.payload.db_identity != current_fp.db_identity
         || envelope.payload.db_header_hex != hex::encode(&current_fp.db_header)
         || envelope.payload.wal_identity != current_fp.wal.as_ref().map(|w| w.identity)
         || envelope.payload.wal_sha256_hex != current_fp.wal.as_ref().map(|w| hex::encode(w.sha256))
@@ -4432,41 +4432,59 @@ fn check_retained_drain_byte_budget(tx: &Transaction<'_>) -> Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InventoryFileFingerprint {
     #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
+    identity: PrivateFileIdentity,
+    #[cfg(not(unix))]
     len: u64,
+    #[cfg(not(unix))]
     mtime: Option<std::time::SystemTime>,
 }
 
 impl InventoryFileFingerprint {
     fn same_identity_and_len(&self, other: &Self) -> bool {
         #[cfg(unix)]
-        let same_inode = self.dev == other.dev && self.ino == other.ino;
+        {
+            self.identity.0 == other.identity.0
+                && self.identity.1 == other.identity.1
+                && self.identity.2 == other.identity.2
+        }
         #[cfg(not(unix))]
-        let same_inode = true;
-        same_inode && self.len == other.len
+        {
+            self.len == other.len
+        }
     }
 }
 
 fn inventory_file_fingerprint(path: &Path) -> Option<InventoryFileFingerprint> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return None;
-    }
     #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt as _;
-        (metadata.dev(), metadata.ino())
-    };
-    Some(InventoryFileFingerprint {
-        #[cfg(unix)]
-        dev,
-        #[cfg(unix)]
-        ino,
-        len: metadata.len(),
-        mtime: metadata.modified().ok(),
-    })
+    {
+        Some(InventoryFileFingerprint {
+            identity: capture_private_file_identity(path, rustix::process::geteuid().as_raw())?,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        Some(InventoryFileFingerprint {
+            len: metadata.len(),
+            mtime: metadata.modified().ok(),
+        })
+    }
+}
+
+fn inventory_file_matches_fingerprint(
+    path: &Path,
+    expected: Option<InventoryFileFingerprint>,
+) -> bool {
+    match expected {
+        Some(fingerprint) => inventory_file_fingerprint(path) == Some(fingerprint),
+        // An absent WAL and an unsafe/unreadable WAL both lack a fingerprint.
+        // Only true absence may preserve a pre-opened no-WAL snapshot.
+        None => std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+    }
 }
 
 /// Pre-opened handle to an already-existing `native-sessions.db`, validated
@@ -4484,8 +4502,8 @@ impl PreopenedNativeSessionInventory {
     fn is_fresh(&self) -> bool {
         let database_path = self.protected_root.join(INVENTORY_FILE);
         let wal_path = self.protected_root.join(format!("{INVENTORY_FILE}-wal"));
-        inventory_file_fingerprint(&database_path) == Some(self.db_fp)
-            && inventory_file_fingerprint(&wal_path) == self.wal_fp
+        inventory_file_matches_fingerprint(&database_path, Some(self.db_fp))
+            && inventory_file_matches_fingerprint(&wal_path, self.wal_fp)
     }
 }
 
@@ -9740,7 +9758,112 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn signed_inventory_usage_hint_accelerates_admit_and_rejects_tamper_or_raw_sql() {
+    fn signed_inventory_usage_hint_rejects_in_place_database_mutation() {
+        use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let database_path = root.join(INVENTORY_FILE);
+        // Isolate the file-fingerprint contract from SQL parsing: a body write
+        // must invalidate the hint even when the first 100 bytes are unchanged.
+        std::fs::write(&database_path, [0_u8; 4096]).unwrap();
+        std::fs::set_permissions(&database_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let product_root = ed25519_dalek::SigningKey::from_bytes(&[42_u8; 32]);
+        let verifying_key = product_root.verifying_key();
+        let key_id = format!("ed25519:{}", hex::encode(verifying_key.as_bytes()));
+        write_inventory_usage_hint(root, &key_id, &product_root, 7, 1024).unwrap();
+        assert_eq!(
+            read_verified_inventory_usage_hint(root, &key_id, &verifying_key),
+            Some((7, 1024))
+        );
+        let before = database_state_fingerprint(root).unwrap();
+
+        let database = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&database_path)
+            .unwrap();
+        database.write_all_at(&[1_u8], 128).unwrap();
+        // Force a distinct mtime even on filesystems with coarse timestamp
+        // resolution; no sleeps or wall-clock race are needed for this test.
+        let changed_time =
+            database.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        database
+            .set_times(std::fs::FileTimes::new().set_modified(changed_time))
+            .unwrap();
+        let after = database_state_fingerprint(root).unwrap();
+        assert_eq!(before.db_header, after.db_header);
+        assert_eq!(before.wal, after.wal);
+        assert_eq!(before.db_identity.0, after.db_identity.0);
+        assert_eq!(before.db_identity.1, after.db_identity.1);
+        assert_eq!(before.db_identity.2, after.db_identity.2);
+        assert_ne!(before.db_identity, after.db_identity);
+        assert_eq!(
+            read_verified_inventory_usage_hint(root, &key_id, &verifying_key),
+            None,
+            "same-size body writes must invalidate an otherwise valid signed usage hint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_inventory_usage_hint_rejects_legacy_partial_database_identity() {
+        use ed25519_dalek::Signer as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[derive(Serialize)]
+        struct LegacyPayload<'a> {
+            schema_version: &'a str,
+            product_root_key_id: &'a str,
+            db_dev: u64,
+            db_ino: u64,
+            db_len: u64,
+            db_header_hex: String,
+            wal_identity: Option<PrivateFileIdentity>,
+            wal_sha256_hex: Option<String>,
+            count: usize,
+            bytes: usize,
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let database_path = root.join(INVENTORY_FILE);
+        std::fs::write(&database_path, [0_u8; 4096]).unwrap();
+        std::fs::set_permissions(&database_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let product_root = ed25519_dalek::SigningKey::from_bytes(&[43_u8; 32]);
+        let verifying_key = product_root.verifying_key();
+        let key_id = format!("ed25519:{}", hex::encode(verifying_key.as_bytes()));
+        let fp = database_state_fingerprint(root).unwrap();
+        let payload = LegacyPayload {
+            schema_version: "franken-node/native-session-usage-hint/v1",
+            product_root_key_id: &key_id,
+            db_dev: fp.db_identity.0,
+            db_ino: fp.db_identity.1,
+            db_len: fp.db_identity.2,
+            db_header_hex: hex::encode(&fp.db_header),
+            wal_identity: None,
+            wal_sha256_hex: None,
+            count: 7,
+            bytes: 1024,
+        };
+        let mut signing_bytes = b"franken-node:native-session-usage-hint:v1:".to_vec();
+        signing_bytes.extend_from_slice(&serde_json::to_vec(&payload).unwrap());
+        let envelope = serde_json::json!({
+            "payload": payload,
+            "signature_hex": hex::encode(product_root.sign(&signing_bytes).to_bytes()),
+        });
+        let hint_path = root.join(INVENTORY_USAGE_HINT_FILE);
+        std::fs::write(&hint_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        std::fs::set_permissions(&hint_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_verified_inventory_usage_hint(root, &key_id, &verifying_key),
+            None,
+            "a signed v1 hint lacks complete database identity and must use SQL accounting"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_inventory_usage_hint_matches_sql_and_rejects_tamper_or_raw_sql() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let temp = tempfile::tempdir().unwrap();
@@ -9769,11 +9892,12 @@ mod tests {
             load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
                 .unwrap();
         let vk = product_root.verifying_key();
-        let conn = open_inventory_unlocked(&root, false).unwrap().unwrap();
-        let tx = conn.transaction().unwrap();
+        // Query the already-open supervisor connection. Opening a second
+        // fsqlite connection may rewrite the DB header and must invalidate the
+        // advisory hint even when its SQL totals happen to remain unchanged.
+        let tx = guard1.connection.transaction().unwrap();
         let sql_usage_1 = inventory_reservation_usage(&tx).unwrap();
         drop(tx);
-        drop(conn);
         assert_eq!(
             read_verified_inventory_usage_hint(&root, &admission1.product_root_key_id, &vk),
             Some(sql_usage_1)
@@ -9802,7 +9926,7 @@ mod tests {
             Some(sql_usage_1)
         );
 
-        // Clean admit #2 consumes the verified hint and updates it on finish.
+        // Clean admit #2 publishes updated SQL-derived usage on finish.
         let (admission2, _) = frozen_source_fixture(&root, 158);
         let mut guard2 = NativeSessionInventoryGuard::admit(&root, admission2.clone(), 0).unwrap();
         guard2.worker_started();
@@ -9811,8 +9935,7 @@ mod tests {
             NativeSessionOutcomeKind::Completed,
             successful_ledger_observation(),
         );
-        let conn = open_inventory_unlocked(&root, false).unwrap().unwrap();
-        let tx = conn.transaction().unwrap();
+        let tx = guard2.connection.transaction().unwrap();
         let sql_usage_2 = inventory_reservation_usage(&tx).unwrap();
         drop(tx);
         assert_eq!(sql_usage_2.0, 2);
@@ -9822,7 +9945,7 @@ mod tests {
         );
 
         // Raw SQL insert invalidates the hint; admit #3 falls back to SQL and observes count == 4.
-        let mut tx = conn.transaction().unwrap();
+        let mut tx = guard2.connection.transaction().unwrap();
         tx.execute_with_params(
             "INSERT INTO native_sessions(session_nonce, admission_json, outcome_json) VALUES (?1, ?2, ?3);",
             &[
@@ -9834,7 +9957,6 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         drop(tx);
-        drop(conn);
         assert_eq!(
             read_verified_inventory_usage_hint(&root, &admission2.product_root_key_id, &vk),
             None
@@ -16383,6 +16505,82 @@ mod tests {
         )
         .expect_err("DB outcome disagreeing with signed receipt must fail closed");
         assert!(err.to_string().contains("disagrees with its signed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_file_fingerprint_rejects_restored_mtime_and_unsafe_files() {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(INVENTORY_FILE);
+        std::fs::write(&path, [0_u8; 4096]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = inventory_file_fingerprint(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let original_mtime = metadata.modified().unwrap();
+        let original_ctime = (metadata.ctime(), metadata.ctime_nsec());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            file.write_all_at(&[1_u8], 128).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+                .unwrap();
+            let metadata = file.metadata().unwrap();
+            if (metadata.ctime(), metadata.ctime_nsec()) != original_ctime {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "filesystem ctime must eventually reflect an in-place write"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let after = inventory_file_fingerprint(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), original_mtime);
+        assert!(before.same_identity_and_len(&after));
+        assert_ne!(
+            before, after,
+            "restoring mtime must not hide an equal-size write from a pre-opened connection"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(inventory_file_fingerprint(&path).is_none());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(inventory_file_fingerprint(&path).is_some());
+        let alias = temp.path().join("inventory-alias");
+        symlink(&path, &alias).unwrap();
+        assert!(inventory_file_fingerprint(&alias).is_none());
+        std::fs::hard_link(&path, temp.path().join("inventory-hardlink")).unwrap();
+        assert!(inventory_file_fingerprint(&path).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_inventory_fingerprint_distinguishes_absence_from_unsafe_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("inventory-wal");
+        assert!(inventory_file_matches_fingerprint(&path, None));
+        std::fs::write(&path, b"wal").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let fingerprint = inventory_file_fingerprint(&path).unwrap();
+        assert!(inventory_file_matches_fingerprint(&path, Some(fingerprint)));
+        assert!(!inventory_file_matches_fingerprint(&path, None));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(!inventory_file_matches_fingerprint(
+            &path,
+            Some(fingerprint)
+        ));
+        assert!(!inventory_file_matches_fingerprint(&path, None));
+        let alias = temp.path().join("inventory-wal-symlink");
+        symlink(&path, &alias).unwrap();
+        assert!(!inventory_file_matches_fingerprint(&alias, None));
+        assert!(!inventory_file_matches_fingerprint(
+            &alias,
+            Some(fingerprint)
+        ));
     }
 
     #[test]
