@@ -50384,7 +50384,12 @@ fn main() -> Result<()> {
                     );
                 }
             };
-            let project_paths = match RunProjectPaths::resolve_for_run(
+            // `enforce_active_fleet_policy_with_operator` immediately below
+            // performs the full Unix `O_NOFOLLOW | O_DIRECTORY` ancestor walk
+            // and active policy load for `project_paths.project_root()`,
+            // preserving nested-fleet-policy error precedence before safe mode
+            // without walking from `/` twice.
+            let project_paths = match RunProjectPaths::resolve_for_run_deferring_fleet_policy_walk(
                 &app_path,
                 &working_dir,
                 admitted_operator_project.as_deref(),
@@ -50396,9 +50401,6 @@ fn main() -> Result<()> {
                     return named_cli_fail("franken-node/run-error-cli/v1", "run", json, err);
                 }
             };
-            if let Err(err) = project_paths.enforce_safe_mode() {
-                return named_cli_fail("franken-node/run-error-cli/v1", "run", json, err);
-            }
             let active_fleet_policy =
                 match control_plane::fleet_transport::enforce_active_fleet_policy_with_operator(
                     project_paths.project_root(),
@@ -50411,6 +50413,9 @@ fn main() -> Result<()> {
                         return named_cli_fail("franken-node/run-error-cli/v1", "run", json, err);
                     }
                 };
+            if let Err(err) = project_paths.enforce_safe_mode_after_resolution() {
+                return named_cli_fail("franken-node/run-error-cli/v1", "run", json, err);
+            }
             let operator_fleet_policy = match admitted_operator_project
                 .as_deref()
                 .map(|project| {

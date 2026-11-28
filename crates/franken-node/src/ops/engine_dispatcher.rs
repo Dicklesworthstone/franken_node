@@ -858,17 +858,28 @@ pub(super) fn ensure_runtime_evidence_directory_with_status(
     path: &Path,
     require_private_mode: bool,
 ) -> Result<bool> {
-    let created = match std::fs::create_dir(path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+    let (created, metadata) = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => (false, metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let created = match std::fs::create_dir(path) {
+                Ok(()) => true,
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(create_err) => {
+                    return Err(create_err).with_context(|| {
+                        format!("create runtime evidence directory {}", path.display())
+                    });
+                }
+            };
+            let metadata = std::fs::symlink_metadata(path).with_context(|| {
+                format!("inspect runtime evidence directory {}", path.display())
+            })?;
+            (created, metadata)
+        }
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("create runtime evidence directory {}", path.display()));
+                .with_context(|| format!("inspect runtime evidence directory {}", path.display()));
         }
     };
-
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect runtime evidence directory {}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         anyhow::bail!(
             "runtime evidence directory {} must be a non-symlink directory",
@@ -4366,6 +4377,27 @@ impl RunProjectPaths {
         )
     }
 
+    /// Resolve a run target when the caller will immediately run
+    /// `enforce_active_fleet_policy_with_operator` on `project_root()`, which
+    /// performs the exact same Unix `O_NOFOLLOW | O_DIRECTORY` ancestor walk
+    /// and active policy load in one pass.
+    pub fn resolve_for_run_deferring_fleet_policy_walk(
+        app_path: &Path,
+        working_dir: &Path,
+        operator_project: Option<&Path>,
+        publisher_approval: Option<&PublisherSourceGraphApproval>,
+        package_bin: Option<&str>,
+    ) -> Result<Self> {
+        Self::resolve_for_run_inner(
+            app_path,
+            working_dir,
+            operator_project,
+            publisher_approval,
+            package_bin,
+            false,
+        )
+    }
+
     fn resolve_for_run_inner(
         app_path: &Path,
         working_dir: &Path,
@@ -4685,6 +4717,15 @@ impl RunProjectPaths {
         } else {
             crate::runtime::safe_mode::enforce_run_safe_mode(&self.entrypoint)
         }
+    }
+
+    /// Enforce safe mode immediately after `resolve_for_run*` or
+    /// `verify_target_with_operator_project_inner` has already canonicalized
+    /// `self.entrypoint` and verified it is a regular file, avoiding a
+    /// duplicate `O(depth)` `readlink` walk while still consulting every
+    /// ancestor `.franken-node/safe-mode/state.json`.
+    pub fn enforce_safe_mode_after_resolution(&self) -> Result<()> {
+        self.enforce_admitted_safe_mode()
     }
 
     fn enforce_admitted_safe_mode(&self) -> Result<()> {
@@ -7108,12 +7149,14 @@ pub fn load_verified_recorded_host_effect_identity(
 ) -> Result<RuntimeEvidenceIdentityCapture> {
     let (product_root_path, capture_directory, protected_state_root) =
         prepare_runtime_evidence_directories(project_root)?;
-    let capture_directory = capture_directory.canonicalize().with_context(|| {
-        format!(
-            "resolve runtime evidence capture directory {}",
-            capture_directory.display()
-        )
-    })?;
+    let capture_directory =
+        canonicalize_under_known_canonical_root(&capture_directory, &protected_state_root)
+            .with_context(|| {
+                format!(
+                    "resolve runtime evidence capture directory {}",
+                    capture_directory.display()
+                )
+            })?;
     let capture = load_recorded_runtime_evidence_identity_at(
         &protected_state_root,
         &product_root_path,
@@ -11103,7 +11146,7 @@ impl EngineDispatcher {
                     false,
                 )?,
             };
-            project_paths.enforce_safe_mode()?;
+            project_paths.enforce_safe_mode_after_resolution()?;
             let active_fleet_policy = enforce_execution_fleet_policy_with_operator(
                 project_paths.project_root(),
                 &mut execution_config,
@@ -15270,12 +15313,16 @@ impl EngineDispatcher {
                 )
             })?;
         // Operator entry may occur while the authenticated worker starts.
-        project_paths.enforce_safe_mode().map_err(|error| {
-            native_engine_spawn_error_with_telemetry_cleanup(
-                format!("Native execution safe-mode admission failed: {error:#}"),
-                &mut telemetry_guard,
-            )
-        })?;
+        // `verify_target_with_operator_project_inner` above just canonicalized
+        // `project_paths.entrypoint()` and checked it is a regular file.
+        project_paths
+            .enforce_safe_mode_after_resolution()
+            .map_err(|error| {
+                native_engine_spawn_error_with_telemetry_cleanup(
+                    format!("Native execution safe-mode admission failed: {error:#}"),
+                    &mut telemetry_guard,
+                )
+            })?;
         // Worker startup, key provisioning, and telemetry setup can outlive
         // the parent's preflight decision. Read current signed trust state
         // here, on the worker's clock, before loading or executing guest code.

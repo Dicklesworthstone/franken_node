@@ -94,6 +94,54 @@ fn protected_destination(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Fast path for [`protected_destination`] when `path` lies lexically below an
+/// already-canonical `known_canonical_root`: inspects only relative segments
+/// below `known_canonical_root` with `fs::symlink_metadata` (avoiding `O(depth)`
+/// `readlink` walks from `/`), and falls back to [`protected_destination`] on
+/// any symlink (including dangling symlinks), non-normal component, unexpected
+/// filesystem error, or path outside `known_canonical_root`.
+fn protected_destination_under_root(
+    path: &Path,
+    known_canonical_root: &Path,
+) -> io::Result<PathBuf> {
+    if path == known_canonical_root {
+        return Ok(known_canonical_root.to_path_buf());
+    }
+    if let Ok(rel) = path.strip_prefix(known_canonical_root) {
+        let mut cursor = known_canonical_root.to_path_buf();
+        let mut components = rel.components();
+        let mut fast_path_ok = true;
+        while let Some(component) = components.next() {
+            let Component::Normal(segment) = component else {
+                fast_path_ok = false;
+                break;
+            };
+            cursor.push(segment);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if !meta.file_type().is_symlink() => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    for rest in components {
+                        let Component::Normal(tail_segment) = rest else {
+                            fast_path_ok = false;
+                            break;
+                        };
+                        cursor.push(tail_segment);
+                    }
+                    break;
+                }
+                _ => {
+                    fast_path_ok = false;
+                    break;
+                }
+            }
+        }
+        if fast_path_ok {
+            return Ok(cursor);
+        }
+    }
+    protected_destination(path)
+}
+
 #[derive(Debug, Default)]
 struct GuestFiles {
     descriptors: BTreeSet<u64>,
@@ -147,7 +195,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                     "operator-protected paths must be normalized",
                 ));
             }
-            let canonical = protected_destination(path)?;
+            let canonical = protected_destination_under_root(path, &root)?;
             if root.starts_with(path) || root.starts_with(&canonical) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -1215,5 +1263,62 @@ mod tests {
         assert!(!inner_revocation.is_revoked());
         delegated.revoke();
         assert!(inner_revocation.is_revoked());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_destination_under_root_matches_canonical_and_rejects_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("project");
+        let outside = parent.path().join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("franken_node.toml"), b"profile = 'balanced'").unwrap();
+        fs::write(outside.join("secret.key"), b"secret").unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        let canonical_outside = outside.canonicalize().unwrap();
+
+        // Existing plain file under canonical root.
+        let cfg = canonical_root.join("franken_node.toml");
+        assert_eq!(
+            protected_destination_under_root(&cfg, &canonical_root).unwrap(),
+            protected_destination(&cfg).unwrap(),
+        );
+
+        // Absent nested path under canonical root.
+        let absent = canonical_root.join("sub/future_dir/credential.pem");
+        assert_eq!(
+            protected_destination_under_root(&absent, &canonical_root).unwrap(),
+            protected_destination(&absent).unwrap(),
+        );
+
+        // Live symlink pointing outside root must resolve to the outside target.
+        let alias = canonical_root.join("sub/alias");
+        symlink(&outside, &alias).unwrap();
+        let through_alias = alias.join("secret.key");
+        assert_eq!(
+            protected_destination_under_root(&through_alias, &canonical_root).unwrap(),
+            canonical_outside.join("secret.key"),
+        );
+
+        // Dangling symlink under canonical root must fail closed with PermissionDenied.
+        let dangling = canonical_root.join("sub/dangling");
+        symlink(outside.join("missing-target"), &dangling).unwrap();
+        let through_dangling = dangling.join("future.key");
+        let err = protected_destination_under_root(&through_dangling, &canonical_root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Non-directory ancestor under canonical root must fail closed.
+        let under_file = cfg.join("child");
+        assert!(protected_destination_under_root(&under_file, &canonical_root).is_err());
+
+        // Path outside canonical root falls back cleanly.
+        let outside_file = canonical_outside.join("future.key");
+        assert_eq!(
+            protected_destination_under_root(&outside_file, &canonical_root).unwrap(),
+            protected_destination(&outside_file).unwrap(),
+        );
     }
 }
