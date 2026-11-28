@@ -838,6 +838,8 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
                 or row.get("status") not in {"PASS", "FAIL", "ERROR"}
                 or row.get("band") not in {"core", "high-value", "edge"}):
             raise ValueError("duplicate or unselected replay test row")
+        if not isinstance(row.get("divergences"), list):
+            raise ValueError("invalid replay divergence inventory")
         expected_exit = inventories["baseline"][name].expectations.expected_exit_code
         if type(row.get("expected_exit_code", 0)) is not int or row.get("expected_exit_code", 0) != expected_exit:
             raise ValueError("replay exit expectation disagrees with captured manifest")
@@ -850,10 +852,14 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
             or any(summary[counter] != sum(row["status"] == status for row in rows)
                    for counter, status in (("passed", "PASS"), ("failed", "FAIL"), ("errored", "ERROR")))):
         raise ValueError("replay summary disagrees with recorded test outcomes")
+    if (type(report.get("filesystem_comparison")) is not bool or not isinstance(report.get("errors"), list)
+            or summary["verdict"] != _suite_verdict(report)):
+        raise ValueError("replay suite verdict contradicts execution errors or recorded test outcomes")
     observations = manifest["observations"]
     if not isinstance(observations, list) or len(observations) != len(expected):
         raise ValueError("replay output inventory is incomplete")
     seen: set[tuple[str, str]] = set()
+    retained = {}
     for observation in observations:
         _bundle_keys(observation, {"test", "leg", "stdout", "stderr"}, "output")
         if not isinstance(observation["test"], str) or not isinstance(observation["leg"], str):
@@ -881,11 +887,13 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
             snapshot_indices[key[1]], rows_by_test[key[0]], key[1])
         streams = capture.get("streams")
         _bundle_keys(streams, {"stdout", "stderr"}, "streams")
+        retained[key] = {}
         for channel in ("stdout", "stderr"):
             digest = observation[channel]
             if not _digest_string(digest) or digest not in objects:
                 raise ValueError("missing replay output object")
             used.add(digest)
+            retained[key][channel] = objects[digest]
             stream = streams[channel]
             _bundle_keys(stream, {"bytes_observed", "retained_bytes", "sha256", "complete"}, "stream")
             if (type(stream["retained_bytes"]) is not int or type(stream["bytes_observed"]) is not int
@@ -896,9 +904,41 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
                 raise ValueError("invalid replay stream accounting")
             if rows_by_test[key[0]]["status"] == "PASS" and not stream["complete"]:
                 raise ValueError("passing replay row contains incomplete output")
+            if stream["complete"] != (capture["termination"] in {"exited", "signal"}):
+                raise ValueError("replay stream completeness contradicts process termination")
             if stream["complete"] and (stream["sha256"] != digest
                                         or stream["bytes_observed"] != len(objects[digest])):
                 raise ValueError("complete replay stream digest mismatch")
+    for name, row in rows_by_test.items():
+        if row["status"] == "ERROR":
+            continue  # Interrupted pairs can have partial or missing observations.
+        expectations = inventories["baseline"][name].expectations
+        divergences = []
+        captures = {}
+        for leg in ("baseline", "migration"):
+            if (name, leg) not in retained:
+                raise ValueError("completed replay row requires both runtime observations")
+            capture = {**row[leg], **retained[name, leg]}
+            captures[leg] = capture
+            divergences.extend(_stream_expectation_divergences(
+                expectations, snapshot_indices[leg], capture, leg))
+            # _validate_file_outputs already checked each measured target.
+            # Historical file assertions without measurements remain inspectable
+            # and are separately refused for execution by _require_file_output_evidence.
+            for target, _ in expectations.files:
+                mismatch = {"channel": leg, "path": target, "reason": "expected_file_mismatch"}
+                if mismatch in row["divergences"]:
+                    divergences.append(mismatch)
+        if report["filesystem_comparison"]:
+            for capture in captures.values():
+                _validate_delta_summary(capture.get("workspace_delta"))
+        elif any("workspace_delta" in capture for capture in captures.values()):
+            raise ValueError("unexpected replay workspace delta for a process-only comparison")
+        workspace_matches = captures["baseline"].get("workspace_delta") == captures["migration"].get("workspace_delta")
+        divergences.extend(_pair_divergences(captures, expectations.expected_exit_code, workspace_matches))
+        if (row["divergences"] != divergences or row["status"] != ("FAIL" if divergences else "PASS")
+                or row.get("severity") != classify_divergence_severity(divergences, row["band"])):
+            raise ValueError("replay divergences or verdict contradict the captured runtime observations")
     if used != set(objects):
         raise ValueError("replay archive contains unreferenced objects")
     return snapshots
@@ -1345,6 +1385,17 @@ def summarize_delta(delta: dict) -> dict:
             "details_truncated": len(delta) > 20}
 
 
+def _validate_delta_summary(summary: dict) -> None:
+    _bundle_keys(summary, {"sha256", "changed_paths", "changes", "details_truncated"}, "workspace delta")
+    count, changes = summary["changed_paths"], summary["changes"]
+    if (not _digest_string(summary["sha256"]) or type(count) is not int
+            or not 0 <= count <= MAX_PROJECT_FILES * 2 or not isinstance(changes, dict)
+            or len(changes) != min(count, 20) or summary["details_truncated"] is not (count > 20)):
+        raise ValueError("invalid replay workspace delta summary")
+    if count <= 20 and summary != summarize_delta(changes):
+        raise ValueError("replay workspace delta digest contradicts its recorded changes")
+
+
 def _pin_output_workspace(workspace: Path, expectations: OutputExpectations) -> int | None:
     """Pin before the guest starts; a later path replacement cannot redirect reads."""
     if not expectations.files:
@@ -1477,21 +1528,22 @@ def _matches_output_file(workspace: int, target: str, expected: bytes, deadline:
         return matched and offset == len(expected)
 
 
-def _check_output_expectations(expectations: OutputExpectations, entries: dict[str, SnapshotEntry],
-                               capture: dict, workspace: int | None, deadline: float, leg: str,
-                               cancellation: CancellationState | None = None) -> list[dict]:
-    """Both runtime legs must independently satisfy the same immutable fixtures.
-
-    This adds requirements; it never excuses a failed process, unequal streams,
-    timeout, incomplete capture, or differing workspace deltas. Reports contain
-    mismatch channels and target paths, never expected or observed content.
-    """
+def _stream_expectation_divergences(expectations: OutputExpectations, entries: dict[str, SnapshotEntry],
+                                    capture: dict, leg: str) -> list[dict]:
     mismatches = []
     for stream, fixture in (("stdout", expectations.stdout), ("stderr", expectations.stderr)):
         if fixture is not None:
             expected = _expectation_bytes(entries, fixture)
             if not capture["streams"][stream]["complete"] or capture[stream] != expected:
                 mismatches.append({"channel": leg, "stream": stream, "reason": "expected_output_mismatch"})
+    return mismatches
+
+
+def _check_output_expectations(expectations: OutputExpectations, entries: dict[str, SnapshotEntry],
+                               capture: dict, workspace: int | None, deadline: float, leg: str,
+                               cancellation: CancellationState | None = None) -> list[dict]:
+    """Check each measured leg against the immutable captured fixtures."""
+    mismatches = _stream_expectation_divergences(expectations, entries, capture, leg)
     for target, fixture in expectations.files:
         if workspace is None:
             raise ValueError("file output expectation workspace was not pinned")
@@ -1773,6 +1825,29 @@ class TestPairResult:
     error: dict | None = None
 
 
+def _pair_divergences(captures: dict, expected_exit_code: int, workspace_matches: bool) -> list[dict]:
+    divergences = []
+    for leg in ("baseline", "migration"):
+        capture = captures[leg]
+        if capture["termination"] != "exited" or capture["exit_code"] != expected_exit_code:
+            divergences.append({"channel": leg, "reason": capture["termination"],
+                                "exit_code": capture["exit_code"]})
+    baseline, migration = captures["baseline"], captures["migration"]
+    for channel in ("stdout", "stderr"):
+        if baseline[channel] != migration[channel]:
+            divergences.append({"channel": channel, "reason": "byte_mismatch"})
+    if not workspace_matches:
+        divergences.append({"channel": "filesystem", "reason": "workspace_delta_mismatch"})
+    return divergences
+
+
+def _suite_verdict(report: dict) -> str:
+    summary = report["summary"]
+    if report["errors"] or summary["errored"] or summary["skipped"] or report.get("cancellation"):
+        return "ERROR"
+    return "FAIL" if summary["failed"] else "PASS"
+
+
 def _execute_test_pair(index: int, test: str, *, root: Path,
                        snapshots: dict[str, list[SnapshotEntry]],
                        by_path: dict[str, dict[str, SnapshotEntry]], inventory: TestInventory,
@@ -1826,16 +1901,9 @@ def _execute_test_pair(index: int, test: str, *, root: Path,
                     final_entries, _ = capture_project(workspace, deadline, cancellation=cancellation)
                     deltas[leg] = workspace_delta(entries, final_entries)
                     row[leg]["workspace_delta"] = summarize_delta(deltas[leg])
-            for leg, capture in result.captures.items():
-                if (capture["termination"] != "exited"
-                        or capture["exit_code"] != settings.expectations.expected_exit_code):
-                    row["divergences"].append({"channel": leg, "reason": capture["termination"],
-                                               "exit_code": capture["exit_code"]})
-            for channel in ("stdout", "stderr"):
-                if result.captures["baseline"][channel] != result.captures["migration"][channel]:
-                    row["divergences"].append({"channel": channel, "reason": "byte_mismatch"})
-            if compare_filesystem and deltas["baseline"] != deltas["migration"]:
-                row["divergences"].append({"channel": "filesystem", "reason": "workspace_delta_mismatch"})
+            workspace_matches = not compare_filesystem or deltas["baseline"] == deltas["migration"]
+            row["divergences"].extend(_pair_divergences(result.captures, settings.expectations.expected_exit_code,
+                                                       workspace_matches))
             row["severity"] = classify_divergence_severity(row["divergences"], band)
             row["status"] = "FAIL" if row["divergences"] else "PASS"
     except Exception as error:
@@ -2050,8 +2118,7 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
             _run_scheduled_tests(tests, baseline_inventory.max_concurrent_tests, execute,
                                  report, bundle, deadline, cancellation, band=band)
             check_cancellation(cancellation)
-            summary["verdict"] = ("ERROR" if report["errors"] or summary["errored"] or summary["skipped"]
-                                  else "FAIL" if summary["failed"] else "PASS")
+            summary["verdict"] = _suite_verdict(report)
     except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.SubprocessError) as error:
         report["errors"].append({"type": type(error).__name__, "message": str(error)})
         summary["verdict"] = "ERROR"
