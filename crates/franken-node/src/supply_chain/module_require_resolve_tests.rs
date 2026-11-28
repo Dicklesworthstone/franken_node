@@ -870,6 +870,13 @@ fn dirname_requests_reject_mutation_shadowing_escaped_bindings_and_unknown_suffi
         "let suffix='/dep.cjs'; require(__dirname+suffix);",
         "require(__dirname+suffix); const suffix='/dep.cjs';",
         "require(__dirname+(flag?'/dep.cjs':unknown));",
+        "require(`${__dirname}/${unknown}`);",
+        "require(`prefix${__dirname}/dep.cjs`);",
+        "require(`${__dirname}/${__dirname}/dep.cjs`);",
+        "require(tag`${__dirname}/dep.cjs`);",
+        "let name='dep'; require(__dirname + '/' + name + '.cjs');",
+        "require(`${__dirname}${flag ? '/dep.cjs' : 'no-separator'}`);",
+        "function f(__dirname) { return require(`${__dirname}/dep.cjs`); }",
         "require(__dirname+('x'+sideEffect()));",
         "require.resolve(__dirname+'/dep.cjs',{paths:['elsewhere']});",
         "require.resolve.paths(__dirname+'/dep.cjs');",
@@ -889,6 +896,9 @@ fn dirname_requests_reject_mutation_shadowing_escaped_bindings_and_unknown_suffi
     for source in [
         "const suffix='/dep.cjs'; require(__dirname+suffix);",
         "require.resolve((__dirname) + '/dep.cjs', {});",
+        "const name='dep'; require(__dirname + '/' + name + '.cjs');",
+        "const ext='.cjs'; require.resolve(`${__dirname}/dep${ext}`);",
+        "require(`${(__dirname as string)}/dep.cjs`);",
         "(require as Loader)((__dirname as string) + ('/dep.cjs' as string));",
     ] {
         let (loads, notices, analyzed) = scan_source(source, SourceLanguage::TypeScript);
@@ -906,6 +916,52 @@ fn dirname_requests_reject_mutation_shadowing_escaped_bindings_and_unknown_suffi
     let registry = PinnedModuleRegistry::new(graph, &pin).ok().unwrap();
     assert!(registry.lookup(Some(registry.entrypoint()), "./dep.cjs", RequestStyle::Require).is_ok());
     assert!(registry.lookup_dirname(Some(registry.entrypoint()), "./dep.cjs").is_err());
+}
+
+#[test]
+fn dirname_string_choices_capture_every_target_or_refuse_the_entire_expression() {
+    for source in [
+        "const name=flag?'a':'b'; require(__dirname + '/' + name + '.cjs');",
+        "const name=flag?'a':'b'; require(`${__dirname}/${name}.cjs`);",
+        "require.resolve(__dirname + (flag ? '/a.cjs' : '/b.cjs'));",
+    ] {
+        let (loads, notices, analyzed) = scan_source(source, SourceLanguage::JavaScript);
+        assert!(analyzed && notices.is_empty(), "{source}: {notices:?}");
+        assert!(loads.iter().all(|load| load.dirname_request));
+        assert_eq!(
+            loads.iter().map(|load| load.specifier.as_deref()).collect::<Vec<_>>(),
+            [Some("./a.cjs"), Some("./b.cjs")],
+            "{source}"
+        );
+    }
+    let choices = "${flag ? 'a' : 'b'}".repeat(6);
+    let source = format!("require(`${{__dirname}}/{choices}.cjs`);");
+    let (loads, _, _) = scan_source(&source, SourceLanguage::JavaScript);
+    assert_eq!(loads.len(), 1);
+    assert!(loads[0].specifier.is_none() && !loads[0].dirname_request);
+}
+
+#[test]
+fn esm_created_require_accepts_templates_from_an_unchanged_import_meta_dirname() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "nested/dep.cjs", "module.exports='captured';");
+    let source = r#"import {createRequire} from 'node:module';
+const load=createRequire(import.meta.url);
+const stem='dep';
+console.log(load(`${import.meta.dirname}/${stem}.cjs`));
+"#;
+    put(root.path(), "nested/app.mjs", source);
+    let graph = capture(root.path(), "nested/app.mjs", GraphOptions::default()).unwrap();
+    assert!(graph.report().fully_resolved, "{:?}", graph.report().diagnostics);
+    let pin = graph.report().input_hash.clone();
+    let registry = PinnedModuleRegistry::new(graph, &pin).ok().unwrap();
+    let dependency = registry.lookup_dirname(Some(registry.entrypoint()), "./dep.cjs").unwrap();
+    assert_eq!(dependency.source(), "module.exports='captured';");
+    let changed = source.replace("const stem=", "import.meta.dirname='/other'; const stem=");
+    put(root.path(), "nested/app.mjs", &changed);
+    let graph = capture(root.path(), "nested/app.mjs", GraphOptions::default()).unwrap();
+    let pin = graph.report().input_hash.clone();
+    assert!(PinnedModuleRegistry::new(graph, &pin).is_err());
 }
 
 #[test]
@@ -1092,14 +1148,15 @@ mod native {
         put(&root, "app.cjs", r#"
 const suffix='/pkg';
 const first=require(__dirname+suffix);
-const second=require(__dirname+'/pkg/index.cjs');
+const name='index';
+const second=require(__dirname + suffix + '/' + name + '.cjs');
 console.log('same',first===second);
 console.log('value',first.value);
-console.log('asset',require.resolve(__dirname+'/pkg/data.txt'));
+console.log('asset',require.resolve(`${__dirname}${suffix}/data.txt`));
 try { require(__dirname+'/optional.cjs'); } catch(error) { console.log('absent',error.code); }
 "#);
         put(&root, "pkg/package.json", r#"{"main":"index.cjs"}"#);
-        put(&root, "pkg/index.cjs", "module.exports={value:require(__dirname+'/../leaf.cjs')};");
+        put(&root, "pkg/index.cjs", "module.exports={value:require(`${__dirname}/../leaf.cjs`)};");
         put(&root, "leaf.cjs", "module.exports=42;");
         put(&root, "pkg/data.txt", "this must never be executed");
         let reference = std::process::Command::new("node").arg("app.cjs")

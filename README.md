@@ -5109,8 +5109,13 @@ one pass.
   module error across its per-root probes.
   Frozen CommonJS modules also support current-module paths such as
   `require(__dirname + '/lib/adapter.cjs')` and
-  `require.resolve(__dirname + '/assets/schema.json')`. The suffix may be a
-  captured immutable string, and proven loader aliases retain this support.
+  `require.resolve(__dirname + '/assets/schema.json')`. Chained concatenations
+  and template literals can build the suffix from immutable strings, including
+  bounded conditional choices. For example, `require(__dirname + '/locales/' +
+  language + '.cjs')` captures both files when `language` is an immutable
+  choice between `'en'` and `'es'`. A captured ESM `createRequire` loader can
+  use `import.meta.dirname` in the same expressions. Every possible suffix
+  must start with a slash and pass the existing project-boundary checks.
   Capture proves the unchanged native dirname and pins the exact suffix,
   importer and load-or-metadata purpose. The absolute runtime request relocates
   with each execution or replay root; cached modules still require fresh
@@ -5118,7 +5123,7 @@ one pass.
   not authorize loading it. Paths cannot leave the project, traverse reserved
   operator state, borrow another importer's route, or use live files missing
   from the capsule. Arbitrary absolute strings, mutable or escaped dirname
-  bindings, directory aliases, dirname templates and explicit `options.paths`
+  bindings, directory aliases, tagged templates and explicit `options.paths`
   combinations remain outside this native-dirname capture form. Ordinary
   proven relative string expressions retain their existing behavior.
   ESM packages can construct a captured loader with
