@@ -12114,7 +12114,7 @@ impl EngineDispatcher {
                 .ok_or_else(|| anyhow::anyhow!("telemetry socket path was not UTF-8"))?,
             adapter,
         )
-        .start()
+        .start_native()
         {
             Ok(handle) => handle,
             Err(error) => {
@@ -13338,14 +13338,6 @@ impl EngineDispatcher {
                     .arg("--bind")
                     .arg(execution_root)
                     .arg(execution_root);
-                if let Some(telemetry_root) = telemetry_socket_path.parent()
-                    && telemetry_root != execution_root
-                {
-                    command
-                        .arg("--bind")
-                        .arg(telemetry_root)
-                        .arg(telemetry_root);
-                }
                 worker_image.append_read_only_bind(&mut command);
                 command
                     .args(["--proc", "/proc", "--dev", "/dev", "--chdir"])

@@ -406,6 +406,8 @@ fn parse_runtime_telemetry_event(
 /// `socket_path()`, `snapshot()`, `stop()`, and `join()`.
 pub struct TelemetryRuntimeHandle {
     socket_path: PathBuf,
+    // Only the authenticated embedded worker owns this queue producer.
+    native_sender: Option<SyncSender<PersistEnvelope>>,
     state: Arc<Mutex<TelemetryBridgeState>>,
     lifecycle: Arc<AtomicU8>,
     stop_flag: Arc<AtomicBool>,
@@ -453,7 +455,40 @@ impl TelemetryRuntimeHandle {
             ShutdownReason::EngineExit { .. } => reason_codes::ENGINE_EXIT,
             ShutdownReason::Requested => reason_codes::SHUTDOWN_REQUESTED,
         };
-        self.stop_flag.store(true, Ordering::Release);
+        let first_stop = !self.stop_flag.swap(true, Ordering::AcqRel);
+        if first_stop && let Some(sender) = &self.native_sender {
+            let exit_code = match reason {
+                ShutdownReason::EngineExit { exit_code } => exit_code,
+                ShutdownReason::Requested => None,
+            };
+            let event = RuntimeTelemetryEvent {
+                timestamp: Utc::now().to_rfc3339(),
+                event_type: "metric".to_owned(),
+                payload: serde_json::json!({
+                    "name": "native_worker_shutdown",
+                    "reason": reason_code,
+                    "exit_code": exit_code,
+                }),
+            };
+            // ID zero is reserved for the worker-owned producer. Socket
+            // connection IDs start at one. No guest stdout enters this lane.
+            let payload = serde_json::json!(&event).to_string().into_bytes();
+            if let Some(bridge_seq) = TelemetryBridge::with_state(&self.state, |metrics| {
+                metrics.record_runtime_event(event);
+                metrics.next_bridge_seq()
+            }) {
+                TelemetryBridge::enqueue_with_timeout(
+                    sender,
+                    PersistEnvelope {
+                        connection_id: 0,
+                        bridge_seq,
+                        payload,
+                    },
+                    &self.state,
+                    timeouts::TELEMETRY_ENQUEUE_TIMEOUT,
+                );
+            }
+        }
         // Wake the accept loop out of its poll interval so it observes the
         // flag now; an unpark before the park is kept as a token, so the
         // wake-up cannot be lost.
@@ -491,6 +526,9 @@ impl TelemetryRuntimeHandle {
         deadline: Duration,
     ) -> Result<TelemetryRuntimeReport, TelemetryJoinError> {
         let drain_start = Instant::now();
+        // Socket senders close when their owners join. The embedded producer
+        // is owned here, so close it before waiting for the persistence drain.
+        drop(self.native_sender.take());
         let mut join_error = None;
 
         // Join listener thread (should exit quickly after stop flag is set)
@@ -779,6 +817,38 @@ impl TelemetryBridge {
     /// `stop()` and `join()`. No background work can silently outlive the
     /// handle's `join()` call.
     pub fn start(self) -> Result<TelemetryRuntimeHandle> {
+        self.start_runtime(true)
+    }
+
+    /// The embedded engine runs inside the authenticated worker. Its telemetry
+    /// producer sends directly to the same bounded persistence queue as IPC.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn start_native(self) -> Result<TelemetryRuntimeHandle> {
+        self.start_runtime(false)
+    }
+
+    fn bind_listener(&self) -> Result<UnixListener> {
+        let socket_path = &self.socket_path;
+        let _socket_lock = SocketLockGuard::acquire(socket_path)?;
+        let path = Path::new(socket_path);
+        if path.exists() {
+            if is_socket_live(path) {
+                anyhow::bail!(
+                    "cannot start telemetry bridge: live socket already exists at {socket_path}"
+                );
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let listener = UnixListener::bind(path)?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    fn start_runtime(self, external: bool) -> Result<TelemetryRuntimeHandle> {
         if self
             .started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -808,43 +878,13 @@ impl TelemetryBridge {
         let connection_worker_panicked = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel(PERSIST_QUEUE_CAPACITY);
 
-        // SECURITY: Acquire cross-process file lock to prevent race conditions between franken-node processes
-        // This prevents Process A from binding, then Process B unlinking A's live socket
-        let _socket_lock = SocketLockGuard::acquire(&socket_path)?;
-
-        // Probe socket liveness before attempting removal to prevent unlinking live sockets
-        let socket_path_buf = PathBuf::from(&socket_path);
-        if socket_path_buf.exists() {
-            if is_socket_live(&socket_path_buf) {
+        let listener = if external {
+            Some(self.bind_listener().inspect_err(|_| {
                 lifecycle.store(BridgeLifecycleState::Failed as u8, Ordering::Release);
-                return Err(anyhow::anyhow!(
-                    "cannot start telemetry bridge: live socket already exists at {}",
-                    socket_path
-                ));
-            }
-            // Socket exists but is stale - safe to remove
-            match std::fs::remove_file(&socket_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    lifecycle.store(BridgeLifecycleState::Failed as u8, Ordering::Release);
-                    return Err(err.into());
-                }
-            }
-        }
-
-        let listener = match UnixListener::bind(&socket_path) {
-            Ok(listener) => listener,
-            Err(err) => {
-                lifecycle.store(BridgeLifecycleState::Failed as u8, Ordering::Release);
-                return Err(err.into());
-            }
+            })?)
+        } else {
+            None
         };
-
-        // Set non-blocking so the accept loop can check the stop flag
-        listener.set_nonblocking(true).inspect_err(|_| {
-            lifecycle.store(BridgeLifecycleState::Failed as u8, Ordering::Release);
-        })?;
 
         // Only spawn the persistence owner after listener setup succeeds so a
         // failed start path cannot briefly detach a worker without a handle.
@@ -867,39 +907,48 @@ impl TelemetryBridge {
                 None,
                 None,
                 Some(reason_codes::ALLOWED),
-                format!("listening on {socket_path}"),
+                if external {
+                    format!("listening on {socket_path}")
+                } else {
+                    "embedded worker telemetry channel started".to_owned()
+                },
             );
         });
 
         lifecycle.store(BridgeLifecycleState::Running as u8, Ordering::Release);
 
-        // Listener owner thread
-        let listener_state = Arc::clone(&state);
-        let listener_stop = Arc::clone(&stop_flag);
-        let listener_lifecycle = Arc::clone(&lifecycle);
-        let listener_connection_handles = Arc::clone(&connection_handles);
-        let listener_connection_panicked = Arc::clone(&connection_worker_panicked);
-        let listener_handle = thread::spawn(move || {
-            Self::run_accept_loop(
-                listener,
-                sender,
-                listener_state,
-                listener_stop,
-                listener_lifecycle,
-                listener_connection_handles,
-                listener_connection_panicked,
-            );
-        });
+        let (listener_handle, native_sender) = if let Some(listener) = listener {
+            let listener_state = Arc::clone(&state);
+            let listener_stop = Arc::clone(&stop_flag);
+            let listener_lifecycle = Arc::clone(&lifecycle);
+            let listener_connection_handles = Arc::clone(&connection_handles);
+            let listener_connection_panicked = Arc::clone(&connection_worker_panicked);
+            let handle = thread::spawn(move || {
+                Self::run_accept_loop(
+                    listener,
+                    sender,
+                    listener_state,
+                    listener_stop,
+                    listener_lifecycle,
+                    listener_connection_handles,
+                    listener_connection_panicked,
+                );
+            });
+            (Some(handle), None)
+        } else {
+            (None, Some(sender))
+        };
 
         Ok(TelemetryRuntimeHandle {
             socket_path: PathBuf::from(&self.socket_path),
+            native_sender,
             state,
             lifecycle,
             stop_flag,
             persistence_abort,
             connection_handles,
             connection_worker_panicked,
-            listener_handle: Some(listener_handle),
+            listener_handle,
             persistence_handle: Some(persistence_handle),
             persistence_done: Some(persistence_done_rx),
         })
@@ -1537,6 +1586,7 @@ fn assert_timed_out_connection_join_does_not_detach_worker_impl() {
     });
 
     let handle = TelemetryRuntimeHandle {
+        native_sender: None,
         socket_path: PathBuf::from("/tmp/telemetry-timeout-connection-registry.sock"),
         state: Arc::clone(&state),
         lifecycle,
@@ -2104,6 +2154,34 @@ mod tests {
     }
 
     #[test]
+    fn embedded_worker_persists_shutdown_without_a_socket_or_lock_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nonexistent").join("bridge.sock");
+        let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
+        let handle = TelemetryBridge::new(path.to_str().unwrap(), adapter)
+            .start_native()
+            .unwrap();
+        handle.stop(ShutdownReason::EngineExit {
+            exit_code: Some(17),
+        });
+        let report = handle.stop_and_join(ShutdownReason::Requested).unwrap();
+        assert!(report.drain_completed);
+        assert_eq!((report.accepted_total, report.persisted_total), (1, 1));
+        assert_eq!((report.dropped_total, report.shed_total), (0, 0));
+        assert_eq!(report.telemetry_events.len(), 1);
+        assert_eq!(
+            report.telemetry_events[0].payload["name"],
+            "native_worker_shutdown"
+        );
+        assert_eq!(report.telemetry_events[0].payload["exit_code"], 17);
+        assert_eq!(
+            report.telemetry_events[0].payload["reason"],
+            reason_codes::ENGINE_EXIT
+        );
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
     fn invalid_event_type_falls_back_to_metric() {
         let event = parse_runtime_telemetry_event(
             br#"{"timestamp":"2026-04-06T00:00:00Z","event_type":" shell_exec ","payload":{"bad":true}}"#,
@@ -2257,6 +2335,7 @@ mod tests {
         });
 
         let handle = TelemetryRuntimeHandle {
+            native_sender: None,
             socket_path: PathBuf::from("/tmp/telemetry-timeout-test.sock"),
             state: Arc::clone(&state),
             lifecycle,
@@ -2302,6 +2381,7 @@ mod tests {
         });
 
         let handle = TelemetryRuntimeHandle {
+            native_sender: None,
             socket_path: PathBuf::from("/tmp/telemetry-zero-deadline-finished.sock"),
             state: Arc::clone(&state),
             lifecycle,
@@ -2366,6 +2446,7 @@ mod tests {
 
         let connection_handles = Arc::new(Mutex::new(vec![connection_worker]));
         let handle = TelemetryRuntimeHandle {
+            native_sender: None,
             socket_path: PathBuf::from("/tmp/telemetry-listener-panic-test.sock"),
             state: Arc::clone(&state),
             lifecycle,
@@ -2411,6 +2492,7 @@ mod tests {
         }
 
         let handle = TelemetryRuntimeHandle {
+            native_sender: None,
             socket_path: PathBuf::from("/tmp/telemetry-persistence-panic-test.sock"),
             state: Arc::clone(&state),
             lifecycle: Arc::clone(&lifecycle),
@@ -2529,6 +2611,7 @@ mod tests {
         .join();
 
         let handle = TelemetryRuntimeHandle {
+            native_sender: None,
             socket_path: PathBuf::from("/tmp/telemetry-poisoned-connection-registry.sock"),
             state: Arc::clone(&state),
             lifecycle,
