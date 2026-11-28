@@ -1,0 +1,40 @@
+{
+  "schema_version": "franken-node/project-compat-corpus/v1",
+  "description": "Multi-file TypeScript entrypoints for runtimes with native type stripping. These projects use their original sources, explicit extensions and ordinary package scopes.",
+  "cases": [
+    {
+      "id": "typescript-package-import",
+      "category": "typescript-entry",
+      "entry": "src/main.ts",
+      "files": {
+        "package.json": "{\"type\":\"module\",\"imports\":{\"#pricing\":\"./src/pricing.ts\"}}\n",
+        "src/pricing.ts": "export interface Line { quantity: number; cents: number }\nexport const amount = (line: Line): number => line.quantity * line.cents;\n",
+        "src/main.ts": "import { amount, type Line } from '#pricing';\nconst order: Line[] = [{quantity: 3, cents: 125}, {quantity: 2, cents: 40}];\nconsole.log('total', order.reduce((sum, item) => sum + amount(item), 0));\n"
+      },
+      "expected": {"stdout": "total 455\n", "stderr": "", "exit_code": 0}
+    },
+    {
+      "id": "typescript-explicit-esm",
+      "category": "typescript-entry",
+      "entry": "cli.mts",
+      "args": ["red", "green"],
+      "files": {
+        "package.json": "{\"type\":\"commonjs\"}\n",
+        "cli.mts": "import { label } from './label.mts';\nconsole.log(process.argv.slice(2).map(label).join('|'));\n",
+        "label.mts": "type Color = string;\nexport function label(value: Color): string { return value.toUpperCase(); }\n"
+      },
+      "expected": {"stdout": "RED|GREEN\n", "stderr": "", "exit_code": 0}
+    },
+    {
+      "id": "typescript-explicit-commonjs",
+      "category": "typescript-entry",
+      "entry": "cli.cts",
+      "files": {
+        "package.json": "{\"type\":\"module\"}\n",
+        "cli.cts": "const records: number[] = require('./records.cts');\nconsole.log('maximum', Math.max(...records));\n",
+        "records.cts": "const input: string = '15,7,31';\nmodule.exports = input.split(',').map(Number);\n"
+      },
+      "expected": {"stdout": "maximum 31\n", "stderr": "", "exit_code": 0}
+    }
+  ]
+}

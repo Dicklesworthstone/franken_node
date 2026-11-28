@@ -141,8 +141,8 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
         if case["entry"] != ".":
             entry = relative_path(case["entry"])
             if entry in paths:
-                if PurePosixPath(entry).suffix not in (".js", ".cjs", ".mjs"):
-                    raise ValueError(f"{name}: file entry must name captured JavaScript")
+                if PurePosixPath(entry).suffix not in (".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"):
+                    raise ValueError(f"{name}: file entry must name captured JavaScript or TypeScript")
             elif not any(path.startswith(entry + "/") for path in paths):
                 raise ValueError(f"{name}: entry must name a captured file or directory")
         conditions = case.get("conditions", [])

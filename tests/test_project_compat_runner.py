@@ -76,6 +76,25 @@ class ValidationTests(unittest.TestCase):
                 value["entry"] = entry
                 runner.validate_corpus(corpus(value))
 
+    def test_typescript_capture_retains_entry_suffix_and_original_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for suffix in (".ts", ".mts", ".cts"):
+                entry = "src/app" + suffix
+                with self.subTest(entry=entry):
+                    project = root / suffix[1:]
+                    (project / "src").mkdir(parents=True)
+                    source = b"const answer: number = 42;\r\nconsole.log(answer);\r\n"
+                    (project / entry).write_bytes(source)
+                    spec = {**case(entry=entry), "schema_version": runner.CAPTURE_SCHEMA,
+                            "sources": ["src"]}
+                    del spec["files"]
+                    request = root / "capture.json"
+                    request.write_bytes(runner.encoded(spec))
+                    captured = runner.capture_project(project, request)["cases"][0]
+                    self.assertEqual(captured["entry"], entry)
+                    self.assertEqual(captured["files"][entry].encode(), source)
+
     def test_invalid_corpora(self):
         invalid = [corpus(case(), case()), {"schema_version": runner.SCHEMA, "cases": []}]
         for mutate in (

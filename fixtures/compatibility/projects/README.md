@@ -1,5 +1,20 @@
 # Executable multi-file project corpus
 
+Captured projects can launch a `.ts`, `.mts`, or `.cts` entrypoint directly.
+Each runtime receives the original filename, package manifests, and source bytes.
+To compare TypeScript package imports and explicit ESM/CommonJS entrypoints
+with Node 24, Node 26, and Bun, run the separate native type-stripping corpus:
+
+```sh
+python3 scripts/project_compat_runner.py --corpus fixtures/compatibility/typescript-projects.json \
+  --bin ./target/release/franken-node --node /path/to/node24 --node-current /path/to/node26 \
+  --bun /path/to/bun --artifacts-dir /tmp/franken-node-typescript
+```
+
+This corpus expects direct execution without a transpiler or loader hook.
+Diagnostics from runtimes that require a loader or emit an experimental warning
+remain part of their observations.
+
 The collection exercises CommonJS/ESM module graphs,
 node_modules packages, scoped and conditional exports, nested dependency
 precedence, package imports/self-reference, builtins through dependencies, and

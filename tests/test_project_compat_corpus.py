@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -105,6 +106,24 @@ class CorpusTests(unittest.TestCase):
                     self.assertEqual(hashlib.sha256(case["files"][prefix + path].encode()).hexdigest(),
                                      expected_hash, path)
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "requires a Node reference")
+    def test_native_typescript_reference_uses_original_entries(self):
+        node = runner.executable("node")
+        version = subprocess.check_output([node, "--version"], text=True, timeout=5).strip()
+        if int(version.lstrip("v").split(".")[0]) < 24:
+            self.skipTest("this corpus targets unflagged Node 24+ TypeScript projects")
+        cases = runner.load_corpus(NPM_CORPUS.parent.parent / "typescript-projects.json")["cases"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for case in cases:
+                with self.subTest(case=case["id"]):
+                    base = Path(tmp) / case["id"]
+                    runner.stage(case, base / "project")
+                    receipt = runner.supervise([str(node), "./" + case["entry"], *case.get("args", [])],
+                                               base / "execution", cwd=base / "project",
+                                               wall_time_ms=10000, max_output_bytes=1024 * 1024)
+                    self.assertEqual(runner.differences(receipt, case["expected"]), [],
+                                     Path(receipt["stderr_path"]).read_text(errors="replace"))
+
     @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "requires POSIX and Node reference")
     def test_pinned_npm_specimens_match_exact_reference_observations(self):
         runner.reject_runtime_overrides()
@@ -132,7 +151,6 @@ class CorpusTests(unittest.TestCase):
     def test_every_reference_matches_exact_expectations(self):
         runner.reject_runtime_overrides()
         node = runner.executable("node")
-        import subprocess
         ver_out = subprocess.run([str(node), "--version"], capture_output=True, text=True, check=True).stdout.strip()
         node_major = int(ver_out.lstrip("v").split(".", 1)[0])
         # Corpus fixtures pin Node 22/24 LTS (dist.yml NODE_VERSION=22.14.0).
