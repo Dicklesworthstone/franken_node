@@ -7460,6 +7460,20 @@ fn cold_archive_signature_preimage(bundle: &NativeSessionColdArchiveBundle) -> R
     Ok(preimage)
 }
 
+/// Size of the compact JSON envelope after appending one encoded entry.
+/// The empty entries array already contributes both brackets; only a comma
+/// between entries and any new decimal digit in session_count add overhead.
+fn cold_archive_size_after_entry(
+    current_bytes: usize,
+    session_count: usize,
+    entry_bytes: usize,
+) -> usize {
+    let count_growth = (session_count + 1).ilog10() - session_count.max(1).ilog10();
+    current_bytes
+        .saturating_add(entry_bytes)
+        .saturating_add(usize::from(session_count > 0) + count_growth as usize)
+}
+
 /// Independently verify every archived session leaf digest, the binary Merkle
 /// root, and the strict Ed25519 signature over the archive metadata.
 pub fn verify_native_session_cold_archive(
@@ -7535,6 +7549,8 @@ pub fn verify_native_session_cold_archive(
 struct RetainedColdArchiveEvidence {
     entries: BTreeMap<String, (PathBuf, NativeSessionColdArchiveEntry)>,
     archived_sessions: usize,
+    archive_count: usize,
+    retained_bytes: usize,
 }
 
 fn retained_cold_archive_path(protected_root: &Path, bytes: &[u8]) -> PathBuf {
@@ -7565,14 +7581,16 @@ fn read_retained_cold_archives(
         bail!("retained native-session cold archives exceed their file bound");
     }
     paths.sort();
-    let mut evidence = RetainedColdArchiveEvidence::default();
-    let mut retained_bytes = 0usize;
+    let mut evidence = RetainedColdArchiveEvidence {
+        archive_count: paths.len(),
+        ..Default::default()
+    };
     let mut capture_owners = BTreeMap::new();
     let capture_directory = protected_root.join(RUNTIME_EVIDENCE_CAPTURE_DIR_RELATIVE_PATH);
     for path in paths {
         let bytes = read_runtime_evidence_private_file(&path, MAX_COLD_ARCHIVE_BYTES)?;
-        retained_bytes = retained_bytes.saturating_add(bytes.len());
-        if retained_bytes > MAX_RETAINED_COLD_ARCHIVE_BYTES {
+        evidence.retained_bytes = evidence.retained_bytes.saturating_add(bytes.len());
+        if evidence.retained_bytes > MAX_RETAINED_COLD_ARCHIVE_BYTES {
             bail!("retained native-session cold archives exceed their aggregate byte bound");
         }
         if path != retained_cold_archive_path(protected_root, &bytes) {
@@ -8106,12 +8124,9 @@ fn resume_archived_sidecar_retirement(
     protected_sessions: &BTreeSet<String>,
     key: &ed25519_dalek::VerifyingKey,
     max_sessions: usize,
+    archived: &RetainedColdArchiveEvidence,
 ) -> Result<ArchivedSidecarRetirement> {
-    if max_sessions == 0 {
-        return Ok(ArchivedSidecarRetirement::default());
-    }
-    let archived = read_retained_cold_archives(protected_root, key)?;
-    if archived.entries.is_empty() {
+    if max_sessions == 0 || archived.entries.is_empty() {
         return Ok(ArchivedSidecarRetirement::default());
     }
     let directories = archive_retirement_directories(protected_root)?;
@@ -8245,6 +8260,14 @@ fn validate_cold_archive_export_directory(protected_root: &Path, directory: &Pat
 pub fn compact_native_session_inventory_at(
     protected_root: &Path,
     request: &NativeSessionInventoryCompactRequest,
+) -> Result<NativeSessionInventoryCompactReport> {
+    compact_inventory_with_archive_limit(protected_root, request, MAX_COLD_ARCHIVE_BYTES)
+}
+
+fn compact_inventory_with_archive_limit(
+    protected_root: &Path,
+    request: &NativeSessionInventoryCompactRequest,
+    archive_byte_limit: usize,
 ) -> Result<NativeSessionInventoryCompactReport> {
     use ed25519_dalek::Signer as _;
     use std::io::Write as _;
@@ -8490,20 +8513,47 @@ pub fn compact_native_session_inventory_at(
         // supervisor receipt, and never archive/delete unproven rows.
         let authority = authenticate_inventory_records(protected_root, &all_records)?;
         let max_archive = request.max_sessions_to_archive.unwrap_or(usize::MAX);
+        let retained = if max_archive > 0 {
+            read_retained_cold_archives(protected_root, &verifying_key)?
+        } else {
+            RetainedColdArchiveEvidence::default()
+        };
         let retired = resume_archived_sidecar_retirement(
             protected_root,
             &all_records,
             &protected_sessions,
             &verifying_key,
             max_archive,
+            &retained,
         )?;
         retired_archived_sessions = retired.sessions;
         retired_archived_sidecars = retired.sidecars;
         let max_archive = max_archive.saturating_sub(retired_archived_sessions);
-        let mut entries = Vec::new();
+        let byte_budget =
+            archive_byte_limit.min(MAX_RETAINED_COLD_ARCHIVE_BYTES - retained.retained_bytes);
+        let remaining_sessions = MAX_RETAINED_COLD_ARCHIVE_SESSIONS - retained.archived_sessions;
+        let archive_slot_available = retained.archive_count < MAX_RETAINED_COLD_ARCHIVES;
+        drop(retained);
+        let archived_at = Utc::now();
+        let mut bundle = NativeSessionColdArchiveBundle {
+            schema_version: NATIVE_SESSION_COLD_ARCHIVE_SCHEMA.to_string(),
+            archived_at,
+            operator_id: operator_id.clone(),
+            reason: reason.clone(),
+            session_count: 0,
+            // The real digest and signature have these same JSON byte lengths.
+            merkle_root_sha256: "0".repeat(64),
+            signing_public_key_hex: hex::encode(verifying_key.as_bytes()),
+            signature_hex: "0".repeat(128),
+            entries: Vec::new(),
+        };
+        // Compact JSON lets us charge each entry exactly once, including escapes,
+        // the separating comma and growth of the decimal session count.
+        let mut encoded_bytes = serde_json::to_vec(&bundle)?.len();
         let mut leaves = Vec::new();
+        let mut skipped_for_size = false;
         for record in all_records {
-            if entries.len() >= max_archive {
+            if bundle.session_count >= max_archive {
                 break;
             }
             if protected_sessions.contains(&record.admission.session_nonce) {
@@ -8554,37 +8604,52 @@ pub fn compact_native_session_inventory_at(
             verify_capture_for_admission(&record.admission, &capture, &verifying_key)?;
             let leaf_sha256 =
                 cold_archive_leaf_sha256(&record.admission, &outcome, Some(&capture))?;
-            leaves.push(leaf_sha256.clone());
-            entries.push(NativeSessionColdArchiveEntry {
+            let entry = NativeSessionColdArchiveEntry {
                 session_nonce: record.admission.session_nonce.clone(),
                 leaf_sha256,
                 admission: record.admission,
                 outcome,
                 identity_capture: Some(capture),
-            });
-        }
-        if !entries.is_empty() {
-            let merkle_root_sha256 = compute_cold_archive_merkle_root(&leaves);
-            let archived_at = Utc::now();
-            let mut bundle = NativeSessionColdArchiveBundle {
-                schema_version: NATIVE_SESSION_COLD_ARCHIVE_SCHEMA.to_string(),
-                archived_at,
-                operator_id: operator_id.clone(),
-                reason: reason.clone(),
-                session_count: entries.len(),
-                merkle_root_sha256: merkle_root_sha256.clone(),
-                signing_public_key_hex: hex::encode(verifying_key.as_bytes()),
-                signature_hex: String::new(),
-                entries,
             };
+            let next_count = bundle.session_count + 1;
+            let next_bytes = cold_archive_size_after_entry(
+                encoded_bytes,
+                bundle.session_count,
+                serde_json::to_vec(&entry)?.len(),
+            );
+            if !archive_slot_available || remaining_sessions == 0 {
+                bail!(
+                    "retained native-session cold archives have no remaining file or session capacity"
+                );
+            }
+            if next_count > remaining_sessions {
+                break;
+            }
+            if next_bytes > byte_budget {
+                // A large session must not prevent a later smaller one from
+                // reclaiming capacity. All skipped rows and sidecars stay hot.
+                skipped_for_size = true;
+                continue;
+            }
+            encoded_bytes = next_bytes;
+            leaves.push(entry.leaf_sha256.clone());
+            bundle.session_count = next_count;
+            bundle.entries.push(entry);
+        }
+        if skipped_for_size && bundle.entries.is_empty() {
+            bail!("no eligible native session fits the remaining cold archive byte budget");
+        }
+        if !bundle.entries.is_empty() {
+            let merkle_root_sha256 = compute_cold_archive_merkle_root(&leaves);
+            bundle.merkle_root_sha256 = merkle_root_sha256.clone();
             let preimage = cold_archive_signature_preimage(&bundle)?;
             bundle.signature_hex = hex::encode(root_key.sign(&preimage).to_bytes());
             verify_native_session_cold_archive(&bundle, &verifying_key)?;
 
-            let encoded = serde_json::to_vec_pretty(&bundle)
+            let encoded = serde_json::to_vec(&bundle)
                 .context("serialize native-session cold archive bundle")?;
-            if encoded.len() > MAX_COLD_ARCHIVE_BYTES {
-                bail!("native-session cold archive exceeds its retained byte bound");
+            if encoded.len() != encoded_bytes || encoded.len() > byte_budget {
+                bail!("native-session cold archive size disagrees with its bounded selection");
             }
             let file_name = format!(
                 "native-session-archive-{}-{}.json",
@@ -15646,6 +15711,54 @@ mod tests {
         drop(connection);
         protect_sidecars(root).unwrap();
         retained
+    }
+
+    #[test]
+    fn compact_selects_a_verifiable_batch_by_encoded_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let export = temp.path().join("export");
+        let mut request = compaction_request(Some(export.clone()), false);
+        request.reason = Some("maintenance \"with\" escaped\nmetadata".into());
+        let (first, specimen) = clean_test_cold_archive(&root, 104);
+        let (second, _) = clean_test_cold_archive(&root, 105);
+        let trusted =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+
+        let error = compact_inventory_with_archive_limit(&root, &request, 1).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+        assert_eq!(std::fs::read_dir(&export).unwrap().count(), 0);
+        assert_eq!(read_inventory_at(&root, None).unwrap().records.len(), 2);
+        assert!(first.identity_capture_path.exists() && second.identity_capture_path.exists());
+
+        // Leave room for either complete signed session and its enclosing JSON.
+        let limit = serde_json::to_vec(&specimen).unwrap().len() + 256;
+        let mut archived = BTreeSet::new();
+        for remaining in [1, 0] {
+            let report = compact_inventory_with_archive_limit(&root, &request, limit).unwrap();
+            assert_eq!(report.archived_clean_sessions, 1);
+            assert_eq!(report.after.retained_sessions, remaining);
+            let bytes = std::fs::read(report.archive_path.unwrap()).unwrap();
+            assert!(bytes.len() <= limit);
+            let portable =
+                frankenengine_verifier_sdk::native_session::verify_native_session_cold_archive(
+                    &bytes, &trusted,
+                )
+                .unwrap();
+            assert_eq!(portable.identity_captures_verified, 1);
+            let bundle: NativeSessionColdArchiveBundle = serde_json::from_slice(&bytes).unwrap();
+            assert!(archived.insert(bundle.entries[0].session_nonce.clone()));
+        }
+        assert_eq!(
+            archived,
+            BTreeSet::from([first.session_nonce, second.session_nonce])
+        );
+        assert_eq!(std::fs::read_dir(export).unwrap().count(), 2);
+        let forensics = read_native_session_forensics_at(&root, None).unwrap();
+        assert!(forensics.source_errors.is_empty());
+        assert_eq!(forensics.records.len(), 2);
     }
 
     #[test]
