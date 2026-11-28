@@ -195,8 +195,11 @@ that the runtime executes its packages correctly.
 
 For npm and supported Bun projects, a root `workspaces` array selects captured
 manifests with literal path components, component `*` wildcards and standalone
-`**`, bounded brace alternatives and single-leading-`!` exclusions. Supported
-Bun workspace objects use their `packages` array. The selected lockfile chooses
+`**`, bounded brace alternatives and single-leading-`!` exclusions. For npm
+workspace objects the `workspaces.packages` array selects the members. Both
+graph inspection and installed-tree admission use that same array. The npm
+lock and the installed links must still agree with the captured manifests.
+Supported Bun workspace objects also use their `packages` array. The selected lockfile chooses
 the exclusion dialect: npm preserves authored order, allowing a later positive
 selector to cancel a matching earlier exclusion; Bun applies exclusions to
 glob matches while preserving explicitly authored literal directory entries.

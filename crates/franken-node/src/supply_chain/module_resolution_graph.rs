@@ -2389,20 +2389,26 @@ fn collect_dependencies(
     Ok(())
 }
 
-fn workspace_patterns(manifest: &Value) -> ModuleResolutionGraphResult<Vec<String>> {
-    let Some(workspaces) = manifest.get("workspaces") else {
-        return Ok(Vec::new());
-    };
-    let items = match workspaces {
-        Value::Array(items) => items,
-        Value::Object(object) => object
+/// npm selects the array itself or the `packages` member of a workspace
+/// object. Return the raw sequence so each caller can enforce its existing
+/// limits and retain the authored order of exclusions and re-inclusions.
+pub(crate) fn workspace_selector_values(manifest: &Value) -> ModuleResolutionGraphResult<&[Value]> {
+    match manifest.get("workspaces") {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(Value::Object(object)) => object
             .get("packages")
             .and_then(Value::as_array)
+            .map(Vec::as_slice)
             .ok_or_else(|| ModuleResolutionGraphError::InvalidMetadata {
                 detail: "workspace object requires a packages selector array".into(),
-            })?,
-        _ => return invalid_metadata("workspaces must be a selector array or a packages object"),
-    };
+            }),
+        _ => invalid_metadata("workspaces must be a selector array or a packages object"),
+    }
+}
+
+fn workspace_patterns(manifest: &Value) -> ModuleResolutionGraphResult<Vec<String>> {
+    let items = workspace_selector_values(manifest)?;
     let mut patterns = Vec::new();
     for item in items {
         let pattern = item

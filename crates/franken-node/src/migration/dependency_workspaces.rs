@@ -13,6 +13,7 @@ use super::{
 };
 use crate::supply_chain::module_resolution_graph::{
     WorkspaceSelectionMode, npm_file_dependency_target, npm_file_manifest_matches,
+    workspace_selector_values,
 };
 use crate::supply_chain::module_resolution_graph::workspace_selection::{
     self, open_directory as directory,
@@ -43,13 +44,7 @@ pub(super) fn capture(
     root: Value,
     mode: WorkspaceSelectionMode,
 ) -> Result<BTreeMap<String, Value>> {
-    let raw = match root.get("workspaces") {
-        None => &[][..],
-        Some(value) => value
-            .as_array()
-            .context("workspaces must be an array of selectors")?
-            .as_slice(),
-    };
+    let raw = workspace_selector_values(&root)?;
     ensure!(
         raw.len() <= MAX_PATTERNS,
         "workspace selector count exceeds limit"
@@ -756,6 +751,50 @@ mod tests {
     }
 
     #[test]
+    fn npm_workspace_object_admits_only_selected_and_installed_links() {
+        use super::super::inspect_for_execution;
+        use crate::supply_chain::module_resolution_graph::build_canonical_module_resolution_graph;
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::symlink;
+
+        let manifest = json!({"name":"monorepo","private":true,"version":"1.0.0",
+            "workspaces":{"packages":["packages/*","!packages/unused"],"nohoist":["packages/unused"]},
+            "dependencies":{"@fixture/ui":"1.0.0"}});
+        let ui = json!({"name":"@fixture/ui","version":"1.0.0","dependencies":{"core":"1.0.0"}});
+        let core = json!({"name":"core","version":"1.0.0"});
+        let lock = modern_fixture(json!({
+            "":manifest,"packages/lib":core,"packages/ui":ui,
+            "node_modules/core":{"resolved":"packages/lib","link":true},
+            "node_modules/@fixture/ui":{"resolved":"packages/ui","link":true}
+        }));
+        let root = fixture(manifest, Some(lock));
+        write(root.path(), "packages/ui", ui);
+        write(root.path(), "packages/lib", core);
+        fs::create_dir_all(root.path().join("packages/unused")).unwrap();
+        fs::write(root.path().join("packages/unused/package.json"), "not selected").unwrap();
+        fs::create_dir_all(root.path().join("node_modules/@fixture")).unwrap();
+        symlink("../packages/lib", root.path().join("node_modules/core")).unwrap();
+        symlink("../../packages/ui", root.path().join("node_modules/@fixture/ui")).unwrap();
+
+        let graph = build_canonical_module_resolution_graph(root.path()).unwrap();
+        assert_eq!(graph.packages.len(), 3);
+        assert_eq!(graph.dependency_edges.len(), 2);
+        assert!(graph.dependency_edges.iter().all(|edge| edge.target_package_id.is_some()));
+        let report = inspect_for_execution(root.path(), deadline()).unwrap();
+        assert!(report.installation_checked && !report.requires_review(), "{report:#?}");
+        assert_eq!(report.manifests_scanned, 3);
+        assert_eq!(report.installed_packages_scanned, 2);
+        assert!(!report.inputs.iter().any(|input| input.path.contains("unused")));
+        let input = report.inputs.iter().find(|input| input.path == "package.json").unwrap();
+        assert_eq!(input.sha256, hex::encode(Sha256::digest(fs::read(root.path().join("package.json")).unwrap())));
+
+        write(root.path(), "packages/lib", json!({"name":"core","version":"2.0.0"}));
+        let changed = inspect_for_execution(root.path(), deadline()).unwrap();
+        assert!(changed.findings.iter().any(|finding|
+            finding.code == "workspace_review" && finding.source == "packages/lib/package.json"));
+    }
+
+    #[test]
     fn glob_selected_npm_and_bun_workspaces_bind_the_actual_installation() {
         use super::super::inspect_for_execution;
         use crate::supply_chain::module_resolution_graph::build_canonical_module_resolution_graph;
@@ -987,6 +1026,12 @@ mod tests {
         for workspaces in [
             Value::Null,
             json!("packages/*"),
+            json!({}),
+            json!({"packages":"packages/*"}),
+            json!({"packages":[null]}),
+            json!({"packages":["../outside"]}),
+            json!({"packages":vec!["packages/a"; MAX_PATTERNS + 1]}),
+            // Valid shape but no selected manifest is present.
             json!({"packages":["packages/*"]}),
         ] {
             let root = fixture(json!({"workspaces":workspaces}), None);
