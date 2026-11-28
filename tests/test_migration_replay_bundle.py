@@ -246,6 +246,21 @@ class ReplayBundleTests(unittest.TestCase):
             for name, content in members.items():
                 archive.writestr(name, content)
 
+    def test_unversioned_bundle_keeps_its_original_case_selection(self):
+        for root in (self.before, self.after):
+            (root / "test-extra.js").write_text("raise AssertionError('previously unselected')\n")
+        captured = self.execute(discovery_version=runner.DISCOVERY_LEGACY)
+        self.assertEqual(captured["summary"]["verdict"], "PASS", captured)
+        self.rewrite_archive(lambda manifest, _: manifest["report"]["test_discovery"].pop("version"))
+        result = self.replay()
+        self.assertEqual(result["replay_outcome"], "REPRODUCED", result)
+        self.assertEqual(result["execution"]["test_discovery"]["test_files"], ["case.test.js"])
+        self.rewrite_archive(lambda manifest, _: manifest["report"]["test_discovery"].update(version="unknown"))
+        with patch.object(runner, "run_command", side_effect=AssertionError("must not execute")):
+            result = self.replay()
+        self.assertEqual(result["replay_outcome"], "ERROR", result)
+        self.assertIn("discovery version", result["errors"][0]["message"])
+
     def test_round_trip_reexecutes_failure_after_original_projects_are_gone(self):
         (self.after / "case.test.js").write_text("print('different')\n")
         report = self.execute(compare_filesystem=True)

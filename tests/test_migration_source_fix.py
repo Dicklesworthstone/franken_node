@@ -75,6 +75,24 @@ class SourceFixTests(unittest.TestCase):
             baseline_command=self.command, migration_command=options.pop("migration_command", self.command),
             expected_sha256=artifact["content_sha256"], candidate_project=self.fixed, **options)
 
+    def test_capsule_discovery_pins_selection_during_fix_verification(self):
+        for project, value in ((self.before, "good"), (self.after, "bad"), (self.fixed, "good")):
+            (project / runner.MIGRATION_TEST_MANIFEST).unlink()
+            (project / "case.test.js").write_text("console.log(require('./answer.js'))")
+            (project / "answer.js").write_text(f"module.exports = '{value}'")
+            (project / "test-new.cjs").write_text("console.log('newly discovered')")
+        current = self.capture()
+        self.assertEqual([case["test"] for case in current["expected"]["cases"]],
+                         ["case.test.js", "test-new.cjs"])
+        self.assertEqual(self.verify(current)["verdict"], "FIX_VERIFIED")
+        old = self.capture(discovery_version=runner.DISCOVERY_LEGACY)
+        del old["options"]["discovery_version"]
+        old = replay.seal(old)
+        self.assertEqual(replay.inspect_capsule(old, old["content_sha256"])["test_count"], 1)
+        result = self.verify(old)
+        self.assertEqual(result["verdict"], "FIX_VERIFIED", result)
+        self.assertEqual(result["execution"]["test_discovery"]["test_files"], ["case.test.js"])
+
     def test_repaired_library_passes_all_captured_cases_with_original_reference(self):
         artifact = self.capture(compare_filesystem=True)
         original = copy.deepcopy(artifact)

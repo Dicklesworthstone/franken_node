@@ -295,10 +295,13 @@ def execution_observation(report: dict, *, complete_file_roles: tuple[str, ...] 
 
 def checked_options(options: dict) -> dict:
     defaults = {"timeout_seconds": 30.0, "total_timeout_seconds": 300.0,
-                "max_output_bytes": 1_048_576, "band": "core", "compare_filesystem": False}
+                "max_output_bytes": 1_048_576, "band": "core", "compare_filesystem": False,
+                "discovery_version": runner.DISCOVERY_LEGACY}
     if not isinstance(options, dict) or options.keys() - defaults.keys():
         raise ValueError("unknown replay execution option")
     result = {**defaults, **options}
+    if result["discovery_version"] not in (runner.DISCOVERY_LEGACY, runner.DISCOVERY_CURRENT):
+        raise ValueError("unsupported migration test discovery version")
     for name, limit in (("timeout_seconds", 3600), ("total_timeout_seconds", 86400)):
         value = result[name]
         if type(value) not in {int, float} or not math.isfinite(value) or not 0 < value <= limit:
@@ -435,7 +438,8 @@ def validate_capsule(artifact: dict, expected_sha256: str | None = None) -> dict
 
 def _validate_capsule_observations(expected: dict, snapshots: dict, options: dict) -> None:
     """Derive completed case verdicts from compact measurements and captured fixtures."""
-    inventories = {leg: runner.captured_test_inventory(entries) for leg, entries in snapshots.items()}
+    inventories = {leg: runner.captured_test_inventory(entries, discovery_version=options["discovery_version"])
+                   for leg, entries in snapshots.items()}
     indices = {leg: {entry.path: entry for entry in entries} for leg, entries in snapshots.items()}
     runner.matched_test_execution(inventories["baseline"], inventories["migration"],
                                   indices["baseline"], indices["migration"])
@@ -560,7 +564,7 @@ def capture_migration(project: Path, *, migrated_project: Path | None = None,
                       cancellation: runner.CancellationState | None = None, **options) -> dict:
     """Capture inputs FIRST, then measure exactly those inputs, never a later tree."""
     check_cancellation(cancellation)
-    options = checked_options(options)
+    options = checked_options({"discovery_version": runner.DISCOVERY_CURRENT, **options})
     deadline = time.monotonic() + options["total_timeout_seconds"]
     commands, bindings = runtime_bindings(baseline_command, migration_command, deadline,
                                           cancellation=cancellation)
@@ -611,7 +615,7 @@ def capture_migration(project: Path, *, migrated_project: Path | None = None,
 
 
 def _capture_source_fix(snapshots: dict, expected: dict, project: Path,
-                        deadline: float, *,
+                        deadline: float, *, discovery_version: str = runner.DISCOVERY_CURRENT,
                         cancellation: runner.CancellationState | None = None) -> tuple[dict, dict, Path, dict]:
     """Replace only the migration tree; preserve measured tests and requests.
 
@@ -622,7 +626,8 @@ def _capture_source_fix(snapshots: dict, expected: dict, project: Path,
     this is captured-case verification, not proof of arbitrary-input behavior.
     """
     check_cancellation(cancellation)
-    inventories = {leg: runner.captured_test_inventory(entries) for leg, entries in snapshots.items()}
+    inventories = {leg: runner.captured_test_inventory(entries, discovery_version=discovery_version)
+                   for leg, entries in snapshots.items()}
     by_path = {leg: {entry.path: entry for entry in entries} for leg, entries in snapshots.items()}
     runner.matched_test_execution(inventories["baseline"], inventories["migration"],
                                   by_path["baseline"], by_path["migration"])
@@ -641,7 +646,7 @@ def _capture_source_fix(snapshots: dict, expected: dict, project: Path,
     if not root.is_dir():
         raise ValueError("candidate project must be a directory")
     entries, digest = runner.capture_project(root, deadline, cancellation=cancellation)
-    candidate = runner.captured_test_inventory(entries)
+    candidate = runner.captured_test_inventory(entries, discovery_version=discovery_version)
     candidate_by_path = {entry.path: entry for entry in entries}
     original = inventories["migration"]
     runner.matched_test_execution(original, candidate, by_path["migration"], candidate_by_path)
@@ -687,22 +692,22 @@ def replay_migration(artifact: dict, *, execute: bool = False,
     options = checked_options(artifact["options"])
     deadline = time.monotonic() + options["total_timeout_seconds"]
     complete_file_roles = ("baseline",) if verify_fix else LEGS
+    recorded_report = {"summary": {"verdict": artifact["expected"]["validation_verdict"]},
+                       "validation_results": artifact["expected"]["cases"],
+                       "test_discovery": {"version": options["discovery_version"]}}
     if verify_fix:
         # JSON capsules carry the same process and fixture observations as
         # ZIP bundles. Recover the reference contract from the pinned manifest.
-        expected = artifact["expected"]
-        runner._require_fix_reference(
-            {"summary": {"verdict": expected["validation_verdict"]}, "validation_results": expected["cases"]},
-            snapshots)
+        runner._require_fix_reference(recorded_report, snapshots)
     else:
-        runner._require_file_output_evidence(
-            {"validation_results": artifact["expected"]["cases"]}, snapshots, complete_file_roles)
+        runner._require_file_output_evidence(recorded_report, snapshots, complete_file_roles)
     expected_inputs = artifact["expected"]["inputs"]
     source_fix = None
     candidate_root = None
     if candidate_project is not None:
         snapshots, expected_inputs, candidate_root, source_fix = _capture_source_fix(
-            snapshots, artifact["expected"], candidate_project, deadline, cancellation=cancellation)
+            snapshots, artifact["expected"], candidate_project, deadline,
+            discovery_version=options["discovery_version"], cancellation=cancellation)
     commands, bindings = runtime_bindings(baseline_command, migration_command, deadline,
                                           cancellation=cancellation)
     if candidate_root is not None and any(Path(command[0]).is_relative_to(candidate_root)

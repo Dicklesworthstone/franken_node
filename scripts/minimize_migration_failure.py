@@ -40,10 +40,11 @@ def behavior(observation: dict) -> dict:
     return {key: observation[key] for key in ("validation_verdict", "cases")}
 
 
-def require_stable_failure(observation: dict, snapshots: dict) -> None:
+def require_stable_failure(observation: dict, snapshots: dict, *,
+                           discovery_version: str = runner.DISCOVERY_CURRENT) -> None:
     if observation["validation_verdict"] != "FAIL":
         raise ValueError("minimization requires a recorded failing migration")
-    reference_inventory = runner.captured_test_inventory(snapshots["baseline"])
+    reference_inventory = runner.captured_test_inventory(snapshots["baseline"], discovery_version=discovery_version)
     for case in observation["cases"]:
         expected_exit = reference_inventory[case["test"]].expectations.expected_exit_code
         for leg in replay.LEGS:
@@ -88,7 +89,8 @@ def selected_sources(snapshots: dict, observation: dict, source_files) -> list[t
     return selected
 
 
-def selected_stdin(snapshots: dict, stdin_files, sources: list[tuple[str, int]]):
+def selected_stdin(snapshots: dict, stdin_files, sources: list[tuple[str, int]], *,
+                   discovery_version: str = runner.DISCOVERY_CURRENT):
     """Admit only explicit shared stdin fixtures, never the independent oracle.
 
     This runs on authenticated in-memory observations, before runtime lookup.
@@ -111,7 +113,8 @@ def selected_stdin(snapshots: dict, stdin_files, sources: list[tuple[str, int]])
         raise ValueError("source and stdin reduction selections must be disjoint")
     if len(source_paths) + len(paths) > MAX_SOURCE_FILES:
         raise ValueError("select at most 16 source and stdin paths in total")
-    inventories = {leg: runner.captured_test_inventory(snapshots[leg]) for leg in replay.LEGS}
+    inventories = {leg: runner.captured_test_inventory(snapshots[leg], discovery_version=discovery_version)
+                   for leg in replay.LEGS}
     entries = {leg: {entry.path: entry for entry in snapshots[leg]} for leg in replay.LEGS}
     runner.matched_test_execution(inventories["baseline"], inventories["migration"],
                                   entries["baseline"], entries["migration"])
@@ -198,14 +201,15 @@ def minimize_migration(artifact: dict, *, execute: bool = False,
     search_deadline = started + seconds * 0.8
     best = replay.validate_capsule(artifact, expected_sha256)
     original = artifact["expected"]
-    require_stable_failure(original, best)
+    options = replay.checked_options(artifact["options"])
+    discovery_version = options["discovery_version"]
+    require_stable_failure(original, best, discovery_version=discovery_version)
     # Explicit stdin selection alone leaves source unchanged. Supplying source
     # paths too opts into a joint fixed-point search over the two input kinds.
     sources = ([] if stdin_files is not None and source_files is None
                else selected_sources(best, original, source_files))
-    inputs = selected_stdin(best, stdin_files, sources)
+    inputs = selected_stdin(best, stdin_files, sources, discovery_version=discovery_version)
     selected = sources + [target for _, targets in inputs for target in targets]
-    options = replay.checked_options(artifact["options"])
     commands, bindings = replay.runtime_bindings(baseline_command, migration_command, deadline)
     if bindings != artifact["runtime_bindings"]:
         raise ValueError("runtime provenance mismatch; reduction must use the captured runtimes and validators")

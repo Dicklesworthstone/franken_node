@@ -98,6 +98,8 @@ MAX_REPLAY_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_REPLAY_OBJECTS = 60_000
 TEST_EXTENSIONS = frozenset({"js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"})
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+DISCOVERY_LEGACY = "conventions-v1"
+DISCOVERY_CURRENT = "node-test-filenames-v2"
 DISCOVERY_EXCLUSIONS = frozenset({"node_modules", ".git", ".migrate-backup", ".franken-node"})
 EXECUTION_EXCLUSIONS = DISCOVERY_EXCLUSIONS | {".beads", ".franken-rewrite"}
 PRIVATE_RUNTIME_VARIABLES = (
@@ -164,13 +166,23 @@ def raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def _is_discovered_test(name: str) -> bool:
+def recorded_discovery(report: dict) -> str:
+    discovery = report.get("test_discovery")
+    if not isinstance(discovery, dict):
+        raise ValueError("invalid recorded test discovery")
+    return discovery.get("version", DISCOVERY_LEGACY)
+
+
+def _is_discovered_test(name: str, discovery_version: str) -> bool:
     path = Path(name)
     extension = path.suffix.removeprefix(".")
     return (not (set(path.parts) & DISCOVERY_EXCLUSIONS)
             and extension in TEST_EXTENSIONS
             and not path.name.endswith(DECLARATION_SUFFIXES)
             and (path.name.endswith((f".test.{extension}", f".spec.{extension}"))
+                 or (discovery_version == DISCOVERY_CURRENT and
+                     (path.stem == "test" or path.stem.startswith("test-")
+                      or path.stem.endswith(("-test", "_test"))))
                  or bool(set(path.parts[:-1]) & {"test", "__tests__"})))
 
 
@@ -433,8 +445,11 @@ def _output_expectations(raw: object, entries: dict[str, SnapshotEntry]) -> Outp
                               raw.get("exit_code"))
 
 
-def captured_test_inventory(capture: list[SnapshotEntry]) -> TestInventory:
+def captured_test_inventory(capture: list[SnapshotEntry], *,
+                            discovery_version: str = DISCOVERY_CURRENT) -> TestInventory:
     """Interpret only immutable captured bytes; never read live project files."""
+    if discovery_version not in (DISCOVERY_CURRENT, DISCOVERY_LEGACY):
+        raise ValueError("unsupported migration test discovery version")
     entries = {entry.path: entry for entry in capture}
     if len(entries) != len(capture):
         raise ValueError("duplicate captured project path")
@@ -444,7 +459,7 @@ def captured_test_inventory(capture: list[SnapshotEntry]) -> TestInventory:
     manifest = entries.get(MIGRATION_TEST_MANIFEST)
     if manifest is None:
         tests = {entry.path: ExecutionSettings() for entry in capture
-                 if (entry.data is not None or entry.link is not None) and _is_discovered_test(entry.path)}
+                 if (entry.data is not None or entry.link is not None) and _is_discovered_test(entry.path, discovery_version)}
         if len(tests) > MAX_TEST_FILES:
             raise ValueError(f"test discovery exceeds {MAX_TEST_FILES} files")
         return TestInventory(tests)
@@ -800,7 +815,9 @@ def _validate_bundle_manifest(manifest: dict, objects: dict[str, bytes]) -> dict
     if (not isinstance(report, dict) or report.get("schema_version") != "migration-validation-v1"
             or not isinstance(report.get("inputs"), dict)):
         raise ValueError("invalid replay report")
-    inventories = {role: captured_test_inventory(entries) for role, entries in snapshots.items()}
+    discovery_version = recorded_discovery(report)
+    inventories = {role: captured_test_inventory(entries, discovery_version=discovery_version)
+                   for role, entries in snapshots.items()}
     snapshot_indices = {role: {entry.path: entry for entry in entries}
                         for role, entries in snapshots.items()}
     matched_test_execution(inventories["baseline"], inventories["migration"],
@@ -1065,7 +1082,7 @@ def _require_fix_reference(report: dict, snapshots: dict) -> None:
             or not any(row["status"] == "FAIL" for row in report["validation_results"])):
         raise ValueError("fix verification requires a recorded failing migration")
     _require_file_output_evidence(report, snapshots, ("baseline",))
-    inventory = captured_test_inventory(snapshots["baseline"])
+    inventory = captured_test_inventory(snapshots["baseline"], discovery_version=recorded_discovery(report))
     entries = {entry.path: entry for entry in snapshots["baseline"]}
     for row in report["validation_results"]:
         reference = row["baseline"]
@@ -1170,6 +1187,7 @@ def replay_captured_bundle(path: Path, *, expected_sha256: str,
                 timeout_seconds=limits["per_leg_seconds"], total_timeout_seconds=limits["total_seconds"],
                 max_output_bytes=limits["per_stream_bytes"], band=band,
                 compare_filesystem=original["filesystem_comparison"],
+                discovery_version=recorded_discovery(original),
                 cancellation=cancellation,
                 _replay_constraints={"inputs": original["inputs"],
                     "runtime_identities": admitted_identities,
@@ -1450,7 +1468,7 @@ def _require_file_output_evidence(report: dict, snapshots: dict,
                                   roles: tuple[str, ...] = ("baseline", "migration")) -> None:
     """Missing/partial measurements are not reproducible content observations."""
     for role in roles:
-        inventory = captured_test_inventory(snapshots[role])
+        inventory = captured_test_inventory(snapshots[role], discovery_version=recorded_discovery(report))
         for row in report["validation_results"]:
             targets = dict(inventory[row["test"]].expectations.files)
             if not targets:
@@ -1999,6 +2017,7 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
                      timeout_seconds: float = 30.0, total_timeout_seconds: float = 300.0,
                      max_output_bytes: int = 1_048_576, band: str = "core",
                      compare_filesystem: bool = False, bundle_path: Path | None = None,
+                     discovery_version: str = DISCOVERY_CURRENT,
                      _replay_constraints: dict | None = None,
                      cancellation: CancellationState | None = None) -> dict:
     """Execute a nonempty test set; FAIL/ERROR/NO_TESTS can never yield PASS."""
@@ -2009,7 +2028,7 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
               "validation_scope": "test-process-and-workspace-delta" if compare_filesystem else "test-process-stdout-stderr-exit",
               "comparison_mode": "exact-bytes", "release_certification": False,
               "filesystem_comparison": compare_filesystem, "filesystem_exclusions": [".git"],
-              "test_discovery": {"test_files_found": 0, "test_files": []},
+              "test_discovery": {"version": discovery_version, "test_files_found": 0, "test_files": []},
               "validation_results": [], "errors": [],
               "summary": {"total_tests": 0, "passed": 0, "failed": 0, "skipped": 0,
                           "errored": 0, "verdict": "ERROR"}}
@@ -2048,15 +2067,15 @@ def validate_project(project_dir: Path, *, migrated_project: Path | None = None,
             migration_entries, migration_digest = capture_project(migration_root, deadline, cancellation=cancellation)
         with tempfile.TemporaryDirectory(prefix="franken-migration-") as temporary:
             root = Path(temporary)
-            baseline_inventory = captured_test_inventory(baseline_entries)
-            migration_inventory = captured_test_inventory(migration_entries)
+            baseline_inventory = captured_test_inventory(baseline_entries, discovery_version=discovery_version)
+            migration_inventory = captured_test_inventory(migration_entries, discovery_version=discovery_version)
             report["scheduling"] = _scheduling_contract(baseline_inventory.max_concurrent_tests)
             baseline_by_path = {entry.path: entry for entry in baseline_entries}
             migration_by_path = {entry.path: entry for entry in migration_entries}
             baseline_tests = set(baseline_inventory)
             migration_tests = set(migration_inventory)
             tests = sorted(baseline_tests | migration_tests)
-            report["test_discovery"] = {"test_files_found": len(tests), "test_files": tests,
+            report["test_discovery"] = {"version": discovery_version, "test_files_found": len(tests), "test_files": tests,
                                         "missing_baseline": sorted(migration_tests - baseline_tests),
                                         "missing_migration": sorted(baseline_tests - migration_tests)}
             summary.update(total_tests=len(tests), skipped=len(tests))
