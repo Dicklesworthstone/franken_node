@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import failure_replay as replay
@@ -122,6 +123,57 @@ class TestExecutableReplay(unittest.TestCase):
         self.assertFalse(result["release_certification"])
         self.assertFalse(result["environment_reproduced"])
         self.assertGreater(result["execution"]["validation_results"][0]["baseline"]["streams"]["stdout"]["bytes_observed"], 0)
+
+    def test_offline_capsule_checks_compact_stream_exit_and_workspace_evidence(self):
+        for project, output in ((self.before, "one"), (self.after, "two")):
+            (project / "app.test.js").write_text(
+                f"process.stdout.write('{output}');process.stderr.write('same');"
+                f"require('fs').writeFileSync('out','{output}');process.exitCode=64;")
+            (project / ".franken-node").mkdir()
+            (project / "golden").write_bytes(b"expected")
+            (project / ".franken-node/migration-tests.json").write_text(json.dumps({
+                "schema_version": replay.runner.MIGRATION_TEST_SCHEMA, "tests": ["app.test.js"],
+                "expectations": {"app.test.js": {"stderr": "golden", "exit_code": 64}}}))
+        original = self.capture(compare_filesystem=True)
+        self.assertEqual(replay.inspect_capsule(original)["validation_verdict"], "FAIL")
+        def set_pass(case):
+            case.update(status="PASS", severity="none", divergences=[])
+        edits = [
+            set_pass,
+            lambda c: c["divergences"].pop(0),  # Both runtimes disagree with golden stderr.
+            lambda c: c["divergences"].pop(-1),  # Different persistent files.
+            lambda c: c["divergences"].pop(-2),  # Different stdout, same byte length.
+            lambda c: c["baseline"].update(exit_code=0),
+            lambda c: c["baseline"]["streams"]["stdout"].update(retained_bytes=True),
+            lambda c: c["migration"].pop("workspace_delta"),
+        ]
+        for i, edit in enumerate(edits):
+            with self.subTest(i=i):
+                artifact = copy.deepcopy(original)
+                case = artifact["expected"]["cases"][0]
+                edit(case)
+                artifact["expected"]["validation_verdict"] = case["status"]
+                artifact = replay.seal(artifact)
+                with mock.patch.object(replay, "runtime_bindings") as lookup:
+                    with self.assertRaises(ValueError):
+                        replay.inspect_capsule(artifact, artifact["content_sha256"])
+                    with self.assertRaises(ValueError):
+                        self.execute(artifact, expected_sha256=artifact["content_sha256"])
+                    lookup.assert_not_called()
+
+    def test_compact_truncated_streams_preserve_the_observed_prefix_comparison(self):
+        for identical_prefix in (True, False):
+            with self.subTest(identical_prefix=identical_prefix):
+                candidate = "aaaa-two" if identical_prefix else "bbbb-two"
+                for project, output in ((self.before, "aaaa-one"), (self.after, candidate)):
+                    (project / "app.test.js").write_text(f"process.stdout.write('{output}');")
+                artifact = self.capture(max_output_bytes=4)
+                case = artifact["expected"]["cases"][0]
+                self.assertEqual(case["baseline"]["termination"], "output_limit")
+                self.assertEqual(case["migration"]["termination"], "output_limit")
+                self.assertEqual({"channel": "stdout", "reason": "byte_mismatch"} in case["divergences"],
+                                 not identical_prefix)
+                self.assertEqual(replay.inspect_capsule(artifact)["validation_verdict"], "FAIL")
 
     def test_replay_never_reads_original_trees_after_capture(self):
         artifact = self.capture()

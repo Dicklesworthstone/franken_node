@@ -404,7 +404,7 @@ def validate_capsule(artifact: dict, expected_sha256: str | None = None) -> dict
             or HASH_RE.fullmatch(expected_sha256) is None
             or not hmac.compare_digest(expected_sha256, digest)):
         raise ValueError("capsule does not match the independently pinned hash")
-    checked_options(artifact.get("options"))
+    options = checked_options(artifact.get("options"))
     check_runtime_binding_schema(artifact.get("runtime_bindings"))
     expected = artifact.get("expected")
     if (not isinstance(expected, dict) or expected.get("validation_verdict") not in {"PASS", "FAIL"}
@@ -428,27 +428,13 @@ def validate_capsule(artifact: dict, expected_sha256: str | None = None) -> dict
         if case["test"] in ids or case.get("status") not in {"PASS", "FAIL"}:
             raise ValueError("duplicate or unmeasured expected case")
         ids.add(case["test"])
-        for leg in LEGS:
-            observed = case.get(leg)
-            if not isinstance(observed, dict) or not isinstance(observed.get("streams"), dict):
-                raise ValueError("missing expected runtime observation")
-            for stream in ("stdout", "stderr"):
-                value = observed["streams"].get(stream)
-                if (not isinstance(value, dict) or not isinstance(value.get("sha256"), str)
-                        or HASH_RE.fullmatch(value["sha256"]) is None):
-                    raise ValueError("missing expected output digest")
     snapshots = decode_snapshots(artifact.get("snapshots"), artifact.get("blobs"))
-    _validate_capsule_file_evidence(expected, snapshots)
+    _validate_capsule_observations(expected, snapshots, options)
     return snapshots
 
 
-def _validate_capsule_file_evidence(expected: dict, snapshots: dict) -> None:
-    """Check file measurements against captured fixtures without executing code.
-
-    Reuse the bounded observation contract of the ZIP reader. Historical
-    missing measurements remain inspectable; execution separately requires
-    evidence for every declared file, including on the unchanged reference.
-    """
+def _validate_capsule_observations(expected: dict, snapshots: dict, options: dict) -> None:
+    """Derive completed case verdicts from compact measurements and captured fixtures."""
     inventories = {leg: runner.captured_test_inventory(entries) for leg, entries in snapshots.items()}
     indices = {leg: {entry.path: entry for entry in entries} for leg, entries in snapshots.items()}
     runner.matched_test_execution(inventories["baseline"], inventories["migration"],
@@ -456,12 +442,83 @@ def _validate_capsule_file_evidence(expected: dict, snapshots: dict) -> None:
     if set(inventories["baseline"]) != {case["test"] for case in expected["cases"]}:
         raise ValueError("capsule observation inventory differs from captured tests")
     for case in expected["cases"]:
-        if (not isinstance(case.get("divergences"), list)
+        if (case.get("band") != options["band"] or not isinstance(case.get("divergences"), list)
                 or any(not isinstance(item, dict) for item in case["divergences"])):
             raise ValueError("invalid capsule divergence observations")
+        expectations = inventories["baseline"][case["test"]].expectations
+        divergences = []
         for leg in LEGS:
-            runner._validate_file_outputs(case[leg], inventories[leg][case["test"]].expectations,
-                                          indices[leg], case, leg)
+            outcome = case.get(leg)
+            if not isinstance(outcome, dict) or type(outcome.get("exit_code")) is not int:
+                raise ValueError("missing expected runtime observation")
+            termination = outcome.get("termination")
+            if (termination not in ("exited", "signal", "timeout", "output_limit", "cancelled")
+                    or (termination == "exited" and not 0 <= outcome["exit_code"] <= 255)
+                    or (termination == "signal" and outcome["exit_code"] >= 0)):
+                raise ValueError("invalid capsule process termination")
+            runner._bundle_keys(outcome.get("streams"), {"stdout", "stderr"}, "capsule streams")
+            for channel in ("stdout", "stderr"):
+                stream = outcome["streams"][channel]
+                _validate_compact_stream(stream, termination, options["max_output_bytes"])
+                fixture = getattr(expectations, channel)
+                if fixture is not None:
+                    data = runner._expectation_bytes(indices[leg], fixture)
+                    if (not stream["complete"] or stream["bytes_observed"] != len(data)
+                            or stream["sha256"] != hashlib.sha256(data).hexdigest()):
+                        divergences.append({"channel": leg, "stream": channel, "reason": "expected_output_mismatch"})
+            runner._validate_file_outputs(outcome, expectations, indices[leg], case, leg)
+            for target, _ in expectations.files:
+                reason = {"channel": leg, "path": target, "reason": "expected_file_mismatch"}
+                if reason in case["divergences"]:
+                    divergences.append(reason)
+            if options["compare_filesystem"]:
+                delta = outcome.get("workspace_delta")
+                runner._bundle_keys(delta, {"sha256", "changed_paths"}, "capsule workspace delta")
+                if (not runner._digest_string(delta["sha256"]) or type(delta["changed_paths"]) is not int
+                        or not 0 <= delta["changed_paths"] <= 2 * runner.MAX_PROJECT_FILES
+                        or (delta["changed_paths"] == 0 and delta["sha256"] != runner.summarize_delta({})["sha256"])):
+                    raise ValueError("invalid capsule workspace delta")
+            elif "workspace_delta" in outcome:
+                raise ValueError("unexpected capsule workspace delta")
+        for leg in LEGS:
+            outcome = case[leg]
+            if outcome["termination"] != "exited" or outcome["exit_code"] != expectations.expected_exit_code:
+                divergences.append({"channel": leg, "reason": outcome["termination"], "exit_code": outcome["exit_code"]})
+        for channel in ("stdout", "stderr"):
+            reason = {"channel": channel, "reason": "byte_mismatch"}
+            left, right = (case[leg]["streams"][channel] for leg in LEGS)
+            differs = _retained_streams_differ(left, right)
+            if differs or (differs is None and reason in case["divergences"]):
+                divergences.append(reason)
+        if case["baseline"].get("workspace_delta") != case["migration"].get("workspace_delta"):
+            divergences.append({"channel": "filesystem", "reason": "workspace_delta_mismatch"})
+        if (case["divergences"] != divergences or case["status"] != ("FAIL" if divergences else "PASS")
+                or case.get("severity") != runner.classify_divergence_severity(divergences, case["band"])):
+            raise ValueError("capsule verdict or divergence labels contradict runtime observations")
+
+
+def _validate_compact_stream(stream: dict, termination: str, limit: int) -> None:
+    runner._bundle_keys(stream, {"bytes_observed", "retained_bytes", "sha256", "complete"}, "capsule stream")
+    count, retained = stream["bytes_observed"], stream["retained_bytes"]
+    if (type(count) is not int or count < 0 or type(retained) is not int or retained != min(count, limit)
+            or stream["complete"] is not (termination in ("exited", "signal"))
+            or (stream["complete"] and count != retained)
+            or not runner._digest_string(stream["sha256"])
+            or (count == 0 and stream["sha256"] != hashlib.sha256(b"").hexdigest())):
+        raise ValueError("invalid capsule stream length, completeness or digest")
+
+
+def _retained_streams_differ(left: dict, right: dict) -> bool | None:
+    """The compact format hashes all observed bytes, including discarded tails."""
+    if left["retained_bytes"] != right["retained_bytes"]:
+        return True
+    if left["sha256"] == right["sha256"] and left["bytes_observed"] == right["bytes_observed"]:
+        return False
+    if any(stream["retained_bytes"] < stream["bytes_observed"] for stream in (left, right)):
+        # Distinct full digests alone cannot distinguish two equal prefixes.
+        # Truncation already prevents either execution from passing.
+        return None
+    return True
 
 
 def execute_snapshots(snapshots: dict, baseline_command, migration_command,

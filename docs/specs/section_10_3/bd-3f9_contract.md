@@ -171,6 +171,14 @@ SHA-256 checksums are not signatures. A malicious editor can recompute an unpinn
 
 Manifest validation finishes before staging or execution: reject unsafe paths, undeclared/file/link parents, dangling or escaping links, cycles, duplicate paths, unexpected fields, missing/unreferenced blobs, invalid permissions, invalid encodings, and hash mismatches. JSON loading rejects duplicate keys and nonfinite constants. Input files must be bounded regular files, not symlinks or FIFOs.
 
+Offline inspection checks each recorded verdict against both process outcomes,
+stream lengths and digests, the original manifest's exit and output assertions,
+and any recorded workspace delta digests. If output exceeded its limit, the
+capsule holds a digest of all observed bytes. Two streams can have different
+digests and identical retained prefixes. In that case only re-execution can
+check the prefix comparison, and the recorded output-limit termination always
+fails the case.
+
 Bounds: 128 MiB serialized capsule, 64 MiB combined expanded file bytes, 8 MiB manifest metadata, 50,000 entries per workspace, 1,024 measured cases, 4 KiB paths/link targets, bounded link resolution, and 512 MiB per directly fingerprinted executable/validator file. The existing runner provides subprocess deadlines, output caps, per-case workspaces and POSIX process-group cleanup. Capture and execution share a deadline; imported runner capture also retains its own file limits.
 
 Execute only trusted projects. Temporary workspace copies are not an OS sandbox; absolute paths, ambient credentials, network access, detached descendants and concurrent host filesystem mutation need independent containment. Restored input digests are rechecked before execution; sequential source capture and before/after runtime fingerprinting are not atomic snapshots or protection against every active swap-and-restore race.
