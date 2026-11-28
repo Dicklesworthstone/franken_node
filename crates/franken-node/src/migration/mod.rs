@@ -1584,6 +1584,7 @@ fn select_migration_runtime_smoke_target(
 
     let manifest_display = relative_display(&project_root, &manifest_path);
 
+    let exports = manifest.get("exports").filter(|value| !value.is_null());
     let scripts = manifest.get("scripts");
     let validation_script = ["smoke", "validate", "test"]
         .into_iter()
@@ -1593,6 +1594,21 @@ fn select_migration_runtime_smoke_target(
     let script = if let Some(name) = validation_script {
         Some(name.to_owned())
     } else {
+        if let Some(exports) = exports {
+            // A subpath-only package can still declare a separate executable.
+            // No root export means that we cannot guess an index file below.
+            let subpaths_only = exports.as_object().is_some_and(|members| {
+                !members.is_empty() && members.keys().all(|key| key.starts_with("./"))
+            });
+            if !subpaths_only {
+                return select_export_smoke_target(
+                    &project_root,
+                    manifest_dir,
+                    &manifest_display,
+                    &manifest_raw,
+                );
+            }
+        }
         for (label, entry_path) in manifest_entry_candidates(&manifest) {
             if let Some(target) = build_runtime_smoke_target(
                 &project_root,
@@ -1606,6 +1622,8 @@ fn select_migration_runtime_smoke_target(
         }
         if scripts.and_then(|scripts| scripts.get("start")).is_some() {
             Some("start".to_owned())
+        } else if exports.is_some() {
+            None
         } else {
             collect_package_script_rewrites(&manifest)
                 .0
@@ -1653,6 +1671,10 @@ fn select_migration_runtime_smoke_target(
         return Ok(target);
     }
 
+    anyhow::ensure!(
+        exports.is_none(),
+        "package exports exposes only subpaths; declare a smoke script or an explicit migration test inventory"
+    );
     for fallback_entry in [
         "index.js",
         "index.mjs",
@@ -1696,6 +1718,81 @@ fn select_migration_runtime_smoke_target(
     )
 }
 
+/// Select one public entry for direct-file smoke. This does not exercise a
+/// consumer importing/requiring the package. Prefer the product's import
+/// conditions, then try require conditions only when the import is unexported.
+/// A selected but missing/invalid target must never trigger a different probe.
+fn select_export_smoke_target(
+    project_root: &Path,
+    manifest_dir: &Path,
+    manifest_display: &str,
+    manifest_raw: &str,
+) -> anyhow::Result<MigrationRuntimeSmokeTarget> {
+    use crate::supply_chain::module_resolution_graph::package_targets::{MapKind, PackageMap};
+
+    // Condition order is significant. Parse the original bytes instead of
+    // reconstructing JSON from a serde_json::Value with sorted map keys.
+    let map = PackageMap::parse(manifest_raw)?;
+    for mode in ["import", "require"] {
+        let select = |extra: &[&str]| {
+            let mut conditions = vec!["node".to_owned(), mode.to_owned()];
+            conditions.extend(extra.iter().map(|name| (*name).to_owned()));
+            map.select(MapKind::Exports, ".", &conditions)
+        };
+        let baseline = select(&[]);
+        // Node versions/builds differ on these standard conditions. A direct
+        // file smoke cannot represent an ambiguous consumer entry. Compare
+        // selected paths, allowing differently named branches to share a file.
+        for extra in [
+            &["node-addons"][..],
+            &["module-sync"][..],
+            &["node-addons", "module-sync"][..],
+        ] {
+            let variant = select(extra);
+            anyhow::ensure!(
+                baseline.as_ref().map(|s| &s.target).map_err(|e| e.code)
+                    == variant.as_ref().map(|s| &s.target).map_err(|e| e.code),
+                "package exports[{mode}] depends on Node condition(s) {}; declare an explicit smoke script or migration test inventory",
+                extra.join(", ")
+            );
+        }
+        let selection = match baseline {
+            Ok(selection) => selection,
+            Err(error) if mode == "import" && error.code == "ERR_PACKAGE_PATH_NOT_EXPORTED" => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let base = url::Url::from_directory_path(manifest_dir).map_err(|()| {
+            anyhow::anyhow!("cannot represent the package directory as a file URL")
+        })?;
+        let url = base.join(&selection.target)?;
+        anyhow::ensure!(
+            url.query().is_none() && url.fragment().is_none(),
+            "runtime smoke cannot preserve the root export URL query or fragment; provide a migration test inventory"
+        );
+        let target = url
+            .to_file_path()
+            .map_err(|()| anyhow::anyhow!("root export must be a local file URL"))?;
+        let entry_path = resolve_existing_graph_file(project_root, &target)
+            .filter(|entry| entry.starts_with(manifest_dir))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "package exports[{mode}] target {:?} is not an exact contained runnable file",
+                    selection.target
+                )
+            })?;
+        let entry_display = relative_display(project_root, &entry_path);
+        return Ok(MigrationRuntimeSmokeTarget {
+            entry_path,
+            working_dir: manifest_dir.to_path_buf(),
+            guest_args: Vec::new(),
+            display: format!("{manifest_display}:exports[{mode}] -> {entry_display}"),
+        });
+    }
+    anyhow::bail!("no import or require condition selects a public root export")
+}
+
 fn manifest_entry_candidates(manifest: &serde_json::Value) -> Vec<(String, String)> {
     let mut candidates = Vec::new();
     for field in ["main", "module"] {
@@ -1708,15 +1805,6 @@ fn manifest_entry_candidates(manifest: &serde_json::Value) -> Vec<(String, Strin
                 MAX_FINDINGS_PER_CATEGORY,
             );
         }
-    }
-    if let Some(entry_path) = manifest.get("exports").and_then(serde_json::Value::as_str)
-        && !entry_path.trim().is_empty()
-    {
-        push_bounded(
-            &mut candidates,
-            ("exports".to_string(), entry_path.to_string()),
-            MAX_FINDINGS_PER_CATEGORY,
-        );
     }
     match manifest.get("bin") {
         Some(serde_json::Value::String(entry_path)) if !entry_path.trim().is_empty() => {
@@ -2407,6 +2495,131 @@ mod native_migration_smoke_command_tests {
     }
 
     #[test]
+    fn export_entry_smoke_agrees_with_real_node_on_ordered_import_and_require_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("node_modules/export-smoke");
+        std::fs::create_dir_all(&package).unwrap();
+        for file in [
+            "import entry.mjs",
+            "require.cjs",
+            "index.js",
+            "fallback.cjs",
+        ] {
+            std::fs::write(package.join(file), format!("console.log({file:?});")).unwrap();
+        }
+        for (exports, mode, label, entry) in [
+            (
+                r#"{".":{"node":{"import":"./import%20entry.mjs","require":"./require.cjs"},"default":"./fallback.cjs"}}"#,
+                "import",
+                "exports[import]",
+                "import entry.mjs",
+            ),
+            (
+                r#"{"default":"./fallback.cjs","node":"./require.cjs"}"#,
+                "import",
+                "exports[import]",
+                "fallback.cjs",
+            ),
+            (
+                r#"{".":[{"browser":"./index.js"},{"require":"./require.cjs"}]}"#,
+                "require",
+                "exports[require]",
+                "require.cjs",
+            ),
+            ("null", "import", "main", "index.js"),
+            ("null", "require", "main", "index.js"),
+        ] {
+            std::fs::write(
+                package.join("package.json"),
+                format!(r#"{{"name":"export-smoke","main":"index.js","exports":{exports}}}"#),
+            )
+            .unwrap();
+            let selected = select_migration_runtime_smoke_target(&package).unwrap();
+            assert_eq!(
+                selected.entry_path,
+                package.join(entry).canonicalize().unwrap()
+            );
+            assert!(selected.display.contains(&format!("{label} -> {entry}")));
+            let args = if mode == "import" {
+                vec!["--input-type=module", "-e", "await import('export-smoke')"]
+            } else {
+                vec!["-e", "require('export-smoke')"]
+            };
+            let observed = Command::new("node")
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                observed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&observed.stderr)
+            );
+            assert_eq!(observed.stdout, format!("{entry}\n").as_bytes());
+        }
+    }
+
+    #[test]
+    fn missing_blocked_or_unrepresentable_export_never_smokes_a_private_index() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("lib")).unwrap();
+        for file in ["index.js", "lib/index.js", "other.js"] {
+            std::fs::write(root.path().join(file), "console.log(42);").unwrap();
+        }
+        for exports in [
+            r#"{".":{"import":"./other","require":"./other.js"}}"#,
+            r#"{"default":"./lib"}"#,
+            r#"{"import":null}"#,
+            r#"{"browser":"./other.js"}"#,
+            r#"{"./sub":"./other.js"}"#,
+            r#""./other.js?worker""#,
+            r#""./other.js#worker""#,
+            r#""../outside.js""#,
+            r#"{"node-addons":"./other.js","default":"./index.js"}"#,
+            r#"{"module-sync":"./other.js","require":"./index.js"}"#,
+            r#"{"node-addons":{"module-sync":"./other.js"},"default":"./index.js"}"#,
+        ] {
+            std::fs::write(
+                root.path().join("package.json"),
+                format!(r#"{{"exports":{exports}}}"#),
+            )
+            .unwrap();
+            assert!(
+                select_migration_runtime_smoke_target(root.path()).is_err(),
+                "{exports}"
+            );
+        }
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"exports":{".":null},"scripts":{"test":"node other.js"}}"#,
+        )
+        .unwrap();
+        assert!(
+            select_migration_runtime_smoke_target(root.path())
+                .unwrap()
+                .display
+                .contains("scripts.test")
+        );
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"exports":{"./sub":"./other.js"},"scripts":{"build":"node index.js"}}"#,
+        )
+        .unwrap();
+        assert!(select_migration_runtime_smoke_target(root.path()).is_err());
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"exports":{"./sub":"./other.js"},"bin":"other.js"}"#,
+        )
+        .unwrap();
+        assert!(
+            select_migration_runtime_smoke_target(root.path())
+                .unwrap()
+                .display
+                .contains(":bin -> other.js")
+        );
+    }
+
+    #[test]
     fn typed_smoke_selection_covers_manifest_scripts_and_fallbacks() {
         for extension in ["ts", "mts", "cts", "tsx", "jsx"] {
             for selector in [
@@ -2429,6 +2642,7 @@ mod native_migration_smoke_command_tests {
                     }
                     "fallback" => {}
                     "directory" => manifest["main"] = "src".into(),
+                    "exports" => manifest["exports"] = format!("./{entry}").into(),
                     field => manifest[field] = entry.clone().into(),
                 }
                 std::fs::write(root.path().join("package.json"), manifest.to_string()).unwrap();
