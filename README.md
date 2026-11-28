@@ -3997,8 +3997,8 @@ the candidate's compiled source pair with `ops health-check --json` before it
 stages a project and records the probe, expected commits and binary digest.
 This check compares build metadata and does not attest the build itself.
 
-The artifact directory must be new. Omitting both `--corpus-dir` and `--corpus`
-selects only `projects/corpus.json`; it does not run the other project manifests.
+The artifact directory must be new. Without an input option the runner selects
+only `projects/corpus.json`.
 The full collection currently contains 175 cases in 27 manifests. The first
 command checks real Node against every frozen expectation. The runner executes
 distinct Node, Bun and native binaries with separate workspaces, retaining their
@@ -4013,6 +4013,33 @@ pinned Node 22.14.0 on some Blob, dotenv and Web stream cases; no one version is
 currently qualified for the whole collection. These project results are separate
 from the historical 560-case compatibility score. A test double or a reference-only
 run supplies no native compatibility proof.
+
+To compare a local application with its installed dependencies, save a capture
+contract such as `case.json` for an application that prints `42`:
+
+```json
+{
+  "schema_version": "franken-node/project-compat-capture/v1",
+  "id": "answer-service", "category": "local-project", "entry": "src/main.cjs",
+  "sources": ["src", "package.json", "node_modules/is-number"],
+  "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0}
+}
+```
+
+```bash
+python3 scripts/project_compat_runner.py --project-dir ./app --project-contract ./case.json \
+  --bin ./target/release/franken-node --node node --bun bun --policy all \
+  --artifacts-dir /tmp/answer-comparison
+```
+
+The runner reads each listed file or directory tree before starting the
+runtimes. Include every input the application needs, including installed
+dependencies. The corpus format preserves relative names and UTF-8 file
+contents, up to 256 files and 1 MiB per case. Symlinks, special files and
+empty directories cannot be staged. Each runtime starts in its own copy.
+Replay from `/tmp/answer-comparison/corpus.json` with `--corpus` and supply
+the original report's `corpus_sha256` to `--expect-corpus-sha256` to verify
+the frozen inputs and expectations before the next run.
 
 ---
 

@@ -27,6 +27,12 @@ def corpus(*cases: dict) -> dict:
     return {"schema_version": runner.SCHEMA, "cases": list(cases) or [case()]}
 
 
+def contract(path: Path, sources: list[str]) -> Path:
+    value = {key: val for key, val in case().items() if key != "files"}
+    path.write_bytes(runner.encoded({**value, "schema_version": runner.CAPTURE_SCHEMA, "sources": sources}))
+    return path
+
+
 class ValidationTests(unittest.TestCase):
     def test_valid_project_and_stable_fingerprint(self):
         value = corpus()
@@ -81,6 +87,46 @@ class ValidationTests(unittest.TestCase):
     def test_missing_binary_does_not_fallback(self):
         with self.assertRaisesRegex(ValueError, "executable not found"):
             runner.executable("/definitely-not-installed/franken-node")
+
+    def test_project_capture_enforces_tree_and_text_bounds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            (project / "main.js").write_bytes(b"42\r\n")
+            (project / "empty").mkdir()
+            (project / "binary").write_bytes(b"\xff")
+            (project / "nul").write_bytes(b"a\x00b")
+            (project / "outside").symlink_to(root)
+            os.mkfifo(project / "pipe")
+            for sources in (["../outside"], [".git"], ["main.js", "main.js"],
+                            ["empty", "empty/file"], ["empty"], ["binary"], ["nul"],
+                            ["outside"], ["outside/project/main.js"], ["pipe"], ["absent"]):
+                with self.subTest(sources=sources), self.assertRaises((OSError, ValueError)):
+                    runner.capture_project(project, contract(root / "case.json", sources))
+            with patch.object(runner, "MAX_PROJECT_BYTES", 3), self.assertRaisesRegex(ValueError, "byte limit"):
+                runner.capture_project(project, contract(root / "case.json", ["main.js"]))
+            (project / "src").mkdir()
+            (project / "src" / "a").write_text("one")
+            (project / "src" / "b").write_text("two")
+            with patch.object(runner, "MAX_FILES", 1), self.assertRaisesRegex(ValueError, "file count"):
+                runner.capture_project(project, contract(root / "case.json", ["src"]))
+
+    def test_project_capture_rejects_replaced_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "main.js").write_text("original")
+            (root / "replacement").write_text("changed!")
+            request = contract(root / "case.json", ["main.js"])
+            real_open = os.open
+
+            def replace_before_open(path, *args, **kwargs):
+                if path == "main.js" and kwargs.get("dir_fd") is not None:
+                    (root / "replacement").replace(root / "main.js")
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=replace_before_open), self.assertRaisesRegex(ValueError, "changed"):
+                runner.capture_project(root, request)
 
     def test_committed_project_collection_is_executable(self):
         directory = ROOT / "fixtures/compatibility/projects"
@@ -252,6 +298,39 @@ else:
                     receipt = self.root / "artifacts" / value["id"] / role / "execution/watchdog.json"
                     argv = json.loads(receipt.read_text())["command"]
                     self.assertEqual(argv[2 if role == "candidate" else 1], operand)
+
+    def test_project_capture_executes_installed_package_and_replays_without_source(self):
+        package = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("npm-packages.corpus.json"))["cases"][0]
+        project = self.root / "application"
+        runner.stage(package, project)
+        (project / "main.js").write_bytes(b"console.log(require('is-number')('42') ? 42 : 0);\r\n")
+        (project / "unselected.txt").write_text("never captured")
+        request = contract(self.root / "capture.json", ["main.js", "package.json", "node_modules/is-number"])
+        args = ["--bin", str(self.native), "--node", str(self.node), "--bun", str(self.bun)]
+        artifacts = self.root / "captured"
+        with patch("sys.stdout"):
+            status = runner.main([*args, "--project-dir", str(project), "--project-contract", str(request),
+                                  "--artifacts-dir", str(artifacts)])
+        self.assertEqual(status, 0)
+        report = json.loads((artifacts / "report.json").read_bytes())
+        self.assertEqual(report["results"][0]["reference"]["differences"], [])
+        captured = runner.load_corpus(artifacts / "corpus.json")
+        files = captured["cases"][0]["files"]
+        expected = {"main.js", "package.json", *(name for name in package["files"] if name.startswith("node_modules/is-number/"))}
+        self.assertEqual(set(files), expected)
+        for name in files:
+            self.assertEqual(files[name].encode("utf-8"), (project / name).read_bytes())
+        self.assertEqual(report["corpus_sha256"], runner.digest(runner.encoded(captured)))
+        self.assertEqual(report["results"][0]["case_sha256"], runner.digest(runner.encoded(captured["cases"][0])))
+        (project / "main.js").write_text("console.log(0);")
+        with patch("sys.stdout"):
+            self.assertEqual(runner.main([*args, "--project-dir", str(project), "--project-contract", str(request),
+                                          "--expect-corpus-sha256", report["corpus_sha256"],
+                                          "--artifacts-dir", str(self.root / "stale")]), 2)
+        self.assertFalse((self.root / "stale").exists())
+        project.rename(self.root / "unavailable")
+        self.assertEqual(runner.run_corpus(captured, self.native, self.node, self.root / "replay",
+                                           expected_corpus_sha256=report["corpus_sha256"])["verdict"], "PASS")
 
     def test_three_runtime_reference_agreement_is_recorded(self):
         report = self.run_triad(case())

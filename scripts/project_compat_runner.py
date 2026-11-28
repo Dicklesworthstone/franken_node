@@ -11,6 +11,9 @@ candidate. Fixtures are trusted programs, not sandboxed by this runner.
 Use --corpus-dir fixtures/compatibility/projects to execute the full project
 collection. Every case keeps its original id and expected outputs; duplicate
 ids or an invalid manifest reject the collection before any runtime starts.
+Use --project-dir with --project-contract to capture selected files and
+installed packages from a local project. The saved corpus.json can be replayed
+without access to the original project.
 Select --policy all to compare balanced, strict and legacy-risky against the
 same reference observations. Each policy receives a fresh native project and
 state directory. The matrix reports the balanced result separately and exits
@@ -24,6 +27,7 @@ all completed runtime observations and do not stop later cases.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -49,6 +53,7 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CORPUS = ROOT / "fixtures" / "compatibility" / "projects" / "corpus.json"
 SCHEMA = "franken-node/project-compat-corpus/v1"
+CAPTURE_SCHEMA = "franken-node/project-compat-capture/v1"
 REPORT_SCHEMA = "franken-node/project-compat-report/v1"
 MATRIX_REPORT_SCHEMA = "franken-node/project-compat-matrix-report/v1"
 POLICIES = ("balanced", "strict", "legacy-risky")
@@ -175,12 +180,87 @@ def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def load_corpus(path: Path) -> dict[str, Any]:
+def read_manifest(path: Path) -> Any:
     with path.open("rb") as source:
         data = source.read(MAX_MANIFEST_BYTES + 1)
     if len(data) > MAX_MANIFEST_BYTES:
         raise ValueError("corpus manifest exceeds size limit")
-    return validate_corpus(json.loads(data, object_pairs_hook=unique_pairs))
+    return json.loads(data, object_pairs_hook=unique_pairs)
+
+
+def load_corpus(path: Path) -> dict[str, Any]:
+    return validate_corpus(read_manifest(path))
+
+
+def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
+    """Freeze selected on-disk UTF-8 inputs into a replayable ordinary project corpus."""
+    contract = read_manifest(contract_path)
+    _keys(contract, {"schema_version", "id", "category", "entry", "sources", "expected"},
+          {"args", "stdin", "description"}, "capture contract")
+    if contract.pop("schema_version") != CAPTURE_SCHEMA:
+        raise ValueError(f"capture schema_version must be {CAPTURE_SCHEMA}")
+    sources = contract.pop("sources")
+    if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_FILES:
+        raise ValueError(f"sources needs 1..{MAX_FILES} project-relative file or directory names")
+    paths = [PurePosixPath(relative_path(value)) for value in sources]
+    selected = set(paths)
+    if len(paths) != len(selected) or any(selected.intersection(path.parents) for path in paths):
+        raise ValueError("capture sources overlap")
+    files: dict[str, str] = {}
+    remaining = MAX_PROJECT_BYTES
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def capture(parent: int, path: PurePosixPath) -> None:
+        nonlocal remaining
+        name = relative_path(str(path))
+        before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISDIR(before.st_mode):
+            fd = os.open(path.name, dir_flags, dir_fd=parent)
+            try:
+                if identity(os.fstat(fd)) != identity(before):
+                    raise ValueError(f"project directory changed during capture: {name}")
+                with os.scandir(fd) as entries:
+                    file_count = len(files)
+                    for entry in entries:
+                        capture(fd, path / entry.name)
+                    if len(files) == file_count:
+                        raise ValueError(f"empty directory cannot be staged: {name}")
+            finally:
+                os.close(fd)
+        elif stat.S_ISREG(before.st_mode):
+            if len(files) >= MAX_FILES or before.st_size > remaining:
+                raise ValueError("captured project exceeds the file count or byte limit")
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as source:
+                if identity(os.fstat(fd)) != identity(before):
+                    raise ValueError(f"project file changed during capture: {name}")
+                data = source.read(before.st_size + 1)
+                if len(data) != before.st_size or identity(os.fstat(fd)) != identity(before):
+                    raise ValueError(f"project file changed during capture: {name}")
+            try:
+                files[name] = data.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError(f"project file is not UTF-8: {name}") from error
+            remaining -= len(data)
+        else:
+            raise ValueError(f"capture requires regular files and directories: {name}")
+        if identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != identity(before):
+            raise ValueError(f"project input changed during capture: {name}")
+
+    with ExitStack() as root_stack:
+        root = os.open(directory, dir_flags)
+        root_stack.callback(os.close, root)
+        for path in paths:
+            with ExitStack() as parents:
+                parent = root
+                for part in path.parts[:-1]:
+                    parent = os.open(part, dir_flags, dir_fd=parent)
+                    parents.callback(os.close, parent)
+                capture(parent, path)
+    return validate_corpus({"schema_version": SCHEMA, "cases": [{**contract, "files": files}]})
 
 
 def executable(name: str) -> Path:
@@ -691,6 +771,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--corpus", type=Path, help="one project manifest (the default corpus when omitted)")
     inputs.add_argument("--corpus-dir", type=Path, help="all JSON project manifests in this directory")
+    inputs.add_argument("--project-dir", type=Path, help="capture selected inputs from this project on disk")
+    parser.add_argument("--project-contract", type=Path, help="capture contract with sources, entry and expected observations")
     parser.add_argument("--bin", default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", default="node")
@@ -708,8 +790,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-output-bytes", type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)
     try:
-        corpus_value = (load_corpus_directory(args.corpus_dir) if args.corpus_dir is not None
-                        else load_corpus(args.corpus or DEFAULT_CORPUS))
+        if (args.project_dir is None) != (args.project_contract is None):
+            raise ValueError("--project-dir and --project-contract must be supplied together")
+        if args.project_dir is not None:
+            corpus_value = capture_project(args.project_dir, args.project_contract)
+        elif args.corpus_dir is not None:
+            corpus_value = load_corpus_directory(args.corpus_dir)
+        else:
+            corpus_value = load_corpus(args.corpus or DEFAULT_CORPUS)
         with cancellation_signals() as cancellation:
             report = run_corpus(
                 corpus_value, executable(args.bin), executable(args.node), args.artifacts_dir,
