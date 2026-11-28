@@ -152,6 +152,10 @@ if mode.startswith("resolution_"):
             b"franken-node/resolution-receipt/signer-key-id/v1:" + bytes.fromhex(anchor)
         ).hexdigest(), "signer_public_key_hex": anchor,
     }
+    if mode == "resolution_expect_pin_forwarded":
+        flag = "--expected-resolution-hash"
+        if flag not in sys.argv or sys.argv[sys.argv.index(flag) + 1] != "sha256:" + "b" * 64:
+            response["facts"]["canonical_hash"] = "not-forwarded"
 if mode.startswith("publisher_"):
     response["format"] = "publisher-source"
     response["scope"] = "authenticated_publisher_source_content"

@@ -1490,6 +1490,7 @@ def verify_artifact(
     expected_manifest_sha256: str | None = None,
     expected_source_artifact_sha256: str | None = None,
     expected_graph_input_hash: str | None = None,
+    expected_resolution_hash: str | None = None,
     graph_report: str | os.PathLike[str] | None = None,
     expected_session_nonce: str | None = None,
     expected_admission_sha256: str | None = None,
@@ -1506,6 +1507,10 @@ def verify_artifact(
     sessions bind it to their signed pre-entry admission and optional identity
     pins without changing supervisor-observation scope.
     This does not reconstruct parser/resolver semantics or execute sources.
+    ``expected_resolution_hash`` requires resolution-receipt and pins its
+    independently approved ``canonical_hash`` (including ``sha256:``), not the
+    transport or module-graph hash. It prevents substitution by another valid
+    receipt from the same authority; it does not establish current freshness.
     Supported formats and proof scopes are in ``_SCOPES``. Capsule verification
     re-derives signed content hashes; incident verification checks recorded
     evidence. Neither constitutes guest execution or original-policy replay.
@@ -1651,6 +1656,10 @@ def verify_artifact(
         except (TypeError, ValueError, UnicodeError) as error:
             raise VerifierError("GRAPH_REPORT_INVALID", "graph_report must be a report file path") from error
     expected_identity = (expected_manifest_sha256, expected_source_artifact_sha256, expected_graph_input_hash)
+    if expected_resolution_hash is not None and (
+        format != "resolution-receipt" or not _digest(expected_resolution_hash)
+    ):
+        raise VerifierError("EXPECTED_RESOLUTION_IDENTITY_INVALID", "a resolution decision pin requires resolution-receipt and a canonical SHA-256 receipt commitment")
     if any(value is not None for value in expected_identity) and (
         format not in ("publisher-source", "publisher-source-trust")
         or not _digest(expected_manifest_sha256)
@@ -1715,6 +1724,8 @@ def verify_artifact(
         args.extend(["--expected-source-artifact-sha256", expected_source_artifact_sha256])
     if expected_graph_input_hash is not None:
         args.extend(["--expected-graph-input-hash", expected_graph_input_hash])
+    if expected_resolution_hash is not None:
+        args.extend(["--expected-resolution-hash", expected_resolution_hash])
     if graph_report_path is not None:
         args.extend(["--graph-report", graph_report_path])
     if expected_session_nonce is not None:
@@ -1786,4 +1797,6 @@ def verify_artifact(
         admission = result["facts"]["matched_session"] if format == "native-session-cold-archive" else result["facts"]
         if admission["session_nonce"] != expected_session_nonce or admission["admission_sha256"] != expected_admission_sha256:
             raise VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission")
+    if expected_resolution_hash is not None and result["facts"]["canonical_hash"] != expected_resolution_hash:
+        raise VerifierError("EXPECTED_RESOLUTION_IDENTITY_MISMATCH", "authenticated resolution receipt does not match the expected decision")
     return result

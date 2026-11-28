@@ -12,6 +12,7 @@ type KeyCase = { name: string; input_hex: string; anchor: string; format: Exclud
   revocation_anchor?: string; provenance_anchor?: string | null; evaluation_time?: string;
   max_revocation_age_secs?: string; publisher_trust_facts?: PublisherSourceTrustFacts;
   expected_manifest_sha256?: string; expected_source_artifact_sha256?: string; expected_graph_input_hash?: string;
+  expected_resolution_hash?: string; decision?: "admit" | "reject";
   expected_session_nonce?: string; expected_admission_sha256?: string; graph_report_path?: string;
   expected_archive_root_sha256?: string; archive_facts?: NativeSessionColdArchiveFacts;
   incident_graph_report?: SourceGraphCommitment;
@@ -278,6 +279,28 @@ for (const source of cases.filter((item) => item.format === "counterfactual-prom
   }
 }
 assert(promotionPositive >= 5 && promotionNegative >= 20, "counterfactual promotion matrix missing");
+let resolutionPinPositive = 0;
+let resolutionPinNegative = 0;
+for (const source of cases.filter((item) => item.expected_resolution_hash !== undefined)) {
+  try {
+    const verified = await verifyArtifact(Buffer.from(source.input_hex, "hex"), source.anchor, {
+      verifier: resolve("verifier"), format: "resolution-receipt",
+      expectedResolutionHash: source.expected_resolution_hash,
+    });
+    if (source.expected !== "verified" || verified.format !== "resolution-receipt") {
+      throw new Error("TypeScript expected resolution mismatch: " + source.name);
+    }
+    assert.equal(verified.facts.canonical_hash, source.expected_resolution_hash);
+    assert.equal(verified.facts.decision, source.decision);
+    resolutionPinPositive += 1;
+  } catch (error: unknown) {
+    if (source.expected === "verified" || !(error instanceof VerifierError)
+        || error.code !== source.expected) throw error;
+    resolutionPinNegative += 1;
+  }
+}
+assert.equal(resolutionPinPositive, 2, "approved admission and rejection must both be checked");
+assert(resolutionPinNegative >= 12, "resolution substitution and malformed-pin matrix missing");
 let identityPositive = 0;
 let identityNegative = 0;
 for (const source of cases.filter((item) => item.format === "publisher-source" && item.expected_manifest_sha256 !== undefined)) {

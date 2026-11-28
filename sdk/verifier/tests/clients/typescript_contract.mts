@@ -292,8 +292,8 @@ export async function auditPublisherGraphCommitment(
   return graph.graph_input_hash;
 }
 
-export async function auditResolution(data: Uint8Array, anchor: string, executable: string): Promise<string | null> {
-  const verified = await verifyArtifact(data, anchor, { verifier: executable, format: "resolution-receipt" });
+export async function auditResolution(data: Uint8Array, anchor: string, executable: string, expectedResolutionHash: string): Promise<string | null> {
+  const verified = await verifyArtifact(data, anchor, { verifier: executable, format: "resolution-receipt", expectedResolutionHash });
   if (verified.format !== "resolution-receipt") throw new Error("resolution decision required");
   if (verified.facts.decision === "reject") return verified.facts.selected_version;
   return `${verified.facts.module_graph_hash}:${verified.facts.selected_version}`;

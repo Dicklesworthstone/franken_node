@@ -23,6 +23,8 @@ export interface VerifierOptions {
   expectedSourceArtifactSha256?: string;
   /** Optional authenticated graph commitment. Requires expectedManifestSha256; does not reconstruct the graph. */
   expectedGraphInputHash?: string;
+  /** Independently retained canonical_hash of the approved resolution receipt (sha256: plus 64 lowercase hex digits). Resolution-receipt only; not the transport or graph hash. Does not establish freshness or authorize execution. */
+  expectedResolutionHash?: string;
   /** Bounded regular SourceGraphReport file for incident-bundle, native-session-forensics or publisher-source formats. Binds caller-read bytes and authenticated sources without upgrading proof scope or reconstructing resolver semantics. */
   graphReport?: string;
   /** Independently retained native admission nonce for native-session-forensics or native-session-cold-archive. Requires expectedAdmissionSha256. */

@@ -105,6 +105,7 @@ for case in cases:
                                  expected_manifest_sha256=case.get("expected_manifest_sha256"),
                                  expected_source_artifact_sha256=case.get("expected_source_artifact_sha256"),
                                  expected_graph_input_hash=case.get("expected_graph_input_hash"),
+                                 expected_resolution_hash=case.get("expected_resolution_hash"),
                                  graph_report=Path(case["graph_report_path"]) if "graph_report_path" in case else None,
                                  expected_session_nonce=case.get("expected_session_nonce"),
                                  expected_admission_sha256=case.get("expected_admission_sha256"),
@@ -772,6 +773,28 @@ for mode in resolution_controls:
         print(json.dumps({"case": f"protocol_{mode}", "result": error.code}), flush=True)
     else:
         raise AssertionError(f"protocol_{mode}")
+# Protocol controls prove forwarding and independent result binding. Real
+# signature acceptance and substitution refusal use the Node-signed vectors.
+for mode, pin, expected in (
+    ("resolution_expect_pin_forwarded", "sha256:" + "b" * 64, "verified"),
+    ("resolution_valid", "sha256:" + "c" * 64, "EXPECTED_RESOLUTION_IDENTITY_MISMATCH"),
+):
+    try:
+        verified = verify_artifact(json.dumps({"protocol_control": mode}).encode(), cases[0]["anchor"],
+                                   verifier=root / "fake_verifier", format="resolution-receipt",
+                                   expected_resolution_hash=pin)
+    except VerifierError as error:
+        assert error.code == expected, (mode, error.code)
+    else:
+        assert expected == "verified" and verified["facts"]["canonical_hash"] == pin
+    print(json.dumps({"case": mode, "result": expected}), flush=True)
+try:
+    verify_artifact(b"invalid", cases[0]["anchor"], verifier="never-executed", format="incident-bundle",
+                    expected_resolution_hash="sha256:" + "b" * 64)
+except VerifierError as error:
+    assert error.code == "EXPECTED_RESOLUTION_IDENTITY_INVALID"
+else:
+    raise AssertionError("resolution pin on another format must fail before execution")
 publisher_controls = ["publisher_wrong_scope", "publisher_wrong_signer", "publisher_graph_recomputed",
                       "publisher_unknown_field", "publisher_authority_missing", "publisher_v1_authority",
                       "publisher_rounded_ceiling", "publisher_overflow_ceiling", "publisher_zero_ceiling",

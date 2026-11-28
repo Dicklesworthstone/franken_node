@@ -902,6 +902,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     trustedRevocationPublicKeyHex, trustedProvenancePublicKeyHex, evaluationTime, maxRevocationAgeSecs,
     expectedManifestSha256, expectedSourceArtifactSha256, expectedGraphInputHash, graphReport,
     expectedSessionNonce, expectedAdmissionSha256, expectedArchiveRootSha256,
+    expectedResolutionHash,
     signatureHex, timeoutMs = 10_000 } = options ?? {};
   if (!(data instanceof Uint8Array)) throw new VerifierError("INPUT_INVALID", "data must contain the original bytes");
   if (typeof format !== "string" || !Object.hasOwn(SCOPES, format)) throw new VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format");
@@ -975,6 +976,10 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     }
   }
   const expectedIdentity = [expectedManifestSha256, expectedSourceArtifactSha256, expectedGraphInputHash];
+  if (expectedResolutionHash !== undefined
+      && (format !== "resolution-receipt" || !digest(expectedResolutionHash))) {
+    throw new VerifierError("EXPECTED_RESOLUTION_IDENTITY_INVALID", "a resolution decision pin requires resolution-receipt and a canonical SHA-256 receipt commitment");
+  }
   if (expectedIdentity.some((value) => value !== undefined)
       && (!["publisher-source", "publisher-source-trust"].includes(format)
           || !digest(expectedManifestSha256)
@@ -1021,6 +1026,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
   if (expectedManifestSha256 !== undefined) args.push("--expected-manifest-sha256", expectedManifestSha256);
   if (expectedSourceArtifactSha256 !== undefined) args.push("--expected-source-artifact-sha256", expectedSourceArtifactSha256);
   if (expectedGraphInputHash !== undefined) args.push("--expected-graph-input-hash", expectedGraphInputHash);
+  if (expectedResolutionHash !== undefined) args.push("--expected-resolution-hash", expectedResolutionHash);
   if (graphReport !== undefined) args.push("--graph-report", graphReport);
   if (expectedSessionNonce !== undefined) args.push("--expected-session-nonce", expectedSessionNonce,
     "--expected-admission-sha256", expectedAdmissionSha256);
@@ -1084,6 +1090,9 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
             || (expectedGraphInputHash !== undefined && source.capsule.graph_input_hash !== expectedGraphInputHash)) {
           return reject(new VerifierError("EXPECTED_IDENTITY_MISMATCH", "authenticated publisher source does not match the expected identity"));
         }
+      }
+      if (expectedResolutionHash !== undefined && result.facts.canonical_hash !== expectedResolutionHash) {
+        return reject(new VerifierError("EXPECTED_RESOLUTION_IDENTITY_MISMATCH", "authenticated resolution receipt does not match the expected decision"));
       }
       if (format === "native-session-cold-archive") {
         if (result.facts.archive_sha256 !== result.artifact_sha256) {

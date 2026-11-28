@@ -328,10 +328,37 @@ function sealResolution(receipt) {
 const signedResolution = sealResolution(clone(resolution));
 const resolutionWire = canonical(signedResolution);
 add("resolution_signed_admission", "resolution-receipt", resolutionWire, "verified", { decision: "admit", graph_hash: resolution.module_graph_hash });
+const approvedResolutionHash = signedResolution.receipt.canonical_hash;
+const resolutionPin = { expected_resolution_hash: approvedResolutionHash };
+add("resolution_expected_decision", "resolution-receipt", resolutionWire, "verified",
+  { decision: "admit", graph_hash: resolution.module_graph_hash, ...resolutionPin });
+for (const [name, mutate] of [
+  ["graph", (receipt) => { receipt.module_graph_hash = `sha256:${hash("substituted graph")}`; }],
+  ["package", (receipt) => { receipt.package_name = "different-package"; }],
+  ["version", (receipt) => { receipt.selected_version.version = "1.9.0"; }],
+  ["profile", (receipt) => { receipt.policy_profile = "legacy_risky"; }],
+  ["decision", (receipt) => { receipt.decision = "reject"; receipt.selected_version = null; }],
+  ["time", (receipt) => { receipt.issued_at_millis -= 1n; }],
+]) {
+  const substitute = clone(resolution);
+  mutate(substitute);
+  add(`resolution_expected_decision_rejects_${name}`, "resolution-receipt",
+    canonical(sealResolution(substitute)), "EXPECTED_RESOLUTION_IDENTITY_MISMATCH", resolutionPin);
+}
+for (const [name, pin] of [
+  ["empty", ""], ["unprefixed", "a".repeat(64)], ["uppercase", `sha256:${"A".repeat(64)}`],
+  ["newline", `${approvedResolutionHash}\n`], ["short", "sha256:aa"],
+]) {
+  add(`resolution_expected_decision_invalid_${name}`, "resolution-receipt", resolutionWire,
+    "EXPECTED_RESOLUTION_IDENTITY_INVALID", { expected_resolution_hash: pin });
+}
 const rejectedResolution = clone(resolution);
 rejectedResolution.decision = "reject"; rejectedResolution.selected_version = null;
 rejectedResolution.rejected_alternatives = [{ candidate: { ...candidate, trust_status: "quarantined" }, reason: "trust_card_quarantined", rationale: "PRIVATE-quarantined" }];
 add("resolution_signed_rejection", "resolution-receipt", canonical(sealResolution(rejectedResolution)), "verified", { decision: "reject", graph_hash: resolution.module_graph_hash });
+add("resolution_expected_rejection_stays_rejected", "resolution-receipt", canonical(sealResolution(rejectedResolution)),
+  "verified", { decision: "reject", graph_hash: resolution.module_graph_hash,
+    expected_resolution_hash: rejectedResolution.canonical_hash });
 add("resolution_foreign_anchor", "resolution-receipt", resolutionWire, "SIGNER_UNTRUSTED", { anchor: foreign });
 const graphMutation = clone(signedResolution); graphMutation.receipt.module_graph_hash = `sha256:${hash("different graph")}`;
 add("resolution_changed_graph", "resolution-receipt", canonical(graphMutation), "INTEGRITY_MISMATCH");
@@ -339,6 +366,8 @@ const resealedResolution = sealResolution(graphMutation.receipt); resealedResolu
 add("resolution_rehashed_without_signer", "resolution-receipt", canonical(resealedResolution), "SIGNATURE_INVALID");
 const zeroResolutionSignature = clone(signedResolution); zeroResolutionSignature.signature = "00".repeat(64);
 add("resolution_invalid_signature", "resolution-receipt", canonical(zeroResolutionSignature), "SIGNATURE_INVALID");
+add("resolution_expected_decision_requires_signature", "resolution-receipt",
+  canonical(zeroResolutionSignature), "SIGNATURE_INVALID", resolutionPin);
 const shortResolutionSignature = clone(signedResolution); shortResolutionSignature.signature = "aa";
 add("resolution_short_signature", "resolution-receipt", canonical(shortResolutionSignature), "SIGNATURE_MALFORMED");
 const absentCandidate = clone(resolution); absentCandidate.selected_version = null;

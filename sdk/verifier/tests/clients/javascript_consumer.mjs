@@ -26,6 +26,7 @@ for (const test of cases) {
       expectedManifestSha256: test.expected_manifest_sha256,
       expectedSourceArtifactSha256: test.expected_source_artifact_sha256,
       expectedGraphInputHash: test.expected_graph_input_hash,
+      expectedResolutionHash: test.expected_resolution_hash,
       graphReport: test.graph_report_path,
       expectedSessionNonce: test.expected_session_nonce,
       expectedAdmissionSha256: test.expected_admission_sha256,
@@ -617,6 +618,22 @@ for (const mode of resolutionControls) {
   (error) => error instanceof VerifierError && error.code === "PROTOCOL_INVALID", `protocol_${mode}`);
   console.log(JSON.stringify({ case: `protocol_${mode}`, result: "PROTOCOL_INVALID" }));
 }
+// A helper that silently ignores a pin must not turn a different decision into
+// a successful response at the language boundary. These are protocol controls,
+// not signature verification evidence; the signed vectors above test the latter.
+for (const [mode, pin, expected] of [
+  ["resolution_expect_pin_forwarded", `sha256:${"b".repeat(64)}`, "verified"],
+  ["resolution_valid", `sha256:${"c".repeat(64)}`, "EXPECTED_RESOLUTION_IDENTITY_MISMATCH"],
+]) {
+  const request = verifyArtifact(Buffer.from(JSON.stringify({ protocol_control: mode })), cases[0].anchor,
+    { verifier: resolve("fake_verifier"), format: "resolution-receipt", expectedResolutionHash: pin });
+  if (expected === "verified") assert.equal((await request).facts.canonical_hash, pin);
+  else await assert.rejects(request, (error) => error instanceof VerifierError && error.code === expected);
+  console.log(JSON.stringify({ case: mode, result: expected }));
+}
+await assert.rejects(verifyArtifact(Buffer.from("invalid"), cases[0].anchor,
+  { verifier: "never-executed", format: "incident-bundle", expectedResolutionHash: `sha256:${"b".repeat(64)}` }),
+  (error) => error instanceof VerifierError && error.code === "EXPECTED_RESOLUTION_IDENTITY_INVALID");
 const publisherControls = ["publisher_wrong_scope", "publisher_wrong_signer", "publisher_graph_recomputed",
   "publisher_unknown_field", "publisher_authority_missing", "publisher_v1_authority", "publisher_rounded_ceiling",
   "publisher_overflow_ceiling", "publisher_zero_ceiling", "publisher_invalid_capability", "publisher_authority_extra",

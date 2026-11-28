@@ -72,6 +72,35 @@ the session or claim independent verification of private keyed step tags.
 cargo test -p frankenengine-verifier-sdk --test signed_session_cli
 ```
 
+### Pinned Resolution Decisions
+
+Resolution verification can require the exact decision approved by the caller,
+in addition to its trusted Ed25519 signer. Retain the receipt's `canonical_hash`
+independently at approval time; it is the domain-separated `sha256:` commitment
+to all signed decision fields, not the transport checksum or module-graph hash.
+Never obtain the expected value from the candidate being checked.
+
+```bash
+franken-verifier verify --format resolution-receipt \
+  --trusted-key-hex "$RESOLVER_PUBLIC_KEY" \
+  --expected-resolution-hash "$APPROVED_RESOLUTION_HASH" < resolution.json
+```
+
+The Rust API is `resolution::verify_signed_resolution_receipt_with_expected_hash`.
+Python accepts `expected_resolution_hash=...`; JavaScript and TypeScript accept
+`expectedResolutionHash: ...`. The clients also check the returned commitment,
+so an older or incorrect subprocess cannot silently ignore the requested pin.
+Malformed or wrong-format pins produce `EXPECTED_RESOLUTION_IDENTITY_INVALID`;
+another valid signed decision produces `EXPECTED_RESOLUTION_IDENTITY_MISMATCH`.
+
+The tests sign distinct graph, package, version, profile, decision and timestamp
+substitutions with the same authority. Independent Node-crypto vectors exercise
+the actual CLI and all three language clients. Separate subprocess controls test
+argument forwarding and refusal of a mismatched successful response. A matching
+pin does not bypass signature or admissibility checks. A verified signed rejection
+remains a rejection; this scope does not prove current revocation freshness,
+installed artifact identity or authority to execute a workload.
+
 ### Signed Migration Evidence
 
 `VerifierSdk::verify_signed_migration_artifact` authenticates the bundle and
