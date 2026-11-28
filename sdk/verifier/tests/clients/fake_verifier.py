@@ -467,6 +467,21 @@ if mode.startswith("archive_"):
         del response["facts"]["identity_captures_verified"]
     elif action == "unknown_field":
         response["facts"]["guest_execution_verified"] = True
+    elif action.startswith("admission_"):
+        match = {"session_nonce": "0199abcd-1234-7000-8000-123456789abc",
+                 "admission_sha256": "a" * 64, "leaf_sha256": "c" * 64}
+        response["facts"]["matched_session"] = match
+        if action == "admission_bad_leaf":
+            match["leaf_sha256"] = "C" * 64
+        elif action == "admission_wrong_nonce":
+            match["session_nonce"] = "0199abcd-1234-7000-8000-123456789abd"
+        elif action == "admission_wrong_hash":
+            match["admission_sha256"] = "b" * 64
+        elif action == "admission_extra_field":
+            match["replay_certified"] = True
+        elif action == "admission_forwarded":
+            for flag, field in (("--expected-session-nonce", "session_nonce"), ("--expected-admission-sha256", "admission_sha256")):
+                assert sys.argv.count(flag) == 1 and sys.argv[sys.argv.index(flag) + 1] == match[field]
     elif action == "maximum_population":
         response["facts"].update(session_count=16_384, source_bound_sessions=16_384)
         if response["facts"]["schema_version"] == "franken-node/native-session-cold-archive/v2":

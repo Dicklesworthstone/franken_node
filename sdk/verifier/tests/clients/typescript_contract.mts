@@ -7,7 +7,9 @@ export async function audit(data: Uint8Array, anchor: string, executable: string
     const verified: Verification = await verifyArtifact(data, anchor, { verifier: executable });
     if (verified.format === "incident-bundle") return verified.facts.incident_id;
     if (verified.format === "native-session-forensics") return verified.facts.session_nonce;
-    if (verified.format === "native-session-cold-archive") return verified.facts.merkle_root_sha256;
+    if (verified.format === "native-session-cold-archive") {
+      return verified.facts.matched_session?.leaf_sha256 ?? verified.facts.merkle_root_sha256;
+    }
     if (verified.format === "fleet-quiescence-observations") return verified.facts.evidence_sha256;
     if (verified.format === "fleet-epoch-commit") return verified.facts.statement_sha256;
     if (verified.format === "capsule") return verified.facts.capsule_id;

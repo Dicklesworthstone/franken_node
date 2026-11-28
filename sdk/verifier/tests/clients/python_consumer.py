@@ -661,8 +661,7 @@ for untrusted in (None, "", "aa", False):
 for options, expected in (
     ({"graph_report": "PRIVATE-missing-report"}, "INPUT_INVALID"),
     ({"signature_hex": "00" * 64}, "INPUT_INVALID"),
-    ({"expected_session_nonce": "0199abcd-1234-7000-8000-123456789abc",
-      "expected_admission_sha256": "a" * 64}, "EXPECTED_NATIVE_IDENTITY_INVALID"),
+    ({"expected_session_nonce": "0199abcd-1234-7000-8000-123456789abc"}, "EXPECTED_NATIVE_IDENTITY_INVALID"),
     ({"expected_manifest_sha256": "sha256:" + "a" * 64}, "EXPECTED_IDENTITY_INVALID"),
 ):
     try:
@@ -728,6 +727,24 @@ else:
     raise AssertionError("oversized archive reached the child")
 archive_client_cases += 1
 # END cold archive protocol controls.
+archived_pins = {"expected_session_nonce": "0199abcd-1234-7000-8000-123456789abc",
+                 "expected_admission_sha256": "a" * 64}
+for control, pins, error_code in (
+    ("admission_forwarded", archived_pins, None), ("valid", archived_pins, "PROTOCOL_INVALID"),
+    ("admission_unrequested", {}, "PROTOCOL_INVALID"), ("admission_bad_leaf", archived_pins, "PROTOCOL_INVALID"),
+    ("admission_extra_field", archived_pins, "PROTOCOL_INVALID"),
+    ("admission_wrong_nonce", archived_pins, "EXPECTED_NATIVE_IDENTITY_MISMATCH"),
+    ("admission_wrong_hash", archived_pins, "EXPECTED_NATIVE_IDENTITY_MISMATCH"),
+):
+    data = json.dumps({"protocol_control": "archive_" + control}).encode()
+    try:
+        verified = verify_artifact(data, cases[0]["anchor"], verifier=root / "fake_verifier",
+                                   format="native-session-cold-archive", **pins)
+    except VerifierError as error:
+        assert error.code == error_code, (control, error.code)
+    else:
+        assert error_code is None and verified["facts"]["matched_session"]["leaf_sha256"] == "c" * 64
+    archive_protocol_cases += 1
 
 # Exercise the exact transport boundary without launching a subprocess or
 # constructing a large JSON/base64 artifact. Other formats retain their cap.

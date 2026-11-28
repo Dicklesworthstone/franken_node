@@ -1520,6 +1520,23 @@ const singleArchive = coldArchives.cases.find((fixture) => fixture.name === "sin
 const tripleArchive = coldArchives.cases.find((fixture) => fixture.name === "triple");
 const singleArchiveWire = coldArchiveWire(singleArchive);
 const tripleArchiveWire = coldArchiveWire(tripleArchive);
+function archivedAdmission(canonicalJson, leaf) {
+  return {
+    session_nonce: JSON.parse(canonicalJson).session_nonce,
+    admission_sha256: hash(frame("franken-node/native-session-admission/v1\0", Buffer.from(canonicalJson))),
+    leaf_sha256: leaf,
+  };
+}
+const targetEntry = tripleArchive.expected.entries[1];
+const archivedTarget = archivedAdmission(targetEntry.canonical_admission_json, targetEntry.leaf_sha256);
+const archivePins = { expected_session_nonce: archivedTarget.session_nonce, expected_admission_sha256: archivedTarget.admission_sha256 };
+add("cold_archive_original_admission", "native-session-cold-archive", tripleArchiveWire, "verified", {
+  ...archivePins, archive_facts: { ...coldArchiveFacts(tripleArchive, tripleArchiveWire), matched_session: archivedTarget },
+});
+add("cold_archive_other_admission_commitment", "native-session-cold-archive", tripleArchiveWire,
+  "EXPECTED_NATIVE_IDENTITY_MISMATCH", { ...archivePins, expected_admission_sha256: "0".repeat(64) });
+add("cold_archive_admission_absent", "native-session-cold-archive", singleArchiveWire,
+  "EXPECTED_NATIVE_IDENTITY_MISMATCH", archivePins);
 assert(tripleArchiveWire.includes('"security_epoch":18446744073709551615'));
 assert(tripleArchiveWire.includes('"admission_generation":18446744073709551615'));
 const reattestedArchiveTime = "2026-11-26T00:01:00Z";
@@ -1593,6 +1610,11 @@ add("cold_archive_v2_identity", "native-session-cold-archive", coldArchiveV2, "v
   { archive_facts: coldArchiveV2Facts });
 add("cold_archive_v2_pinned_identity", "native-session-cold-archive", coldArchiveV2, "verified",
   { archive_facts: coldArchiveV2Facts, expected_archive_root_sha256: coldArchiveV2Root });
+const v2Target = archivedAdmission(ordered(coldArchiveV2Admission), coldArchiveV2Root);
+add("cold_archive_v2_admission_and_population", "native-session-cold-archive", coldArchiveV2, "verified", {
+  expected_session_nonce: v2Target.session_nonce, expected_admission_sha256: v2Target.admission_sha256,
+  expected_archive_root_sha256: coldArchiveV2Root, archive_facts: { ...coldArchiveV2Facts, matched_session: v2Target },
+});
 add("cold_archive_v2_wrong_population_pin", "native-session-cold-archive", coldArchiveV2,
   "EXPECTED_ARCHIVE_ROOT_MISMATCH", { expected_archive_root_sha256: singleArchive.expected.merkle_root_sha256 });
 for (const [name, mutate, reseal, expected] of [

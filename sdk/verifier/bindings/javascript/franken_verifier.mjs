@@ -374,10 +374,14 @@ function nativeJournalValid(journal, facts) {
     && journal.indeterminate_provider_calls <= 1;
 }
 
-function nativeArchiveValid(facts, anchor) {
+function nativeArchiveValid(facts, anchor, admissionRequested) {
   return keys(facts, ["schema_version", "scope", "archive_sha256", "signer_public_key_hex", "product_root_key_id",
     "archived_at", "session_count", "source_bound_sessions", "identity_captures_verified", "merkle_root_sha256",
-    "original_receipt_signatures_verified", "replay_certified", "quiescence_certified", "historical_completeness"])
+    "original_receipt_signatures_verified", "replay_certified", "quiescence_certified", "historical_completeness",
+    ...(admissionRequested ? ["matched_session"] : [])])
+    && (!admissionRequested || (keys(facts.matched_session, ["session_nonce", "admission_sha256", "leaf_sha256"])
+      && typeof facts.matched_session.leaf_sha256 === "string"
+      && facts.matched_session.leaf_sha256.length === 64 && /^[0-9a-f]{64}$/u.test(facts.matched_session.leaf_sha256)))
     && ["franken-node/native-session-cold-archive/v1", "franken-node/native-session-cold-archive/v2"]
       .includes(facts.schema_version)
     && facts.scope === "authenticated_archived_supervisor_observations"
@@ -718,9 +722,9 @@ function fleetFactsValid(facts, trusted, bytes, coordinator) {
 
 function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
   revocationAnchor, provenanceAnchor, evaluationTime, maxAge, incidentAnchor, expectedBaseline,
-  graphReportRequested = false) {
+  graphReportRequested = false, archiveAdmissionRequested = false) {
   if (format === "native-session-forensics") return nativeSessionValid(facts, anchor, graphReportRequested);
-  if (format === "native-session-cold-archive") return nativeArchiveValid(facts, anchor);
+  if (format === "native-session-cold-archive") return nativeArchiveValid(facts, anchor, archiveAdmissionRequested);
   if (format === "publisher-source-trust") {
     return publisherSourceTrustValid(facts, anchor, revocationAnchor, provenanceAnchor, evaluationTime, maxAge,
       graphReportRequested);
@@ -881,6 +885,8 @@ function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
  * an independently retained lowercase 64-digit SHA-256, without a prefix. It
  * does not fix archive metadata or prove freshness; archive_sha256 identifies
  * the exact supplied bytes.
+ * Supply expectedSessionNonce and expectedAdmissionSha256 together to require
+ * one original admission in the archive. matched_session identifies its verified leaf.
  * Fleet observations require a null single-key anchor and trustedFleetPolicy,
  * a separately provisioned file with enrolled roots, population, action context
  * and evaluation time. They do not certify an epoch commit or current quiescence.
@@ -976,7 +982,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     throw new VerifierError("EXPECTED_IDENTITY_INVALID", "publisher identity pins require an exact manifest SHA-256 and canonical optional source commitments");
   }
   if (expectedSessionNonce !== undefined || expectedAdmissionSha256 !== undefined) {
-    if (format !== "native-session-forensics"
+    if (!["native-session-forensics", "native-session-cold-archive"].includes(format)
         || typeof expectedSessionNonce !== "string" || expectedSessionNonce.length !== 36
         || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(expectedSessionNonce)
         || expectedSessionNonce === "00000000-0000-0000-0000-000000000000"
@@ -1059,7 +1065,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
             : sessionPolicy !== undefined ? sessionPolicyFactsValid(result.facts, anchor, sessionPolicy)
             : factsValid(result.facts, format, anchor, runAnchor, runtimeAnchor,
               revocationAnchor, provenanceAnchor, evaluationTime, maxRevocationAgeSecs,
-              incidentAnchor, expectedBaselineIntegrityHash, graphReport !== undefined))
+              incidentAnchor, expectedBaselineIntegrityHash, graphReport !== undefined, expectedSessionNonce !== undefined))
           || (format === "ltv-evidence" && !ltvPolicyMatches(result.facts, bytes))) {
         return reject(new VerifierError("PROTOCOL_INVALID", "verification response does not match the request"));
       }
@@ -1087,10 +1093,11 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
           return reject(new VerifierError("EXPECTED_ARCHIVE_ROOT_MISMATCH", "authenticated native archive does not match the expected root"));
         }
       }
-      if (expectedSessionNonce !== undefined
-          && (result.facts.session_nonce !== expectedSessionNonce
-              || result.facts.admission_sha256 !== expectedAdmissionSha256)) {
-        return reject(new VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission"));
+      if (expectedSessionNonce !== undefined) {
+        const admission = format === "native-session-cold-archive" ? result.facts.matched_session : result.facts;
+        if (admission.session_nonce !== expectedSessionNonce || admission.admission_sha256 !== expectedAdmissionSha256) {
+          return reject(new VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission"));
+        }
       }
       resolve(result);
     });

@@ -397,11 +397,16 @@ for (const archive of cases.filter((item) => item.format === "native-session-col
     const verified = await verifyArtifact(Buffer.from(archive.input_hex, "hex"), archive.anchor, {
       verifier: resolve("verifier"), format: "native-session-cold-archive",
       expectedArchiveRootSha256: archive.expected_archive_root_sha256,
+      expectedSessionNonce: archive.expected_session_nonce, expectedAdmissionSha256: archive.expected_admission_sha256,
     });
     if (archive.expected !== "verified" || verified.format !== "native-session-cold-archive"
         || verified.scope !== "authenticated_archived_supervisor_observations") throw new Error("archive scope mismatch");
     const facts: NativeSessionColdArchiveFacts = verified.facts;
     assert.deepEqual(facts, archive.archive_facts, archive.name);
+    if (archive.expected_session_nonce !== undefined) {
+      assert.equal(facts.matched_session?.session_nonce, archive.expected_session_nonce);
+      assert.equal(facts.matched_session?.admission_sha256, archive.expected_admission_sha256);
+    }
     assert.equal(facts.archive_sha256, archive.artifact_sha256);
     const originals: false = facts.original_receipt_signatures_verified;
     const replay: false = facts.replay_certified;
