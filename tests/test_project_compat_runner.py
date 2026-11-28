@@ -345,6 +345,50 @@ else:
         self.assertTrue((self.root / "artifacts/answer/bun/project/main.js").is_file())
         self.assertTrue((self.root / "artifacts/answer/candidate/project/main.js").is_file())
 
+    def test_newer_node_disagreement_reaches_cli_and_baseline(self):
+        # Only the primary reference is a real Node binary here. Make the
+        # additional reference disagree on a file while every stream matches.
+        current = self.root / "node-current-test-double"
+        current.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                           "if sys.argv[1:] == ['--version']:\n    print('v999.0.0')\n"
+                           "else:\n    Path('marker').write_text('extra')\n    print(42)\n")
+        current.chmod(0o700)
+        value = case()
+        value["expected"]["files"] = {"marker": None}
+        manifest = self.root / "manifest.json"
+        manifest.write_bytes(runner.encoded(corpus(value)))
+        artifacts = self.root / "comparison"
+        with patch("sys.stdout"):
+            status = runner.main(["--corpus", str(manifest), "--bin", str(self.native),
+                                  "--node", str(self.node), "--node-current", str(current),
+                                  "--bun", str(self.bun), "--artifacts-dir", str(artifacts)])
+        self.assertEqual(status, 1)
+        report_path = artifacts / "report.json"
+        report = json.loads(report_path.read_bytes())
+        self.assertEqual(report["oracle"], "node-node-current-bun-native")
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        row = report["results"][0]
+        self.assertEqual(row["disagreements_with_primary_node"], {"node_current": ["files"], "bun": []})
+        self.assertEqual(row["reference_disagreements"], ["files"])
+        self.assertEqual(row["candidate"]["differences"], [])
+        self.assertEqual(row["node_current"]["differences"], ["file:marker"])
+        baseline = runner.load_reference_baseline(report_path, bun=True, node_current=True)
+        self.assertEqual(baseline["references"]["node_current"]["sha256"], runner.fingerprint(current)["sha256"])
+        with self.assertRaisesRegex(ValueError, "same reference roles"):
+            runner.load_reference_baseline(report_path, bun=True)
+        with current.open("a") as out:
+            out.write("# replacement build\n")
+        rerun = self.run_triad(value, node_current=current, baseline_report=report_path)
+        self.assertEqual(rerun["results"], [])
+        self.assertEqual([r["role"] for r in rerun["reference_baseline"]["drift"]], ["node_current"])
+
+    def test_two_binaries_from_the_same_node_major_refuse_before_execution(self):
+        report = self.run_cases(case(), node_current=self.bun)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["results"], [])
+        self.assertIn("newer Node major", report["provenance_errors"][0])
+        self.assertFalse((self.root / "artifacts/answer").exists())
+
     def test_policy_matrix_runs_each_reference_once_and_isolates_candidate_profiles(self):
         self.native.write_text(f"#!{sys.executable}\n" + '''
 import os, pathlib, sys

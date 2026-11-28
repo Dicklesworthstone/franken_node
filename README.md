@@ -3991,6 +3991,15 @@ python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/pro
   --policy all --artifacts-dir /tmp/franken-node-project-results
 ```
 
+To compare two Node release lines in the same campaign, pass
+`--node /path/to/node24 --node-current /path/to/node26` alongside `--bun`.
+Each reference runs once per selected project in a fresh directory. The report
+records each binary's version and digest. If the references disagree on exit,
+stream bytes, delivery completeness, or declared output files, the case is
+inconclusive under every native policy with a completed comparison.
+`disagreements_with_primary_node` identifies which reference and observation
+differed. Reruns with `--baseline-report` check all selected reference roles.
+
 To qualify a particular build, append `--expect-source PRODUCT_SHA ENGINE_SHA`
 with the two full lowercase Git commits from the build record. The runner checks
 the candidate's compiled source pair with `ops health-check --json` before it

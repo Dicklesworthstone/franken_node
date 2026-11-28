@@ -14,6 +14,8 @@ ids or an invalid manifest reject the collection before any runtime starts.
 Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
+Pass --node-current alongside --node to compare two Node release lines in
+the same run. A disagreement between any references makes a case inconclusive.
 Select --policy all to compare balanced, strict and legacy-risky against the
 same reference observations. Each policy receives a fresh native project and
 state directory. The matrix reports the balanced result separately and exits
@@ -296,7 +298,11 @@ def fingerprint(path: Path) -> dict[str, str]:
     return {"path": str(path), "sha256": "sha256:" + hasher.hexdigest()}
 
 
-def load_reference_baseline(path: Path, bun: bool) -> dict[str, Any]:
+def oracle_name(bun: bool, node_current: bool) -> str:
+    return "node" + ("-node-current" if node_current else "") + ("-bun" if bun else "") + "-native"
+
+
+def load_reference_baseline(path: Path, bun: bool, node_current: bool = False) -> dict[str, Any]:
     """Read only reference identity; a baseline is never a native pass oracle."""
     with path.open("rb") as source:
         data = source.read(MAX_MANIFEST_BYTES + 1)
@@ -305,16 +311,18 @@ def load_reference_baseline(path: Path, bun: bool) -> dict[str, Any]:
     report = json.loads(data, object_pairs_hook=unique_pairs)
     if not isinstance(report, dict) or report.get("schema_version") not in (REPORT_SCHEMA, MATRIX_REPORT_SCHEMA):
         raise ValueError("baseline must be a project compatibility report")
-    oracle = "node-bun-native" if bun else "node-native"
-    if report.get("oracle") != oracle:
+    if report.get("oracle") != oracle_name(bun, node_current):
         raise ValueError("baseline must use the same reference roles")
     versions = report.get("runtime_versions", {})
     if not isinstance(versions, dict):
         raise ValueError("baseline is missing runtime version evidence")
     references = {}
-    for role, field in (("reference", "reference"), ("bun", "bun_reference")):
-        if role == "bun" and not bun:
-            continue
+    fields = {"reference": "reference"}
+    if node_current:
+        fields["node_current"] = "node_current_reference"
+    if bun:
+        fields["bun"] = "bun_reference"
+    for role, field in fields.items():
         identity, version = report.get(field), versions.get(role)
         if (not isinstance(identity, dict)
                 or not isinstance(identity.get("sha256"), str)
@@ -550,7 +558,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     return result
 
 
-def run_case(case: dict[str, Any], binary: Path, node: Path, bun: Path | None,
+def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              directory: Path, policy: str, limits: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
@@ -558,16 +566,19 @@ def run_case(case: dict[str, Any], binary: Path, node: Path, bun: Path | None,
     (directory / "case.json").write_bytes(encoded(case))
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     reference_verdict = "PASS"
-    for role, executable in (("reference", node), ("bun", bun)):
-        if executable is None:
-            continue
+    for role, executable in references.items():
         stage(case, directory / role / "project")
         command = [str(executable), entry, *case.get("args", [])]
         result[role] = observe_project(case, command, directory / role, limits)
         if result[role]["differences"]:
             reference_verdict = "REFERENCE_FAILED"
-    if bun is not None:
-        result["reference_disagreements"] = reference_disagreements(result["reference"], result["bun"])
+    if len(references) > 1:
+        by_role = {role: reference_disagreements(result["reference"], result[role])
+                   for role in references if role != "reference"}
+        result["reference_disagreements"] = list(dict.fromkeys(
+            channel for channels in by_role.values() for channel in channels))
+        if "node_current" in references:
+            result["disagreements_with_primary_node"] = by_role
         if result["reference_disagreements"]:
             reference_verdict = "INCONCLUSIVE"
 
@@ -595,7 +606,8 @@ def run_case(case: dict[str, Any], binary: Path, node: Path, bun: Path | None,
 
 
 def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path, *,
-               bun: Path | None = None, policy: str = "balanced", selected: Sequence[str] = (),
+               bun: Path | None = None, node_current: Path | None = None,
+               policy: str = "balanced", selected: Sequence[str] = (),
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                expected_corpus_sha256: str | None = None,
@@ -627,16 +639,24 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         _text(reference_change, "reference change reason", 4096)
         if not reference_change.strip() or baseline_report is None:
             raise ValueError("--reference-change needs a baseline and a nonempty reason")
-    baseline = load_reference_baseline(baseline_report, bun is not None) if baseline_report else None
-    native_identity, reference_identity = fingerprint(binary), fingerprint(node)
-    if native_identity["sha256"] == reference_identity["sha256"]:
-        raise ValueError("candidate and Node reference must be different runtime binaries")
-    bun_identity = fingerprint(bun) if bun is not None else None
-    if bun_identity is not None:
-        if bun_identity["sha256"] == reference_identity["sha256"]:
-            raise ValueError("Node and Bun references must be different runtime binaries")
-        if bun_identity["sha256"] == native_identity["sha256"]:
-            raise ValueError("candidate and Bun reference must be different runtime binaries")
+    baseline = (load_reference_baseline(baseline_report, bun is not None, node_current is not None)
+                if baseline_report else None)
+    references = {"reference": node}
+    if node_current is not None:
+        references["node_current"] = node_current
+    if bun is not None:
+        references["bun"] = bun
+    identities = {role: fingerprint(path) for role, path in references.items()}
+    identities["candidate"] = fingerprint(binary)
+    labels = {"reference": "Node", "node_current": "Node Current", "bun": "Bun", "candidate": "candidate"}
+    seen = {}
+    for role, identity in identities.items():
+        previous = seen.get(identity["sha256"])
+        if previous is not None:
+            pair = (f"candidate and {labels[previous]} reference" if role == "candidate" else
+                    f"{labels[previous]} and {labels[role]} references")
+            raise ValueError(f"{pair} must be different runtime binaries")
+        seen[identity["sha256"]] = role
     artifacts = artifacts.resolve()
     artifacts.mkdir(parents=True, exist_ok=False)
     (artifacts / "corpus.json").write_bytes(encoded(corpus))
@@ -644,10 +664,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     report: dict[str, Any] = {
         "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
         "verdict": "RUNNING", "policy": policy,
-        "oracle": "node-bun-native" if bun is not None else "node-native",
+        "oracle": oracle_name(bun is not None, node_current is not None),
         "corpus_sha256": corpus_sha256, "corpus_case_count": len(corpus["cases"]),
-        "selected_case_count": len(cases), "candidate": native_identity,
-        "reference": reference_identity, "results": [],
+        "selected_case_count": len(cases), "candidate": identities["candidate"],
+        "reference": identities["reference"], "results": [],
         "runner": fingerprint(Path(__file__)),
         "watchdog": fingerprint(Path(supervise.__code__.co_filename)),
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -660,8 +680,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         "environment_scope": "inherited; loader overrides rejected; not a hermetic environment replay",
         "claim_scope": "selected project cases only; not the micro-corpus compatibility score",
     }
-    if bun_identity is not None:
-        report["bun_reference"] = bun_identity
+    if bun is not None:
+        report["bun_reference"] = identities["bun"]
+    if node_current is not None:
+        report["node_current_reference"] = identities["node_current"]
     if policy == "all":
         report["policies"] = list(POLICIES)
         report["headline_policy"] = "balanced"
@@ -670,9 +692,6 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
               "cancellation": cancellation}
     report_path = artifacts / "report.json"
     publish_report(report_path, report)
-    identities = {"reference": reference_identity, "candidate": native_identity}
-    if bun_identity is not None:
-        identities["bun"] = bun_identity
     for role, identity in identities.items():
         if cancellation.signum is not None:
             break
@@ -684,6 +703,14 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         if not version["valid"]:
             report["provenance_errors"].append(f"{role} version probe failed")
         publish_report(report_path, report)
+    if node_current is not None and cancellation.signum is None and not report["provenance_errors"]:
+        # Distinct binaries alone can be two builds of the same Node release.
+        versions = report["runtime_versions"]
+        pattern = r"v(0|[1-9][0-9]{0,5})\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?"
+        primary = re.fullmatch(pattern, versions["reference"]["stdout"].strip())
+        current = re.fullmatch(pattern, versions["node_current"]["stdout"].strip())
+        if primary is None or current is None or int(primary[1]) >= int(current[1]):
+            report["provenance_errors"].append("--node-current must report a newer Node major than --node")
     if revision is not None and cancellation.signum is None:
         report["candidate_source_binding"] = "unverified"
         try:
@@ -719,7 +746,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         if cancellation.signum is not None or report["provenance_errors"]:
             break
         try:
-            result = run_case(current_case, binary, node, bun,
+            result = run_case(current_case, binary, references,
                               artifacts / current_case["id"], policy, limits)
         except (OSError, ValueError) as error:
             result = {"id": current_case["id"], "category": current_case["category"],
@@ -776,7 +803,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bin", default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", default="node")
-    parser.add_argument("--bun", help="optional second reference; disagreements make the case inconclusive")
+    parser.add_argument("--node-current", help="additional Node reference from a newer major release")
+    parser.add_argument("--bun", help="optional Bun reference; disagreements make the case inconclusive")
     parser.add_argument("--expect-corpus-sha256", help="require this digest when rerunning a retained corpus")
     parser.add_argument("--expect-source", nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
                         help="require these full embedded commits before executing any project")
@@ -802,6 +830,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = run_corpus(
                 corpus_value, executable(args.bin), executable(args.node), args.artifacts_dir,
                 bun=executable(args.bun) if args.bun else None,
+                node_current=executable(args.node_current) if args.node_current else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
