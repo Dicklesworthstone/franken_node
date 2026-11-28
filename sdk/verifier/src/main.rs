@@ -29,6 +29,7 @@ use frankenengine_verifier_sdk::incident_bundle::{
 use frankenengine_verifier_sdk::native_session::{
     MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_NATIVE_SESSION_FORENSICS_V3_BYTES,
     NativeSessionExpectedIdentity, NativeSessionForensicError, verify_native_session_cold_archive,
+    verify_native_session_cold_archive_with_expected_admission,
     verify_native_session_cold_archive_with_expected_root, verify_native_session_forensics,
     verify_native_session_forensics_with_expected_identity,
     verify_native_session_forensics_with_graph_report,
@@ -654,7 +655,9 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         .transpose()?;
     let expected_native_identity = match (expected_native_nonce, expected_admission) {
         (None, None) => None,
-        (Some(session_nonce), Some(admission_sha256)) if format == "native-session-forensics" => {
+        (Some(session_nonce), Some(admission_sha256))
+            if matches!(format.as_str(), "native-session-forensics" | "native-session-cold-archive") =>
+        {
             let expected = NativeSessionExpectedIdentity {
                 session_nonce,
                 admission_sha256,
@@ -665,7 +668,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         _ => {
             return Err(failure(
                 "EXPECTED_NATIVE_IDENTITY_INVALID",
-                "native-session identity pins require both a session nonce and admission SHA-256 and apply only to native-session-forensics",
+                "admission pins require both a session nonce and admission SHA-256 for native-session-forensics or native-session-cold-archive",
             ));
         }
     };
@@ -1035,11 +1038,17 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
             Ok(json!({"scope": "authenticated_verification_session", "facts": facts}))
         }
         "native-session-cold-archive" => {
-            let verified = match request.expected_archive_root.as_deref() {
-                Some(root) => {
+            let verified = match (
+                &request.expected_native_identity,
+                request.expected_archive_root.as_deref(),
+            ) {
+                (Some(expected), root) => verify_native_session_cold_archive_with_expected_admission(
+                    bytes, trusted_key, expected, root,
+                ),
+                (None, Some(root)) => {
                     verify_native_session_cold_archive_with_expected_root(bytes, trusted_key, root)
                 }
-                None => verify_native_session_cold_archive(bytes, trusted_key),
+                (None, None) => verify_native_session_cold_archive(bytes, trusted_key),
             }
             .map_err(|error| {
                 failure(
@@ -1729,6 +1738,74 @@ mod tests {
             .unwrap_err()
             .code,
             "ARCHIVE_SESSION_INVALID"
+        );
+    }
+
+    #[test]
+    fn cold_archive_matches_original_admission_only_after_verifying_the_whole_population() {
+        let fixtures: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/native_session_cold_archives.json"
+        ))
+        .unwrap();
+        let case = fixtures["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "triple")
+            .unwrap();
+        let mut archive = case["archive"].clone();
+        // Hash of the fixture signer's canonical admission and receipt-domain framing.
+        let nonce = "018f03f2-7938-70d5-8b64-19b7f2a5b6c1";
+        let hash = "9772af055bcbe454630e32be9f863d2103eed38c9dc72a9ed3e36ca96fa85bb3";
+        let bytes = serde_json::to_vec(&archive).unwrap();
+        let mut arguments = args("native-session-cold-archive", ANCHOR);
+        assert!(
+            run(&arguments, &mut bytes.as_slice()).unwrap()["facts"]
+                .get("matched_session")
+                .is_none()
+        );
+        arguments.extend([
+            "--expected-session-nonce".into(),
+            nonce.into(),
+            "--expected-admission-sha256".into(),
+            hash.into(),
+        ]);
+        let facts = run(&arguments, &mut bytes.as_slice()).unwrap();
+        assert_eq!(
+            facts["facts"]["matched_session"],
+            json!({
+                "session_nonce": nonce, "admission_sha256": hash,
+                "leaf_sha256": case["expected"]["entries"][1]["leaf_sha256"],
+            })
+        );
+        for (flag, incorrect) in [
+            (
+                "--expected-session-nonce",
+                "018f03f2-7938-70d5-8b64-19b7f2a5b6c2".to_owned(),
+            ),
+            ("--expected-admission-sha256", "a".repeat(64)),
+        ] {
+            let mut changed = arguments.clone();
+            let index = changed
+                .iter()
+                .position(|argument| argument == flag)
+                .unwrap();
+            changed[index + 1] = incorrect;
+            assert_eq!(
+                run(&changed, &mut bytes.as_slice()).unwrap_err().code,
+                "EXPECTED_NATIVE_IDENTITY_MISMATCH"
+            );
+        }
+        arguments.extend([
+            "--expected-archive-root-sha256".into(),
+            archive["merkle_root_sha256"].as_str().unwrap().into(),
+        ]);
+        assert!(run(&arguments, &mut bytes.as_slice()).is_ok());
+        archive["entries"][2]["leaf_sha256"] = json!("a".repeat(64));
+        let tampered = serde_json::to_vec(&archive).unwrap();
+        assert_eq!(
+            run(&arguments, &mut tampered.as_slice()).unwrap_err().code,
+            "ARCHIVE_LEAF_MISMATCH"
         );
     }
 

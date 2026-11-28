@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Admission, EffectObservation, MAX_ADMISSION_BYTES, MAX_OUTCOME_BYTES, Outcome, OutcomeKind,
-    ProcessObservation, digest_valid, lowercase_hex, validate_admission, validate_outcome,
+    ADMISSION_HASH_DOMAIN, Admission, EffectObservation, MAX_ADMISSION_BYTES, MAX_OUTCOME_BYTES,
+    NativeSessionExpectedIdentity, Outcome, OutcomeKind, ProcessObservation, digest_valid,
+    lowercase_hex, signing_bytes, validate_admission, validate_outcome,
 };
 use crate::incident_bundle::{IdentityCapture, decode_evidence_json};
 
@@ -49,15 +50,27 @@ pub struct VerifiedNativeSessionColdArchive {
     /// Historical v1 archives cannot establish these identities.
     pub identity_captures_verified: usize,
     pub merkle_root_sha256: String,
+    /// Present only when an independently supplied admission matched a verified leaf.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_session: Option<VerifiedArchivedAdmission>,
     pub original_receipt_signatures_verified: bool,
     pub replay_certified: bool,
     pub quiescence_certified: bool,
     pub historical_completeness: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedArchivedAdmission {
+    pub session_nonce: String,
+    pub admission_sha256: String,
+    pub leaf_sha256: String,
+}
+
 /// Stable errors contain no private or attacker-controlled record values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeSessionColdArchiveError {
+    ExpectedIdentityInvalid,
+    ExpectedIdentityMismatch,
     ExpectedRootInvalid,
     ExpectedRootMismatch,
     InputTooLarge,
@@ -76,6 +89,8 @@ pub enum NativeSessionColdArchiveError {
 impl NativeSessionColdArchiveError {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::ExpectedIdentityInvalid => "EXPECTED_NATIVE_IDENTITY_INVALID",
+            Self::ExpectedIdentityMismatch => "EXPECTED_NATIVE_IDENTITY_MISMATCH",
             Self::ExpectedRootInvalid => "EXPECTED_ARCHIVE_ROOT_INVALID",
             Self::ExpectedRootMismatch => "EXPECTED_ARCHIVE_ROOT_MISMATCH",
             Self::InputTooLarge => "INPUT_TOO_LARGE",
@@ -96,6 +111,8 @@ impl NativeSessionColdArchiveError {
 impl fmt::Display for NativeSessionColdArchiveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::ExpectedIdentityInvalid => "expected native admission identity is invalid",
+            Self::ExpectedIdentityMismatch => "archive does not contain the expected admission",
             Self::ExpectedRootInvalid => "expected native archive root is invalid",
             Self::ExpectedRootMismatch => {
                 "authenticated native archive does not match the expected root"
@@ -394,7 +411,7 @@ pub fn verify_native_session_cold_archive(
     input: &[u8],
     trusted_root: &VerifyingKey,
 ) -> Result<VerifiedNativeSessionColdArchive, NativeSessionColdArchiveError> {
-    verify_archive(input, trusted_root, None)
+    verify_archive(input, trusted_root, None, None)
 }
 
 /// Additionally require a particular Merkle root retained by the caller.
@@ -408,17 +425,37 @@ pub fn verify_native_session_cold_archive_with_expected_root(
     trusted_root: &VerifyingKey,
     expected_merkle_root_sha256: &str,
 ) -> Result<VerifiedNativeSessionColdArchive, NativeSessionColdArchiveError> {
-    if !digest_valid(expected_merkle_root_sha256) {
-        return Err(NativeSessionColdArchiveError::ExpectedRootInvalid);
-    }
-    verify_archive(input, trusted_root, Some(expected_merkle_root_sha256))
+    verify_archive(input, trusted_root, Some(expected_merkle_root_sha256), None)
+}
+
+/// Verify the entire archive and locate the admission identified by a separately
+/// retained receipt. The optional Merkle root additionally pins the population.
+pub fn verify_native_session_cold_archive_with_expected_admission(
+    input: &[u8],
+    trusted_root: &VerifyingKey,
+    expected: &NativeSessionExpectedIdentity,
+    expected_merkle_root_sha256: Option<&str>,
+) -> Result<VerifiedNativeSessionColdArchive, NativeSessionColdArchiveError> {
+    expected
+        .validate()
+        .map_err(|_| NativeSessionColdArchiveError::ExpectedIdentityInvalid)?;
+    verify_archive(
+        input,
+        trusted_root,
+        expected_merkle_root_sha256,
+        Some(expected),
+    )
 }
 
 fn verify_archive(
     input: &[u8],
     trusted_root: &VerifyingKey,
     expected_root: Option<&str>,
+    expected_identity: Option<&NativeSessionExpectedIdentity>,
 ) -> Result<VerifiedNativeSessionColdArchive, NativeSessionColdArchiveError> {
+    if expected_root.is_some_and(|root| !digest_valid(root)) {
+        return Err(NativeSessionColdArchiveError::ExpectedRootInvalid);
+    }
     if input.len() > MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES {
         return Err(NativeSessionColdArchiveError::InputTooLarge);
     }
@@ -463,6 +500,7 @@ fn verify_archive(
     let mut leaves = Vec::with_capacity(archive.entries.len());
     let mut source_bound_sessions = 0;
     let mut identity_captures_verified = 0;
+    let mut matched_session = None;
     for entry in &archive.entries {
         if entry.session_nonce != entry.admission.session_nonce
             || entry.admission.product_root_key_id != product_root_key_id
@@ -488,6 +526,19 @@ fn verify_archive(
         if entry.leaf_sha256 != leaf {
             return Err(NativeSessionColdArchiveError::LeafMismatch);
         }
+        if let Some(expected) = expected_identity
+            && entry.session_nonce == expected.session_nonce
+        {
+            let bytes = admission_bytes(&entry.admission)?;
+            let commitment = hex::encode(Sha256::digest(signing_bytes(ADMISSION_HASH_DOMAIN, &bytes)));
+            if commitment == expected.admission_sha256 {
+                matched_session = Some(VerifiedArchivedAdmission {
+                    session_nonce: entry.session_nonce.clone(),
+                    admission_sha256: commitment,
+                    leaf_sha256: leaf.clone(),
+                });
+            }
+        }
         source_bound_sessions += usize::from(entry.admission.source_capsule.is_some());
         leaves.push(leaf);
     }
@@ -497,6 +548,9 @@ fn verify_archive(
     }
     if expected_root.is_some_and(|expected| expected != root) {
         return Err(NativeSessionColdArchiveError::ExpectedRootMismatch);
+    }
+    if expected_identity.is_some() && matched_session.is_none() {
+        return Err(NativeSessionColdArchiveError::ExpectedIdentityMismatch);
     }
     Ok(VerifiedNativeSessionColdArchive {
         schema_version,
@@ -511,6 +565,7 @@ fn verify_archive(
         source_bound_sessions,
         identity_captures_verified,
         merkle_root_sha256: root,
+        matched_session,
         original_receipt_signatures_verified: false,
         replay_certified: false,
         quiescence_certified: false,
