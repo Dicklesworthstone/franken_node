@@ -553,18 +553,6 @@ def capture_migration(project: Path, *, migrated_project: Path | None = None,
     return artifact
 
 
-def _require_fix_reference(expected: dict) -> None:
-    """A failed reference or independent oracle is not a basis for a fix claim."""
-    if (expected["validation_verdict"] != "FAIL"
-            or any(case["baseline"].get("exit_code") != 0
-                   or case["baseline"].get("termination") != "exited"
-                   or not all(stream.get("complete") is True
-                              for stream in case["baseline"]["streams"].values())
-                   or any(item.get("channel") == "baseline" for item in case["divergences"])
-                   for case in expected["cases"])):
-        raise ValueError("fix verification requires an original failing migration with successful complete reference runs and oracles")
-
-
 def _capture_source_fix(snapshots: dict, expected: dict, project: Path,
                         deadline: float, *,
                         cancellation: runner.CancellationState | None = None) -> tuple[dict, dict, Path, dict]:
@@ -641,11 +629,17 @@ def replay_migration(artifact: dict, *, execute: bool = False,
         raise ValueError("replay requires explicit execute=True / --execute consent")
     options = checked_options(artifact["options"])
     deadline = time.monotonic() + options["total_timeout_seconds"]
-    if verify_fix:
-        _require_fix_reference(artifact["expected"])
     complete_file_roles = ("baseline",) if verify_fix else LEGS
-    runner._require_file_output_evidence(
-        {"validation_results": artifact["expected"]["cases"]}, snapshots, complete_file_roles)
+    if verify_fix:
+        # JSON capsules carry the same process and fixture observations as
+        # ZIP bundles. Recover the reference contract from the pinned manifest.
+        expected = artifact["expected"]
+        runner._require_fix_reference(
+            {"summary": {"verdict": expected["validation_verdict"]}, "validation_results": expected["cases"]},
+            snapshots)
+    else:
+        runner._require_file_output_evidence(
+            {"validation_results": artifact["expected"]["cases"]}, snapshots, complete_file_roles)
     expected_inputs = artifact["expected"]["inputs"]
     source_fix = None
     candidate_root = None

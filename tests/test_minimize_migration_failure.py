@@ -100,6 +100,28 @@ class TestExecutedMinimization(unittest.TestCase):
         self.assertEqual(result["expected"], artifact["expected"])
         self.assertGreater(result["minimization"]["stats"]["rejected"], 0)
 
+    def test_minimize_preserves_expected_error_exit_and_candidate_divergence(self):
+        self.sources("// unused\nprocess.exit(64);\n", "// unused\nprocess.exit(65);\n")
+        for project in (self.before, self.after):
+            (project / ".franken-node").mkdir()
+            (project / replay.runner.MIGRATION_TEST_MANIFEST).write_text(json.dumps({
+                "schema_version": replay.runner.MIGRATION_TEST_SCHEMA, "tests": ["app.test.js"],
+                "expectations": {"app.test.js": {"exit_code": 64}}}))
+        original = self.capture()
+        reduced = self.minimize(original)
+        self.assertTrue(reduced["minimized"])
+        self.assertEqual(minimizer.behavior(reduced["expected"]), minimizer.behavior(original["expected"]))
+        result = replay.replay_migration(reduced, execute=True, baseline_command=self.command,
+                                         migration_command=self.command)
+        self.assertEqual(result["verdict"], "REPRODUCED", result)
+        case = result["execution"]["validation_results"][0]
+        self.assertEqual([case[leg]["exit_code"] for leg in replay.LEGS], [64, 65])
+        self.assertEqual(case["status"], "FAIL")
+        (self.before / "app.test.js").write_text("process.exit(0);\n")
+        unexpected = self.capture()
+        with self.assertRaisesRegex(ValueError, "successful reference runs"):
+            self.minimize(unexpected)
+
     def test_passing_suite_cases_are_preserved_too(self):
         self.sources()
         self.sources("console.log('still-passing');\n", "console.log('still-passing');\n", "other.test.js")

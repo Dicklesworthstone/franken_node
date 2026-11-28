@@ -40,16 +40,18 @@ def behavior(observation: dict) -> dict:
     return {key: observation[key] for key in ("validation_verdict", "cases")}
 
 
-def require_stable_failure(observation: dict) -> None:
+def require_stable_failure(observation: dict, snapshots: dict) -> None:
     if observation["validation_verdict"] != "FAIL":
         raise ValueError("minimization requires a recorded failing migration")
+    reference_inventory = runner.captured_test_inventory(snapshots["baseline"])
     for case in observation["cases"]:
+        expected_exit = reference_inventory[case["test"]].expectations.expected_exit_code
         for leg in replay.LEGS:
             outcome = case[leg]
             if (outcome.get("termination") != "exited"
                     or type(outcome.get("exit_code")) is not int
                     or outcome["exit_code"] < 0
-                    or (leg == "baseline" and outcome["exit_code"] != 0)
+                    or (leg == "baseline" and outcome["exit_code"] != expected_exit)
                     or set(outcome["streams"]) != {"stdout", "stderr"}
                     or any(stream.get("complete") is not True
                            for stream in outcome["streams"].values())):
@@ -196,7 +198,7 @@ def minimize_migration(artifact: dict, *, execute: bool = False,
     search_deadline = started + seconds * 0.8
     best = replay.validate_capsule(artifact, expected_sha256)
     original = artifact["expected"]
-    require_stable_failure(original)
+    require_stable_failure(original, best)
     # Explicit stdin selection alone leaves source unchanged. Supplying source
     # paths too opts into a joint fixed-point search over the two input kinds.
     sources = ([] if stdin_files is not None and source_files is None
