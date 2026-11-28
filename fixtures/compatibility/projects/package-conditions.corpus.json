@@ -1,0 +1,22 @@
+{
+  "schema_version": "franken-node/project-compat-corpus/v1",
+  "cases": [
+    {
+      "id": "package-conditions-nested-esm-cjs",
+      "category": "package-resolution",
+      "description": "Two operator-selected conditions activate private imports and package self-exports. ESM and CommonJS select their respective terminal branches.",
+      "conditions": ["development", "worker"],
+      "entry": "app.mjs",
+      "files": {
+        "package.json": "{\"name\":\"conditional-app\",\"private\":true,\"imports\":{\"#flavor\":{\"development\":{\"worker\":\"./worker.mjs\",\"default\":\"./default.mjs\"},\"default\":\"./default.mjs\"}},\"exports\":{\"./adapter\":{\"worker\":{\"import\":\"./adapter.mjs\",\"require\":\"./adapter.cjs\"},\"default\":\"./default.mjs\"}}}\n",
+        "app.mjs": "import flavor from '#flavor';\nimport esm from 'conditional-app/adapter';\nimport cjs from './consumer.cjs';\nconsole.log(flavor, esm, cjs);\n",
+        "consumer.cjs": "module.exports = require('conditional-app/adapter');\n",
+        "worker.mjs": "export default 'development-worker';\n",
+        "default.mjs": "export default 'default';\n",
+        "adapter.mjs": "export default 'esm';\n",
+        "adapter.cjs": "module.exports = 'cjs';\n"
+      },
+      "expected": {"stdout": "development-worker esm cjs\n", "stderr": "", "exit_code": 0}
+    }
+  ]
+}

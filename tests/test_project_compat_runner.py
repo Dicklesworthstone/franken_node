@@ -34,6 +34,23 @@ def contract(path: Path, sources: list[str]) -> Path:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_capture_preserves_bounded_package_conditions(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            value = case()
+            for path, source in value["files"].items():
+                (root / path).write_text(source)
+            request = contract(root / "request.json", list(value["files"]))
+            spec = json.loads(request.read_bytes())
+            spec["conditions"] = ["development", "-literal"]
+            request.write_bytes(runner.encoded(spec))
+            captured = runner.capture_project(root, request)
+            self.assertEqual(captured["cases"][0]["conditions"], spec["conditions"])
+            for invalid in ("dev", [None], [""], ["a\n"], ["\x85"], ["é" * 65], ["a"] * 63):
+                captured["cases"][0]["conditions"] = invalid
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "condition"):
+                    runner.validate_corpus(captured)
+
     def test_valid_project_and_stable_fingerprint(self):
         value = corpus()
         self.assertEqual(runner.validate_corpus(value), value)
@@ -252,6 +269,23 @@ else:
         self.assertLessEqual(report["started_at"], report["finished_at"])
         self.assertTrue(report["host"]["system"])
         self.assertEqual(report["candidate_source_binding"], "not_established_by_this_runner")
+
+    def test_conditional_package_capture_selects_reference_branch_and_places_guest_args(self):
+        path = runner.DEFAULT_CORPUS.with_name("package-conditions.corpus.json")
+        selected = runner.load_corpus(path)["cases"][0]
+        selected["args"] = ["--conditions=guest-only"]
+        report = self.run_triad(selected)
+        row = report["results"][0]
+        # The synthetic candidate emits 42. Both references must still run
+        # the captured branch and their actual observations remain available.
+        self.assertEqual(row["verdict"], "FAIL")
+        flags = ["--conditions=development", "--conditions=worker"]
+        for role in ("reference", "bun"):
+            self.assertEqual(row[role]["differences"], [])
+            command = json.loads(Path(row[role]["receipt_path"]).read_bytes())["command"]
+            self.assertEqual(command[1:], [*flags, "./app.mjs", "--conditions=guest-only"])
+        native = json.loads(Path(row["candidate"]["receipt_path"]).read_bytes())["command"]
+        self.assertEqual(native[-4:], [*flags, "--", "--conditions=guest-only"])
 
     def test_source_pinned_campaign_records_matching_probe_before_execution(self):
         report = self.run_cases(case(), expected_source=["1" * 40, "2" * 40])

@@ -4008,7 +4008,7 @@ This check compares build metadata and does not attest the build itself.
 
 The artifact directory must be new. Without an input option the runner selects
 only `projects/corpus.json`.
-The full collection currently contains 175 cases in 27 manifests. The first
+The full collection currently contains 176 cases in 28 manifests. The first
 command checks real Node against every frozen expectation. The runner executes
 distinct Node, Bun and native binaries with separate workspaces, retaining their
 hashes, exact streams, statuses and expected file observations. With

@@ -45,6 +45,12 @@ Unset NODE_OPTIONS, NODE_PATH, BUN_OPTIONS, preload hooks, and FRANKEN_NODE_*
 overrides (other than the supported FRANKEN_NODE_BIN binary selector) before
 running.
 
+Use the optional `conditions` array in a case or project capture contract to
+select custom package exports/imports on every runtime. The runner passes each
+name as a separate `--conditions` option before guest arguments and preserves
+the names in the saved corpus. The `package-conditions.corpus.json` project
+exercises nested conditions through ESM imports and CommonJS require.
+
 Every case requires the selected references and native candidate to match the
 literal UTF-8 stdout/stderr, declared exit code, and file expectations. No
 whitespace, float, path, or timestamp normalization can hide a difference.

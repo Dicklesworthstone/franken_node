@@ -115,7 +115,7 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
     ids: set[str] = set()
     for case in cases:
         _keys(case, {"id", "category", "entry", "files", "expected"},
-              {"description", "args", "stdin"}, "case")
+              {"description", "args", "stdin", "conditions"}, "case")
         name = _text(case["id"], "case id", 80)
         if not ID.fullmatch(name) or name in ids:
             raise ValueError(f"invalid or duplicate case id: {name!r}")
@@ -145,6 +145,13 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
                     raise ValueError(f"{name}: file entry must name captured JavaScript")
             elif not any(path.startswith(entry + "/") for path in paths):
                 raise ValueError(f"{name}: entry must name a captured file or directory")
+        conditions = case.get("conditions", [])
+        if not isinstance(conditions, list) or len(conditions) > 62:
+            raise ValueError(f"{name}: conditions must be an array of at most 62 names")
+        for condition in conditions:
+            _text(condition, "condition", 128)
+            if not condition or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in condition):
+                raise ValueError(f"{name}: condition names must be nonempty and free of control characters")
         args = case.get("args", [])
         if not isinstance(args, list) or len(args) > 128:
             raise ValueError(f"{name}: args must be an array of at most 128 strings")
@@ -198,7 +205,7 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
     """Freeze selected on-disk UTF-8 inputs into a replayable ordinary project corpus."""
     contract = read_manifest(contract_path)
     _keys(contract, {"schema_version", "id", "category", "entry", "sources", "expected"},
-          {"args", "stdin", "description"}, "capture contract")
+          {"args", "stdin", "description", "conditions"}, "capture contract")
     if contract.pop("schema_version") != CAPTURE_SCHEMA:
         raise ValueError(f"capture schema_version must be {CAPTURE_SCHEMA}")
     sources = contract.pop("sources")
@@ -549,6 +556,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
             result["detail"] = f"candidate initialization changed fixture input: {name}"
             return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
+    command.extend(f"--conditions={name}" for name in case.get("conditions", []))
     if case.get("args"):
         command.extend(["--", *case["args"]])
     result["candidate"] = observe_project(case, command, candidate, limits, env)
@@ -556,6 +564,12 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     if reference_verdict == "PASS" and result["candidate"]["differences"]:
         result["verdict"] = "FAIL"
     return result
+
+
+def reference_command(executable: Path, case: dict[str, Any]) -> list[str]:
+    entry = "." if case["entry"] == "." else "./" + case["entry"]
+    conditions = [f"--conditions={name}" for name in case.get("conditions", [])]
+    return [str(executable), *conditions, entry, *case.get("args", [])]
 
 
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
@@ -568,7 +582,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     reference_verdict = "PASS"
     for role, executable in references.items():
         stage(case, directory / role / "project")
-        command = [str(executable), entry, *case.get("args", [])]
+        command = reference_command(executable, case)
         result[role] = observe_project(case, command, directory / role, limits)
         if result[role]["differences"]:
             reference_verdict = "REFERENCE_FAILED"
