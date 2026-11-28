@@ -43,7 +43,8 @@ use frankenengine_verifier_sdk::publisher_source::{
     verify_publisher_source_trust_input_with_graph_report,
 };
 use frankenengine_verifier_sdk::resolution::{
-    ResolutionReceiptError, verify_signed_resolution_receipt,
+    ResolutionReceiptError, validate_expected_resolution_hash, verify_signed_resolution_receipt,
+    verify_signed_resolution_receipt_with_expected_hash,
 };
 use frankenengine_verifier_sdk::{
     FN_LTV_HYBRID_SURVIVED_ALGO_DEATH, LongTermVerificationEvidence, LongTermWitnessTrustAnchor,
@@ -65,7 +66,7 @@ const COUNTERFACTUAL_PROMOTION_INPUT_SCHEMA: &str =
 const LTV_INPUT_SCHEMA: &str = "franken-verifier/ltv-evidence-input/v1";
 const LTV_WITNESS_ANCHOR_DOMAIN: &[u8] = b"franken-verifier/ltv-witness-anchor/v1:";
 const MAX_LTV_WITNESS_ANCHOR_BYTES: usize = 64 * 1024;
-const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
+const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
 
 #[derive(Debug)]
 struct PublisherTrustRequest {
@@ -87,6 +88,7 @@ struct Request {
     expected_publisher_identity: Option<PublisherSourceExpectedIdentity>,
     expected_native_identity: Option<NativeSessionExpectedIdentity>,
     expected_archive_root: Option<String>,
+    expected_resolution_hash: Option<String>,
     graph_report: Option<GraphReportRequest>,
     timeline_from: Option<std::num::NonZeroUsize>,
     session_policy: Option<SessionPolicyRequest>,
@@ -327,6 +329,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
     let (mut incident_anchor, mut expected_baseline) = (None, None);
     let (mut expected_native_nonce, mut expected_admission) = (None, None);
     let mut expected_archive_root = None;
+    let mut expected_resolution_hash = None;
     let mut fleet_policy_path = None;
     let mut session_policy_path = None;
     let mut graph_report_path = None;
@@ -352,6 +355,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
             "--expected-session-nonce" => &mut expected_native_nonce,
             "--expected-admission-sha256" => &mut expected_admission,
             "--expected-archive-root-sha256" => &mut expected_archive_root,
+            "--expected-resolution-hash" => &mut expected_resolution_hash,
             "--trusted-fleet-policy" => &mut fleet_policy_path,
             "--trusted-session-policy" => &mut session_policy_path,
             "--graph-report" => &mut graph_report_path,
@@ -394,6 +398,16 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         }
         text.parse::<std::num::NonZeroUsize>().map_err(|_| usage())
     }).transpose()?;
+    if let Some(expected_hash) = &expected_resolution_hash {
+        if format != "resolution-receipt" {
+            return Err(failure(
+                "EXPECTED_RESOLUTION_IDENTITY_INVALID",
+                "a resolution decision pin requires the resolution-receipt format",
+            ));
+        }
+        validate_expected_resolution_hash(expected_hash)
+            .map_err(|error| resolution_failure(&error))?;
+    }
     if graph_report_path.is_some()
         && !matches!(
             format.as_str(),
@@ -707,6 +721,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         expected_publisher_identity,
         expected_native_identity,
         expected_archive_root,
+        expected_resolution_hash,
         graph_report,
         timeline_from,
         session_policy,
@@ -748,6 +763,8 @@ fn incident_failure(error: &IncidentBundleError) -> Failure {
 
 fn resolution_failure(error: &ResolutionReceiptError) -> Failure {
     let code = match error {
+        ResolutionReceiptError::ExpectedIdentityInvalid => "EXPECTED_RESOLUTION_IDENTITY_INVALID",
+        ResolutionReceiptError::ExpectedIdentityMismatch => "EXPECTED_RESOLUTION_IDENTITY_MISMATCH",
         ResolutionReceiptError::Json(_) => "JSON_INVALID",
         ResolutionReceiptError::HashMismatch { .. } => "INTEGRITY_MISMATCH",
         ResolutionReceiptError::SignerKeyMismatch { .. } => "SIGNER_UNTRUSTED",
@@ -1174,8 +1191,15 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
             }))
         }
         "resolution-receipt" => {
-            let receipt = verify_signed_resolution_receipt(trusted_key, bytes)
-                .map_err(|error| resolution_failure(&error))?;
+            let receipt = match request.expected_resolution_hash.as_deref() {
+                Some(expected_hash) => verify_signed_resolution_receipt_with_expected_hash(
+                    trusted_key,
+                    bytes,
+                    expected_hash,
+                ),
+                None => verify_signed_resolution_receipt(trusted_key, bytes),
+            }
+            .map_err(|error| resolution_failure(&error))?;
             // A verified signed rejection is still a rejection of the package.
             // Authenticate the decision without treating it as run authority or
             // exporting candidate paths, source URLs, rationale or evidence refs.
@@ -1922,6 +1946,7 @@ mod tests {
             expected_publisher_identity: None,
             expected_native_identity: None,
             expected_archive_root: None,
+            expected_resolution_hash: None,
             graph_report: None,
             timeline_from: None,
             session_policy: None,
@@ -2582,6 +2607,38 @@ mod tests {
                 .code,
             "JSON_INVALID",
         );
+    }
+
+    #[test]
+    fn resolution_decision_pins_are_validated_before_candidate_input() {
+        let pin = format!("sha256:{}", "a".repeat(64));
+        let mut request = args("resolution-receipt", ANCHOR);
+        request.extend(["--expected-resolution-hash".into(), pin.clone()]);
+        assert_eq!(
+            arguments(&request).unwrap().expected_resolution_hash,
+            Some(pin.clone()),
+        );
+        for invalid in [
+            "".to_string(),
+            "a".repeat(64),
+            pin.to_uppercase(),
+            format!("{pin}\n"),
+        ] {
+            let mut request = args("resolution-receipt", ANCHOR);
+            request.extend(["--expected-resolution-hash".into(), invalid]);
+            assert_eq!(
+                run(&request, &mut &b"invalid JSON"[..]).unwrap_err().code,
+                "EXPECTED_RESOLUTION_IDENTITY_INVALID",
+            );
+        }
+        let mut wrong_format = args("incident-bundle", ANCHOR);
+        wrong_format.extend(["--expected-resolution-hash".into(), pin.clone()]);
+        assert_eq!(
+            arguments(&wrong_format).unwrap_err().code,
+            "EXPECTED_RESOLUTION_IDENTITY_INVALID",
+        );
+        request.extend(["--expected-resolution-hash".into(), pin]);
+        assert_eq!(arguments(&request).unwrap_err().code, "USAGE");
     }
 
     fn publisher_source_cli_fixture(with_authority: bool) -> (Vec<String>, Vec<u8>, Vec<u8>) {

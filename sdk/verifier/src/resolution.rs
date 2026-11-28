@@ -197,6 +197,8 @@ struct ResolutionReceiptPayload<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionReceiptError {
+    ExpectedIdentityInvalid,
+    ExpectedIdentityMismatch,
     Json(String),
     NonCanonicalEncoding,
     BoundExceeded { surface: &'static str, max: usize },
@@ -213,6 +215,12 @@ pub enum ResolutionReceiptError {
 impl fmt::Display for ResolutionReceiptError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ExpectedIdentityInvalid => formatter.write_str(
+                "expected resolution identity requires a canonical SHA-256 receipt commitment",
+            ),
+            Self::ExpectedIdentityMismatch => formatter.write_str(
+                "authenticated resolution receipt does not match the expected decision",
+            ),
             Self::Json(source) => write!(formatter, "resolution receipt JSON error: {source}"),
             Self::NonCanonicalEncoding => {
                 write!(formatter, "resolution receipt bytes are not canonical")
@@ -272,6 +280,36 @@ impl fmt::Display for ResolutionReceiptError {
 impl std::error::Error for ResolutionReceiptError {}
 
 pub type ResolutionReceiptResult<T> = Result<T, ResolutionReceiptError>;
+
+/// Validate an independently retained resolution decision commitment.
+///
+/// This is the receipt's domain-separated `canonical_hash`, including its
+/// `sha256:` prefix, not a plain hash of the transport or module graph.
+pub fn validate_expected_resolution_hash(expected_hash: &str) -> ResolutionReceiptResult<()> {
+    validate_sha256_hash("expected_resolution_hash", expected_hash)
+        .map_err(|_| ResolutionReceiptError::ExpectedIdentityInvalid)
+}
+
+/// Authenticate the particular resolution decision selected by the caller.
+///
+/// One authority can sign many valid receipts, including different package
+/// versions, graphs, profiles and admission decisions. Retain `expected_hash`
+/// independently when approving the decision; deriving it from the candidate
+/// would not prevent substitution. Its canonical commitment binds all signed
+/// receipt fields. A match authenticates that decision, without establishing
+/// current revocation freshness, installed source bytes or execution authority.
+pub fn verify_signed_resolution_receipt_with_expected_hash(
+    verifying_key: &VerifyingKey,
+    bytes: &[u8],
+    expected_hash: &str,
+) -> ResolutionReceiptResult<VerifiedResolutionReceipt> {
+    validate_expected_resolution_hash(expected_hash)?;
+    let verified = verify_signed_resolution_receipt(verifying_key, bytes)?;
+    if !constant_time_eq(&verified.canonical_hash, expected_hash) {
+        return Err(ResolutionReceiptError::ExpectedIdentityMismatch);
+    }
+    Ok(verified)
+}
 
 pub fn verify_signed_resolution_receipt(
     verifying_key: &VerifyingKey,
@@ -705,6 +743,96 @@ mod tests {
 
         assert_eq!(verified.crypto_suite, RESOLUTION_RECEIPT_CRYPTO_SUITE);
         assert_eq!(verified.module_graph_hash, signed.receipt.module_graph_hash);
+    }
+
+    #[test]
+    fn expected_resolution_hash_rejects_other_valid_decisions_from_same_signer() {
+        let (signing_key, approved) = signed_receipt();
+        let approved_bytes = canonical_json_bytes(&approved).unwrap();
+        let expected_hash = &approved.receipt.canonical_hash;
+        let verified = verify_signed_resolution_receipt_with_expected_hash(
+            &signing_key.verifying_key(),
+            &approved_bytes,
+            expected_hash,
+        )
+        .unwrap();
+        assert_eq!(verified.package_name, "demo-package");
+        assert_eq!(verified.selected_version.as_deref(), Some("1.2.3"));
+
+        // Each candidate is independently rehashed and signed by the same
+        // trusted authority. Signature checking alone must accept it; pinning
+        // the approved decision must reject every changed signed dimension.
+        for changed_field in 0..8 {
+            let mut substitute = approved.clone();
+            match changed_field {
+                0 => substitute.receipt.module_graph_hash = sha256_ref("another graph"),
+                1 => substitute.receipt.package_name = "another-package".into(),
+                2 => substitute.receipt.requested_range = "*".into(),
+                3 => substitute.receipt.policy_profile = AdmissionProfile::LegacyRisky,
+                4 => substitute.receipt.selected_version = Some(candidate("1.9.0")),
+                5 => {
+                    substitute.receipt.decision = AdmissionDecision::Reject;
+                    substitute.receipt.selected_version = None;
+                }
+                6 => substitute.receipt.issued_at_millis += 1,
+                7 => substitute.receipt.capability_budget_mode = CapabilityBudgetMode::Enforced,
+                _ => unreachable!(),
+            }
+            substitute.receipt.canonical_hash =
+                recompute_receipt_hash(&substitute.receipt).unwrap();
+            substitute.signature = hex::encode(
+                signing_key
+                    .sign(&signature_payload(&substitute.receipt).unwrap())
+                    .to_bytes(),
+            );
+            let bytes = canonical_json_bytes(&substitute).unwrap();
+            verify_signed_resolution_receipt(&signing_key.verifying_key(), &bytes).unwrap();
+            assert_eq!(
+                verify_signed_resolution_receipt_with_expected_hash(
+                    &signing_key.verifying_key(),
+                    &bytes,
+                    expected_hash,
+                )
+                .unwrap_err(),
+                ResolutionReceiptError::ExpectedIdentityMismatch,
+                "changed field {changed_field}",
+            );
+        }
+    }
+
+    #[test]
+    fn expected_resolution_hash_validates_before_evidence_and_never_replaces_authentication() {
+        let (signing_key, mut signed) = signed_receipt();
+        for invalid in [
+            String::new(),
+            "a".repeat(64),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}\n", "a".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+        ] {
+            assert_eq!(
+                verify_signed_resolution_receipt_with_expected_hash(
+                    &signing_key.verifying_key(),
+                    b"not JSON",
+                    &invalid,
+                )
+                .unwrap_err(),
+                ResolutionReceiptError::ExpectedIdentityInvalid,
+            );
+        }
+
+        let expected_hash = signed.receipt.canonical_hash.clone();
+        signed.signature = "00".repeat(64);
+        let bytes = canonical_json_bytes(&signed).unwrap();
+        assert_eq!(
+            verify_signed_resolution_receipt_with_expected_hash(
+                &signing_key.verifying_key(),
+                &bytes,
+                &expected_hash,
+            )
+            .unwrap_err(),
+            ResolutionReceiptError::SignatureInvalid,
+        );
     }
 
     #[test]
