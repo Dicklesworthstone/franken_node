@@ -2194,6 +2194,11 @@ pub struct VerifyLockstepArgs {
     #[arg(long, default_value = "bun,franken-node")]
     pub runtimes: String,
 
+    /// Activate an additional package exports/imports condition on every
+    /// runtime. Repeat to select multiple conditions, as with run --conditions.
+    #[arg(long = "conditions", short = 'C')]
+    pub module_conditions: Vec<String>,
+
     /// Emit divergence fixtures for failing comparisons.
     #[arg(long)]
     pub emit_fixtures: bool,
@@ -5516,6 +5521,7 @@ mod parser_contract_extra_tests {
         };
 
         assert_eq!(args.runtimes, "bun,franken-node");
+        assert!(args.module_conditions.is_empty());
     }
 
     #[test]
@@ -5527,6 +5533,9 @@ mod parser_contract_extra_tests {
             ".",
             "--runtimes",
             "node,bun,franken-node",
+            "-C",
+            "development",
+            "--conditions=react-server",
         ])
         .expect("verify lockstep should accept an explicit real Node triad");
 
@@ -5535,6 +5544,7 @@ mod parser_contract_extra_tests {
         };
 
         assert_eq!(args.runtimes, "node,bun,franken-node");
+        assert_eq!(args.module_conditions, ["development", "react-server"]);
     }
 
     #[test]

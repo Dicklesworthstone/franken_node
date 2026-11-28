@@ -112,6 +112,7 @@ impl Drop for DivergenceFixturePersistLockGuard {
 
 pub struct LockstepHarness {
     runtimes: Vec<String>,
+    module_conditions: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -145,7 +146,13 @@ impl LockstepHarness {
     pub fn new(runtimes: Vec<String>) -> Self {
         Self {
             runtimes: Self::normalize_runtimes(runtimes),
+            module_conditions: Vec::new(),
         }
+    }
+
+    pub fn with_module_conditions(mut self, conditions: Vec<String>) -> Self {
+        self.module_conditions = conditions;
+        self
     }
 
     fn normalize_runtimes(runtimes: Vec<String>) -> Vec<String> {
@@ -462,6 +469,15 @@ impl LockstepHarness {
     /// and feeds the results to the Oracle.
     pub fn verify_lockstep(&self, app_path: &Path, emit_fixtures: bool) -> Result<()> {
         self.validate_runtimes()?;
+        crate::config::validate_module_condition_names(&self.module_conditions)?;
+        if !self.module_conditions.is_empty() {
+            for runtime in &self.runtimes {
+                anyhow::ensure!(
+                    Self::runtime_uses_js_entrypoints(runtime) || Self::is_franken_runtime(runtime),
+                    "lockstep cannot apply package conditions to custom runtime {runtime:?}"
+                );
+            }
+        }
         let input_scope = Self::capture_input_scope(app_path)?;
         if let Some(corpus_entries) = Self::resolve_lockstep_corpus_entries(app_path)? {
             for entry in corpus_entries {
@@ -621,8 +637,10 @@ impl LockstepHarness {
         for rt in self.runtimes.clone() {
             let app_path_buf = app_path.to_path_buf();
             let scopes = [original_scope.clone(), input_scope.clone()];
+            let conditions = self.module_conditions.clone();
             let handle = thread::spawn(move || -> Result<(String, RuntimeLegOutput)> {
-                let output = Self::execute_runtime_admitted(&rt, &app_path_buf, &scopes)?;
+                let output =
+                    Self::execute_runtime_admitted(&rt, &app_path_buf, &scopes, &conditions)?;
                 Ok((rt, output))
             });
             push_bounded(&mut handles, handle, MAX_THREAD_HANDLES);
@@ -690,11 +708,27 @@ impl LockstepHarness {
         // Generate and print the report
         let report = oracle.generate_report(0);
         if emit_fixtures && !report.divergences.is_empty() {
-            for path in Self::emit_divergence_fixtures(app_path, &report, &syscall_audits)? {
+            for path in Self::emit_divergence_fixtures(
+                app_path,
+                &report,
+                &syscall_audits,
+                &self.module_conditions,
+            )? {
                 eprintln!("lockstep divergence fixture written: {}", path.display());
             }
         }
-        let canonical_json = serde_json::to_string_pretty(&report)?;
+        #[derive(serde::Serialize)]
+        struct LockstepReport<'a> {
+            #[serde(flatten)]
+            report: &'a DivergenceReport,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            module_conditions: Option<&'a [String]>,
+        }
+        let canonical_json = serde_json::to_string_pretty(&LockstepReport {
+            report: &report,
+            module_conditions: (!self.module_conditions.is_empty())
+                .then_some(&self.module_conditions),
+        })?;
         println!("{}", canonical_json);
 
         Self::ensure_report_passes(&report)
@@ -722,6 +756,7 @@ impl LockstepHarness {
         app_path: &Path,
         report: &DivergenceReport,
         syscall_audits: &BTreeMap<String, Vec<u8>>,
+        module_conditions: &[String],
     ) -> Result<Vec<PathBuf>> {
         let output_dir = Self::fixture_output_dir(app_path);
         std::fs::create_dir_all(&output_dir).with_context(|| {
@@ -749,8 +784,13 @@ impl LockstepHarness {
                 "{}_min.json",
                 Self::sanitize_fixture_token(&divergence.divergence_id)
             ));
-            let fixture =
-                Self::divergence_fixture_value(app_path, report, divergence, syscall_audits);
+            let fixture = Self::divergence_fixture_value(
+                app_path,
+                report,
+                divergence,
+                syscall_audits,
+                module_conditions,
+            );
             let payload = serde_json::to_string_pretty(&fixture)
                 .context("failed serializing generated lockstep divergence fixture")?;
             Self::write_divergence_fixture_atomic(&path, &format!("{payload}\n"))?;
@@ -896,6 +936,7 @@ impl LockstepHarness {
         report: &DivergenceReport,
         divergence: &SemanticDivergence,
         syscall_audits: &BTreeMap<String, Vec<u8>>,
+        module_conditions: &[String],
     ) -> serde_json::Value {
         let runtime_outputs = divergence
             .runtime_outputs
@@ -927,6 +968,13 @@ impl LockstepHarness {
             })
             .collect::<serde_json::Map<String, serde_json::Value>>();
 
+        let args: Vec<_> = std::iter::once(app_path.to_string_lossy().replace('\\', "/"))
+            .chain(
+                module_conditions
+                    .iter()
+                    .map(|name| format!("--conditions={name}")),
+            )
+            .collect();
         serde_json::json!({
             "id": format!(
                 "fixture:lockstep:oracle:{}",
@@ -940,7 +988,7 @@ impl LockstepHarness {
                 app_path.to_string_lossy().replace('\\', "/")
             ),
             "input": {
-                "args": [app_path.to_string_lossy().replace('\\', "/")],
+                "args": args,
                 "env": {
                     "boundary_scope": divergence.boundary_scope.label(),
                     "runtimes": report.runtimes.keys().cloned().collect::<Vec<_>>(),
@@ -992,16 +1040,63 @@ impl LockstepHarness {
         }
     }
 
+    fn append_runtime_args(
+        cmd: &mut Command,
+        runtime: &str,
+        bin_path: &str,
+        runtime_target: &Path,
+        module_conditions: &[String],
+    ) -> Result<()> {
+        let condition_args = module_conditions
+            .iter()
+            .map(|name| format!("--conditions={name}"));
+        if Self::is_franken_runtime(runtime) {
+            cmd.arg("run").arg(runtime_target);
+            // bd-zi9hj: when the franken leg is this very binary (the
+            // default — no external engine CLI ships), run output-pure:
+            // only the guest program's console output and exit code, so the
+            // cross-runtime comparison sees guest behavior rather than
+            // appended runtime metadata (receipt summary / host-effect
+            // ledger lines). `--runtime franken-engine` forces the native
+            // in-process engine (never node/bun fallback, which would make
+            // the "franken" leg a second reference leg), and `--engine-bin`
+            // pointed at ourselves satisfies the dispatcher's availability
+            // gate — the in-process engine is this binary. An operator-
+            // configured external engine binary keeps the legacy
+            // `run <app>` interface, which is all we can assume about it.
+            let leg_is_self = crate::resolve_product_cli_executable()
+                .map(|exe| exe.display().to_string() == bin_path)
+                .unwrap_or(false);
+            anyhow::ensure!(
+                leg_is_self || module_conditions.is_empty(),
+                "package conditions require the product CLI for the FrankenNode lockstep leg"
+            );
+            if leg_is_self {
+                cmd.arg("--console-only")
+                    .arg("--runtime")
+                    .arg("franken-engine")
+                    .arg("--engine-bin")
+                    .arg(bin_path)
+                    .args(condition_args);
+            }
+        } else {
+            // After the entrypoint Node and Bun pass the rest of argv to the guest.
+            cmd.args(condition_args).arg(runtime_target);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn execute_runtime(runtime: &str, app_path: &Path) -> Result<RuntimeLegOutput> {
         let input_scope = Self::capture_input_scope(app_path)?;
-        Self::execute_runtime_admitted(runtime, app_path, &[input_scope])
+        Self::execute_runtime_admitted(runtime, app_path, &[input_scope], &[])
     }
 
     fn execute_runtime_admitted(
         runtime: &str,
         app_path: &Path,
         scopes: &[crate::runtime::safe_mode::AdmittedSafeModeProject],
+        module_conditions: &[String],
     ) -> Result<RuntimeLegOutput> {
         anyhow::ensure!(
             !scopes.is_empty(),
@@ -1049,33 +1144,13 @@ impl LockstepHarness {
             .arg(strace_output_file.path())
             .arg(&bin_path);
 
-        if Self::is_franken_runtime(runtime) {
-            cmd.arg("run").arg(&runtime_target);
-            // bd-zi9hj: when the franken leg is this very binary (the
-            // default — no external engine CLI ships), run output-pure:
-            // only the guest program's console output and exit code, so the
-            // cross-runtime comparison sees guest behavior rather than
-            // appended runtime metadata (receipt summary / host-effect
-            // ledger lines). `--runtime franken-engine` forces the native
-            // in-process engine (never node/bun fallback, which would make
-            // the "franken" leg a second reference leg), and `--engine-bin`
-            // pointed at ourselves satisfies the dispatcher's availability
-            // gate — the in-process engine is this binary. An operator-
-            // configured external engine binary keeps the legacy
-            // `run <app>` interface, which is all we can assume about it.
-            let leg_is_self = crate::resolve_product_cli_executable()
-                .map(|exe| exe.display().to_string() == bin_path)
-                .unwrap_or(false);
-            if leg_is_self {
-                cmd.arg("--console-only")
-                    .arg("--runtime")
-                    .arg("franken-engine")
-                    .arg("--engine-bin")
-                    .arg(&bin_path);
-            }
-        } else {
-            cmd.arg(&runtime_target);
-        }
+        Self::append_runtime_args(
+            &mut cmd,
+            runtime,
+            &bin_path,
+            &runtime_target,
+            module_conditions,
+        )?;
         // Both the caller's project and the resolved per-runtime entrypoint
         // remain authoritative. Temporary files and reference runtimes do not
         // exempt guest execution from persisted operator containment.
@@ -2114,9 +2189,10 @@ mod tests {
             Vec::new(),
         );
         std::fs::write(&state, serde_json::to_vec(&controller).unwrap()).unwrap();
-        let error = LockstepHarness::execute_runtime_admitted("/missing/runtime", &alias, &[scope])
-            .err()
-            .expect("the retained original scope must refuse");
+        let error =
+            LockstepHarness::execute_runtime_admitted("/missing/runtime", &alias, &[scope], &[])
+                .err()
+                .expect("the retained original scope must refuse");
         assert!(
             error
                 .to_string()
@@ -2191,6 +2267,93 @@ mod tests {
             LockstepHarness::resolve_runtime_binary("franken-engine"),
             canonical
         );
+    }
+
+    #[test]
+    fn lockstep_conditions_select_real_package_branches_without_changing_guest_argv() {
+        let project = tempfile::tempdir().unwrap();
+        let entry = project.path().join("app.mjs");
+        std::fs::write(
+            project.path().join("package.json"),
+            r##"{"imports":{"#branch":{"development":{"worker":"./worker.mjs","default":"./dev.mjs"},"default":"./default.mjs"}}}"##,
+        ).unwrap();
+        for name in ["worker", "dev", "default"] {
+            std::fs::write(
+                project.path().join(format!("{name}.mjs")),
+                format!("export default '{name}';"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            &entry,
+            "import branch from '#branch'; console.log(branch, process.argv.slice(2).length);",
+        )
+        .unwrap();
+        for runtime in ["node", "bun"] {
+            for (conditions, expected) in [
+                (vec![], "default 0\n"),
+                (vec!["development".into()], "dev 0\n"),
+                (vec!["development".into(), "worker".into()], "worker 0\n"),
+            ] {
+                let mut cmd = Command::new(runtime);
+                LockstepHarness::append_runtime_args(
+                    &mut cmd,
+                    runtime,
+                    runtime,
+                    &entry,
+                    &conditions,
+                )
+                .unwrap();
+                let args: Vec<_> = cmd.get_args().collect();
+                assert_eq!(args.last().copied(), Some(entry.as_os_str()));
+                assert_eq!(args.len(), conditions.len() + 1);
+                let output = match cmd.output() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    result => result.unwrap(),
+                };
+                assert!(
+                    output.status.success(),
+                    "{runtime}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    output.stdout,
+                    expected.as_bytes(),
+                    "{runtime} {conditions:?}"
+                );
+            }
+        }
+        let product = crate::resolve_product_cli_executable().unwrap();
+        let mut native = Command::new(&product);
+        LockstepHarness::append_runtime_args(
+            &mut native,
+            "franken-node",
+            product.to_str().unwrap(),
+            &entry,
+            &["development".into()],
+        )
+        .unwrap();
+        let args: Vec<_> = native.get_args().collect();
+        assert_eq!(args[0], "run");
+        assert_eq!(args[1], entry.as_os_str());
+        assert_eq!(
+            args.last().copied(),
+            Some(std::ffi::OsStr::new("--conditions=development"))
+        );
+    }
+
+    #[test]
+    fn lockstep_conditions_validate_before_project_or_runtime_access() {
+        for (runtime, conditions, message) in [
+            ("bun", vec![String::new()], "runtime.module_conditions"),
+            ("custom", vec!["development".into()], "custom runtime"),
+        ] {
+            let err = LockstepHarness::new(vec!["node".into(), runtime.into()])
+                .with_module_conditions(conditions)
+                .verify_lockstep(Path::new("missing-lockstep-input"), false)
+                .unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
     }
 
     #[test]
@@ -3137,9 +3300,13 @@ mod tests {
             blocking_divergence_ids: vec!["div-1".to_string()],
         });
 
-        let written =
-            LockstepHarness::emit_divergence_fixtures(&app_path, &report, &BTreeMap::new())
-                .expect("fixture emission should succeed");
+        let written = LockstepHarness::emit_divergence_fixtures(
+            &app_path,
+            &report,
+            &BTreeMap::new(),
+            &["react-server".into()],
+        )
+        .expect("fixture emission should succeed");
         assert_eq!(written.len(), 1);
         assert!(written[0].ends_with("fixtures/lockstep/div-1_min.json"));
 
@@ -3148,6 +3315,7 @@ mod tests {
                 .expect("valid fixture json");
         assert_eq!(fixture["id"], "fixture:lockstep:oracle:div-1");
         assert_eq!(fixture["band"], "high-value");
+        assert_eq!(fixture["input"]["args"][1], "--conditions=react-server");
         assert_eq!(
             fixture["expected_output"]["oracle_verdict"],
             serde_json::Value::String("block_release".to_string())
@@ -3171,7 +3339,7 @@ mod tests {
             let app_path = app_path.clone();
             let report = Arc::clone(&report);
             handles.push(thread::spawn(move || {
-                LockstepHarness::emit_divergence_fixtures(&app_path, &report, &BTreeMap::new())
+                LockstepHarness::emit_divergence_fixtures(&app_path, &report, &BTreeMap::new(), &[])
             }));
         }
 
@@ -3215,8 +3383,9 @@ mod tests {
             .expect("open competing lock file");
         lock_file.try_lock().expect("hold competing writer lock");
 
-        let err = LockstepHarness::emit_divergence_fixtures(&app_path, &report, &BTreeMap::new())
-            .expect_err("held flock must prevent fixture emission");
+        let err =
+            LockstepHarness::emit_divergence_fixtures(&app_path, &report, &BTreeMap::new(), &[])
+                .expect_err("held flock must prevent fixture emission");
         let message = format!("{err:#}");
         assert!(message.contains("timed out locking lockstep divergence fixture lock"));
         assert!(

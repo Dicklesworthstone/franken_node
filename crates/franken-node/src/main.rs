@@ -51769,7 +51769,8 @@ fn main() -> Result<()> {
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .collect();
-                let harness = runtime::lockstep_harness::LockstepHarness::new(runtimes);
+                let harness = runtime::lockstep_harness::LockstepHarness::new(runtimes)
+                    .with_module_conditions(args.module_conditions);
                 // The oracle report is always JSON on stdout. `--json` means
                 // "do not mix a human progress banner into stderr" so agent
                 // wrappers get a machine-only stream.
