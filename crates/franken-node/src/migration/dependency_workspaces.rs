@@ -763,14 +763,14 @@ mod tests {
 
         let core = json!({"name":"core","version":"1.0.0"});
         let ui = json!({"name":"ui","version":"1.0.0","dependencies":{"core":"^1"}});
-        for selectors in [
-            json!(["{apps,packages}/{core,ui,missing}", "packages/{core,core}"]),
-            json!(["packages/cor?", "apps/[uv]i", "!packages/[!c]*"]),
-            json!([
-                "{apps,packages}/[cu]*",
-                "!{apps,packages}/*[!ei]",
-                "packages/co??"
-            ]),
+        for (selectors, npm_selects_invalid_manifest) in [
+            (json!(["{apps,packages}/{core,ui,missing}", "packages/{core,core}"]), false),
+            (json!(["packages/cor?", "apps/[uv]i", "!packages/[!c]*"]), false),
+            (json!(["{apps,packages}/[cu]*", "!{apps,packages}/*[!ei]", "packages/co?e"]), false),
+            // npm's workspace mapper matches the exclusion against the *spelling*
+            // of a later selector. The final '?' cancels it, restoring the
+            // earlier positive match for packages/unselected. Bun keeps it excluded.
+            (json!(["{apps,packages}/[cu]*", "!{apps,packages}/*[!ei]", "packages/co??"]), true),
         ] {
             for bun in [false, true] {
                 let root_manifest = json!({"name":"root", "workspaces":selectors,
@@ -814,6 +814,14 @@ mod tests {
                 symlink("../packages/core", root.path().join("node_modules/core")).unwrap();
                 symlink("../apps/ui", root.path().join("node_modules/ui")).unwrap();
 
+                if !bun && npm_selects_invalid_manifest {
+                    let failure = inspect_for_execution(root.path(), deadline()).unwrap_err();
+                    assert!(
+                        failure.to_string().contains("invalid dependency JSON in packages/unselected/package.json"),
+                        "{failure:#}"
+                    );
+                    continue;
+                }
                 let report = inspect_for_execution(root.path(), deadline()).unwrap();
                 assert!(
                     report.installation_checked && !report.requires_review(),
