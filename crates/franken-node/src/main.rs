@@ -11629,7 +11629,9 @@ fn read_bounded_project_manifest(path: &Path) -> Option<serde_json::Value> {
     if bytes.len() as u64 > MAX_ARCHETYPE_MANIFEST_BYTES {
         return None;
     }
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+        .ok()
+        .filter(serde_json::Value::is_object)
 }
 
 fn manifest_has_dependency(manifest: &serde_json::Value, dep_name: &str) -> Option<&'static str> {
@@ -11654,64 +11656,213 @@ fn manifest_has_workspaces(manifest: &serde_json::Value) -> bool {
     }
 }
 
-fn manifest_bin_entrypoint(manifest: &serde_json::Value) -> Option<String> {
+fn manifest_bin_command(manifest: &serde_json::Value) -> Option<&str> {
     match manifest.get("bin") {
-        Some(serde_json::Value::String(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty() && !trimmed.contains(['\0', '\n', '\r']))
-                .then(|| trimmed.to_string())
-        }
-        Some(serde_json::Value::Object(map)) => {
-            let mut entries: Vec<(&String, &str)> = map
-                .iter()
-                .filter_map(|(k, v)| {
-                    let s = v.as_str()?.trim();
-                    (!s.is_empty() && !s.contains(['\0', '\n', '\r'])).then_some((k, s))
-                })
-                .collect();
-            entries.sort_by_key(|(a, _)| *a);
-            entries.first().map(|(_, path)| (*path).to_string())
-        }
+        Some(serde_json::Value::String(path)) if !path.is_empty() => manifest
+            .get("name")?
+            .as_str()?
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty()),
+        Some(serde_json::Value::Object(map)) if map.len() == 1 => map
+            .iter()
+            .next()
+            .filter(|(_, path)| path.as_str().is_some_and(|path| !path.is_empty()))
+            .map(|(name, _)| name.as_str()),
         _ => None,
     }
 }
 
-fn detect_project_entrypoint(root: &Path, manifest: Option<&serde_json::Value>) -> Option<String> {
-    if let Some(pkg) = manifest {
-        if let Some(main_field) = pkg.get("main").and_then(serde_json::Value::as_str) {
-            let trimmed = main_field.trim();
-            if !trimmed.is_empty() && !trimmed.contains(['\0', '\n', '\r']) {
-                return Some(trimmed.to_string());
+struct DetectedProjectEntrypoint {
+    source: String,
+    target: String,
+    package_bin: Option<String>,
+}
+
+/// Use the CLI's portable separator without interpreting literal Unix
+/// backslashes as separators. Absolute paths and traversal are not content
+/// arguments; a recommendation is relative to the directory invoking init.
+fn onboarding_relative_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => {
+                let name = name.to_str()?;
+                if name.contains('\\') || name.chars().any(char::is_control) {
+                    return None;
+                }
+                parts.push(name);
             }
-        }
-        if let Some(bin_entry) = manifest_bin_entrypoint(pkg) {
-            return Some(bin_entry);
+            _ => return None,
         }
     }
-    for candidate in ["index.js", "index.mjs", "src/index.js", "server.js"] {
-        if is_regular_non_symlink(&root.join(candidate)) {
-            return Some(candidate.to_string());
+    Some(if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    })
+}
+
+/// Discovery is advisory, but a suggested command must select a real contained
+/// source through the same resolver as `run`. It does not certify execution or
+/// grant any authority. Keep directory/main and named-bin selection intact so
+/// the later run revalidates the package manifest instead of bypassing it.
+fn resolve_project_entrypoint(
+    root: &Path,
+    target: &str,
+    package_bin: Option<&str>,
+) -> Option<DetectedProjectEntrypoint> {
+    let root = root.canonicalize().ok()?;
+    let paths =
+        RunProjectPaths::resolve_for_run(Path::new(target), &root, None, None, package_bin).ok()?;
+    let relative = paths.entrypoint().strip_prefix(&root).ok()?;
+    let source = onboarding_relative_path(relative)?;
+    if relative.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+                if matches!(name.to_str(), Some(".git" | ".beads")))
+    }) || [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|extension| source.ends_with(extension))
+        || !matches!(
+            relative
+                .extension()
+                .and_then(|extension| extension.to_str()),
+            None | Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts")
+        )
+    {
+        return None;
+    }
+    Some(DetectedProjectEntrypoint {
+        source,
+        target: target.to_owned(),
+        package_bin: package_bin.map(str::to_owned),
+    })
+}
+
+fn detect_project_entrypoint(
+    root: &Path,
+    manifest: Option<&serde_json::Value>,
+) -> Option<DetectedProjectEntrypoint> {
+    if let Some(pkg) = manifest {
+        if pkg.get("main").is_some() {
+            return resolve_project_entrypoint(root, ".", None);
+        }
+        if pkg.get("bin").is_some() {
+            // Several executable commands are an operator choice, not a
+            // lexicographic ordering. Do not substitute a heuristic main.
+            return resolve_project_entrypoint(root, ".", Some(manifest_bin_command(pkg)?));
+        }
+    }
+    for candidate in [
+        "index.js",
+        "index.mjs",
+        "index.cjs",
+        "index.ts",
+        "index.mts",
+        "index.cts",
+        "src/index.js",
+        "src/index.mjs",
+        "src/index.cjs",
+        "src/index.ts",
+        "src/index.mts",
+        "src/index.cts",
+        "server.js",
+        "server.mjs",
+        "server.cjs",
+        "server.ts",
+        "server.mts",
+        "server.cts",
+    ] {
+        match std::fs::symlink_metadata(root.join(candidate)) {
+            Ok(metadata) if metadata.is_file() || metadata.is_symlink() => {
+                return resolve_project_entrypoint(root, candidate, None);
+            }
+            // An existing unsafe candidate must not silently select a
+            // different program. Resolution also rejects escaping symlinks.
+            Ok(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
     }
     None
 }
 
+fn onboarding_shell_word(word: &str) -> String {
+    // The documented Windows shell is PowerShell. Its single quotes escape
+    // by doubling; POSIX shells require closing and reopening the literal.
+    let punctuation: &[u8] = if cfg!(windows) {
+        b"_+=:./-"
+    } else {
+        b"@%_+=:,./-"
+    };
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+    {
+        word.to_owned()
+    } else if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
+    } else {
+        format!("'{}'", word.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn recommended_project_run_command(
+    root: &Path,
+    entry: &DetectedProjectEntrypoint,
+    profile: &str,
+) -> Option<String> {
+    let target = onboarding_relative_path(&root.join(&entry.target))?;
+    // Embedded double quotes require a Windows native-argument contract beyond
+    // this renderer. Never print an unverified bin spelling.
+    if cfg!(windows)
+        && entry
+            .package_bin
+            .as_ref()
+            .is_some_and(|name| name.contains('"'))
+    {
+        return None;
+    }
+    let target = if target.starts_with('-') {
+        format!("./{target}")
+    } else {
+        target
+    };
+    let mut command = format!(
+        "franken-node run {} --policy {}",
+        onboarding_shell_word(&target),
+        onboarding_shell_word(profile)
+    );
+    if let Some(name) = &entry.package_bin {
+        command.push_str(&format!(" --package-bin={}", onboarding_shell_word(name)));
+    }
+    Some(command)
+}
+
 fn detect_project_archetype(root: &Path, profile: &str) -> DetectedProjectArchetype {
     let package_json_path = root.join("package.json");
-    let has_package_json = is_regular_non_symlink(&package_json_path);
+    let package_metadata = std::fs::symlink_metadata(&package_json_path);
+    let has_package_json = package_metadata
+        .as_ref()
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.is_symlink());
+    let has_package_input = !matches!(&package_metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     let manifest = if has_package_json {
         read_bounded_project_manifest(&package_json_path)
     } else {
         None
     };
-    let detected_entrypoint = detect_project_entrypoint(root, manifest.as_ref());
-    let recommended_run_command = if let Some(entry) = &detected_entrypoint {
-        Some(format!("franken-node run {entry} --policy {profile}"))
-    } else if has_package_json {
-        Some(format!("franken-node run . --policy {profile}"))
-    } else {
+    let entry = if has_package_input && manifest.is_none() {
         None
+    } else {
+        detect_project_entrypoint(root, manifest.as_ref())
     };
+    let recommended_run_command = entry
+        .as_ref()
+        .and_then(|entry| recommended_project_run_command(root, entry, profile));
+    let detected_entrypoint = entry.map(|entry| entry.source);
 
     let mut monorepo_signals = Vec::new();
     for marker in ["turbo.json", "nx.json", "pnpm-workspace.yaml"] {
@@ -11805,7 +11956,11 @@ fn detect_project_archetype(root: &Path, profile: &str) -> DetectedProjectArchet
             };
         }
 
-        if manifest_bin_entrypoint(pkg).is_some() {
+        if pkg.get("bin").is_some_and(|bin| match bin {
+            serde_json::Value::String(path) => !path.is_empty(),
+            serde_json::Value::Object(commands) => !commands.is_empty(),
+            _ => false,
+        }) {
             return DetectedProjectArchetype {
                 archetype_id: "A-3",
                 slug: "cli_tool",
@@ -21575,6 +21730,224 @@ fn render_evidence_readiness_report_human(report: &EvidenceReadinessReport) -> S
 #[cfg(test)]
 mod init_tests {
     use super::*;
+
+    fn seed_onboarding_project(root: &Path, manifest: &serde_json::Value, files: &[&str]) {
+        std::fs::write(root.join("package.json"), manifest.to_string()).unwrap();
+        for name in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "console.log('ready');\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn onboarding_discovers_supported_commonjs_and_typescript_entries() {
+        for name in [
+            "index.cjs",
+            "index.ts",
+            "index.mts",
+            "index.cts",
+            "src/index.cjs",
+            "src/index.ts",
+            "src/index.mts",
+            "src/index.cts",
+            "server.ts",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let manifest = serde_json::json!({"name": "typed-project"});
+            seed_onboarding_project(root.path(), &manifest, &[name]);
+            let entry = detect_project_entrypoint(root.path(), Some(&manifest)).unwrap();
+            assert_eq!(entry.source, name);
+            assert_eq!(entry.target, name);
+            assert!(entry.package_bin.is_none());
+        }
+    }
+
+    #[test]
+    fn onboarding_main_uses_runtime_resolution_and_preserves_filename_whitespace() {
+        for (main, files, expected) in [
+            (
+                "lib/start",
+                vec!["lib/start.js", "index.js"],
+                "lib/start.js",
+            ),
+            (
+                " lib/entry .cts",
+                vec![" lib/entry .cts"],
+                " lib/entry .cts",
+            ),
+            ("missing", vec!["index.js", "server.js"], "index.js"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let manifest = serde_json::json!({"main": main});
+            seed_onboarding_project(root.path(), &manifest, &files);
+            let entry = detect_project_entrypoint(root.path(), Some(&manifest)).unwrap();
+            assert_eq!(entry.source, expected);
+            assert_eq!(entry.target, ".", "retain directory/main resolution");
+            assert!(entry.package_bin.is_none());
+        }
+    }
+
+    #[test]
+    fn onboarding_preserves_unambiguous_named_bins_without_inventing_a_choice() {
+        for (manifest, expected_name) in [
+            (
+                serde_json::json!({"name":"@scope/cli", "bin":" bin/tool .cts"}),
+                "cli",
+            ),
+            (
+                serde_json::json!({"bin":{"--command's name":" bin/tool .cts"}}),
+                "--command's name",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            seed_onboarding_project(root.path(), &manifest, &[" bin/tool .cts"]);
+            let entry = detect_project_entrypoint(root.path(), Some(&manifest)).unwrap();
+            assert_eq!(entry.source, " bin/tool .cts");
+            assert_eq!(entry.target, ".");
+            assert_eq!(entry.package_bin.as_deref(), Some(expected_name));
+        }
+        for manifest in [
+            serde_json::json!({"bin":{"a":"bin/cli.js", "b":"bin/cli.js"}}),
+            serde_json::json!({"bin":"bin/cli.js"}),
+            serde_json::json!({"bin":{"cli":"missing.js"}}),
+            serde_json::json!({"bin":{"../cli":"bin/cli.js"}}),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            seed_onboarding_project(root.path(), &manifest, &["bin/cli.js", "index.js"]);
+            assert!(detect_project_entrypoint(root.path(), Some(&manifest)).is_none());
+            assert_eq!(
+                detect_project_archetype(root.path(), "balanced").slug,
+                "cli_tool"
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_never_recommends_missing_escaping_or_nonexecutable_declared_entries() {
+        for main in [
+            "missing.js",
+            "../outside.js",
+            "/outside.js",
+            "types.d.ts",
+            "types.d.mts",
+            "types.d.cts",
+            "data.json",
+            "addon.node",
+            "view.tsx",
+            ".franken-node/key.js",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let manifest = serde_json::json!({"main":main});
+            seed_onboarding_project(
+                root.path(),
+                &manifest,
+                &[
+                    "server.js",
+                    "types.d.ts",
+                    "types.d.mts",
+                    "types.d.cts",
+                    "data.json",
+                    "addon.node",
+                    "view.tsx",
+                    ".franken-node/key.js",
+                ],
+            );
+            let report = detect_project_archetype(root.path(), "balanced");
+            assert!(report.detected_entrypoint.is_none(), "{main}");
+            assert!(report.recommended_run_command.is_none(), "{main}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn onboarding_does_not_bypass_escaping_symlinks_or_invalid_package_metadata() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("index.js"), "console.log('outside');").unwrap();
+        for directory_link in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let main = if directory_link {
+                "lib/index.js"
+            } else {
+                "index.js"
+            };
+            let manifest = serde_json::json!({"main": main});
+            seed_onboarding_project(root.path(), &manifest, &["server.js"]);
+            if directory_link {
+                std::os::unix::fs::symlink(outside.path(), root.path().join("lib")).unwrap();
+            } else {
+                std::os::unix::fs::symlink(
+                    outside.path().join("index.js"),
+                    root.path().join("index.js"),
+                )
+                .unwrap();
+            }
+            assert!(
+                detect_project_archetype(root.path(), "balanced")
+                    .recommended_run_command
+                    .is_none()
+            );
+        }
+        for manifest in ["{ invalid JSON", "null", "[]", "\"not-a-package\""] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("package.json"), manifest).unwrap();
+            // Explicit CommonJS extensions need no package-type lookup in
+            // the runtime resolver, so discovery must validate this itself.
+            std::fs::write(root.path().join("index.cjs"), "console.log('ready');").unwrap();
+            assert!(
+                detect_project_archetype(root.path(), "balanced")
+                    .recommended_run_command
+                    .is_none(),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn onboarding_command_preserves_shell_arguments_and_leading_dashes() {
+        let entry = DetectedProjectEntrypoint {
+            source: "index.cts".into(),
+            target: ".".into(),
+            package_bin: Some("--tool's $(printf injected); name".into()),
+        };
+        let command = recommended_project_run_command(
+            Path::new("-project's $(printf injected); directory"),
+            &entry,
+            "strict",
+        )
+        .unwrap();
+        // Let the real shell parse the recommendation as argv without running
+        // a guest. Substitution or command injection changes this exact vector.
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("set -- {command}; printf '%s\\0' \"$@\"")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let arguments: Vec<_> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|word| !word.is_empty())
+            .map(|word| std::str::from_utf8(word).unwrap())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "franken-node",
+                "run",
+                "./-project's $(printf injected); directory",
+                "--policy",
+                "strict",
+                "--package-bin=--tool's $(printf injected); name",
+            ]
+        );
+        let parsed = <cli::Cli as clap::Parser>::try_parse_from(arguments).unwrap();
+        let cli::Command::Run(args) = parsed.command else {
+            panic!("run command")
+        };
+        assert_eq!(args.package_bin.as_deref(), entry.package_bin.as_deref());
+        assert_eq!(args.policy.as_deref(), Some("strict"));
+    }
 
     #[test]
     fn init_flags_are_mutually_exclusive() {
@@ -50124,19 +50497,8 @@ fn main() -> Result<()> {
             let mut wrote_to_stdout = false;
             let mut stdout_config_toml: Option<String> = None;
             let mut file_actions = Vec::new();
-            let resolved_profile_str = resolved.selected_profile.to_string();
-            if project_archetype.recommended_run_command.is_some() {
-                project_archetype.recommended_run_command =
-                    if let Some(entry) = &project_archetype.detected_entrypoint {
-                        Some(format!(
-                            "franken-node run {entry} --policy {resolved_profile_str}"
-                        ))
-                    } else {
-                        Some(format!(
-                            "franken-node run . --policy {resolved_profile_str}"
-                        ))
-                    };
-            }
+            project_archetype =
+                detect_project_archetype(bootstrap_root, &resolved.selected_profile.to_string());
             // The config lands where the state does. State bootstrap signs the
             // trust-card registry with the (possibly just synthesized) registry
             // key, so a config that is only printed leaves a workspace no later

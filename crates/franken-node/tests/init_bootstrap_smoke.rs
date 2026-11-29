@@ -908,7 +908,7 @@ fn init_detects_all_five_project_archetypes_and_emits_fmp_telemetry() {
             expected_slug: "express_api",
             expected_label: "Express API",
             expected_signal: "package.json:dependencies.express",
-            expected_cmd_contains: Some("franken-node run server.js --policy balanced"),
+            expected_cmd_contains: Some("franken-node run . --policy balanced"),
         },
         Case {
             name: "react_spa",
@@ -923,19 +923,22 @@ fn init_detects_all_five_project_archetypes_and_emits_fmp_telemetry() {
             expected_slug: "react_spa",
             expected_label: "React SPA",
             expected_signal: "package.json:devDependencies.vite",
-            expected_cmd_contains: Some("franken-node run . --policy balanced"),
+            expected_cmd_contains: None,
         },
         Case {
             name: "cli_tool",
-            files: &[(
-                "package.json",
-                r#"{"name":"my-cli","bin":{"my-cli":"bin/cli.js"}}"#,
-            )],
+            files: &[
+                (
+                    "package.json",
+                    r#"{"name":"my-cli","bin":{"my-cli":"bin/cli.js"}}"#,
+                ),
+                ("bin/cli.js", "console.log('cli');"),
+            ],
             expected_id: "A-3",
             expected_slug: "cli_tool",
             expected_label: "CLI Tool",
             expected_signal: "package.json:bin",
-            expected_cmd_contains: Some("franken-node run bin/cli.js --policy balanced"),
+            expected_cmd_contains: Some("franken-node run . --policy balanced --package-bin=my-cli"),
         },
         Case {
             name: "monorepo",
@@ -950,19 +953,20 @@ fn init_detects_all_five_project_archetypes_and_emits_fmp_telemetry() {
             expected_slug: "monorepo",
             expected_label: "Monorepo",
             expected_signal: "marker:turbo.json",
-            expected_cmd_contains: Some("franken-node run . --policy balanced"),
+            expected_cmd_contains: None,
         },
         Case {
             name: "serverless",
             files: &[
                 ("serverless.yml", "service: demo\n"),
                 ("package.json", r#"{"name":"fn","main":"handler.js"}"#),
+                ("handler.js", "console.log('handler');"),
             ],
             expected_id: "A-5",
             expected_slug: "serverless",
             expected_label: "Serverless",
             expected_signal: "marker:serverless.yml",
-            expected_cmd_contains: Some("franken-node run handler.js --policy balanced"),
+            expected_cmd_contains: Some("franken-node run . --policy balanced"),
         },
         Case {
             name: "generic_node",
@@ -1126,6 +1130,138 @@ fn init_failure_emits_fmp_004_with_actionable_recovery_telemetry() {
 
 #[cfg(unix)]
 #[test]
+fn init_recommended_command_runs_named_bin_from_quoted_output_directory() {
+    let bin = franken_node_binary();
+    let work = TempDir::new().expect("workspace");
+    let directory = "-project's $(printf injected); directory";
+    let project = work.path().join(directory);
+    std::fs::create_dir(&project).unwrap();
+    let command_name = "--tool's $(printf injected); name";
+    std::fs::write(
+        project.join("package.json"),
+        serde_json::json!({"name":"quoted-cli", "bin":{(command_name):" cli .cjs"}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(" cli .cjs"),
+        "console.log('quoted-cli-ready');\n",
+    )
+    .unwrap();
+    let state = work.path().join("state");
+    let init = Command::new(&bin)
+        .args(["init", "--json", &format!("--out-dir={directory}")])
+        .env("FRANKEN_NODE_PROFILE", "strict")
+        .env("XDG_STATE_HOME", &state)
+        .current_dir(work.path())
+        .output()
+        .expect("initialize the actual quoted package");
+    assert!(init.status.success(), "{init:?}");
+    let report: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+    assert_eq!(report["selected_profile"], "strict");
+    assert_eq!(
+        report["project_archetype"]["detected_entrypoint"],
+        " cli .cjs"
+    );
+    let recommendation = report["project_archetype"]["recommended_run_command"]
+        .as_str()
+        .unwrap();
+
+    let mut search_paths = vec![bin.parent().unwrap().to_path_buf()];
+    search_paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let run = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!(
+                "{recommendation} --console-only --runtime franken-engine --engine-bin \"$1\""
+            ),
+            "onboarding-command",
+        ])
+        .arg(&bin)
+        .env("PATH", std::env::join_paths(search_paths).unwrap())
+        .env("XDG_STATE_HOME", &state)
+        .current_dir(work.path())
+        .output()
+        .expect("execute exactly the recommended command");
+    assert!(
+        run.status.success(),
+        "recommendation={recommendation}\n{run:?}"
+    );
+    assert_eq!(run.stdout, b"quoted-cli-ready\n");
+}
+
+#[test]
+fn init_only_recommends_existing_typed_or_unambiguous_package_entrypoints() {
+    for (manifest, filename, expected_entry, expected_command) in [
+        (
+            serde_json::json!({"name":"typed"}),
+            "index.mts",
+            Some("index.mts"),
+            Some("franken-node run index.mts --policy balanced"),
+        ),
+        (
+            serde_json::json!({"name":"nested-typed"}),
+            "src/index.cts",
+            Some("src/index.cts"),
+            Some("franken-node run src/index.cts --policy balanced"),
+        ),
+        (
+            serde_json::json!({"name":"typed", "main":" entry .cts"}),
+            " entry .cts",
+            Some(" entry .cts"),
+            Some("franken-node run . --policy balanced"),
+        ),
+        (
+            serde_json::json!({"main":"missing.cjs"}),
+            "server.js",
+            None,
+            None,
+        ),
+        (
+            serde_json::json!({"bin":{"one":"index.cjs", "two":"index.cjs"}}),
+            "index.cjs",
+            None,
+            None,
+        ),
+        (
+            serde_json::json!({"bin":{"cli":"missing.cjs"}}),
+            "index.cjs",
+            None,
+            None,
+        ),
+    ] {
+        let work = TempDir::new().unwrap();
+        std::fs::write(work.path().join("package.json"), manifest.to_string()).unwrap();
+        let source_path = work.path().join(filename);
+        std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+        std::fs::write(source_path, "console.log('ready');\n").unwrap();
+        let output = Command::new(franken_node_binary())
+            .args([
+                "init",
+                "--profile",
+                "balanced",
+                "--out-dir",
+                ".",
+                "--no-state",
+                "--json",
+            ])
+            .current_dir(work.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let archetype = &report["project_archetype"];
+        assert_eq!(archetype["detected_entrypoint"].as_str(), expected_entry);
+        assert_eq!(
+            archetype["recommended_run_command"].as_str(),
+            expected_command
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn init_archetype_detection_ignores_fifo_and_symlink_package_json_without_blocking() {
     let tmp = TempDir::new().expect("tempdir");
     let fifo = tmp.path().join("package.json");
@@ -1188,13 +1324,15 @@ fn init_then_run_structured_logs_emit_fmp_002_and_fmp_003_without_fmp_004() {
     assert_eq!(init_report["project_archetype"]["slug"], "cli_tool");
     assert_eq!(
         init_report["project_archetype"]["recommended_run_command"],
-        "franken-node run cli.js --policy balanced"
+        "franken-node run . --policy balanced --package-bin=demo"
     );
 
     let run = Command::new(&bin)
         .args([
             "run",
-            "cli.js",
+            ".",
+            "--package-bin",
+            "demo",
             "--policy",
             "balanced",
             "--structured-logs-jsonl",
