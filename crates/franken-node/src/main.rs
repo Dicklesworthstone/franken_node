@@ -35150,8 +35150,10 @@ fn handle_ops_session_inventory(command: &cli::OpsSessionInventoryCommand) -> Re
     #[cfg(feature = "engine")]
     {
         use ops::native_session_inventory::{
-            NativeSessionInventoryCompactRequest, compact_local_native_session_inventory,
-            read_local_native_session_capacity, recover_local_native_session_capacity,
+            NativeSessionDrainCompactRequest, NativeSessionInventoryCompactRequest,
+            compact_local_native_session_drains, compact_local_native_session_inventory,
+            read_local_native_session_capacity, read_local_native_session_drain_history_status,
+            recover_local_native_session_capacity,
         };
         match command {
             cli::OpsSessionInventoryCommand::Status(args) => {
@@ -35198,6 +35200,62 @@ fn handle_ops_session_inventory(command: &cli::OpsSessionInventoryCommand) -> Re
                     println!(
                         "  Missing signed outcomes remain pending; fleet fences are unchanged."
                     );
+                }
+            }
+            cli::OpsSessionInventoryCommand::DrainStatus(args) => {
+                let history = read_local_native_session_drain_history_status()?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": "franken-node/native-session-drain-history/v1",
+                            "scope": "local_retained_drain_accounting",
+                            "quiescence_certified": false,
+                            "history": history,
+                        }))?
+                    );
+                } else {
+                    println!("Native-session fleet drain history");
+                    println!(
+                        "  drains={}/{} retained_bytes={}/{}",
+                        history.retained_drains,
+                        history.max_drains,
+                        history.retained_bytes,
+                        history.max_retained_bytes,
+                    );
+                    println!("  scope=local_retained_drain_accounting; quiescence_certified=false");
+                }
+            }
+            cli::OpsSessionInventoryCommand::CompactDrains(args) => {
+                let report =
+                    compact_local_native_session_drains(&NativeSessionDrainCompactRequest {
+                        max_drains_to_archive: args.max_drains,
+                        operator_id: args.operator_id.clone(),
+                        reason: args.reason.clone(),
+                    })?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("Native-session fleet drain history compaction");
+                    println!(
+                        "  archived_drains={} retired_archived_drains={}",
+                        report.archived_drains, report.retired_archived_drains,
+                    );
+                    println!(
+                        "  retained_drains={} -> {}; retained_bytes={} -> {}",
+                        report.before.retained_drains,
+                        report.after.retained_drains,
+                        report.before.retained_bytes,
+                        report.after.retained_bytes,
+                    );
+                    if let Some(path) = &report.archive_path {
+                        println!(
+                            "  drain_archive={} sha256={}",
+                            path.display(),
+                            report.archive_sha256.as_deref().unwrap_or(""),
+                        );
+                    }
+                    println!("  Latest generations and unresolved obligations remain active.");
                 }
             }
             cli::OpsSessionInventoryCommand::Compact(args) => {
@@ -53156,8 +53214,10 @@ fn main() -> Result<()> {
             OpsCommand::SessionInventory(command) => {
                 let json = match &command {
                     cli::OpsSessionInventoryCommand::Status(args)
-                    | cli::OpsSessionInventoryCommand::Recover(args) => args.json,
+                    | cli::OpsSessionInventoryCommand::Recover(args)
+                    | cli::OpsSessionInventoryCommand::DrainStatus(args) => args.json,
                     cli::OpsSessionInventoryCommand::Compact(args) => args.json,
+                    cli::OpsSessionInventoryCommand::CompactDrains(args) => args.json,
                 };
                 if let Err(err) = handle_ops_session_inventory(&command) {
                     return ops_fail("ops.session-inventory", json, err);

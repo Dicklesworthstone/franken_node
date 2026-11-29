@@ -1572,6 +1572,8 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node ops session-inventory status` | Inspect this operator's native-session inventory capacity: retained sessions, pending outcomes, actual JSON payload bytes, reserved bytes, utilization, and recovery command. Read-only; requires the native engine. Flags: `--json` (`franken-node/native-session-capacity/v1`). |
 | `franken-node ops session-inventory recover` | Authenticate retained signed supervisor outcomes and atomically restore missing database projections. Reports recovered sessions, reclaimed reservations, and before/after accounting. Missing receipts remain pending. Requires the native engine. Flags: `--json` (`franken-node/native-session-capacity-recovery/v1`). |
 | `franken-node ops session-inventory compact` | Seal authenticated clean completed exit-0 sessions into an Ed25519-signed Merkle cold archive (`--archive-dir`) and/or explicitly finalize aged orphaned pending reservations (`--finalize-orphaned-pending --confirm --operator-id <id> --reason <reason>`) with honest signed `SupervisionIncomplete`/`Unknown` outcomes without discarding incident evidence. Requires the native engine. Flags: `--archive-dir`, `--max-sessions`, `--finalize-orphaned-pending`, `--min-pending-age-secs`, `--confirm`, `--operator-id`, `--reason`, `--json` (`franken-node/ops-session-inventory-compact/v1`). |
+| `franken-node ops session-inventory drain-status` | Inspect the separate row and byte limits for local fleet drain history without creating a store or signing authority. Flags: `--json` (`franken-node/native-session-drain-history/v1`). |
+| `franken-node ops session-inventory compact-drains` | Durably archive authenticated superseded released drain generations before retiring their active database rows. Keeps the latest generation for every project and all held, unapplied, or unproven obligations. Required: `--operator-id <id>`, `--reason <reason>`. Flags: `--max-drains` (default 256), `--json` (`franken-node/native-session-drain-compact/v1`). |
 | `franken-node ops health-check` | Process health from compile-time git SHA, evidence-ledger flush mtime, and persisted session files under `.franken-node/state/sessions` (not a live SessionManager). Flags: `--json` (`franken-node/ops-health-check-cli/v1`; `session_count_source=persisted_session_files`). |
 | `franken-node ops resource-governor` | Advise whether validation should run / defer / deduplicate. Default observation is a live procfs sample; `--process-snapshot` is a fixture. Human output names `source=`. Flags: `--json`. |
 | `franken-node ops validation-readiness` | Report validation evidence freshness from `--input`/`--receipt` snapshots, or an empty default snapshot when omitted. Human and `--json` name `input_source` and `live_broker=false`. Not a live broker. |
@@ -1655,6 +1657,34 @@ identities already discarded by older compaction. Neither archive version
 reconstructs original admission/outcome receipt signatures or certifies replay,
 quiescence or complete history. See the
 [cold-archive verification contract](sdk/verifier/NATIVE_SESSION_FORENSICS.md).
+
+#### Fleet drain history capacity
+
+Fleet drain generations have a separate retention budget from native sessions.
+When that history reaches its row or byte limit, inspect and archive settled
+generations with:
+
+```bash
+franken-node ops session-inventory drain-status --json
+franken-node ops session-inventory compact-drains --max-drains 256 \
+  --operator-id ops-team --reason "Retain settled fleet history" --json
+```
+
+Compaction verifies each original signed census and terminal supervisor
+observation, writes a product-signed archive under protected runtime evidence,
+syncs it, and only then retires the matching active database rows. It always
+keeps the latest generation for every project, preserving monotonic admission
+revisions. Held, unapplied, unsigned, or nonterminal drains remain active.
+Corrupt or contradictory signed evidence refuses compaction.
+
+The report includes before/after row and byte usage, newly `archived_drains`,
+and `retired_archived_drains` recovered after an interrupted retirement.
+Rerunning the command authenticates previously published archives and completes
+their outstanding retirements before archiving new history. `--max-drains`
+bounds both groups together; each archive is additionally limited to 16 MiB.
+Protected archive retention is bounded, and exhaustion leaves active evidence
+intact. These archives establish historical local terminal accounting, not
+current fleet quiescence or permission for new execution.
 
 ### Registry, bench, debug
 

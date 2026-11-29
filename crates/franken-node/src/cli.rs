@@ -3836,6 +3836,8 @@ pub enum OpsCommand {
 pub enum OpsSessionInventoryCommand {
     /// Inspect actual payload bytes and pending-outcome reservations.
     Status(OpsSessionInventoryArgs),
+    /// Inspect the separately bounded history of local fleet drain generations.
+    DrainStatus(OpsSessionInventoryArgs),
     /// Restore missing database outcomes from existing signed supervisor receipts.
     /// Unobserved sessions remain pending; this never deletes evidence or releases a fence.
     Recover(OpsSessionInventoryArgs),
@@ -3843,11 +3845,33 @@ pub enum OpsSessionInventoryCommand {
     /// and/or explicitly finalize aged orphaned pending reservations with honest signed
     /// `SupervisionIncomplete`/`Unknown` outcomes (`--confirm` required).
     Compact(OpsSessionInventoryCompactArgs),
+    /// Archive authenticated, superseded, released fleet drains before retiring
+    /// their active database rows. Latest generations and unresolved obligations stay active.
+    CompactDrains(OpsSessionDrainCompactArgs),
 }
 
 #[derive(Debug, Parser)]
 pub struct OpsSessionInventoryArgs {
     /// Emit the accounting or authenticated recovery report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Parser)]
+pub struct OpsSessionDrainCompactArgs {
+    /// Maximum newly archived drains plus interrupted retirements completed in this invocation.
+    #[arg(long, default_value_t = 256)]
+    pub max_drains: usize,
+
+    /// Operator identity recorded in the signed archive.
+    #[arg(long)]
+    pub operator_id: String,
+
+    /// Operational rationale recorded in the signed archive.
+    #[arg(long)]
+    pub reason: String,
+
+    /// Emit the authenticated drain-history compaction report as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -9481,7 +9505,7 @@ mod fleet_policy_rollout_cli_tests {
 
     #[test]
     fn ops_session_inventory_parses_explicit_status_and_recovery() {
-        for verb in ["status", "recover"] {
+        for verb in ["status", "recover", "drain-status"] {
             let cli =
                 Cli::try_parse_from(["franken-node", "ops", "session-inventory", verb, "--json"])
                     .unwrap();
@@ -9497,7 +9521,12 @@ mod fleet_policy_rollout_cli_tests {
                     assert_eq!(verb, "recover");
                     assert!(args.json);
                 }
-                OpsSessionInventoryCommand::Compact(_) => {
+                OpsSessionInventoryCommand::DrainStatus(args) => {
+                    assert_eq!(verb, "drain-status");
+                    assert!(args.json);
+                }
+                OpsSessionInventoryCommand::Compact(_)
+                | OpsSessionInventoryCommand::CompactDrains(_) => {
                     panic!("unexpected compact variant for {verb}");
                 }
             }
@@ -9524,6 +9553,41 @@ mod fleet_policy_rollout_cli_tests {
         assert!(args.finalize_orphaned_pending);
         assert!(args.confirm);
         assert!(args.json);
+        let drain_compact = Cli::try_parse_from([
+            "franken-node",
+            "ops",
+            "session-inventory",
+            "compact-drains",
+            "--max-drains",
+            "32",
+            "--operator-id",
+            "op-1",
+            "--reason",
+            "retain settled fleet history",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Ops(OpsCommand::SessionInventory(OpsSessionInventoryCommand::CompactDrains(
+            args,
+        ))) = drain_compact.command
+        else {
+            panic!("expected compact-drains command");
+        };
+        assert_eq!(args.max_drains, 32);
+        assert_eq!(args.operator_id, "op-1");
+        assert_eq!(args.reason, "retain settled fleet history");
+        assert!(args.json);
+        assert!(
+            Cli::try_parse_from([
+                "franken-node",
+                "ops",
+                "session-inventory",
+                "compact-drains",
+                "--json",
+            ])
+            .is_err(),
+            "drain retirement requires an explicit operator and rationale"
+        );
         assert!(Cli::try_parse_from(["franken-node", "ops", "session-inventory"]).is_err());
         assert!(
             Cli::try_parse_from([

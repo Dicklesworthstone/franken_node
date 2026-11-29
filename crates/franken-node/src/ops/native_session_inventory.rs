@@ -93,6 +93,7 @@ const MAX_DRAIN_BYTES: usize = (MAX_STORED_SESSIONS + MAX_IDENTITY_CAPTURES) * 6
     + MAX_NATIVE_SESSION_MAINTENANCE_HOLDS * 132
     + 64 * 1024;
 const MAX_RETAINED_DRAINS: usize = crate::capacity_defaults::base::STANDARD;
+const COMPACT_DRAINS_COMMAND: &str = "franken-node ops session-inventory compact-drains --max-drains 256 --operator-id <operator> --reason <reason> --json";
 // A supervised deployment adds its operator project to the release's own
 // authority. More aliases require an explicit bounded ownership protocol.
 const MAX_ADDITIONAL_CONTROL_SCOPES: usize = 1;
@@ -4300,7 +4301,16 @@ fn latest_drain_unchecked_table(
     if drain.drain_id != id.as_ref()
         || i64::try_from(drain.generation)? != *generation
         || drain.project_root != project_root
-        || drain.generation == 0
+    {
+        bail!("native-session drain row disagrees with its retained identity");
+    }
+    validate_stored_drain(&drain)?;
+    Ok(Some(drain))
+}
+
+fn validate_stored_drain(drain: &StoredNativeSessionDrain) -> Result<()> {
+    project_key(&drain.project_root)?;
+    if drain.generation == 0
         || drain.session_nonces.len() > MAX_STORED_SESSIONS + MAX_IDENTITY_CAPTURES
         || drain.maintenance_hold_ids.len() > MAX_NATIVE_SESSION_MAINTENANCE_HOLDS
         || drain
@@ -4328,7 +4338,7 @@ fn latest_drain_unchecked_table(
         }
     }
     drain.actions.validate()?;
-    Ok(Some(drain))
+    Ok(())
 }
 
 /// Preserve each project's latest unresolved census while compacting. Older
@@ -4424,7 +4434,9 @@ fn check_retained_drain_byte_budget(tx: &Transaction<'_>) -> Result<()> {
         bail!("invalid native drain byte count")
     };
     if usize::try_from(*bytes)? > MAX_RESERVED_BYTES {
-        bail!("native-session drain history exceeds its retained byte budget");
+        bail!(
+            "native-session drain history exceeds its retained byte budget; archive proven released history with {COMPACT_DRAINS_COMMAND}"
+        );
     }
     Ok(())
 }
@@ -5080,7 +5092,7 @@ fn begin_drain_at(
         };
         if usize::try_from(*count)? >= MAX_RETAINED_DRAINS {
             bail!(
-                "native-session drain history is full; retained obligations will not be discarded"
+                "native-session drain history is full; retained obligations will not be discarded; archive proven released history with {COMPACT_DRAINS_COMMAND}"
             );
         }
         let nonces: BTreeSet<_> = records
@@ -7687,8 +7699,8 @@ pub(crate) fn load_archived_runtime_evidence_identity(
         .and_then(|(_, entry)| entry.identity_capture))
 }
 
-fn sync_retained_cold_archive(protected_root: &Path, path: &Path) -> Result<()> {
-    let archive_directory = protected_root.join(COLD_ARCHIVE_DIRECTORY);
+fn sync_retained_archive(protected_root: &Path, path: &Path, directory: &str) -> Result<()> {
+    let archive_directory = protected_root.join(directory);
     if path.parent() != Some(archive_directory.as_path()) {
         bail!("native-session cold archive durability path is outside protected retention");
     }
@@ -7727,7 +7739,21 @@ fn sync_retained_cold_archive(protected_root: &Path, path: &Path) -> Result<()> 
         // The archive directory may itself be newly created. Persist both
         // namespace entries before hot retirement, including retries that
         // encounter a file published before an earlier directory-sync error.
-        for directory in [archive_directory, protected_root.to_path_buf()] {
+        let mut directories = vec![archive_directory, protected_root.to_path_buf()];
+        if directory == DRAIN_COLD_ARCHIVE_DIRECTORY {
+            let staging = protected_root.join(DRAIN_ARCHIVE_STAGING_DIRECTORY);
+            match std::fs::symlink_metadata(&staging) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("inspect drain archive staging directory"),
+                Ok(_) => {
+                    validate_existing_forensic_directory(&staging)?;
+                    directories.push(staging);
+                }
+            }
+        }
+        // Persist the source directory as well as the destination: a retry
+        // may resume a publication whose staging-directory sync failed.
+        for directory in directories {
             let file = std::fs::File::from(open(
                 &directory,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -7766,7 +7792,7 @@ fn retain_cold_archive(
         if read_runtime_evidence_private_file(&path, MAX_COLD_ARCHIVE_BYTES)?.as_slice() != bytes {
             bail!("retained native-session cold archive content-address collision");
         }
-        sync_retained_cold_archive(protected_root, &path)?;
+        sync_retained_archive(protected_root, &path, COLD_ARCHIVE_DIRECTORY)?;
         return Ok(path);
     }
     if existing
@@ -7828,7 +7854,7 @@ fn retain_cold_archive(
     if &verified != bundle {
         bail!("retained native-session cold archive differs from the authenticated observation");
     }
-    sync_retained_cold_archive(protected_root, &path)?;
+    sync_retained_archive(protected_root, &path, COLD_ARCHIVE_DIRECTORY)?;
     Ok(path)
 }
 
@@ -8192,7 +8218,7 @@ fn resume_archived_sidecar_retirement(
     let mut synced_archives = BTreeSet::new();
     for (archive_path, _) in &candidates {
         if synced_archives.insert(*archive_path) {
-            sync_retained_cold_archive(protected_root, archive_path)?;
+            sync_retained_archive(protected_root, archive_path, COLD_ARCHIVE_DIRECTORY)?;
         }
     }
     finish_archive_retirement(&directories, || {
@@ -8688,7 +8714,7 @@ fn compact_inventory_with_archive_limit(
             bail!("no eligible native session fits the remaining cold archive byte budget");
         }
         for path in archives_to_sync {
-            sync_retained_cold_archive(protected_root, &path)?;
+            sync_retained_archive(protected_root, &path, COLD_ARCHIVE_DIRECTORY)?;
             let bytes = read_runtime_evidence_private_file(&path, MAX_COLD_ARCHIVE_BYTES)?;
             if retained_cold_archive_path(protected_root, &bytes) != path {
                 bail!("retained native-session cold archive changed before row retirement");
@@ -8874,6 +8900,720 @@ pub fn compact_local_native_session_inventory(
     compact_native_session_inventory_at(&inventory_root()?, request)
 }
 
+pub const NATIVE_SESSION_DRAIN_COMPACT_SCHEMA: &str =
+    "franken-node/native-session-drain-compact/v1";
+pub const NATIVE_SESSION_DRAIN_COLD_ARCHIVE_SCHEMA: &str =
+    "franken-node/native-session-drain-cold-archive/v1";
+const DRAIN_COLD_ARCHIVE_DIRECTORY: &str = "drain-cold-archives";
+const DRAIN_ARCHIVE_STAGING_DIRECTORY: &str = "drain-archive-staging";
+const MAX_DRAIN_COLD_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RETAINED_DRAIN_ARCHIVES: usize = MAX_RETAINED_DRAINS;
+const MAX_ARCHIVED_DRAIN_RECORDS: usize = crate::capacity_defaults::base::LARGE;
+const MAX_RETAINED_DRAIN_ARCHIVE_BYTES: usize = MAX_RESERVED_BYTES;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionDrainHistoryStatus {
+    pub database_present: bool,
+    pub retained_drains: usize,
+    pub retained_bytes: usize,
+    pub max_drains: usize,
+    pub max_retained_bytes: usize,
+}
+
+impl NativeSessionDrainHistoryStatus {
+    fn empty(database_present: bool) -> Self {
+        Self {
+            database_present,
+            retained_drains: 0,
+            retained_bytes: 0,
+            max_drains: MAX_RETAINED_DRAINS,
+            max_retained_bytes: MAX_RESERVED_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSessionDrainCompactRequest {
+    pub max_drains_to_archive: usize,
+    pub operator_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionDrainCompactReport {
+    pub schema_version: String,
+    pub inventory_root: PathBuf,
+    pub archived_drains: usize,
+    pub retired_archived_drains: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
+    pub before: NativeSessionDrainHistoryStatus,
+    pub after: NativeSessionDrainHistoryStatus,
+}
+
+/// The exact original JSON is retained, not regenerated from a deserialized
+/// projection. Inner census and terminal-observation signatures remain usable
+/// independently of the archive envelope and its product-root signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSessionDrainColdArchiveEntry {
+    pub drain_id: String,
+    pub project_root: PathBuf,
+    pub generation: u64,
+    pub state_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSessionDrainColdArchiveBundle {
+    pub schema_version: String,
+    pub archived_at: DateTime<Utc>,
+    pub operator_id: String,
+    pub reason: String,
+    pub drain_count: usize,
+    pub entries_sha256: String,
+    pub signing_public_key_hex: String,
+    pub signature_hex: String,
+    pub entries: Vec<NativeSessionDrainColdArchiveEntry>,
+}
+
+fn drain_history_status_in_tx(tx: &Transaction<'_>) -> Result<NativeSessionDrainHistoryStatus> {
+    if !drains_table_has_rows(tx)? {
+        return Ok(NativeSessionDrainHistoryStatus::empty(true));
+    }
+    let rows = tx.query(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(state_json AS BLOB))), 0)
+         FROM native_session_drains;",
+    )?;
+    let [row] = rows.as_slice() else {
+        bail!("native-session drain capacity query returned an invalid row count");
+    };
+    let [SqliteValue::Integer(count), SqliteValue::Integer(bytes)] = row.values() else {
+        bail!("native-session drain capacity query returned invalid accounting");
+    };
+    Ok(NativeSessionDrainHistoryStatus {
+        retained_drains: usize::try_from(*count)?,
+        retained_bytes: usize::try_from(*bytes)?,
+        ..NativeSessionDrainHistoryStatus::empty(true)
+    })
+}
+
+/// Aggregate inspection remains usable at capacity and grants no lifecycle
+/// authority. An absent store is not provisioned by either inspection or a
+/// no-op compaction request.
+pub fn inspect_native_session_drain_history_at(
+    protected_root: &Path,
+) -> Result<NativeSessionDrainHistoryStatus> {
+    retry_snapshot_conflict(|| {
+        let Some(connection) = open_capacity_inventory_at(protected_root, true)? else {
+            return Ok(NativeSessionDrainHistoryStatus::empty(false));
+        };
+        let tx = connection.transaction()?;
+        drain_history_status_in_tx(&tx)
+    })
+}
+
+pub fn read_local_native_session_drain_history_status() -> Result<NativeSessionDrainHistoryStatus> {
+    inspect_native_session_drain_history_at(&inventory_root()?)
+}
+
+fn decode_drain_archive_entry(
+    entry: &NativeSessionDrainColdArchiveEntry,
+) -> Result<StoredNativeSessionDrain> {
+    project_key(&entry.project_root)?;
+    if entry.state_json.len() > MAX_DRAIN_BYTES {
+        bail!("archived native-session drain exceeds its record byte bound");
+    }
+    // Decode the original text directly: duplicate and unknown keys must not
+    // disappear through a serde_json::Value round trip.
+    let drain: StoredNativeSessionDrain = serde_json::from_str(&entry.state_json)
+        .context("decode retained native-session drain history")?;
+    validate_stored_drain(&drain)?;
+    if drain.drain_id != entry.drain_id
+        || drain.project_root != entry.project_root
+        || drain.generation != entry.generation
+    {
+        bail!("native-session drain history row disagrees with its retained identity");
+    }
+    Ok(drain)
+}
+
+/// Authenticate every available proof, even for rows that remain hot. A
+/// missing historical proof is retained as unknown; a contradictory signature
+/// is an error, never a reason to select a different record silently.
+fn authenticated_released_drain(
+    entry: &NativeSessionDrainColdArchiveEntry,
+    root: &ed25519_dalek::VerifyingKey,
+) -> Result<bool> {
+    let drain = decode_drain_archive_entry(entry)?;
+    let sealed = drain.census_signature_hex.is_some();
+    if sealed {
+        drain.verify_census(root)?;
+    }
+    let Some(checkpoint) = &drain.attested_checkpoint else {
+        return Ok(false);
+    };
+    checkpoint.validate()?;
+    let attestation = checkpoint
+        .supervisor_attestation
+        .as_ref()
+        .context("retained native-session drain observation has no attestation")?;
+    attestation.verify(checkpoint, &drain.node_id, &drain.zone_id, root)?;
+    let project = project_key(&drain.project_root)?;
+    let mut project_digest = Sha256::new();
+    project_digest.update(b"franken-node/native-session-drain-project/v1\0");
+    project_digest.update(u64::try_from(project.len())?.to_be_bytes());
+    project_digest.update(project.as_bytes());
+    let mut population_digest = Sha256::new();
+    population_digest.update(b"franken-node/local-native-drain-population/v1\0");
+    population_digest.update(u64::try_from(drain.session_nonces.len())?.to_be_bytes());
+    for nonce in &drain.session_nonces {
+        population_digest.update(u64::try_from(nonce.len())?.to_be_bytes());
+        population_digest.update(nonce.as_bytes());
+    }
+    if attestation.drain_id != drain.drain_id
+        || attestation.generation != drain.generation
+        || attestation.project_root_sha256 != hex::encode(project_digest.finalize())
+        || checkpoint.applied_actions != drain.actions
+        || checkpoint.admitted_sessions != u64::try_from(drain.session_nonces.len())?
+        || checkpoint.session_set_sha256 != hex::encode(population_digest.finalize())
+    {
+        bail!("retained native-session drain attestation disagrees with its original census");
+    }
+    // No freshness check: these are explicitly historical observations, not
+    // authorization to publish a policy or certify today's fleet quiescence.
+    Ok(sealed
+        && drain.actions_applied
+        && !drain.fence_held
+        && drain.maintenance_hold_ids.is_empty()
+        && !checkpoint.fence_held
+        && checkpoint.population_is_terminal())
+}
+
+fn read_drain_history_entries(
+    tx: &Transaction<'_>,
+) -> Result<Vec<NativeSessionDrainColdArchiveEntry>> {
+    let status = drain_history_status_in_tx(tx)?;
+    if status.retained_drains == 0 {
+        return Ok(Vec::new());
+    }
+    if status.retained_drains > MAX_RETAINED_DRAINS || status.retained_bytes > MAX_RESERVED_BYTES {
+        bail!("native-session drain history exceeds its bounded compaction scan");
+    }
+    let rows = tx.query_with_params(
+        "SELECT
+           CASE WHEN typeof(drain_id) = 'text' AND LENGTH(CAST(drain_id AS BLOB)) <= 64
+                THEN drain_id ELSE NULL END,
+           CASE WHEN typeof(project_root) = 'text' AND LENGTH(CAST(project_root AS BLOB)) <= 4096
+                THEN project_root ELSE NULL END,
+           generation,
+           CASE WHEN typeof(state_json) = 'text' AND LENGTH(CAST(state_json AS BLOB)) <= ?1
+                THEN state_json ELSE NULL END
+         FROM native_session_drains ORDER BY project_root, generation, drain_id;",
+        &[SqliteValue::Integer(i64::try_from(MAX_DRAIN_BYTES)?)],
+    )?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let [
+            SqliteValue::Text(id),
+            SqliteValue::Text(project),
+            SqliteValue::Integer(generation),
+            SqliteValue::Text(raw),
+        ] = row.values()
+        else {
+            bail!(
+                "native-session drain history row has an invalid shape or exceeds its byte bound"
+            );
+        };
+        let project: &str = project.as_ref();
+        let entry = NativeSessionDrainColdArchiveEntry {
+            drain_id: id.to_string(),
+            project_root: PathBuf::from(project),
+            generation: u64::try_from(*generation)?,
+            state_json: raw.to_string(),
+        };
+        decode_drain_archive_entry(&entry)?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn drain_archive_entries_sha256(entries: &[NativeSessionDrainColdArchiveEntry]) -> Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(b"franken-node/native-session-drain-cold-archive-entries/v1\0");
+    digest.update(u64::try_from(entries.len())?.to_be_bytes());
+    for entry in entries {
+        let bytes = serde_json::to_vec(entry)?;
+        digest.update(u64::try_from(bytes.len())?.to_be_bytes());
+        digest.update(bytes);
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+fn drain_archive_signature_preimage(
+    bundle: &NativeSessionDrainColdArchiveBundle,
+) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Signable<'a> {
+        schema_version: &'a str,
+        archived_at: &'a DateTime<Utc>,
+        operator_id: &'a str,
+        reason: &'a str,
+        drain_count: usize,
+        entries_sha256: &'a str,
+        signing_public_key_hex: &'a str,
+    }
+    let bytes = serde_json::to_vec(&Signable {
+        schema_version: &bundle.schema_version,
+        archived_at: &bundle.archived_at,
+        operator_id: &bundle.operator_id,
+        reason: &bundle.reason,
+        drain_count: bundle.drain_count,
+        entries_sha256: &bundle.entries_sha256,
+        signing_public_key_hex: &bundle.signing_public_key_hex,
+    })?;
+    let mut preimage = b"franken-node/native-session-drain-cold-archive-signature/v1\0".to_vec();
+    preimage.extend_from_slice(&u64::try_from(bytes.len())?.to_be_bytes());
+    preimage.extend_from_slice(&bytes);
+    Ok(preimage)
+}
+
+fn validate_drain_archive_operator(operator_id: &str, reason: &str) -> Result<()> {
+    if operator_id.trim().is_empty()
+        || reason.trim().is_empty()
+        || operator_id.len() > 1024
+        || reason.len() > 4096
+        || operator_id.chars().any(char::is_control)
+        || reason.chars().any(char::is_control)
+    {
+        bail!(
+            "drain history compaction requires bounded non-empty operator-id and reason without control characters"
+        );
+    }
+    Ok(())
+}
+
+/// Verify historical released population accounting against an independently
+/// selected product root. This does not prove current quiescence, absence of
+/// later admissions, or an independently enrolled fleet epoch certificate.
+pub fn verify_native_session_drain_cold_archive(
+    bundle: &NativeSessionDrainColdArchiveBundle,
+    expected_root: &ed25519_dalek::VerifyingKey,
+) -> Result<()> {
+    validate_drain_archive_operator(&bundle.operator_id, &bundle.reason)?;
+    if bundle.schema_version != NATIVE_SESSION_DRAIN_COLD_ARCHIVE_SCHEMA
+        || bundle.entries.is_empty()
+        || bundle.entries.len() > MAX_RETAINED_DRAINS
+        || bundle.drain_count != bundle.entries.len()
+        || bundle.signing_public_key_hex != hex::encode(expected_root.as_bytes())
+        || !valid_digest(&bundle.entries_sha256)
+        || bundle.signature_hex.len() != 128
+    {
+        bail!("native-session drain cold archive has invalid schema, counts or trusted identity");
+    }
+    let mut total = 0_usize;
+    let mut identities = BTreeSet::new();
+    let mut generations = BTreeSet::new();
+    let mut previous = None;
+    for entry in &bundle.entries {
+        total = total.saturating_add(entry.state_json.len());
+        if total > MAX_DRAIN_COLD_ARCHIVE_BYTES {
+            bail!("native-session drain cold archive exceeds its record byte budget");
+        }
+        let identity = (
+            &entry.project_root,
+            entry.generation,
+            entry.drain_id.as_str(),
+        );
+        if previous.is_some_and(|prior| prior >= identity)
+            || !identities.insert(entry.drain_id.as_str())
+            || !generations.insert((&entry.project_root, entry.generation))
+            || !authenticated_released_drain(entry, expected_root)?
+        {
+            bail!(
+                "native-session drain cold archive contains unordered, duplicate or unproven released history"
+            );
+        }
+        previous = Some(identity);
+    }
+    if serde_json::to_vec(bundle)?.len() > MAX_DRAIN_COLD_ARCHIVE_BYTES {
+        bail!("native-session drain cold archive exceeds its encoded byte budget");
+    }
+    if bundle.entries_sha256 != drain_archive_entries_sha256(&bundle.entries)? {
+        bail!("native-session drain cold archive entries commitment mismatch");
+    }
+    let signature = ed25519_dalek::Signature::from_slice(&hex::decode(&bundle.signature_hex)?)?;
+    expected_root
+        .verify_strict(&drain_archive_signature_preimage(bundle)?, &signature)
+        .context("native-session drain cold archive signature verification failed")
+}
+
+#[derive(Default)]
+struct RetainedDrainArchives {
+    entries: BTreeMap<String, (PathBuf, NativeSessionDrainColdArchiveEntry)>,
+    archive_count: usize,
+    record_count: usize,
+    retained_bytes: usize,
+}
+
+fn drain_archive_path(protected_root: &Path, bytes: &[u8]) -> PathBuf {
+    protected_root
+        .join(DRAIN_COLD_ARCHIVE_DIRECTORY)
+        .join(format!("{}.json", hex::encode(Sha256::digest(bytes))))
+}
+
+fn read_retained_drain_archives(
+    protected_root: &Path,
+    root: &ed25519_dalek::VerifyingKey,
+) -> Result<RetainedDrainArchives> {
+    let directory = protected_root.join(DRAIN_COLD_ARCHIVE_DIRECTORY);
+    match std::fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RetainedDrainArchives::default());
+        }
+        Err(error) => return Err(error).context("inspect retained drain archives"),
+        Ok(_) => validate_existing_forensic_directory(&directory)?,
+    }
+    let mut paths = std::fs::read_dir(&directory)?
+        .take(MAX_RETAINED_DRAIN_ARCHIVES + 1)
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    if paths.len() > MAX_RETAINED_DRAIN_ARCHIVES {
+        bail!("retained drain archives exceed their file bound");
+    }
+    paths.sort();
+    let mut retained = RetainedDrainArchives {
+        archive_count: paths.len(),
+        ..Default::default()
+    };
+    let mut generations = BTreeMap::new();
+    for path in paths {
+        let bytes = read_runtime_evidence_private_file(&path, MAX_DRAIN_COLD_ARCHIVE_BYTES)?;
+        retained.retained_bytes = retained.retained_bytes.saturating_add(bytes.len());
+        if retained.retained_bytes > MAX_RETAINED_DRAIN_ARCHIVE_BYTES {
+            bail!("retained drain archives exceed their aggregate byte bound");
+        }
+        if path != drain_archive_path(protected_root, &bytes) {
+            bail!("retained drain archive differs from its immutable content address");
+        }
+        let bundle: NativeSessionDrainColdArchiveBundle = serde_json::from_slice(&bytes)?;
+        verify_native_session_drain_cold_archive(&bundle, root)?;
+        retained.record_count = retained.record_count.saturating_add(bundle.entries.len());
+        if retained.record_count > MAX_ARCHIVED_DRAIN_RECORDS {
+            bail!("retained drain archives exceed their aggregate record bound");
+        }
+        for entry in bundle.entries {
+            let identity = (entry.project_root.clone(), entry.generation);
+            if let Some(id) = generations.insert(identity, entry.drain_id.clone())
+                && id != entry.drain_id
+            {
+                bail!("retained drain archives disagree on a project's generation identity");
+            }
+            if let Some((_, previous)) = retained.entries.get(&entry.drain_id) {
+                if previous != &entry {
+                    bail!("retained drain archives contain contradictory history");
+                }
+            } else {
+                retained
+                    .entries
+                    .insert(entry.drain_id.clone(), (path.clone(), entry));
+            }
+        }
+    }
+    Ok(retained)
+}
+
+fn persist_drain_archive(
+    protected_root: &Path,
+    bundle: &NativeSessionDrainColdArchiveBundle,
+    root: &ed25519_dalek::VerifyingKey,
+) -> Result<PathBuf> {
+    use std::io::Write as _;
+
+    verify_native_session_drain_cold_archive(bundle, root)?;
+    let bytes = bounded_json(bundle, MAX_DRAIN_COLD_ARCHIVE_BYTES)?.into_bytes();
+    let directory = protected_root.join(DRAIN_COLD_ARCHIVE_DIRECTORY);
+    ensure_runtime_evidence_directory(&directory, true)?;
+    let path = drain_archive_path(protected_root, &bytes);
+    if validate_private_path_if_present(&path)? {
+        if read_runtime_evidence_private_file(&path, MAX_DRAIN_COLD_ARCHIVE_BYTES)?.as_slice()
+            != bytes.as_slice()
+        {
+            bail!("retained drain archive content-address collision");
+        }
+    } else {
+        check_private_directory_capacity(
+            &directory,
+            1,
+            bytes.len(),
+            MAX_RETAINED_DRAIN_ARCHIVES,
+            MAX_RETAINED_DRAIN_ARCHIVE_BYTES,
+            "drain archive",
+            "drain archives",
+        )?;
+        // Partial files stay outside discovery. Include abandoned staging in
+        // a separate bounded budget; a crash never licenses unbounded residue.
+        let staging = protected_root.join(DRAIN_ARCHIVE_STAGING_DIRECTORY);
+        ensure_runtime_evidence_directory(&staging, true)?;
+        check_private_directory_capacity(
+            &staging,
+            1,
+            bytes.len(),
+            4,
+            4 * MAX_DRAIN_COLD_ARCHIVE_BYTES,
+            "drain archive stage",
+            "drain archive stages",
+        )?;
+        let mut staged = tempfile::NamedTempFile::new_in(&staging)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            staged
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        staged.write_all(&bytes)?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist_noclobber(&path)
+            .map_err(|error| error.error)?;
+    }
+    sync_retained_archive(protected_root, &path, DRAIN_COLD_ARCHIVE_DIRECTORY)?;
+    let persisted = read_runtime_evidence_private_file(&path, MAX_DRAIN_COLD_ARCHIVE_BYTES)?;
+    if persisted.as_slice() != bytes.as_slice() {
+        bail!("retained drain archive changed before row retirement");
+    }
+    let verified: NativeSessionDrainColdArchiveBundle = serde_json::from_slice(&persisted)?;
+    verify_native_session_drain_cold_archive(&verified, root)?;
+    Ok(path)
+}
+
+/// Retire only superseded released generations with their original signed
+/// census and terminal supervisor observation. The newest generation for every
+/// project remains the admission authority; no generation is reset or reused.
+/// Pending, held, unapplied, unsigned and indeterminate rows remain hot.
+pub fn compact_native_session_drains_at(
+    protected_root: &Path,
+    request: &NativeSessionDrainCompactRequest,
+) -> Result<NativeSessionDrainCompactReport> {
+    compact_drains_with_archive_limit(protected_root, request, MAX_DRAIN_COLD_ARCHIVE_BYTES)
+}
+
+fn compact_drains_with_archive_limit(
+    protected_root: &Path,
+    request: &NativeSessionDrainCompactRequest,
+    archive_byte_limit: usize,
+) -> Result<NativeSessionDrainCompactReport> {
+    use ed25519_dalek::Signer as _;
+
+    validate_drain_archive_operator(&request.operator_id, &request.reason)?;
+    if request.max_drains_to_archive == 0 || request.max_drains_to_archive > MAX_RETAINED_DRAINS {
+        bail!("drain history compaction requires max-drains in 1..={MAX_RETAINED_DRAINS}");
+    }
+    let before = inspect_native_session_drain_history_at(protected_root)?;
+    let mut report = NativeSessionDrainCompactReport {
+        schema_version: NATIVE_SESSION_DRAIN_COMPACT_SCHEMA.to_owned(),
+        inventory_root: protected_root.to_path_buf(),
+        archived_drains: 0,
+        retired_archived_drains: 0,
+        archive_path: None,
+        archive_sha256: None,
+        after: before.clone(),
+        before,
+    };
+    if !report.before.database_present || report.before.retained_drains == 0 {
+        return Ok(report);
+    }
+    let root = load_runtime_evidence_product_root(
+        &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+    )?;
+    let key = root.verifying_key();
+    let _write_lock = lock_inventory_file(protected_root, false)?;
+    let (before, entries) = retry_snapshot_conflict(|| {
+        let connection = open_capacity_inventory_at(protected_root, false)?
+            .context("native-session inventory disappeared before drain compaction")?;
+        let tx = connection.transaction()?;
+        Ok((
+            drain_history_status_in_tx(&tx)?,
+            read_drain_history_entries(&tx)?,
+        ))
+    })?;
+    report.before = before.clone();
+    report.after = before;
+    let retained = read_retained_drain_archives(protected_root, &key)?;
+    let mut latest = BTreeMap::<&Path, &NativeSessionDrainColdArchiveEntry>::new();
+    for entry in &entries {
+        latest.insert(entry.project_root.as_path(), entry);
+    }
+    let mut candidates = Vec::new();
+    for entry in &entries {
+        let eligible = authenticated_released_drain(entry, &key)?;
+        if let Some((_, archived)) = retained.entries.get(&entry.drain_id)
+            && archived != entry
+        {
+            bail!("retained drain archive conflicts with its current hot row");
+        }
+        let successor = latest[entry.project_root.as_path()];
+        if eligible && entry.generation < successor.generation {
+            // An unsigned high generation must not be invented to make the
+            // genuine current authority appear superseded.
+            decode_drain_archive_entry(successor)?.verify_census(&key)?;
+            candidates.push(entry);
+        }
+    }
+    // Resume published-but-not-retired archives first, even if no capacity
+    // remains for another archive. Both paths share the caller's row budget.
+    candidates.sort_by_key(|entry| !retained.entries.contains_key(&entry.drain_id));
+    let mut resumed = Vec::new();
+    let mut archives_to_sync = BTreeSet::new();
+    let mut bundle = NativeSessionDrainColdArchiveBundle {
+        schema_version: NATIVE_SESSION_DRAIN_COLD_ARCHIVE_SCHEMA.to_owned(),
+        archived_at: Utc::now(),
+        operator_id: request.operator_id.clone(),
+        reason: request.reason.clone(),
+        drain_count: 0,
+        entries_sha256: "0".repeat(64),
+        signing_public_key_hex: hex::encode(key.as_bytes()),
+        signature_hex: "0".repeat(128),
+        entries: Vec::new(),
+    };
+    let byte_limit = archive_byte_limit
+        .min(MAX_DRAIN_COLD_ARCHIVE_BYTES)
+        .min(MAX_RETAINED_DRAIN_ARCHIVE_BYTES - retained.retained_bytes);
+    let remaining_records = MAX_ARCHIVED_DRAIN_RECORDS - retained.record_count;
+    let mut encoded_bytes = serde_json::to_vec(&bundle)?.len();
+    let mut skipped_capacity = false;
+    for entry in candidates {
+        if resumed.len() + bundle.entries.len() >= request.max_drains_to_archive {
+            break;
+        }
+        if let Some((path, _)) = retained.entries.get(&entry.drain_id) {
+            archives_to_sync.insert(path.clone());
+            resumed.push(entry.clone());
+            continue;
+        }
+        let next_bytes = cold_archive_size_after_entry(
+            encoded_bytes,
+            bundle.entries.len(),
+            serde_json::to_vec(entry)?.len(),
+        );
+        if retained.archive_count >= MAX_RETAINED_DRAIN_ARCHIVES
+            || bundle.entries.len() >= remaining_records
+            || next_bytes > byte_limit
+        {
+            skipped_capacity = true;
+            continue;
+        }
+        encoded_bytes = next_bytes;
+        bundle.entries.push(entry.clone());
+    }
+    if skipped_capacity && resumed.is_empty() && bundle.entries.is_empty() {
+        bail!(
+            "no authenticated released drain fits the remaining cold archive budget; hot history is unchanged"
+        );
+    }
+    for path in &archives_to_sync {
+        sync_retained_archive(protected_root, path, DRAIN_COLD_ARCHIVE_DIRECTORY)?;
+        let bytes = read_runtime_evidence_private_file(path, MAX_DRAIN_COLD_ARCHIVE_BYTES)?;
+        if drain_archive_path(protected_root, &bytes) != *path {
+            bail!("retained drain archive changed before resumed retirement");
+        }
+        let verified: NativeSessionDrainColdArchiveBundle = serde_json::from_slice(&bytes)?;
+        verify_native_session_drain_cold_archive(&verified, &key)?;
+    }
+    if !bundle.entries.is_empty() {
+        bundle.entries.sort_by(|left, right| {
+            (&left.project_root, left.generation, left.drain_id.as_str()).cmp(&(
+                &right.project_root,
+                right.generation,
+                right.drain_id.as_str(),
+            ))
+        });
+        bundle.drain_count = bundle.entries.len();
+        bundle.entries_sha256 = drain_archive_entries_sha256(&bundle.entries)?;
+        bundle.signature_hex = hex::encode(
+            root.sign(&drain_archive_signature_preimage(&bundle)?)
+                .to_bytes(),
+        );
+        let bytes = serde_json::to_vec(&bundle)?;
+        if bytes.len() != encoded_bytes || bytes.len() > byte_limit {
+            bail!("native-session drain archive selection exceeded its exact byte budget");
+        }
+        report.archive_path = Some(persist_drain_archive(protected_root, &bundle, &key)?);
+        report.archive_sha256 = Some(hex::encode(Sha256::digest(&bytes)));
+    }
+    if !resumed.is_empty() || !bundle.entries.is_empty() {
+        report.after = retry_snapshot_conflict(|| {
+            let connection = open_capacity_inventory_at(protected_root, false)?
+                .context("native-session inventory disappeared before drain retirement")?;
+            let mut tx = connection.transaction()?;
+            // A fresh bounded scan proves the exact selected bytes and every
+            // current authority still exist. Even an out-of-band DB mutation
+            // cannot retire a changed row or lower the retained generation.
+            let current = read_drain_history_entries(&tx)?;
+            let mut current_by_id = BTreeMap::new();
+            let mut current_latest = BTreeMap::new();
+            for entry in &current {
+                current_by_id.insert(entry.drain_id.as_str(), entry);
+                current_latest.insert(entry.project_root.as_path(), entry);
+            }
+            for entry in resumed.iter().chain(&bundle.entries) {
+                if current_by_id.get(entry.drain_id.as_str()).copied() != Some(entry)
+                    || !authenticated_released_drain(entry, &key)?
+                {
+                    bail!("archived native-session drain changed before retirement");
+                }
+                let successor = current_latest
+                    .get(entry.project_root.as_path())
+                    .copied()
+                    .context("archived native-session drain lost its current authority")?;
+                if successor != latest[entry.project_root.as_path()]
+                    || successor.generation <= entry.generation
+                {
+                    bail!(
+                        "drain compaction cannot change or retire the latest admission generation"
+                    );
+                }
+                decode_drain_archive_entry(successor)?.verify_census(&key)?;
+            }
+            for entry in resumed.iter().chain(&bundle.entries) {
+                tx.execute_with_params(
+                    "DELETE FROM native_session_drains
+                     WHERE drain_id = ?1 AND project_root = ?2 AND generation = ?3 AND state_json = ?4;",
+                    &[
+                        SqliteValue::Text(entry.drain_id.clone().into()),
+                        SqliteValue::Text(project_key(&entry.project_root)?.to_owned().into()),
+                        SqliteValue::Integer(i64::try_from(entry.generation)?),
+                        SqliteValue::Text(entry.state_json.clone().into()),
+                    ],
+                )?;
+            }
+            let after = drain_history_status_in_tx(&tx)?;
+            if after
+                .retained_drains
+                .checked_add(resumed.len() + bundle.entries.len())
+                != Some(current.len())
+            {
+                bail!("native-session drain retirement changed an unexpected row population");
+            }
+            tx.commit()?;
+            protect_sidecars(protected_root)?;
+            Ok(after)
+        })?;
+        report.archived_drains = bundle.entries.len();
+        report.retired_archived_drains = resumed.len();
+    }
+    Ok(report)
+}
+
+pub fn compact_local_native_session_drains(
+    request: &NativeSessionDrainCompactRequest,
+) -> Result<NativeSessionDrainCompactReport> {
+    compact_native_session_drains_at(&inventory_root()?, request)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8940,6 +9680,429 @@ mod tests {
             control_scopes: Some(Vec::new()),
             source_capsule: None,
         }
+    }
+
+    fn drain_compaction_request(limit: usize) -> NativeSessionDrainCompactRequest {
+        NativeSessionDrainCompactRequest {
+            max_drains_to_archive: limit,
+            operator_id: "drain-compaction-test".to_owned(),
+            reason: "Retain authenticated historical drains before reclaiming capacity".to_owned(),
+        }
+    }
+
+    fn drain_compaction_rows(root: &Path) -> Vec<NativeSessionDrainColdArchiveEntry> {
+        let connection = open_inventory(root, false).unwrap().unwrap();
+        let mut tx = connection.transaction().unwrap();
+        let entries = read_drain_history_entries(&tx).unwrap();
+        tx.commit().unwrap();
+        entries
+    }
+
+    fn seed_released_drain_history(
+        root: &Path,
+        project: &Path,
+        marker: u8,
+        count: u64,
+    ) -> Vec<NativeSessionDrainColdArchiveEntry> {
+        let mut admission = fixture(root, marker);
+        admission.project_root = project.to_path_buf();
+        admission.entrypoint = project.join("index.js");
+        drop(NativeSessionInventoryGuard::admit(root, admission, 0).unwrap());
+        for generation in 1..=count {
+            let actions =
+                fleet_application_checkpoint(&action_history(generation), "prod").unwrap();
+            let begun = begin_drain_at(root, project, "node-a", "prod", &actions).unwrap();
+            assert_eq!(begun.generation, generation);
+            let finished = finish_drain_at(root, project, "node-a", "prod", &actions).unwrap();
+            assert!(finished.checkpoint.is_complete());
+            attest_drain_at(root, project, "node-a", "prod", &actions).unwrap();
+        }
+        drain_compaction_rows(root)
+    }
+
+    fn sign_drain_archive_fixture(bundle: &mut NativeSessionDrainColdArchiveBundle) {
+        use ed25519_dalek::Signer as _;
+
+        let root_key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+        bundle.entries_sha256 = drain_archive_entries_sha256(&bundle.entries).unwrap();
+        bundle.signature_hex = hex::encode(
+            root_key
+                .sign(&drain_archive_signature_preimage(bundle).unwrap())
+                .to_bytes(),
+        );
+    }
+
+    fn drain_archive_fixture(
+        entries: Vec<NativeSessionDrainColdArchiveEntry>,
+    ) -> NativeSessionDrainColdArchiveBundle {
+        let root_key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+        let mut bundle = NativeSessionDrainColdArchiveBundle {
+            schema_version: NATIVE_SESSION_DRAIN_COLD_ARCHIVE_SCHEMA.to_owned(),
+            archived_at: Utc::now(),
+            operator_id: "drain-compaction-test".to_owned(),
+            reason: "Retain authenticated historical drains before reclaiming capacity".to_owned(),
+            drain_count: entries.len(),
+            entries_sha256: String::new(),
+            signing_public_key_hex: hex::encode(root_key.verifying_key().as_bytes()),
+            signature_hex: String::new(),
+            entries,
+        };
+        sign_drain_archive_fixture(&mut bundle);
+        bundle
+    }
+
+    #[test]
+    fn drain_compaction_preserves_latest_generation_and_original_archive_bytes_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let project = temp.path().join("project");
+        let original = seed_released_drain_history(&root, &project, 171, 3);
+        let report = compact_native_session_drains_at(&root, &drain_compaction_request(1)).unwrap();
+        assert_eq!(report.schema_version, NATIVE_SESSION_DRAIN_COMPACT_SCHEMA);
+        assert_eq!(report.archived_drains, 1);
+        assert_eq!(report.retired_archived_drains, 0);
+        assert_eq!(report.before.retained_drains, 3);
+        assert_eq!(report.after.retained_drains, 2);
+        assert_eq!(drain_compaction_rows(&root), original[1..]);
+        assert_eq!(
+            inspect_native_session_drain_history_at(&root).unwrap(),
+            report.after
+        );
+        let archive_bytes = std::fs::read(report.archive_path.as_ref().unwrap()).unwrap();
+        let archive_sha256 = hex::encode(Sha256::digest(&archive_bytes));
+        assert_eq!(
+            report.archive_sha256.as_deref(),
+            Some(archive_sha256.as_str())
+        );
+        let bundle: NativeSessionDrainColdArchiveBundle =
+            serde_json::from_slice(&archive_bytes).unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
+        verify_native_session_drain_cold_archive(&bundle, &key).unwrap();
+        assert_eq!(bundle.entries, original[..1]);
+        assert_eq!(admission_ticket_at(&root, &project).unwrap(), 3);
+
+        let actions = fleet_application_checkpoint(&action_history(4), "prod").unwrap();
+        let next = begin_drain_at(&root, &project, "node-a", "prod", &actions).unwrap();
+        assert_eq!(next.generation, 4);
+        assert!(next.checkpoint.fence_held);
+        assert!(admission_ticket_at(&root, &project).is_err());
+    }
+
+    #[test]
+    fn drain_compaction_orders_multiple_scopes_by_the_archive_contract() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let nested = temp.path().join("scope/a/b");
+        let sibling = temp.path().join("scope/a-b");
+        seed_released_drain_history(&root, &nested, 172, 2);
+        seed_released_drain_history(&root, &sibling, 173, 2);
+        let report = compact_native_session_drains_at(&root, &drain_compaction_request(2)).unwrap();
+        assert_eq!(report.archived_drains, 2);
+        let remaining = drain_compaction_rows(&root);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|entry| entry.generation == 2));
+        let bytes = std::fs::read(report.archive_path.unwrap()).unwrap();
+        let bundle: NativeSessionDrainColdArchiveBundle = serde_json::from_slice(&bytes).unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
+        verify_native_session_drain_cold_archive(&bundle, &key).unwrap();
+        assert_eq!(bundle.entries.len(), 2);
+        assert!(bundle.entries[0].project_root < bundle.entries[1].project_root);
+    }
+
+    #[test]
+    fn drain_compaction_resumes_durable_publication_without_new_archive_capacity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let project = temp.path().join("project");
+        let original = seed_released_drain_history(&root, &project, 174, 3);
+        let bundle = drain_archive_fixture(original[..1].to_vec());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
+        let archive_path = persist_drain_archive(&root, &bundle, &key).unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+        // This is the crash boundary: evidence is durable, but every original
+        // hot row remains present after reopening the inventory.
+        assert_eq!(drain_compaction_rows(&root), original);
+        let report =
+            compact_drains_with_archive_limit(&root, &drain_compaction_request(1), 0).unwrap();
+        assert_eq!(report.archived_drains, 0);
+        assert_eq!(report.retired_archived_drains, 1);
+        assert!(report.archive_path.is_none());
+        assert_eq!(drain_compaction_rows(&root), original[1..]);
+        assert_eq!(std::fs::read(&archive_path).unwrap(), archive_bytes);
+        assert_eq!(
+            std::fs::read_dir(root.join(DRAIN_COLD_ARCHIVE_DIRECTORY))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(compact_drains_with_archive_limit(&root, &drain_compaction_request(1), 0).is_err());
+        assert_eq!(drain_compaction_rows(&root), original[1..]);
+    }
+
+    #[test]
+    fn drain_compaction_refuses_poisoned_archives_before_mutating_hot_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let project = temp.path().join("project");
+        let original = seed_released_drain_history(&root, &project, 175, 3);
+        let bundle = drain_archive_fixture(original[..1].to_vec());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
+        let archive_path = persist_drain_archive(&root, &bundle, &key).unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+        std::fs::write(&archive_path, b"{}").unwrap();
+        assert!(compact_native_session_drains_at(&root, &drain_compaction_request(1)).is_err());
+        assert_eq!(drain_compaction_rows(&root), original);
+        std::fs::write(&archive_path, &archive_bytes).unwrap();
+
+        let mut changed = decode_drain_archive_entry(&original[0]).unwrap();
+        changed.actions_applied = false;
+        let connection = open_inventory(&root, false).unwrap().unwrap();
+        let mut tx = connection.transaction().unwrap();
+        tx.execute_with_params(
+            "UPDATE native_session_drains SET state_json = ?1 WHERE drain_id = ?2;",
+            &[
+                SqliteValue::Text(serde_json::to_string(&changed).unwrap().into()),
+                SqliteValue::Text(changed.drain_id.into()),
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(connection);
+        let retained = drain_compaction_rows(&root);
+        assert!(compact_native_session_drains_at(&root, &drain_compaction_request(1)).is_err());
+        assert_eq!(drain_compaction_rows(&root), retained);
+    }
+
+    #[test]
+    fn drain_compaction_preserves_superseded_held_and_unproven_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let admission = fixture(&root, 176);
+        let project = admission.project_root.clone();
+        drop(NativeSessionInventoryGuard::admit(&root, admission, 0).unwrap());
+        let mut history = vec![maintenance_action("held-history", None)];
+        for stage in 0..3 {
+            if stage == 1 {
+                history.push(maintenance_action("resume-history", Some("held-history")));
+            } else if stage == 2 {
+                history.push(action_history(1).remove(0));
+            }
+            let checkpoint = fleet_application_checkpoint(&history, "prod").unwrap();
+            super::begin_drain_at(&root, &project, "node-a", "prod", &checkpoint, &history)
+                .unwrap();
+            finish_drain_at(&root, &project, "node-a", "prod", &checkpoint).unwrap();
+            attest_drain_at(&root, &project, "node-a", "prod", &checkpoint).unwrap();
+        }
+        let original = drain_compaction_rows(&root);
+        assert!(decode_drain_archive_entry(&original[0]).unwrap().fence_held);
+        let report =
+            compact_native_session_drains_at(&root, &drain_compaction_request(10)).unwrap();
+        assert_eq!(report.archived_drains, 1);
+        assert_eq!(
+            drain_compaction_rows(&root),
+            vec![original[0].clone(), original[2].clone()]
+        );
+
+        for case in 0..4 {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("evidence");
+            let project = temp.path().join("project");
+            seed_released_drain_history(&root, &project, 177, 2);
+            let original = drain_compaction_rows(&root);
+            let mut changed = decode_drain_archive_entry(&original[0]).unwrap();
+            match case {
+                0 => changed.actions_applied = false,
+                1 => changed.fence_held = true,
+                2 => changed.census_signature_hex = None,
+                3 => changed.attested_checkpoint = None,
+                _ => unreachable!(),
+            }
+            let connection = open_inventory(&root, false).unwrap().unwrap();
+            let mut tx = connection.transaction().unwrap();
+            tx.execute_with_params(
+                "UPDATE native_session_drains SET state_json = ?1 WHERE drain_id = ?2;",
+                &[
+                    SqliteValue::Text(serde_json::to_string(&changed).unwrap().into()),
+                    SqliteValue::Text(changed.drain_id.into()),
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            drop(connection);
+            let before = drain_compaction_rows(&root);
+            let report =
+                compact_native_session_drains_at(&root, &drain_compaction_request(10)).unwrap();
+            assert_eq!(report.archived_drains, 0, "case {case}");
+            assert_eq!(drain_compaction_rows(&root), before, "case {case}");
+        }
+    }
+
+    #[test]
+    fn drain_compaction_does_not_upgrade_an_old_pending_supervisor_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let admission = fixture(&root, 178);
+        let project = admission.project_root.clone();
+        let guard = NativeSessionInventoryGuard::admit(&root, admission, 0).unwrap();
+        let first = fleet_application_checkpoint(&action_history(1), "prod").unwrap();
+        begin_drain_at(&root, &project, "node-a", "prod", &first).unwrap();
+        finish_drain_at(&root, &project, "node-a", "prod", &first).unwrap();
+        let pending = attest_drain_at(&root, &project, "node-a", "prod", &first).unwrap();
+        assert_eq!(pending.checkpoint.pending_sessions, 1);
+        drop(guard);
+        assert!(
+            finish_drain_at(&root, &project, "node-a", "prod", &first)
+                .unwrap()
+                .checkpoint
+                .is_complete()
+        );
+        // The old signed observation is intentionally not renewed after the
+        // outcome arrives. A later generation is not proof for an earlier one.
+        let next = fleet_application_checkpoint(&action_history(2), "prod").unwrap();
+        begin_drain_at(&root, &project, "node-a", "prod", &next).unwrap();
+        finish_drain_at(&root, &project, "node-a", "prod", &next).unwrap();
+        attest_drain_at(&root, &project, "node-a", "prod", &next).unwrap();
+        let original = drain_compaction_rows(&root);
+        let report =
+            compact_native_session_drains_at(&root, &drain_compaction_request(10)).unwrap();
+        assert_eq!(report.archived_drains, 0);
+        assert_eq!(drain_compaction_rows(&root), original);
+    }
+
+    #[test]
+    fn drain_archive_rejects_changed_census_and_terminal_proofs_even_when_resigned() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let project = temp.path().join("project");
+        seed_released_drain_history(&root, &project, 179, 2);
+        let original = drain_archive_fixture(drain_compaction_rows(&root)[..1].to_vec());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
+        verify_native_session_drain_cold_archive(&original, &key).unwrap();
+        let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[18; 32]).verifying_key();
+        assert!(verify_native_session_drain_cold_archive(&original, &wrong_key).is_err());
+        for case in 0..9 {
+            let mut changed = original.clone();
+            let mut drain = decode_drain_archive_entry(&changed.entries[0]).unwrap();
+            match case {
+                0 => drain.actions_applied = false,
+                1 => drain.fence_held = true,
+                2 => drain.census_signature_hex = None,
+                3 => drain.attested_checkpoint = None,
+                4 => {
+                    drain.generation += 1;
+                    changed.entries[0].generation = drain.generation;
+                }
+                5 => drain.node_id = "other-node".to_owned(),
+                6 => {
+                    let checkpoint = drain.attested_checkpoint.as_mut().unwrap();
+                    checkpoint.terminal_sessions = 0;
+                    checkpoint.pending_sessions = checkpoint.admitted_sessions;
+                }
+                7 => drain.session_nonces.push(uuid::Uuid::now_v7().to_string()),
+                8 => changed.entries[0].project_root.push("."),
+                _ => unreachable!(),
+            }
+            changed.entries[0].state_json = serde_json::to_string(&drain).unwrap();
+            // A new envelope signature cannot erase the original census or
+            // certify a different terminal observation.
+            sign_drain_archive_fixture(&mut changed);
+            assert!(
+                verify_native_session_drain_cold_archive(&changed, &key).is_err(),
+                "case {case}"
+            );
+        }
+        let mut duplicate = original.clone();
+        duplicate.entries[0].state_json = format!(
+            "{{\"fence_held\":false,{}",
+            duplicate.entries[0].state_json.strip_prefix('{').unwrap(),
+        );
+        sign_drain_archive_fixture(&mut duplicate);
+        assert!(verify_native_session_drain_cold_archive(&duplicate, &key).is_err());
+        let mut changed_metadata = original;
+        changed_metadata.reason = "unsigned different purpose".to_owned();
+        assert!(verify_native_session_drain_cold_archive(&changed_metadata, &key).is_err());
+    }
+
+    #[test]
+    fn drain_compaction_bounds_requests_and_does_not_provision_an_empty_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("absent");
+        let status = inspect_native_session_drain_history_at(&root).unwrap();
+        assert!(!status.database_present);
+        let report = compact_native_session_drains_at(&root, &drain_compaction_request(1)).unwrap();
+        assert_eq!(report.before, status);
+        assert_eq!(report.after, status);
+        assert!(!root.exists());
+        for limit in [0, MAX_RETAINED_DRAINS + 1] {
+            assert!(
+                compact_native_session_drains_at(&root, &drain_compaction_request(limit)).is_err()
+            );
+        }
+        let mut invalid = drain_compaction_request(1);
+        invalid.operator_id.clear();
+        assert!(compact_native_session_drains_at(&root, &invalid).is_err());
+        assert!(!root.exists());
+        let project = temp.path().join("project");
+        seed_released_drain_history(&root, &project, 180, 2);
+        let original = drain_compaction_rows(&root);
+        assert!(compact_drains_with_archive_limit(&root, &drain_compaction_request(1), 1).is_err());
+        assert_eq!(drain_compaction_rows(&root), original);
+        assert!(!root.join(DRAIN_COLD_ARCHIVE_DIRECTORY).exists());
+    }
+
+    #[test]
+    fn drain_compaction_reclaims_capacity_without_discarding_unsealed_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let project = temp.path().join("project");
+        seed_released_drain_history(&root, &project, 181, 2);
+        let original = drain_compaction_rows(&root);
+        let template = decode_drain_archive_entry(&original[0]).unwrap();
+        let connection = open_inventory(&root, false).unwrap().unwrap();
+        let mut tx = connection.transaction().unwrap();
+        // Historical unsealed generations occupy the real configured limit.
+        // None is eligible for archive or for fabricated terminal evidence.
+        for index in 2..MAX_RETAINED_DRAINS {
+            let mut drain = template.clone();
+            drain.drain_id = uuid::Uuid::now_v7().to_string();
+            drain.project_root = temp.path().join(format!("legacy-project-{index}"));
+            drain.generation = 1;
+            drain.census_signature_hex = None;
+            drain.attested_checkpoint = None;
+            tx.execute_with_params(
+                "INSERT INTO native_session_drains(drain_id, project_root, generation, state_json)
+                 VALUES (?1, ?2, ?3, ?4);",
+                &[
+                    SqliteValue::Text(drain.drain_id.clone().into()),
+                    SqliteValue::Text(project_key(&drain.project_root).unwrap().to_owned().into()),
+                    SqliteValue::Integer(1),
+                    SqliteValue::Text(serde_json::to_string(&drain).unwrap().into()),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(connection);
+        let next = fleet_application_checkpoint(&action_history(3), "prod").unwrap();
+        let error = begin_drain_at(&root, &project, "node-a", "prod", &next).unwrap_err();
+        assert!(error.to_string().contains("compact-drains"));
+        assert_eq!(
+            inspect_native_session_drain_history_at(&root)
+                .unwrap()
+                .retained_drains,
+            MAX_RETAINED_DRAINS
+        );
+        let report = compact_native_session_drains_at(&root, &drain_compaction_request(1)).unwrap();
+        assert_eq!(report.archived_drains, 1);
+        assert_eq!(report.after.retained_drains, MAX_RETAINED_DRAINS - 1);
+        let resumed = begin_drain_at(&root, &project, "node-a", "prod", &next).unwrap();
+        assert_eq!(resumed.generation, 3);
+        assert_eq!(
+            inspect_native_session_drain_history_at(&root)
+                .unwrap()
+                .retained_drains,
+            MAX_RETAINED_DRAINS
+        );
     }
 
     fn operator_fixture(

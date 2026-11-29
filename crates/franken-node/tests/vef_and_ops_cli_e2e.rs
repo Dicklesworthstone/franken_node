@@ -1280,6 +1280,99 @@ fn ops_session_inventory_empty_state_is_inspectable_without_provisioning_authori
 
 #[cfg(all(unix, feature = "engine"))]
 #[test]
+fn ops_drain_history_compaction_empty_state_and_invalid_requests_are_read_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let state_home = dir.path().join("operator-state");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_franken-node"))
+            .current_dir(dir.path())
+            .env_remove("FRANKEN_NODE_PROFILE")
+            .env("XDG_STATE_HOME", &state_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let status = run(&["ops", "session-inventory", "drain-status", "--json"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let value: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        value["schema_version"],
+        "franken-node/native-session-drain-history/v1"
+    );
+    assert_eq!(value["quiescence_certified"], false);
+    assert_eq!(value["history"]["database_present"], false);
+    assert_eq!(value["history"]["retained_drains"], 0);
+    assert_eq!(value["history"]["retained_bytes"], 0);
+    assert!(!state_home.exists());
+
+    let compact = run(&[
+        "ops",
+        "session-inventory",
+        "compact-drains",
+        "--max-drains",
+        "1",
+        "--operator-id",
+        "test-operator",
+        "--reason",
+        "retain settled fleet history",
+        "--json",
+    ]);
+    assert!(
+        compact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compact.stderr)
+    );
+    let value: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(
+        value["schema_version"],
+        "franken-node/native-session-drain-compact/v1"
+    );
+    assert_eq!(value["archived_drains"], 0);
+    assert_eq!(value["retired_archived_drains"], 0);
+    assert_eq!(value["before"], value["after"]);
+    assert!(value.get("archive_path").is_none());
+    assert!(
+        !state_home.exists(),
+        "empty compaction must not provision authority"
+    );
+
+    let human = run(&["ops", "session-inventory", "drain-status"]);
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("drains=0/"));
+    assert!(text.contains("retained_bytes=0/"));
+    assert!(text.contains("quiescence_certified=false"));
+
+    for limit in ["0", "16385"] {
+        let invalid = run(&[
+            "ops",
+            "session-inventory",
+            "compact-drains",
+            "--max-drains",
+            limit,
+            "--operator-id",
+            "test-operator",
+            "--reason",
+            "retain settled fleet history",
+            "--json",
+        ]);
+        assert!(!invalid.status.success(), "limit {limit} must be refused");
+        let value: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+        assert_eq!(value["schema_version"], "franken-node/ops-error-cli/v1");
+        assert_eq!(value["command"], "ops.session-inventory");
+        assert!(
+            !state_home.exists(),
+            "invalid limits must not create evidence"
+        );
+    }
+}
+
+#[cfg(all(unix, feature = "engine"))]
+#[test]
 fn ops_session_inventory_refuses_a_linked_runtime_evidence_root() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
@@ -1293,7 +1386,7 @@ fn ops_session_inventory_refuses_a_linked_runtime_evidence_root() {
     let sentinel = outside.join("sentinel");
     std::fs::write(&sentinel, b"preserve retained evidence").unwrap();
     symlink(&outside, product.join("runtime-evidence")).unwrap();
-    for verb in ["status", "recover"] {
+    for verb in ["status", "recover", "drain-status"] {
         let out = Command::new(env!("CARGO_BIN_EXE_franken-node"))
             .current_dir(dir.path())
             .env_remove("FRANKEN_NODE_PROFILE")
