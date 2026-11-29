@@ -75,7 +75,7 @@ use frankenengine_extension_host::host_io::{
 use frankenengine_extension_host::process_spawn::{
     NativeProcessSpawn, ProcessSignal, ProcessSpawnCapability, ProcessSpawnControl,
     ProcessSpawnError, ProcessSpawnLimits, ProcessSpawnOutcome, ProcessSpawnPolicy,
-    ProcessSpawnProvider, ProcessSpawnRequest, ProcessStdioMode,
+    ProcessSpawnProvider, ProcessSpawnRequest, ProcessSpawnResponse, ProcessStdioMode,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -122,17 +122,18 @@ const NATIVE_ENGINE_WORKER_NAME: &str = "franken-node-native-engine";
 /// before Clap so the worker can never recursively enter the public `run`
 /// command.
 ///
-/// Version 9 requires durable supervisor acknowledgment before provider I/O. Advance the
-/// marker, frame and schema together: a configured older worker must reject the
-/// request before executing under the stronger contract.
+/// Version 10 retains durable supervisor acknowledgment before provider I/O and
+/// binds child terminal accounting to the signed process-effect ledger. Advance
+/// the marker, frame and schema together so older workers cannot imply the new
+/// terminal-accounting contract.
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_WORKER_ARG: &str = "__franken-native-session-worker-v9";
+const NATIVE_SESSION_WORKER_ARG: &str = "__franken-native-session-worker-v10";
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_SCHEMA: &str = "franken-node/native-session/v9";
+const NATIVE_SESSION_SCHEMA: &str = "franken-node/native-session/v10";
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_FRAME_MAGIC: &[u8; 12] = b"FNNS-IPC-V9\0";
+const NATIVE_SESSION_FRAME_MAGIC: &[u8; 12] = b"FNNS-IPCV10\0";
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_PROTOCOL_VERSION: u32 = 9;
+const NATIVE_SESSION_PROTOCOL_VERSION: u32 = 10;
 #[cfg(feature = "engine")]
 const NATIVE_SESSION_FRAME_HEADER_BYTES: usize = 12 + 4 + 8 + 32;
 #[cfg(feature = "engine")]
@@ -141,6 +142,12 @@ pub(super) const NATIVE_SESSION_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const NATIVE_SESSION_MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 #[cfg(feature = "engine")]
 const NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES: usize = 1024;
+#[cfg(feature = "engine")]
+const NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(feature = "engine")]
+const NATIVE_SESSION_MAX_PROCESS_OUTCOMES: usize = 1024;
+#[cfg(feature = "engine")]
+const NATIVE_PROCESS_OUTCOMES_SCHEMA: &str = "franken-node/native-process-outcomes/v1";
 #[cfg(feature = "engine")]
 pub(super) const NATIVE_SESSION_MAX_EFFECT_WAL_EVENTS: usize = 2048;
 #[cfg(feature = "engine")]
@@ -668,9 +675,44 @@ enum NativeSessionOutputFrame {
         nonce: String,
         sequence: u64,
     },
+    /// Openings of the existing signed receipt commitments, never a separate
+    /// trust anchor. Kept on the private worker pipe and absent from run output.
+    ProcessOutcomes {
+        schema_version: String,
+        nonce: String,
+        openings: Vec<NativeProcessOutcomeOpening>,
+    },
     Final {
         response: Box<NativeSessionResponse>,
     },
+}
+
+#[cfg(feature = "engine")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeProcessOutcomeOpening {
+    sequence: u64,
+    request: ProcessSpawnRequest,
+    response: ProcessSpawnResponse,
+}
+
+#[cfg(feature = "engine")]
+#[derive(Serialize)]
+struct NativeProcessOutcomeOpeningRef<'a> {
+    sequence: u64,
+    request: &'a ProcessSpawnRequest,
+    response: &'a ProcessSpawnResponse,
+}
+
+/// Serialize borrowed journal entries so optional terminal accounting does not
+/// clone captured arguments or child output before enforcing its byte budget.
+#[cfg(feature = "engine")]
+#[derive(Serialize)]
+struct NativeProcessOutcomesFrame<'a> {
+    message_type: &'static str,
+    schema_version: &'static str,
+    nonce: &'a str,
+    openings: Vec<NativeProcessOutcomeOpeningRef<'a>>,
 }
 
 #[cfg(feature = "engine")]
@@ -1448,21 +1490,59 @@ fn provision_runtime_evidence_session(
 }
 
 #[cfg(feature = "engine")]
+fn encode_bounded_native_session_payload<T: Serialize>(
+    value: &T,
+    payload_cap: usize,
+) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
+    struct BoundedPayload {
+        bytes: Zeroizing<Vec<u8>>,
+        cap: usize,
+        exceeded: bool,
+    }
+
+    impl Write for BoundedPayload {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.cap.saturating_sub(self.bytes.len()) {
+                self.exceeded = true;
+                return Err(io::Error::other(
+                    "native-session payload byte bound reached",
+                ));
+            }
+            self.bytes
+                .try_reserve(bytes.len())
+                .map_err(io::Error::other)?;
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut payload = BoundedPayload {
+        bytes: Zeroizing::new(Vec::new()),
+        cap: payload_cap,
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer(&mut payload, value) {
+        return Err(if payload.exceeded {
+            format!("native-session frame payload exceeded {payload_cap} bytes")
+        } else {
+            format!("failed serializing native-session frame: {error}")
+        });
+    }
+    Ok(payload.bytes)
+}
+
+#[cfg(feature = "engine")]
 fn encode_native_session_frame<T: Serialize>(
     value: &T,
     payload_cap: usize,
 ) -> std::result::Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
 
-    let payload = Zeroizing::new(
-        serde_json::to_vec(value)
-            .map_err(|error| format!("failed serializing native-session frame: {error}"))?,
-    );
-    if payload.len() > payload_cap {
-        return Err(format!(
-            "native-session frame payload exceeded {payload_cap} bytes"
-        ));
-    }
+    let payload = encode_bounded_native_session_payload(value, payload_cap)?;
     let payload_len = u64::try_from(payload.len())
         .map_err(|_| "native-session frame length does not fit u64".to_string())?;
     let digest = Sha256::digest(&payload);
@@ -1623,6 +1703,12 @@ enum NativeSessionJournalFrame {
         nonce: String,
         sequence: u64,
     },
+    ProcessOutcomes {
+        schema_version: String,
+        nonce: String,
+        #[serde(rename = "openings")]
+        _openings: serde::de::IgnoredAny,
+    },
     Final {
         #[serde(rename = "response")]
         _response: serde::de::IgnoredAny,
@@ -1654,7 +1740,9 @@ struct NativeSessionDurableOutput {
     journal: crate::ops::native_session_journal::NativeSessionEffectJournalWriter,
     commands: std::sync::mpsc::SyncSender<NativeSessionControlCommand>,
     offset: usize,
+    journal_bytes: usize,
     started: bool,
+    process_outcomes_seen: bool,
     final_seen: bool,
     allow_test_harness_noise: bool,
 }
@@ -1719,6 +1807,15 @@ impl NativeSessionDurableOutput {
                 NATIVE_SESSION_MAX_RESPONSE_BYTES,
                 false,
             )?;
+            if !matches!(frame, NativeSessionJournalFrame::Final { .. }) {
+                self.journal_bytes = self
+                    .journal_bytes
+                    .checked_add(frame_len)
+                    .filter(|total| *total <= NATIVE_SESSION_MAX_EFFECT_WAL_STREAM_BYTES)
+                    .ok_or_else(|| {
+                        "native-session journal stream exceeded its byte budget".to_string()
+                    })?;
+            }
             match frame {
                 NativeSessionJournalFrame::HostEffectAdmitted {
                     schema_version,
@@ -1753,6 +1850,23 @@ impl NativeSessionDurableOutput {
                         format!("cannot retain native provider return: {error}")
                     })?;
                 }
+                NativeSessionJournalFrame::ProcessOutcomes {
+                    schema_version,
+                    nonce,
+                    ..
+                } => {
+                    if self.process_outcomes_seen
+                        || schema_version != NATIVE_PROCESS_OUTCOMES_SCHEMA
+                        || nonce != self.nonce
+                        || payload_bytes > NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES
+                    {
+                        return Err(
+                            "native-session process outcomes have invalid authority, order or size"
+                                .to_string(),
+                        );
+                    }
+                    self.process_outcomes_seen = true;
+                }
                 NativeSessionJournalFrame::Final { .. } => self.final_seen = true,
             }
             self.offset += frame_len;
@@ -1766,7 +1880,8 @@ impl NativeSessionDurableOutput {
         nonce: &str,
         bytes: u64,
     ) -> std::result::Result<(), String> {
-        if schema != NATIVE_EFFECT_WAL_SCHEMA
+        if self.process_outcomes_seen
+            || schema != NATIVE_EFFECT_WAL_SCHEMA
             || nonce != self.nonce
             || bytes > NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES as u64
         {
@@ -1805,6 +1920,7 @@ fn parse_native_session_output(
     // made decoding an I/O-heavy session quadratic in its effect count.
     // Final responses do not consume the WAL budget.
     let mut wal_events = 0_usize;
+    let mut journal_bytes = 0_usize;
 
     while offset < output.len() {
         let remaining = &output[offset..];
@@ -1839,6 +1955,14 @@ fn parse_native_session_output(
             NativeSessionOutputFrame::HostEffectAdmitted { .. }
                 | NativeSessionOutputFrame::HostEffectCompleted { .. }
         );
+        if matches!(frame, NativeSessionOutputFrame::ProcessOutcomes { .. })
+            && payload_len > NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES
+        {
+            parsed.protocol_error = Some(format!(
+                "native-session process outcomes exceeded {NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES} bytes"
+            ));
+            break;
+        }
         if is_wal_event && payload_len > NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES {
             parsed.protocol_error = Some(format!(
                 "native-session effect WAL event exceeded {} bytes",
@@ -1857,6 +1981,17 @@ fn parse_native_session_output(
             // The admission bound above makes this increment overflow-free.
             wal_events += 1;
         }
+        if !matches!(frame, NativeSessionOutputFrame::Final { .. }) {
+            let Some(total) = journal_bytes
+                .checked_add(frame_len)
+                .filter(|total| *total <= NATIVE_SESSION_MAX_EFFECT_WAL_STREAM_BYTES)
+            else {
+                parsed.protocol_error =
+                    Some("native-session journal stream exceeded its byte budget".to_string());
+                break;
+            };
+            journal_bytes = total;
+        }
         parsed.frames.push(frame);
         offset = match offset.checked_add(frame_len) {
             Some(offset) => offset,
@@ -1874,6 +2009,7 @@ fn parse_native_session_output(
 #[cfg(feature = "engine")]
 struct ReconciledNativeSessionOutput {
     entries: Vec<NativeEffectWalEntry>,
+    process_outcomes: Option<Vec<NativeProcessOutcomeOpening>>,
     response: Option<NativeSessionResponse>,
     protocol_error: Option<String>,
 }
@@ -1884,6 +2020,7 @@ fn reconcile_native_session_output(
     expected_nonce: &str,
 ) -> ReconciledNativeSessionOutput {
     let mut entries = Vec::<NativeEffectWalEntry>::new();
+    let mut process_outcomes = None;
     let mut response = None;
     let parse_error = parsed.protocol_error;
     let mut protocol_error = None;
@@ -1902,6 +2039,19 @@ fn reconcile_native_session_output(
             set_error(
                 &mut protocol_error,
                 "native-session output frame followed the final response".to_string(),
+            );
+            break;
+        }
+        if process_outcomes.is_some()
+            && matches!(
+                frame,
+                NativeSessionOutputFrame::HostEffectAdmitted { .. }
+                    | NativeSessionOutputFrame::HostEffectCompleted { .. }
+            )
+        {
+            set_error(
+                &mut protocol_error,
+                "native-session provider event followed terminal process accounting".to_string(),
             );
             break;
         }
@@ -2008,6 +2158,25 @@ fn reconcile_native_session_output(
                 }
                 entry.state = NativeEffectWalState::ProviderReturned;
             }
+            NativeSessionOutputFrame::ProcessOutcomes {
+                schema_version,
+                nonce,
+                openings,
+            } => {
+                if process_outcomes.is_some()
+                    || schema_version != NATIVE_PROCESS_OUTCOMES_SCHEMA
+                    || !crate::security::constant_time::ct_eq(&nonce, expected_nonce)
+                    || openings.len() > NATIVE_SESSION_MAX_PROCESS_OUTCOMES
+                {
+                    set_error(
+                        &mut protocol_error,
+                        "native-session process outcomes have invalid authority, order or count"
+                            .to_string(),
+                    );
+                    continue;
+                }
+                process_outcomes = Some(openings);
+            }
             NativeSessionOutputFrame::Final {
                 response: final_response,
             } => response = Some(*final_response),
@@ -2019,6 +2188,7 @@ fn reconcile_native_session_output(
 
     ReconciledNativeSessionOutput {
         entries,
+        process_outcomes,
         response,
         protocol_error,
     }
@@ -2771,6 +2941,7 @@ struct NativeEffectWalWriter {
     next_sequence: u64,
     emitted_events: usize,
     emitted_bytes: usize,
+    process_outcomes_written: bool,
     failed: Option<String>,
     admission_acks: NativeEffectAdmissionAcks,
     #[cfg(test)]
@@ -2804,6 +2975,7 @@ impl NativeEffectWalWriter {
             next_sequence: 0,
             emitted_events: 0,
             emitted_bytes: 0,
+            process_outcomes_written: false,
             failed: None,
             admission_acks,
             #[cfg(test)]
@@ -2824,6 +2996,11 @@ impl NativeEffectWalWriter {
     fn write_frame(&mut self, frame: &NativeEffectWalFrame) -> std::result::Result<(), String> {
         if let Some(error) = self.failed.as_ref() {
             return Err(error.clone());
+        }
+        if self.process_outcomes_written {
+            return Err(self.fail(
+                "native provider event cannot follow terminal process accounting".to_string(),
+            ));
         }
         if self.emitted_events >= NATIVE_SESSION_MAX_EFFECT_WAL_EVENTS {
             return Err(self.fail(format!(
@@ -2856,6 +3033,72 @@ impl NativeEffectWalWriter {
             )));
         }
         self.emitted_events = self.emitted_events.saturating_add(1);
+        self.emitted_bytes = new_total;
+        Ok(())
+    }
+
+    /// Publish the exact openings of allowed process receipts after the engine
+    /// has finalized its journal. Count and byte exhaustion withhold this
+    /// optional evidence; they never replace a real process outcome.
+    fn seal_process_outcomes(
+        &mut self,
+        journal: &[HostEffectJournalEntry],
+    ) -> std::result::Result<(), String> {
+        if let Some(error) = self.failed.as_ref() {
+            return Err(error.clone());
+        }
+        if self.process_outcomes_written || !self.emitted_events.is_multiple_of(2) {
+            return Err(self.fail(
+                "native process outcomes require a complete, unsealed provider journal".to_string(),
+            ));
+        }
+        let mut openings = Vec::new();
+        for (index, entry) in journal.iter().enumerate() {
+            if let HostEffectJournalEntry::ProcessSpawn {
+                request,
+                outcome: Ok(response),
+            } = entry
+            {
+                if openings.len() >= NATIVE_SESSION_MAX_PROCESS_OUTCOMES {
+                    return Err(format!(
+                        "native process outcomes exceeded {NATIVE_SESSION_MAX_PROCESS_OUTCOMES} openings"
+                    ));
+                }
+                openings.push(NativeProcessOutcomeOpeningRef {
+                    sequence: u64::try_from(index)
+                        .map_err(|_| "native process outcome sequence overflowed")?,
+                    request,
+                    response,
+                });
+            }
+        }
+        let frame = NativeProcessOutcomesFrame {
+            message_type: "process_outcomes",
+            schema_version: NATIVE_PROCESS_OUTCOMES_SCHEMA,
+            nonce: &self.nonce,
+            openings,
+        };
+        let encoded = Zeroizing::new(encode_native_session_frame(
+            &frame,
+            NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES,
+        )?);
+        let new_total = self
+            .emitted_bytes
+            .checked_add(encoded.len())
+            .filter(|total| *total <= NATIVE_SESSION_MAX_EFFECT_WAL_STREAM_BYTES)
+            .ok_or_else(|| {
+                "native process outcomes exceeded the existing stream budget".to_string()
+            })?;
+        self.process_outcomes_written = true;
+        if let Err(error) = self
+            .sink
+            .write_all(&encoded)
+            .and_then(|()| self.sink.flush())
+        {
+            return Err(self.fail(format!(
+                "failed flushing native process outcomes to the parent: {error}"
+            )));
+        }
         self.emitted_bytes = new_total;
         Ok(())
     }
@@ -2986,6 +3229,16 @@ impl NativeEffectWalEmitter {
             .lock()
             .map_err(|_| "native effect WAL mutex was poisoned".to_string())?
             .complete(sequence)
+    }
+
+    fn seal_process_outcomes(
+        &self,
+        journal: &[HostEffectJournalEntry],
+    ) -> std::result::Result<(), String> {
+        self.writer
+            .lock()
+            .map_err(|_| "native effect WAL mutex was poisoned".to_string())?
+            .seal_process_outcomes(journal)
     }
 }
 
@@ -6949,6 +7202,238 @@ fn process_spawn_error_may_have_effect(error: &ProcessSpawnError) -> bool {
     }
 }
 
+/// Prefer the globally ordered journal whenever the engine supplied one.
+/// Missing process authority must not hide a refused or possibly effectful
+/// process operation by selecting the host-I/O-only compatibility transcript.
+#[cfg(feature = "engine")]
+fn native_completed_effect_journal<'a>(
+    journal: &'a [HostEffectJournalEntry],
+    transcript: &[(HostIoRequest, HostIoOutcome)],
+    process_spawn_authority_granted: bool,
+) -> std::borrow::Cow<'a, [HostEffectJournalEntry]> {
+    if process_spawn_authority_granted || !journal.is_empty() {
+        std::borrow::Cow::Borrowed(journal)
+    } else {
+        std::borrow::Cow::Owned(
+            transcript
+                .iter()
+                .map(|(request, outcome)| HostEffectJournalEntry::HostIo {
+                    request: request.clone(),
+                    outcome: outcome.clone(),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Verify process-response openings against an already authenticated ledger
+/// and account for every created child. A successful cleanup alone is not a
+/// terminal outcome: it can hide a watchdog failure retained by the provider.
+/// Namespace emptiness and worker reap are separate, mandatory supervisor proofs.
+#[cfg(feature = "engine")]
+fn validate_process_terminal_accounting(
+    ledger: &HostEffectLedger,
+    openings: Option<&[NativeProcessOutcomeOpening]>,
+    process_spawn_authority_granted: bool,
+) -> std::result::Result<(), String> {
+    use crate::runtime::effect_receipt::{EffectKind, PolicyOutcome};
+    use crate::storage::cas::content_hash;
+    use frankenengine_extension_host::process_spawn::ProcessExit;
+
+    #[derive(Clone, Copy)]
+    enum ChildState<'a> {
+        Running,
+        Killed(&'a ProcessSpawnResponse),
+        Waited,
+        Cleaned,
+    }
+
+    let unknown =
+        |detail: &str| format!("native-session process outcomes remain unknown: {detail}");
+    let process_effect_count = ledger
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.receipt.effect_kind == EffectKind::Spawn
+                && !matches!(entry.receipt.policy_outcome, PolicyOutcome::Denied { .. })
+        })
+        .count();
+    if process_effect_count == 0 {
+        return if openings.is_none_or(<[_]>::is_empty) {
+            Ok(())
+        } else {
+            Err(unknown(
+                "unbound process outcomes accompanied a ledger without executed process operations",
+            ))
+        };
+    }
+    if !process_spawn_authority_granted {
+        return Err(unknown("the session had no admitted process authority"));
+    }
+    let openings = openings.ok_or_else(|| unknown("terminal process openings were absent"))?;
+    if openings.len() > NATIVE_SESSION_MAX_PROCESS_OUTCOMES {
+        return Err(unknown(
+            "terminal process opening count exceeded its budget",
+        ));
+    }
+    let mut children = std::collections::BTreeMap::<&str, ChildState<'_>>::new();
+    let mut remaining = openings.iter();
+    let mut encoded_bytes = 0_usize;
+    let valid_exit = |exit: &ProcessExit| {
+        (exit.code.is_some() != exit.signal.is_some())
+            && exit.signal.is_none_or(|signal| signal > 0)
+            && exit.success == (exit.code == Some(0) && exit.signal.is_none())
+    };
+    for entry in &ledger.entries {
+        let receipt = &entry.receipt;
+        if receipt.effect_kind != EffectKind::Spawn {
+            continue;
+        }
+        match &receipt.policy_outcome {
+            // A signed refusal never dispatched a provider operation and has
+            // no response hash to open. Failed operations remain indeterminate.
+            PolicyOutcome::Denied { .. } => continue,
+            PolicyOutcome::Failed { .. } => {
+                return Err(unknown(
+                    "a process operation failed after possible dispatch",
+                ));
+            }
+            PolicyOutcome::Allowed { .. } => {}
+        }
+        let opening = remaining
+            .next()
+            .ok_or_else(|| unknown("an allowed process receipt has no outcome opening"))?;
+        if opening.sequence != receipt.seq {
+            return Err(unknown(
+                "process openings do not follow the signed receipt sequence",
+            ));
+        }
+        let request = encode_bounded_native_session_payload(
+            &opening.request,
+            NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES,
+        )?;
+        let response = encode_bounded_native_session_payload(
+            &opening.response,
+            NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES,
+        )?;
+        encoded_bytes = encoded_bytes
+            .checked_add(request.len())
+            .and_then(|total| total.checked_add(response.len()))
+            .filter(|total| *total <= NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES)
+            .ok_or_else(|| unknown("process openings exceeded their aggregate byte budget"))?;
+        let request_hash = content_hash(&request);
+        let response_hash = content_hash(&response);
+        if receipt.args_hash != request_hash
+            || receipt.pre_state_hash != request_hash
+            || receipt.result_hash.as_ref() != Some(&response_hash)
+            || receipt.post_state_hash.as_ref() != Some(&response_hash)
+        {
+            return Err(unknown(
+                "process outcome bytes do not open the signed receipt commitments",
+            ));
+        }
+        match (&opening.request, &opening.response) {
+            (ProcessSpawnRequest::Run { .. }, ProcessSpawnResponse::Run { exit, .. })
+                if valid_exit(exit) => {}
+            (ProcessSpawnRequest::Spawn { .. }, ProcessSpawnResponse::Spawned { handle })
+                if !handle.is_empty() && handle.len() <= 256 =>
+            {
+                if children
+                    .insert(handle.as_str(), ChildState::Running)
+                    .is_some()
+                {
+                    return Err(unknown("a child handle was created more than once"));
+                }
+            }
+            (
+                ProcessSpawnRequest::WriteStdin { handle, data },
+                ProcessSpawnResponse::StdinWritten { bytes_written },
+            ) if usize::try_from(*bytes_written).is_ok_and(|written| written <= data.len())
+                && matches!(children.get(handle.as_str()), Some(ChildState::Running)) => {}
+            (ProcessSpawnRequest::CloseStdin { handle }, ProcessSpawnResponse::StdinClosed)
+                if matches!(children.get(handle.as_str()), Some(ChildState::Running)) => {}
+            (
+                ProcessSpawnRequest::Wait { handle, .. },
+                ProcessSpawnResponse::Waited { exit, .. },
+            ) if valid_exit(exit)
+                && matches!(children.get(handle.as_str()), Some(ChildState::Running)) =>
+            {
+                children.insert(handle.as_str(), ChildState::Waited);
+            }
+            (
+                ProcessSpawnRequest::Kill { handle, signal },
+                ProcessSpawnResponse::Killed {
+                    signal: observed_signal,
+                    exit,
+                    ..
+                },
+            ) if signal == observed_signal
+                && valid_exit(exit)
+                && matches!(children.get(handle.as_str()), Some(ChildState::Running)) =>
+            {
+                children.insert(handle.as_str(), ChildState::Killed(&opening.response));
+            }
+            (ProcessSpawnRequest::Wait { handle, .. }, ProcessSpawnResponse::Killed { .. })
+                if matches!(
+                    children.get(handle.as_str()),
+                    Some(ChildState::Killed(previous)) if *previous == &opening.response
+                ) =>
+            {
+                children.insert(handle.as_str(), ChildState::Waited);
+            }
+            (ProcessSpawnRequest::Cleanup { handle }, ProcessSpawnResponse::Cleaned { .. })
+                if matches!(
+                    children.get(handle.as_str()),
+                    Some(ChildState::Killed(_) | ChildState::Waited | ChildState::Cleaned)
+                ) =>
+            {
+                children.insert(handle.as_str(), ChildState::Cleaned);
+            }
+            _ => {
+                return Err(unknown(
+                    "a child operation has no proven terminal lifecycle",
+                ));
+            }
+        }
+    }
+    if remaining.next().is_some()
+        || children
+            .values()
+            .any(|state| matches!(state, ChildState::Running))
+    {
+        return Err(unknown(
+            "process outcomes contain extra openings or unresolved children",
+        ));
+    }
+    Ok(())
+}
+
+/// Preserve a valid ledger for operator inspection while withholding session
+/// quiescence when child outcomes are missing, ambiguous, or unauthenticated.
+#[cfg(feature = "engine")]
+fn native_session_effect_observation(
+    ledger: Option<&HostEffectLedger>,
+    process_outcomes: Option<&[NativeProcessOutcomeOpening]>,
+    process_spawn_authority_granted: bool,
+) -> crate::ops::native_session_inventory::NativeSessionEffectObservation {
+    use crate::ops::native_session_inventory::NativeSessionEffectObservation;
+
+    if let Some(ledger) = ledger
+        && let Err(reason) = validate_process_terminal_accounting(
+            ledger,
+            process_outcomes,
+            process_spawn_authority_granted,
+        )
+    {
+        tracing::warn!(
+            reason,
+            "Withheld native-session process terminal observation"
+        );
+        return NativeSessionEffectObservation::Unknown;
+    }
+    NativeSessionEffectObservation::from_verified_ledger(ledger)
+}
+
 /// Recover only the worker's independently signed terminal accounting. This is
 /// not a proof that an external effect committed, rolled back, or stayed silent:
 /// Failed receipts may describe admitted attempts with unknown external state.
@@ -7070,27 +7555,11 @@ fn verified_control_stop_ledger(
         "native-session control drain returned no finalized host-effect ledger".to_string()
     })?;
     validate_host_effect_ledger(&ledger, trusted_identity)?;
-    if process_spawn_authority_granted
-        && ledger.entries.iter().any(|entry| {
-            matches!(
-                entry.receipt.effect_kind,
-                crate::runtime::effect_receipt::EffectKind::Spawn
-            )
-        })
-    {
-        // The v8 worker contract signs failed journals only after checking
-        // their complete reservation map. Older configured workers cannot
-        // accept the versioned request or return an accepted final response.
-        // A verified ledger with no process entries therefore supports an
-        // unused process grant. Actual process
-        // receipts still cannot establish every child's terminal outcome:
-        // successful cleanup can conceal an earlier watchdog failure. Keep
-        // those attempts indeterminate even after namespace-empty cleanup.
-        return Err(
-            "native-session process receipts do not yet establish complete child terminal outcomes; process outcomes remain unknown"
-                .to_string(),
-        );
-    }
+    validate_process_terminal_accounting(
+        &ledger,
+        reconciled.process_outcomes.as_deref(),
+        process_spawn_authority_granted,
+    )?;
     // Gates can contribute receipts without provider admission, but a final
     // ledger with fewer total receipts than observed admissions is incomplete.
     if ledger.effect_count < reconciled.entries.len() {
@@ -13531,7 +14000,9 @@ impl EngineDispatcher {
             journal: effect_journal,
             commands: control_commands.clone(),
             offset: 0,
+            journal_bytes: 0,
             started: false,
+            process_outcomes_seen: false,
             final_seen: false,
             allow_test_harness_noise: cfg!(test),
         };
@@ -14299,8 +14770,10 @@ impl EngineDispatcher {
                         "worker protocol",
                     ));
                 }
-                let effect_observation = NativeSessionEffectObservation::from_verified_ledger(
+                let effect_observation = native_session_effect_observation(
                     host_effect_ledger.as_ref(),
+                    reconciled.process_outcomes.as_deref(),
+                    process_spawn_admission.is_some(),
                 );
                 if let Some(slot) = deferred_finalizer {
                     *slot = Some(
@@ -14408,8 +14881,10 @@ impl EngineDispatcher {
                 let actionable = dispatch_error.to_actionable();
                 session_inventory.finish(
                     NativeSessionOutcomeKind::ExecutionFailed,
-                    NativeSessionEffectObservation::from_verified_ledger(
+                    native_session_effect_observation(
                         host_effect_ledger.as_ref(),
+                        reconciled.process_outcomes.as_deref(),
+                        process_spawn_admission.is_some(),
                     ),
                 );
                 Err(anyhow::Error::new(NativeRunFailure {
@@ -15936,6 +16411,19 @@ impl EngineDispatcher {
                         }
                         (None, _) => None,
                     };
+                    if host_effect_ledger.is_some()
+                        && process_spawn_admission.is_some()
+                        && let Some(emitter) = effect_wal.as_ref()
+                        && let Err(reason) = emitter.seal_process_outcomes(
+                            orchestrator.last_failed_host_effect_journal(),
+                        )
+                    {
+                        tracing::warn!(
+                            execution_mode = "native",
+                            reason,
+                            "Withheld failed-attempt process terminal accounting"
+                        );
+                    }
                     if let Some(ledger) = host_effect_ledger.as_ref() {
                         tracing::info!(
                             execution_mode = "native",
@@ -16017,29 +16505,24 @@ impl EngineDispatcher {
         // hash-chained, SDK-verifiable effect ledger. This is the native effect-
         // producing path, so the ledger is always present (empty when the program
         // performed no host effects) — never omitted, never fabricated.
-        let host_effect_ledger = if process_spawn_admission.is_some() {
-            Self::build_host_effect_journal_ledger_with_declassifications(
-                &execution_result.trace_id,
-                &execution_result.host_effect_journal,
-                process_spawn_admission.as_ref(),
-                config
-                    .security
-                    .child_process_spawn
-                    .as_ref()
-                    .map(|configured| &configured.execution_policy),
-                declassification_tracker.as_deref(),
-                &host_effect_ledger_authority,
-                host_effect_ledger_epoch,
-            )
-        } else {
-            Self::build_host_effect_ledger_with_declassifications(
-                &execution_result.trace_id,
-                &execution_result.host_effect_transcript,
-                declassification_tracker.as_deref(),
-                &host_effect_ledger_authority,
-                host_effect_ledger_epoch,
-            )
-        }
+        let completed_effect_journal = native_completed_effect_journal(
+            &execution_result.host_effect_journal,
+            &execution_result.host_effect_transcript,
+            process_spawn_admission.is_some(),
+        );
+        let host_effect_ledger = Self::build_host_effect_journal_ledger_with_declassifications(
+            &execution_result.trace_id,
+            &completed_effect_journal,
+            process_spawn_admission.as_ref(),
+            config
+                .security
+                .child_process_spawn
+                .as_ref()
+                .map(|configured| &configured.execution_policy),
+            declassification_tracker.as_deref(),
+            &host_effect_ledger_authority,
+            host_effect_ledger_epoch,
+        )
         .map_err(|error| {
             native_engine_spawn_error_with_telemetry_cleanup(
                 format!("Failed signing native host-effect ledger: {error}"),
@@ -16047,6 +16530,17 @@ impl EngineDispatcher {
             )
             .with_invocation_settings(invocation_settings)
         })?;
+        if process_spawn_admission.is_some()
+            && let Some(emitter) = effect_wal.as_ref()
+            && let Err(reason) =
+                emitter.seal_process_outcomes(&execution_result.host_effect_journal)
+        {
+            tracing::warn!(
+                execution_mode = "native",
+                reason,
+                "Withheld completed-attempt process terminal accounting"
+            );
+        }
         tracing::info!(
             execution_mode = "native",
             phase = "execution",
@@ -16453,6 +16947,11 @@ impl EngineDispatcher {
                         .unwrap_or_else(|_| b"process-request-serialization-error".to_vec());
                     let args_hash = content_hash(&request_bytes);
                     let Some(admission) = process_spawn_admission else {
+                        if !matches!(outcome, Err(error) if !process_spawn_error_may_have_effect(error)) {
+                            anyhow::bail!(
+                                "native process receipt {seq} could not be appended: authenticated admission is missing for a possibly effectful outcome"
+                            );
+                        }
                         denied_count = denied_count.saturating_add(1);
                         let receipt = EffectReceipt::denied_with_lineage(
                             seq,
@@ -19888,7 +20387,7 @@ mod tests {
 
     #[cfg(feature = "engine")]
     #[test]
-    fn native_control_stop_recovers_unused_process_authority_but_not_process_receipts() {
+    fn native_control_stop_recovers_unused_or_denied_process_authority_but_requires_openings() {
         use frankenengine_extension_host::process_spawn::{
             ProcessExit, ProcessLaunch, ProcessSpawnResponse,
         };
@@ -20000,6 +20499,10 @@ mod tests {
                 runtime_millis: 1_000,
             }),
         ] {
+            let refused_before_dispatch = matches!(
+                &outcome,
+                Err(ProcessSpawnError::CapabilityMissing { .. })
+            );
             let ledger = EngineDispatcher::build_host_effect_journal_ledger(
                 "process-grant-used",
                 &[HostEffectJournalEntry::ProcessSpawn {
@@ -20012,20 +20515,768 @@ mod tests {
                 SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
             )
             .unwrap();
-            let rejected = verified_control_stop_ledger(
+            let result = verified_control_stop_ledger(
                 &output_for(ledger, NATIVE_SESSION_SCHEMA),
                 nonce,
                 &identity,
                 false,
                 true,
                 false,
+            );
+            if refused_before_dispatch {
+                let denied = result.expect("a signed pre-dispatch refusal created no child");
+                assert_eq!(denied.denied_count, 1);
+                assert_eq!(denied.allowed_count, 0);
+            } else {
+                let rejected = result
+                    .expect_err("effectful process receipts require distinct terminal accounting");
+                assert!(
+                    rejected.contains("process outcomes remain unknown"),
+                    "{rejected}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    fn process_terminal_test_launch() -> frankenengine_extension_host::process_spawn::ProcessLaunch
+    {
+        frankenengine_extension_host::process_spawn::ProcessLaunch {
+            executable: "/usr/bin/printf".into(),
+            argv: vec!["child".into()],
+            env: Default::default(),
+            cwd: Some("/work".into()),
+            shell: false,
+            stdio: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    fn process_terminal_test_response() -> ProcessSpawnResponse {
+        ProcessSpawnResponse::Run {
+            exit: frankenengine_extension_host::process_spawn::ProcessExit {
+                success: true,
+                code: Some(0),
+                signal: None,
+            },
+            stdout: b"child".to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    /// Real receipt signing, bounded worker emission, and parent frame parsing.
+    /// The supplied journal is a unit fixture unless the caller invokes the
+    /// native provider; this helper is not a native guest/fleet qualification.
+    #[cfg(feature = "engine")]
+    fn process_terminal_accounting_fixture(
+        journal: &[HostEffectJournalEntry],
+        nonce: &str,
+    ) -> (
+        HostEffectLedger,
+        Vec<NativeProcessOutcomeOpening>,
+        Vec<u8>,
+        EvidenceVerificationIdentity,
+    ) {
+        let authority = host_effect_ledger_authority_for_test();
+        let identity = authority.verification_identity();
+        let admission = ChildProcessSpawnAdmission::verified_for_test(
+            u64::MAX,
+            PathBuf::from("/usr/bin/bwrap"),
+        );
+        let ledger = EngineDispatcher::build_host_effect_journal_ledger(
+            "process-terminal-accounting",
+            journal,
+            Some(&admission),
+            None,
+            &authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
+        .unwrap();
+        validate_host_effect_ledger(&ledger, &identity).unwrap();
+        let sink = SharedLogBuffer::default();
+        let emitter =
+            NativeEffectWalEmitter::unpersisted_fixture(nonce.into(), Box::new(sink.clone()));
+        emitter.seal_process_outcomes(journal).unwrap();
+        let mut output = sink.0.lock().unwrap().clone();
+        let parsed =
+            reconcile_native_session_output(parse_native_session_output(&output, false), nonce);
+        assert!(
+            parsed.protocol_error.is_none(),
+            "{:?}",
+            parsed.protocol_error
+        );
+        let openings = parsed
+            .process_outcomes
+            .expect("worker emitted process openings");
+        output.extend(
+            encode_native_session_frame(
+                &NativeSessionOutputFrame::Final {
+                    response: Box::new(NativeSessionResponse::ExecutionFailed {
+                        schema_version: NATIVE_SESSION_SCHEMA.into(),
+                        nonce: nonce.into(),
+                        message: "execution cancelled after child completion".into(),
+                        invocation_settings: None,
+                        telemetry_report: None,
+                        host_effect_ledger: Some(ledger.clone()),
+                        native_replay: None,
+                        stdout_base64: String::new(),
+                        stderr_base64: String::new(),
+                    }),
+                },
+                NATIVE_SESSION_MAX_RESPONSE_BYTES,
             )
-            .expect_err("process receipts require distinct child terminal accounting");
+            .unwrap(),
+        );
+        (ledger, openings, output, identity)
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_process_terminal_openings_bind_every_allowed_receipt_and_keep_denials() {
+        use crate::ops::native_session_inventory::NativeSessionEffectObservation;
+        use frankenengine_extension_host::host_io::HostIoResponse;
+
+        let nonce = "00000000-0000-4000-8000-000000000189";
+        let request = ProcessSpawnRequest::Run {
+            launch: process_terminal_test_launch(),
+            stdin: Vec::new(),
+            timeout_millis: Some(1_000),
+        };
+        let journal = [
+            HostEffectJournalEntry::HostIo {
+                request: HostIoRequest::FsRead {
+                    path: "input".into(),
+                },
+                outcome: Ok(HostIoResponse::FsRead {
+                    bytes: b"input".to_vec(),
+                }),
+            },
+            HostEffectJournalEntry::ProcessSpawn {
+                request: request.clone(),
+                outcome: Err(ProcessSpawnError::CapabilityMissing {
+                    capability: ProcessSpawnCapability::Spawn,
+                }),
+            },
+            HostEffectJournalEntry::ProcessSpawn {
+                request: request.clone(),
+                outcome: Ok(process_terminal_test_response()),
+            },
+        ];
+        let (ledger, openings, output, identity) =
+            process_terminal_accounting_fixture(&journal, nonce);
+        assert_eq!(openings.len(), 1);
+        assert_eq!(
+            openings[0].sequence, 2,
+            "journal positions include gates and host I/O"
+        );
+        let verified =
+            verified_control_stop_ledger(&output, nonce, &identity, false, true, false).unwrap();
+        assert_eq!(verified.chain_head_hash, ledger.chain_head_hash);
+        assert_eq!(verified.allowed_count, 2);
+        assert_eq!(verified.denied_count, 1);
+        assert!(matches!(
+            native_session_effect_observation(Some(&ledger), Some(&openings), true),
+            NativeSessionEffectObservation::FinalLedgerObserved {
+                failed_count: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            native_session_effect_observation(Some(&ledger), None, true),
+            NativeSessionEffectObservation::Unknown
+        ));
+        assert!(
+            verified_control_stop_ledger(&output, nonce, &identity, false, false, false).is_err(),
+            "terminal evidence must not create process authority"
+        );
+
+        let (denied, denied_openings, denied_output, identity) =
+            process_terminal_accounting_fixture(&journal[1..2], nonce);
+        assert!(denied_openings.is_empty());
+        assert_eq!(denied.denied_count, 1);
+        verified_control_stop_ledger(&denied_output, nonce, &identity, false, true, false)
+            .expect("a signed pre-dispatch refusal creates no child obligation");
+
+        let authority = host_effect_ledger_authority_for_test();
+        let legacy_transcript = [(
+            HostIoRequest::FsRead {
+                path: "legacy-input".into(),
+            },
+            Ok(HostIoResponse::FsRead {
+                bytes: b"legacy".to_vec(),
+            }),
+        )];
+        let selected = native_completed_effect_journal(&journal[1..2], &legacy_transcript, false);
+        let absent_grant = EngineDispatcher::build_host_effect_journal_ledger(
+            "process-refused-without-admission",
+            &selected,
+            None,
+            None,
+            &authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
+        .unwrap();
+        validate_host_effect_ledger(&absent_grant, &authority.verification_identity()).unwrap();
+        assert_eq!(absent_grant.denied_count, 1);
+        assert_eq!(
+            absent_grant.effect_count, 1,
+            "a supplied process journal must not be replaced by the legacy transcript"
+        );
+        assert!(matches!(
+            native_session_effect_observation(Some(&absent_grant), None, false),
+            NativeSessionEffectObservation::FinalLedgerObserved {
+                failed_count: 0,
+                ..
+            }
+        ));
+        for outcome in [
+            Ok(process_terminal_test_response()),
+            Err(ProcessSpawnError::TimedOut {
+                runtime_millis: 1_000,
+            }),
+        ] {
+            let journal = [HostEffectJournalEntry::ProcessSpawn {
+                request: request.clone(),
+                outcome,
+            }];
+            let selected = native_completed_effect_journal(&journal, &legacy_transcript, false);
             assert!(
-                rejected.contains("process outcomes remain unknown"),
-                "{rejected}"
+                EngineDispatcher::build_host_effect_journal_ledger(
+                    "effect-without-admission",
+                    &selected,
+                    None,
+                    None,
+                    &authority,
+                    SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+                )
+                .is_err(),
+                "missing authority cannot rewrite an observed or ambiguous effect into a denial"
             );
         }
+        let fallback = native_completed_effect_journal(&[], &legacy_transcript, false);
+        let fallback_ledger = EngineDispatcher::build_host_effect_journal_ledger(
+            "host-io-only-compatibility",
+            &fallback,
+            None,
+            None,
+            &authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
+        .unwrap();
+        assert_eq!(fallback_ledger.effect_count, 1);
+        assert_eq!(fallback_ledger.allowed_count, 1);
+        assert!(
+            native_completed_effect_journal(&[], &legacy_transcript, true).is_empty(),
+            "an admitted process attempt must keep its authoritative joint journal even when empty"
+        );
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_process_terminal_accounting_refuses_unresolved_or_hidden_child_failures() {
+        use crate::ops::native_session_inventory::NativeSessionEffectObservation;
+        use frankenengine_extension_host::process_spawn::ProcessExit;
+
+        let nonce = "00000000-0000-4000-8000-000000000190";
+        let spawned = HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Spawn {
+                launch: process_terminal_test_launch(),
+            },
+            outcome: Ok(ProcessSpawnResponse::Spawned {
+                handle: "child-1".into(),
+            }),
+        };
+        let cleaned = HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Cleanup {
+                handle: "child-1".into(),
+            },
+            outcome: Ok(ProcessSpawnResponse::Cleaned { was_present: true }),
+        };
+        let waited = HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Wait {
+                handle: "child-1".into(),
+                timeout_millis: Some(1_000),
+            },
+            outcome: Ok(ProcessSpawnResponse::Waited {
+                exit: ProcessExit {
+                    success: false,
+                    code: Some(3),
+                    signal: None,
+                },
+                stdout: b"child-completed".to_vec(),
+                stderr: Vec::new(),
+            }),
+        };
+        let failed = HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Wait {
+                handle: "child-1".into(),
+                timeout_millis: Some(1),
+            },
+            outcome: Err(ProcessSpawnError::PartialOutputFailed {
+                failure: Box::new(ProcessSpawnError::TimedOut { runtime_millis: 1 }),
+                signal: Some(9),
+                partial_stdout: b"before-timeout".to_vec(),
+                partial_stderr: Vec::new(),
+            }),
+        };
+        let denied_wait = HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Wait {
+                handle: "child-1".into(),
+                timeout_millis: Some(1),
+            },
+            outcome: Err(ProcessSpawnError::CapabilityMissing {
+                capability: ProcessSpawnCapability::Spawn,
+            }),
+        };
+        for journal in [
+            vec![spawned.clone()],
+            vec![spawned.clone(), cleaned.clone()],
+            vec![spawned.clone(), denied_wait, cleaned.clone()],
+            vec![spawned.clone(), failed, cleaned.clone()],
+            vec![spawned.clone(), spawned.clone(), waited.clone()],
+            vec![waited.clone()],
+            vec![spawned.clone(), waited.clone(), waited.clone()],
+        ] {
+            let (ledger, openings, output, identity) =
+                process_terminal_accounting_fixture(&journal, nonce);
+            assert!(
+                verified_control_stop_ledger(&output, nonce, &identity, false, true, false)
+                    .is_err(),
+                "cleanup, denial or an inconsistent lifecycle cannot erase an unknown child outcome"
+            );
+            assert!(matches!(
+                native_session_effect_observation(Some(&ledger), Some(&openings), true),
+                NativeSessionEffectObservation::Unknown
+            ));
+        }
+        let (ledger, openings, output, identity) =
+            process_terminal_accounting_fixture(&[spawned, waited, cleaned], nonce);
+        verified_control_stop_ledger(&output, nonce, &identity, false, true, false)
+            .expect("nonzero child exit is a known terminal outcome, not a missing outcome");
+        assert!(matches!(
+            native_session_effect_observation(Some(&ledger), Some(&openings), true),
+            NativeSessionEffectObservation::FinalLedgerObserved {
+                failed_count: 0,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_process_terminal_openings_reject_tampering_omission_and_extra_evidence() {
+        let nonce = "00000000-0000-4000-8000-000000000191";
+        let journal = [HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Run {
+                launch: process_terminal_test_launch(),
+                stdin: Vec::new(),
+                timeout_millis: Some(1_000),
+            },
+            outcome: Ok(process_terminal_test_response()),
+        }];
+        let (ledger, openings, _, _) = process_terminal_accounting_fixture(&journal, nonce);
+        let mut changed_request = openings.clone();
+        if let ProcessSpawnRequest::Run { stdin, .. } = &mut changed_request[0].request {
+            stdin.push(b'x');
+        }
+        let mut changed_response = openings.clone();
+        if let ProcessSpawnResponse::Run { stdout, .. } = &mut changed_response[0].response {
+            stdout.push(b'x');
+        }
+        let mut changed_sequence = openings.clone();
+        changed_sequence[0].sequence += 1;
+        let mut extra = openings.clone();
+        extra.push(openings[0].clone());
+        for invalid in [
+            changed_request,
+            changed_response,
+            changed_sequence,
+            Vec::new(),
+            extra,
+        ] {
+            assert!(
+                validate_process_terminal_accounting(&ledger, Some(&invalid), true).is_err(),
+                "transport checksums cannot replace the signed receipt's byte commitments"
+            );
+        }
+        assert!(validate_process_terminal_accounting(&ledger, None, true).is_err());
+        let authority = host_effect_ledger_authority_for_test();
+        let empty = EngineDispatcher::build_host_effect_ledger(
+            "no-process-effects",
+            &[],
+            &authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
+        .unwrap();
+        assert!(validate_process_terminal_accounting(&empty, Some(&openings), true).is_err());
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_process_terminal_frames_enforce_nonce_order_count_and_byte_limits() {
+        let nonce = "00000000-0000-4000-8000-000000000192";
+        let outcomes = |nonce: &str, openings: Vec<NativeProcessOutcomeOpening>| {
+            encode_native_session_frame(
+                &NativeSessionOutputFrame::ProcessOutcomes {
+                    schema_version: NATIVE_PROCESS_OUTCOMES_SCHEMA.into(),
+                    nonce: nonce.into(),
+                    openings,
+                },
+                NATIVE_SESSION_MAX_RESPONSE_BYTES,
+            )
+            .unwrap()
+        };
+        let first = outcomes(nonce, Vec::new());
+        let mut obsolete_version = first.clone();
+        let version_start = NATIVE_SESSION_FRAME_MAGIC.len();
+        obsolete_version[version_start..version_start + 4].copy_from_slice(&9_u32.to_be_bytes());
+        let mut duplicate = first.clone();
+        duplicate.extend_from_slice(&first);
+        let mut later_provider = first.clone();
+        later_provider.extend(
+            encode_native_session_frame(
+                &NativeSessionOutputFrame::HostEffectAdmitted {
+                    schema_version: NATIVE_EFFECT_WAL_SCHEMA.into(),
+                    nonce: nonce.into(),
+                    sequence: 0,
+                    effect_kind: "fs_read".into(),
+                    request_hash: native_effect_wal_request_hash(&HostIoRequest::FsRead {
+                        path: "input".into(),
+                    })
+                    .unwrap(),
+                },
+                NATIVE_SESSION_MAX_RESPONSE_BYTES,
+            )
+            .unwrap(),
+        );
+        let final_response = encode_native_session_frame(
+            &NativeSessionOutputFrame::Final {
+                response: Box::new(NativeSessionResponse::TelemetryFailed {
+                    schema_version: NATIVE_SESSION_SCHEMA.into(),
+                    nonce: nonce.into(),
+                    message: "no terminal ledger".into(),
+                }),
+            },
+            NATIVE_SESSION_MAX_RESPONSE_BYTES,
+        )
+        .unwrap();
+        let mut after_final = final_response;
+        after_final.extend_from_slice(&first);
+        let opening = NativeProcessOutcomeOpening {
+            sequence: 0,
+            request: ProcessSpawnRequest::Run {
+                launch: process_terminal_test_launch(),
+                stdin: Vec::new(),
+                timeout_millis: Some(1_000),
+            },
+            response: process_terminal_test_response(),
+        };
+        let too_many = outcomes(
+            nonce,
+            vec![opening.clone(); NATIVE_SESSION_MAX_PROCESS_OUTCOMES + 1],
+        );
+        let mut oversized = opening;
+        if let ProcessSpawnRequest::Run { launch, .. } = &mut oversized.request {
+            launch.argv = vec!["x".repeat(NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES)];
+        }
+        let oversized = outcomes(nonce, vec![oversized]);
+        for invalid in [
+            outcomes("00000000-0000-4000-8000-000000000193", Vec::new()),
+            obsolete_version,
+            duplicate,
+            later_provider,
+            after_final,
+            too_many,
+            oversized,
+        ] {
+            let reconciled = reconcile_native_session_output(
+                parse_native_session_output(&invalid, false),
+                nonce,
+            );
+            assert!(reconciled.protocol_error.is_some());
+        }
+
+        let (_directory, mut observer, acknowledgements, _key, _path) = durable_observer_fixture();
+        let mut live = outcomes(&observer.nonce, Vec::new());
+        observer.observe(&live).unwrap();
+        live.extend(durable_observer_admission(&observer.nonce, 0));
+        assert!(observer.observe(&live).is_err());
+        assert!(
+            acknowledgements.try_recv().is_err(),
+            "no new provider admission can receive an ACK after terminal process accounting"
+        );
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_process_terminal_frames_share_the_existing_journal_stream_budget() {
+        use sha2::Digest;
+
+        let nonce = "00000000-0000-4000-8000-000000000196";
+        let padded_wal = |frame: &NativeSessionOutputFrame| {
+            let mut encoded =
+                encode_native_session_frame(frame, NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES)
+                    .unwrap();
+            encoded.resize(
+                NATIVE_SESSION_FRAME_HEADER_BYTES + NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES,
+                b' ',
+            );
+            encoded[16..24]
+                .copy_from_slice(&(NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES as u64).to_be_bytes());
+            let digest = sha2::Sha256::digest(&encoded[NATIVE_SESSION_FRAME_HEADER_BYTES..]);
+            encoded[24..NATIVE_SESSION_FRAME_HEADER_BYTES].copy_from_slice(&digest);
+            encoded
+        };
+        let request_hash = native_effect_wal_request_hash(&HostIoRequest::FsRead {
+            path: "input".into(),
+        })
+        .unwrap();
+        let mut wire = Vec::new();
+        for sequence in 0..u64::try_from(NATIVE_SESSION_MAX_EFFECT_WAL_EVENTS / 2).unwrap() {
+            wire.extend(padded_wal(&NativeSessionOutputFrame::HostEffectAdmitted {
+                schema_version: NATIVE_EFFECT_WAL_SCHEMA.into(),
+                nonce: nonce.into(),
+                sequence,
+                effect_kind: "fs_read".into(),
+                request_hash: request_hash.clone(),
+            }));
+            wire.extend(padded_wal(&NativeSessionOutputFrame::HostEffectCompleted {
+                schema_version: NATIVE_EFFECT_WAL_SCHEMA.into(),
+                nonce: nonce.into(),
+                sequence,
+            }));
+        }
+        let prefix_bytes = wire.len();
+        assert!(
+            parse_native_session_output(&wire, false)
+                .protocol_error
+                .is_none()
+        );
+        let mut launch = process_terminal_test_launch();
+        launch.argv = vec!["x".repeat(NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES - 4_096)];
+        let opening = NativeProcessOutcomeOpening {
+            sequence: 0,
+            request: ProcessSpawnRequest::Run {
+                launch,
+                stdin: Vec::new(),
+                timeout_millis: Some(1_000),
+            },
+            response: process_terminal_test_response(),
+        };
+        let proof = |nonce: &str| {
+            encode_native_session_frame(
+                &NativeSessionOutputFrame::ProcessOutcomes {
+                    schema_version: NATIVE_PROCESS_OUTCOMES_SCHEMA.into(),
+                    nonce: nonce.into(),
+                    openings: vec![opening.clone()],
+                },
+                NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES,
+            )
+            .unwrap()
+        };
+        wire.extend(proof(nonce));
+        let parsed = parse_native_session_output(&wire, false);
+        assert!(
+            parsed
+                .protocol_error
+                .unwrap()
+                .contains("journal stream exceeded")
+        );
+
+        let (_directory, mut observer, acknowledgements, _key, _path) = durable_observer_fixture();
+        observer.journal_bytes = prefix_bytes;
+        let live_proof = proof(&observer.nonce);
+        assert!(
+            observer
+                .observe(&live_proof)
+                .unwrap_err()
+                .contains("journal stream exceeded")
+        );
+        assert!(acknowledgements.try_recv().is_err());
+
+        let sink = SharedLogBuffer::default();
+        let emitter =
+            NativeEffectWalEmitter::unpersisted_fixture(nonce.into(), Box::new(sink.clone()));
+        emitter.writer.lock().unwrap().emitted_bytes = prefix_bytes;
+        let entry = HostEffectJournalEntry::ProcessSpawn {
+            request: opening.request,
+            outcome: Ok(opening.response),
+        };
+        assert!(emitter.seal_process_outcomes(&[entry]).is_err());
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_process_terminal_emission_is_bounded_and_seals_provider_admission() {
+        let nonce = "00000000-0000-4000-8000-000000000194";
+        let sink = SharedLogBuffer::default();
+        let emitter =
+            NativeEffectWalEmitter::unpersisted_fixture(nonce.into(), Box::new(sink.clone()));
+        let entry = HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Run {
+                launch: process_terminal_test_launch(),
+                stdin: Vec::new(),
+                timeout_millis: Some(1_000),
+            },
+            outcome: Ok(process_terminal_test_response()),
+        };
+        let over_count = vec![entry.clone(); NATIVE_SESSION_MAX_PROCESS_OUTCOMES + 1];
+        assert!(emitter.seal_process_outcomes(&over_count).is_err());
+        assert!(sink.0.lock().unwrap().is_empty());
+        let mut over_bytes = entry.clone();
+        if let HostEffectJournalEntry::ProcessSpawn {
+            request: ProcessSpawnRequest::Run { launch, .. },
+            ..
+        } = &mut over_bytes
+        {
+            launch.argv = vec!["x".repeat(NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES)];
+        }
+        assert!(emitter.seal_process_outcomes(&[over_bytes]).is_err());
+        assert!(sink.0.lock().unwrap().is_empty());
+        emitter.seal_process_outcomes(&[entry]).unwrap();
+        let published = sink.0.lock().unwrap().clone();
+        assert!(emitter.seal_process_outcomes(&[]).is_err());
+        assert_eq!(*sink.0.lock().unwrap(), published);
+
+        let fresh = NativeEffectWalEmitter::unpersisted_fixture(nonce.into(), Box::new(io::sink()));
+        fresh.seal_process_outcomes(&[]).unwrap();
+        assert!(
+            fresh
+                .admit(&HostIoRequest::FsRead {
+                    path: "after-seal".into()
+                })
+                .is_err()
+        );
+
+        let incomplete =
+            NativeEffectWalEmitter::unpersisted_fixture(nonce.into(), Box::new(io::sink()));
+        incomplete
+            .admit(&HostIoRequest::FsRead {
+                path: "pending".into(),
+            })
+            .unwrap();
+        assert!(incomplete.seal_process_outcomes(&[]).is_err());
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn native_process_terminal_accounting_accepts_real_run_wait_and_kill_results() {
+        use frankenengine_extension_host::process_spawn::ProcessLaunch;
+
+        let executable = ["/usr/bin/cat", "/bin/cat"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .expect("Linux process-provider regression requires the system cat executable");
+        let mut policy = ProcessSpawnPolicy::jailed("/").unwrap();
+        let executable = policy
+            .authorize_trusted_system_executable(executable)
+            .unwrap();
+        policy.limits.max_runtime_millis = 5_000;
+        let provider = NativeProcessSpawn::new(policy).unwrap();
+        let launch = ProcessLaunch {
+            executable,
+            argv: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+            shell: false,
+            stdio: Default::default(),
+        };
+        let granted = [ProcessSpawnCapability::Spawn];
+        let mut journal = Vec::new();
+        let request = ProcessSpawnRequest::Run {
+            launch: launch.clone(),
+            stdin: b"synchronous-child".to_vec(),
+            timeout_millis: Some(5_000),
+        };
+        let response = provider.perform(&request, &granted).unwrap();
+        assert!(
+            matches!(&response, ProcessSpawnResponse::Run { stdout, exit, .. }
+                if stdout == b"synchronous-child" && exit.success)
+        );
+        journal.push(HostEffectJournalEntry::ProcessSpawn {
+            request,
+            outcome: Ok(response),
+        });
+
+        for terminate in [false, true] {
+            let request = ProcessSpawnRequest::Spawn {
+                launch: launch.clone(),
+            };
+            let response = provider.perform(&request, &granted).unwrap();
+            let ProcessSpawnResponse::Spawned { handle } = &response else {
+                panic!("native lifecycle must return a child handle");
+            };
+            let handle = handle.clone();
+            journal.push(HostEffectJournalEntry::ProcessSpawn {
+                request,
+                outcome: Ok(response),
+            });
+            if terminate {
+                let request = ProcessSpawnRequest::Kill {
+                    handle: handle.clone(),
+                    signal: ProcessSignal::Kill,
+                };
+                let response = provider.perform(&request, &granted).unwrap();
+                assert!(
+                    matches!(&response, ProcessSpawnResponse::Killed { exit, .. } if exit.signal == Some(9))
+                );
+                journal.push(HostEffectJournalEntry::ProcessSpawn {
+                    request,
+                    outcome: Ok(response),
+                });
+            } else {
+                let request = ProcessSpawnRequest::WriteStdin {
+                    handle: handle.clone(),
+                    data: b"lifecycle-child".to_vec(),
+                };
+                let response = provider.perform(&request, &granted).unwrap();
+                journal.push(HostEffectJournalEntry::ProcessSpawn {
+                    request,
+                    outcome: Ok(response),
+                });
+                let request = ProcessSpawnRequest::CloseStdin {
+                    handle: handle.clone(),
+                };
+                let response = provider.perform(&request, &granted).unwrap();
+                journal.push(HostEffectJournalEntry::ProcessSpawn {
+                    request,
+                    outcome: Ok(response),
+                });
+            }
+            let request = ProcessSpawnRequest::Wait {
+                handle: handle.clone(),
+                timeout_millis: Some(5_000),
+            };
+            let response = provider.perform(&request, &granted).unwrap();
+            if terminate {
+                assert!(
+                    matches!(&response, ProcessSpawnResponse::Killed { exit, .. } if exit.signal == Some(9))
+                );
+            } else {
+                assert!(
+                    matches!(&response, ProcessSpawnResponse::Waited { stdout, exit, .. } if stdout == b"lifecycle-child" && exit.success)
+                );
+            }
+            journal.push(HostEffectJournalEntry::ProcessSpawn {
+                request,
+                outcome: Ok(response),
+            });
+            let response = provider.cleanup_handle(&handle).unwrap();
+            journal.push(HostEffectJournalEntry::ProcessSpawn {
+                request: ProcessSpawnRequest::Cleanup { handle },
+                outcome: Ok(response),
+            });
+        }
+        let nonce = "00000000-0000-4000-8000-000000000195";
+        let (ledger, openings, output, identity) =
+            process_terminal_accounting_fixture(&journal, nonce);
+        assert_eq!(ledger.failed_count, 0);
+        assert_eq!(openings.len(), journal.len());
+        let verified =
+            verified_control_stop_ledger(&output, nonce, &identity, false, true, false).unwrap();
+        assert_eq!(verified.chain_head_hash, ledger.chain_head_hash);
     }
 
     #[cfg(feature = "engine")]
@@ -31138,7 +32389,9 @@ exec "$2" pinned-worker-image"#,
             journal,
             commands,
             offset: 0,
+            journal_bytes: 0,
             started: false,
+            process_outcomes_seen: false,
             final_seen: false,
             allow_test_harness_noise: false,
         };
