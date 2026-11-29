@@ -692,3 +692,91 @@ omission, and validly signed semantic failures. It establishes wire-protocol
 compatibility, not live compaction or recovery qualification. Independently
 Node-signed language-client vectors also cover v2 identity signatures, nonce and
 epoch bindings, population pins, and refusal of identity injection into v1.
+
+## Independently verify compacted drain history
+
+`franken-node ops session-inventory compact-drains` produces a
+`franken-node/native-session-drain-cold-archive/v1` archive containing released,
+superseded fleet drain generations. The independent verifier authenticates
+these archives without the product database or access to any captured path.
+Supply the product root from independent enrollment; the public key carried by
+the archive is never an authority by itself.
+
+```sh
+franken-verifier verify --format native-session-drain-archive \
+  --trusted-key-hex "$ENROLLED_PRODUCT_ROOT_PUBLIC_KEY" \
+  --expected-drain-archive-sha256 "$RETAINED_ARCHIVE_SHA256" \
+  < drain-archive.json
+```
+
+The optional expected digest is a lowercase, 64-character SHA-256 of the exact
+archive bytes, retained separately from the candidate. It pins metadata and
+serialization as well as the archived population. Whitespace changes therefore
+change this pin even when the signed statements are otherwise equivalent.
+A matching pin cannot make an unauthentic archive pass verification.
+
+Rust callers use
+`fleet_quiescence::verify_native_session_drain_archive(bytes, &trusted_root, expected_sha256)`.
+The third argument is `None` when no transport digest has been retained.
+The CLI and language clients use the same independent Rust verification path:
+
+```python
+verified = verify_artifact(
+    archive_bytes,
+    enrolled_product_root_hex,
+    verifier="/trusted/bin/franken-verifier",
+    format="native-session-drain-archive",
+    expected_drain_archive_sha256=retained_archive_sha256,
+)
+assert verified["facts"]["original_census_signatures_verified"] is True
+assert verified["facts"]["current_quiescence_proven"] is False
+```
+
+```typescript
+const verified = await verifyArtifact(archiveBytes, enrolledProductRootHex, {
+  verifier: "/trusted/bin/franken-verifier",
+  format: "native-session-drain-archive",
+  expectedDrainArchiveSha256: retainedArchiveSha256,
+});
+if (verified.format === "native-session-drain-archive") {
+  const currentQuiescence: false = verified.facts.current_quiescence_proven;
+  console.log(verified.facts.drain_count, verified.facts.project_count);
+}
+```
+
+Verification checks the archive envelope and entry commitment, strict entry
+ordering, unique drain IDs and project generations, and consistent released
+state. It independently verifies each original signed census, recomputes the
+session population and project commitments, and authenticates the retained
+terminal checkpoint under the same enrolled root. The checkpoint must cover
+the exact original action snapshot and session population, with all admitted
+sessions terminal, no pending or indeterminate sessions, no held fence and no
+outstanding maintenance owners. Missing original signatures cannot be replaced
+by a new outer archive signature.
+
+The reader rejects duplicate and unknown JSON fields, including inside the
+retained `state_json` strings. It bounds archives to 16 MiB and 16,384 drains,
+validates project-path spelling without opening it, and preserves the producer's
+ordered serialization and domain-separated length framing. The language
+clients independently check returned digest, signer, counts, scope and proof
+flags and reject pins applied to other evidence formats.
+
+Success has scope `authenticated_historical_released_drains` and facts schema
+`franken-verifier/native-session-drain-archive/v1`. Facts include the enrolled
+signer and key ID, archive timestamp, exact archive digest, drain and project
+counts, and both `original_census_signatures_verified` and
+`original_terminal_signatures_verified` set to true. Facts omit project paths,
+node and zone identities, session nonces, operator identity and reason.
+
+These are authenticated historical local observations. The verifier does not
+apply a freshness window or inspect current runtime state. It always returns
+`current_quiescence_proven=false`, `historical_completeness=false`, and
+`latest_generation_retention_proven=false`. Retaining newer generations in the
+active database is a compactor invariant that an isolated archive cannot prove.
+
+Malformed input, inconsistent drains, wrong authority, invalid original census
+or terminal signatures, and digest mismatch have distinct stable
+`DRAIN_ARCHIVE_*` error codes with redacted diagnostics. The CLI rejects oversized
+stdin with `INPUT_TOO_LARGE` before decoding; the Rust API uses
+`DRAIN_ARCHIVE_INPUT_TOO_LARGE` for its own bound. A malformed CLI digest pin uses
+`EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID`.

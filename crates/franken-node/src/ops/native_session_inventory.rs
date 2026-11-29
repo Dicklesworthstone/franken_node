@@ -9778,6 +9778,20 @@ mod tests {
             serde_json::from_slice(&archive_bytes).unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
         verify_native_session_drain_cold_archive(&bundle, &key).unwrap();
+        let independent =
+            frankenengine_verifier_sdk::fleet_quiescence::verify_native_session_drain_archive(
+                &archive_bytes,
+                &key,
+                Some(&archive_sha256),
+            )
+            .unwrap();
+        assert_eq!(independent.drain_count, 1);
+        assert_eq!(independent.project_count, 1);
+        assert!(independent.original_census_signatures_verified);
+        assert!(independent.original_terminal_signatures_verified);
+        assert!(!independent.current_quiescence_proven);
+        assert!(!independent.historical_completeness);
+        assert!(!independent.latest_generation_retention_proven);
         assert_eq!(bundle.entries, original[..1]);
         assert_eq!(admission_ticket_at(&root, &project).unwrap(), 3);
 
@@ -9805,6 +9819,13 @@ mod tests {
         let bundle: NativeSessionDrainColdArchiveBundle = serde_json::from_slice(&bytes).unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
         verify_native_session_drain_cold_archive(&bundle, &key).unwrap();
+        let independent =
+            frankenengine_verifier_sdk::fleet_quiescence::verify_native_session_drain_archive(
+                &bytes, &key, None,
+            )
+            .unwrap();
+        assert_eq!(independent.drain_count, 2);
+        assert_eq!(independent.project_count, 2);
         assert_eq!(bundle.entries.len(), 2);
         assert!(bundle.entries[0].project_root < bundle.entries[1].project_root);
     }
@@ -10009,6 +10030,15 @@ mod tests {
             assert!(
                 verify_native_session_drain_cold_archive(&changed, &key).is_err(),
                 "case {case}"
+            );
+            assert!(
+                frankenengine_verifier_sdk::fleet_quiescence::verify_native_session_drain_archive(
+                    &serde_json::to_vec(&changed).unwrap(),
+                    &key,
+                    None,
+                )
+                .is_err(),
+                "independent verifier accepted case {case}"
             );
         }
         let mut duplicate = original.clone();

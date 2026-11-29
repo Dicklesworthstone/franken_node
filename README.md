@@ -1686,6 +1686,23 @@ Protected archive retention is bounded, and exhaustion leaves active evidence
 intact. These archives establish historical local terminal accounting, not
 current fleet quiescence or permission for new execution.
 
+Auditors can authenticate the resulting archive independently, using the
+product root key enrolled separately from the artifact:
+
+```bash
+franken-verifier verify --format native-session-drain-archive \
+  --trusted-key-hex "$ENROLLED_PRODUCT_ROOT_PUBLIC_KEY" \
+  --expected-drain-archive-sha256 "$RETAINED_ARCHIVE_SHA256" \
+  < drain-archive.json
+```
+
+The optional digest pins the exact retained archive bytes. Verification checks
+the archive envelope and every original census and terminal-state signature.
+Returned facts omit private project paths, node identities, session nonces and
+operator text. The result explicitly leaves current quiescence, complete
+history and retention of newer active generations unproven. See the
+[independent drain archive contract](sdk/verifier/NATIVE_SESSION_FORENSICS.md#independently-verify-compacted-drain-history).
+
 ### Registry, bench, debug
 
 | Command | Purpose |
@@ -4823,6 +4840,7 @@ code, not a sandbox for running arbitrary verifier programs.
 | `incident-bundle` (default in bindings) | `authenticated_recorded_incident`: signed recorded events, hashes and bounded native-capture metadata | Embedded Ed25519 signature checked under the caller's anchor |
 | `native-session-forensics` | `authenticated_supervisor_observations`: original admission, retained journal, optional outcome and v3 source capsule, preserving pending/interrupted states | Original product-root signatures under an independently enrolled key; optional retained session/admission identity pins |
 | `native-session-cold-archive` | `authenticated_archived_supervisor_observations`: signed compaction-time observations and independently recomputed ordered Merkle population; v2 also authenticates each retained original runtime identity | Product-root archive and v2 identity signatures; optional retained population root via `expected_archive_root_sha256`, `expectedArchiveRootSha256` or `--expected-archive-root-sha256` |
+| `native-session-drain-archive` | `authenticated_historical_released_drains`: retained original signed census and terminal observation for every archived released drain | Product-root envelope, original census and original terminal signatures; optional exact-byte pin via `expected_drain_archive_sha256`, `expectedDrainArchiveSha256` or `--expected-drain-archive-sha256` |
 | `capsule` | `authenticated_capsule_content`: independently re-derived signed payload/input hash | Signed SDK capsule JSON with strict fields |
 | `signed-bundle` | `authenticated_sdk_replay_bundle`: the distinct canonical SDK bundle format | Required detached `signature_hex` (Python), `signatureHex` (JS) or `--signature-hex` (CLI) |
 | `signed-session` | `authenticated_verification_session`: a sealed verification session's ordered steps and recorded verdict | Embedded Ed25519 signature checked under the caller's independent verifier key |

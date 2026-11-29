@@ -17,8 +17,9 @@ use frankenengine_verifier_sdk::counterfactual::{
 };
 use frankenengine_verifier_sdk::fleet_quiescence::{
     FleetCoordinatorTrust, FleetQuiescencePolicy, MAX_FLEET_QUIESCENCE_POLICY_BYTES,
-    MAX_FLEET_QUIESCENCE_RESPONSE_BYTES, parse_fleet_quiescence_policy, verify_fleet_epoch_commit,
-    verify_fleet_quiescence_observations,
+    MAX_FLEET_QUIESCENCE_RESPONSE_BYTES, MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES,
+    parse_fleet_quiescence_policy, verify_fleet_epoch_commit, verify_fleet_quiescence_observations,
+    verify_native_session_drain_archive,
 };
 use frankenengine_verifier_sdk::incident_bundle::{
     CapturedNativeTerminalState, IncidentBundleError, MAX_INCIDENT_BUNDLE_BYTES,
@@ -66,7 +67,7 @@ const COUNTERFACTUAL_PROMOTION_INPUT_SCHEMA: &str =
 const LTV_INPUT_SCHEMA: &str = "franken-verifier/ltv-evidence-input/v1";
 const LTV_WITNESS_ANCHOR_DOMAIN: &[u8] = b"franken-verifier/ltv-witness-anchor/v1:";
 const MAX_LTV_WITNESS_ANCHOR_BYTES: usize = 64 * 1024;
-const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
+const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|native-session-drain-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--expected-drain-archive-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
 
 #[derive(Debug)]
 struct PublisherTrustRequest {
@@ -88,6 +89,7 @@ struct Request {
     expected_publisher_identity: Option<PublisherSourceExpectedIdentity>,
     expected_native_identity: Option<NativeSessionExpectedIdentity>,
     expected_archive_root: Option<String>,
+    expected_drain_archive_sha256: Option<String>,
     expected_resolution_hash: Option<String>,
     graph_report: Option<GraphReportRequest>,
     timeline_from: Option<std::num::NonZeroUsize>,
@@ -329,6 +331,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
     let (mut incident_anchor, mut expected_baseline) = (None, None);
     let (mut expected_native_nonce, mut expected_admission) = (None, None);
     let mut expected_archive_root = None;
+    let mut expected_drain_archive_sha256 = None;
     let mut expected_resolution_hash = None;
     let mut fleet_policy_path = None;
     let mut session_policy_path = None;
@@ -355,6 +358,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
             "--expected-session-nonce" => &mut expected_native_nonce,
             "--expected-admission-sha256" => &mut expected_admission,
             "--expected-archive-root-sha256" => &mut expected_archive_root,
+            "--expected-drain-archive-sha256" => &mut expected_drain_archive_sha256,
             "--expected-resolution-hash" => &mut expected_resolution_hash,
             "--trusted-fleet-policy" => &mut fleet_policy_path,
             "--trusted-session-policy" => &mut session_policy_path,
@@ -377,6 +381,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         "incident-bundle"
             | "native-session-forensics"
             | "native-session-cold-archive"
+            | "native-session-drain-archive"
             | "capsule"
             | "signed-bundle"
             | "signed-session"
@@ -706,6 +711,18 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
             "an archive root pin requires native-session-cold-archive and a lowercase SHA-256",
         ));
     }
+    if let Some(digest) = &expected_drain_archive_sha256
+        && (format != "native-session-drain-archive"
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    {
+        return Err(failure(
+            "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID",
+            "a drain archive pin requires native-session-drain-archive and a lowercase SHA-256",
+        ));
+    }
     let graph_report = graph_report_path
         .as_deref()
         .map(read_graph_report)
@@ -721,6 +738,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         expected_publisher_identity,
         expected_native_identity,
         expected_archive_root,
+        expected_drain_archive_sha256,
         expected_resolution_hash,
         graph_report,
         timeline_from,
@@ -1063,6 +1081,20 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
                 facts["trusted_session_policy_sha256"] = json!(policy.input_sha256);
             }
             Ok(json!({"scope": "authenticated_verification_session", "facts": facts}))
+        }
+        "native-session-drain-archive" => {
+            let verified = verify_native_session_drain_archive(
+                bytes,
+                trusted_key,
+                request.expected_drain_archive_sha256.as_deref(),
+            )
+            .map_err(|error| {
+                failure(error.code(), "historical drain archive verification failed")
+            })?;
+            Ok(json!({
+                "scope": "authenticated_historical_released_drains",
+                "facts": verified,
+            }))
         }
         "native-session-cold-archive" => {
             let verified = match (
@@ -1592,6 +1624,7 @@ fn run(args: &[String], input: &mut impl Read) -> Result<Value, Failure> {
         }
         "native-session-forensics" => MAX_NATIVE_SESSION_FORENSICS_V3_BYTES,
         "native-session-cold-archive" => MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES,
+        "native-session-drain-archive" => MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES,
         "publisher-source" => MAX_PUBLISHER_SOURCE_INPUT_BYTES,
         "publisher-source-trust" => MAX_PUBLISHER_SOURCE_TRUST_INPUT_BYTES,
         _ => MAX_INCIDENT_BUNDLE_BYTES,
@@ -1610,6 +1643,8 @@ fn run(args: &[String], input: &mut impl Read) -> Result<Value, Failure> {
             "INPUT_TOO_LARGE",
             if request.format == "native-session-forensics" {
                 "native-session forensic evidence exceeds the 96 MiB input limit"
+            } else if request.format == "native-session-drain-archive" {
+                "historical drain archive exceeds the 16 MiB input limit"
             } else if matches!(
                 request.format.as_str(),
                 "fleet-quiescence-observations" | "fleet-epoch-commit"
@@ -1676,6 +1711,63 @@ mod tests {
         ["verify", "--format", format, "--trusted-key-hex", anchor]
             .map(str::to_owned)
             .to_vec()
+    }
+
+    #[test]
+    fn drain_archive_cli_requires_an_independent_anchor_and_scopes_its_digest_pin() {
+        let missing = vec![
+            "verify".into(),
+            "--format".into(),
+            "native-session-drain-archive".into(),
+        ];
+        assert!(arguments(&missing).is_err());
+        let mut request = args("native-session-drain-archive", ANCHOR);
+        let digest = "a".repeat(64);
+        request.extend(["--expected-drain-archive-sha256".into(), digest.clone()]);
+        let parsed = arguments(&request).unwrap();
+        assert_eq!(
+            parsed.expected_drain_archive_sha256.as_deref(),
+            Some(digest.as_str())
+        );
+        for invalid in ["A".repeat(64), "a".repeat(63), format!("sha256:{digest}")] {
+            *request.last_mut().unwrap() = invalid;
+            assert_eq!(
+                arguments(&request).unwrap_err().code,
+                "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID"
+            );
+        }
+        for format in [
+            "incident-bundle",
+            "native-session-cold-archive",
+            "native-session-forensics",
+        ] {
+            let mut wrong_format = args(format, ANCHOR);
+            wrong_format.extend(["--expected-drain-archive-sha256".into(), digest.clone()]);
+            assert_eq!(
+                arguments(&wrong_format).unwrap_err().code,
+                "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID"
+            );
+        }
+        *request.last_mut().unwrap() = digest.clone();
+        request.extend(["--expected-drain-archive-sha256".into(), digest]);
+        assert_eq!(arguments(&request).unwrap_err().code, "USAGE");
+    }
+
+    #[test]
+    fn drain_archive_cli_bounds_input_and_redacts_malformed_evidence() {
+        let request = args("native-session-drain-archive", ANCHOR);
+        let mut oversized =
+            std::io::repeat(b' ').take(MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES as u64 + 1);
+        assert_eq!(
+            run(&request, &mut oversized).unwrap_err().code,
+            "INPUT_TOO_LARGE"
+        );
+        let mut malformed =
+            &br#"{"project_root":"/private/drain-project","operator_id":"private-operator"}"#[..];
+        let error = run(&request, &mut malformed).unwrap_err();
+        assert_eq!(error.code, "DRAIN_ARCHIVE_JSON_INVALID");
+        assert!(!error.message.contains("private"));
+        assert_eq!(error.message, "historical drain archive verification failed");
     }
 
     #[test]
@@ -1946,6 +2038,7 @@ mod tests {
             expected_publisher_identity: None,
             expected_native_identity: None,
             expected_archive_root: None,
+            expected_drain_archive_sha256: None,
             expected_resolution_hash: None,
             graph_report: None,
             timeline_from: None,

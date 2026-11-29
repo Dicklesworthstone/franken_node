@@ -9,6 +9,7 @@ export const PROTOCOL = "franken-verifier-cli/v1";
 export const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const MAX_NATIVE_SESSION_INPUT_BYTES = 96 * 1024 * 1024;
 export const MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES = 64 * 1024 * 1024;
+export const MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES = 16 * 1024 * 1024;
 export const MAX_FLEET_QUIESCENCE_INPUT_BYTES = 8 * 1024 * 1024;
 export const MAX_FLEET_QUIESCENCE_POLICY_BYTES = 1024 * 1024;
 export const MAX_SIGNED_SESSION_POLICY_BYTES = 256 * 1024;
@@ -18,6 +19,7 @@ const SCOPES = Object.freeze({
   "incident-bundle": "authenticated_recorded_incident",
   "native-session-forensics": "authenticated_supervisor_observations",
   "native-session-cold-archive": "authenticated_archived_supervisor_observations",
+  "native-session-drain-archive": "authenticated_historical_released_drains",
   capsule: "authenticated_capsule_content",
   "signed-bundle": "authenticated_sdk_replay_bundle",
   "signed-session": "authenticated_verification_session",
@@ -374,6 +376,26 @@ function nativeJournalValid(journal, facts) {
     && journal.indeterminate_provider_calls <= 1;
 }
 
+function nativeDrainArchiveValid(facts, anchor) {
+  return keys(facts, ["schema_version", "scope", "archive_sha256", "signer_public_key_hex", "product_root_key_id",
+    "archived_at", "drain_count", "project_count", "original_census_signatures_verified",
+    "original_terminal_signatures_verified", "current_quiescence_proven", "historical_completeness",
+    "latest_generation_retention_proven"])
+    && facts.schema_version === "franken-verifier/native-session-drain-archive/v1"
+    && facts.scope === "authenticated_historical_released_drains"
+    && facts.signer_public_key_hex === anchor && facts.product_root_key_id === `ed25519:${anchor}`
+    && typeof facts.archive_sha256 === "string" && facts.archive_sha256.length === 64
+    && /^[0-9a-f]{64}$/u.test(facts.archive_sha256)
+    && instantNs(facts.archived_at) !== null
+    && count(facts.drain_count) && facts.drain_count >= 1 && facts.drain_count <= 16_384
+    && count(facts.project_count) && facts.project_count >= 1 && facts.project_count <= facts.drain_count
+    && facts.original_census_signatures_verified === true
+    && facts.original_terminal_signatures_verified === true
+    && facts.current_quiescence_proven === false
+    && facts.historical_completeness === false
+    && facts.latest_generation_retention_proven === false;
+}
+
 function nativeArchiveValid(facts, anchor, admissionRequested) {
   return keys(facts, ["schema_version", "scope", "archive_sha256", "signer_public_key_hex", "product_root_key_id",
     "archived_at", "session_count", "source_bound_sessions", "identity_captures_verified", "merkle_root_sha256",
@@ -725,6 +747,7 @@ function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
   graphReportRequested = false, archiveAdmissionRequested = false) {
   if (format === "native-session-forensics") return nativeSessionValid(facts, anchor, graphReportRequested);
   if (format === "native-session-cold-archive") return nativeArchiveValid(facts, anchor, archiveAdmissionRequested);
+  if (format === "native-session-drain-archive") return nativeDrainArchiveValid(facts, anchor);
   if (format === "publisher-source-trust") {
     return publisherSourceTrustValid(facts, anchor, revocationAnchor, provenanceAnchor, evaluationTime, maxAge,
       graphReportRequested);
@@ -887,6 +910,10 @@ function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
  * the exact supplied bytes.
  * Supply expectedSessionNonce and expectedAdmissionSha256 together to require
  * one original admission in the archive. matched_session identifies its verified leaf.
+ * native-session-drain-archive authenticates retained released drains and their
+ * original census and terminal signatures. It does not establish current
+ * quiescence, complete history or retention of the latest generation. Optional
+ * expectedDrainArchiveSha256 pins its exact raw bytes with 64 lowercase hex digits.
  * Fleet observations require a null single-key anchor and trustedFleetPolicy,
  * a separately provisioned file with enrolled roots, population, action context
  * and evaluation time. They do not certify an epoch commit or current quiescence.
@@ -901,13 +928,14 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     trustedFleetPolicy, trustedSessionPolicyPath, trustedCoordinatorId, trustedCoordinatorPublicKeyHex,
     trustedRevocationPublicKeyHex, trustedProvenancePublicKeyHex, evaluationTime, maxRevocationAgeSecs,
     expectedManifestSha256, expectedSourceArtifactSha256, expectedGraphInputHash, graphReport,
-    expectedSessionNonce, expectedAdmissionSha256, expectedArchiveRootSha256,
+    expectedSessionNonce, expectedAdmissionSha256, expectedArchiveRootSha256, expectedDrainArchiveSha256,
     expectedResolutionHash,
     signatureHex, timeoutMs = 10_000 } = options ?? {};
   if (!(data instanceof Uint8Array)) throw new VerifierError("INPUT_INVALID", "data must contain the original bytes");
   if (typeof format !== "string" || !Object.hasOwn(SCOPES, format)) throw new VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format");
   const inputLimit = format === "native-session-forensics" ? MAX_NATIVE_SESSION_INPUT_BYTES
     : format === "native-session-cold-archive" ? MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES
+    : format === "native-session-drain-archive" ? MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES
     : ["fleet-quiescence-observations", "fleet-epoch-commit"].includes(format) ? MAX_FLEET_QUIESCENCE_INPUT_BYTES : MAX_INPUT_BYTES;
   if (data.byteLength > inputLimit) throw new VerifierError("INPUT_TOO_LARGE", `evidence exceeds ${inputLimit / (1024 * 1024)} MiB`);
   // Retain the invocation's bytes before policy I/O yields to the caller,
@@ -1001,6 +1029,11 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
         || expectedArchiveRootSha256.length !== 64 || !/^[0-9a-f]{64}$/u.test(expectedArchiveRootSha256))) {
     throw new VerifierError("EXPECTED_ARCHIVE_ROOT_INVALID", "an archive root pin requires native-session-cold-archive and a lowercase SHA-256");
   }
+  if (expectedDrainArchiveSha256 !== undefined
+      && (format !== "native-session-drain-archive" || typeof expectedDrainArchiveSha256 !== "string"
+        || expectedDrainArchiveSha256.length !== 64 || !/^[0-9a-f]{64}$/u.test(expectedDrainArchiveSha256))) {
+    throw new VerifierError("EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID", "a drain archive pin requires native-session-drain-archive and a lowercase SHA-256");
+  }
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 120_000) throw new VerifierError("TIMEOUT_INVALID", "timeoutMs must be finite and in (0, 120000]");
   if (typeof verifier !== "string" || verifier.length === 0 || verifier.includes("\0")) throw new VerifierError("EXECUTABLE_INVALID", "verifier must be a trusted executable path");
   const anchor = trustedPublicKeyHex?.toLowerCase();
@@ -1031,6 +1064,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
   if (expectedSessionNonce !== undefined) args.push("--expected-session-nonce", expectedSessionNonce,
     "--expected-admission-sha256", expectedAdmissionSha256);
   if (expectedArchiveRootSha256 !== undefined) args.push("--expected-archive-root-sha256", expectedArchiveRootSha256);
+  if (expectedDrainArchiveSha256 !== undefined) args.push("--expected-drain-archive-sha256", expectedDrainArchiveSha256);
   if (["signed-bundle", "publisher-source", "publisher-source-trust", "counterfactual-receipt", "counterfactual-incident"].includes(format)) {
     if (!hex(signatureHex, 128)) throw new VerifierError("SIGNATURE_MALFORMED", "a detached 64-byte signature is required");
     args.push("--signature-hex", signatureHex);
@@ -1094,10 +1128,16 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
       if (expectedResolutionHash !== undefined && result.facts.canonical_hash !== expectedResolutionHash) {
         return reject(new VerifierError("EXPECTED_RESOLUTION_IDENTITY_MISMATCH", "authenticated resolution receipt does not match the expected decision"));
       }
-      if (format === "native-session-cold-archive") {
+      if (["native-session-cold-archive", "native-session-drain-archive"].includes(format)) {
         if (result.facts.archive_sha256 !== result.artifact_sha256) {
           return reject(new VerifierError("PROTOCOL_INVALID", "archive facts do not match the supplied bytes"));
         }
+      }
+      if (format === "native-session-drain-archive" && expectedDrainArchiveSha256 !== undefined
+          && result.facts.archive_sha256 !== expectedDrainArchiveSha256) {
+        return reject(new VerifierError("DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH", "authenticated drain archive does not match the expected bytes"));
+      }
+      if (format === "native-session-cold-archive") {
         if (expectedArchiveRootSha256 !== undefined && result.facts.merkle_root_sha256 !== expectedArchiveRootSha256) {
           return reject(new VerifierError("EXPECTED_ARCHIVE_ROOT_MISMATCH", "authenticated native archive does not match the expected root"));
         }

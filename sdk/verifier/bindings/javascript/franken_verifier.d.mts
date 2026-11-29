@@ -1,4 +1,4 @@
-export type EvidenceFormat = "incident-bundle" | "native-session-forensics" | "native-session-cold-archive" | "capsule" | "signed-bundle" | "signed-session" | "resolution-receipt" | "publisher-source" | "publisher-source-trust" | "counterfactual-receipt" | "counterfactual-incident" | "counterfactual-promotion" | "ltv-evidence" | "fleet-quiescence-observations" | "fleet-epoch-commit";
+export type EvidenceFormat = "incident-bundle" | "native-session-forensics" | "native-session-cold-archive" | "native-session-drain-archive" | "capsule" | "signed-bundle" | "signed-session" | "resolution-receipt" | "publisher-source" | "publisher-source-trust" | "counterfactual-receipt" | "counterfactual-incident" | "counterfactual-promotion" | "ltv-evidence" | "fleet-quiescence-observations" | "fleet-epoch-commit";
 export interface VerifierOptions {
   /** Trusted SDK executable, installed separately; never supplied by evidence. */
   verifier: string;
@@ -33,6 +33,8 @@ export interface VerifierOptions {
   expectedAdmissionSha256?: string;
   /** Independently retained ordered population root: 64 lowercase hex digits, without sha256:. Cold archives only; does not pin metadata or establish freshness. */
   expectedArchiveRootSha256?: string;
+  /** Optional exact raw archive SHA-256: 64 lowercase hex digits. Native-session-drain-archive only; does not establish current quiescence, complete history or latest-generation retention. */
+  expectedDrainArchiveSha256?: string;
   /** Required detached signature for signed-bundle, publisher-source formats, and counterfactual-receipt. */
   signatureHex?: string;
   timeoutMs?: number;
@@ -184,6 +186,22 @@ export interface NativeSessionColdArchiveFacts {
   replay_certified: false;
   quiescence_certified: false;
   historical_completeness: false;
+}
+/** Original signed released-drain observations, without a current fleet or complete-history claim. */
+export interface NativeSessionDrainArchiveFacts {
+  schema_version: "franken-verifier/native-session-drain-archive/v1";
+  scope: "authenticated_historical_released_drains";
+  archive_sha256: string;
+  signer_public_key_hex: string;
+  product_root_key_id: string;
+  archived_at: string;
+  drain_count: number;
+  project_count: number;
+  original_census_signatures_verified: true;
+  original_terminal_signatures_verified: true;
+  current_quiescence_proven: false;
+  historical_completeness: false;
+  latest_generation_retention_proven: false;
 }
 export type NativeSessionForensicsFacts = {
   scope: "authenticated_supervisor_observations";
@@ -428,6 +446,7 @@ export type Verification = {
   | { format: "incident-bundle"; scope: "authenticated_runtime_incident"; facts: RuntimeIncidentFacts }
   | { format: "native-session-forensics"; scope: "authenticated_supervisor_observations"; facts: NativeSessionForensicsFacts }
   | { format: "native-session-cold-archive"; scope: "authenticated_archived_supervisor_observations"; facts: NativeSessionColdArchiveFacts }
+  | { format: "native-session-drain-archive"; scope: "authenticated_historical_released_drains"; facts: NativeSessionDrainArchiveFacts }
   | { format: "fleet-quiescence-observations"; scope: "authenticated_fleet_supervisor_observations"; facts: FleetQuiescenceFacts }
   | { format: "fleet-epoch-commit"; scope: "authenticated_fleet_epoch_commit"; facts: FleetEpochCommitFacts }
   | { format: "capsule"; scope: "authenticated_capsule_content"; facts: CapsuleFacts }
@@ -452,6 +471,7 @@ export const MAX_INPUT_BYTES: number;
 /** Native-session transport limit; other formats retain MAX_INPUT_BYTES. */
 export const MAX_NATIVE_SESSION_INPUT_BYTES: number;
 export const MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES: number;
+export const MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES: number;
 export const MAX_FLEET_QUIESCENCE_INPUT_BYTES: number;
 export const MAX_FLEET_QUIESCENCE_POLICY_BYTES: number;
 export const MAX_SIGNED_SESSION_POLICY_BYTES: number;

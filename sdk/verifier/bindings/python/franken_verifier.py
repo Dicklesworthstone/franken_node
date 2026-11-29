@@ -27,13 +27,14 @@ PROTOCOL = "franken-verifier-cli/v1"
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 MAX_NATIVE_SESSION_INPUT_BYTES = 96 * 1024 * 1024
 MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES = 16 * 1024 * 1024
 MAX_FLEET_QUIESCENCE_INPUT_BYTES = 8 * 1024 * 1024
 MAX_FLEET_QUIESCENCE_POLICY_BYTES = 1024 * 1024
 MAX_SIGNED_SESSION_POLICY_BYTES = 256 * 1024
 MAX_SOURCE_GRAPH_REPORT_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 + 1
 EvidenceFormat = Literal[
-    "incident-bundle", "native-session-forensics", "native-session-cold-archive", "capsule", "signed-bundle", "signed-session", "resolution-receipt",
+    "incident-bundle", "native-session-forensics", "native-session-cold-archive", "native-session-drain-archive", "capsule", "signed-bundle", "signed-session", "resolution-receipt",
     "publisher-source", "publisher-source-trust", "counterfactual-receipt", "counterfactual-incident",
     "counterfactual-promotion", "ltv-evidence",
     "fleet-quiescence-observations", "fleet-epoch-commit",
@@ -42,6 +43,7 @@ _SCOPES = {
     "incident-bundle": "authenticated_recorded_incident",
     "native-session-forensics": "authenticated_supervisor_observations",
     "native-session-cold-archive": "authenticated_archived_supervisor_observations",
+    "native-session-drain-archive": "authenticated_historical_released_drains",
     "capsule": "authenticated_capsule_content",
     "signed-bundle": "authenticated_sdk_replay_bundle",
     "signed-session": "authenticated_verification_session",
@@ -64,6 +66,7 @@ class Verification(TypedDict):
     scope: Literal["authenticated_recorded_incident", "authenticated_run_incident",
                    "authenticated_runtime_incident", "authenticated_supervisor_observations",
                    "authenticated_archived_supervisor_observations",
+                   "authenticated_historical_released_drains",
                    "authenticated_capsule_content", "authenticated_sdk_replay_bundle",
                    "authenticated_verification_session",
                    "authenticated_resolution_decision", "authenticated_publisher_source_content",
@@ -311,6 +314,24 @@ class NativeSessionColdArchiveFacts(_ArchiveAdmissionBinding):
     replay_certified: Literal[False]
     quiescence_certified: Literal[False]
     historical_completeness: Literal[False]
+
+
+class NativeSessionDrainArchiveFacts(TypedDict):
+    """Original signed released-drain observations, without a current fleet claim."""
+
+    schema_version: Literal["franken-verifier/native-session-drain-archive/v1"]
+    scope: Literal["authenticated_historical_released_drains"]
+    archive_sha256: str
+    signer_public_key_hex: str
+    product_root_key_id: str
+    archived_at: str
+    drain_count: int
+    project_count: int
+    original_census_signatures_verified: Literal[True]
+    original_terminal_signatures_verified: Literal[True]
+    current_quiescence_proven: Literal[False]
+    historical_completeness: Literal[False]
+    latest_generation_retention_proven: Literal[False]
 
 
 class NativeSessionForensicsFacts(_NativeSessionSourceFacts):
@@ -917,6 +938,32 @@ def _native_journal_valid(journal: Any, facts: dict[str, Any]) -> bool:
     )
 
 
+def _native_drain_archive_valid(facts: Any, anchor: str) -> bool:
+    return (
+        isinstance(facts, dict)
+        and set(facts) == {
+            "schema_version", "scope", "archive_sha256", "signer_public_key_hex", "product_root_key_id",
+            "archived_at", "drain_count", "project_count", "original_census_signatures_verified",
+            "original_terminal_signatures_verified", "current_quiescence_proven",
+            "historical_completeness", "latest_generation_retention_proven",
+        }
+        and facts["schema_version"] == "franken-verifier/native-session-drain-archive/v1"
+        and facts["scope"] == "authenticated_historical_released_drains"
+        and facts["signer_public_key_hex"] == anchor
+        and facts["product_root_key_id"] == "ed25519:" + anchor
+        and isinstance(facts["archive_sha256"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", facts["archive_sha256"]) is not None
+        and _instant_ns(facts["archived_at"]) is not None
+        and type(facts["drain_count"]) is int and 1 <= facts["drain_count"] <= 16_384
+        and type(facts["project_count"]) is int and 1 <= facts["project_count"] <= facts["drain_count"]
+        and facts["original_census_signatures_verified"] is True
+        and facts["original_terminal_signatures_verified"] is True
+        and facts["current_quiescence_proven"] is False
+        and facts["historical_completeness"] is False
+        and facts["latest_generation_retention_proven"] is False
+    )
+
+
 def _native_archive_valid(facts: Any, anchor: str, admission_requested: bool) -> bool:
     return (
         isinstance(facts, dict)
@@ -1283,6 +1330,8 @@ def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
         return _native_session_valid(facts, anchor, graph_report_requested)
     if format == "native-session-cold-archive":
         return _native_archive_valid(facts, anchor, archive_admission_requested)
+    if format == "native-session-drain-archive":
+        return _native_drain_archive_valid(facts, anchor)
     if format == "publisher-source-trust":
         return _publisher_source_trust_valid(
             facts, anchor, revocation_anchor, provenance_anchor, evaluation_time, max_age,
@@ -1495,6 +1544,7 @@ def verify_artifact(
     expected_session_nonce: str | None = None,
     expected_admission_sha256: str | None = None,
     expected_archive_root_sha256: str | None = None,
+    expected_drain_archive_sha256: str | None = None,
     signature_hex: str | None = None,
     timeout: float = 10.0,
 ) -> Verification:
@@ -1511,6 +1561,11 @@ def verify_artifact(
     independently approved ``canonical_hash`` (including ``sha256:``), not the
     transport or module-graph hash. It prevents substitution by another valid
     receipt from the same authority; it does not establish current freshness.
+    ``native-session-drain-archive`` authenticates retained, released drains,
+    including their original census and terminal signatures. It never proves
+    current quiescence, complete history or retention of the latest generation.
+    Optional ``expected_drain_archive_sha256`` pins the exact original bytes
+    using 64 lowercase hexadecimal digits; it applies only to that format.
     Supported formats and proof scopes are in ``_SCOPES``. Capsule verification
     re-derives signed content hashes; incident verification checks recorded
     evidence. Neither constitutes guest execution or original-policy replay.
@@ -1583,6 +1638,7 @@ def verify_artifact(
         raise VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format")
     input_limit = (MAX_NATIVE_SESSION_INPUT_BYTES if format == "native-session-forensics" else
                    MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES if format == "native-session-cold-archive" else
+                   MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES if format == "native-session-drain-archive" else
                    MAX_FLEET_QUIESCENCE_INPUT_BYTES if format in ("fleet-quiescence-observations", "fleet-epoch-commit") else MAX_INPUT_BYTES)
     if len(data) > input_limit:
         raise VerifierError("INPUT_TOO_LARGE", f"evidence exceeds {input_limit // (1024 * 1024)} MiB")
@@ -1680,6 +1736,12 @@ def verify_artifact(
         or re.fullmatch(r"[0-9a-f]{64}", expected_archive_root_sha256) is None
     ):
         raise VerifierError("EXPECTED_ARCHIVE_ROOT_INVALID", "an archive root pin requires native-session-cold-archive and a lowercase SHA-256")
+    if expected_drain_archive_sha256 is not None and (
+        format != "native-session-drain-archive"
+        or not isinstance(expected_drain_archive_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_drain_archive_sha256) is None
+    ):
+        raise VerifierError("EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID", "a drain archive pin requires native-session-drain-archive and a lowercase SHA-256")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 120 or not math.isfinite(timeout):
         raise VerifierError("TIMEOUT_INVALID", "timeout must be finite and in (0, 120] seconds")
     try:
@@ -1733,6 +1795,8 @@ def verify_artifact(
                      "--expected-admission-sha256", expected_admission_sha256])
     if expected_archive_root_sha256 is not None:
         args.extend(["--expected-archive-root-sha256", expected_archive_root_sha256])
+    if expected_drain_archive_sha256 is not None:
+        args.extend(["--expected-drain-archive-sha256", expected_drain_archive_sha256])
     if format in ("signed-bundle", "publisher-source", "publisher-source-trust", "counterfactual-receipt", "counterfactual-incident"):
         if not _hex(signature_hex, 128):
             raise VerifierError("SIGNATURE_MALFORMED", "a detached 64-byte signature is required")
@@ -1781,9 +1845,15 @@ def verify_artifact(
                 or (format == "incident-bundle" and not _incident_graph_matches(source, data))
                 or (format == "native-session-forensics" and not _native_session_graph_matches(source, data))):
             raise VerifierError("PROTOCOL_INVALID", "graph commitment does not match the requested inputs")
-    if format == "native-session-cold-archive":
+    if format in ("native-session-cold-archive", "native-session-drain-archive"):
         if result["facts"]["archive_sha256"] != result["artifact_sha256"]:
             raise VerifierError("PROTOCOL_INVALID", "archive facts do not match the supplied bytes")
+    if format == "native-session-drain-archive" and (
+        expected_drain_archive_sha256 is not None
+        and result["facts"]["archive_sha256"] != expected_drain_archive_sha256
+    ):
+        raise VerifierError("DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH", "authenticated drain archive does not match the expected bytes")
+    if format == "native-session-cold-archive":
         if (expected_archive_root_sha256 is not None
                 and result["facts"]["merkle_root_sha256"] != expected_archive_root_sha256):
             raise VerifierError("EXPECTED_ARCHIVE_ROOT_MISMATCH", "authenticated native archive does not match the expected root")
