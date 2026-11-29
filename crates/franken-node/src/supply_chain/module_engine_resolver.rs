@@ -6631,6 +6631,84 @@ export default local('./dep.cjs');
     }
 
     #[test]
+    fn captured_meta_filename_origins_execute_replayed_sources_and_enforce_policy() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            for deny_dependency in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                put(
+                    root.path(),
+                    "app.mjs",
+                    "import first from './nested%20space/bridge.mjs?one#part'; \
+                     import second from './nested%20space/bridge.mjs?two#part'; \
+                     console.log(first.answer, second.answer, first===second);",
+                );
+                put(
+                    root.path(),
+                    "nested space/bridge.mjs",
+                    "import {createRequire as make} from 'node:module'; \
+                     const filename=import.meta.filename, origin=filename; \
+                     const local=make(origin); export default local('./dep.cjs');",
+                );
+                put(
+                    root.path(),
+                    "nested space/dep.cjs",
+                    "module.exports={answer:42};",
+                );
+                put(root.path(), "dep.cjs", "throw new Error('wrong origin');");
+                let reference = node_reference_output(root.path(), "app.mjs");
+                assert_eq!(reference, "42 42 true\n");
+                let captured = capture(root.path(), "app.mjs", GraphOptions::default()).unwrap();
+                let capsule = super::super::capsule::encode(&captured).unwrap();
+                let replayed = super::super::capsule::replay(capsule.bytes(), capsule.digest())
+                    .expect("the original filename routes replay without consulting live sources");
+                let mut policy = CapabilityPolicyHook::new(BTreeSet::from([
+                    RuntimeCapability::ModuleLoad,
+                    RuntimeCapability::Builtin,
+                ]));
+                if deny_dependency {
+                    policy = policy.deny_specifier("./dep.cjs");
+                }
+                let result = execute_module_graph_with_policy_for_test(
+                    root.path(),
+                    replayed,
+                    lane,
+                    Arc::new(policy),
+                    || {
+                        for path in ["app.mjs", "nested space/bridge.mjs", "nested space/dep.cjs"] {
+                            put(root.path(), path, "throw new Error('live source reopened');");
+                        }
+                    },
+                );
+                if deny_dependency {
+                    let failure =
+                        result.expect_err("a module filename does not grant load authority");
+                    let detail = failure.to_string();
+                    assert!(
+                        detail.contains("closed-world module resolution refused")
+                            && detail.contains("./dep.cjs")
+                            && detail.contains("policy"),
+                        "{lane:?}: {detail}"
+                    );
+                } else {
+                    let actual =
+                        result.expect("native execution uses the exact captured filename origin");
+                    assert_eq!(
+                        actual
+                            .console_output
+                            .iter()
+                            .map(|line| line.message.as_str())
+                            .collect::<Vec<_>>(),
+                        reference.lines().collect::<Vec<_>>(),
+                        "{lane:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn captured_create_require_factory_forms_execute_through_native_engine() {
         use frankenengine_engine::baseline_interpreter::LaneChoice;
 
@@ -6640,6 +6718,16 @@ export default local('./dep.cjs');
                     "nested/app.mjs",
                     "import mod from 'node:module';",
                     "mod.createRequire(import.meta.url)",
+                ),
+                (
+                    "nested/app.mjs",
+                    "import {createRequire} from 'node:module';",
+                    "createRequire(import.meta.filename)",
+                ),
+                (
+                    "nested/app.mjs",
+                    "import mod from 'node:module'; const filename=import.meta.filename, origin=filename;",
+                    "mod.createRequire(origin)",
                 ),
                 (
                     "nested/app.mjs",

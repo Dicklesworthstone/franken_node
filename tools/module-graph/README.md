@@ -450,6 +450,25 @@ Mutation, shadowing, escaped loader references, mutable bindings, alternate
 resolve search paths and unbounded requests keep the graph incomplete. This
 does not grant a loader permission to open another route at execution time.
 
+ESM `createRequire` loaders can use the current module's `import.meta.url`,
+`import.meta.filename`, or `fileURLToPath(import.meta.url)` from Node's URL
+module. Filename strings may pass through earlier top-level `const` aliases:
+
+```js
+import { createRequire } from 'node:module';
+const filename = import.meta.filename, origin = filename;
+const load = createRequire(origin);
+const dependency = load('./dependency.cjs');
+```
+
+Each loader retains its own captured importer's CommonJS conditions, dependency
+routes and metadata-only resolution routes, including ESM query/fragment
+instances of the same physical source. Another filename, a mutable or shadowed
+alias, a forward read, or mutation/escape of `import.meta` remains unsupported.
+Capsule replay preserves those original routes and bytes. The engine still
+checks the trusted filename and authorizes each actual load; origin capture
+does not grant filesystem access or permission to execute.
+
 Metadata resolver functions also support ordered top-level `const` aliases.
 For example, `const locate = import.meta.resolve; const next = locate;`
 allows `next('package-name')`, and

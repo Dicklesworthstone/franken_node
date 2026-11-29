@@ -744,7 +744,48 @@ mod tests {
             "package-lock.json",
             &json!({"lockfileVersion":3,"packages":{}}),
         );
-        assert!(inspect(root.path(), deadline()).is_err());
+        // npm accepts the packages member of an object-form workspace
+        // declaration. An empty selection grants no workspace/link authority;
+        // it does not inherit Bun's stricter workspace-object contract above.
+        let report = inspect(root.path(), deadline()).unwrap();
+        assert!(!report.requires_review(), "{report:#?}");
+        assert_eq!(report.manifests_scanned, 1);
+        assert_eq!(report.packages_scanned, 0);
+        assert!(!report.installation_checked);
+
+        put(
+            root.path(),
+            "package-lock.json",
+            &json!({"lockfileVersion":3,"packages":{
+                "packages/ghost":{"name":"ghost","version":"1.0.0"},
+                "node_modules/ghost":{"link":true,"resolved":"packages/ghost"}
+            }}),
+        );
+        let report = inspect(root.path(), deadline()).unwrap();
+        assert!(report.requires_review());
+        assert_eq!(report.manifests_scanned, 1);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "local_link"
+                    && finding.package_path.as_deref() == Some("node_modules/ghost"))
+        );
+        assert!(
+            !report
+                .inputs
+                .iter()
+                .any(|input| input.path == "packages/ghost/package.json")
+        );
+
+        for options in [
+            json!({"packages":"packages/*"}),
+            json!({"packages":[false]}),
+            json!({"packages":["../outside"]}),
+        ] {
+            put(root.path(), "package.json", &json!({"workspaces":options}));
+            assert!(inspect(root.path(), deadline()).is_err());
+        }
     }
 
     #[test]

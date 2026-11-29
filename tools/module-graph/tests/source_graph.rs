@@ -347,6 +347,8 @@ fn resolution_only_assets_match_node_for_aliases_and_created_require_and_replay(
         ("app.cjs", "const load=require; const lookup=load;", false),
         ("factory.cjs", "const mod=require('node:module'); const load=mod.createRequire(__filename); const lookup=load;", true),
         ("app.mjs", "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); const lookup=load;", true),
+        ("filename.mjs", "import {createRequire} from 'node:module'; const load=createRequire(import.meta.filename); const lookup=load;", true),
+        ("alias.mjs", "import {createRequire} from 'node:module'; const filename=import.meta.filename, origin=filename; const load=createRequire(origin); const lookup=load;", true),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project with spaces");

@@ -958,7 +958,7 @@ struct CreateRequireBindings<'source> {
 struct CreateRequireFilename<'source> {
     available_after: usize,
     declaration: usize,
-    converter: &'source str,
+    converter: Option<&'source str>,
     previous: Option<&'source str>,
 }
 
@@ -1211,7 +1211,7 @@ impl<'source> CreateRequireBindings<'source> {
             .filter(|argument| argument.kind() != "comment");
         if !arguments
             .next()
-            .is_some_and(|argument| own_import_meta_url(argument, source))
+            .is_some_and(|argument| own_import_meta_property(argument, "url", source))
             || arguments.next().is_some()
         {
             return None;
@@ -1219,7 +1219,8 @@ impl<'source> CreateRequireBindings<'source> {
         Some(converter)
     }
 
-    /// Filename strings may flow through earlier top-level const aliases.
+    /// Module-owned filename strings may flow through earlier top-level const
+    /// aliases, whether read directly or converted from the module URL.
     /// Activation is deferred until a createRequire origin uses the chain:
     /// unrelated URL imports and filename declarations gain no new restrictions.
     fn discover_filename_alias(
@@ -1255,17 +1256,19 @@ impl<'source> CreateRequireBindings<'source> {
         let value = runtime_operand(value);
         let previous = value.utf8_text(source.as_bytes()).unwrap_or("");
         let (converter, previous, used_identifier) =
-            if let Some(converter) = self.filename_conversion(value, source) {
+            if own_import_meta_property(value, "filename", source) {
+                (None, None, None)
+            } else if let Some(converter) = self.filename_conversion(value, source) {
                 (
-                    converter.utf8_text(source.as_bytes()).unwrap_or(""),
+                    Some(converter.utf8_text(source.as_bytes()).unwrap_or("")),
                     None,
-                    converter.id(),
+                    Some(converter.id()),
                 )
             } else if value.kind() == "identifier"
                 && let Some(origin) = self.filename_aliases.get(previous)
                 && origin.available_after <= value.start_byte()
             {
-                (origin.converter, Some(previous), value.id())
+                (origin.converter, Some(previous), Some(value.id()))
             } else {
                 return Ok(false);
             };
@@ -1280,13 +1283,17 @@ impl<'source> CreateRequireBindings<'source> {
             },
         );
         self.allowed_identifiers.insert(name.id());
-        self.allowed_identifiers.insert(used_identifier);
+        if let Some(identifier) = used_identifier {
+            self.allowed_identifiers.insert(identifier);
+        }
         Ok(true)
     }
 
     fn prove_esm_origin(&mut self, node: Node<'_>, source: &'source str) -> bool {
         let node = runtime_operand(node);
-        if own_import_meta_url(node, source) {
+        if own_import_meta_property(node, "url", source)
+            || own_import_meta_property(node, "filename", source)
+        {
             return true;
         }
         if let Some(converter) = self.filename_conversion(node, source) {
@@ -1312,7 +1319,9 @@ impl<'source> CreateRequireBindings<'source> {
         while self.used_filename_aliases.insert(spelling) {
             let origin = &self.filename_aliases[spelling];
             self.declarations.insert(origin.declaration);
-            self.used_origin_converters.insert(origin.converter);
+            if let Some(converter) = origin.converter {
+                self.used_origin_converters.insert(converter);
+            }
             let Some(previous) = origin.previous else {
                 break;
             };
@@ -1842,9 +1851,9 @@ impl<'source> CreateRequireBindings<'source> {
     }
 }
 
-fn own_import_meta_url(node: Node<'_>, source: &str) -> bool {
+fn own_import_meta_property(node: Node<'_>, property: &str, source: &str) -> bool {
     let node = runtime_operand(node);
-    named_member(node, "url", source)
+    named_member(node, property, source)
         && node.child_by_field_name("object").is_some_and(|object| {
             let object = runtime_operand(object);
             object.kind() == "meta_property"
@@ -7279,6 +7288,177 @@ module.exports={load,lookup,optional};
     }
 
     #[test]
+    fn create_require_meta_filename_origins_capture_exact_commonjs_routes() {
+        for (initializer, language) in [
+            (
+                "const local=make(import.meta.filename);",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "const local=make((import.meta)['file'+'name']);",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "const filename=import.meta.filename, next=filename; const local=make(next); console.log(filename, {next});",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "const __filename=import.meta.filename, origin=__filename; var local=make(origin);",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "const filename: string=import.meta.filename; const next=(filename as string)!; const local: Loader=make(next satisfies string);",
+                SourceLanguage::TypeScript,
+            ),
+            (
+                "const local: Loader=make((import.meta.filename as string)!);",
+                SourceLanguage::TypeScript,
+            ),
+        ] {
+            let source = format!(
+                "import {{createRequire as make}} from 'node:module'; {initializer} \
+                 local('./dep.cjs'); local.resolve('./asset.cjs');"
+            );
+            let (loads, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                language,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed && notices.is_empty(), "{source}: {notices:?}");
+            assert_eq!(loads.len(), 3, "{source}: {loads:?}");
+            assert_eq!(loads[0].kind, LoadKind::StaticImport);
+            assert_eq!(loads[1].kind, LoadKind::Require);
+            assert_eq!(loads[1].specifier.as_deref(), Some("./dep.cjs"));
+            assert_eq!(loads[2].kind, LoadKind::RequireResolve);
+            assert_eq!(loads[2].specifier.as_deref(), Some("./asset.cjs"));
+        }
+    }
+
+    #[test]
+    fn create_require_meta_filename_origins_reject_mutation_shadowing_and_other_bases() {
+        let imports = "import {createRequire as make} from 'node:module';";
+        for initializer in [
+            "const local=make(import.meta.dirname);",
+            "const local=make(import.meta.filename+'/other.mjs');",
+            "const local=make(import.meta[key]);",
+            "const local=make(filename); const filename=import.meta.filename;",
+            "const filename=next, next=import.meta.filename; const local=make(filename);",
+            "let filename=import.meta.filename; const local=make(filename);",
+            "var filename=import.meta.filename; const local=make(filename);",
+            "const {filename}=import.meta; const local=make(filename);",
+            "{const filename=import.meta.filename; const local=make(filename);}",
+        ] {
+            let source = format!("{imports} {initializer} local('./dep.cjs');");
+            let (_, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed && !notices.is_empty(), "{source}: {notices:?}");
+        }
+        for mutation in [
+            "import.meta.filename='/other.mjs';",
+            "import.meta['filename']='/other.mjs';",
+            "delete import.meta.filename;",
+            "import.meta.filename++;",
+            "({value:import.meta.filename}=other);",
+            "for(import.meta.filename of other){}",
+            "Object.assign(import.meta, {filename:'/other.mjs'});",
+            "Object.defineProperty(import.meta, 'filename', {get(){return '/other.mjs';}});",
+            "const escaped=import.meta;",
+            "filename='/other.mjs';",
+            "next='/other.mjs';",
+            "({filename}=other);",
+            "function shadow(filename){}",
+            "function shadow(next){}",
+            "try{}catch(filename){}",
+            "function shadow(file\\u006eame){}",
+        ] {
+            let source = format!(
+                "{imports} const filename=import.meta.filename, next=filename; \
+                 const local=make(next); {mutation} local('./dep.cjs');"
+            );
+            let (_, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed && !notices.is_empty(), "{source}: {notices:?}");
+        }
+    }
+
+    #[test]
+    fn create_require_meta_filename_capsules_preserve_nested_origins_and_pins() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.mjs",
+            "import './nested%20space/bridge.mjs?one#tag'; import './nested%20space/bridge.mjs?two#tag';",
+        );
+        let bridge = "import {createRequire} from 'node:module'; \
+            const filename=import.meta.filename, origin=filename; \
+            const local=createRequire(origin); local('./dep.cjs'); local.resolve('./asset.json');";
+        put(root.path(), "nested space/bridge.mjs", bridge);
+        put(root.path(), "nested space/dep.cjs", "module.exports=42;");
+        put(root.path(), "nested space/asset.json", "{\"answer\":7}");
+        put(root.path(), "dep.cjs", "throw new Error('wrong origin');");
+        let captured = graph(root.path());
+        assert!(
+            captured.report().diagnostics.is_empty(),
+            "{:?}",
+            captured.report()
+        );
+        assert_eq!(captured.report().modules.len(), 4);
+        assert_eq!(captured.report().resolution_targets.len(), 1);
+        let require_edges: Vec<_> = captured
+            .report()
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == LoadKind::Require)
+            .collect();
+        assert_eq!(require_edges.len(), 2);
+        for edge in require_edges {
+            assert_eq!(edge.state, EdgeState::Resolved);
+            assert_eq!(edge.conditions, ["node", "require"]);
+            assert_eq!(edge.target.as_ref().unwrap().path, "nested space/dep.cjs");
+            assert!(matches!(
+                edge.importer.url_suffix.as_str(),
+                "?one#tag" | "?two#tag"
+            ));
+        }
+        let capsule = super::capsule::encode(&captured).unwrap();
+        put(
+            root.path(),
+            "nested space/bridge.mjs",
+            "throw new Error('live bridge');",
+        );
+        put(
+            root.path(),
+            "nested space/dep.cjs",
+            "throw new Error('live dependency');",
+        );
+        put(root.path(), "nested space/asset.json", "null");
+        let replayed = super::capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        assert_eq!(replayed.report(), captured.report());
+        let dependency = ModuleId {
+            path: "nested space/dep.cjs".into(),
+            url_suffix: String::new(),
+        };
+        assert_eq!(
+            replayed.source_bytes(&dependency),
+            Some(b"module.exports=42;".as_slice())
+        );
+        assert!(!replayed.report().execution_performed);
+        assert!(!replayed.report().runtime_completeness);
+    }
+
+    #[test]
     fn create_require_file_url_origins_reject_unproved_binding_and_origin_changes() {
         let imports = "import {createRequire as make} from 'node:module'; \
             import {fileURLToPath as toPath} from 'node:url';";
@@ -7754,7 +7934,7 @@ module.exports={load,lookup,optional};
             "let local=make(import.meta.url); local=other; local('./dep.cjs');",
             "function initialize(){ const local=make(import.meta.url); local('./dep.cjs'); }",
             "const local=make('./other.mjs'); local('./dep.cjs');",
-            "const local=make(import.meta.filename); local('./dep.cjs');",
+            "const local=make(import.meta.dirname); local('./dep.cjs');",
             "const local=make(new URL('./other.mjs', import.meta.url)); local('./dep.cjs');",
             "const origin=import.meta.url; const local=make(origin); local('./dep.cjs');",
             "const local=make(import.meta.url, 'extra'); local('./dep.cjs');",
@@ -9298,8 +9478,9 @@ console.log(call.call(add, receiver, 20, 12),
             )
             .unwrap_err()
             .code,
-            "ERR_MODULE_RESOLUTION_LIMIT"
+            "ERR_MODULE_GRAPH_LIMIT"
         );
+        assert_eq!(budget.ast_nodes, MAX_AST_NODES + 1);
     }
 
     #[test]
