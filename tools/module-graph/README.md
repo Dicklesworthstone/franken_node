@@ -555,6 +555,41 @@ destructuring, escaped identifiers and forward references prevent inference.
 The additional proof walk and retained alternatives consume bounded syntax,
 copy and graph budgets. Ordinary literal requests keep their existing path.
 
+Strict private module-local dependency helpers can forward finite request strings:
+
+```js
+function loadAdapter(name) { 'use strict'; return require(name); }
+const primary = loadAdapter('./adapters/primary.cjs');
+const fallback = loadAdapter('./adapters/fallback.cjs');
+```
+
+Capture records both routes at the loader site, in the helper's original module
+context. The same primitive-string proof applies to `import()`, `require.resolve`
+and `import.meta.resolve`, and to local const aliases derived from a proved
+parameter. Each syntactic use of the helper binding must be a direct call with
+a finite value for the relevant simple parameter. The function is a private
+top-level declaration; its name and parameter must be unique and unmodified.
+Calls can precede a hoisted declaration, while argument constants must already
+be initialized and remain in scope at each call.
+
+The helper must have strict semantics, established by an exact `use strict`
+directive in its own or the module's directive prologue, observed JavaScript
+static module syntax, or non-erased `import.meta`. Dynamic import alone,
+TypeScript import/export syntax, parenthesized strings, escaped directive spellings and late string statements
+do not establish strictness. This prevents another module's sloppy function
+from recovering the helper through legacy caller reflection and prevents
+`arguments` writes from replacing its parameter values. An ESM file whose module
+format is not established by its syntax can conservatively use a directive.
+
+Exported or escaping helpers, recursion, default/rest/destructured or typed
+parameter wrappers, spread arguments, unknown calls and unobserved callers do
+not establish this proof. A single unknown argument invalidates the whole
+parameter union. Dynamic code retains its existing admission diagnostics.
+The union, argument inventory and local alias work share the existing syntax,
+site, alternative and copying budgets. This is bounded source analysis, not a
+general call graph or a runtime-completeness assertion; execution still requires
+the exact captured importer, request, load kind and live policy authorization.
+
 Each edge records its source byte span, one-based line/column, load kind, request,
 resolution status, target identity and selected package-map branches. Literal
 calls are conservatively included even inside deferred functions or dead

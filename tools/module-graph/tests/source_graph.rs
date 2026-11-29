@@ -2136,3 +2136,156 @@ fn even_a_re_pinned_capsule_must_recompute_the_recorded_graph_hash() {
     assert_eq!(report["replay_verified"], false);
     assert!(report["source_graph"].is_null());
 }
+
+#[test]
+fn private_dependency_routers_match_node_and_replay_all_captured_choices() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("router project");
+    put(
+        &project,
+        "app.mjs",
+        r#"
+import adapters from 'router-kit';
+console.log(adapters[0]+':'+adapters[1]+':'+adapters[2]);
+async function importAdapter(request) { return import(request); }
+console.log((await importAdapter('./esm/adapter.mjs')).default);
+function locateResource(resource) { return import.meta.resolve(resource); }
+console.log(locateResource('./asset.txt').endsWith('/asset.txt'));
+"#,
+    );
+    put(
+        &project,
+        "node_modules/router-kit/package.json",
+        r#"{"main":"index.cjs"}"#,
+    );
+    put(
+        &project,
+        "node_modules/router-kit/index.cjs",
+        r#"
+'use strict';
+function loadAdapter(specifier) { return require(specifier); }
+function locateAdapter(assetName) { return require.resolve(assetName); }
+const one=loadAdapter('./one.cjs'), two=loadAdapter('./two.cjs');
+let optional;
+try { optional=loadAdapter('optional-router-addon'); }
+catch(error) { optional=error.code; }
+module.exports=[one,two,optional,locateAdapter('./template.txt')];
+"#,
+    );
+    put(
+        &project,
+        "node_modules/router-kit/one.cjs",
+        "module.exports=17;",
+    );
+    put(
+        &project,
+        "node_modules/router-kit/two.cjs",
+        "module.exports=25;",
+    );
+    put(
+        &project,
+        "node_modules/router-kit/template.txt",
+        "retained filename target",
+    );
+    put(&project, "esm/adapter.mjs", "export default 42;");
+    put(&project, "asset.txt", "metadata-only URL target");
+    let reference = Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .arg(project.join("app.mjs"))
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(reference.stdout, b"17:25:MODULE_NOT_FOUND\n42\ntrue\n");
+
+    let capsule = temp.path().join("routers.fnsc");
+    let (code, captured) = export_capsule(&project, "app.mjs", &capsule, &[]);
+    assert_eq!(code, 1, "optional absence remains explicit: {captured}");
+    assert_eq!(
+        captured["source_graph"]["diagnostics"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        paths(&captured),
+        [
+            "app.mjs",
+            "esm/adapter.mjs",
+            "node_modules/router-kit/index.cjs",
+            "node_modules/router-kit/one.cjs",
+            "node_modules/router-kit/two.cjs",
+        ]
+    );
+    let edges = captured["source_graph"]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 7, "{captured}");
+    let package_requests = edges
+        .iter()
+        .filter(|edge| edge["importer"]["path"] == "node_modules/router-kit/index.cjs")
+        .map(|edge| {
+            (
+                edge["kind"].as_str().unwrap(),
+                edge["specifier"].as_str().unwrap(),
+                edge["state"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        package_requests,
+        [
+            ("require", "./one.cjs", "resolved"),
+            ("require", "./two.cjs", "resolved"),
+            ("require", "optional-router-addon", "unresolved"),
+            ("require_resolve", "./template.txt", "resolved"),
+        ]
+    );
+    assert_eq!(
+        captured["source_graph"]["resolution_targets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!paths(&captured).contains(&"asset.txt"));
+
+    std::fs::rename(&project, temp.path().join("original-project")).unwrap();
+    put(
+        &project,
+        "node_modules/optional-router-addon/index.js",
+        "module.exports=999;",
+    );
+    put(
+        &project,
+        "esm/adapter.mjs",
+        "throw new Error('replacement source');",
+    );
+    let (code, replayed) = replay_capsule(
+        &capsule,
+        captured["capsule_hash"].as_str().unwrap(),
+        &project,
+    );
+    assert_eq!(code, 1, "{replayed}");
+    assert_eq!(replayed["source_graph"], captured["source_graph"]);
+    assert_eq!(replayed["replay_verified"], true);
+}
+
+#[test]
+fn one_unknown_or_escaped_router_call_cannot_partially_capture_requests() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "allowed.cjs", "module.exports=42;");
+    for extra in [
+        "load(unknown);",
+        "module.exports=load;",
+        "load(...['./allowed.cjs']);",
+    ] {
+        put(
+            root.path(),
+            "app.cjs",
+            &format!(
+                "'use strict'; function load(request){{return require(request);}} load('./allowed.cjs'); {extra}",
+            ),
+        );
+        let (code, report) = run(root.path(), "app.cjs", &[]);
+        assert_eq!(code, 1, "{extra}: {report}");
+        assert_eq!(paths(&report), ["app.cjs"], "{extra}: {report}");
+        assert_eq!(report["source_graph"]["edges"][0]["state"], "non_literal");
+    }
+}

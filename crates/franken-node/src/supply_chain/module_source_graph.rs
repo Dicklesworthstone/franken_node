@@ -1875,6 +1875,8 @@ fn loader_declaration(node: Node<'_>) -> bool {
 /// unique const may belong to a program or statement block, including function
 /// bodies. Its value is available only after its initializer and inside that
 /// exact lexical scope; it never supplies routes to a sibling or outer scope.
+/// Private top-level function parameters may also carry a bounded union of
+/// direct call arguments after the independent binding/call-site proof below.
 #[derive(Default)]
 struct ConstStringBindings<'source> {
     values: BTreeMap<&'source str, ConstStringValue>,
@@ -1886,6 +1888,21 @@ struct ConstStringValue {
     scope_end: usize,
 }
 
+/// A strict private dependency router may forward finite strings to a loader.
+/// Strict semantics prevent obtaining the function through legacy caller
+/// reflection, including from a different module, and unmap its arguments.
+/// Its binding must never escape and every syntactic call must be direct.
+/// Parameter identity uses the same conservative, module-wide uniqueness and
+/// mutation proof as ordinary constant request strings.
+struct FiniteRequestFunction<'tree, 'source> {
+    declaration_name: usize,
+    body: Node<'tree>,
+    parameters: Vec<(&'source str, usize)>,
+    calls: Vec<Node<'tree>>,
+    strict_body: bool,
+    valid: bool,
+}
+
 impl<'source> ConstStringBindings<'source> {
     fn discover(
         root: Node<'_>,
@@ -1894,6 +1911,70 @@ impl<'source> ConstStringBindings<'source> {
         budget: &mut Budget,
     ) -> Result<Self> {
         let mut candidates = Vec::new();
+        let mut functions = BTreeMap::new();
+        let mut strict_module = strict_directive(root, source, budget)?;
+        let mut parameter_count = 0_usize;
+        let mut statements = root.walk();
+        for statement in root.named_children(&mut statements) {
+            budget.ast_nodes += 1;
+            if budget.ast_nodes > MAX_AST_NODES {
+                return Err(limit());
+            }
+            // Exported, nested and expression-valued functions need a separate
+            // escape/call-site contract. A top-level declaration is private in
+            // both the CommonJS wrapper and an ES module.
+            if statement.kind() != "function_declaration" {
+                continue;
+            }
+            let (Some(name), Some(parameters), Some(body)) = (
+                statement.child_by_field_name("name"),
+                statement.child_by_field_name("parameters"),
+                statement.child_by_field_name("body"),
+            ) else {
+                continue;
+            };
+            let spelling = name.utf8_text(source.as_bytes()).unwrap_or("");
+            if name.kind() != "identifier" || spelling.contains('\\') {
+                continue;
+            }
+            let mut parsed = Vec::new();
+            let mut valid = true;
+            let mut cursor = parameters.walk();
+            for parameter in parameters.named_children(&mut cursor) {
+                if parameter.kind() == "comment" {
+                    continue;
+                }
+                budget.ast_nodes += 1;
+                parameter_count += 1;
+                if budget.ast_nodes > MAX_AST_NODES || parameter_count > MAX_SITES {
+                    return Err(limit());
+                }
+                // Defaults, rest/destructuring and typed parameter wrappers
+                // remain opaque rather than guessing their runtime values.
+                if parameter.kind() != "identifier" {
+                    valid = false;
+                    break;
+                }
+                parsed.push((
+                    parameter.utf8_text(source.as_bytes()).unwrap_or(""),
+                    parameter.id(),
+                ));
+            }
+            if valid && !parsed.is_empty() {
+                if functions.len() >= MAX_SITES {
+                    return Err(limit());
+                }
+                functions.entry(spelling).or_insert(FiniteRequestFunction {
+                    declaration_name: name.id(),
+                    body,
+                    parameters: parsed,
+                    calls: Vec::new(),
+                    strict_body: strict_directive(body, source, budget)?,
+                    valid: true,
+                });
+            }
+        }
+        let mut call_count = 0_usize;
         // Remember the sole non-read occurrence of each name. A second
         // declaration, mutation or unknown use makes it unproved regardless of
         // which one appears first. Borrowed names and entries are bounded by
@@ -1955,12 +2036,36 @@ impl<'source> ConstStringBindings<'source> {
                 if spelling.contains('\\') {
                     return Ok(Self::default());
                 }
+                if let Some(function) = functions.get_mut(spelling)
+                    && node.id() != function.declaration_name
+                {
+                    if let Some(call) = private_function_call(node)
+                        && !(function.body.start_byte() <= node.start_byte()
+                            && node.end_byte() <= function.body.end_byte())
+                    {
+                        call_count += 1;
+                        if call_count > MAX_SITES {
+                            return Err(limit());
+                        }
+                        function.calls.push(call);
+                    } else {
+                        // Includes export/assignment/alias/property access,
+                        // shadowing and recursion through this function body.
+                        function.valid = false;
+                    }
+                }
                 if !const_string_read(node) {
                     non_reads
                         .entry(spelling)
                         .and_modify(|id| *id = None)
                         .or_insert(Some(node.id()));
                 }
+            }
+            if !erased && runtime_module_syntax(node, language) {
+                // Dynamic import alone is legal in sloppy CommonJS. Only
+                // syntax that actually requires a module parse proves strict
+                // semantics; erased TypeScript regions supply no such proof.
+                strict_module = true;
             }
             if cursor.goto_first_child() {
                 type_context.push(erased);
@@ -1975,10 +2080,120 @@ impl<'source> ConstStringBindings<'source> {
                     // Bound the total retained values and alias-copy work for
                     // all constants, not merely each initializer in isolation.
                     let mut inference_budget = FiniteStringBudget::default();
-                    for (spelling, value, available_after, scope_end, declaration) in candidates {
+                    for &(spelling, value, available_after, scope_end, declaration) in &candidates {
                         if non_reads.get(spelling) == Some(&Some(declaration))
                             && let Some(alternatives) = finite_strings(
-                                value, source, &bindings, &mut inference_budget, 0, None,
+                                value,
+                                source,
+                                &bindings,
+                                &mut inference_budget,
+                                0,
+                                None,
+                            )
+                        {
+                            bindings.values.insert(
+                                spelling,
+                                ConstStringValue {
+                                    alternatives,
+                                    available_after,
+                                    scope_end,
+                                },
+                            );
+                        }
+                    }
+                    let mut parameters = Vec::new();
+                    let mut argument_count = 0_usize;
+                    for (name, function) in functions {
+                        if !function.valid
+                            || function.calls.is_empty()
+                            || !(strict_module || function.strict_body)
+                            || non_reads.get(name) != Some(&Some(function.declaration_name))
+                        {
+                            continue;
+                        }
+                        let mut calls = Vec::new();
+                        let mut valid = true;
+                        for call in function.calls {
+                            let Some(arguments) = call.child_by_field_name("arguments") else {
+                                valid = false;
+                                break;
+                            };
+                            let mut cursor = arguments.walk();
+                            let mut values = Vec::new();
+                            for argument in arguments.named_children(&mut cursor) {
+                                if argument.kind() == "comment" {
+                                    continue;
+                                }
+                                argument_count += 1;
+                                if argument_count > MAX_SITES {
+                                    return Err(limit());
+                                }
+                                if argument.kind() == "spread_element" {
+                                    valid = false;
+                                    break;
+                                }
+                                values.push(argument);
+                            }
+                            if !valid {
+                                break;
+                            }
+                            calls.push(values);
+                        }
+                        if !valid {
+                            continue;
+                        }
+                        for (index, (spelling, declaration)) in
+                            function.parameters.into_iter().enumerate()
+                        {
+                            if non_reads.get(spelling) != Some(&Some(declaration)) {
+                                continue;
+                            }
+                            let mut alternatives = BTreeSet::new();
+                            let complete = calls.iter().all(|arguments| {
+                                let Some(argument) = arguments.get(index) else {
+                                    return false;
+                                };
+                                let Some(values) = finite_strings(
+                                    *argument,
+                                    source,
+                                    &bindings,
+                                    &mut inference_budget,
+                                    0,
+                                    None,
+                                ) else {
+                                    return false;
+                                };
+                                alternatives.extend(values);
+                                alternatives.len() <= MAX_STRING_ALTERNATIVES
+                            });
+                            if complete {
+                                parameters.push((
+                                    spelling,
+                                    ConstStringValue {
+                                        alternatives,
+                                        available_after: function.body.start_byte(),
+                                        scope_end: function.body.end_byte(),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    // Infer routers independently, not in declaration order:
+                    // forwarding through another unproved router is opaque.
+                    bindings.values.extend(parameters);
+                    // A local const may combine the proved parameter with a
+                    // suffix. Retry only previously opaque declarations and
+                    // retain the same aggregate inference/copy budget.
+                    for (spelling, value, available_after, scope_end, declaration) in candidates {
+                        if !bindings.values.contains_key(spelling)
+                            && non_reads.get(spelling) == Some(&Some(declaration))
+                            && let Some(alternatives) = finite_strings(
+                                value,
+                                source,
+                                &bindings,
+                                &mut inference_budget,
+                                0,
+                                None,
                             )
                         {
                             bindings.values.insert(
@@ -1997,6 +2212,62 @@ impl<'source> ConstStringBindings<'source> {
             }
         }
     }
+}
+
+fn strict_directive(scope: Node<'_>, source: &str, budget: &mut Budget) -> Result<bool> {
+    let mut cursor = scope.walk();
+    for statement in scope.named_children(&mut cursor) {
+        budget.ast_nodes += 1;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return Err(limit());
+        }
+        if matches!(statement.kind(), "comment" | "hash_bang_line") {
+            continue;
+        }
+        if statement.kind() != "expression_statement" {
+            break;
+        }
+        let Some(expression) = statement.named_child(0) else {
+            break;
+        };
+        if expression.kind() != "string" {
+            break;
+        }
+        // Escaped strings such as "use\\x20strict" are not Use Strict
+        // Directives, even though their cooked values are identical.
+        if matches!(
+            expression.utf8_text(source.as_bytes()),
+            Ok("'use strict'" | "\"use strict\"")
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn runtime_module_syntax(node: Node<'_>, language: SourceLanguage) -> bool {
+    match node.kind() {
+        "meta_property" => keyword(node, "import"),
+        "import_statement" | "export_statement" => !language.is_typescript(),
+        _ => false,
+    }
+}
+
+fn private_function_call(mut node: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let parent = node.parent()?;
+        if parent.kind() == "call_expression" {
+            return parent
+                .child_by_field_name("function")
+                .is_some_and(|function| function.id() == node.id())
+                .then_some(parent);
+        }
+        if !wrapper_operand(parent).is_some_and(|operand| operand.id() == node.id()) {
+            return None;
+        }
+        node = parent;
+    }
+    None
 }
 
 /// Only a lexical declaration directly owned by a block or the program gives
@@ -6146,6 +6417,440 @@ if (false) { import.meta.resolve('./unused.node'); }
                 scan_source_requests(source, SourceLanguage::JavaScript),
                 vec![None],
                 "unproved lexical binding: {source}",
+            );
+        }
+    }
+
+    #[test]
+    fn private_dependency_routers_capture_all_direct_finite_calls() {
+        for (source, expected) in [
+            (
+                "function load(name){return require(name);} load('./one.cjs'); load('./two.cjs');",
+                vec!["./one.cjs", "./two.cjs"],
+            ),
+            (
+                "const prefix='./'; function load(leaf){const target=prefix+leaf+'.cjs'; return require(target);} load(flag?'one':'two');",
+                vec!["./one.cjs", "./two.cjs"],
+            ),
+            (
+                "function locate(name,unused){return require.resolve(name);} locate('./asset.txt',{}); (locate)('./second.txt',unknown);",
+                vec!["./asset.txt", "./second.txt"],
+            ),
+            (
+                "async function load(name){return import(name);} load('./one.mjs'); load('./two.mjs');",
+                vec!["./one.mjs", "./two.mjs"],
+            ),
+            (
+                "function locate(name){return import.meta.resolve(name);} locate('./asset.txt');",
+                vec!["./asset.txt"],
+            ),
+            (
+                "const local=require; function load(name){return local(name);} module.exports=()=>load('./one.cjs');",
+                vec!["./one.cjs"],
+            ),
+            (
+                "import {createRequire} from 'node:module'; const local=createRequire(import.meta.url); function load(name){return local(name);} load('./one.cjs');",
+                vec!["node:module", "./one.cjs"],
+            ),
+            (
+                "load('./one.cjs'); function load(name){return require(name);} load('./one.cjs');",
+                vec!["./one.cjs"],
+            ),
+        ] {
+            assert_eq!(
+                scan_source_requests(
+                    &format!("'use strict'; {source}"),
+                    SourceLanguage::JavaScript
+                ),
+                expected
+                    .into_iter()
+                    .map(|value| Some(value.into()))
+                    .collect::<Vec<_>>(),
+                "{source}",
+            );
+        }
+    }
+
+    #[test]
+    fn private_dependency_router_proof_refuses_escape_mutation_and_unknown_calls() {
+        for source in [
+            "function load(name){return require(name);} module.exports=load; load('./one.cjs');",
+            "function load(name){return require(name);} export {load}; load('./one.cjs');",
+            "export function load(name){return require(name);} load('./one.cjs');",
+            "function load(name){return require(name);} const alias=load; load('./one.cjs');",
+            "function load(name){return require(name);} load.call(null,'./one.cjs');",
+            "function load(name){return require(name);} new load('./one.cjs');",
+            "function load(name){return require(name);} load=other; load('./one.cjs');",
+            "function load(name){return require(name);} function other(load){} load('./one.cjs');",
+            "function load(name){return require(name);} load('./one.cjs'); load(unknown);",
+            "function load(name){return require(name);} load('./one.cjs'); load();",
+            "function load(name){return require(name);} load('./one.cjs',...rest);",
+            "function load(name){return require(name);} load(...['./one.cjs']);",
+            "function load(name){name='./hidden.cjs'; return require(name);} load('./one.cjs');",
+            "function load(name){function shadow(name){} return require(name);} load('./one.cjs');",
+            "function load(name){load(name); return require(name);} load('./one.cjs');",
+            "function load(name){return require(name);} function forward(value){return load(value);} forward('./one.cjs');",
+            "function load(name='./hidden.cjs'){return require(name);} load('./one.cjs');",
+            "function load(...name){return require(name);} load('./one.cjs');",
+            "function load({name}){return require(name);} load({name:'./one.cjs'});",
+            "const load=function(name){return require(name);}; load('./one.cjs');",
+            "function load(name){return require(name);}",
+            "function load(name){return require(name);} load('./one.cjs'); require(name);",
+            "function load(name){return require(name);} function other(name){} load('./one.cjs');",
+            "function load(name){return require(name);} load(flag?'./one.cjs':unknown);",
+        ] {
+            let requests = scan_source_requests(
+                &format!("'use strict'; {source}"),
+                SourceLanguage::JavaScript,
+            );
+            assert!(
+                requests.contains(&None),
+                "unproved router: {source}: {requests:?}"
+            );
+            if !source.ends_with("require(name);") {
+                assert!(
+                    requests.iter().all(Option::is_none),
+                    "partial router: {source}: {requests:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn private_dependency_routers_bound_union_copy_work_and_analysis() {
+        let mut source = "'use strict'; function load(name){return require(name);}".to_owned();
+        for index in 0..MAX_STRING_ALTERNATIVES {
+            source.push_str(&format!("load('./variant-{index:02}.cjs');"));
+        }
+        assert_eq!(
+            scan_source_requests(&source, SourceLanguage::JavaScript).len(),
+            MAX_STRING_ALTERNATIVES
+        );
+        source.push_str("load('./overflow.cjs');");
+        assert_eq!(
+            scan_source_requests(&source, SourceLanguage::JavaScript),
+            vec![None]
+        );
+
+        let source = "function load(name){return require(name);} load('./dep.cjs');";
+        assert_eq!(
+            scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget {
+                    ast_nodes: MAX_AST_NODES - 1,
+                    ..Budget::default()
+                }
+            )
+            .unwrap_err()
+            .code,
+            "ERR_MODULE_GRAPH_LIMIT",
+        );
+        let oversized = format!(
+            "function load(name){{return require(name);}}{}",
+            "load('./dep.cjs');".repeat(MAX_SITES + 1)
+        );
+        assert_eq!(
+            scan(
+                &mut Parser::new(),
+                oversized.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default()
+            )
+            .unwrap_err()
+            .code,
+            "ERR_MODULE_GRAPH_LIMIT",
+        );
+    }
+
+    #[test]
+    fn private_dependency_routers_respect_callsite_scope_and_reflection_boundaries() {
+        let scoped = "'use strict'; function load(name){return require(name);} {const prefix='./'; const target=prefix+'one.cjs'; load(target);}";
+        assert_eq!(
+            scan_source_requests(scoped, SourceLanguage::JavaScript),
+            vec![Some("./one.cjs".into())]
+        );
+        for source in [
+            "function load(name){return require(name);} load(target); const target='./late.cjs';",
+            "function load(name){return require(name);} {const target='./hidden.cjs';} load(target);",
+            "function load(name){return require(name);} function forward(){const target='./one.cjs';} load(target);",
+            "function* load(name){yield require(name);} load('./one.cjs');",
+            "function load(name){return require(name);} const exported={load}; load('./one.cjs');",
+        ] {
+            assert_eq!(
+                scan_source_requests(
+                    &format!("'use strict'; {source}"),
+                    SourceLanguage::JavaScript
+                ),
+                vec![None],
+                "{source}"
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports=42;");
+        for reflection in [
+            "eval(\"load('./unknown.cjs')\");",
+            "Function(\"return load\")();",
+        ] {
+            put(
+                root.path(),
+                "app.cjs",
+                &format!(
+                    "'use strict'; function load(name){{return require(name);}} load('./dep.cjs'); {reflection}",
+                ),
+            );
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!captured.report().fully_resolved, "{reflection}");
+            assert!(
+                captured
+                    .report()
+                    .diagnostics
+                    .iter()
+                    .any(|notice| notice.code == "DYNAMIC_CODE_OR_LOADER"),
+                "{reflection}"
+            );
+            let pin = captured.report().input_hash.clone();
+            assert_eq!(
+                registry::PinnedModuleRegistry::new(captured, &pin)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_INCOMPLETE"
+            );
+        }
+    }
+
+    #[test]
+    fn private_dependency_routers_require_actual_strict_semantics() {
+        for source in [
+            "function load(name){'use strict';return require(name);} load('./one.cjs');",
+            "/*comment*/ 'another directive'; 'use strict'; function load(name){return require(name);} load('./one.cjs');",
+            "function load(name){return require(name);} export const result=load('./one.cjs');",
+            "function load(name){return require(name);} export default load('./one.cjs');",
+            "export {}; function load(name){return require(name);} load('./one.cjs');",
+            "function load(name){return require(name);} const here=import.meta.url; load('./one.cjs');",
+            "function load(name){'use strict'; arguments[0]='./hidden.cjs'; return require(name);} load('./one.cjs');",
+            "function load(name){'use strict'; (()=>arguments[0]='./hidden.cjs')(); return require(name);} load('./one.cjs');",
+        ] {
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                vec![Some("./one.cjs".into())],
+                "{source}"
+            );
+        }
+        assert_eq!(
+            scan_source_requests(
+                "import './side.mjs'; function load(name){return require(name);} load('./one.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            vec![Some("./side.mjs".into()), Some("./one.cjs".into())]
+        );
+        for source in [
+            "function load(name){return require(name);} load('./one.cjs');",
+            "'use\\x20strict'; function load(name){return require(name);} load('./one.cjs');",
+            "function load(name){'use\\x20strict';return require(name);} load('./one.cjs');",
+            "0; 'use strict'; function load(name){return require(name);} load('./one.cjs');",
+            "('use strict'); function load(name){return require(name);} load('./one.cjs');",
+            "function load(name){0; 'use strict';return require(name);} load('./one.cjs');",
+            "function reflect(){return arguments.callee.caller;} function load(name){reflect(); return require(name);} load('./one.cjs');",
+            "const key='caller'; function reflect(){return reflect[key];} function load(name){reflect();return require(name);} load('./one.cjs');",
+            "function reflect(){const {caller}=reflect;return caller;} function load(name){reflect();return require(name);} load('./one.cjs');",
+        ] {
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                vec![None],
+                "sloppy function was inferred: {source}"
+            );
+        }
+        assert_eq!(
+            scan_source_requests(
+                "import('./side.mjs'); function load(name){return require(name);} load('./one.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            vec![Some("./side.mjs".into()), None]
+        );
+    }
+
+    #[test]
+    fn private_dependency_routers_follow_node_strict_caller_and_arguments_semantics() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "allowed.cjs", "module.exports=17;");
+        put(
+            root.path(),
+            "hidden.cjs",
+            "console.log('hidden'); module.exports=99;",
+        );
+        for reflection in [
+            "const key='caller'; return reflect[key];",
+            "const {caller}=reflect; return caller;",
+        ] {
+            put(
+                root.path(),
+                "reflect.cjs",
+                &format!("module.exports=function reflect(){{{reflection}}};",),
+            );
+            for (directive, strict) in [
+                ("", false),
+                ("'use strict';", true),
+                ("'use\\x20strict';", false),
+            ] {
+                let source = format!(
+                    r#"
+const reflect=require('./reflect.cjs');
+function load(request) {{
+    {directive}
+    const caller=reflect();
+    if(caller && request==='./allowed.cjs') caller('./hidden.cjs');
+    return require(request);
+}}
+console.log(load('./allowed.cjs'));
+"#
+                );
+                put(root.path(), "app.cjs", &source);
+                let reference = std::process::Command::new("node")
+                    .env_remove("NODE_OPTIONS")
+                    .env_remove("NODE_PATH")
+                    .arg(root.path().join("app.cjs"))
+                    .output()
+                    .unwrap();
+                assert!(reference.status.success(), "{reference:?}");
+                assert_eq!(
+                    reference.stdout,
+                    if strict {
+                        b"17\n".as_slice()
+                    } else {
+                        b"hidden\n17\n".as_slice()
+                    }
+                );
+                let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+                assert_eq!(graph.report().fully_resolved, strict, "{source}");
+                assert_eq!(graph.report().modules.len(), if strict { 3 } else { 2 });
+                assert!(!paths(&graph).contains(&"hidden.cjs"));
+            }
+        }
+        let source = "function load(name){'use strict';arguments[0]='./hidden.cjs';return require(name);} console.log(load('./allowed.cjs'));";
+        put(root.path(), "app.cjs", source);
+        let reference = std::process::Command::new("node")
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
+            .arg(root.path().join("app.cjs"))
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{reference:?}");
+        assert_eq!(reference.stdout, b"17\n");
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(graph.report().fully_resolved);
+        assert_eq!(paths(&graph), ["allowed.cjs", "app.cjs"]);
+    }
+
+    #[test]
+    fn private_dependency_router_capsules_preserve_origin_absence_and_route_purpose() {
+        use super::registry::{PinnedModuleRegistry, RequestStyle};
+
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            "module.exports=require('router-kit');",
+        );
+        put(
+            root.path(),
+            "node_modules/router-kit/package.json",
+            r#"{"main":"index.cjs"}"#,
+        );
+        let package_source = r#"
+'use strict';
+function load(name) { return require(name); }
+function locate(asset) { return require.resolve(asset); }
+load('./one.cjs'); load('./two.cjs');
+try { load('optional-router-addon'); } catch(error) {}
+locate('./asset.cjs');
+"#;
+        put(
+            root.path(),
+            "node_modules/router-kit/index.cjs",
+            package_source,
+        );
+        put(
+            root.path(),
+            "node_modules/router-kit/one.cjs",
+            "module.exports=17;",
+        );
+        put(
+            root.path(),
+            "node_modules/router-kit/two.cjs",
+            "module.exports=25;",
+        );
+        put(
+            root.path(),
+            "node_modules/router-kit/asset.cjs",
+            "throw new Error('metadata only');",
+        );
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(graph.report().diagnostics.is_empty());
+        assert_eq!(graph.report().modules.len(), 4);
+        assert_eq!(graph.report().resolution_targets.len(), 1);
+        let pin = graph.report().input_hash.clone();
+        let capsule = super::capsule::encode(&graph).unwrap();
+        std::fs::rename(
+            root.path().join("node_modules"),
+            root.path().join("original_modules"),
+        )
+        .unwrap();
+        put(
+            root.path(),
+            "node_modules/optional-router-addon/index.js",
+            "module.exports=999;",
+        );
+        let replayed = super::capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        assert_eq!(replayed.report(), graph.report());
+        let registry = PinnedModuleRegistry::new(replayed, &pin).unwrap();
+        let package = registry
+            .lookup(
+                Some(registry.entrypoint()),
+                "router-kit",
+                RequestStyle::Require,
+            )
+            .unwrap();
+        assert_eq!(package.source(), package_source);
+        for (request, source) in [
+            ("./one.cjs", "module.exports=17;"),
+            ("./two.cjs", "module.exports=25;"),
+        ] {
+            assert_eq!(
+                registry
+                    .lookup(Some(package.id()), request, RequestStyle::Require)
+                    .unwrap()
+                    .source(),
+                source
+            );
+        }
+        assert_eq!(
+            registry
+                .lookup(
+                    Some(package.id()),
+                    "optional-router-addon",
+                    RequestStyle::Require
+                )
+                .err()
+                .unwrap()
+                .code,
+            "MODULE_NOT_FOUND"
+        );
+        for (from, request, style) in [
+            (registry.entrypoint(), "./one.cjs", RequestStyle::Require),
+            (package.id(), "./one.cjs", RequestStyle::Import),
+            (package.id(), "./asset.cjs", RequestStyle::Require),
+            (package.id(), "./uncaptured.cjs", RequestStyle::Require),
+        ] {
+            assert_eq!(
+                registry
+                    .lookup(Some(from), request, style)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_ROUTE"
             );
         }
     }

@@ -6204,6 +6204,155 @@ module.exports = function(flag) {
     }
 
     #[test]
+    fn private_dependency_routers_execute_captured_packages_and_reject_uncaptured_routes() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let root = tempfile::tempdir().unwrap();
+            put(
+                root.path(),
+                "app.mjs",
+                r#"
+import adapters from 'router-kit';
+console.log(adapters[0], adapters[1], adapters[2]);
+async function importAdapter(request) { return import(request); }
+console.log((await importAdapter('./adapter.mjs')).default);
+"#,
+            );
+            put(
+                root.path(),
+                "node_modules/router-kit/package.json",
+                r#"{"main":"index.cjs"}"#,
+            );
+            put(
+                root.path(),
+                "node_modules/router-kit/index.cjs",
+                r#"
+'use strict';
+function loadAdapter(specifier) { return require(specifier); }
+function locateAdapter(assetName) { return require.resolve(assetName); }
+const one=loadAdapter('./one.cjs'), two=loadAdapter('./two.cjs');
+let optional;
+try { optional=loadAdapter('optional-router-addon'); }
+catch(error) { optional=error.code; }
+console.log(locateAdapter('./template.txt').endsWith('/template.txt'));
+module.exports=[one,two,optional];
+"#,
+            );
+            put(
+                root.path(),
+                "node_modules/router-kit/one.cjs",
+                "module.exports=17;",
+            );
+            put(
+                root.path(),
+                "node_modules/router-kit/two.cjs",
+                "module.exports=25;",
+            );
+            put(
+                root.path(),
+                "node_modules/router-kit/template.txt",
+                "not executable",
+            );
+            put(root.path(), "adapter.mjs", "export default 42;");
+            let reference = node_reference_output(root.path(), "app.mjs");
+            assert_eq!(reference, "true\n17 25 MODULE_NOT_FOUND\n42\n");
+            let result = execute_captured_graph_for_test(root.path(), "app.mjs", lane, || {
+                for path in [
+                    "app.mjs",
+                    "node_modules/router-kit/index.cjs",
+                    "node_modules/router-kit/one.cjs",
+                    "node_modules/router-kit/two.cjs",
+                    "adapter.mjs",
+                ] {
+                    put(
+                        root.path(),
+                        path,
+                        "throw new Error('live replacement must not execute');",
+                    );
+                }
+                put(
+                    root.path(),
+                    "node_modules/optional-router-addon/index.js",
+                    "module.exports=999;",
+                );
+            });
+            let actual = result
+                .console_output
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, reference.lines().collect::<Vec<_>>(), "{lane:?}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            r#"
+'use strict';
+function load(name) { return require(name); }
+function locate(asset) { return require.resolve(asset); }
+load('./dep.cjs'); locate('./asset.cjs');
+"#,
+        );
+        put(root.path(), "dep.cjs", "module.exports=42;");
+        put(
+            root.path(),
+            "asset.cjs",
+            "throw new Error('metadata-only source');",
+        );
+        let resolver = resolver_entry(root.path(), "app.cjs");
+        let request = |name: &str, style| {
+            ModuleRequest::new(name, style)
+                .with_referrer(resolver.entry_request().specifier)
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
+        assert!(
+            resolver
+                .resolve(
+                    &request("./dep.cjs", ImportStyle::Require),
+                    &context(),
+                    &granted(),
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            resolver
+                .resolve(
+                    &request("./dep.cjs", ImportStyle::Require),
+                    &context(),
+                    &granted().deny_specifier("./dep.cjs"),
+                )
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::PolicyDenied
+        );
+        for route in [
+            request("./uncaptured.cjs", ImportStyle::Require),
+            request("./asset.cjs", ImportStyle::Require),
+            request("./dep.cjs", ImportStyle::Import),
+        ] {
+            assert_eq!(
+                resolver
+                    .resolve(&route, &context(), &granted())
+                    .unwrap_err()
+                    .code,
+                ResolutionErrorCode::UnsupportedSpecifier
+            );
+        }
+        assert!(
+            resolver
+                .resolve_metadata(
+                    &request("./asset.cjs", ImportStyle::Require),
+                    &context(),
+                    &granted(),
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn captured_commonjs_main_guards_keep_entry_identity_across_packages() {
         use frankenengine_engine::baseline_interpreter::LaneChoice;
 
