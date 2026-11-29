@@ -149,6 +149,16 @@ engine canonical hashes cover the actual delivered prepared source.
 witnesses and source maps. Ordinary explicitly typed JavaScript without a
 hashbang stays on its existing unchanged path and has no preparation report.
 Prepared source storage is shared between URL instances and bounded to 32 MiB.
+Retained normalization metadata, including line maps and witness allocations,
+has a separate 32 MiB aggregate bound, including when normalization leaves the
+source unchanged. Exceeding either bound refuses preparation with
+`ERR_MODULE_ENGINE_PREPARATION_LIMIT`.
+Parallel preparation works in batches of at most four physical sources and
+retains at most 32 MiB of speculative results, counting source, map and witness
+allocation capacities. A full cache leaves later modules to ordinary sequential
+preparation; thread-creation failure also falls back to sequential work. Neither
+changes graph-order error selection, parser budgets or load authority. These
+limits bound retained preparation data, not the engine parser's temporary work.
 Parser resource failures stop admission; they do not trigger a second parse
 goal that could misclassify a CommonJS source as ESM just because the unwrapped
 source fits a smaller budget. The temporary CommonJS wrapper is moved into the

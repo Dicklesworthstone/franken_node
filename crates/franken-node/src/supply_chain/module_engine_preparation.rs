@@ -25,8 +25,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, CaptureError>;
-type Routes = BTreeSet<(String, RequestStyle, ImportAttributes, Option<CommonJsSearch>, bool, bool)>;
+type Routes = BTreeSet<(
+    String,
+    RequestStyle,
+    ImportAttributes,
+    Option<CommonJsSearch>,
+    bool,
+    bool,
+)>;
 const MAX_PREPARED_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PREPARED_METADATA_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PRECOMPUTED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Source-free engine preparation evidence. A report identifies an original
 /// physical source; its URL instances still have separate graph-scoped IDs.
@@ -77,6 +86,59 @@ struct EnginePreparationOutput {
     source_ingestion: SourceIngestionSummary,
     normalization_witness: Option<TsNormalizationWitness>,
     source_map: Vec<SourceMapEntry>,
+}
+
+impl EnginePreparationOutput {
+    /// Count retained allocation capacities, including source maps and witness
+    /// strings. A small normalized program may still have a large line map.
+    /// Saturating arithmetic makes an unrepresentable charge exceed any budget.
+    fn metadata_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.source_ingestion.original_source_hash.capacity())
+            .saturating_add(self.source_ingestion.normalized_source_hash.capacity())
+            .saturating_add(
+                self.source_map
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<SourceMapEntry>()),
+            );
+        if let Some(witness) = &self.normalization_witness {
+            for value in [
+                &witness.trace_id,
+                &witness.decision_id,
+                &witness.policy_id,
+                &witness.source_hash,
+                &witness.normalized_hash,
+                &witness.compiler_options_hash,
+            ] {
+                bytes = bytes.saturating_add(value.capacity());
+            }
+            bytes =
+                bytes.saturating_add(witness.decisions.capacity().saturating_mul(
+                    std::mem::size_of::<
+                        frankenengine_engine::ts_normalization::NormalizationDecision,
+                    >(),
+                ));
+            for decision in &witness.decisions {
+                bytes = bytes
+                    .saturating_add(decision.step.capacity())
+                    .saturating_add(decision.detail.capacity());
+            }
+            bytes = bytes.saturating_add(witness.capability_intents.capacity().saturating_mul(
+                std::mem::size_of::<frankenengine_engine::ts_normalization::CapabilityIntent>(),
+            ));
+            for intent in &witness.capability_intents {
+                bytes = bytes
+                    .saturating_add(intent.symbol.capacity())
+                    .saturating_add(intent.capability.capacity());
+            }
+        }
+        bytes
+    }
+}
+
+struct PrecomputedPreparation {
+    result: Result<EnginePreparationOutput>,
+    bytes: usize,
 }
 
 fn compute_engine_preparation(
@@ -130,23 +192,29 @@ fn compute_engine_preparation(
         .normalization_output
         .map(|output| (Some(output.witness), output.source_map))
         .unwrap_or_default();
-    Ok(EnginePreparationOutput {
+    let output = EnginePreparationOutput {
         kind,
         normalized,
         source_ingestion: prepared.source_ingestion,
         normalization_witness,
         source_map,
-    })
+    };
+    if output.metadata_bytes() > MAX_PREPARED_METADATA_BYTES {
+        return Err(preparation_limit());
+    }
+    Ok(output)
 }
 
 pub(super) struct SourcePreparer {
     prepared: PreparedSources,
     expected: Option<ExpectedRoutes>,
-    precomputed: BTreeMap<String, Result<EnginePreparationOutput>>,
+    precomputed: BTreeMap<String, PrecomputedPreparation>,
+    precomputed_bytes: usize,
     parser: tree_sitter::Parser,
     parser_options: ParserOptions,
     scan_budget: Budget,
     retained_bytes: usize,
+    retained_metadata_bytes: usize,
 }
 
 impl Default for SourcePreparer {
@@ -161,10 +229,12 @@ impl SourcePreparer {
             prepared: PreparedSources::default(),
             expected: None,
             precomputed: BTreeMap::new(),
+            precomputed_bytes: 0,
             parser: tree_sitter::Parser::new(),
             parser_options,
             scan_budget: Budget::default(),
             retained_bytes: 0,
+            retained_metadata_bytes: 0,
         }
     }
 
@@ -172,12 +242,16 @@ impl SourcePreparer {
         self.prepared
     }
 
-    /// Precompute pure, stateless engine source normalization and syntax
-    /// detection across up to 4 scoped threads when a validated graph contains
-    /// multiple distinct slow-path modules (e.g. unmarked `.js` or `.ts` files).
-    /// Results and errors are still merged sequentially in exact
-    /// `report.modules` order by [`Self::prepare`].
+    /// Precompute pure engine preparation in batches of at most four modules.
+    /// The cache includes normalized sources, maps and witnesses in its bound;
+    /// saturation stops speculation and leaves later work to ordinary prepare.
+    /// Results and errors are consumed in exact `report.modules` order, so
+    /// cache capacity and thread availability cannot change admission.
     pub(super) fn precompute_parallel(&mut self, graph: &CapturedModuleGraph) {
+        self.precompute_parallel_with_budget(graph, MAX_PRECOMPUTED_BYTES);
+    }
+
+    fn precompute_parallel_with_budget(&mut self, graph: &CapturedModuleGraph, cache_limit: usize) {
         const MAX_PREP_THREADS: usize = 4;
 
         let report = graph.report();
@@ -226,65 +300,69 @@ impl SourcePreparer {
         if candidates.len() < 2 {
             return;
         }
-        let worker_count = candidates.len().min(MAX_PREP_THREADS);
-        let chunk_size = candidates.len().div_ceil(worker_count);
         let graph_input_hash = report.input_hash.as_str();
-        let parser_options = &self.parser_options;
-        let batches: Vec<Vec<(String, Result<EnginePreparationOutput>)>> =
-            std::thread::scope(|scope| {
-                let mut chunks = candidates.chunks(chunk_size);
-                let first_chunk = chunks.next().unwrap_or(&[]);
-                let handles: Vec<_> = chunks
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(path, source, lang, explicit)| {
-                                    (
-                                        path.to_owned(),
-                                        compute_engine_preparation(
-                                            source,
-                                            path,
-                                            lang,
-                                            explicit,
-                                            graph_input_hash,
-                                            parser_options,
-                                        ),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        })
+        for batch in candidates.chunks(MAX_PREP_THREADS) {
+            if self.precomputed_bytes >= cache_limit {
+                break;
+            }
+            let parser_options = &self.parser_options;
+            let prepare = |&(path, source, lang, explicit)| {
+                compute_engine_preparation(
+                    source,
+                    path,
+                    lang,
+                    explicit,
+                    graph_input_hash,
+                    parser_options,
+                )
+            };
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch[1..]
+                    .iter()
+                    .map(|candidate| {
+                        // Thread creation is an optimization, not a new reason
+                        // to panic while admitting a valid captured project.
+                        std::thread::Builder::new().spawn_scoped(scope, move || prepare(candidate))
                     })
                     .collect();
-                let mut all = Vec::with_capacity(handles.len() + 1);
-                all.push(
-                    first_chunk
-                        .iter()
-                        .map(|&(path, source, lang, explicit)| {
-                            (
-                                path.to_owned(),
-                                compute_engine_preparation(
-                                    source,
-                                    path,
-                                    lang,
-                                    explicit,
-                                    graph_input_hash,
-                                    parser_options,
-                                ),
-                            )
-                        })
-                        .collect(),
-                );
-                for handle in handles {
-                    if let Ok(batch) = handle.join() {
-                        all.push(batch);
-                    }
+                let mut results = Vec::with_capacity(batch.len());
+                results.push(Some(prepare(&batch[0])));
+                for (candidate, handle) in batch[1..].iter().zip(handles) {
+                    results.push(match handle {
+                        Ok(handle) => handle.join().ok(),
+                        Err(_) => Some(prepare(candidate)),
+                    });
                 }
-                all
+                results
             });
-        for batch in batches {
-            for (path, result) in batch {
-                self.precomputed.insert(path, result);
+            let mut saturated = false;
+            for ((path, ..), result) in batch.iter().zip(results) {
+                let Some(result) = result else {
+                    // A worker panic leaves this module for the authoritative
+                    // sequential path, as before. It cannot supply a success.
+                    continue;
+                };
+                let bytes = std::mem::size_of::<PrecomputedPreparation>()
+                    .saturating_add(path.len())
+                    .saturating_add(match &result {
+                        Ok(output) => output
+                            .metadata_bytes()
+                            .saturating_add(output.normalized.capacity()),
+                        Err(error) => error.detail.capacity(),
+                    });
+                let total = self.precomputed_bytes.saturating_add(bytes);
+                if total > cache_limit {
+                    saturated = true;
+                    continue;
+                }
+                if !self.precomputed.contains_key(*path) {
+                    self.precomputed
+                        .insert((*path).to_owned(), PrecomputedPreparation { result, bytes });
+                    self.precomputed_bytes = total;
+                }
+            }
+            if saturated {
+                break;
             }
         }
     }
@@ -348,14 +426,11 @@ impl SourcePreparer {
             return Ok(prepared.summary.kind);
         }
 
-        let EnginePreparationOutput {
-            kind,
-            normalized,
-            source_ingestion,
-            normalization_witness,
-            source_map,
-        } = match self.precomputed.remove(&module.id.path) {
-            Some(precomputed) => precomputed?,
+        let output = match self.precomputed.remove(&module.id.path) {
+            Some(precomputed) => {
+                self.precomputed_bytes -= precomputed.bytes;
+                precomputed.result?
+            }
             None => compute_engine_preparation(
                 source,
                 &module.id.path,
@@ -365,6 +440,14 @@ impl SourcePreparer {
                 &self.parser_options,
             )?,
         };
+        let metadata_bytes = output.metadata_bytes();
+        let EnginePreparationOutput {
+            kind,
+            normalized,
+            source_ingestion,
+            normalization_witness,
+            source_map,
+        } = output;
         let routes = if normalized == source {
             expected.clone()
         } else {
@@ -412,6 +495,11 @@ impl SourcePreparer {
                 "engine normalization changed the captured runtime dependency routes",
             ));
         }
+        let retained_metadata_bytes = self
+            .retained_metadata_bytes
+            .checked_add(metadata_bytes)
+            .filter(|bytes| *bytes <= MAX_PREPARED_METADATA_BYTES)
+            .ok_or_else(preparation_limit)?;
         let source = if normalized == source {
             None
         } else {
@@ -422,6 +510,7 @@ impl SourcePreparer {
                 .ok_or_else(preparation_limit)?;
             Some(Arc::from(normalized.as_str()))
         };
+        self.retained_metadata_bytes = retained_metadata_bytes;
         self.prepared.modules.insert(
             module.id.path.clone(),
             PreparedModule {
@@ -642,7 +731,7 @@ fn invalid_preparation() -> CaptureError {
 fn preparation_limit() -> CaptureError {
     error(
         "ERR_MODULE_ENGINE_PREPARATION_LIMIT",
-        "engine-prepared source exceeds the retained-source budget",
+        "engine-prepared source or normalization metadata exceeds its retained budget",
     )
 }
 
@@ -1489,12 +1578,12 @@ export {answer};
             let mut limited_prep = SourcePreparer::with_parser_options(limited.clone());
             limited_prep.precompute_parallel(&limited_graph);
             assert_eq!(limited_prep.precomputed.len(), 4);
-            assert!(
-                limited_prep
-                    .precomputed
-                    .values()
-                    .all(|res| res.as_ref().is_err_and(|err| err.code == "ERR_MODULE_ENGINE_PARSE_LIMIT"))
-            );
+            assert!(limited_prep.precomputed.values().all(|cached| {
+                cached
+                    .result
+                    .as_ref()
+                    .is_err_and(|err| err.code == "ERR_MODULE_ENGINE_PARSE_LIMIT")
+            }));
             let failure = CapturedEngineResolver::new_with_parser_options(
                 limited_graph,
                 &limited_pin,
@@ -1503,6 +1592,139 @@ export {answer};
             .err()
             .unwrap();
             assert_eq!(failure.code, "ERR_MODULE_ENGINE_PARSE_LIMIT");
+        }
+
+        #[test]
+        fn bounded_precomputation_preserves_typed_sources_maps_and_failure_order() {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "package.json", r#"{"type":"module"}"#);
+            let mut entry = String::new();
+            for index in 0..9 {
+                entry.push_str(&format!("import './dep{index}.ts';\n"));
+                put(
+                    root.path(),
+                    &format!("dep{index}.ts"),
+                    &format!("{}export const value: number = {index};", "\n".repeat(64)),
+                );
+            }
+            put(root.path(), "app.mts", &entry);
+            let graph = capture(root.path(), "app.mts", GraphOptions::default()).unwrap();
+            assert_eq!(graph.report().modules.len(), 10);
+
+            let mut complete = SourcePreparer::default();
+            complete.precompute_parallel(&graph);
+            assert_eq!(complete.precomputed.len(), 10);
+            let limit = complete
+                .precomputed
+                .values()
+                .map(|value| value.bytes)
+                .max()
+                .unwrap()
+                * 2;
+            assert!(complete.precomputed_bytes > limit);
+            let mut bounded = SourcePreparer::default();
+            bounded.precompute_parallel_with_budget(&graph, limit);
+            assert!(!bounded.precomputed.is_empty());
+            assert!(bounded.precomputed.len() < 10);
+            assert!(bounded.precomputed_bytes <= limit);
+            // Saturation stops later batches; those modules are prepared only
+            // when their ordinary graph-order admission is reached.
+            assert!(!bounded.precomputed.contains_key("dep8.ts"));
+
+            let mut sequential = SourcePreparer::default();
+            for module in &graph.report().modules {
+                let source = std::str::from_utf8(graph.source_bytes(&module.id).unwrap()).unwrap();
+                let expected = sequential.prepare(module, source, graph.report()).unwrap();
+                assert_eq!(
+                    bounded.prepare(module, source, graph.report()).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    complete.prepare(module, source, graph.report()).unwrap(),
+                    expected
+                );
+                let original = &sequential.prepared.modules[&module.id.path];
+                for actual in [&bounded, &complete] {
+                    let actual = &actual.prepared.modules[&module.id.path];
+                    assert_eq!(actual.source, original.source);
+                    assert_eq!(actual.summary, original.summary);
+                }
+            }
+            assert!(bounded.precomputed.is_empty());
+            assert_eq!(bounded.precomputed_bytes, 0);
+            assert_eq!(complete.precomputed_bytes, 0);
+
+            let mut options = ParserOptions::default();
+            options.budget.max_token_count = 1;
+            let first = &graph.report().modules[0];
+            let source = std::str::from_utf8(graph.source_bytes(&first.id).unwrap()).unwrap();
+            let expected = SourcePreparer::with_parser_options(options.clone())
+                .prepare(first, source, graph.report())
+                .unwrap_err();
+            assert_eq!(expected.code, "ERR_MODULE_ENGINE_PARSE_LIMIT");
+            for budget in [0, 1, MAX_PRECOMPUTED_BYTES] {
+                let mut preparer = SourcePreparer::with_parser_options(options.clone());
+                preparer.precompute_parallel_with_budget(&graph, budget);
+                assert!(preparer.precomputed_bytes <= budget);
+                assert_eq!(
+                    preparer.prepare(first, source, graph.report()).unwrap_err(),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn normalization_maps_have_an_aggregate_budget_even_when_source_does_not_expand() {
+            let root = tempfile::tempdir().unwrap();
+            let source = format!("{}export const answer: number = 42;", "\n".repeat(64));
+            put(root.path(), "app.mts", &source);
+            let graph = capture(root.path(), "app.mts", GraphOptions::default()).unwrap();
+            let module = &graph.report().modules[0];
+            let output = compute_engine_preparation(
+                &source,
+                "app.mts",
+                SourceLanguage::TypeScript,
+                Some(ModuleKind::EsModule),
+                &graph.report().input_hash,
+                &ParserOptions::default(),
+            )
+            .unwrap();
+            assert!(output.normalized.len() <= source.len());
+            assert!(!output.source_map.is_empty());
+            let charge = output.metadata_bytes();
+            assert!(charge > output.normalized.len());
+            assert!(charge < MAX_PREPARED_METADATA_BYTES);
+
+            let mut exact = SourcePreparer::default();
+            exact.retained_metadata_bytes = MAX_PREPARED_METADATA_BYTES - charge;
+            assert_eq!(
+                exact.prepare(module, &source, graph.report()).unwrap(),
+                ModuleKind::EsModule
+            );
+            assert_eq!(exact.retained_metadata_bytes, MAX_PREPARED_METADATA_BYTES);
+            // Repeated URL instances reuse the same physical preparation and
+            // cannot consume its metadata budget twice.
+            assert_eq!(
+                exact.prepare(module, &source, graph.report()).unwrap(),
+                ModuleKind::EsModule
+            );
+            assert_eq!(exact.retained_metadata_bytes, MAX_PREPARED_METADATA_BYTES);
+
+            let mut overflow = SourcePreparer::default();
+            overflow.retained_metadata_bytes = MAX_PREPARED_METADATA_BYTES - charge + 1;
+            assert_eq!(
+                overflow
+                    .prepare(module, &source, graph.report())
+                    .unwrap_err()
+                    .code,
+                "ERR_MODULE_ENGINE_PREPARATION_LIMIT"
+            );
+            assert!(overflow.prepared.modules.is_empty());
+            assert_eq!(overflow.retained_bytes, 0);
+            assert_eq!(
+                overflow.retained_metadata_bytes,
+                MAX_PREPARED_METADATA_BYTES - charge + 1
+            );
         }
     }
 }
