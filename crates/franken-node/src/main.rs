@@ -17409,6 +17409,9 @@ struct TrustGraphImmunizationReport {
     behavioral_streams: Vec<supply_chain::behavioral_observation::BehavioralStreamAssessment>,
     behavioral_coverage: Vec<TrustGraphBehavioralCoverage>,
     bpet_dgis_priorities: Vec<TrustGraphBehavioralPriority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conformal_calibration:
+        Option<frankenengine_node::security::conformal::BehavioralCalibrationSummary>,
     economic_trajectory_status: &'static str,
     barrier_enforcement_performed: bool,
     risk_estimates_calibrated: bool,
@@ -17430,6 +17433,9 @@ struct TrustGraphBehavioralPriority {
     observation_id: String,
     confidence_status: &'static str,
     priority: lib_bpet::dgis_fusion::BpetDgisPriorityEscalation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conformal_advisory:
+        Option<frankenengine_node::security::conformal::BehavioralConformalAdvisory>,
 }
 
 #[derive(Debug, Serialize)]
@@ -17451,6 +17457,9 @@ fn build_trust_graph_immunization(
     graph: &supply_chain::trust_graph::TrustGraph,
     lockfile_available: bool,
     mut behavioral_streams: Vec<supply_chain::behavioral_observation::BehavioralStreamAssessment>,
+    calibration: Option<
+        &frankenengine_node::security::conformal::VerifiedBehavioralCalibration<'_>,
+    >,
     trace_id: &str,
 ) -> Result<TrustGraphImmunizationReport> {
     use lib_bpet::dgis_fusion::{BpetDgisFusionInput, BpetDgisFusionPolicy, prioritize_with_dgis};
@@ -17604,9 +17613,8 @@ fn build_trust_graph_immunization(
                 &BpetDgisFusionInput {
                     package_id: node.node_id.clone(),
                     bpet_risk_score: severity,
-                    // No calibration evidence accompanies these observations.
-                    // Supply no confidence boost to this uncalibrated model;
-                    // the enclosing status distinguishes missing calibration.
+                    // Benign conformal coverage does not establish a
+                    // compromise probability or measured model confidence.
                     bpet_confidence: 0.0,
                     expected_loss_if_compromised_usd: SCENARIO_LOSS_PER_AFFECTED_PACKAGE_USD
                         * (1.0 + f64::from(metrics.transitive_dependency_count)),
@@ -17616,11 +17624,29 @@ fn build_trust_graph_immunization(
                 &BpetDgisFusionPolicy::default(),
             )
             .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+            let conformal_advisory = calibration
+                .map(|model| {
+                    model.assess(
+                        &frankenengine_node::security::conformal::BehavioralCalibrationCandidate {
+                            collector_key_id: &stream.collector_key_id,
+                            workload_id: &stream.workload_id,
+                            measurement_scope: &stream.measurement_scope,
+                            scoring_observation_ids: &stream.scoring_observation_ids,
+                            first_observed_at_epoch_secs: stream.first_observed_at_epoch_secs,
+                            observed_at_epoch_secs: stream.observed_at_epoch_secs,
+                            observed_score_bp: (priority.combined_priority_score.clamp(0.0, 1.0)
+                                * 10_000.0)
+                                .round() as u16,
+                        },
+                    )
+                })
+                .transpose()?;
             bpet_dgis_priorities.push(TrustGraphBehavioralPriority {
                 stream_id: stream.stream_id.clone(),
                 observation_id: stream.last_observation_id.clone(),
                 confidence_status: "uncalibrated",
                 priority,
+                conformal_advisory,
             });
         }
     }
@@ -17682,6 +17708,7 @@ fn build_trust_graph_immunization(
         behavioral_streams,
         behavioral_coverage,
         bpet_dgis_priorities,
+        conformal_calibration: calibration.map(|model| model.summary()),
         economic_trajectory_status: "unavailable_no_measured_maintainer_trajectory",
         barrier_enforcement_performed: false,
         risk_estimates_calibrated: false,
@@ -17692,7 +17719,8 @@ fn build_trust_graph_immunization(
             "A behavioral severity describes one authenticated collector/workload trajectory, potentially spanning historical package versions; current_artifact means its latest measured version and digest match the registry card and no captured project placement contradicts that card. Missing integrity remains unverified inventory, not installed-byte authentication.",
             "Planner loss is clamp(0.28 + 0.45 * max(trust deficit, independently assessed stream severity) + 0.25 * dependent fraction, 0.05, 0.99). Missing behavioral evidence is not a zero observation.",
             "Candidate ranking multiplies modeled loss by one plus transitive dependents; the bounded catalog covers only the selected nodes.",
-            "BPET-DGIS uses a hypothetical USD 50000 loss per affected package. Numeric confidence zero records absent calibration; it is not a measured confidence level.",
+            "BPET-DGIS uses a hypothetical USD 50000 loss per affected package. Numeric confidence zero records absent probability calibration; it is not a measured confidence level.",
+            "Optional conformal advisories compare rounded BPET-DGIS priority basis points with operator-attested benign scores for the exact scorer binary, collector, workload and isolated-package scope. The entire scored trajectory must follow the calibration cutoff and reuse no calibration IDs. Coverage remains conditional on correct labels and exchangeability, not empirical coverage, compromise probability, or permission to apply a barrier.",
             "Planner costs and risk reductions are model assumptions. No proposed source update or barrier enforcement is measured by this report.",
         ],
     })
@@ -17745,10 +17773,46 @@ fn load_project_lockfile_graph(
     ))
 }
 
-fn trust_graph_report(extension: Option<&str>, immunize: bool) -> Result<TrustGraphCliReport> {
+fn trust_graph_report(args: &cli::TrustGraphArgs) -> Result<TrustGraphCliReport> {
+    use frankenengine_node::security::conformal::{
+        MAX_BEHAVIORAL_CALIBRATION_BYTES, ScopedBehavioralCalibration,
+    };
     use supply_chain::trust_graph::{blast_radius, build_trust_graph};
 
     let now_secs = now_unix_secs();
+    // Reject invalid external calibration before opening or provisioning any
+    // registry state. The file's embedded signer is never its trust anchor.
+    let loaded_calibration = match (
+        args.calibration.as_deref(),
+        args.calibration_trust_key.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(path), Some(key_path)) => {
+            anyhow::ensure!(args.immunize, "--calibration requires --immunize");
+            let raw = bounded_read_to_string(path, MAX_BEHAVIORAL_CALIBRATION_BYTES as u64)
+                .with_context(|| format!("failed reading calibration {}", path.display()))?;
+            let model: ScopedBehavioralCalibration =
+                serde_json::from_str(&raw).with_context(|| {
+                    format!("invalid scoped calibration JSON in {}", path.display())
+                })?;
+            let key_bytes = bounded_read(key_path, MAX_SIGNING_KEY_BYTES).with_context(|| {
+                format!(
+                    "failed reading calibration trust key {}",
+                    key_path.display()
+                )
+            })?;
+            let trusted_key = parse_verifying_key_from_blob(&key_bytes)
+                .context("invalid Ed25519 calibration trust key")?;
+            let binary_sha256 = current_binary_sha256()
+                .context("could not hash running scorer binary for calibration verification")?;
+            Some((model, trusted_key, binary_sha256))
+        }
+        _ => anyhow::bail!("--calibration and --calibration-trust-key must be supplied together"),
+    };
+    let calibration = loaded_calibration
+        .as_ref()
+        .map(|(model, key, binary_sha256)| model.verify(key, binary_sha256, now_secs))
+        .transpose()?;
     let mut state = trust_card_cli_registry(now_secs)?;
     let cards = state
         .registry
@@ -17764,7 +17828,7 @@ fn trust_graph_report(extension: Option<&str>, immunize: bool) -> Result<TrustGr
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
     let (lockfile, dependencies) = load_project_lockfile_graph(Path::new("."))?;
     let graph = build_trust_graph(&cards, &snapshot.cards_by_extension, &dependencies);
-    let focus = match extension.map(str::trim).filter(|id| !id.is_empty()) {
+    let focus = match args.extension.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
         None => None,
         Some(extension_id) => {
             let node = graph
@@ -17785,7 +17849,7 @@ fn trust_graph_report(extension: Option<&str>, immunize: bool) -> Result<TrustGr
             })
         }
     };
-    let immunization = if immunize {
+    let immunization = if args.immunize {
         let behavioral_streams = supply_chain::behavioral_observation::assess_observation_history(
             &state.path,
             &state.trust_config,
@@ -17796,6 +17860,7 @@ fn trust_graph_report(extension: Option<&str>, immunize: bool) -> Result<TrustGr
             &graph,
             lockfile.is_some(),
             behavioral_streams,
+            calibration.as_ref(),
             "trace-cli-trust-graph-immunize",
         )?)
     } else {
@@ -17935,6 +18000,34 @@ fn render_trust_graph_human(report: &TrustGraphCliReport) -> String {
             "  Risk and loss estimates are uncalibrated planning assumptions; no barriers have been applied."
                 .to_string(),
         );
+        if let Some(calibration) = &immunization.conformal_calibration {
+            lines.push(format!(
+                "  signed benign calibration: samples={} workload={} conditional_coverage_floor_bp={}",
+                calibration.sample_count,
+                calibration.scope.workload_id,
+                calibration.conditional_benign_coverage_floor_bp
+                    .map_or_else(|| "unavailable (strict review)".to_string(), |floor| floor.to_string()),
+            ));
+            lines.push(
+                "  This bound assumes correct operator labels and exchangeable benign scores; it is not a compromise probability."
+                    .to_string(),
+            );
+            for priority in &immunization.bpet_dgis_priorities {
+                if let Some(advisory) = &priority.conformal_advisory {
+                    lines.push(format!(
+                        "  conformal {}: status={} decision={} score_bp={} benign_ceiling_bp={}",
+                        priority.priority.package_id,
+                        serde_json::to_value(advisory.status)
+                            .ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default(),
+                        advisory.decision.and_then(|decision| serde_json::to_value(decision).ok())
+                            .and_then(|value| value.as_str().map(str::to_string)).unwrap_or_else(|| "unavailable".to_string()),
+                        advisory.observed_score_bp,
+                        advisory.benign_score_ceiling_bp
+                            .map_or_else(|| "unavailable".to_string(), |ceiling| ceiling.to_string()),
+                    ));
+                }
+            }
+        }
         for coverage in &immunization.behavioral_coverage {
             lines.push(format!(
                 "  behavior {}: {} current_streams={} assessed={} historical_only={}",
@@ -50062,16 +50155,35 @@ fn handle_trust_sign_declassification(args: &cli::TrustSignDeclassificationArgs)
 
 fn handle_trust_calibrate_conformal(args: &cli::TrustCalibrateConformalArgs) -> Result<()> {
     use frankenengine_node::security::conformal::{
-        ConformalCandidateAdvisory, ConformalScoreSample,
+        BehavioralCalibrationScope, ConformalCandidateAdvisory, ConformalScoreSample,
+        MAX_BEHAVIORAL_CALIBRATION_BYTES, ScopedBehavioralCalibration,
         builtin_benign_migration_calibration_corpus, calibrate_advisories_with_fallback,
     };
 
+    if args.behavioral_scope.is_some() {
+        anyhow::ensure!(
+            args.samples.is_some() && args.signing_key.is_some(),
+            "--behavioral-scope requires --samples and an explicit --signing-key"
+        );
+        anyhow::ensure!(
+            !args.builtin_benign_corpus
+                && !args.include_bpet_benchmark
+                && args.evaluate.is_none()
+                && args.aci_learning_rate_bp.is_none(),
+            "scoped live calibration cannot use built-in corpora, benchmark scores, candidate evaluation, or ACI"
+        );
+    }
     let mut samples: Vec<ConformalScoreSample> = Vec::new();
     if args.builtin_benign_corpus {
         samples.extend(builtin_benign_migration_calibration_corpus());
     }
     if let Some(path) = args.samples.as_deref() {
-        let raw = bounded_read_to_string(path, MAX_EVIDENCE_INPUT_BYTES)
+        let max_bytes = if args.behavioral_scope.is_some() {
+            MAX_BEHAVIORAL_CALIBRATION_BYTES as u64
+        } else {
+            MAX_EVIDENCE_INPUT_BYTES
+        };
+        let raw = bounded_read_to_string(path, max_bytes)
             .with_context(|| format!("failed reading conformal samples {}", path.display()))?;
         let loaded: Vec<ConformalScoreSample> = serde_json::from_str(&raw)
             .with_context(|| format!("invalid ConformalScoreSample JSON in {}", path.display()))?;
@@ -50110,23 +50222,55 @@ fn handle_trust_calibrate_conformal(args: &cli::TrustCalibrateConformalArgs) -> 
     )
     .map_err(|err| anyhow::anyhow!("{err}"))?;
 
-    if args.signing_key.is_some()
+    let signing_key = if args.signing_key.is_some()
         || Path::new(".franken-node/keys/receipt-signing.key").is_file()
         || Path::new(".franken-node/keys/decision-receipt-signing.key").is_file()
     {
-        let signing_key = load_operator_receipt_signing_key_for_trust_cli(
+        Some(load_operator_receipt_signing_key_for_trust_cli(
             args.signing_key.as_deref(),
             "trust calibrate-conformal",
+        )?)
+    } else {
+        None
+    };
+    let scoped_model = if let Some(scope_path) = args.behavioral_scope.as_deref() {
+        let raw = bounded_read_to_string(scope_path, 4096)
+            .with_context(|| format!("failed reading behavioral scope {}", scope_path.display()))?;
+        let scope: BehavioralCalibrationScope =
+            serde_json::from_str(&raw).context("invalid BehavioralCalibrationScope JSON")?;
+        let key = signing_key
+            .as_ref()
+            .context("scoped calibration requires a signing key")?;
+        let binary_sha256 = current_binary_sha256()
+            .context("could not hash running scorer binary for calibration issuance")?;
+        let model = ScopedBehavioralCalibration::issue(
+            scope,
+            binary_sha256.clone(),
+            &samples,
+            args.alpha_bp,
+            args.min_samples,
+            &generated_at,
+            key,
         )?;
+        model.verify(&key.verifying_key(), &binary_sha256, now_unix_secs())?;
+        Some(model)
+    } else {
+        None
+    };
+    if scoped_model.is_none()
+        && let Some(signing_key) = &signing_key
+    {
         receipt
-            .sign_with_ed25519(&signing_key)
+            .sign_with_ed25519(signing_key)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         receipt
             .verify_ed25519_signature(&signing_key.verifying_key())
             .map_err(|err| anyhow::anyhow!("{err}"))?;
     }
 
-    let rendered = if args.include_bpet_benchmark {
+    let rendered = if let Some(model) = &scoped_model {
+        serde_json::to_string_pretty(model)?
+    } else if args.include_bpet_benchmark {
         use frankenengine_node::security::bpet::calibration_benchmark::{
             generate_corpus_exchangeability_transfer_report, generate_signed_calibration_artifact,
             verify_signed_calibration_artifact,
@@ -50229,8 +50373,16 @@ fn handle_trust_calibrate_conformal(args: &cli::TrustCalibrateConformalArgs) -> 
             receipt.artifact.risk_class_count,
             receipt.target_alpha_bp,
             receipt.min_samples_required,
-            receipt.signature.is_some()
+            scoped_model.is_some() || receipt.signature.is_some()
         );
+        if let Some(model) = &scoped_model {
+            println!(
+                "  scoped benign calibration: workload={} scorer_binary={} cutoff={} expires={}",
+                model.scope.workload_id, model.scorer_binary_sha256,
+                model.scope.calibration_cutoff_epoch_secs, model.scope.expires_at_epoch_secs,
+            );
+            println!("  Original benign labels and scores are operator attested; coverage remains conditional on exchangeability.");
+        }
     }
     Ok(())
 }
@@ -52519,7 +52671,7 @@ fn main() -> Result<()> {
                 }
             }
             TrustCommand::Graph(args) => {
-                let report = match trust_graph_report(args.extension.as_deref(), args.immunize) {
+                let report = match trust_graph_report(&args) {
                     Ok(report) => report,
                     Err(err) => return trust_fail("trust.graph", args.json, err),
                 };

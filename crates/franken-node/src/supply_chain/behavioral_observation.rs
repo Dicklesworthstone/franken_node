@@ -318,6 +318,14 @@ pub struct BehavioralStreamAssessment {
     pub workload_id: String,
     pub measurement_scope: String,
     pub sample_count: usize,
+    /// Complete authenticated inputs in trajectory order. Scoring uses the
+    /// retained trajectory, so a fresh head cannot hide older training inputs.
+    #[serde(default)]
+    pub scoring_observation_ids: Vec<String>,
+    /// The journal authenticates strictly increasing observation timestamps.
+    /// Older serialized assessments lack this evidence and cannot be calibrated.
+    #[serde(default)]
+    pub first_observed_at_epoch_secs: u64,
     pub last_observation_id: String,
     pub observed_at_epoch_secs: u64,
     /// False when the measured artifact is no longer the current trust card.
@@ -458,6 +466,18 @@ pub fn assess_observation_history(
             workload_id: observation.workload_id.clone(),
             measurement_scope: observation.measurement_scope.clone(),
             sample_count: series.samples.len(),
+            scoring_observation_ids: journal
+                .entries
+                .iter()
+                .map(|entry| entry.report.observation_id.clone())
+                .collect(),
+            first_observed_at_epoch_secs: journal
+                .entries
+                .first()
+                .context("behavioral history requires its first admitted observation")?
+                .envelope
+                .observation
+                .observed_at_epoch_secs,
             last_observation_id: last.report.observation_id.clone(),
             observed_at_epoch_secs: observation.observed_at_epoch_secs,
             current_artifact,

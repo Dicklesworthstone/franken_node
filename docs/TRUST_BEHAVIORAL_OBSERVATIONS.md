@@ -331,3 +331,100 @@ Its trust-derived risk values, loss scenario, and candidate priorities are
 documented model assumptions, not calibrated compromise probabilities or
 measured financial loss. No quarantine, dependency update, migration gate, or
 barrier enforcement is performed by this assessment command.
+
+## Apply scoped benign calibration
+
+An operator can calibrate the live graph's BPET-DGIS priority against retained
+scores from independently reviewed benign trajectories. The resulting signed
+model is bound to one collector, workload and measurement scope, the fixed
+scorer identity, and the exact product executable. It provides a conditional
+benign-score envelope; it does not turn a heuristic priority into the
+probability that a package is compromised.
+
+First prepare `benign-scores.json`, a JSON array of `ConformalScoreSample`
+records. Each record has these fields:
+
+| Field | Required value |
+|---|---|
+| `sample_id` | The actual retained trajectory-head observation ID, using its canonical `sha256:<64 lowercase hex>` spelling. IDs must be unique. |
+| `risk_class` | `bpet_dgis_fusion`. |
+| `score_bp` | The matching report's `priority.combined_priority_score`, clamped to `[0, 1]`, multiplied by 10,000 and rounded to the nearest integer. |
+| `positive` | `false`: the operator attests that this original calibration example is benign. |
+
+Use scores produced by the same executable and experimental regime that will
+consume the model. The signature authenticates the operator's retained labels,
+scores and cohort assertion. It does not independently prove those labels,
+the sampling method, or exchangeability. Scores copied from the built-in
+migration corpus or a BPET benchmark are not live calibration for this path.
+
+Prepare `behavioral-scope.json` with exactly these five fields:
+
+| Field | Meaning |
+|---|---|
+| `collector_key_id` | The exact collector fingerprint from the admitted observations. |
+| `workload_id` | The unchanged workload identifier for the comparable experiment. |
+| `measurement_scope` | `isolated_package`. |
+| `calibration_cutoff_epoch_secs` | Integer Unix time ending the operator's calibration period. |
+| `expires_at_epoch_secs` | Integer Unix expiry, strictly after cutoff and at most 31 days later. |
+
+Issue the model after the cutoff and before expiry. An explicit operator
+signing key is required; the model also binds the SHA-256 of the running binary.
+The ordinary key parser accepts the same operator-key formats as other signed
+trust receipts.
+
+```bash
+franken-node trust calibrate-conformal \
+  --samples benign-scores.json --behavioral-scope behavioral-scope.json \
+  --signing-key /protected/calibration.ed25519 \
+  --alpha-bp 500 --min-samples 16 --out calibration.json --json
+
+franken-node trust graph --immunize \
+  --calibration calibration.json \
+  --calibration-trust-key /trusted/calibration.pub --json
+```
+
+The model contains the original sorted samples, full recomputable calibration
+receipt, scope, scorer and executable identities, payload commitment and
+Ed25519 signature. Input is bounded to 4 MiB and 4,096 calibration samples.
+Scoped issuance refuses built-in corpora, benchmark inclusion, ad hoc candidate
+evaluation and adaptive ACI updates. Those remain separate generic calibration
+operations.
+
+The consumer requires both calibration flags and `--immunize`. It verifies the
+independently supplied key, signature, exact executable identity, validity
+interval and every recomputed receipt field before opening registry state.
+Unknown or duplicate fields anywhere in the scoped document are refused.
+Editing a signed threshold, count, fallback or coverage claim cannot produce
+a usable model, even if a fresh outer signature is supplied.
+
+For each eligible current-artifact priority, the report adds
+`conformal_advisory`. Its decision is `within_benign_calibration`,
+`outside_benign_calibration`, or `strict_review` for too few calibration
+samples. It records the observed score, benign ceiling and conditional coverage
+floor separately from the existing priority. The report-level
+`conformal_calibration` identifies the verified model and its evidence scope.
+
+Every authenticated observation used by a scored trajectory must occur after
+the cutoff, none of its IDs may appear among the calibration examples, and its
+latest timestamp cannot be in the future. Assessment now retains the complete
+`scoring_observation_ids` and `first_observed_at_epoch_secs` from the validated
+journal so an appended fresh head cannot conceal older training inputs.
+Older serialized assessments without those facts cannot supply a calibrated
+verdict. Cohort mismatch, reused calibration inputs, pre-cutoff history and
+future observations have explicit statuses with no decision or coverage claim.
+The rest of the graph remains available. Existing histories are not cleared
+to make them eligible.
+
+The finite-sample threshold uses rank `ceil((n + 1) * (1 - alpha))`, including
+the extra infinity order statistic. Since scores are bounded by 10,000, rank
+`n + 1` uses that upper endpoint. For example, 16 samples with `--alpha-bp 500`
+cannot support a narrower 95% envelope: all bounded scores fit the conservative
+ceiling. Below `--min-samples`, the decision is strict review and no coverage
+bound is reported. The floor is a conditional statistical bound, not measured
+held-out coverage.
+
+These advisories leave the graph's numeric confidence at zero and
+`risk_estimates_calibrated=false`. They do not authorize a quarantine, release,
+dependency update, migration or barrier, and they do not change expected-loss
+planning assumptions. Collect fresh calibration for a different executable,
+collector, workload or measurement regime.

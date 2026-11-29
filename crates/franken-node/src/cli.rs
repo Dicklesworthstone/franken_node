@@ -2745,6 +2745,15 @@ pub struct TrustCalibrateConformalArgs {
     #[arg(long)]
     pub samples: Option<PathBuf>,
 
+    /// Sign a live BPET/DGIS benign-score envelope using this cohort/validity JSON.
+    /// Requires original benign observation scores and an explicit operator signing key.
+    #[arg(
+        long,
+        requires_all = ["samples", "signing_key"],
+        conflicts_with_all = ["builtin_benign_corpus", "include_bpet_benchmark", "evaluate", "aci_learning_rate_bp"]
+    )]
+    pub behavioral_scope: Option<PathBuf>,
+
     /// Include the deterministic held-out benign + exfil migration advisory corpus (`24` samples).
     #[arg(long)]
     pub builtin_benign_corpus: bool,
@@ -2777,7 +2786,7 @@ pub struct TrustCalibrateConformalArgs {
     #[arg(long)]
     pub out: Option<PathBuf>,
 
-    /// Emit `franken-node/conformal-calibration-receipt/v1` JSON.
+    /// Emit receipt JSON, or `franken-node/scoped-behavioral-calibration/v1` with --behavioral-scope.
     #[arg(long)]
     pub json: bool,
 }
@@ -2851,6 +2860,14 @@ pub struct TrustGraphArgs {
     /// escalations, and trust-complexity replay verification over the graph.
     #[arg(long)]
     pub immunize: bool,
+
+    /// Apply a signed, scoped benign-score calibration to eligible live BPET/DGIS advisories.
+    #[arg(long, requires_all = ["immunize", "calibration_trust_key"])]
+    pub calibration: Option<PathBuf>,
+
+    /// Independently trusted Ed25519 public key for --calibration; never trust its embedded signer alone.
+    #[arg(long, requires = "calibration")]
+    pub calibration_trust_key: Option<PathBuf>,
 
     /// Emit `franken-node/trust-graph-cli/v1` JSON.
     #[arg(long)]

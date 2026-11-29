@@ -12,6 +12,15 @@ use sha2::{Digest, Sha256};
 
 use crate::connector::canonical_serializer::canonical_bytes;
 
+mod behavioral;
+pub use behavioral::{
+    BEHAVIORAL_CALIBRATION_RISK_CLASS, BEHAVIORAL_CALIBRATION_SCHEMA,
+    BEHAVIORAL_CALIBRATION_SCORER, BehavioralCalibrationCandidate, BehavioralCalibrationDecision,
+    BehavioralCalibrationScope, BehavioralCalibrationStatus, BehavioralCalibrationSummary,
+    BehavioralConformalAdvisory, MAX_BEHAVIORAL_CALIBRATION_BYTES,
+    MAX_BEHAVIORAL_CALIBRATION_SAMPLES, ScopedBehavioralCalibration, VerifiedBehavioralCalibration,
+};
+
 pub const CONFORMAL_SAMPLE_SCHEMA_VERSION: &str = "conformal.score_sample.v1";
 pub const CONFORMAL_FROZEN_QUANTILE_SCHEMA_VERSION: &str = "conformal.frozen_quantile_artifact.v1";
 pub const CONFORMAL_ACI_STATE_SCHEMA_VERSION: &str = "conformal.aci_state.v1";
@@ -61,6 +70,8 @@ pub enum ConformalCalibrationError {
     InvalidMinSamples(u64),
     #[error("conformal receipt signature verification failed: {reason}")]
     InvalidSignature { reason: String },
+    #[error("scoped behavioral calibration is invalid: {reason}")]
+    InvalidScopedCalibration { reason: String },
     #[error("failed to serialize conformal artifact: {source}")]
     Serialize { source: serde_json::Error },
 }
@@ -707,7 +718,13 @@ fn frozen_quantile_for_class(
         .collect::<Vec<_>>();
     values.sort_unstable();
     let rank = conformal_quantile_rank(values.len(), target_alpha_bp)?;
-    let quantile_bp = values[rank.saturating_sub(1)];
+    // The split-conformal order statistic includes an extra +infinity atom.
+    // Clamping rank n+1 to n understates miscoverage for small calibration
+    // sets. Scores are bounded by 10000, so that endpoint is exact here.
+    let quantile_bp = values
+        .get(rank.saturating_sub(1))
+        .copied()
+        .unwrap_or(MAX_BASIS_POINTS);
     let sample_count = u64::try_from(samples.len()).unwrap_or(u64::MAX);
     let positive_count =
         u64::try_from(samples.iter().filter(|sample| sample.positive).count()).unwrap_or(u64::MAX);
@@ -742,7 +759,7 @@ fn conformal_quantile_rank(
         .saturating_mul(u128::from(MAX_BASIS_POINTS.saturating_sub(target_alpha_bp)));
     let rank = ceil_div(numerator, u128::from(MAX_BASIS_POINTS));
     let rank = usize::try_from(rank).unwrap_or(usize::MAX);
-    Ok(rank.clamp(1, sample_count))
+    Ok(rank.clamp(1, sample_count.saturating_add(1)))
 }
 
 fn ordered_samples(
@@ -1076,6 +1093,30 @@ mod tests {
         assert_eq!(quantile.min_nonconformity_bp, 1_000);
         assert_eq!(quantile.max_nonconformity_bp, 4_000);
         assert_eq!(quantile.finite_sample_coverage_floor_bp, 6_000);
+    }
+
+    #[test]
+    fn small_sample_high_coverage_uses_the_extra_infinity_order_statistic() {
+        let samples = (0..16)
+            .map(|index| sample(&format!("benign-{index}"), "risk", 1_000, false))
+            .collect::<Vec<_>>();
+        let artifact = freeze_quantiles(&samples, 500).unwrap();
+        let quantile = &artifact.quantiles[0];
+        assert_eq!(quantile.quantile_rank, 17);
+        assert_eq!(quantile.quantile_bp, MAX_BASIS_POINTS);
+        assert_eq!(quantile.max_nonconformity_bp, 1_000);
+        assert_eq!(quantile.finite_sample_coverage_floor_bp, MAX_BASIS_POINTS);
+        let risk_set = calibrated_binary_risk_set("held-out", "risk", 10_000, quantile).unwrap();
+        assert!(
+            risk_set
+                .included_labels
+                .iter()
+                .any(|label| label == LABEL_BENIGN)
+        );
+
+        let zero_miscoverage = freeze_quantiles(&samples[..1], 0).unwrap();
+        assert_eq!(zero_miscoverage.quantiles[0].quantile_rank, 2);
+        assert_eq!(zero_miscoverage.quantiles[0].quantile_bp, MAX_BASIS_POINTS);
     }
 
     #[test]

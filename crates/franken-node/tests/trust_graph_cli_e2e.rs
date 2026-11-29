@@ -459,6 +459,8 @@ fn immunization_uses_admitted_measurements_and_keeps_artifact_scope() {
         0
     );
 
+    assert_scoped_calibration_on_live_stream(root, now, &report);
+
     // A new captured artifact must not inherit the old artifact's measurement
     // coverage, even though its authenticated history remains inspectable.
     lock["packages"]["node_modules/lib-core"]["version"] = serde_json::json!("2.0.8");
@@ -520,6 +522,249 @@ fn immunization_uses_admitted_measurements_and_keeps_artifact_scope() {
             .unwrap()
             .is_empty()
     );
+}
+
+fn issue_scoped_calibration_fixture(root: &Path, out: &str) -> Value {
+    json_ok(
+        root,
+        &[
+            "trust",
+            "calibrate-conformal",
+            "--samples",
+            "calibration-samples.json",
+            "--behavioral-scope",
+            "calibration-scope.json",
+            "--signing-key",
+            "calibrator.key",
+            "--alpha-bp",
+            "1000",
+            "--out",
+            out,
+            "--json",
+        ],
+    )
+}
+
+fn graph_with_calibration(root: &Path, calibration: &str) -> Value {
+    json_ok(
+        root,
+        &[
+            "trust",
+            "graph",
+            "--immunize",
+            "--calibration",
+            calibration,
+            "--calibration-trust-key",
+            "calibrator.pub",
+            "--json",
+        ],
+    )
+}
+
+fn assert_scoped_calibration_on_live_stream(root: &Path, now: u64, baseline: &Value) {
+    let stream = &baseline["immunization"]["behavioral_streams"][0];
+    assert_eq!(
+        stream["scoring_observation_ids"].as_array().unwrap().len(),
+        8
+    );
+    assert_eq!(stream["first_observed_at_epoch_secs"], now - 120);
+    assert_eq!(stream["observed_at_epoch_secs"], now - 113);
+    let operator = SigningKey::from_bytes(&[88; 32]);
+    std::fs::write(root.join("calibrator.key"), operator.to_bytes()).unwrap();
+    std::fs::write(
+        root.join("calibrator.pub"),
+        hex::encode(operator.verifying_key().to_bytes()),
+    )
+    .unwrap();
+    // Synthetic benign scores exercise the real operator signing and consumer
+    // paths; they make no assertion about measured production coverage.
+    let mut samples = (1..=20_u64)
+        .map(|index| {
+            serde_json::json!({
+                "sample_id": format!("sha256:{index:064x}"),
+                "risk_class": "bpet_dgis_fusion",
+                "score_bp": 1000,
+                "positive": false,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut scope = serde_json::json!({
+        "collector_key_id": stream["collector_key_id"],
+        "workload_id": stream["workload_id"],
+        "measurement_scope": "isolated_package",
+        "calibration_cutoff_epoch_secs": now - 240,
+        "expires_at_epoch_secs": now + 3600,
+    });
+    write_json(
+        root,
+        "calibration-samples.json",
+        &serde_json::json!(samples),
+    );
+    write_json(root, "calibration-scope.json", &scope);
+    let model = issue_scoped_calibration_fixture(root, "calibration.json");
+    assert_eq!(
+        model["schema_version"],
+        "franken-node/scoped-behavioral-calibration/v1"
+    );
+    assert!(
+        model["scorer_binary_sha256"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+
+    let calibrated = graph_with_calibration(root, "calibration.json");
+    let imm = &calibrated["immunization"];
+    let priority = &imm["bpet_dgis_priorities"][0];
+    let advisory = &priority["conformal_advisory"];
+    assert_eq!(advisory["status"], "assessed");
+    assert_eq!(advisory["benign_score_ceiling_bp"], 1000);
+    assert_eq!(advisory["conditional_benign_coverage_floor_bp"], 9047);
+    assert!(advisory["observed_score_bp"].as_u64().unwrap() > 1000);
+    assert_eq!(advisory["decision"], "outside_benign_calibration");
+    assert_eq!(
+        advisory["calibration_payload_sha256"],
+        model["payload_sha256"]
+    );
+    assert_eq!(imm["conformal_calibration"]["sample_count"], 20);
+    assert_eq!(imm["risk_estimates_calibrated"], false);
+    assert_eq!(imm["barrier_enforcement_performed"], false);
+    assert_eq!(priority["confidence_status"], "uncalibrated");
+    assert_eq!(
+        priority["priority"]["expected_loss"]["confidence_basis_points"],
+        0
+    );
+    assert_eq!(
+        priority["priority"],
+        baseline["immunization"]["bpet_dgis_priorities"][0]["priority"]
+    );
+    assert_eq!(calibrated["graph"], baseline["graph"]);
+
+    let human = cli(
+        root,
+        &[
+            "trust",
+            "graph",
+            "--immunize",
+            "--calibration",
+            "calibration.json",
+            "--calibration-trust-key",
+            "calibrator.pub",
+        ],
+    );
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains("signed benign calibration"));
+    assert!(human.contains("outside_benign_calibration"));
+    assert!(human.contains("not a compromise probability"));
+
+    // A cutoff between retained observations and a fresh final head must
+    // refuse the entire trajectory, even though its head alone is held out.
+    scope["calibration_cutoff_epoch_secs"] = serde_json::json!(now - 116);
+    write_json(root, "calibration-scope.json", &scope);
+    issue_scoped_calibration_fixture(root, "late-cutoff.json");
+    let not_held_out = graph_with_calibration(root, "late-cutoff.json");
+    let advisory = &not_held_out["immunization"]["bpet_dgis_priorities"][0]["conformal_advisory"];
+    assert_eq!(advisory["status"], "observation_not_held_out");
+    assert!(advisory["decision"].is_null());
+    assert!(advisory["conditional_benign_coverage_floor_bp"].is_null());
+
+    scope["calibration_cutoff_epoch_secs"] = serde_json::json!(now - 240);
+    samples[0]["sample_id"] = stream["scoring_observation_ids"][2].clone();
+    write_json(root, "calibration-scope.json", &scope);
+    write_json(
+        root,
+        "calibration-samples.json",
+        &serde_json::json!(samples),
+    );
+    issue_scoped_calibration_fixture(root, "reused-input.json");
+    let reused = graph_with_calibration(root, "reused-input.json");
+    let advisory = &reused["immunization"]["bpet_dgis_priorities"][0]["conformal_advisory"];
+    assert_eq!(advisory["status"], "calibration_sample_reused");
+    assert!(advisory["conditional_benign_coverage_floor_bp"].is_null());
+
+    scope["workload_id"] = serde_json::json!("another-isolated-workload");
+    write_json(root, "calibration-scope.json", &scope);
+    issue_scoped_calibration_fixture(root, "other-cohort.json");
+    let other = graph_with_calibration(root, "other-cohort.json");
+    let advisory = &other["immunization"]["bpet_dgis_priorities"][0]["conformal_advisory"];
+    assert_eq!(advisory["status"], "cohort_mismatch");
+    assert!(advisory["conditional_benign_coverage_floor_bp"].is_null());
+
+    let wrong_anchor = cli(
+        root,
+        &[
+            "trust",
+            "graph",
+            "--immunize",
+            "--calibration",
+            "calibration.json",
+            "--calibration-trust-key",
+            "collector.pub",
+            "--json",
+        ],
+    );
+    assert!(!wrong_anchor.status.success());
+    let error: Value = serde_json::from_slice(&wrong_anchor.stdout).unwrap();
+    assert_eq!(error["ok"], false);
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("independent trust key")
+    );
+
+    let mut unknown = model;
+    unknown["receipt"]["discarded_unsigned_field"] = serde_json::json!(true);
+    write_json(root, "unknown-field.json", &unknown);
+    let unknown = cli(
+        root,
+        &[
+            "trust",
+            "graph",
+            "--immunize",
+            "--calibration",
+            "unknown-field.json",
+            "--calibration-trust-key",
+            "calibrator.pub",
+            "--json",
+        ],
+    );
+    assert!(!unknown.status.success());
+    let error: Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("nested calibration fields")
+    );
+}
+
+#[test]
+fn invalid_calibration_is_rejected_before_registry_creation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    write_json(root, "invalid-calibration.json", &serde_json::json!({}));
+    let key = SigningKey::from_bytes(&[88; 32]);
+    std::fs::write(root.join("operator.pub"), key.verifying_key().to_bytes()).unwrap();
+    let output = cli(
+        root,
+        &[
+            "trust",
+            "graph",
+            "--immunize",
+            "--calibration",
+            "invalid-calibration.json",
+            "--calibration-trust-key",
+            "operator.pub",
+            "--json",
+        ],
+    );
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["command"], "trust.graph");
+    assert_eq!(error["ok"], false);
+    assert!(!root.join(".franken-node").exists());
 }
 
 #[test]
