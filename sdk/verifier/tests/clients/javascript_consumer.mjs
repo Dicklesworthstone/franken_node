@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, ftruncateSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { MAX_INPUT_BYTES, MAX_NATIVE_SESSION_INPUT_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_SOURCE_GRAPH_REPORT_BYTES, VerifierError, verifyArtifact } from "./franken_verifier.mjs";
+import { MAX_INPUT_BYTES, MAX_NATIVE_SESSION_INPUT_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES, MAX_SOURCE_GRAPH_REPORT_BYTES, VerifierError, verifyArtifact } from "./franken_verifier.mjs";
 
 for (const path of JSON.parse(process.env.ABSENT_CHECKOUTS ?? "[]")) assert.equal(existsSync(path), false, `product checkout visible: ${path}`);
 assert.equal(existsSync("Cargo.toml"), false);
@@ -30,7 +30,8 @@ for (const test of cases) {
       graphReport: test.graph_report_path,
       expectedSessionNonce: test.expected_session_nonce,
       expectedAdmissionSha256: test.expected_admission_sha256,
-      expectedArchiveRootSha256: test.expected_archive_root_sha256 });
+      expectedArchiveRootSha256: test.expected_archive_root_sha256,
+      expectedDrainArchiveSha256: test.expected_drain_archive_sha256 });
     assert.equal(test.expected, "verified", test.name);
     assert.equal(result.artifact_sha256, createHash("sha256").update(data).digest("hex"));
     if (test.format === "incident-bundle") {
@@ -68,6 +69,15 @@ for (const test of cases) {
       assert.equal(result.facts.archive_sha256, result.artifact_sha256);
       for (const field of ["original_receipt_signatures_verified", "replay_certified",
         "quiescence_certified", "historical_completeness"]) assert.equal(result.facts[field], false);
+      assert.equal(JSON.stringify(result.facts).includes("PRIVATE-"), false);
+    } else if (test.format === "native-session-drain-archive") {
+      assert.equal(result.scope, "authenticated_historical_released_drains");
+      assert.deepEqual(result.facts, test.drain_archive_facts, test.name);
+      assert.equal(result.facts.archive_sha256, result.artifact_sha256);
+      assert.equal(result.facts.original_census_signatures_verified, true);
+      assert.equal(result.facts.original_terminal_signatures_verified, true);
+      for (const field of ["current_quiescence_proven", "historical_completeness",
+        "latest_generation_retention_proven"]) assert.equal(result.facts[field], false);
       assert.equal(JSON.stringify(result.facts).includes("PRIVATE-"), false);
     } else if (test.format === "resolution-receipt") {
       assert.equal(result.scope, "authenticated_resolution_decision");
@@ -178,7 +188,7 @@ for (const test of cases) {
   } catch (error) {
     assert(error instanceof VerifierError, `${test.name}: ${error}`);
     assert.equal(error.code, test.expected, test.name);
-    if (["publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "signed-session"].includes(test.format)) assert.equal(error.message.includes("PRIVATE-"), false);
+    if (["publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "native-session-drain-archive", "signed-session"].includes(test.format)) assert.equal(error.message.includes("PRIVATE-"), false);
     console.log(JSON.stringify({ case: test.name, result: error.code }));
   }
 }
@@ -609,6 +619,62 @@ for (const [size, expected] of [[MAX_NATIVE_SESSION_INPUT_BYTES, "EXECUTABLE_INV
   (error) => error instanceof VerifierError && error.code === expected, `native_transport_boundary_${size}`);
   console.log(JSON.stringify({ case: `native_transport_boundary_${size}`, result: expected }));
 }
+// Broken subprocess controls make no cryptographic claims. They exercise the
+// binding's rejection of substituted history and inflated live-authority flags.
+let drainClientCases = 0;
+let drainProtocolCases = 0;
+for (const pin of ["", "A".repeat(64), "sha256:" + "a".repeat(64), "a".repeat(63), "a".repeat(65),
+  "g".repeat(64), "a".repeat(64) + "\n", true, 1, null]) {
+  await assert.rejects(verifyArtifact(Buffer.from("{}"), cases[0].anchor,
+    { verifier: resolve("does-not-exist"), format: "native-session-drain-archive", expectedDrainArchiveSha256: pin }),
+  (error) => error instanceof VerifierError && error.code === "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID" && error.exitCode === null);
+  drainClientCases += 1;
+}
+await assert.rejects(verifyArtifact(Buffer.from("{}"), cases[0].anchor,
+  { verifier: resolve("does-not-exist"), format: "native-session-cold-archive", expectedDrainArchiveSha256: "a".repeat(64) }),
+(error) => error instanceof VerifierError && error.code === "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID");
+drainClientCases += 1;
+assert.equal(MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES, 16 * 1024 * 1024);
+await assert.rejects(verifyArtifact(new Uint8Array(MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES + 1), cases[0].anchor,
+  { verifier: resolve("does-not-exist"), format: "native-session-drain-archive" }),
+(error) => error instanceof VerifierError && error.code === "INPUT_TOO_LARGE" && error.exitCode === null);
+drainClientCases += 1;
+const drainControls = [
+  "wrong_schema", "wrong_scope", "wrong_nested_scope", "wrong_signer", "wrong_root_key",
+  "substituted_bytes", "uppercase_digest", "prefixed_digest", "newline_digest", "invalid_time",
+  "empty_drains", "excess_drains", "boolean_drains", "fractional_drains", "string_drains",
+  "empty_projects", "excess_projects", "negative_projects", "boolean_projects", "fractional_projects",
+  "string_projects", "missing_census_proof", "numeric_census_proof", "missing_terminal_proof",
+  "numeric_terminal_proof", "current_quiescence_claim", "numeric_quiescence_flag",
+  "complete_history_claim", "numeric_history_flag", "latest_retention_claim", "numeric_retention_flag",
+  "missing_proof_flag", "unknown_field",
+];
+for (const control of drainControls) {
+  await assert.rejects(verifyArtifact(Buffer.from(JSON.stringify({ protocol_control: "drain_archive_" + control })), cases[0].anchor,
+    { verifier: resolve("fake_verifier"), format: "native-session-drain-archive" }),
+  (error) => error instanceof VerifierError && error.code === "PROTOCOL_INVALID" && !error.message.includes("PRIVATE-"), control);
+  drainProtocolCases += 1;
+}
+for (const control of ["valid", "maximum_population", "forwarded"]) {
+  const data = Buffer.from(JSON.stringify({ protocol_control: "drain_archive_" + control }));
+  const pin = createHash("sha256").update(data).digest("hex");
+  const options = control === "forwarded" ? { expectedDrainArchiveSha256: pin } : {};
+  const verified = await verifyArtifact(data, cases[0].anchor.toUpperCase(),
+    { verifier: resolve("fake_verifier"), format: "native-session-drain-archive", ...options });
+  assert.equal(verified.scope, "authenticated_historical_released_drains");
+  assert.equal(verified.facts.archive_sha256, pin);
+  assert.equal(verified.facts.drain_count, control === "maximum_population" ? 16_384 : 3);
+  assert.equal(verified.facts.original_census_signatures_verified, true);
+  assert.equal(verified.facts.original_terminal_signatures_verified, true);
+  for (const field of ["current_quiescence_proven", "historical_completeness",
+    "latest_generation_retention_proven"]) assert.equal(verified.facts[field], false);
+  drainProtocolCases += 1;
+}
+await assert.rejects(verifyArtifact(Buffer.from(JSON.stringify({ protocol_control: "drain_archive_ignored_pin" })), cases[0].anchor,
+  { verifier: resolve("fake_verifier"), format: "native-session-drain-archive", expectedDrainArchiveSha256: "b".repeat(64) }),
+(error) => error instanceof VerifierError && error.code === "DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH" && !error.message.includes("b".repeat(64)));
+drainProtocolCases += 1;
+
 const resolutionControls = ["resolution_invalid_decision", "resolution_reject_with_candidate", "resolution_admit_without_candidate",
   "resolution_bad_graph", "resolution_wrong_signer", "resolution_unsafe_count", "resolution_wrong_scope", "resolution_unknown_field",
   "resolution_bad_profile", "resolution_bad_budget_mode", "resolution_invalid_unicode"];
@@ -1043,8 +1109,8 @@ for (const mode of ltvControls) {
   console.log(JSON.stringify({ case: `protocol_${mode}`, result: "PROTOCOL_INVALID" }));
 }
 console.log(JSON.stringify({ consumer: "javascript", matrix_cases: cases.length,
-  client_cases: clientControls.length + publisherTrustInputs.length + identityClientCases + graphClientCases + archiveClientCases + promotionInputs.length,
+  client_cases: clientControls.length + publisherTrustInputs.length + identityClientCases + graphClientCases + archiveClientCases + drainClientCases + promotionInputs.length,
   protocol_cases: controls.length + runControls.length + runtimeControls.length + resolutionControls.length
     + publisherControls.length + publisherHostPositives.length + publisherTrustControls.length + publisherTrustPositives.length + identityProtocolCases + graphProtocolCases
     + counterfactualControls.length + ltvControls.length + promotionControls.length + 2
-    + nativeControls.length + nativePositives.length + archiveProtocolCases + 1, passed: true }));
+    + nativeControls.length + nativePositives.length + archiveProtocolCases + drainProtocolCases + 1, passed: true }));

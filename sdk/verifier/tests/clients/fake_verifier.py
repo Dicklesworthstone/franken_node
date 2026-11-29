@@ -407,6 +407,69 @@ if mode.startswith(("fleet_", "epoch_")):
             "statement_sha256": "a" * 64,
         })
 exit_code = 0
+if mode.startswith("drain_archive_"):
+    response["format"] = "native-session-drain-archive"
+    response["scope"] = "authenticated_historical_released_drains"
+    response["facts"] = {
+        "schema_version": "franken-verifier/native-session-drain-archive/v1",
+        "scope": "authenticated_historical_released_drains",
+        "archive_sha256": hashlib.sha256(data).hexdigest(), "signer_public_key_hex": anchor,
+        "product_root_key_id": "ed25519:" + anchor, "archived_at": "2002-01-01T01:02:03.123456789Z",
+        "drain_count": 3, "project_count": 2,
+        "original_census_signatures_verified": True, "original_terminal_signatures_verified": True,
+        "current_quiescence_proven": False, "historical_completeness": False,
+        "latest_generation_retention_proven": False,
+    }
+    action = mode[len("drain_archive_"):]
+    changes = {
+        "wrong_schema": ("schema_version", "franken-node/native-session-drain-cold-archive/v1"),
+        "wrong_nested_scope": ("scope", "authenticated_fleet_supervisor_observations"),
+        "wrong_signer": ("signer_public_key_hex", "1" * 64),
+        "wrong_root_key": ("product_root_key_id", "ed25519:" + "1" * 64),
+        "substituted_bytes": ("archive_sha256", "0" * 64),
+        "uppercase_digest": ("archive_sha256", "A" * 64),
+        "prefixed_digest": ("archive_sha256", "sha256:" + "a" * 64),
+        "newline_digest": ("archive_sha256", "a" * 64 + "\n"),
+        "invalid_time": ("archived_at", "2026-02-30T00:00:00Z"),
+        "empty_drains": ("drain_count", 0),
+        "excess_drains": ("drain_count", 16_385),
+        "boolean_drains": ("drain_count", True),
+        "fractional_drains": ("drain_count", 1.5),
+        "string_drains": ("drain_count", "3"),
+        "empty_projects": ("project_count", 0),
+        "excess_projects": ("project_count", 4),
+        "negative_projects": ("project_count", -1),
+        "boolean_projects": ("project_count", True),
+        "fractional_projects": ("project_count", 1.5),
+        "string_projects": ("project_count", "2"),
+        "missing_census_proof": ("original_census_signatures_verified", False),
+        "numeric_census_proof": ("original_census_signatures_verified", 1),
+        "missing_terminal_proof": ("original_terminal_signatures_verified", False),
+        "numeric_terminal_proof": ("original_terminal_signatures_verified", 1),
+        "current_quiescence_claim": ("current_quiescence_proven", True),
+        "numeric_quiescence_flag": ("current_quiescence_proven", 0),
+        "complete_history_claim": ("historical_completeness", True),
+        "numeric_history_flag": ("historical_completeness", 0),
+        "latest_retention_claim": ("latest_generation_retention_proven", True),
+        "numeric_retention_flag": ("latest_generation_retention_proven", 0),
+    }
+    if action in changes:
+        field, value = changes[action]
+        response["facts"][field] = value
+    elif action == "wrong_scope":
+        response["scope"] = "authenticated_fleet_supervisor_observations"
+    elif action == "missing_proof_flag":
+        del response["facts"]["original_census_signatures_verified"]
+    elif action == "unknown_field":
+        response["facts"]["guest_execution_verified"] = True
+    elif action == "maximum_population":
+        response["facts"].update(drain_count=16_384, project_count=16_384)
+    elif action == "forwarded":
+        if (sys.argv.count("--expected-drain-archive-sha256") != 1
+                or sys.argv[sys.argv.index("--expected-drain-archive-sha256") + 1] != hashlib.sha256(data).hexdigest()):
+            response = {"schema_version": "franken-verifier-cli/v1", "verdict": "rejected",
+                        "error": {"code": "DRAIN_ARCHIVE_ARGUMENT_MISSING", "message": "drain archive pin was not forwarded"}}
+            exit_code = 2
 if mode.startswith("archive_"):
     response["format"] = "native-session-cold-archive"
     response["scope"] = "authenticated_archived_supervisor_observations"

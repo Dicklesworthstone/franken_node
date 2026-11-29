@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from franken_verifier import (
-    MAX_INPUT_BYTES, MAX_NATIVE_SESSION_INPUT_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_SOURCE_GRAPH_REPORT_BYTES,
+    MAX_INPUT_BYTES, MAX_NATIVE_SESSION_INPUT_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES, MAX_SOURCE_GRAPH_REPORT_BYTES,
     VerifierError, verify_artifact,
 )
 
@@ -109,10 +109,11 @@ for case in cases:
                                  graph_report=Path(case["graph_report_path"]) if "graph_report_path" in case else None,
                                  expected_session_nonce=case.get("expected_session_nonce"),
                                  expected_admission_sha256=case.get("expected_admission_sha256"),
-                                 expected_archive_root_sha256=case.get("expected_archive_root_sha256"))
+                                 expected_archive_root_sha256=case.get("expected_archive_root_sha256"),
+                                 expected_drain_archive_sha256=case.get("expected_drain_archive_sha256"))
     except VerifierError as error:
         assert error.code == case["expected"], (case["name"], error.code, case["expected"])
-        if case["format"] in ("publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "signed-session"):
+        if case["format"] in ("publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "native-session-drain-archive", "signed-session"):
             assert "PRIVATE-" not in str(error)
         print(json.dumps({"case": case["name"], "result": error.code}), flush=True)
     else:
@@ -153,6 +154,16 @@ for case in cases:
                 "original_receipt_signatures_verified", "replay_certified",
                 "quiescence_certified", "historical_completeness",
             ))
+            assert "PRIVATE-" not in json.dumps(result["facts"])
+        elif case["format"] == "native-session-drain-archive":
+            assert result["scope"] == "authenticated_historical_released_drains"
+            assert result["facts"] == case["drain_archive_facts"], case["name"]
+            assert result["facts"]["archive_sha256"] == result["artifact_sha256"]
+            assert result["facts"]["original_census_signatures_verified"] is True
+            assert result["facts"]["original_terminal_signatures_verified"] is True
+            for field in ("current_quiescence_proven", "historical_completeness",
+                          "latest_generation_retention_proven"):
+                assert result["facts"][field] is False
             assert "PRIVATE-" not in json.dumps(result["facts"])
         elif case["format"] == "resolution-receipt":
             assert result["scope"] == "authenticated_resolution_decision"
@@ -760,6 +771,83 @@ for size, expected in ((MAX_NATIVE_SESSION_INPUT_BYTES, "EXECUTABLE_INVALID"),
         raise AssertionError("native transport boundary must reject before execution")
     print(json.dumps({"case": f"native_transport_boundary_{size}", "result": expected}), flush=True)
 
+# A deliberately forged child response must not promote historical evidence
+# into present quiescence, complete history or proof of retained generations.
+drain_client_cases = 0
+drain_protocol_cases = 0
+for pin in ("", "A" * 64, "sha256:" + "a" * 64, "a" * 63, "a" * 65,
+            "g" * 64, "a" * 64 + "\n", True, 1):
+    try:
+        verify_artifact(b"{}", cases[0]["anchor"], verifier=root / "does-not-exist",
+                        format="native-session-drain-archive", expected_drain_archive_sha256=pin)
+    except VerifierError as error:
+        assert error.code == "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID"
+        assert error.exit_code is None
+    else:
+        raise AssertionError("malformed drain archive pin accepted")
+    drain_client_cases += 1
+try:
+    verify_artifact(b"{}", cases[0]["anchor"], verifier=root / "does-not-exist",
+                    format="native-session-cold-archive", expected_drain_archive_sha256="a" * 64)
+except VerifierError as error:
+    assert error.code == "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID"
+else:
+    raise AssertionError("drain archive pin accepted for another format")
+drain_client_cases += 1
+assert MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES == 16 * 1024 * 1024
+try:
+    verify_artifact(b"x" * (MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES + 1), cases[0]["anchor"],
+                    verifier=root / "does-not-exist", format="native-session-drain-archive")
+except VerifierError as error:
+    assert error.code == "INPUT_TOO_LARGE" and error.exit_code is None
+else:
+    raise AssertionError("oversized drain archive reached the child")
+drain_client_cases += 1
+drain_controls = (
+    "wrong_schema", "wrong_scope", "wrong_nested_scope", "wrong_signer", "wrong_root_key",
+    "substituted_bytes", "uppercase_digest", "prefixed_digest", "newline_digest", "invalid_time",
+    "empty_drains", "excess_drains", "boolean_drains", "fractional_drains", "string_drains",
+    "empty_projects", "excess_projects", "negative_projects", "boolean_projects", "fractional_projects",
+    "string_projects", "missing_census_proof", "numeric_census_proof", "missing_terminal_proof",
+    "numeric_terminal_proof", "current_quiescence_claim", "numeric_quiescence_flag",
+    "complete_history_claim", "numeric_history_flag", "latest_retention_claim", "numeric_retention_flag",
+    "missing_proof_flag", "unknown_field",
+)
+for control in drain_controls:
+    data = json.dumps({"protocol_control": "drain_archive_" + control}).encode()
+    try:
+        verify_artifact(data, cases[0]["anchor"], verifier=root / "fake_verifier",
+                        format="native-session-drain-archive")
+    except VerifierError as error:
+        assert error.code == "PROTOCOL_INVALID", (control, error.code)
+        assert "PRIVATE-" not in str(error)
+    else:
+        raise AssertionError(("forged drain archive response accepted", control))
+    drain_protocol_cases += 1
+for control in ("valid", "maximum_population", "forwarded"):
+    data = json.dumps({"protocol_control": "drain_archive_" + control}).encode()
+    options = {"expected_drain_archive_sha256": hashlib.sha256(data).hexdigest()} if control == "forwarded" else {}
+    verified = verify_artifact(data, cases[0]["anchor"].upper(), verifier=root / "fake_verifier",
+                               format="native-session-drain-archive", **options)
+    assert verified["scope"] == "authenticated_historical_released_drains"
+    assert verified["facts"]["archive_sha256"] == hashlib.sha256(data).hexdigest()
+    assert verified["facts"]["drain_count"] == (16_384 if control == "maximum_population" else 3)
+    assert verified["facts"]["original_census_signatures_verified"] is True
+    assert verified["facts"]["original_terminal_signatures_verified"] is True
+    for field in ("current_quiescence_proven", "historical_completeness", "latest_generation_retention_proven"):
+        assert verified["facts"][field] is False
+    drain_protocol_cases += 1
+try:
+    verify_artifact(json.dumps({"protocol_control": "drain_archive_ignored_pin"}).encode(),
+                    cases[0]["anchor"], verifier=root / "fake_verifier",
+                    format="native-session-drain-archive", expected_drain_archive_sha256="b" * 64)
+except VerifierError as error:
+    assert error.code == "DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH"
+    assert "b" * 64 not in str(error)
+else:
+    raise AssertionError("a forged successful response ignored the caller's drain archive pin")
+drain_protocol_cases += 1
+
 resolution_controls = ["resolution_invalid_decision", "resolution_reject_with_candidate",
                        "resolution_admit_without_candidate", "resolution_bad_graph", "resolution_wrong_signer",
                        "resolution_unsafe_count", "resolution_wrong_scope", "resolution_unknown_field",
@@ -1284,9 +1372,9 @@ for mode in ltv_controls:
         raise AssertionError(f"protocol_{mode}")
 print(json.dumps({"consumer": "python", "matrix_cases": len(cases),
                   "transport_cases": check_bounded_transport(),
-                  "client_cases": len(client_controls) + len(publisher_trust_inputs) + identity_client_cases + graph_client_cases + archive_client_cases + len(promotion_inputs),
+                  "client_cases": len(client_controls) + len(publisher_trust_inputs) + identity_client_cases + graph_client_cases + archive_client_cases + drain_client_cases + len(promotion_inputs),
                   "protocol_cases": len(controls) + len(run_controls) + len(runtime_controls)
                   + len(resolution_controls) + len(publisher_controls) + len(publisher_host_positives)
                   + len(publisher_trust_controls) + len(publisher_trust_positives) + identity_protocol_cases + graph_protocol_cases
                   + len(counterfactual_controls) + len(ltv_controls) + len(promotion_controls) + 2
-                  + len(native_controls) + len(native_positives) + archive_protocol_cases + 1, "passed": True}), flush=True)
+                  + len(native_controls) + len(native_positives) + archive_protocol_cases + drain_protocol_cases + 1, "passed": True}), flush=True)

@@ -2509,5 +2509,152 @@ const epochDuplicate = canonical(epochResponse).replace('"committed_epoch":8', '
 assert.notEqual(epochDuplicate, canonical(epochResponse));
 addEpoch("epoch_duplicate_committed_epoch", epochDuplicate, "FLEET_JSON_INVALID");
 
+// Independently sign retained released-drain history. Census/envelope JSON uses
+// producer field order; the terminal checkpoint uses the canonical fleet wire
+// protocol. These synthetic historical records never claim live execution.
+const drainArchiveKey = seedKey(17);
+const drainArchiveAnchor = publicBytes(drainArchiveKey).toString("hex");
+function drainArchiveU64BE(value) {
+  const bytes = Buffer.alloc(8);
+  bytes.writeBigUInt64BE(BigInt(value));
+  return bytes;
+}
+function drainArchivePayload(domain, value) {
+  const bytes = Buffer.from(typeof value === "string" ? value : JSON.stringify(value));
+  return Buffer.concat([Buffer.from(domain), drainArchiveU64BE(bytes.length), bytes]);
+}
+function signDrainArchiveState(state) {
+  const census = {
+    drain_id: state.drain_id, generation: state.generation, project_root: state.project_root,
+    node_id: state.node_id, zone_id: state.zone_id, session_nonces: state.session_nonces,
+    actions: state.actions, maintenance_hold_ids: state.maintenance_hold_ids ?? [],
+  };
+  state.census_signature_hex = sign(null,
+    drainArchivePayload("franken-node/native-session-drain-census/v1\0", census), drainArchiveKey).toString("hex");
+  const population = [Buffer.from("franken-node/local-native-drain-population/v1\0"),
+    drainArchiveU64BE(state.session_nonces.length)];
+  for (const nonce of state.session_nonces) {
+    const bytes = Buffer.from(nonce);
+    population.push(drainArchiveU64BE(bytes.length), bytes);
+  }
+  const checkpoint = {
+    applied_actions: state.actions, session_set_sha256: hash(Buffer.concat(population)),
+    admitted_sessions: state.session_nonces.length, terminal_sessions: state.session_nonces.length,
+    pending_sessions: 0, indeterminate_sessions: 0, fence_held: false,
+  };
+  const attestation = {
+    schema_version: "franken-node/native-session-drain-attestation/v1",
+    node_id: state.node_id, zone_id: state.zone_id, drain_id: state.drain_id, generation: state.generation,
+    project_root_sha256: hash(drainArchivePayload("franken-node/native-session-drain-project/v1\0", state.project_root)),
+    observed_at: "2001-01-01T01:02:03.123456789Z", product_root_key_id: "ed25519:" + drainArchiveAnchor,
+    checkpoint_sha256: hash(fleetPayload("franken-node/native-session-drain-checkpoint/v1\0", checkpoint)),
+  };
+  attestation.signature_hex = sign(null,
+    fleetPayload("franken-node/native-session-drain-signature/v1\0", attestation), drainArchiveKey).toString("hex");
+  checkpoint.supervisor_attestation = attestation;
+  state.attested_checkpoint = checkpoint;
+  return state;
+}
+function drainArchiveEntry(project, generation, identity, empty = false) {
+  const state = signDrainArchiveState({
+    drain_id: "00000000-0000-0000-0000-" + identity.toString(16).padStart(12, "0"),
+    generation, project_root: project, node_id: "PRIVATE-node", zone_id: "PRIVATE-zone",
+    session_nonces: empty ? [] : ["12345678-1234-1234-1234-123456789abc"],
+    actions: { action_count: empty ? 0 : 2, actions_sha256: "ab".repeat(32) },
+    fence_held: false, actions_applied: true,
+  });
+  return { drain_id: state.drain_id, project_root: project, generation,
+    state_json: JSON.stringify(state, null, 2) };
+}
+function sealDrainArchive(archive) {
+  const chunks = [Buffer.from("franken-node/native-session-drain-cold-archive-entries/v1\0"),
+    drainArchiveU64BE(archive.entries.length)];
+  for (const entry of archive.entries) {
+    const bytes = Buffer.from(JSON.stringify({ drain_id: entry.drain_id, project_root: entry.project_root,
+      generation: entry.generation, state_json: entry.state_json }));
+    chunks.push(drainArchiveU64BE(bytes.length), bytes);
+  }
+  archive.entries_sha256 = hash(Buffer.concat(chunks));
+  const envelope = {
+    schema_version: archive.schema_version, archived_at: archive.archived_at,
+    operator_id: archive.operator_id, reason: archive.reason, drain_count: archive.drain_count,
+    entries_sha256: archive.entries_sha256, signing_public_key_hex: archive.signing_public_key_hex,
+  };
+  archive.signature_hex = sign(null,
+    drainArchivePayload("franken-node/native-session-drain-cold-archive-signature/v1\0", envelope),
+    drainArchiveKey).toString("hex");
+  return archive;
+}
+function makeDrainArchive(entries) {
+  return sealDrainArchive({
+    schema_version: "franken-node/native-session-drain-cold-archive/v1", archived_at: "2002-01-01T01:02:03Z",
+    operator_id: "PRIVATE-operator", reason: "PRIVATE-retention reason", drain_count: entries.length,
+    entries_sha256: "", signing_public_key_hex: drainArchiveAnchor, signature_hex: "", entries,
+  });
+}
+function addDrainArchive(name, archive, expected = "verified", options = {}) {
+  const wire = typeof archive === "string" ? archive : JSON.stringify(archive);
+  const metadata = { anchor: drainArchiveAnchor, ...options };
+  if (expected === "verified") {
+    const decoded = typeof archive === "string" ? JSON.parse(archive) : archive;
+    metadata.drain_archive_facts = {
+      schema_version: "franken-verifier/native-session-drain-archive/v1",
+      scope: "authenticated_historical_released_drains", archive_sha256: hash(wire),
+      signer_public_key_hex: drainArchiveAnchor, product_root_key_id: "ed25519:" + drainArchiveAnchor,
+      archived_at: decoded.archived_at, drain_count: decoded.drain_count,
+      project_count: new Set(decoded.entries.map((entry) => entry.project_root)).size,
+      original_census_signatures_verified: true, original_terminal_signatures_verified: true,
+      current_quiescence_proven: false, historical_completeness: false, latest_generation_retention_proven: false,
+    };
+  }
+  add("drain_archive_" + name, "native-session-drain-archive", wire, expected, metadata);
+}
+const historicalDrainArchive = makeDrainArchive([drainArchiveEntry("/PRIVATE/project", 1, 1)]);
+const historicalDrainWire = JSON.stringify(historicalDrainArchive);
+addDrainArchive("original_signatures", historicalDrainArchive);
+addDrainArchive("caller_pinned_raw_bytes", historicalDrainArchive, "verified",
+  { expected_drain_archive_sha256: hash(historicalDrainWire) });
+const formattedDrainWire = JSON.stringify(historicalDrainArchive, null, 2) + "\n";
+addDrainArchive("preserved_inner_bytes_formatted_outer", formattedDrainWire, "verified",
+  { expected_drain_archive_sha256: hash(formattedDrainWire) });
+addDrainArchive("multiple_generations_and_projects", makeDrainArchive([
+  drainArchiveEntry("/PRIVATE/project", 1, 1), drainArchiveEntry("/PRIVATE/project", 2, 2),
+  drainArchiveEntry("/PRIVATE/project/sub", 1, 3),
+]));
+addDrainArchive("empty_historical_cohort", makeDrainArchive([drainArchiveEntry("/PRIVATE/project", 1, 1, true)]));
+addDrainArchive("foreign_anchor", historicalDrainArchive, "DRAIN_ARCHIVE_SIGNER_UNTRUSTED", { anchor: foreign });
+addDrainArchive("wrong_raw_pin", historicalDrainArchive, "DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH",
+  { expected_drain_archive_sha256: "00".repeat(32) });
+addDrainArchive("raw_pin_cannot_ignore_outer_whitespace", formattedDrainWire, "DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH",
+  { expected_drain_archive_sha256: hash(historicalDrainWire) });
+addDrainArchive("uppercase_pin", historicalDrainArchive, "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID",
+  { expected_drain_archive_sha256: "AA".repeat(32) });
+for (const [name, mutate, expected] of [
+  ["unsigned_operator", (value) => { value.operator_id = "PRIVATE-substituted"; }, "DRAIN_ARCHIVE_SIGNATURE_INVALID"],
+  ["invalid_outer_signature", (value) => { value.signature_hex = "00".repeat(64); }, "DRAIN_ARCHIVE_SIGNATURE_INVALID"],
+  ["unknown_outer_member", (value) => { value.private_extra = "PRIVATE-extra"; }, "DRAIN_ARCHIVE_JSON_INVALID"],
+]) {
+  const value = clone(historicalDrainArchive);
+  mutate(value);
+  addDrainArchive(name, value, expected);
+}
+for (const [name, mutate, expected] of [
+  ["changed_original_census", (state) => { state.census_signature_hex = "00".repeat(64); }, "DRAIN_ARCHIVE_CENSUS_SIGNATURE_INVALID"],
+  ["changed_original_terminal", (state) => { state.attested_checkpoint.supervisor_attestation.signature_hex = "00".repeat(64); }, "DRAIN_ARCHIVE_TERMINAL_SIGNATURE_INVALID"],
+  ["held_fence", (state) => { state.fence_held = true; }, "DRAIN_ARCHIVE_DRAIN_INVALID"],
+  ["active_maintenance_hold", (state) => { state.maintenance_hold_ids = ["PRIVATE-hold"]; }, "DRAIN_ARCHIVE_DRAIN_INVALID"],
+  ["pending_terminal", (state) => { state.attested_checkpoint.pending_sessions = 1; }, "DRAIN_ARCHIVE_DRAIN_INVALID"],
+  ["unknown_inner_member", (state) => { state.private_extra = "PRIVATE-extra"; }, "DRAIN_ARCHIVE_JSON_INVALID"],
+]) {
+  const value = clone(historicalDrainArchive);
+  const state = JSON.parse(value.entries[0].state_json);
+  mutate(state);
+  value.entries[0].state_json = JSON.stringify(state);
+  addDrainArchive(name, sealDrainArchive(value), expected);
+}
+addDrainArchive("empty_archive", makeDrainArchive([]), "DRAIN_ARCHIVE_INVALID");
+const duplicateDrainWire = historicalDrainWire.slice(0, -1) + ',"drain_count":1}';
+addDrainArchive("duplicate_outer_member", duplicateDrainWire, "DRAIN_ARCHIVE_JSON_INVALID");
+
 writeFileSync(output, JSON.stringify(cases));
 console.log(JSON.stringify({ vectors: cases.length, incident_sha256: hash(incidentBytes), capsule_expected_hash: capsule.manifest.expected_output_hash, sdk_integrity: sdk.integrity_hash }));

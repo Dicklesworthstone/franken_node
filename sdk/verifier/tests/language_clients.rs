@@ -144,7 +144,11 @@ fn external_python_and_javascript_consumers_verify_signed_evidence() {
         "independent coordinator authority, dual-domain commit and supervisor controls must execute",
     );
     assert!(
-        cases.iter().filter(|case| case["format"] == "counterfactual-promotion").count() >= 30,
+        cases
+            .iter()
+            .filter(|case| case["format"] == "counterfactual-promotion")
+            .count()
+            >= 30,
         "independent signed promotion and nested contract refusal matrix must execute",
     );
     assert!(
@@ -154,6 +158,14 @@ fn external_python_and_javascript_consumers_verify_signed_evidence() {
             .count()
             >= 22,
         "independent archive signatures, canonical leaves, semantic refusals and population pins must execute",
+    );
+    assert!(
+        cases
+            .iter()
+            .filter(|case| case["format"] == "native-session-drain-archive")
+            .count()
+            >= 20,
+        "independently signed historical drain census, terminal proof and raw archive pin matrix must execute",
     );
     for case in &cases {
         let mut verifier = Command::new(root.join("verifier"));
@@ -197,7 +209,14 @@ fn external_python_and_javascript_consumers_verify_signed_evidence() {
             ("graph_report_path", "--graph-report"),
             ("expected_session_nonce", "--expected-session-nonce"),
             ("expected_admission_sha256", "--expected-admission-sha256"),
-            ("expected_archive_root_sha256", "--expected-archive-root-sha256"),
+            (
+                "expected_archive_root_sha256",
+                "--expected-archive-root-sha256",
+            ),
+            (
+                "expected_drain_archive_sha256",
+                "--expected-drain-archive-sha256",
+            ),
         ] {
             if let Some(value) = case[field].as_str() {
                 verifier.args([option, value]);
@@ -243,11 +262,44 @@ fn external_python_and_javascript_consumers_verify_signed_evidence() {
                     "quiescence_certified",
                     "historical_completeness",
                 ] {
-                    assert_eq!(response["facts"][flag], false, "archive cannot promote {flag}");
+                    assert_eq!(
+                        response["facts"][flag], false,
+                        "archive cannot promote {flag}"
+                    );
                 }
                 if let Some(expected_root) = case["expected_archive_root_sha256"].as_str() {
                     assert_eq!(response["facts"]["merkle_root_sha256"], expected_root);
                 }
+            }
+            if case["format"] == "native-session-drain-archive" {
+                assert_eq!(
+                    response["scope"],
+                    "authenticated_historical_released_drains"
+                );
+                assert_eq!(response["facts"], case["drain_archive_facts"]);
+                assert_eq!(response["facts"]["archive_sha256"], case["artifact_sha256"]);
+                assert_eq!(
+                    response["facts"]["original_census_signatures_verified"],
+                    true
+                );
+                assert_eq!(
+                    response["facts"]["original_terminal_signatures_verified"],
+                    true
+                );
+                for flag in [
+                    "current_quiescence_proven",
+                    "historical_completeness",
+                    "latest_generation_retention_proven",
+                ] {
+                    assert_eq!(
+                        response["facts"][flag], false,
+                        "drain history cannot promote {flag}"
+                    );
+                }
+                if let Some(expected) = case["expected_drain_archive_sha256"].as_str() {
+                    assert_eq!(response["facts"]["archive_sha256"], expected);
+                }
+                assert!(!response["facts"].to_string().contains("PRIVATE-"));
             }
             if let Some(graph) = case.get("incident_graph_report") {
                 assert_eq!(response["facts"]["graph_report"], *graph);
@@ -324,8 +376,14 @@ fn external_python_and_javascript_consumers_verify_signed_evidence() {
                 for (key, expected) in case["promotion_expected"].as_object().unwrap() {
                     assert_eq!(&response["facts"][key], expected, "promotion fact {key}");
                 }
-                assert_eq!(response["facts"]["baseline"]["integrity_hash"], case["cf_baseline"]);
-                assert_eq!(response["facts"]["baseline"]["signer_public_key_hex"], case["incident_anchor"]);
+                assert_eq!(
+                    response["facts"]["baseline"]["integrity_hash"],
+                    case["cf_baseline"]
+                );
+                assert_eq!(
+                    response["facts"]["baseline"]["signer_public_key_hex"],
+                    case["incident_anchor"]
+                );
                 assert_eq!(response["facts"]["guest_execution_verified"], false);
                 assert_eq!(response["facts"]["rollout_authorized"], false);
                 (

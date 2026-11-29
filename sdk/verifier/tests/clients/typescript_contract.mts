@@ -10,6 +10,7 @@ export async function audit(data: Uint8Array, anchor: string, executable: string
     if (verified.format === "native-session-cold-archive") {
       return verified.facts.matched_session?.leaf_sha256 ?? verified.facts.merkle_root_sha256;
     }
+    if (verified.format === "native-session-drain-archive") return verified.facts.archive_sha256;
     if (verified.format === "fleet-quiescence-observations") return verified.facts.evidence_sha256;
     if (verified.format === "fleet-epoch-commit") return verified.facts.statement_sha256;
     if (verified.format === "capsule") return verified.facts.capsule_id;
@@ -340,6 +341,27 @@ export async function auditColdArchive(
   // @ts-expect-error A cold archive does not expose a per-session original receipt.
   verified.facts.admission_sha256;
   return `${verified.facts.merkle_root_sha256}:${verified.facts.archive_sha256}:${population}`;
+}
+
+export async function auditHistoricalDrains(
+  data: Uint8Array, productRootAnchor: string, expectedBytes: string, executable: string,
+): Promise<string> {
+  const verified = await verifyArtifact(data, productRootAnchor, {
+    verifier: executable, format: "native-session-drain-archive", expectedDrainArchiveSha256: expectedBytes,
+  });
+  if (verified.format !== "native-session-drain-archive"
+      || verified.scope !== "authenticated_historical_released_drains") throw new Error("historical drain evidence required");
+  const census: true = verified.facts.original_census_signatures_verified;
+  const terminal: true = verified.facts.original_terminal_signatures_verified;
+  const live: false = verified.facts.current_quiescence_proven;
+  const complete: false = verified.facts.historical_completeness;
+  const retained: false = verified.facts.latest_generation_retention_proven;
+  if (!census || !terminal || live || complete || retained) throw new Error("historical proof scope exceeded");
+  // @ts-expect-error Authenticated drain history does not expose private project identities.
+  verified.facts.project_root;
+  // @ts-expect-error Historical signatures do not prove current fleet quiescence.
+  const currentQuiescence: true = verified.facts.current_quiescence_proven;
+  return verified.facts.archive_sha256 + ":" + verified.facts.drain_count + ":" + verified.facts.project_count;
 }
 
 export async function auditNativeSession(
