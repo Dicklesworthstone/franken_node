@@ -9045,13 +9045,22 @@ impl RuntimePackageAttributionTracker {
         };
         state.observed_module_authorizations = true;
         if resolved.provenance.kind == ModuleSourceKind::BuiltIn {
+            // Captured providers have graph-scoped IDs, not Node specifiers.
+            // Recover the provider identity only from the engine-validated
+            // descriptor: a builtin tag, path or claimed origin alone must not
+            // create an import hint for an unrelated or altered module.
+            let Some(builtin) =
+                frankenengine_engine::module_resolver::NativeBuiltinModule::from_record(resolved)
+            else {
+                return;
+            };
             let referrer_pkg = request
                 .referrer
                 .as_deref()
                 .and_then(|referrer| self.modules.get(referrer))
                 .map(|desc| desc.package_id.clone())
                 .unwrap_or_else(|| self.root_package_id.clone());
-            let effects = Self::effect_kinds_for_builtin_specifier(&resolved.id);
+            let effects = Self::effect_kinds_for_builtin_specifier(builtin.canonical_specifier());
             if !effects.is_empty() {
                 state
                     .runtime_builtin_grants
@@ -17177,6 +17186,267 @@ mod tests {
         assert!(report.effects[0].capability_importing_packages.is_empty());
         assert!(report.effects[0].target_package_hint.is_none());
         assert_eq!(serde_json::to_value(&report).unwrap(), historical);
+    }
+
+    #[cfg(all(feature = "engine", unix))]
+    #[test]
+    fn package_attribution_observes_captured_builtin_records_in_cjs_and_esm() {
+        use crate::runtime::effect_receipt::EffectKind;
+        use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
+            GraphOptions, capture, engine_resolver::CapturedEngineResolver,
+        };
+        use frankenengine_engine::capability::RuntimeCapability;
+        use frankenengine_engine::module_compatibility_matrix::CompatibilityMode;
+        use frankenengine_engine::module_resolver::{
+            CapabilityPolicyHook, ImportStyle, ModuleRequest, ModuleResolver, NativeBuiltinModule,
+            ResolutionContext,
+        };
+        use std::collections::BTreeSet;
+
+        for (extension, style, app_source, dependency_source) in [
+            (
+                "cjs",
+                ImportStyle::Require,
+                "module.exports = require('fixture');",
+                "require('fs'); require('node:fs'); require('crypto'); module.exports = 1;",
+            ),
+            (
+                "mjs",
+                ImportStyle::Import,
+                "import value from 'fixture'; export default value;",
+                "import fs from 'fs'; import alias from 'node:fs'; import crypto from 'crypto'; export default 1;",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dependency = root.path().join("node_modules/fixture");
+            std::fs::create_dir_all(&dependency).unwrap();
+            std::fs::write(
+                root.path().join("package.json"),
+                r#"{"name":"host","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dependency.join("package.json"),
+                format!(
+                    r#"{{"name":"fixture","version":"2.0.0","main":"index.{extension}"}}"#
+                ),
+            )
+            .unwrap();
+            let entrypoint = format!("app.{extension}");
+            std::fs::write(root.path().join(&entrypoint), app_source).unwrap();
+            std::fs::write(
+                dependency.join(format!("index.{extension}")),
+                dependency_source,
+            )
+            .unwrap();
+            let graph = capture(root.path(), &entrypoint, GraphOptions::default()).unwrap();
+            let pin = graph.report().input_hash.clone();
+            let identities = CapturedPackageIdentities::from_graph(&graph);
+            let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+            let tracker = Arc::new(
+                RuntimePackageAttributionTracker::from_captured_resolver(
+                    root.path(),
+                    &pin,
+                    &resolver.module_attribution_specs(),
+                    &identities,
+                ),
+            );
+            let policy = AttributingModulePolicyHook {
+                inner: Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                    RuntimeCapability::ModuleLoad,
+                    RuntimeCapability::Builtin,
+                ]))),
+                tracker: Arc::clone(&tracker),
+            };
+            let context = ResolutionContext::new("builtin-attribution", "fixture", "balanced");
+            let entry = resolver
+                .resolve(&resolver.entry_request(), &context, &policy)
+                .unwrap();
+            let dependency = resolver
+                .resolve(
+                    &ModuleRequest::new("fixture", style)
+                        .with_referrer(&entry.module.record.id)
+                        .with_compatibility_mode(CompatibilityMode::NodeCompat),
+                    &context,
+                    &policy,
+                )
+                .unwrap();
+            let request = |specifier: &str| {
+                ModuleRequest::new(specifier, style)
+                    .with_referrer(&dependency.module.record.id)
+                    .with_compatibility_mode(CompatibilityMode::NodeCompat)
+            };
+            assert!(
+                tracker
+                    .state
+                    .lock()
+                    .unwrap()
+                    .runtime_builtin_grants
+                    .is_empty()
+            );
+            let bare = resolver.resolve(&request("fs"), &context, &policy).unwrap();
+            let prefixed = resolver
+                .resolve(&request("node:fs"), &context, &policy)
+                .unwrap();
+            assert_eq!(bare.module.record, prefixed.module.record);
+            assert!(
+                bare.module
+                    .record
+                    .id
+                    .starts_with("franken-captured-builtin:")
+            );
+            assert_eq!(
+                NativeBuiltinModule::from_record(&bare.module.record),
+                Some(NativeBuiltinModule::Fs)
+            );
+            {
+                let state = tracker.state.lock().unwrap();
+                assert_eq!(state.runtime_builtin_grants.len(), 1);
+                assert_eq!(
+                    state.runtime_builtin_grants["npm:fixture@2.0.0"],
+                    BTreeSet::from([EffectKind::FsRead, EffectKind::FsWrite]),
+                );
+                assert!(!state.runtime_builtin_grants.contains_key("app:host@1.0.0"));
+            }
+            // An effect observation retains only imports authorized by that
+            // boundary; authorizing another provider cannot rewrite its hints.
+            let observation = HostIoRequest::FsRead {
+                path: "fixture.txt".to_owned(),
+            };
+            tracker.observe_host_io(&observation);
+            resolver
+                .resolve(&request("crypto"), &context, &policy)
+                .unwrap();
+            tracker.observe_host_io(&observation);
+            let state = tracker.state.lock().unwrap();
+            assert_eq!(state.effect_snapshots.len(), 2);
+            assert_eq!(
+                state.effect_snapshots[0].runtime_builtin_grants["npm:fixture@2.0.0"],
+                BTreeSet::from([EffectKind::FsRead, EffectKind::FsWrite]),
+            );
+            assert_eq!(
+                state.effect_snapshots[1].runtime_builtin_grants["npm:fixture@2.0.0"],
+                BTreeSet::from([
+                    EffectKind::FsRead,
+                    EffectKind::FsWrite,
+                    EffectKind::RandomRead,
+                ]),
+            );
+        }
+    }
+
+    #[cfg(all(feature = "engine", unix))]
+    #[test]
+    fn package_attribution_does_not_promote_metadata_denials_or_forged_builtin_records() {
+        use crate::runtime::effect_receipt::EffectKind;
+        use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
+            GraphOptions, capture, engine_resolver::CapturedEngineResolver,
+        };
+        use frankenengine_engine::capability::RuntimeCapability;
+        use frankenengine_engine::module_compatibility_matrix::CompatibilityMode;
+        use frankenengine_engine::module_resolver::{
+            CapabilityPolicyHook, ImportStyle, ModuleDependency, ModulePolicyHook, ModuleRequest,
+            ModuleResolver, ModuleSourceKind, ModuleSyntax, NativeBuiltinModule, ResolutionContext,
+        };
+        use std::collections::BTreeSet;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("app.cjs"),
+            "require.resolve('node:fs'); module.exports = require('node:fs');",
+        )
+        .unwrap();
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let identities = CapturedPackageIdentities::from_graph(&graph);
+        let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+        let tracker = Arc::new(RuntimePackageAttributionTracker::from_captured_resolver(
+            root.path(),
+            &pin,
+            &resolver.module_attribution_specs(),
+            &identities,
+        ));
+        let metadata_only = AttributingModulePolicyHook {
+            inner: Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                RuntimeCapability::ModuleLoad,
+            ]))),
+            tracker: Arc::clone(&tracker),
+        };
+        let context = ResolutionContext::new("builtin-attribution-negative", "fixture", "strict");
+        let entry = resolver
+            .resolve(&resolver.entry_request(), &context, &metadata_only)
+            .unwrap();
+        let request = ModuleRequest::new("node:fs", ImportStyle::Require)
+            .with_referrer(&entry.module.record.id)
+            .with_compatibility_mode(CompatibilityMode::NodeCompat);
+        resolver
+            .resolve_metadata(&request, &context, &metadata_only)
+            .unwrap();
+        assert!(
+            resolver
+                .resolve(&request, &context, &metadata_only)
+                .is_err()
+        );
+        assert!(
+            tracker
+                .state
+                .lock()
+                .unwrap()
+                .runtime_builtin_grants
+                .is_empty()
+        );
+
+        let allowed = AttributingModulePolicyHook {
+            inner: Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                RuntimeCapability::ModuleLoad,
+                RuntimeCapability::Builtin,
+            ]))),
+            tracker: Arc::clone(&tracker),
+        };
+        let genuine = resolver
+            .resolve(&request, &context, allowed.inner.as_ref())
+            .unwrap()
+            .module
+            .record;
+        for mutation in 0..7 {
+            let mut forged = genuine.clone();
+            // A builtin-looking ID is not a provider identity. In particular,
+            // it must not hide a descriptor whose source or contract changed.
+            forged.id = "node:fs".to_owned();
+            match mutation {
+                0 => forged.source = "module.exports = {};".to_owned(),
+                1 => forged
+                    .dependencies
+                    .push(ModuleDependency::new("fs", ImportStyle::Require)),
+                2 => forged.syntax = ModuleSyntax::EsModule,
+                3 => {
+                    forged
+                        .required_capabilities
+                        .remove(&RuntimeCapability::Builtin);
+                }
+                4 => forged.provenance.origin = "node:fs".to_owned(),
+                5 => forged.provenance.kind = ModuleSourceKind::Workspace,
+                _ => forged.id.clear(),
+            }
+            assert!(NativeBuiltinModule::from_record(&forged).is_none());
+            // The real capability policy may approve its listed capabilities;
+            // attribution must still validate the complete provider descriptor.
+            allowed.authorize(&request, &forged, &context).unwrap();
+            assert!(
+                tracker
+                    .state
+                    .lock()
+                    .unwrap()
+                    .runtime_builtin_grants
+                    .is_empty(),
+                "mutation {mutation}"
+            );
+        }
+        allowed.authorize(&request, &genuine, &context).unwrap();
+        assert_eq!(
+            tracker.state.lock().unwrap().runtime_builtin_grants["app-path:root"],
+            BTreeSet::from([EffectKind::FsRead, EffectKind::FsWrite]),
+        );
     }
 
     #[cfg(all(feature = "engine", unix))]
