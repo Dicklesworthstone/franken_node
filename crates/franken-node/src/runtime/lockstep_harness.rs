@@ -36,7 +36,7 @@ const MAX_COMBINED_OUTPUT_BYTES: usize = 16_777_216; // 16MB limit per runtime e
 const MAX_RAW_STRACE_BYTES: usize = 16_777_216;
 const MAX_LOCKSTEP_CORPUS_CASES: usize = 256;
 const MAX_SANITIZED_STRACE_LINES: usize = 65_536; // 64K syscall lines max
-const MAX_THREAD_HANDLES: usize = 64; // Maximum concurrent runtime threads
+const MAX_LOCKSTEP_RUNTIMES: usize = 32;
 #[cfg(any(test, not(target_os = "linux")))]
 const PIPE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const DIVERGENCE_FIXTURE_LOCK_FILE: &str = ".lockstep-fixtures.lock";
@@ -145,7 +145,7 @@ impl LockstepHarness {
 
     pub fn new(runtimes: Vec<String>) -> Self {
         Self {
-            runtimes: Self::normalize_runtimes(runtimes),
+            runtimes: Self::normalize_runtimes(&runtimes),
             module_conditions: Vec::new(),
         }
     }
@@ -155,27 +155,36 @@ impl LockstepHarness {
         self
     }
 
-    fn normalize_runtimes(runtimes: Vec<String>) -> Vec<String> {
-        let mut normalized = Vec::with_capacity(runtimes.len().min(32));
+    fn normalize_runtimes(runtimes: &[String]) -> Vec<String> {
+        let mut normalized = Vec::with_capacity(runtimes.len().min(MAX_LOCKSTEP_RUNTIMES));
         let mut seen = BTreeSet::new();
-        for mut runtime in runtimes {
-            let trimmed_len = runtime.trim().len();
-            if trimmed_len == 0 {
+        for runtime in runtimes.iter().map(|runtime| runtime.trim()) {
+            if runtime.is_empty() {
                 continue;
             }
-
-            if trimmed_len != runtime.len() {
-                runtime = runtime.trim().to_string();
-            }
-
-            if seen.insert(runtime.clone()) {
-                push_bounded(&mut normalized, runtime, 32); // Reasonable limit for runtime count
+            // All three product names resolve through the same native command.
+            // Keep the first spelling in reports, but count the executor once.
+            let identity = if Self::is_franken_runtime(runtime) {
+                "franken-node"
+            } else {
+                runtime
+            };
+            if seen.insert(identity) {
+                normalized.push(runtime.to_owned());
+                if normalized.len() > MAX_LOCKSTEP_RUNTIMES {
+                    // One extra entry is enough for preflight to reject the set.
+                    break;
+                }
             }
         }
         normalized
     }
 
     fn validate_runtimes(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.runtimes.len() <= MAX_LOCKSTEP_RUNTIMES,
+            "verify lockstep accepts at most {MAX_LOCKSTEP_RUNTIMES} distinct runtimes"
+        );
         if self.runtimes.len() >= 2 {
             return Ok(());
         }
@@ -656,24 +665,29 @@ impl LockstepHarness {
         }
 
         // Spawn parallel execution threads for each runtime
-        let mut handles = Vec::new();
+        let mut handles = Vec::with_capacity(self.runtimes.len());
+        let mut execution_error = None;
         input_scope.enforce_reference_execution()?;
         original_scope.enforce_reference_execution()?;
         for rt in self.runtimes.clone() {
             let app_path_buf = app_path.to_path_buf();
             let scopes = [original_scope.clone(), input_scope.clone()];
             let conditions = self.module_conditions.clone();
-            let handle = thread::spawn(move || -> Result<(String, RuntimeLegOutput)> {
-                let output =
-                    Self::execute_runtime_admitted(&rt, &app_path_buf, &scopes, &conditions)?;
-                Ok((rt, output))
+            let worker = thread::Builder::new().spawn(move || {
+                let output = Self::execute_runtime_admitted(&rt, &app_path_buf, &scopes, &conditions)?;
+                Ok::<_, anyhow::Error>((rt, output))
             });
-            push_bounded(&mut handles, handle, MAX_THREAD_HANDLES);
+            match worker {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    execution_error = Some(anyhow::Error::new(error).context("start lockstep worker"));
+                    break;
+                }
+            }
         }
 
         let mut outputs = BTreeMap::new();
         let mut syscall_audits: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut execution_error = None;
         for handle in handles {
             match handle.join() {
                 Ok(Ok((rt, leg))) => {
@@ -1167,6 +1181,7 @@ impl LockstepHarness {
             .arg("trace=file,network")
             .arg("-o")
             .arg(strace_output_file.path())
+            .arg("--")
             .arg(&bin_path);
 
         Self::append_runtime_args(
@@ -1790,15 +1805,40 @@ mod tests {
     }
 
     #[test]
-    fn new_harness_with_franken_runtimes() {
+    fn native_aliases_share_one_leg_and_preserve_the_first_display_name() {
         let h = LockstepHarness::new(vec![
             "node".into(),
             "bun".into(),
-            "franken-node".into(),
             "franken_engine".into(),
+            "franken-node".into(),
             "franken-engine".into(),
         ]);
-        assert_eq!(h.runtimes.len(), 5);
+        assert_eq!(h.runtimes, ["node", "bun", "franken_engine"]);
+        h.validate_runtimes().unwrap();
+
+        let aliases = LockstepHarness::new(vec!["franken-node".into(), "franken_engine".into()]);
+        let err = aliases
+            .verify_lockstep(Path::new("unused.js"), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("at least two distinct runtimes"));
+    }
+
+    #[test]
+    fn over_limit_runtime_sets_fail_before_launch_without_evicting_the_first_leg() {
+        let mut names: Vec<_> = (0..MAX_LOCKSTEP_RUNTIMES)
+            .map(|index| format!("runtime-{index}"))
+            .collect();
+        names.push(" runtime-0 ".into());
+        let at_limit = LockstepHarness::new(names.clone());
+        at_limit.validate_runtimes().unwrap();
+        assert_eq!(at_limit.runtimes.len(), MAX_LOCKSTEP_RUNTIMES);
+        names.push("one-more".into());
+        let overflow = LockstepHarness::new(names);
+        assert_eq!(overflow.runtimes[0], "runtime-0");
+        let err = overflow
+            .verify_lockstep(Path::new("unused.js"), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 32 distinct runtimes"));
     }
 
     #[test]

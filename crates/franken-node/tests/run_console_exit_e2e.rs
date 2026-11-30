@@ -4771,40 +4771,35 @@ fn verify_lockstep_json_fails_closed_on_single_runtime() {
     let dir = tempfile::tempdir().expect("lockstep json workspace");
     std::fs::write(dir.path().join("app.js"), "console.log('lockstep');\n")
         .expect("write lockstep fixture");
-    let output = Command::new(franken_node_bin())
-        .args([
-            "verify",
-            "lockstep",
-            "app.js",
-            "--json",
-            "--runtimes",
-            "bun",
-        ])
-        .current_dir(dir.path())
-        .output()
-        .expect("spawn verify lockstep --json single runtime");
-    assert!(
-        !output.status.success(),
-        "verify lockstep --json with one runtime must fail closed"
-    );
-    let payload: Value = serde_json::from_slice(&output.stdout)
-        .expect("verify lockstep --json early failure must be JSON");
-    assert_eq!(
-        payload["schema_version"],
-        "franken-node/verify-lockstep-error-cli/v1"
-    );
-    assert_eq!(payload["command"], "verify.lockstep");
-    assert_eq!(payload["ok"], false);
-    let error = payload["error"].as_str().unwrap_or_default();
-    assert!(
-        error.contains("at least two distinct runtimes"),
-        "single-runtime --json must name the runtime floor: {payload}"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stderr.contains("Lockstep harness failed"),
-        "--json must not append a human Error line after the JSON report: {stderr}"
-    );
+    let over_limit = (0..33)
+        .map(|index| format!("worker-{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (runtimes, expected) in [
+        ("bun", "at least two distinct runtimes"),
+        ("franken_engine,franken-node", "at least two distinct runtimes"),
+        (over_limit.as_str(), "at most 32 distinct runtimes"),
+    ] {
+        let output = Command::new(franken_node_bin())
+            .args(["verify", "lockstep", "app.js", "--json", "--runtimes", runtimes])
+            .current_dir(dir.path())
+            .output()
+            .expect("spawn verify lockstep");
+        assert!(!output.status.success(), "unexpected success for {runtimes}");
+        let payload: Value = serde_json::from_slice(&output.stdout)
+            .expect("verify lockstep --json early failure must be JSON");
+        assert_eq!(
+            payload["schema_version"],
+            "franken-node/verify-lockstep-error-cli/v1"
+        );
+        assert_eq!(payload["command"], "verify.lockstep");
+        assert_eq!(payload["ok"], false);
+        assert!(
+            payload["error"].as_str().unwrap_or_default().contains(expected),
+            "unexpected diagnostic for {runtimes}: {payload}"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Lockstep harness failed"));
+    }
 }
 
 #[test]
