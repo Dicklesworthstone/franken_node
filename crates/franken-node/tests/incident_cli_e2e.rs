@@ -773,6 +773,123 @@ fn incident_replay_json_fails_closed_when_bundle_missing() {
 }
 
 #[test]
+fn incident_list_keeps_escalated_bundles_visible_under_severity_filters() {
+    use frankenengine_node::tools::replay_bundle::{
+        RawEvent, ReplayBundleSigningMaterial, generate_replay_bundle, sign_replay_bundle,
+        write_bundle_to_path_with_trusted_key,
+    };
+
+    let workspace = config_only_workspace();
+    let state_home = tempfile::tempdir().expect("isolated incident listing state");
+    configure_replay_bundle_signing_key(workspace.path());
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+    let cases = [
+        (
+            "INC-ESCALATED",
+            "critical",
+            vec![
+                json!({"severity": "low"}),
+                json!({"severity": "unknown"}),
+                json!({"risk": " HIGH "}),
+                json!({"risk_level": "Critical"}),
+                json!({"severity": "low", "action": "recovered"}),
+            ],
+        ),
+        (
+            "INC-ALIASES",
+            "critical",
+            vec![json!({"severity": "invalid", "risk": "low", "risk_level": "critical"})],
+        ),
+        ("INC-HIGH", "high", vec![json!({"severity": "high"})]),
+        (
+            "INC-MEDIUM",
+            "medium",
+            vec![json!({"severity": "unknown", "risk": "medium"})],
+        ),
+        (
+            "INC-LOW",
+            "low",
+            vec![json!({"severity": "low"}), json!({"risk_level": "unknown"})],
+        ),
+        (
+            "INC-UNKNOWN",
+            "unknown",
+            vec![json!({"severity": 99, "risk": "unrecognized"})],
+        ),
+    ];
+    for (id, _, payloads) in &cases {
+        let mut events: Vec<_> = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, payload)| {
+                RawEvent::new(
+                    format!("2026-02-20T10:00:00.{index:06}Z"),
+                    EventType::ExternalSignal,
+                    payload.clone(),
+                )
+            })
+            .collect();
+        events[0].state_snapshot = Some(json!({"epoch": 7}));
+        events[0].policy_version = Some("1.0.0".to_string());
+        let mut bundle = generate_replay_bundle(id, &events).expect("generate incident bundle");
+        sign_replay_bundle(
+            &mut bundle,
+            &ReplayBundleSigningMaterial {
+                signing_key: &key,
+                key_source: "test",
+                signing_identity: "incident-severity-regression",
+            },
+        )
+        .expect("sign incident bundle");
+        write_bundle_to_path_with_trusted_key(
+            &bundle,
+            &workspace.path().join(format!("{id}.fnbundle")),
+            &replay_bundle_trusted_key_id(),
+        )
+        .expect("retain verified bundle");
+    }
+    let invoke = |args: &[&str]| {
+        run_cli_in_workspace_with_state_home(workspace.path(), args, Some(state_home.path()))
+    };
+    let output = invoke(&["incident", "list", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let all: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(all["count"], cases.len());
+    for (id, severity, _) in &cases {
+        let entry = all["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["incident_id"] == *id)
+            .expect("signed bundle remains visible");
+        assert_eq!(entry["status"], "verified");
+        assert_eq!(entry["severity"], *severity, "{id}");
+    }
+    for severity in ["critical", "high", "medium", "low", "unknown"] {
+        let output = invoke(&["incident", "list", "--severity", severity, "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let filtered: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let actual: std::collections::BTreeSet<_> = filtered["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["incident_id"].as_str().unwrap())
+            .collect();
+        let expected: std::collections::BTreeSet<_> = cases
+            .iter()
+            .filter(|(_, candidate, _)| *candidate == severity)
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert_eq!(actual, expected, "{severity}");
+    }
+    let output = invoke(&["incident", "list", "--severity", "Critical"]);
+    assert!(output.status.success(), "{output:?}");
+    let human = String::from_utf8(output.stdout).unwrap();
+    assert!(human.contains("INC-ESCALATED") && human.contains("INC-ALIASES"));
+    assert!(!human.contains("INC-LOW"));
+}
+
+#[test]
 fn incident_list_json_fails_closed_for_unknown_severity() {
     let workspace = config_only_workspace();
     let output = run_cli_in_workspace(

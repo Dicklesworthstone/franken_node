@@ -5790,31 +5790,30 @@ fn collect_incident_bundle_paths(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn infer_incident_bundle_severity(bundle: &tools::replay_bundle::ReplayBundle) -> String {
-    for event in &bundle.timeline {
-        let candidate = event
-            .payload
-            .get("severity")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                event
-                    .payload
-                    .get("risk")
-                    .and_then(serde_json::Value::as_str)
-            })
-            .or_else(|| {
-                event
-                    .payload
-                    .get("risk_level")
-                    .and_then(serde_json::Value::as_str)
-            });
-
-        if let Some(label) = candidate
-            && let Some(normalized) = normalize_incident_severity_label(label)
-        {
-            return normalized.to_string();
-        }
-    }
-    "unknown".to_string()
+    // A bundle describes the entire incident. Early observations (or a later
+    // recovery) must not hide an escalation from severity-filtered listings.
+    // Examine every supported field: an unknown/malformed severity must not
+    // mask a recognized risk label in the same authenticated event either.
+    bundle
+        .timeline
+        .iter()
+        .flat_map(|event| {
+            ["severity", "risk", "risk_level"]
+                .into_iter()
+                .filter_map(move |field| {
+                    event.payload.get(field).and_then(serde_json::Value::as_str)
+                })
+        })
+        .filter_map(normalize_incident_severity_label)
+        .max_by_key(|label| match *label {
+            "critical" => 4,
+            "high" => 3,
+            "medium" => 2,
+            "low" => 1,
+            _ => 0,
+        })
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 /// Evidence packages a run captured into the incident store
