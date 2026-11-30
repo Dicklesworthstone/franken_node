@@ -2289,3 +2289,99 @@ fn one_unknown_or_escaped_router_call_cannot_partially_capture_requests() {
         assert_eq!(report["source_graph"]["edges"][0]["state"], "non_literal");
     }
 }
+
+#[test]
+fn logical_dependency_choices_match_node_and_replay_only_proved_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("logical choices");
+    put(
+        &project,
+        "app.cjs",
+        r#"
+const choice = process.argv[2] === 'primary' ? './primary.cjs' : '';
+const selected = choice || './fallback.cjs';
+console.log(require(selected).name);
+console.log(require.resolve((choice && './primary.cjs') || './fallback.cjs').split('/').pop());
+require('./primary.cjs' || './not-captured.cjs');
+import(selected ?? unreachable).then(namespace => console.log(namespace.default.name));
+"#,
+    );
+    put(&project, "primary.cjs", "module.exports = {name:'primary'};");
+    put(&project, "fallback.cjs", "module.exports = {name:'fallback'};");
+
+    for selection in ["primary", "fallback"] {
+        let reference = Command::new("node")
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
+            .arg(project.join("app.cjs"))
+            .arg(selection)
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{reference:?}");
+        assert_eq!(
+            reference.stdout,
+            format!("{selection}\n{selection}.cjs\n{selection}\n").as_bytes()
+        );
+    }
+
+    let capsule = temp.path().join("logical.fnsc");
+    let (code, captured) = export_capsule(&project, "app.cjs", &capsule, &[]);
+    assert_eq!(code, 0, "{captured}");
+    assert_eq!(paths(&captured), ["app.cjs", "fallback.cjs", "primary.cjs"]);
+    let edges = captured["source_graph"]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 7, "{captured}");
+    assert!(edges.iter().all(|edge| edge["state"] == "resolved"));
+    assert_eq!(edges.iter().filter(|edge| edge["kind"] == "require").count(), 3);
+    assert_eq!(edges.iter().filter(|edge| edge["kind"] == "require_resolve").count(), 2);
+    assert_eq!(edges.iter().filter(|edge| edge["kind"] == "dynamic_import").count(), 2);
+    assert!(edges.iter().all(|edge| {
+        matches!(edge["specifier"].as_str(), Some("./primary.cjs" | "./fallback.cjs"))
+    }));
+    assert_node_edges(&project, &captured);
+    assert_eq!(captured["execution_performed"], false);
+
+    std::fs::rename(&project, temp.path().join("original")).unwrap();
+    put(&project, "app.cjs", "throw Error('replacement source');");
+    put(&project, "fallback.cjs", "throw Error('replacement dependency');");
+    let (code, replayed) = replay_capsule(
+        &capsule,
+        captured["capsule_hash"].as_str().unwrap(),
+        &project,
+    );
+    assert_eq!(code, 0, "{replayed}");
+    assert_eq!(replayed["source_graph"], captured["source_graph"]);
+    assert_eq!(replayed["replay_verified"], true);
+    assert_eq!(replayed["execution_performed"], false);
+}
+
+#[test]
+fn logical_capture_refuses_unknown_results_and_preserves_skipped_load_obligations() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "primary.cjs", "module.exports=42;");
+    put(
+        root.path(),
+        "app.cjs",
+        "const choice = flag ? './primary.cjs' : ''; require(choice || unknown);",
+    );
+    let (code, report) = run(root.path(), "app.cjs", &[]);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(paths(&report), ["app.cjs"]);
+    assert_eq!(report["source_graph"]["edges"][0]["state"], "non_literal");
+
+    put(
+        root.path(),
+        "app.cjs",
+        "require('./primary.cjs' || require('./missing.cjs'));",
+    );
+    let (code, report) = run(root.path(), "app.cjs", &[]);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["source_graph"]["fully_resolved"], false);
+    let edges = report["source_graph"]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{report}");
+    assert!(edges.iter().any(|edge| {
+        edge["specifier"] == "./primary.cjs" && edge["state"] == "resolved"
+    }));
+    assert!(edges.iter().any(|edge| {
+        edge["specifier"] == "./missing.cjs" && edge["state"] == "unresolved"
+    }));
+}

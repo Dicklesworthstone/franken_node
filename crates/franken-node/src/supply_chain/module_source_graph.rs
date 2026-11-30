@@ -4409,9 +4409,11 @@ fn literal(node: Node<'_>, source: &str) -> Option<String> {
 }
 
 /// Enumerate only a bounded set of literal request results. Conditions are
-/// never evaluated, and an unproved binding, call, coercion or unknown branch
-/// invalidates the entire set. The ordinary AST walk still examines
-/// every condition for nested loads, loader mutations and dynamic code.
+/// never evaluated. Logical operators may select results using only the
+/// truthiness/nullishness of proved primitive strings; an unproved value that
+/// could contribute a result invalidates the entire set. The ordinary AST walk
+/// still examines all operands for nested loads, loader mutations and dynamic
+/// code, including an operand whose result is provably short-circuited.
 /// Keep `literal` narrower: loader/factory identity must remain an exact
 /// spelling, not a conditional expression with executable tests.
 fn request_literals(
@@ -4537,6 +4539,52 @@ fn finite_strings(
             )?;
             values.extend(alternative);
             (values.len() <= MAX_STRING_ALTERNATIVES).then_some(values)
+        }
+        "binary_expression"
+            if dirname_prefix.is_none()
+                && node.child_by_field_name("operator").is_some_and(|operator| {
+                    matches!(operator.kind(), "||" | "&&" | "??")
+                }) =>
+        {
+            // The relocatable dirname prefix is represented by an empty
+            // suffix, not an actual empty runtime string. Never use that
+            // representation for truthiness or nullishness decisions.
+            let operator = node.child_by_field_name("operator")?.kind();
+            let mut left = finite_strings(
+                node.child_by_field_name("left")?,
+                source,
+                bindings,
+                budget,
+                depth + 1,
+                None,
+            )?;
+            let evaluate_right = match operator {
+                "||" => left.iter().any(Vec::is_empty),
+                "&&" => left.iter().any(|value| !value.is_empty()),
+                // A proved string, including the empty string, is never nullish.
+                "??" => false,
+                _ => return None,
+            };
+            if !evaluate_right {
+                return Some(left);
+            }
+            // Retain exactly the left alternatives which short-circuit. Move
+            // the existing strings rather than charging/copying them again.
+            left.retain(|value| match operator {
+                "||" => !value.is_empty(),
+                "&&" => value.is_empty(),
+                _ => false,
+            });
+            let right = finite_strings(
+                node.child_by_field_name("right")?,
+                source,
+                bindings,
+                budget,
+                depth + 1,
+                None,
+            )?;
+            left.extend(right);
+            (left.len() <= MAX_STRING_ALTERNATIVES).then_some(left)
         }
         "binary_expression"
             if node
@@ -9167,7 +9215,7 @@ const fromPackage = require('string-' + 'fixture');
             "'./' + 1",
             "`./${1}.cjs`",
             "flag ? './one.cjs' : unknown",
-            "'./one.cjs' || './two.cjs'",
+            "unknown || './two.cjs'",
             "(touch(), './value.cjs')",
             "(name = './value.cjs')",
             "('./value.cjs').toString()",
@@ -9264,6 +9312,269 @@ const fromPackage = require('string-' + 'fixture');
                 SourceLanguage::TypeScript,
             ),
             vec![Some("./one.cjs".into()), Some("./two.cjs".into())]
+        );
+    }
+
+    #[test]
+    fn logical_request_strings_preserve_short_circuit_results() {
+        for (expression, expected) in [
+            ("'' || './fallback.cjs'", vec!["./fallback.cjs"]),
+            ("'./one.cjs' || './unused.cjs'", vec!["./one.cjs"]),
+            ("'' && './unused.cjs'", vec![""]),
+            ("'ready' && './one.cjs'", vec!["./one.cjs"]),
+            ("'' ?? './unused.cjs'", vec![""]),
+            ("'./one.cjs' ?? './unused.cjs'", vec!["./one.cjs"]),
+            (
+                "(flag ? '' : './one.cjs') || './fallback.cjs'",
+                vec!["./fallback.cjs", "./one.cjs"],
+            ),
+            (
+                "(flag ? '' : 'ready') && (other ? './one.cjs' : './two.cjs')",
+                vec!["", "./one.cjs", "./two.cjs"],
+            ),
+            (
+                "(flag ? '' : './one.cjs') ?? './unused.cjs'",
+                vec!["", "./one.cjs"],
+            ),
+            (
+                "((flag ? '' : 'ready') && './one.cjs') || './two.cjs'",
+                vec!["./one.cjs", "./two.cjs"],
+            ),
+            (
+                "`./${(flag ? 'one' : '') || 'two'}.cjs`",
+                vec!["./one.cjs", "./two.cjs"],
+            ),
+            ("'0' && './one.cjs'", vec!["./one.cjs"]),
+            (r#"'\uD800' && './one.cjs'"#, vec!["./one.cjs"]),
+            ("'./one.cjs' || unknown", vec!["./one.cjs"]),
+            ("'' && unknown", vec![""]),
+            ("'' ?? unknown", vec![""]),
+        ] {
+            assert_eq!(
+                scan_string_requests(expression, SourceLanguage::JavaScript),
+                expected.into_iter().map(|value| Some(value.to_owned())).collect::<Vec<_>>(),
+                "{expression}"
+            );
+        }
+        assert_eq!(
+            scan_string_requests(
+                "((flag ? './one.cjs' as const : '') || ('./two.cjs' satisfies string))!",
+                SourceLanguage::TypeScript,
+            ),
+            vec![Some("./one.cjs".to_owned()), Some("./two.cjs".to_owned())]
+        );
+    }
+
+    #[test]
+    fn logical_request_strings_use_proved_bindings_and_private_parameters() {
+        for (source, expected) in [
+            (
+                "const option=flag?'./one.cjs':''; const target=option||'./two.cjs'; const load=require; load(target); load.resolve(target); import(target); import.meta.resolve(target);",
+                vec!["./one.cjs", "./two.cjs", "./one.cjs", "./two.cjs", "./one.cjs", "./two.cjs", "./one.cjs", "./two.cjs"],
+            ),
+            (
+                "function load(name){'use strict'; const target=name||'./two.cjs'; return require(target);} load('./one.cjs'); load('');",
+                vec!["./one.cjs", "./two.cjs"],
+            ),
+            (
+                "const option=flag?'ready':''; const target=(option&&'./one.cjs')||'./two.cjs'; require(target);",
+                vec!["./one.cjs", "./two.cjs"],
+            ),
+        ] {
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                expected.into_iter().map(|value| Some(value.to_owned())).collect::<Vec<_>>(),
+                "{source}"
+            );
+        }
+        for source in [
+            "let target='./one.cjs'; require(target||'./two.cjs');",
+            "const target='./one.cjs'; target=other; require(target||'./two.cjs');",
+            "const target='./one.cjs'; function load(target){return require(target||'./two.cjs');}",
+            "require(target||'./two.cjs'); const target='./one.cjs';",
+            "{const target='./one.cjs';} require(target||'./two.cjs');",
+        ] {
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                vec![None],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn logical_request_strings_refuse_unknown_result_branches_and_coercion() {
+        for expression in [
+            "unknown || './one.cjs'",
+            "unknown && './one.cjs'",
+            "unknown ?? './one.cjs'",
+            "'' || unknown",
+            "'ready' && unknown",
+            "(flag ? './one.cjs' : '') || unknown",
+            "(flag ? '' : 'ready') && unknown",
+            "false || './one.cjs'",
+            "0 && './one.cjs'",
+            "null ?? './one.cjs'",
+            "({toString(){return './one.cjs';}}) || './two.cjs'",
+            "'' || (touch(), './one.cjs')",
+            "'ready' && (target='./one.cjs')",
+            "'' || './one.cjs'.toString()",
+            "'' || '\\uD800'",
+        ] {
+            assert_eq!(
+                scan_string_requests(expression, SourceLanguage::JavaScript),
+                vec![None],
+                "{expression}"
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "app.cjs", "require((flag ? './one.cjs' : '') || unknown);");
+        put(root.path(), "one.cjs", "module.exports=1;");
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(!graph.report().fully_resolved);
+        assert_eq!(paths(&graph), ["app.cjs"]);
+        assert_eq!(graph.report().edges.len(), 1);
+        assert_eq!(graph.report().edges[0].state, EdgeState::NonLiteral);
+        let pin = graph.report().input_hash.clone();
+        assert_eq!(
+            registry::PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
+            "ERR_MODULE_REGISTRY_INCOMPLETE"
+        );
+    }
+
+    #[test]
+    fn logical_requests_keep_short_circuited_loads_and_unsafe_code_visible() {
+        for (expression, expected) in [
+            ("'./one.cjs' || require('./nested.cjs')", "./one.cjs"),
+            ("'' && require('./nested.cjs')", ""),
+            ("'' ?? require('./nested.cjs')", ""),
+        ] {
+            assert_eq!(
+                scan_string_requests(expression, SourceLanguage::JavaScript),
+                vec![Some(expected.to_owned()), Some("./nested.cjs".to_owned())],
+                "{expression}"
+            );
+        }
+        let (loads, _, _) = scan(
+            &mut Parser::new(),
+            b"require('./one.cjs' || import(unknown));",
+            SourceLanguage::JavaScript,
+            &mut Budget::default(),
+        ).unwrap();
+        assert!(loads.iter().any(|load| {
+            load.kind == LoadKind::DynamicImport && load.specifier.is_none()
+        }));
+        for source in [
+            "require('./one.cjs' || eval('target'));",
+            "require('' && Function('return target'));",
+            "require('./one.cjs' ?? (require=replacement));",
+        ] {
+            let (_, notices, _) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            ).unwrap();
+            assert!(!notices.is_empty(), "short circuit concealed unsafe code: {source}");
+        }
+    }
+
+    #[test]
+    fn logical_strings_do_not_prove_loader_identity_or_dirname_truthiness() {
+        let mut parser = Parser::new();
+        parser.set_language(&tree_sitter_javascript::LANGUAGE.into()).unwrap();
+        for operator in ["||", "&&", "??"] {
+            let source = format!("'./one.cjs' {operator} './two.cjs';");
+            let tree = parser.parse(source.as_bytes(), None).unwrap();
+            let expression = tree.root_node().named_child(0).unwrap().named_child(0).unwrap();
+            assert!(literal(expression, &source).is_none(), "{source}");
+
+            for source in [
+                format!("__dirname {operator} '/fallback';"),
+                format!("__dirname + ('' {operator} '/fallback');"),
+            ] {
+                let tree = parser.parse(source.as_bytes(), None).unwrap();
+                let expression = tree.root_node().named_child(0).unwrap().named_child(0).unwrap();
+                let prefix = expression.child_by_field_name("left").unwrap();
+                assert_eq!(prefix.utf8_text(source.as_bytes()).unwrap(), "__dirname");
+                assert!(finite_strings(
+                    expression,
+                    &source,
+                    &ConstStringBindings::default(),
+                    &mut FiniteStringBudget::default(),
+                    0,
+                    Some(prefix.id()),
+                ).is_none(), "{source}");
+            }
+        }
+        for source in [
+            "require((__dirname||'')+'/value.cjs');",
+            "require(`${__dirname||''}/value.cjs`);",
+            "require(__dirname+'/' + (''||'value.cjs'));",
+        ] {
+            assert_eq!(scan_source_requests(source, SourceLanguage::JavaScript), vec![None], "{source}");
+        }
+        // A separate suffix expression is a genuine string and can be proved
+        // without assigning truthiness to the relocatable dirname marker.
+        let (loads, notices, analyzed) = scan(
+            &mut Parser::new(),
+            b"require(__dirname + ('' || '/value.cjs'));",
+            SourceLanguage::JavaScript,
+            &mut Budget::default(),
+        ).unwrap();
+        assert!(analyzed && notices.is_empty());
+        assert_eq!(loads.len(), 1);
+        assert!(loads[0].dirname_request);
+        assert_eq!(loads[0].specifier.as_deref(), Some("./value.cjs"));
+    }
+
+    #[test]
+    fn logical_request_unions_obey_route_and_expression_budgets() {
+        fn choices(values: &[String]) -> String {
+            if values.len() == 1 {
+                return format!("'{}'", values[0]);
+            }
+            let middle = values.len() / 2;
+            format!("(flag ? {} : {})", choices(&values[..middle]), choices(&values[middle..]))
+        }
+        let paths = (0..MAX_STRING_ALTERNATIVES)
+            .map(|index| format!("./variant-{index:02}.cjs"))
+            .collect::<Vec<_>>();
+        let split = paths.len() / 2;
+        let mut left = paths[..split].to_vec();
+        left.push(String::new());
+        let expression = format!("{} || {}", choices(&left), choices(&paths[split..]));
+        assert_eq!(
+            scan_string_requests(&expression, SourceLanguage::JavaScript),
+            paths.iter().cloned().map(Some).collect::<Vec<_>>()
+        );
+        let mut right = paths[split..].to_vec();
+        right.push("./overflow.cjs".into());
+        assert_eq!(
+            scan_string_requests(&format!("{} || {}", choices(&left), choices(&right)), SourceLanguage::JavaScript),
+            vec![None]
+        );
+        let mut work_overflow = "''".to_owned();
+        for _ in 0..12 {
+            work_overflow = format!("({work_overflow}+{work_overflow})");
+        }
+        for expression in [
+            format!("(flag ? './one.cjs' : '') || '{}'", "x".repeat(super::super::MAX_PATH + 1)),
+            format!("'ready' && {}'x'{}", "(".repeat(MAX_STRING_EXPRESSION_DEPTH + 1), ")".repeat(MAX_STRING_EXPRESSION_DEPTH + 1)),
+            format!("({work_overflow}) || './fallback.cjs'"),
+            format!("'' || '{}'", "\\\n".repeat(MAX_STRING_EXPRESSION_BYTES / 2 + 1)),
+        ] {
+            assert_eq!(scan_string_requests(&expression, SourceLanguage::JavaScript), vec![None]);
+        }
+        let mut budget = Budget { sites: MAX_SITES - 1, ..Budget::default() };
+        assert_eq!(
+            scan(
+                &mut Parser::new(),
+                b"require((flag ? './one.cjs' : '') || './two.cjs');",
+                SourceLanguage::JavaScript,
+                &mut budget,
+            ).unwrap_err().code,
+            "ERR_MODULE_GRAPH_LIMIT"
         );
     }
 

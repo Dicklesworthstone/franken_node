@@ -555,6 +555,20 @@ destructuring, escaped identifiers and forward references prevent inference.
 The additional proof walk and retained alternatives consume bounded syntax,
 copy and graph budgets. Ordinary literal requests keep their existing path.
 
+Logical request choices can use `||`, `&&` and `??` when their contributing
+values are proved primitive strings. For example,
+`const selected = flag ? './primary.cjs' : ''; require(selected || './fallback.cjs')`
+captures both files. Empty strings are false, nonempty strings are true, and
+all proved strings are non-nullish; `'' ?? './fallback.cjs'` therefore remains
+an empty request and does not select the fallback. Numeric, boolean, object,
+null and undefined operands are not inferred by this string-only proof.
+A potentially selected unknown operand makes the entire request opaque.
+A provably skipped operand does not contribute a request result, but the full
+syntax walk still checks it for nested loads, loader mutation and dynamic code.
+Loader/factory identity keeps its exact-string proof, and a relocatable dirname
+placeholder is never used to infer truthiness. Execution still needs the exact
+captured route and its ordinary policy authorization.
+
 Strict private module-local dependency helpers can forward finite request strings:
 
 ```js
