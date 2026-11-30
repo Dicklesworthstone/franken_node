@@ -27,13 +27,19 @@ use frankenengine_node::control_plane::fleet_transport::{
     fleet_native_session_holds, validate_guarded_fleet_policy_publication, validate_node_status,
 };
 use frankenengine_node::control_plane::fleet_transport_durable::{
-    DurableFleetTransport, FleetEpochBarrierExecution, count_active_quarantine_actions,
+    DurableFleetTransport, FleetMutationExecution, count_active_quarantine_actions,
 };
 use fsqlite::compat::TransactionExt;
 use fsqlite::{Connection, SqliteValue};
 
 const FLEET_DB_FILE: &str = "fleet-state.db";
 const FLEET_ACTION_LOG_FILE: &str = "actions.jsonl";
+
+fn mutation_execution<Clock: Fn() -> DateTime<Utc>>(
+    clock: Clock,
+) -> FleetMutationExecution<Clock, fn() -> Result<(), FleetTransportError>> {
+    FleetMutationExecution::new(30_000, clock, || Ok(())).unwrap()
+}
 
 fn sample_action(action_id: &str, incident_id: &str) -> FleetActionRecord {
     FleetActionRecord {
@@ -627,11 +633,11 @@ fn guarded_policy_refuses_observations_that_expire_before_commit() {
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || {
+                mutation_execution(|| {
                     let call = clock_calls.get();
                     clock_calls.set(call + 1);
                     if call == 0 { now } else { commit_at }
-                },
+                }),
                 |_| Ok(()),
             );
             let error =
@@ -656,7 +662,7 @@ fn guarded_policy_refuses_observations_that_expire_before_commit() {
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || {
+                mutation_execution(|| {
                     let call = clock_calls.get();
                     clock_calls.set(call + 1);
                     if call == 0 {
@@ -664,7 +670,7 @@ fn guarded_policy_refuses_observations_that_expire_before_commit() {
                     } else {
                         expires_at - chrono::TimeDelta::nanoseconds(1)
                     }
-                },
+                }),
                 |_| Ok(()),
             )
             .expect("the same immutable action remains usable before observation expiry");
@@ -724,7 +730,7 @@ fn epoch_barrier_rolls_back_when_signed_observations_expire_before_commit() {
             None,
             &roots,
             params,
-            FleetEpochBarrierExecution::new(
+            FleetMutationExecution::new(
                 30_000,
                 || {
                     let call = clock_calls.get();
@@ -759,7 +765,7 @@ fn epoch_barrier_rolls_back_when_signed_observations_expire_before_commit() {
             None,
             &roots,
             params,
-            FleetEpochBarrierExecution::new(
+            FleetMutationExecution::new(
                 30_000,
                 || {
                     let call = clock_calls.get();
@@ -822,7 +828,7 @@ fn epoch_barrier_cancellation_rolls_back_projection_and_prepared_commit() {
     for cancel_after_projection in [true, false] {
         let cancelled = std::cell::Cell::new(false);
         let clock_calls = std::cell::Cell::new(0);
-        let execution = FleetEpochBarrierExecution::new(
+        let execution = FleetMutationExecution::new(
             30_000,
             || {
                 let call = clock_calls.get();
@@ -872,7 +878,7 @@ fn epoch_barrier_cancellation_rolls_back_projection_and_prepared_commit() {
             None,
             &roots,
             params,
-            FleetEpochBarrierExecution::new(30_000, || now, || Ok(())).unwrap(),
+            FleetMutationExecution::new(30_000, || now, || Ok(())).unwrap(),
             |_| Ok(()),
         )
         .expect("a fresh uncancelled attempt can admit the unchanged held population");
@@ -911,7 +917,7 @@ fn epoch_barrier_monotonic_deadline_rejects_a_prepared_commit_with_fresh_wall_ti
     let mut transport = seed_guarded_policy_transport(temp.path(), &state);
     let clock_calls = std::cell::Cell::new(0);
     let deadline = std::cell::Cell::new(Instant::now());
-    let execution = FleetEpochBarrierExecution::new(
+    let execution = FleetMutationExecution::new(
         2_000,
         || {
             let call = clock_calls.get();
@@ -966,7 +972,7 @@ fn guarded_policy_durable_retry_preserves_original_admission_after_resume_and_re
             &request,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             Duration::from_secs(20),
-            || now,
+            mutation_execution(|| now),
             |_| Ok(()),
         )
         .unwrap();
@@ -998,7 +1004,7 @@ fn guarded_policy_durable_retry_preserves_original_admission_after_resume_and_re
             &retry,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             Duration::from_secs(1),
-            || panic!("a retry must not manufacture a new observation"),
+            mutation_execution(|| panic!("a retry must not manufacture a new observation")),
             |_| panic!("a retry must use its original persisted evidence"),
         )
         .unwrap();
@@ -1038,7 +1044,7 @@ fn guarded_policy_durable_refusals_leave_actions_and_receipts_unchanged() {
         &request,
         FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
         Duration::from_secs(30),
-        || now,
+        mutation_execution(|| now),
         |nodes| {
             let mut unseen = sample_node("enrolled-but-unseen");
             unseen.last_seen = DateTime::<Utc>::UNIX_EPOCH;
@@ -1071,7 +1077,7 @@ fn guarded_policy_durable_refusals_leave_actions_and_receipts_unchanged() {
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .is_err()
@@ -1091,7 +1097,7 @@ fn guarded_policy_durable_refusals_leave_actions_and_receipts_unchanged() {
             &existing,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             Duration::from_secs(30),
-            || now,
+            mutation_execution(|| now),
             |_| Ok(()),
         ),
         Err(FleetTransportError::ActionConflict { .. })
@@ -1132,7 +1138,7 @@ fn guarded_policy_serializes_concurrent_node_and_action_mutations() {
                 &request_for_guard,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                Utc::now,
+                mutation_execution(Utc::now),
                 |_| {
                     if first.replace(false) {
                         snapshot_tx.send(()).unwrap();
@@ -4411,7 +4417,7 @@ fn publish_and_acknowledge_guarded_policy(
             &publication,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             Duration::from_secs(30),
-            || now,
+            mutation_execution(|| now),
             |_| Ok(()),
         )
         .unwrap();
@@ -4421,6 +4427,454 @@ fn publish_and_acknowledge_guarded_policy(
         transport.upsert_node_status(node).unwrap();
     }
     publication
+}
+
+#[test]
+fn guarded_mutation_budget_refusal_preserves_holds_and_allows_a_fresh_retry() {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    for resuming in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut state, now) = maintenance_state();
+        let mut transport = seed_guarded_policy_transport(temp.path(), &state);
+        let publication = if resuming {
+            publish_and_acknowledge_guarded_policy(&mut transport, &mut state, now)
+        } else {
+            guarded_policy_request(&state, "guarded-policy")
+        };
+        let resume = guarded_resume_request(&state, &publication, now);
+        let original_nodes = transport.list_node_statuses().unwrap();
+        let original_holds = fleet_native_session_holds(&state.actions, "zone-a").unwrap();
+        for fault in ["expired", "cancelled", "projection", "commit"] {
+            let cancelled = Cell::new(fault == "cancelled");
+            let projected = Cell::new(false);
+            let clock_reads = Cell::new(0);
+            let execution = FleetMutationExecution::new(
+                30_000,
+                || {
+                    let call = clock_reads.get();
+                    clock_reads.set(call + 1);
+                    if fault == "commit" && call == 1 {
+                        // Both immutable action and admission receipt are now
+                        // inserted in the transaction, but not committed.
+                        cancelled.set(true);
+                    }
+                    now
+                },
+                || {
+                    if cancelled.get() {
+                        Err(FleetTransportError::stale_state("test cancellation"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap();
+            let execution = if fault == "expired" {
+                execution.with_deadline(Instant::now())
+            } else {
+                execution
+            };
+            let project = |_: &mut Vec<NodeStatus>| {
+                projected.set(true);
+                if fault == "projection" {
+                    cancelled.set(true);
+                }
+                Ok(())
+            };
+            let result = if resuming {
+                transport
+                    .resume_native_sessions_with_maintenance_guard_projected(
+                        &resume,
+                        FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                        Duration::from_secs(30),
+                        execution,
+                        project,
+                    )
+                    .map(|_| ())
+            } else {
+                transport
+                    .publish_policy_with_maintenance_guard_projected(
+                        &publication,
+                        FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                        Duration::from_secs(30),
+                        execution,
+                        project,
+                    )
+                    .map(|_| ())
+            };
+            let error = result.expect_err("an exhausted mutation budget cannot admit an action");
+            assert!(
+                matches!(error, FleetTransportError::StaleState { .. }),
+                "{error}"
+            );
+            assert_eq!(projected.get(), matches!(fault, "projection" | "commit"));
+            assert_eq!(clock_reads.get(), if fault == "commit" { 2 } else { 0 });
+            let actions = transport.list_actions().unwrap();
+            assert_eq!(actions, state.actions);
+            assert_eq!(
+                fleet_native_session_holds(&actions, "zone-a").unwrap(),
+                original_holds
+            );
+            assert_eq!(transport.list_node_statuses().unwrap(), original_nodes);
+            let connection =
+                Connection::open(temp.path().join(FLEET_DB_FILE).to_string_lossy().as_ref())
+                    .unwrap();
+            let policies = connection
+                .query("SELECT COUNT(*) FROM fleet_guarded_policy_publications;")
+                .unwrap();
+            let resumes = connection
+                .query("SELECT COUNT(*) FROM fleet_guarded_native_resumes;")
+                .unwrap();
+            assert_eq!(
+                policies[0].values(),
+                &[SqliteValue::Integer(i64::from(resuming))]
+            );
+            assert_eq!(resumes[0].values(), &[SqliteValue::Integer(0)]);
+        }
+        if resuming {
+            let receipt = transport
+                .resume_native_sessions_with_maintenance_guard_projected(
+                    &resume,
+                    FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                    Duration::from_secs(30),
+                    mutation_execution(|| now),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert!(!receipt.already_resumed);
+        } else {
+            let receipt = transport
+                .publish_policy_with_maintenance_guard_projected(
+                    &publication,
+                    FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                    Duration::from_secs(30),
+                    mutation_execution(|| now),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert!(!receipt.already_published);
+        }
+        drop(transport);
+        let reopened = DurableFleetTransport::new(temp.path()).unwrap();
+        let actions = reopened.list_actions().unwrap();
+        assert_eq!(actions.len(), state.actions.len() + 1);
+        assert_eq!(
+            fleet_native_session_holds(&actions, "zone-a").unwrap(),
+            if resuming {
+                BTreeSet::from(["hold-b".to_owned()])
+            } else {
+                original_holds
+            },
+        );
+    }
+}
+
+#[test]
+fn guarded_mutation_monotonic_deadline_rolls_back_prepared_rows_with_fresh_wall_time() {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    for resuming in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut state, now) = maintenance_state();
+        let mut transport = seed_guarded_policy_transport(temp.path(), &state);
+        let publication = if resuming {
+            publish_and_acknowledge_guarded_policy(&mut transport, &mut state, now)
+        } else {
+            guarded_policy_request(&state, "guarded-policy")
+        };
+        let resume = guarded_resume_request(&state, &publication, now);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // Exercise the enclosing rollout's shorter operation deadline for
+        // resume, as well as an execution's own bound for policy publication.
+        if resuming {
+            transport.set_operation_deadline(Some(deadline)).unwrap();
+        }
+        let clock_reads = Cell::new(0);
+        let execution = FleetMutationExecution::new(
+            30_000,
+            || {
+                let call = clock_reads.get();
+                clock_reads.set(call + 1);
+                if call == 1 {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                now
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let execution = if resuming {
+            execution
+        } else {
+            execution.with_deadline(deadline)
+        };
+        let result = if resuming {
+            transport
+                .resume_native_sessions_with_maintenance_guard_projected(
+                    &resume,
+                    FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                    Duration::from_secs(30),
+                    execution,
+                    |_| Ok(()),
+                )
+                .map(|_| ())
+        } else {
+            transport
+                .publish_policy_with_maintenance_guard_projected(
+                    &publication,
+                    FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                    Duration::from_secs(30),
+                    execution,
+                    |_| Ok(()),
+                )
+                .map(|_| ())
+        };
+        let error = result.expect_err("fresh wall time cannot renew the elapsed execution budget");
+        assert!(
+            error.to_string().contains("deadline elapsed before commit"),
+            "{error}"
+        );
+        assert_eq!(
+            clock_reads.get(),
+            2,
+            "exercise a fully prepared transaction"
+        );
+        transport.set_operation_deadline(None).unwrap();
+        assert_eq!(transport.list_actions().unwrap(), state.actions);
+        assert_eq!(
+            fleet_native_session_holds(&transport.list_actions().unwrap(), "zone-a").unwrap(),
+            BTreeSet::from(["hold-a".to_owned(), "hold-b".to_owned()]),
+        );
+        if resuming {
+            assert!(
+                !transport
+                    .resume_native_sessions_with_maintenance_guard_projected(
+                        &resume,
+                        FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                        Duration::from_secs(30),
+                        mutation_execution(|| now),
+                        |_| Ok(()),
+                    )
+                    .unwrap()
+                    .already_resumed
+            );
+        } else {
+            assert!(
+                !transport
+                    .publish_policy_with_maintenance_guard_projected(
+                        &publication,
+                        FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
+                        Duration::from_secs(30),
+                        mutation_execution(|| now),
+                        |_| Ok(()),
+                    )
+                    .unwrap()
+                    .already_published
+            );
+        }
+    }
+}
+
+#[cfg(feature = "fleet-control-plane-server")]
+#[test]
+fn http_guarded_mutations_retain_request_cancellation_until_the_prepared_commit() {
+    use frankenengine_node::control_plane::fleet_http_server::{
+        FLEET_NODE_CREDENTIALS_SCHEMA, FleetControlPlaneService, FleetHttpRequest,
+        FleetNodeCredentials,
+    };
+    use frankenengine_node::control_plane::fleet_transport_http::{
+        FLEET_HTTP_ACTIONS_PATH, FLEET_HTTP_GUARDED_POLICY_PATH, FLEET_HTTP_GUARDED_RESUME_PATH,
+        FLEET_HTTP_NODES_PATH, FleetHttpActionList,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    static CANCEL_CONTEXT: Mutex<Option<asupersync::Cx>> = Mutex::new(None);
+    static CLOCK_READS: AtomicUsize = AtomicUsize::new(0);
+    fn cancel_at_commit_clock() -> DateTime<Utc> {
+        // The first two reads project enrolled observations and authenticate
+        // admission. Read three is after the action and receipt are prepared.
+        if CLOCK_READS.fetch_add(1, Ordering::SeqCst) == 2
+            && let Some(cx) = CANCEL_CONTEXT.lock().unwrap().as_ref()
+        {
+            cx.set_cancel_requested(true);
+        }
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    for resuming in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut state, now) = maintenance_state();
+        let mut transport = seed_guarded_policy_transport(temp.path(), &state);
+        let publication = if resuming {
+            publish_and_acknowledge_guarded_policy(&mut transport, &mut state, now)
+        } else {
+            guarded_policy_request(&state, "guarded-policy")
+        };
+        let resume = guarded_resume_request(&state, &publication, now);
+        drop(transport);
+        let operator = "guarded-operator-0123456789abcdef0123456789abcdef";
+        let auth = format!("Bearer {operator}");
+        let enrolled: Vec<_> = state
+            .nodes
+            .iter()
+            .filter(|node| node.zone_id == "zone-a")
+            .map(|node| {
+                let token = format!(
+                    "{}-independent-token-0123456789abcdef0123456789abcdef",
+                    node.node_id
+                );
+                serde_json::json!({
+                    "zone_id": node.zone_id, "node_id": node.node_id,
+                    "token_sha256": hex::encode(Sha256::digest(token.as_bytes())),
+                })
+            })
+            .collect();
+        let credentials = FleetNodeCredentials::from_json(
+            &serde_json::to_vec(&serde_json::json!({
+                "schema_version": FLEET_NODE_CREDENTIALS_SCHEMA,
+                "nodes": enrolled,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let service = FleetControlPlaneService::open(temp.path().to_path_buf(), operator)
+            .unwrap()
+            .with_clock(cancel_at_commit_clock)
+            .with_node_credentials(credentials)
+            .unwrap();
+        for node in state.nodes.iter().filter(|node| node.zone_id == "zone-a") {
+            let token = format!(
+                "Bearer {}-independent-token-0123456789abcdef0123456789abcdef",
+                node.node_id
+            );
+            let response = service.handle(FleetHttpRequest {
+                method: "POST",
+                path: FLEET_HTTP_NODES_PATH,
+                authorization: Some(&token),
+                body: &serde_json::to_vec(node).unwrap(),
+            });
+            assert_eq!(
+                response.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
+        }
+        let (path, body) = if resuming {
+            (
+                FLEET_HTTP_GUARDED_RESUME_PATH,
+                serde_json::to_vec(&resume).unwrap(),
+            )
+        } else {
+            (
+                FLEET_HTTP_GUARDED_POLICY_PATH,
+                serde_json::to_vec(&publication).unwrap(),
+            )
+        };
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let response = runtime.block_on(async {
+            let cx = asupersync::Cx::current().unwrap();
+            *CANCEL_CONTEXT.lock().unwrap() = Some(cx.clone());
+            CLOCK_READS.store(0, Ordering::SeqCst);
+            service
+                .handle_async(
+                    &cx,
+                    None,
+                    FleetHttpRequest {
+                        method: "POST",
+                        path,
+                        authorization: Some(&auth),
+                        body: &body,
+                    },
+                )
+                .await
+        });
+        *CANCEL_CONTEXT.lock().unwrap() = None;
+        // Depending on waiter scheduling, it observes the durable refusal or
+        // conservatively reports an in-flight operation's unknown outcome.
+        assert!(
+            matches!(response.status, 409 | 504),
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        if response.status == 409 {
+            assert!(String::from_utf8_lossy(&response.body).contains("cancelled before commit"));
+        } else {
+            assert!(String::from_utf8_lossy(&response.body).contains("OUTCOME_UNKNOWN"));
+        }
+        // This read queues behind the cancelled transaction, proving the
+        // worker has finished before inspecting durable state or retrying.
+        let listed = service.handle(FleetHttpRequest {
+            method: "GET",
+            path: FLEET_HTTP_ACTIONS_PATH,
+            authorization: Some(&auth),
+            body: b"",
+        });
+        assert_eq!(listed.status, 200);
+        let listed: FleetHttpActionList = serde_json::from_slice(&listed.body).unwrap();
+        assert_eq!(CLOCK_READS.load(Ordering::SeqCst), 3);
+        assert_eq!(listed.actions, state.actions);
+        assert_eq!(
+            fleet_native_session_holds(&listed.actions, "zone-a").unwrap(),
+            BTreeSet::from(["hold-a".to_owned(), "hold-b".to_owned()]),
+        );
+        let connection =
+            Connection::open(temp.path().join(FLEET_DB_FILE).to_string_lossy().as_ref()).unwrap();
+        let policies = connection
+            .query("SELECT COUNT(*) FROM fleet_guarded_policy_publications;")
+            .unwrap();
+        let resumes = connection
+            .query("SELECT COUNT(*) FROM fleet_guarded_native_resumes;")
+            .unwrap();
+        assert_eq!(
+            policies[0].values(),
+            &[SqliteValue::Integer(i64::from(resuming))]
+        );
+        assert_eq!(resumes[0].values(), &[SqliteValue::Integer(0)]);
+        let retry = service.handle(FleetHttpRequest {
+            method: "POST",
+            path,
+            authorization: Some(&auth),
+            body: &body,
+        });
+        assert_eq!(
+            retry.status,
+            201,
+            "{}",
+            String::from_utf8_lossy(&retry.body)
+        );
+        let committed: serde_json::Value = serde_json::from_slice(&retry.body).unwrap();
+        assert_eq!(
+            committed[if resuming {
+                "already_resumed"
+            } else {
+                "already_published"
+            }],
+            false
+        );
+        let transport = DurableFleetTransport::new(temp.path()).unwrap();
+        assert_eq!(
+            transport.list_actions().unwrap().len(),
+            state.actions.len() + 1
+        );
+        assert_eq!(
+            fleet_native_session_holds(&transport.list_actions().unwrap(), "zone-a").unwrap(),
+            if resuming {
+                BTreeSet::from(["hold-b".to_owned()])
+            } else {
+                BTreeSet::from(["hold-a".to_owned(), "hold-b".to_owned()])
+            },
+        );
+    }
 }
 
 #[test]
@@ -4435,7 +4889,7 @@ fn guarded_resume_releases_only_its_owner_and_recovers_original_receipt_after_re
             &request,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             Duration::from_secs(30),
-            || now,
+            mutation_execution(|| now),
             |_| Ok(()),
         )
         .unwrap();
@@ -4461,7 +4915,9 @@ fn guarded_resume_releases_only_its_owner_and_recovers_original_receipt_after_re
             &retry,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             Duration::from_secs(1),
-            || panic!("committed retry must not resample expired authorization"),
+            mutation_execution(|| {
+                panic!("committed retry must not resample expired authorization")
+            }),
             |_| panic!("committed retry must not require an active hold again"),
         )
         .unwrap();
@@ -4485,7 +4941,7 @@ fn guarded_resume_refuses_unacknowledged_policy_and_concurrent_publication() {
             &publication,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             Duration::from_secs(30),
-            || now,
+            mutation_execution(|| now),
             |_| Ok(()),
         )
         .unwrap();
@@ -4506,7 +4962,7 @@ fn guarded_resume_refuses_unacknowledged_policy_and_concurrent_publication() {
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .is_err()
@@ -4535,7 +4991,7 @@ fn guarded_resume_refuses_unacknowledged_policy_and_concurrent_publication() {
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .is_err()
@@ -4553,7 +5009,7 @@ fn guarded_resume_refuses_unacknowledged_policy_and_concurrent_publication() {
                 &refreshed,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .is_err()
@@ -4584,7 +5040,7 @@ fn guarded_resume_keeps_original_and_new_participants_and_expires_before_commit(
                 &dropped,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .is_err()
@@ -4598,7 +5054,7 @@ fn guarded_resume_keeps_original_and_new_participants_and_expires_before_commit(
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .is_err()
@@ -4620,11 +5076,11 @@ fn guarded_resume_keeps_original_and_new_participants_and_expires_before_commit(
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || {
+                mutation_execution(|| {
                     let call = calls.get();
                     calls.set(call + 1);
                     if call == 0 { now } else { request.expires_at }
-                },
+                }),
                 |_| Ok(()),
             )
             .is_err()
@@ -4637,7 +5093,7 @@ fn guarded_resume_keeps_original_and_new_participants_and_expires_before_commit(
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .is_ok()
@@ -4672,11 +5128,11 @@ fn guarded_resume_refuses_expired_observations_before_request_expiry() {
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || {
+                mutation_execution(|| {
                     let call = clock_calls.get();
                     clock_calls.set(call + 1);
                     if call == 0 { now } else { commit_at }
-                },
+                }),
                 |_| Ok(()),
             );
             let error = result.expect_err("request validity cannot renew its drain observations");
@@ -4704,7 +5160,7 @@ fn guarded_resume_refuses_expired_observations_before_request_expiry() {
                 &request,
                 FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                 Duration::from_secs(30),
-                || {
+                mutation_execution(|| {
                     let call = clock_calls.get();
                     clock_calls.set(call + 1);
                     if call == 0 {
@@ -4712,7 +5168,7 @@ fn guarded_resume_refuses_expired_observations_before_request_expiry() {
                     } else {
                         expires_at - chrono::TimeDelta::nanoseconds(1)
                     }
-                },
+                }),
                 |_| Ok(()),
             )
             .expect("a still-fresh acknowledged policy permits its explicit owner release");
@@ -4754,7 +5210,7 @@ fn guarded_resume_requires_guarded_publication_and_refuses_unguarded_same_id_rel
                     &request,
                     FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
                     Duration::from_secs(30),
-                    || now,
+                    mutation_execution(|| now),
                     |_| Ok(()),
                 )
                 .is_err()
@@ -5128,7 +5584,7 @@ mod certified_maintenance_boundaries {
                     operation_request_sha256: None,
                     expected_action_log: Some(&checkpoint),
                 },
-                FleetEpochBarrierExecution::new(30_000, || now, || Ok(())).unwrap(),
+                FleetMutationExecution::new(30_000, || now, || Ok(())).unwrap(),
                 |_| Ok(()),
             )
             .unwrap()
@@ -5185,7 +5641,7 @@ mod certified_maintenance_boundaries {
                 &publication,
                 &authority,
                 Duration::from_secs(30),
-                || publishing_at,
+                mutation_execution(|| publishing_at),
                 |_| Ok(()),
             )
             .unwrap();
@@ -5201,7 +5657,7 @@ mod certified_maintenance_boundaries {
                     &downgraded,
                     FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
                     Duration::from_secs(30),
-                    || publishing_at,
+                    mutation_execution(|| publishing_at),
                     |_| Ok(()),
                 )
                 .is_err()
@@ -5225,7 +5681,7 @@ mod certified_maintenance_boundaries {
                     &resume,
                     &authority,
                     Duration::from_secs(30),
-                    || resuming_at,
+                    mutation_execution(|| resuming_at),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -5240,7 +5696,7 @@ mod certified_maintenance_boundaries {
                 &resume,
                 &authority,
                 Duration::from_secs(30),
-                || resuming_at,
+                mutation_execution(|| resuming_at),
                 |_| Ok(()),
             )
             .unwrap();
@@ -5258,7 +5714,9 @@ mod certified_maintenance_boundaries {
                 &publication,
                 &authority,
                 Duration::from_secs(1),
-                || panic!("historical recovery must not claim a fresh observation"),
+                mutation_execution(|| {
+                    panic!("historical recovery must not claim a fresh observation")
+                }),
                 |_| panic!("historical recovery must not require an active original hold"),
             )
             .unwrap();
@@ -5267,7 +5725,9 @@ mod certified_maintenance_boundaries {
                 &resume,
                 &authority,
                 Duration::from_secs(1),
-                || panic!("historical recovery must not renew an expired authorization"),
+                mutation_execution(|| {
+                    panic!("historical recovery must not renew an expired authorization")
+                }),
                 |_| panic!("historical recovery must use its original signed evidence"),
             )
             .unwrap();
@@ -5289,7 +5749,7 @@ mod certified_maintenance_boundaries {
                     &resume,
                     FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
                     Duration::from_secs(30),
-                    || resuming_at,
+                    mutation_execution(|| resuming_at),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -5321,7 +5781,7 @@ mod certified_maintenance_boundaries {
                 &publication,
                 &authority,
                 Duration::from_secs(30),
-                || now,
+                mutation_execution(|| now),
                 |_| Ok(()),
             )
             .unwrap();
@@ -5367,7 +5827,7 @@ mod certified_maintenance_boundaries {
                     &resume,
                     &authority,
                     Duration::from_secs(30),
-                    || resuming_at,
+                    mutation_execution(|| resuming_at),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -5398,7 +5858,7 @@ mod certified_maintenance_boundaries {
                 &resume,
                 &authority,
                 Duration::from_secs(30),
-                || resuming_at,
+                mutation_execution(|| resuming_at),
                 |_| Ok(()),
             )
             .unwrap();
@@ -5431,7 +5891,7 @@ mod certified_maintenance_boundaries {
                     &request,
                     &authority,
                     Duration::from_secs(30),
-                    || now,
+                    mutation_execution(|| now),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -5446,7 +5906,7 @@ mod certified_maintenance_boundaries {
                     &request,
                     FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
                     Duration::from_secs(30),
-                    || now,
+                    mutation_execution(|| now),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -5469,7 +5929,7 @@ mod certified_maintenance_boundaries {
                     &request,
                     &wrong_authority,
                     Duration::from_secs(30),
-                    || now,
+                    mutation_execution(|| now),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -5492,7 +5952,7 @@ mod certified_maintenance_boundaries {
                     &request,
                     &wrong_authority,
                     Duration::from_secs(30),
-                    || now,
+                    mutation_execution(|| now),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -5507,7 +5967,7 @@ mod certified_maintenance_boundaries {
                     &request,
                     &authority,
                     Duration::from_secs(30),
-                    || {
+                    mutation_execution(|| {
                         let call = calls.get();
                         calls.set(call + 1);
                         if call == 0 {
@@ -5515,7 +5975,7 @@ mod certified_maintenance_boundaries {
                         } else {
                             now + chrono::TimeDelta::seconds(1)
                         }
-                    },
+                    }),
                     |_| Ok(()),
                 )
                 .is_err(),
@@ -6389,7 +6849,7 @@ mod certified_rollout_workflow_tests {
                         operation_request_sha256: None,
                         expected_action_log: Some(&operation.expected_action_log),
                     },
-                    FleetEpochBarrierExecution::new(30_000, Utc::now, || Ok(()))?,
+                    FleetMutationExecution::new(30_000, Utc::now, || Ok(()))?,
                     |_| Ok(()),
                 )?;
             let (_, _, commit_proof) = inner.export_epoch_commit(
@@ -6436,7 +6896,7 @@ mod certified_rollout_workflow_tests {
                     request,
                     &self.authority(),
                     MAX_GUARDED_POLICY_STALE_AFTER,
-                    Utc::now,
+                    mutation_execution(Utc::now),
                     |_| Ok(()),
                 )?;
             if std::mem::take(&mut self.lose_policy_reply) {
@@ -6458,7 +6918,7 @@ mod certified_rollout_workflow_tests {
                     request,
                     &self.authority(),
                     MAX_GUARDED_POLICY_STALE_AFTER,
-                    Utc::now,
+                    mutation_execution(Utc::now),
                     |_| Ok(()),
                 )?;
             if std::mem::take(&mut self.lose_resume_reply) {

@@ -728,7 +728,7 @@ fn authenticated_runtime_epoch_store(project: &Path, commit_epoch: bool) -> std:
         NativeSessionDrainCheckpoint, NodeHealth, NodeStatus, fleet_application_checkpoint,
     };
     use frankenengine_node::control_plane::fleet_transport_durable::{
-        DurableFleetTransport, FleetEpochBarrierExecution,
+        DurableFleetTransport, FleetMutationExecution,
     };
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
@@ -818,7 +818,7 @@ fn authenticated_runtime_epoch_store(project: &Path, commit_epoch: bool) -> std:
                 operation_request_sha256: None,
                 expected_action_log: None,
             },
-            FleetEpochBarrierExecution::new(30_000, || now, || Ok(())).unwrap(),
+            FleetMutationExecution::new(30_000, || now, || Ok(())).unwrap(),
             |_| Ok(()),
         )
         .unwrap();

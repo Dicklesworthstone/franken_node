@@ -46,7 +46,7 @@ use super::fleet_transport::{
     validate_zone_id,
 };
 use super::fleet_transport_durable::{
-    DurableFleetTransport, FleetCertifiedMaintenanceAuthority, FleetEpochBarrierExecution,
+    DurableFleetTransport, FleetCertifiedMaintenanceAuthority, FleetMutationExecution,
 };
 use super::fleet_transport_http::FLEET_HTTP_GUARDED_RESUME_PATH;
 use super::fleet_transport_http::{
@@ -883,16 +883,46 @@ impl FleetControlPlaneService {
         })
     }
 
-    /// Apply the operator's bound to new epoch admissions. Queueing, retries,
-    /// projection and signature verification consume this same monotonic budget.
-    /// HTTP cancellation and a shorter request deadline can only reduce it.
+    /// Apply the operator's bound to epoch admissions and guarded policy/resume
+    /// mutations. Queueing, retries, projection and signature verification
+    /// consume this same monotonic budget. HTTP cancellation and a shorter
+    /// request deadline can only reduce it.
     pub fn with_epoch_barrier_timeout_ms(
         mut self,
         timeout_ms: u64,
     ) -> Result<Self, FleetTransportError> {
-        FleetEpochBarrierExecution::new(timeout_ms, Utc::now, || Ok(()))?;
+        FleetMutationExecution::new(timeout_ms, Utc::now, || Ok(()))?;
         self.epoch_barrier_timeout_ms = timeout_ms;
         Ok(self)
+    }
+
+    fn mutation_execution(
+        &self,
+        budget: &mut StoreRequestBudget,
+    ) -> Result<
+        FleetMutationExecution<
+            fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError> + Send + 'static + use<>,
+        >,
+        FleetTransportError,
+    > {
+        let request_budget = budget.clone();
+        let execution = FleetMutationExecution::new(
+            self.epoch_barrier_timeout_ms,
+            self.clock,
+            move || {
+                if request_budget.permits_start() {
+                    Ok(())
+                } else {
+                    Err(FleetTransportError::stale_state(
+                        "fleet mutation request expired or was cancelled before commit; no new mutation was admitted",
+                    ))
+                }
+            },
+        )?
+        .with_deadline(budget.deadline);
+        budget.deadline = execution.deadline();
+        Ok(execution)
     }
 
     /// Require a distinct enrolled credential for every node acknowledgement.
@@ -1033,7 +1063,7 @@ impl FleetControlPlaneService {
         request: FleetHttpRequest<'_>,
         budget: impl Into<StoreRequestBudget>,
     ) -> PendingFleetResponse {
-        let budget = budget.into();
+        let mut budget = budget.into();
         let path = request.path.split('?').next().unwrap_or_default();
         let path = if path.len() > 1 {
             path.trim_end_matches('/')
@@ -1243,6 +1273,10 @@ impl FleetControlPlaneService {
                 let epoch_signing_key = Arc::clone(&self.epoch_signing_key);
                 let epoch_commit_signer = self.epoch_commit_signer.clone();
                 let clock = self.clock;
+                let execution = match self.mutation_execution(&mut budget) {
+                    Ok(execution) => execution,
+                    Err(error) => return invalid_record(&error).into(),
+                };
                 self.with_transport(&budget, move |transport, authenticated| {
                     // Project the exact authenticated observations within the
                     // durable transaction, on the same serialized store thread
@@ -1263,7 +1297,7 @@ impl FleetControlPlaneService {
                                 enrolled_supervisors: &roots,
                             },
                             MAX_GUARDED_POLICY_STALE_AFTER,
-                            clock,
+                            execution,
                             |nodes| enrolled_node_view(nodes, &enrollment, authenticated, clock()),
                         )?
                     } else {
@@ -1271,7 +1305,7 @@ impl FleetControlPlaneService {
                             &publication,
                             FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
                             MAX_GUARDED_POLICY_STALE_AFTER,
-                            clock,
+                            execution,
                             |nodes| enrolled_node_view(nodes, &enrollment, authenticated, clock()),
                         )?
                     };
@@ -1301,6 +1335,10 @@ impl FleetControlPlaneService {
                 let epoch_signing_key = Arc::clone(&self.epoch_signing_key);
                 let epoch_commit_signer = self.epoch_commit_signer.clone();
                 let clock = self.clock;
+                let execution = match self.mutation_execution(&mut budget) {
+                    Ok(execution) => execution,
+                    Err(error) => return invalid_record(&error).into(),
+                };
                 self.with_transport(&budget, move |transport, authenticated| {
                     let receipt = if resume.guard.certified_epoch.is_some() {
                         let signer = epoch_commit_signer.as_deref().ok_or_else(|| {
@@ -1318,7 +1356,7 @@ impl FleetControlPlaneService {
                                     enrolled_supervisors: &roots,
                                 },
                                 MAX_GUARDED_POLICY_STALE_AFTER,
-                                clock,
+                                execution,
                                 |nodes| {
                                     enrolled_node_view(nodes, &enrollment, authenticated, clock())
                                 },
@@ -1328,7 +1366,7 @@ impl FleetControlPlaneService {
                             &resume,
                             FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
                             MAX_GUARDED_POLICY_STALE_AFTER,
-                            clock,
+                            execution,
                             |nodes| enrolled_node_view(nodes, &enrollment, authenticated, clock()),
                         )?
                     };
@@ -1384,33 +1422,11 @@ impl FleetControlPlaneService {
                 let epoch_commit_signer = self.epoch_commit_signer.clone();
                 let seqlock_page = Arc::clone(&self.seqlock_page);
                 let seqlock_path = self.state_dir.join("seqlock.page");
-                let request_budget = budget.clone();
-                let execution = match FleetEpochBarrierExecution::new(
-                    self.epoch_barrier_timeout_ms,
-                    clock,
-                    move || {
-                        if request_budget.permits_start() {
-                            Ok(())
-                        } else {
-                            Err(FleetTransportError::stale_state(
-                                "fleet epoch request expired or was cancelled before commit; no new epoch was admitted",
-                            ))
-                        }
-                    },
-                ) {
-                    Ok(execution) => execution.with_deadline(budget.deadline),
+                let execution = match self.mutation_execution(&mut budget) {
+                    Ok(execution) => execution,
                     Err(error) => return invalid_record(&error).into(),
                 };
-                let budget = StoreRequestBudget {
-                    deadline: budget.deadline.min(execution.deadline()),
-                    ..budget
-                };
-                let deadline = budget.deadline;
                 self.with_transport(&budget, move |transport, authenticated| {
-                    // Bound SQLite lock/retry waits as well as the final epoch
-                    // admission. Reset only after the operation has returned;
-                    // the worker owns all in-flight work even if HTTP timed out.
-                    transport.set_operation_deadline(Some(deadline))?;
                     let result = transport.certify_epoch_quiescence_projected(
                         &epoch_signing_key,
                         epoch_commit_signer.as_deref(),
@@ -1428,7 +1444,6 @@ impl FleetControlPlaneService {
                         execution,
                         |nodes| enrolled_node_view(nodes, &enrollment, authenticated, clock()),
                     );
-                    transport.set_operation_deadline(None)?;
                     let (evidence, certificate, max_qv, already_committed) = result?;
                     let commit_proof = epoch_commit_signer
                         .as_ref()

@@ -75,18 +75,18 @@ pub struct FleetCertifiedMaintenanceAuthority<'a> {
     pub enrolled_supervisors: &'a BTreeMap<(String, String), ed25519_dalek::VerifyingKey>,
 }
 
-/// Execution authority for one epoch admission, created before queueing work.
+/// Execution authority for one guarded fleet mutation, created before queueing.
 /// The observation clock authenticates historical facts; the monotonic deadline
 /// and caller checkpoint independently govern whether a new commit may begin.
 /// Retries share this budget and cannot refresh it from a later observation.
-pub struct FleetEpochBarrierExecution<Clock, Checkpoint> {
+pub struct FleetMutationExecution<Clock, Checkpoint> {
     clock: Clock,
     checkpoint: Checkpoint,
     deadline: Instant,
     timeout_ms: u64,
 }
 
-impl<Clock, Checkpoint> FleetEpochBarrierExecution<Clock, Checkpoint>
+impl<Clock, Checkpoint> FleetMutationExecution<Clock, Checkpoint>
 where
     Clock: Fn() -> DateTime<Utc>,
     Checkpoint: Fn() -> Result<(), FleetTransportError>,
@@ -98,13 +98,13 @@ where
     ) -> Result<Self, FleetTransportError> {
         if timeout_ms == 0 {
             return Err(FleetTransportError::serialization(
-                "fleet epoch barrier timeout must be positive",
+                "fleet mutation timeout must be positive",
             ));
         }
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or_else(|| {
-                FleetTransportError::serialization("fleet epoch barrier deadline overflow")
+                FleetTransportError::serialization("fleet mutation deadline overflow")
             })?;
         Ok(Self {
             clock,
@@ -119,7 +119,7 @@ where
         self.deadline
     }
 
-    /// An enclosing request may shorten, never renew, the epoch budget.
+    /// An enclosing request may shorten, never renew, the mutation budget.
     #[must_use]
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = self.deadline.min(deadline);
@@ -130,7 +130,7 @@ where
         (self.checkpoint)()?;
         if Instant::now() >= self.deadline {
             return Err(FleetTransportError::stale_state(
-                "fleet epoch barrier deadline elapsed before commit; no new epoch was admitted",
+                "fleet mutation deadline elapsed before commit; no new mutation was admitted",
             ));
         }
         Ok(())
@@ -456,13 +456,23 @@ impl DurableFleetTransport {
         &self,
         operation: impl Fn(&Connection) -> Result<T, FleetTransportError>,
     ) -> Result<T, FleetTransportError> {
+        self.with_connection_checked(self.operation_deadline, || Ok(()), operation)
+    }
+
+    fn with_connection_checked<T>(
+        &self,
+        deadline: Option<Instant>,
+        checkpoint: impl Fn() -> Result<(), FleetTransportError>,
+        operation: impl Fn(&Connection) -> Result<T, FleetTransportError>,
+    ) -> Result<T, FleetTransportError> {
         // bd-ymbjw: publication/status transactions roll back before an error
         // escapes the closure. Retry the complete operation with a fresh
         // snapshot; never retry only the last statement of an admission.
         let mut attempt = 0_u32;
         loop {
             let guard = loop {
-                let Some(deadline) = self.operation_deadline else {
+                checkpoint()?;
+                let Some(deadline) = deadline else {
                     break self
                         .connection
                         .lock()
@@ -486,8 +496,8 @@ impl DurableFleetTransport {
             };
             // Recompute after acquiring the mutex; time spent behind another
             // local reader consumes the same budget as SQLite busy waits.
-            let remaining = self
-                .operation_deadline
+            checkpoint()?;
+            let remaining = deadline
                 .map(|deadline| {
                     deadline
                         .checked_duration_since(Instant::now())
@@ -508,10 +518,8 @@ impl DurableFleetTransport {
             connection
                 .query(&format!("PRAGMA busy_timeout={busy_millis};"))
                 .map_err(|error| FleetTransportError::io(error.to_string()))?;
-            if self
-                .operation_deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
+            checkpoint()?;
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(FleetTransportError::stale_state(
                     "fleet operation deadline elapsed",
                 ));
@@ -524,7 +532,8 @@ impl DurableFleetTransport {
                 {
                     drop(guard);
                     let backoff = snapshot_conflict_backoff(attempt);
-                    std::thread::sleep(self.operation_deadline.map_or(backoff, |deadline| {
+                    checkpoint()?;
+                    std::thread::sleep(deadline.map_or(backoff, |deadline| {
                         backoff.min(deadline.saturating_duration_since(Instant::now()))
                     }));
                     attempt += 1;
@@ -535,33 +544,32 @@ impl DurableFleetTransport {
     }
 
     fn ensure_initialized(&self) -> Result<(), FleetTransportError> {
-        let flag = self.with_connection(|connection| {
-            // A fresh database has no tables at all; that is the
-            // not-initialized state, not an I/O failure.
-            let table = connection
-                .query_with_params(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fleet_meta';",
-                    &[],
-                )
-                .map_err(|err| FleetTransportError::io(err.to_string()))?;
-            if table.is_empty() {
-                return Ok(false);
-            }
+        self.with_connection(Self::ensure_connection_initialized)
+    }
+
+    fn ensure_connection_initialized(connection: &Connection) -> Result<(), FleetTransportError> {
+        // A fresh database has no tables at all; that is the
+        // not-initialized state, not an I/O failure.
+        let table = connection
+            .query_with_params(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fleet_meta';",
+                &[],
+            )
+            .map_err(|err| FleetTransportError::io(err.to_string()))?;
+        if !table.is_empty() {
             let rows = connection
                 .query_with_params(
                     "SELECT value FROM fleet_meta WHERE key = ?1;",
                     &[SqliteValue::Text(META_INITIALIZED_KEY.into())],
                 )
                 .map_err(|err| FleetTransportError::io(err.to_string()))?;
-            Ok(rows.len() == 1)
-        })?;
-        if flag {
-            Ok(())
-        } else {
-            Err(FleetTransportError::NotInitialized {
-                detail: "call initialize() before using the durable fleet transport".to_string(),
-            })
+            if rows.len() == 1 {
+                return Ok(());
+            }
         }
+        Err(FleetTransportError::NotInitialized {
+            detail: "call initialize() before using the durable fleet transport".to_string(),
+        })
     }
 
     /// Import the legacy JSONL layout once; idempotent via a meta marker.
@@ -937,10 +945,12 @@ impl DurableFleetTransport {
     /// incarnation-bound enrolled-heartbeat projection here; it must never
     /// substitute evidence received from the publishing client.
     ///
-    /// Both callbacks are rerun after a snapshot conflict. `now` is sampled
+    /// Both callbacks are rerun after a snapshot conflict. The clock is sampled
     /// after the node projection, so a retried admission cannot reuse an older
     /// freshness decision. A final check immediately before commit also rejects
     /// observations that expired during verification or persistence work.
+    /// The execution budget also covers queueing, SQLite waits and retries;
+    /// cancellation or timeout before COMMIT rolls back both prepared records.
     /// Original committed receipts are returned unchanged apart from the
     /// explicit retry flag, including after a later resume.
     pub fn publish_policy_with_maintenance_guard_projected(
@@ -948,14 +958,17 @@ impl DurableFleetTransport {
         request: &GuardedFleetPolicyPublication,
         observation_scope: FleetGuardedPolicyObservationScope,
         max_stale_after: Duration,
-        now: impl Fn() -> DateTime<Utc>,
+        execution: FleetMutationExecution<
+            impl Fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError>,
+        >,
         project_nodes: impl Fn(&mut Vec<NodeStatus>) -> Result<(), FleetTransportError>,
     ) -> Result<FleetGuardedPolicyReceipt, FleetTransportError> {
         self.publish_policy_with_maintenance_guard_inner(
             request,
             observation_scope,
             max_stale_after,
-            now,
+            execution,
             project_nodes,
             None,
         )
@@ -968,14 +981,17 @@ impl DurableFleetTransport {
         request: &GuardedFleetPolicyPublication,
         authority: &FleetCertifiedMaintenanceAuthority<'_>,
         max_stale_after: Duration,
-        now: impl Fn() -> DateTime<Utc>,
+        execution: FleetMutationExecution<
+            impl Fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError>,
+        >,
         project_nodes: impl Fn(&mut Vec<NodeStatus>) -> Result<(), FleetTransportError>,
     ) -> Result<FleetGuardedPolicyReceipt, FleetTransportError> {
         self.publish_policy_with_maintenance_guard_inner(
             request,
             FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
             max_stale_after,
-            now,
+            execution,
             project_nodes,
             Some(authority),
         )
@@ -986,7 +1002,10 @@ impl DurableFleetTransport {
         request: &GuardedFleetPolicyPublication,
         observation_scope: FleetGuardedPolicyObservationScope,
         max_stale_after: Duration,
-        now: impl Fn() -> DateTime<Utc>,
+        mut execution: FleetMutationExecution<
+            impl Fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError>,
+        >,
         project_nodes: impl Fn(&mut Vec<NodeStatus>) -> Result<(), FleetTransportError>,
         authority: Option<&FleetCertifiedMaintenanceAuthority<'_>>,
     ) -> Result<FleetGuardedPolicyReceipt, FleetTransportError> {
@@ -1001,8 +1020,12 @@ impl DurableFleetTransport {
                 "guarded policy coordinator freshness must be positive",
             ));
         }
-        self.ensure_initialized()?;
-        self.with_connection(|connection| {
+        if let Some(deadline) = self.operation_deadline {
+            execution = execution.with_deadline(deadline);
+        }
+        self.with_connection_checked(Some(execution.deadline()), || execution.check(), |connection| {
+            Self::ensure_connection_initialized(connection)?;
+            execution.check()?;
             let mut tx = connection
                 .transaction()
                 .map_err(|error| FleetTransportError::io(error.to_string()))?;
@@ -1063,6 +1086,7 @@ impl DurableFleetTransport {
                     )?;
                 }
                 receipt.already_published = true;
+                execution.check()?;
                 tx.commit()
                     .map_err(|error| FleetTransportError::io(error.to_string()))?;
                 return Ok(receipt);
@@ -1077,8 +1101,10 @@ impl DurableFleetTransport {
                 actions: Self::query_actions(connection)?,
                 nodes: Self::query_nodes(connection)?,
             };
+            execution.check()?;
             project_nodes(&mut state.nodes)?;
-            let accepted_at = now();
+            execution.check()?;
+            let accepted_at = (execution.clock)();
             let mut evidence = validate_guarded_fleet_policy_publication(
                 request,
                 &state,
@@ -1124,7 +1150,8 @@ impl DurableFleetTransport {
             )
             .map_err(|error| FleetTransportError::io(error.to_string()))?;
             enforce_table_capacity(&tx, "fleet_guarded_policy_publications", MAX_ACTION_LOG_ENTRIES)?;
-            validate_fleet_observation_commit_time(accepted_at, observations_expire_at, now())?;
+            validate_fleet_observation_commit_time(accepted_at, observations_expire_at, (execution.clock)())?;
+            execution.check()?;
             tx.commit()
                 .map_err(|error| FleetTransportError::io(error.to_string()))?;
             Ok(receipt)
@@ -1138,14 +1165,17 @@ impl DurableFleetTransport {
         request: &GuardedFleetNativeSessionResume,
         observation_scope: FleetGuardedPolicyObservationScope,
         max_stale_after: Duration,
-        now: impl Fn() -> DateTime<Utc>,
+        execution: FleetMutationExecution<
+            impl Fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError>,
+        >,
         project_nodes: impl Fn(&mut Vec<NodeStatus>) -> Result<(), FleetTransportError>,
     ) -> Result<FleetGuardedResumeReceipt, FleetTransportError> {
         self.resume_native_sessions_with_maintenance_guard_inner(
             request,
             observation_scope,
             max_stale_after,
-            now,
+            execution,
             project_nodes,
             None,
         )
@@ -1158,14 +1188,17 @@ impl DurableFleetTransport {
         request: &GuardedFleetNativeSessionResume,
         authority: &FleetCertifiedMaintenanceAuthority<'_>,
         max_stale_after: Duration,
-        now: impl Fn() -> DateTime<Utc>,
+        execution: FleetMutationExecution<
+            impl Fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError>,
+        >,
         project_nodes: impl Fn(&mut Vec<NodeStatus>) -> Result<(), FleetTransportError>,
     ) -> Result<FleetGuardedResumeReceipt, FleetTransportError> {
         self.resume_native_sessions_with_maintenance_guard_inner(
             request,
             FleetGuardedPolicyObservationScope::EnrolledNodeObservations,
             max_stale_after,
-            now,
+            execution,
             project_nodes,
             Some(authority),
         )
@@ -1176,7 +1209,10 @@ impl DurableFleetTransport {
         request: &GuardedFleetNativeSessionResume,
         observation_scope: FleetGuardedPolicyObservationScope,
         max_stale_after: Duration,
-        now: impl Fn() -> DateTime<Utc>,
+        mut execution: FleetMutationExecution<
+            impl Fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError>,
+        >,
         project_nodes: impl Fn(&mut Vec<NodeStatus>) -> Result<(), FleetTransportError>,
         authority: Option<&FleetCertifiedMaintenanceAuthority<'_>>,
     ) -> Result<FleetGuardedResumeReceipt, FleetTransportError> {
@@ -1191,8 +1227,12 @@ impl DurableFleetTransport {
                 "guarded resume coordinator freshness must be positive",
             ));
         }
-        self.ensure_initialized()?;
-        self.with_connection(|connection| {
+        if let Some(deadline) = self.operation_deadline {
+            execution = execution.with_deadline(deadline);
+        }
+        self.with_connection_checked(Some(execution.deadline()), || execution.check(), |connection| {
+            Self::ensure_connection_initialized(connection)?;
+            execution.check()?;
             let mut tx = connection.transaction()
                 .map_err(|error| FleetTransportError::io(error.to_string()))?;
             serialize_fleet_mutation(&tx)?;
@@ -1233,6 +1273,7 @@ impl DurableFleetTransport {
                     )?;
                 }
                 receipt.already_resumed = true;
+                execution.check()?;
                 tx.commit().map_err(|error| FleetTransportError::io(error.to_string()))?;
                 return Ok(receipt);
             }
@@ -1286,8 +1327,10 @@ impl DurableFleetTransport {
                 actions: Self::query_actions(connection)?,
                 nodes: Self::query_nodes(connection)?,
             };
+            execution.check()?;
             project_nodes(&mut state.nodes)?;
-            let accepted_at = now();
+            execution.check()?;
+            let accepted_at = (execution.clock)();
             let mut evidence = validate_guarded_fleet_native_session_resume(
                 request, &state, accepted_at, max_stale_after.min(MAX_GUARDED_POLICY_STALE_AFTER),
             )?;
@@ -1320,11 +1363,12 @@ impl DurableFleetTransport {
             // Serialization and signature verification may be expensive. A
             // deadline that elapsed during them must roll back the release,
             // including observation expiry before the request itself expires.
-            let commit_at = now();
+            let commit_at = (execution.clock)();
             if commit_at >= request.expires_at {
                 return Err(FleetTransportError::stale_state("guarded resume authorization expired before commit"));
             }
             validate_fleet_observation_commit_time(accepted_at, observations_expire_at, commit_at)?;
+            execution.check()?;
             tx.commit().map_err(|error| FleetTransportError::io(error.to_string()))?;
             Ok(receipt)
         })
@@ -1621,7 +1665,7 @@ impl DurableFleetTransport {
         signer: Option<&FleetEpochCommitSigner>,
         roots: &BTreeMap<(String, String), ed25519_dalek::VerifyingKey>,
         params: FleetEpochBarrierParams<'_>,
-        execution: FleetEpochBarrierExecution<
+        mut execution: FleetMutationExecution<
             impl Fn() -> DateTime<Utc>,
             impl Fn() -> Result<(), FleetTransportError>,
         >,
@@ -1681,9 +1725,11 @@ impl DurableFleetTransport {
             operation_request_sha256: request_sha256.as_deref(),
             ..params
         };
-        execution.check()?;
-        self.ensure_initialized()?;
-        self.with_connection(|connection| {
+        if let Some(deadline) = self.operation_deadline {
+            execution = execution.with_deadline(deadline);
+        }
+        self.with_connection_checked(Some(execution.deadline()), || execution.check(), |connection| {
+            Self::ensure_connection_initialized(connection)?;
             execution.check()?;
             let mut tx = connection
                 .transaction()
@@ -1721,6 +1767,7 @@ impl DurableFleetTransport {
                     )
                 })?;
                 authorization.verify(signer, &retained.evidence, certificate)?;
+                execution.check()?;
                 tx.commit()
                     .map_err(|error| FleetTransportError::io(error.to_string()))?;
                 // No current node projection took place. Zero is not a new
@@ -1740,6 +1787,7 @@ impl DurableFleetTransport {
                     "epoch-barrier action snapshot changed before certification",
                 ));
             }
+            execution.check()?;
             project_nodes(&mut state.nodes)?;
             execution.check()?;
             let quarantine_version = state
@@ -1994,7 +2042,11 @@ impl FleetTransport for DurableFleetTransport {
             request,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             MAX_GUARDED_POLICY_STALE_AFTER,
-            Utc::now,
+            FleetMutationExecution::new(
+                crate::config::timeouts::FLEET_BARRIER_TIMEOUT_MS,
+                Utc::now,
+                || Ok(()),
+            )?,
             |_| Ok(()),
         )
     }
@@ -2007,7 +2059,11 @@ impl FleetTransport for DurableFleetTransport {
             request,
             FleetGuardedPolicyObservationScope::LocalSupervisorObservations,
             MAX_GUARDED_POLICY_STALE_AFTER,
-            Utc::now,
+            FleetMutationExecution::new(
+                crate::config::timeouts::FLEET_BARRIER_TIMEOUT_MS,
+                Utc::now,
+                || Ok(()),
+            )?,
             |_| Ok(()),
         )
     }
