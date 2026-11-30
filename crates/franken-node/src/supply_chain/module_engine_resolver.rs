@@ -5869,6 +5869,182 @@ export enum Label { Ready = 'ready', Done = 'done' }
     }
 
     #[test]
+    fn captured_module_dispatch_tables_match_node_for_npm_loads_and_metadata() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let root = tempfile::tempdir().unwrap();
+            put(
+                root.path(),
+                "app.cjs",
+                "const choose = require('dispatch-kit'); console.log(choose(true)); console.log(choose(false));",
+            );
+            put(root.path(), "node_modules/dispatch-kit/package.json", r#"{"main":"index.cjs"}"#);
+            put(
+                root.path(),
+                "node_modules/dispatch-kit/index.cjs",
+                r#"
+const targets = {production:'./production.cjs',development:'./development.cjs'};
+const assets = {first:'./assets/first.cjs',second:'./assets/second.cjs'};
+module.exports = function(enabled) {
+    const key = enabled ? 'production' : 'development';
+    const target = targets[key];
+    const selected = require(target);
+    const repeated = require(targets[enabled ? 'production' : 'development']);
+    const asset = require.resolve(assets[enabled ? 'first' : 'second']);
+    return selected.name + ':' + (selected === repeated) + ':' +
+        asset.endsWith(enabled ? 'assets/first.cjs' : 'assets/second.cjs');
+};
+"#,
+            );
+            for name in ["production", "development"] {
+                put(
+                    root.path(),
+                    &format!("node_modules/dispatch-kit/{name}.cjs"),
+                    &format!("module.exports = {{ name: '{name}' }};"),
+                );
+            }
+            for name in ["first", "second"] {
+                put(
+                    root.path(),
+                    &format!("node_modules/dispatch-kit/assets/{name}.cjs"),
+                    "throw new Error('table metadata lookup must not execute an asset');",
+                );
+            }
+            let reference = node_reference_output(root.path(), "app.cjs");
+            assert_eq!(reference, "production:true:true\ndevelopment:true:true\n");
+            let result = execute_captured_graph_for_test(root.path(), "app.cjs", lane, || {
+                for path in [
+                    "app.cjs",
+                    "node_modules/dispatch-kit/index.cjs",
+                    "node_modules/dispatch-kit/production.cjs",
+                    "node_modules/dispatch-kit/development.cjs",
+                    "node_modules/dispatch-kit/assets/first.cjs",
+                    "node_modules/dispatch-kit/assets/second.cjs",
+                ] {
+                    put(root.path(), path, "throw new Error('live dispatch source reopened');");
+                }
+                put(
+                    root.path(),
+                    "node_modules/dispatch-kit/package.json",
+                    r#"{"main":"uncaptured.cjs"}"#,
+                );
+            });
+            assert_eq!(
+                result.console_output.iter().map(|entry| entry.message.as_str()).collect::<Vec<_>>(),
+                reference.lines().collect::<Vec<_>>(),
+                "{lane:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn captured_module_dispatch_tables_match_node_for_created_require_and_import() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let root = tempfile::tempdir().unwrap();
+            put(
+                root.path(),
+                "nested/app.mjs",
+                r#"
+import { createRequire } from 'node:module';
+const local = createRequire(import.meta.url);
+const targets = {one:'./first',two:'./second'};
+const suffixes = {cjs:'.cjs',esm:'.mjs'};
+const optional = {name:'./optional.cjs'};
+function chooseCommonJs(enabled) {
+    const target = targets[enabled ? 'one' : 'two'];
+    return local(target + suffixes.cjs);
+}
+function chooseEsm(enabled) {
+    return import(targets[enabled ? 'one' : 'two'] + suffixes.esm);
+}
+console.log(chooseCommonJs(true), chooseCommonJs(false));
+try { local(optional.name); }
+catch (error) { console.log(error.code); }
+chooseEsm(true).then(function(first) {
+    return chooseEsm(true).then(function(repeated) {
+        console.log(first.default, first === repeated);
+        return chooseEsm(false);
+    });
+}).then(function(second) { console.log(second.default); });
+"#,
+            );
+            for (name, value) in [("first", 41), ("second", 42)] {
+                put(root.path(), &format!("nested/{name}.cjs"), &format!("module.exports={value};"));
+                put(root.path(), &format!("nested/{name}.mjs"), &format!("export default '{name}';"));
+                put(root.path(), &format!("{name}.cjs"), "throw Error('wrong createRequire origin');");
+            }
+            let reference = node_reference_output(root.path(), "nested/app.mjs");
+            assert_eq!(reference, "41 42\nMODULE_NOT_FOUND\nfirst true\nsecond\n");
+            let graph = capture(root.path(), "nested/app.mjs", GraphOptions::default()).unwrap();
+            let encoded = capsule::encode(&graph).unwrap();
+            let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+            assert_eq!(replayed.report(), graph.report());
+            let policy = Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                RuntimeCapability::ModuleLoad,
+                RuntimeCapability::Builtin,
+                RuntimeCapability::Timer,
+            ])));
+            let result = execute_module_graph_with_policy_for_test(
+                root.path(), replayed, lane, policy, || {
+                    for path in [
+                        "nested/app.mjs", "nested/first.cjs", "nested/second.cjs",
+                        "nested/first.mjs", "nested/second.mjs",
+                    ] {
+                        put(root.path(), path, "throw Error('live dispatch source reopened');");
+                    }
+                    put(root.path(), "nested/optional.cjs", "module.exports='newly installed';");
+                },
+            ).expect("both native lanes execute only replayed dispatch routes and bytes");
+            assert_eq!(
+                result.console_output.iter().map(|entry| entry.message.as_str()).collect::<Vec<_>>(),
+                reference.lines().collect::<Vec<_>>(),
+                "{lane:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn captured_module_dispatch_tables_preserve_branch_policy_checks() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            for denied in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                put(
+                    root.path(), "app.cjs", &format!(
+                        "const targets={{allowed:'./allowed.cjs',denied:'./denied.cjs'}}; \
+                         function choose(flag) {{ \
+                         try {{ return require(targets[flag?'denied':'allowed']); }} \
+                         catch(error) {{ return 'policy refusal became catchable'; }} \
+                         }} console.log(choose({denied}));"
+                    ),
+                );
+                put(root.path(), "allowed.cjs", "module.exports='allowed';");
+                put(root.path(), "denied.cjs", "module.exports='forbidden';");
+                let result = execute_captured_graph_with_policy_for_test(
+                    root.path(), "app.cjs", lane,
+                    Arc::new(granted().deny_specifier("./denied.cjs")), || {},
+                );
+                if denied {
+                    let message = result.expect_err("captured table choices grant no policy authority").to_string();
+                    assert!(message.contains("closed-world module resolution refused"), "{lane:?}: {message}");
+                    assert!(message.contains("./denied.cjs"), "{lane:?}: {message}");
+                    assert!(message.contains("policy"), "{lane:?}: {message}");
+                } else {
+                    let result = result.expect("an unselected denied table choice is not executed");
+                    assert_eq!(
+                        result.console_output.iter().map(|entry| entry.message.as_str()).collect::<Vec<_>>(),
+                        ["allowed"], "{lane:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn captured_conditional_npm_loads_match_node_without_reopening_sources() {
         use frankenengine_engine::baseline_interpreter::LaneChoice;
 

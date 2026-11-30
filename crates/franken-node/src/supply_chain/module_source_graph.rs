@@ -3,8 +3,9 @@
 //! One resolver owns every source, manifest, link and negative probe for the
 //! whole graph. This is a conservative source graph, not execution or proof of
 //! all runtime dependencies: literal deferred loads are included even in dead
-//! branches; exact string concatenations, templates, proven lexical constants
-//! and bounded conditional string choices add no runtime lookup authority.
+//! branches; exact string concatenations, templates, proven lexical constants,
+//! bounded conditional strings and private literal dispatch tables add no
+//! runtime lookup authority.
 //! Dynamic/indirect loaders and unsupported syntax stay explicit.
 //! TypeScript follows explicit runtime syntax, not tsconfig-dependent emit.
 //! Whole-declaration type imports and import types are recorded but never read;
@@ -1880,12 +1881,21 @@ fn loader_declaration(node: Node<'_>) -> bool {
 #[derive(Default)]
 struct ConstStringBindings<'source> {
     values: BTreeMap<&'source str, ConstStringValue>,
+    tables: BTreeMap<&'source str, ConstModuleTable>,
 }
 
 struct ConstStringValue {
     alternatives: StringAlternatives,
     available_after: usize,
     scope_end: usize,
+}
+
+/// Private object literals can hold finite module choices without becoming
+/// mutable loader registries. Only proved own data properties are readable;
+/// the object itself must never escape, be aliased, or acquire a write path.
+struct ConstModuleTable {
+    properties: BTreeMap<Vec<u16>, StringAlternatives>,
+    available_after: usize,
 }
 
 /// A strict private dependency router may forward finite strings to a loader.
@@ -2009,6 +2019,8 @@ impl<'source> ConstStringBindings<'source> {
                         | "identifier"
                         | "ternary_expression"
                         | "binary_expression"
+                        | "member_expression"
+                        | "subscript_expression"
                 )
             {
                 if candidates.len() >= MAX_SITES {
@@ -2181,8 +2193,17 @@ impl<'source> ConstStringBindings<'source> {
                     // Infer routers independently, not in declaration order:
                     // forwarding through another unproved router is opaque.
                     bindings.values.extend(parameters);
+                    bindings.tables = discover_module_tables(
+                        root,
+                        source,
+                        language,
+                        budget,
+                        &bindings,
+                        &mut inference_budget,
+                    )?;
                     // A local const may combine the proved parameter with a
-                    // suffix. Retry only previously opaque declarations and
+                    // suffix or select an immutable table property. Retry only
+                    // previously opaque declarations and
                     // retain the same aggregate inference/copy budget.
                     for (spelling, value, available_after, scope_end, declaration) in candidates {
                         if !bindings.values.contains_key(spelling)
@@ -2211,6 +2232,251 @@ impl<'source> ConstStringBindings<'source> {
                 type_context.pop();
             }
         }
+    }
+}
+
+fn discover_module_tables<'source>(
+    root: Node<'_>,
+    source: &'source str,
+    language: SourceLanguage,
+    budget: &mut Budget,
+    strings: &ConstStringBindings<'source>,
+    inference: &mut FiniteStringBudget,
+) -> Result<BTreeMap<&'source str, ConstModuleTable>> {
+    let mut candidates = BTreeMap::new();
+    let mut invalid = BTreeSet::new();
+    let mut property_count = 0_usize;
+    let mut statements = root.walk();
+    for statement in root.named_children(&mut statements) {
+        budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return Err(limit());
+        }
+        // Exported and nested objects need an independent lifetime/escape
+        // proof. A private top-level literal has no observable construction
+        // hook, and a direct own string read cannot expose its receiver.
+        if statement.kind() != "lexical_declaration" || !keyword(statement, "const") {
+            continue;
+        }
+        let mut declarations = statement.walk();
+        for declaration in statement.named_children(&mut declarations) {
+            if declaration.kind() != "variable_declarator" {
+                continue;
+            }
+            let (Some(name), Some(value)) = (
+                declaration.child_by_field_name("name"),
+                declaration.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            let value = runtime_operand(value);
+            if name.kind() != "identifier" || value.kind() != "object" {
+                continue;
+            }
+            let spelling = name.utf8_text(source.as_bytes()).unwrap_or("");
+            if spelling.contains('\\') {
+                return Ok(BTreeMap::new());
+            }
+            if candidates.contains_key(spelling) {
+                invalid.insert(spelling);
+                continue;
+            }
+            let mut properties = BTreeMap::new();
+            let mut valid = true;
+            let mut cursor = value.walk();
+            for property in value.named_children(&mut cursor) {
+                if property.kind() == "comment" {
+                    continue;
+                }
+                budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
+                property_count = property_count.checked_add(1).ok_or_else(limit)?;
+                if budget.ast_nodes > MAX_AST_NODES || property_count > MAX_SITES {
+                    return Err(limit());
+                }
+                let captured = (|| {
+                    if property.kind() != "pair"
+                        || properties.len() >= MAX_STRING_ALTERNATIVES
+                    {
+                        return None;
+                    }
+                    let key = module_table_literal_key(
+                        property.child_by_field_name("key")?,
+                        source,
+                    )?;
+                    // __proto__ in an object initializer is a prototype
+                    // setter, not an own data property.
+                    if key.iter().copied().eq("__proto__".encode_utf16())
+                        || properties.contains_key(&key)
+                    {
+                        return None;
+                    }
+                    inference.copied_units =
+                        inference.copied_units.checked_sub(key.len())?;
+                    let choices = finite_strings(
+                        property.child_by_field_name("value")?,
+                        source,
+                        strings,
+                        inference,
+                        0,
+                        None,
+                    )?;
+                    Some((key, choices))
+                })();
+                let Some((key, choices)) = captured else {
+                    valid = false;
+                    break;
+                };
+                properties.insert(key, choices);
+            }
+            if valid && !properties.is_empty() {
+                if candidates.len() >= MAX_SITES {
+                    return Err(limit());
+                }
+                candidates.insert(
+                    spelling,
+                    (
+                        name.id(),
+                        ConstModuleTable {
+                            properties,
+                            available_after: declaration.end_byte(),
+                        },
+                    ),
+                );
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut references = 0_usize;
+    let mut cursor = root.walk();
+    let mut type_context = vec![false];
+    loop {
+        budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return Err(limit());
+        }
+        let node = cursor.node();
+        let erased = language.is_typescript()
+            && (*type_context.last().expect("root context") || erased_region(node));
+        if !erased
+            && matches!(
+                node.kind(),
+                "identifier"
+                    | "type_identifier"
+                    | "shorthand_property_identifier"
+                    | "shorthand_property_identifier_pattern"
+            )
+        {
+            let spelling = node.utf8_text(source.as_bytes()).unwrap_or("");
+            // Escaped bindings may shadow a plain spelling in another scope.
+            if spelling.contains('\\') {
+                return Ok(BTreeMap::new());
+            }
+            if let Some((declaration, table)) = candidates.get(spelling)
+                && node.id() != *declaration
+            {
+                references = references.checked_add(1).ok_or_else(limit)?;
+                if references > MAX_SITES {
+                    return Err(limit());
+                }
+                let proved = (|| {
+                    if node.start_byte() < table.available_after {
+                        return None;
+                    }
+                    let member = module_table_member(node)?;
+                    if !immutable_filename_use(member) {
+                        return None;
+                    }
+                    let keys = module_table_keys(member, source, strings, inference, 0)?;
+                    keys.iter()
+                        .all(|key| table.properties.contains_key(key))
+                        .then_some(())
+                })()
+                .is_some();
+                if !proved {
+                    invalid.insert(spelling);
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            type_context.push(erased);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return Ok(candidates
+                    .into_iter()
+                    .filter(|(name, _)| !invalid.contains(name))
+                    .map(|(name, (_, table))| (name, table))
+                    .collect());
+            }
+            type_context.pop();
+        }
+    }
+}
+
+fn module_table_literal_key(node: Node<'_>, source: &str) -> Option<Vec<u16>> {
+    let key = match node.kind() {
+        "property_identifier" | "identifier" => {
+            let key = node.utf8_text(source.as_bytes()).ok()?;
+            if key.contains('\\') {
+                return None;
+            }
+            key.to_owned()
+        }
+        "string" => literal(node, source)?,
+        _ => return None,
+    };
+    (key.len() <= super::MAX_PATH).then(|| key.encode_utf16().collect())
+}
+
+fn module_table_member(mut node: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let parent = node.parent()?;
+        if wrapper_operand(parent).is_some_and(|operand| operand.id() == node.id()) {
+            node = parent;
+            continue;
+        }
+        return (matches!(parent.kind(), "member_expression" | "subscript_expression")
+            && !passive_method_optional(parent)
+            && parent
+                .child_by_field_name("object")
+                .is_some_and(|object| object.id() == node.id()))
+        .then_some(parent);
+    }
+    None
+}
+
+fn module_table_keys(
+    member: Node<'_>,
+    source: &str,
+    strings: &ConstStringBindings<'_>,
+    budget: &mut FiniteStringBudget,
+    depth: usize,
+) -> Option<StringAlternatives> {
+    if passive_method_optional(member) {
+        return None;
+    }
+    match member.kind() {
+        "member_expression" => {
+            budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
+            let key = module_table_literal_key(member.child_by_field_name("property")?, source)?;
+            budget.copied_units = budget.copied_units.checked_sub(key.len())?;
+            Some(BTreeSet::from([key]))
+        }
+        "subscript_expression" => finite_strings(
+            member.child_by_field_name("index")?,
+            source,
+            strings,
+            budget,
+            depth + 1,
+            None,
+        ),
+        _ => None,
     }
 }
 
@@ -4527,6 +4793,31 @@ fn finite_strings(
             }
             Some(alternatives)
         }
+        "member_expression" | "subscript_expression" => {
+            let object = runtime_operand(node.child_by_field_name("object")?);
+            if object.kind() != "identifier" {
+                return None;
+            }
+            let table = bindings
+                .tables
+                .get(object.utf8_text(source.as_bytes()).ok()?)?;
+            if node.start_byte() < table.available_after {
+                return None;
+            }
+            let keys = module_table_keys(node, source, bindings, budget, depth)?;
+            let mut alternatives = BTreeSet::new();
+            for key in keys {
+                for units in table.properties.get(&key)? {
+                    budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
+                    budget.copied_units = budget.copied_units.checked_sub(units.len())?;
+                    alternatives.insert(units.clone());
+                    if alternatives.len() > MAX_STRING_ALTERNATIVES {
+                        return None;
+                    }
+                }
+            }
+            Some(alternatives)
+        }
         "ternary_expression" => {
             let mut values = finite_strings(
                 node.child_by_field_name("consequence")?,
@@ -6336,6 +6627,275 @@ if (false) { import.meta.resolve('./unused.node'); }
         assert!(analyzed, "{source}: {notices:?}");
         assert!(notices.is_empty(), "{source}: {notices:?}");
         loads.into_iter().map(|load| load.specifier).collect()
+    }
+
+    #[test]
+    fn module_dispatch_tables_capture_own_finite_properties_and_string_aliases() {
+        for (source, language, expected) in [
+            (
+                "const targets={dev:'./dev.cjs',prod:'./prod.cjs'}; const key=active?'dev':'prod'; const selected=targets[key]; const alias=selected; require(alias); require.resolve(targets.dev); import(targets['prod']);",
+                SourceLanguage::JavaScript,
+                vec!["./dev.cjs", "./prod.cjs", "./dev.cjs", "./prod.cjs"],
+            ),
+            (
+                "const prefix='./'; const parts={prefix,suffix:'.cjs',leaf:flag?'one':'two'}; require(parts.prefix+parts.leaf+parts.suffix);",
+                SourceLanguage::JavaScript,
+                vec![],
+            ),
+            (
+                "const prefix='./'; const parts={prefix:prefix,suffix:'.cjs',leaf:flag?'one':'two'}; require(parts.prefix+parts.leaf+parts.suffix);",
+                SourceLanguage::JavaScript,
+                vec!["./one.cjs", "./two.cjs"],
+            ),
+            (
+                "'use strict'; const targets={dev:'./dev.cjs',prod:'./prod.cjs'}; function load(kind){return require(targets[kind]);} load('dev'); load('prod');",
+                SourceLanguage::JavaScript,
+                vec!["./dev.cjs", "./prod.cjs"],
+            ),
+            (
+                "const targets={one:'./one.cjs',two:'./two.cjs'} as const; const key=('one' as const); require((targets as Record<string,string>)[key]);",
+                SourceLanguage::TypeScript,
+                vec!["./one.cjs"],
+            ),
+            (
+                "const targets={'d\\u0065v':'./dev.cjs','☃':'./snow.cjs'}; require(targets.dev); require(targets['☃']);",
+                SourceLanguage::JavaScript,
+                vec!["./dev.cjs", "./snow.cjs"],
+            ),
+        ] {
+            let actual = scan_source_requests(source, language);
+            if expected.is_empty() {
+                assert_eq!(actual, [None], "shorthand needs a separate object proof");
+            } else {
+                assert_eq!(
+                    actual,
+                    expected.into_iter().map(|value| Some(value.to_owned())).collect::<Vec<_>>(),
+                    "{source}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn module_dispatch_tables_refuse_mutation_aliases_escape_and_unproved_keys() {
+        for interference in [
+            "table.dev='./other.cjs';",
+            "if(false){table.dev='./other.cjs';}",
+            "function later(){table.dev='./other.cjs';}",
+            "table['dev'] += '.cjs';",
+            "table.dev++;",
+            "delete table.dev;",
+            "([table.dev]=values);",
+            "({value:table.dev}=values);",
+            "for(table.dev of values){}",
+            "table={dev:'./other.cjs'};",
+            "const alias=table;",
+            "save(table);",
+            "module.exports=table;",
+            "export {table};",
+            "Object.assign(table,{dev:'./other.cjs'});",
+            "Object.defineProperty(table,'dev',{get(){return './other.cjs'}});",
+            "Object.setPrototypeOf(table,other);",
+            "Object.keys(table);",
+            "Reflect.get(table,'dev');",
+            "const {dev}=table;",
+            "function nested(table){}",
+            "function nested({table}){}",
+            "const nested=table=>0;",
+            "try{}catch(table){}",
+            "{ const table={dev:'./other.cjs'}; }",
+            "table[unknown];",
+            "table.missing;",
+            "table.__proto__;",
+            "table.constructor;",
+            "table?.dev;",
+            "table.d\\u0065v;",
+        ] {
+            let source = format!(
+                "const table={{dev:'./dev.cjs'}}; {interference} require(table.dev);"
+            );
+            assert_eq!(
+                scan_source_requests(&source, SourceLanguage::JavaScript),
+                [None],
+                "unproved table must not retain a partial route: {source}",
+            );
+        }
+        for source in [
+            "let table={dev:'./dev.cjs'}; require(table.dev);",
+            "const table={get dev(){return './dev.cjs'}}; require(table.dev);",
+            "const table={...other,dev:'./dev.cjs'}; require(table.dev);",
+            "const table={dev:'./one.cjs','dev':'./two.cjs'}; require(table.dev);",
+            "const table={dev:'./one.cjs','d\\u0065v':'./two.cjs'}; require(table.dev);",
+            "const table={['dev']:'./dev.cjs'}; require(table.dev);",
+            "const table={__proto__:null,dev:'./dev.cjs'}; require(table.dev);",
+            "const table={'__pr\\u006fto__':'./proto.cjs',dev:'./dev.cjs'}; require(table.dev);",
+            "const table={dev:unknown}; require(table.dev);",
+            "const table=Object.freeze({dev:'./dev.cjs'}); require(table.dev);",
+            "const table=['./dev.cjs']; require(table[0]);",
+            "require(table.dev); const table={dev:'./dev.cjs'};",
+            "const table={dev:name}; const name='./dev.cjs'; require(table.dev);",
+            "const name='./dev.cjs'; const table={dev:name}; name='./other.cjs'; require(table.dev);",
+            "const table={dev:'./dev.cjs'}; let key='dev'; require(table[key]);",
+            "const table={dev:'./dev.cjs'}; require(table[flag?'dev':'missing']);",
+            "const table={dev:'./dev.cjs'}; require(table[()=>'dev']);",
+            "const table={dev:'./dev.cjs'}; require(table[(sideEffect(),'dev')]);",
+            "function nested(){const table={dev:'./dev.cjs'}; return require(table.dev);}",
+        ] {
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                [None],
+                "{source}",
+            );
+        }
+    }
+
+    #[test]
+    fn module_dispatch_tables_bound_properties_choices_copy_work_and_graph_sites() {
+        let properties = (0..MAX_STRING_ALTERNATIVES)
+            .map(|index| format!("p{index}:'./dep-{index:02}.cjs'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut keys = format!("'p{}'", MAX_STRING_ALTERNATIVES - 1);
+        for index in (0..MAX_STRING_ALTERNATIVES - 1).rev() {
+            keys = format!("flag?'p{index}':({keys})");
+        }
+        let source = format!("const table={{{properties}}}; require(table[{keys}]);");
+        assert_eq!(
+            scan_source_requests(&source, SourceLanguage::JavaScript),
+            (0..MAX_STRING_ALTERNATIVES)
+                .map(|index| Some(format!("./dep-{index:02}.cjs")))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            scan_source_requests(
+                &format!("const table={{{properties},extra:'./extra.cjs'}}; require(table.p0);"),
+                SourceLanguage::JavaScript,
+            ),
+            [None],
+        );
+        let choices = |prefix: &str| {
+            let mut value = format!("'./{prefix}-16.cjs'");
+            for index in (0..16).rev() {
+                value = format!("flag?'./{prefix}-{index:02}.cjs':({value})");
+            }
+            value
+        };
+        assert_eq!(
+            scan_source_requests(
+                &format!("const table={{a:{},b:{}}}; require(table[flag?'a':'b']);", choices("a"), choices("b")),
+                SourceLanguage::JavaScript,
+            ),
+            [None],
+            "the union of property values also shares the finite-choice bound",
+        );
+        let large_properties = (0..20)
+            .map(|index| format!("p{index}:'{}'", "x".repeat(super::super::MAX_PATH)))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            scan_source_requests(
+                &format!("const table={{{large_properties}}}; require(table.p0);"),
+                SourceLanguage::JavaScript,
+            ),
+            [None],
+        );
+        let source = "const table={a:'./one.cjs',b:'./two.cjs'}; require(table[flag?'a':'b']);";
+        for mut budget in [
+            Budget { ast_nodes: MAX_AST_NODES - 1, ..Budget::default() },
+            Budget { sites: MAX_SITES - 1, ..Budget::default() },
+        ] {
+            assert_eq!(
+                scan(&mut Parser::new(), source.as_bytes(), SourceLanguage::JavaScript, &mut budget)
+                    .unwrap_err()
+                    .code,
+                "ERR_MODULE_GRAPH_LIMIT",
+            );
+        }
+    }
+
+    #[test]
+    fn module_dispatch_tables_keep_exact_routes_capsule_bytes_and_missing_dependencies() {
+        use super::registry::{PinnedModuleRegistry, RequestStyle};
+        let root = tempfile::tempdir().unwrap();
+        let source = "const table={one:'./one.cjs',two:'./two.cjs',optional:'optional'}; require(table[flag?'one':'two']); try{require(table.optional)}catch(error){}";
+        put(root.path(), "app.cjs", source);
+        put(root.path(), "one.cjs", "module.exports='one';");
+        put(root.path(), "two.cjs", "module.exports='two';");
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(!graph.report().fully_resolved);
+        assert_eq!(
+            graph.report().edges.iter().filter(|edge| edge.state == EdgeState::Unresolved).count(),
+            1,
+        );
+        assert_eq!(paths(&graph), ["app.cjs", "one.cjs", "two.cjs"]);
+        let pin = graph.report().input_hash.clone();
+        let original_report = serde_json::to_value(graph.report()).unwrap();
+        let encoded = capsule::encode(&graph).unwrap();
+        put(root.path(), "one.cjs", "throw Error('live source reopened');");
+        put(root.path(), "two.cjs", "throw Error('live source reopened');");
+        put(root.path(), "node_modules/optional/index.js", "module.exports='newly installed';");
+        let restored = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(serde_json::to_value(restored.report()).unwrap(), original_report);
+        let registry = PinnedModuleRegistry::new(restored, &pin).unwrap();
+        let entry = registry.entrypoint();
+        let one = registry.lookup(Some(entry), "./one.cjs", RequestStyle::Require).unwrap();
+        assert_eq!(one.source(), "module.exports='one';");
+        for (referrer, request, style) in [
+            (Some(entry), "./uncaptured.cjs", RequestStyle::Require),
+            (Some(entry), "./one.cjs", RequestStyle::Import),
+            (Some(one.id()), "./two.cjs", RequestStyle::Require),
+        ] {
+            assert_eq!(
+                registry.lookup(referrer, request, style).err().unwrap().code,
+                "ERR_MODULE_REGISTRY_ROUTE",
+            );
+        }
+        assert_eq!(
+            registry.lookup(Some(entry), "optional", RequestStyle::Require).err().unwrap().code,
+            "MODULE_NOT_FOUND",
+        );
+        let changed = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert_ne!(changed.report().input_hash, pin);
+    }
+
+    #[test]
+    fn module_dispatch_tables_refuse_capsules_with_older_incomplete_analysis() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "app.cjs", "const table={dep:'./dep.cjs'}; require(table.dep);");
+        put(root.path(), "dep.cjs", "module.exports=42;");
+        for retain_dependency in [false, true] {
+            let mut graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let current_pin = graph.report().input_hash.clone();
+            // Reproduce the earlier scanner's opaque request, without changing
+            // its source bytes. A capsule pin authenticates that old analysis;
+            // it cannot silently authorize the newly inferred dependency.
+            assert_eq!(graph.report.edges.len(), 1);
+            let edge = &mut graph.report.edges[0];
+            edge.state = EdgeState::NonLiteral;
+            edge.specifier = None;
+            edge.target = None;
+            edge.mappings.clear();
+            graph.report.fully_resolved = false;
+            graph.report.modules.retain(|module| module.id.path == "app.cjs");
+            graph.sources.retain(|id, _| id.path == "app.cjs");
+            if !retain_dependency {
+                graph.report.probes.retain(|probe| probe.path != "dep.cjs");
+                graph.inputs.remove("dep.cjs");
+            }
+            graph.report.input_hash.clear();
+            graph.report.input_hash = compute_input_hash(&graph.report).unwrap();
+            assert_ne!(graph.report.input_hash, current_pin);
+            let encoded = capsule::encode(&graph).unwrap();
+            assert_eq!(
+                capsule::replay(encoded.bytes(), encoded.digest()).err().unwrap().code,
+                if retain_dependency {
+                    "ERR_MODULE_CAPSULE_REPLAY_MISMATCH"
+                } else {
+                    "ERR_MODULE_CAPSULE_INPUT_MISSING"
+                },
+                "even a self-consistent capsule cannot upgrade its retained analysis",
+            );
+        }
     }
 
     #[test]
