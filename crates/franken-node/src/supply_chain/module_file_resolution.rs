@@ -514,6 +514,13 @@ impl Resolver {
             .map(|(_, entry)| entry)
     }
 
+    fn is_directory(&mut self, path: &str) -> Result<bool> {
+        // A file can block a package directory or a trailing-slash lookup
+        // without becoming a source input. Capture its kind, not its payload.
+        self.locate_with_bytes(path, false)
+            .map(|(_, entry)| entry.is_dir())
+    }
+
     /// Resolve link components in order. In particular, a '..' inside link text
     /// applies AFTER preceding links, not to the lexical spelling of their paths.
     /// Raw positive/negative probes and link text are cached once per capture.
@@ -560,7 +567,9 @@ impl Resolver {
                 _ => {}
             }
             let candidate = join(&resolved.join("/"), &part);
-            let next = self.raw_probe_with_bytes(&candidate, read_bytes)?;
+            // Intermediate components establish traversal only. A regular
+            // file here makes the remainder missing, regardless of its size.
+            let next = self.raw_probe_with_bytes(&candidate, read_bytes && pending.is_empty())?;
             if let Entry::Symlink { target, .. } = next.as_ref() {
                 links += 1;
                 if links > MAX_LINK_HOPS {
@@ -1117,7 +1126,7 @@ impl Resolver {
         loop {
             if ancestor.rsplit('/').next() != Some("node_modules") {
                 let package = join(&join(ancestor, "node_modules"), name);
-                if self.probe(&package)?.is_dir() {
+                if self.is_directory(&package)? {
                     if let Some(manifest) = self.manifest(&package)?
                         && manifest.exports
                     {
@@ -1319,7 +1328,7 @@ impl Resolver {
         Ok(None)
     }
     fn index(&mut self, directory: &str) -> Result<Option<String>> {
-        if !self.probe(directory)?.is_dir() {
+        if !self.is_directory(directory)? {
             return Ok(None);
         }
         for name in ["index.js", "index.json", "index.node"] {
@@ -1331,7 +1340,7 @@ impl Resolver {
         Ok(None)
     }
     fn directory(&mut self, directory: &str, mode: ResolutionMode) -> Result<Option<String>> {
-        if !self.probe(directory)?.is_dir() {
+        if !self.is_directory(directory)? {
             return Ok(None);
         }
         let main = self
@@ -1833,6 +1842,50 @@ mod tests {
         );
         root
     }
+    #[test]
+    fn oversized_shadow_does_not_block_outer_package_or_enter_its_capsule() {
+        use source_graph::{GraphOptions, capsule, capture};
+
+        let root = fixture();
+        let app = "nested/app.cjs";
+        let shadow = "nested/node_modules/kit";
+        let outer = "node_modules/kit/feature.cjs";
+        put(root.path(), app, b"module.exports = require('kit/feature.cjs');");
+        put(root.path(), outer, b"module.exports = 42;");
+        put(root.path(), shadow, b"");
+        File::options()
+            .write(true)
+            .open(root.path().join(shadow))
+            .unwrap()
+            .set_len(MAX_FILE as u64 + 1)
+            .unwrap();
+
+        for mode in [ResolutionMode::Import, ResolutionMode::Require] {
+            let selected = run(root.path(), app, "kit/feature.cjs", mode);
+            assert_eq!(selected.report.path, outer);
+            assert_eq!(selected.source_bytes(), b"module.exports = 42;");
+            let observed = selected.report.probes.iter()
+                .find(|probe| probe.path == shadow).unwrap();
+            assert_eq!(observed.kind, ProbeKind::FileMetadata);
+            assert!(observed.bytes.is_none() && observed.sha256.is_none());
+        }
+        assert_eq!(
+            rejected(root.path(), app, "./node_modules/kit/", ResolutionMode::Require),
+            "MODULE_NOT_FOUND"
+        );
+        // A load that actually selects the large file still enforces the cap.
+        assert_eq!(
+            rejected(root.path(), app, "./node_modules/kit", ResolutionMode::Require),
+            "ERR_MODULE_RESOLUTION_LIMIT"
+        );
+
+        let graph = capture(root.path(), app, GraphOptions::default()).unwrap();
+        let encoded = capsule::encode(&graph).unwrap();
+        drop(root);
+        let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(graph.report(), replayed.report());
+    }
+
     #[test]
     fn import_meta_resolve_promotes_only_the_same_observed_file() {
         let root = fixture();
