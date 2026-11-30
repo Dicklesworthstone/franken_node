@@ -16,6 +16,7 @@ use source_syntax::Syntax;
 const MAX_SOURCE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_NODES: usize = 1_000_000;
 const MAX_EDITS: usize = 65_536;
+const MAX_LOADER_PROBE_DEPTH: usize = 64;
 const REWRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -129,17 +130,40 @@ pub(super) fn rewrite_commonjs(source: &str, deadline: Instant) -> Result<(Strin
                                 .child_by_field_name("function")
                                 .is_some_and(|function| function.id() == node.id())
                     });
-                    if !direct_call {
+                    if !direct_call && !passive_commonjs_loader_use(source, node) {
                         return Err("require rebinding, aliasing or property/cache access requires manual migration; no partial source rewrite applied".into());
                     }
                 }
             }
             "call_expression" => {
                 if let Some(function) = node.child_by_field_name("function") {
-                    // Preserve the primary planner's dynamic import barrier
-                    // before considering any CommonJS candidate edit.
                     if function.kind() == "import" {
-                        return Err("dynamic import() usage requires manual CommonJS migration; no partial source rewrite applied".into());
+                        // Dynamic import is valid inside CommonJS. Keep its
+                        // asynchronous load site and options exactly where
+                        // they were; normalize only a proved literal request.
+                        // The ordinary walk still checks every option subtree
+                        // for loader rebinding, aliases and dynamic scope.
+                        let arguments = node
+                            .child_by_field_name("arguments")
+                            .ok_or_else(|| "dynamic import arguments missing".to_owned())?;
+                        let mut argument_cursor = arguments.walk();
+                        let mut actual = arguments
+                            .named_children(&mut argument_cursor)
+                            .filter(|child| child.kind() != "comment");
+                        let literal = actual.next().ok_or_else(|| {
+                            "empty import call requires manual migration".to_owned()
+                        })?;
+                        let options = actual.next();
+                        if actual.next().is_some()
+                            || options.is_some_and(|value| value.kind() == "spread_element")
+                        {
+                            return Err("unsupported dynamic import arguments require manual migration; no partial source rewrite applied".into());
+                        }
+                        let mut findings = BTreeSet::new();
+                        add_literal(source, literal, &mut edits, &mut findings)?;
+                        if !findings.is_empty() {
+                            return Err(findings.into_iter().collect::<Vec<_>>().join("; "));
+                        }
                     }
                     let name = text(source, function);
                     if (function.kind() == "identifier" && name == "eval")
@@ -211,6 +235,102 @@ pub(super) fn rewrite_commonjs(source: &str, deadline: Instant) -> Result<(Strin
             }
         }
     }
+}
+
+/// Read-only CommonJS feature probes must not turn an otherwise rewritable
+/// CLI into a manual migration. Only `typeof require` and strict identity
+/// comparisons of `require.main` with `module` qualify. Neither exposes the
+/// loader or entry module to another call. Loose equality can invoke coercion
+/// hooks, so it retains the same review barrier as escaping/property access.
+/// Binding declarations and mutations elsewhere still visit the main walker.
+fn passive_commonjs_loader_use(source: &str, mut node: Node<'_>) -> bool {
+    let mut main_found = false;
+    for _ in 0..MAX_LOADER_PROBE_DEPTH {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if parent.kind() == "parenthesized_expression"
+            && parenthesized_operand(parent).is_some_and(|operand| operand.id() == node.id())
+        {
+            node = parent;
+            continue;
+        }
+        if !main_found {
+            if parent.kind() == "unary_expression" {
+                return parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| text(source, operator) == "typeof")
+                    && parent
+                        .child_by_field_name("argument")
+                        .is_some_and(|argument| argument.id() == node.id());
+            }
+            let main_property = match parent.kind() {
+                "member_expression" => parent
+                    .child_by_field_name("property")
+                    .is_some_and(|property| text(source, property) == "main"),
+                "subscript_expression" => parent
+                    .child_by_field_name("index")
+                    .is_some_and(|index| {
+                        matches!(text(source, index), "'main'" | "\"main\"" | "`main`")
+                    }),
+                _ => false,
+            };
+            let mut children = parent.walk();
+            if !main_property
+                || !parent
+                    .child_by_field_name("object")
+                    .is_some_and(|object| object.id() == node.id())
+                || parent
+                    .children(&mut children)
+                    .any(|child| child.kind() == "optional_chain")
+            {
+                return false;
+            }
+            main_found = true;
+            node = parent;
+            continue;
+        }
+        if parent.kind() != "binary_expression"
+            || !parent
+                .child_by_field_name("operator")
+                .is_some_and(|operator| matches!(text(source, operator), "===" | "!=="))
+        {
+            return false;
+        }
+        let (Some(left), Some(right)) = (
+            parent.child_by_field_name("left"),
+            parent.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        let mut other = if left.id() == node.id() {
+            right
+        } else if right.id() == node.id() {
+            left
+        } else {
+            return false;
+        };
+        for _ in 0..MAX_LOADER_PROBE_DEPTH {
+            if other.kind() != "parenthesized_expression" {
+                return other.kind() == "identifier" && text(source, other) == "module";
+            }
+            let Some(operand) = parenthesized_operand(other) else {
+                return false;
+            };
+            other = operand;
+        }
+        return false;
+    }
+    false
+}
+
+fn parenthesized_operand(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    let mut children = node
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let operand = children.next()?;
+    children.next().is_none().then_some(operand)
 }
 
 pub(super) fn rewrite_esm(source: &str) -> Rewrite {
@@ -787,6 +907,121 @@ mod tests {
     }
 
     #[test]
+    fn commonjs_main_guards_and_typeof_probes_preserve_their_exact_source() {
+        for guard in [
+            "typeof require === 'function'",
+            "typeof (/* probe */ (require)) !== 'undefined'",
+            "require.main === module",
+            "module !== require.main",
+            "(require /* entry */ . main) === (module)",
+            "((require)['main']) !== ((module))",
+            "module === require[\"main\"]",
+            "require[`main`] === module",
+            "typeof require === 'function' && require.main === module",
+        ] {
+            let source = format!(
+                "const path=require('path');if ({guard}) {{module.exports=path.basename('/a/b');}}"
+            );
+            let expected = source.replacen("'path'", "'node:path'", 1);
+            let (actual, count) =
+                rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+            assert_eq!((actual.as_str(), count), (expected.as_str(), 1), "{guard}");
+            assert_eq!(
+                rewrite_commonjs(&actual, Instant::now() + REWRITE_TIMEOUT).unwrap(),
+                (actual, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn commonjs_literal_imports_preserve_lazy_calls_options_and_module_format() {
+        let source = "#!/usr/bin/env node\r\nconst fs=require('fs');\r\nmodule.exports=async function load(on) {\r\n if (!on) return;\r\n const path=await import(/* deferred */ 'path', options());\r\n const local=await import(`./lazy.mjs`);\r\n return [path,local,import(`fs/promises`)];\r\n};\r\n";
+        let expected = "#!/usr/bin/env node\r\nconst fs=require('node:fs');\r\nmodule.exports=async function load(on) {\r\n if (!on) return;\r\n const path=await import(/* deferred */ 'node:path', options());\r\n const local=await import(`./lazy.mjs`);\r\n return [path,local,import(`node:fs/promises`)];\r\n};\r\n";
+        let (actual, count) =
+            rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+        assert_eq!((actual.as_str(), count), (expected, 3));
+        assert_eq!(
+            rewrite_commonjs(&actual, Instant::now() + REWRITE_TIMEOUT).unwrap(),
+            (actual, 0)
+        );
+    }
+
+    #[test]
+    fn commonjs_probe_exceptions_never_admit_mutated_or_escaping_loaders() {
+        for suffix in [
+            "require = custom;",
+            "function load(require) { return typeof require; }",
+            "const {require} = object;",
+            "const load = require;",
+            "const load = (0, require);",
+            "inspect(require);",
+            "const main = require.main;",
+            "inspect(require.main);",
+            "require.main.exports = {};",
+            "require.main === module.exports;",
+            "require.main == module;",
+            "module != require.main;",
+            "require?.main === module;",
+            "require['ma' + 'in'] === module;",
+            r"require['ma\x69n'] === module;",
+            "require.main = module;",
+            "delete require.main;",
+            "require.cache.path = {exports:{}};",
+            "typeof (require = custom);",
+            "typeof (consume(require));",
+            "typeof (require, 0);",
+            "import('path', {with: (require = custom)});",
+        ] {
+            let source = format!(
+                "const path=require('path');if(typeof require==='function' && require.main===module){{}};{suffix}"
+            );
+            assert!(
+                rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).is_err(),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn commonjs_nonliteral_imports_and_excessive_probe_depth_refuse_every_edit() {
+        for suffix in [
+            "import(runtimeName);",
+            "import(`fs/${part}`);",
+            "import('pa' + 'th');",
+            r"import('p\x61th');",
+            "import(...['path']);",
+            "import('path', ...options);",
+            "import('path', {}, extra);",
+            "import path from 'path';",
+            "export const value=1;",
+        ] {
+            let source = format!("const path=require('path');{suffix}");
+            assert!(
+                rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).is_err(),
+                "{suffix}"
+            );
+        }
+        for operand in ["require", "module"] {
+            let nested = format!(
+                "{}{}{}",
+                "(".repeat(MAX_LOADER_PROBE_DEPTH + 1),
+                operand,
+                ")".repeat(MAX_LOADER_PROBE_DEPTH + 1)
+            );
+            let guard = if operand == "require" {
+                format!("typeof {nested}")
+            } else {
+                format!("require.main === {nested}")
+            };
+            let source = format!("const path=require('path');if({guard}){{}}");
+            assert!(
+                rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).is_err(),
+                "deep {operand} probe exceeded its bound"
+            );
+        }
+    }
+
+    #[test]
     fn multiline_imports_reexports_and_multiple_declarations_keep_exact_trivia() {
         changed(
             "import {\r\n readFile\r\n} /* before from */ from /* spec */ 'fs/promises'; import p from 'path';\r\nexport {\n readFile as read\n} from 'fs/promises';\n",
@@ -974,6 +1209,51 @@ mod tests {
             .current_dir(root)
             .output()
             .expect("real Node required")
+    }
+
+    #[test]
+    fn real_node_commonjs_entry_guards_and_lazy_import_order_remain_equal() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("lazy.mjs"),
+            "console.log('esm-loaded');export const value=7;",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("driver.cjs"),
+            "const app=require('./case.cjs');console.log('driver');app.load().then(()=>console.log('driver-done'));",
+        )
+        .unwrap();
+        let source = "const path=require('path');\nconsole.log('start',this===module.exports);\nasync function load() {\n console.log('load');\n const options=()=>{console.log('options');return {};};\n const builtin=await import('path',options());\n const local=await import('./lazy.mjs');\n console.log(builtin.basename('/a/b'),local.value,path===builtin.default);\n}\nmodule.exports={load};\nif(typeof (require)==='function' && (require.main)===(module)) {\n console.log('main');load().then(()=>console.log('done'));\n} else {console.log('required');}\nconsole.log('sync-end');\n";
+        let (rewritten, count) =
+            rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+        assert_eq!(count, 2);
+        for (entry, expected) in [
+            (
+                "case.cjs",
+                "start true\nmain\nload\noptions\nsync-end\nesm-loaded\nb 7 true\ndone\n",
+            ),
+            (
+                "driver.cjs",
+                "start true\nrequired\nsync-end\ndriver\nload\noptions\nesm-loaded\nb 7 true\ndriver-done\n",
+            ),
+        ] {
+            let run = |program: &str| {
+                fs::write(root.path().join("case.cjs"), program).unwrap();
+                Command::new("node")
+                    .arg(entry)
+                    .current_dir(root.path())
+                    .output()
+                    .expect("real Node required")
+            };
+            let before = run(source);
+            let after = run(&rewritten);
+            assert!(before.status.success(), "{entry}: {:?}", before.stderr);
+            assert!(after.status.success(), "{entry}: {:?}", after.stderr);
+            assert_eq!(before.stdout, expected.as_bytes(), "{entry}");
+            assert_eq!(before.stdout, after.stdout, "{entry}");
+            assert_eq!(before.stderr, after.stderr, "{entry}");
+        }
     }
 
     #[test]

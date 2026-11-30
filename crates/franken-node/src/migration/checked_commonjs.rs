@@ -414,7 +414,7 @@ mod tests {
             "export const value=1;",
             r"const requ\u0069re=custom;",
             "createRequire('/tmp/a.cjs');",
-            "import('node:fs');",
+            "import(runtimeName);",
         ] {
             assert!(
                 rewrite(&format!("const path=require('path');{suffix}"), deadline()).is_err(),
@@ -913,6 +913,44 @@ mod tests {
     }
 
     #[test]
+    fn checked_commonjs_cli_guards_and_lazy_imports_are_measured_before_apply() {
+        let root = project();
+        let source = "const path=require('path');\nasync function main() {\n console.log('before');\n const lazy=await import('path');\n console.log(lazy.basename('/a/b'),path===lazy.default);\n}\nmodule.exports=main;\nif(typeof require==='function' && require.main===module) {main();}\nconsole.log('sync');\n";
+        fs::write(root.path().join("case.test.cjs"), source).unwrap();
+        let preview = planned(root.path());
+        assert_eq!(preview.manual_review_items, 0, "{preview:#?}");
+        assert_eq!(preview.rewrites_planned, 1);
+        assert_eq!(
+            fs::read_to_string(root.path().join("case.test.cjs")).unwrap(),
+            source
+        );
+        let report = pair(root.path());
+        assert_eq!(report.status, CheckedRewriteStatus::Applied, "{report:#?}");
+        let validation = report.validation.as_ref().unwrap();
+        assert_eq!(validation.passed, 1);
+        let row = &validation.cases[0];
+        assert_eq!(row.reference, row.native);
+        assert_eq!(
+            row.reference.as_ref().unwrap().stdout.sha256,
+            hex::encode(sha2::Sha256::digest(b"before\nsync\nb true\n"))
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("case.test.cjs")).unwrap(),
+            source.replace("'path'", "'node:path'")
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join(".migrate-backup/case.test.cjs")).unwrap(),
+            source
+        );
+        let repeated = pair(root.path());
+        assert_eq!(
+            repeated.status,
+            CheckedRewriteStatus::Unchanged,
+            "{repeated:#?}"
+        );
+    }
+
+    #[test]
     fn unsupported_export_conversion_becomes_a_measured_unchanged_plan() {
         let root = project();
         let source =
@@ -965,7 +1003,7 @@ mod tests {
         for source in [
             "function load(require) {\n const path = require('path');\n return path;\n}\nconsole.log(42);\n",
             "const name='path';\nconst path=require(name);\nconsole.log(path.sep);\n",
-            "const path=require('path');import('node:fs');\n",
+            "const path=require('path');const name='node:fs';import(name);\n",
         ] {
             let root = project();
             fs::write(root.path().join("case.test.cjs"), source).unwrap();
