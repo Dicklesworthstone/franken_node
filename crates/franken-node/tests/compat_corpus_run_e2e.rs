@@ -368,6 +368,190 @@ fn write_version_family(root: &Path, dir_name: &str, id: &str, source: &str) {
 }
 
 #[cfg(unix)]
+fn write_project_family(root: &Path) -> Value {
+    let mut cases = Vec::new();
+    for name in ["one", "two"] {
+        let dir = root.join("path").join(name);
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(
+            dir.join("entry.mjs"),
+            "import { value } from './lib/message.mjs'; console.log(value);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lib/message.mjs"),
+            format!("export const value = '{name}';\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("_private.mjs"), "export default 'undeclared';\n").unwrap();
+        cases.push(json!({
+            "id": format!("tc::path::{name}"),
+            "file": format!("{name}/entry.mjs"),
+            "project_files": [format!("{name}/lib/message.mjs")],
+            "band": "core",
+            "risk_band": "critical",
+        }));
+    }
+    let manifest = json!({
+        "schema_version": "compat-corpus-fixture-v2",
+        "api_family": "path",
+        "investigation_bead_id": "bd-reality-20260923-26n9r.12",
+        "cases": cases,
+    });
+    std::fs::write(
+        root.join("path/manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    manifest
+}
+
+#[cfg(unix)]
+#[test]
+fn project_digest_binds_declared_bytes_and_keeps_the_captured_snapshot_immutable() {
+    let root = tempfile::tempdir().unwrap();
+    write_project_family(root.path());
+    let snapshot = capture_corpus(root.path()).unwrap();
+    let original = content_addressed_corpus_version(&snapshot).unwrap();
+    std::fs::write(root.path().join("path/one/lib/unlisted.js"), "unused").unwrap();
+    assert_eq!(corpus_version(root.path()), original);
+    std::fs::write(
+        root.path().join("path/one/lib/message.mjs"),
+        "export const value = 'six';\n",
+    )
+    .unwrap();
+    assert_ne!(corpus_version(root.path()), original);
+    assert_eq!(content_addressed_corpus_version(&snapshot).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_inputs_require_versioned_canonical_paths_within_their_own_case() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let pristine = write_project_family(root.path());
+    let manifest_path = root.path().join("path/manifest.json");
+    let capture = |manifest: &Value| {
+        std::fs::write(&manifest_path, serde_json::to_vec(manifest).unwrap()).unwrap();
+        capture_corpus(root.path())
+    };
+    capture(&pristine).unwrap();
+    let mut legacy = pristine.clone();
+    legacy["schema_version"] = json!("compat-corpus-fixture-v1");
+    assert!(capture(&legacy).is_err(), "v1 cannot silently ignore project_files");
+
+    let helper = "one/lib/message.mjs";
+    for paths in [
+        Value::Null,
+        json!([helper, helper]),
+        json!(["one/entry.mjs"]),
+        json!(["two/lib/message.mjs"]),
+        json!(["one//lib/message.mjs"]),
+        json!(["one/./lib/message.mjs"]),
+        json!(["one/lib/../lib/message.mjs"]),
+        json!(["one/../two/lib/message.mjs"]),
+    ] {
+        let mut invalid = pristine.clone();
+        invalid["cases"][0]["project_files"] = paths.clone();
+        assert!(capture(&invalid).is_err(), "unexpected admission of {paths}");
+    }
+
+    // A second case's entry inside this case's root makes the sandbox
+    // boundary ambiguous, even when its own list omits that entry.
+    std::fs::write(root.path().join("path/one/lib/other.mjs"), "console.log(2)").unwrap();
+    let mut nested = pristine.clone();
+    nested["cases"][1]["file"] = json!("one/lib/other.mjs");
+    nested["cases"][1]["project_files"] = json!(["one/lib/nested-only.mjs"]);
+    std::fs::write(root.path().join("path/one/lib/nested-only.mjs"), "").unwrap();
+    assert!(capture(&nested).is_err(), "overlapping project roots must refuse");
+
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("target.js"), "outside").unwrap();
+    let project_dir = root.path().join("path/one");
+    symlink(outside.path().join("target.js"), project_dir.join("leaf.js")).unwrap();
+    symlink(outside.path(), project_dir.join("linked")).unwrap();
+    for path in ["one/leaf.js", "one/linked/target.js"] {
+        let mut linked = pristine.clone();
+        linked["cases"][0]["project_files"] = json!([path]);
+        assert!(capture(&linked).is_err(), "unexpected admission through {path}");
+    }
+}
+
+#[cfg(all(feature = "engine", unix))]
+#[test]
+fn project_cases_stage_private_frozen_module_trees_in_each_leg() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("corpus");
+    write_project_family(&root);
+    let bin = work.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // Probe the files actually visible to each reference subprocess. Each
+    // changes its own copy before the next leg reads the original helper.
+    let probe = r#"#!/bin/sh
+set -eu
+case "$1" in
+  -e) printf 'node|undefined'; exit 0 ;;
+  --version)
+    case "$0" in */bun) printf '1.3.14\n' ;; *) printf 'v22.14.0\n' ;; esac
+    exit 0 ;;
+esac
+case "$0:$1" in
+  */bun:--no-install|*/node:--no-global-search-paths) shift ;;
+  *) exit 81 ;;
+esac
+case "$1" in
+  one/entry.mjs) own=one; other=two ;;
+  two/entry.mjs) own=two; other=one ;;
+  *) exit 80 ;;
+esac
+test ! -e "$other"
+test ! -e "$own/_private.mjs"
+IFS= read -r line < "$own/lib/message.mjs"
+test "$line" = "export const value = '$own';"
+printf 'export const value = "mutated";\n' > "$own/lib/message.mjs"
+printf '%s\n' "$own"
+"#;
+    write_executable(&bin.join("node"), probe);
+    write_executable(&bin.join("bun"), probe);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_franken-node"))
+        .args([
+            "ops", "compat-corpus-run", "--corpus-root", "corpus", "--out",
+            "results.json", "--require-node-reference", "--json",
+        ])
+        .current_dir(work.path())
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let document: Value = serde_json::from_slice(
+        &std::fs::read(work.path().join("results.json")).unwrap(),
+    )
+    .unwrap();
+    let rows = document["per_test_results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for name in ["one", "two"] {
+        let id = format!("tc::path::{name}");
+        let row = rows.iter().find(|row| row["test_id"] == id.as_str()).unwrap();
+        let expected = sha256_prefixed(format!("{name}\n").as_bytes());
+        for runtime in ["bun", "node", "franken-engine-native"] {
+            let observation = &row["runtime_observations"][runtime];
+            assert_eq!(observation["exit_code"], 0, "{row}");
+            assert_eq!(observation["stdout_digest"], expected.as_str(), "{row}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join(format!("path/{name}/lib/message.mjs"))).unwrap(),
+            format!("export const value = '{name}';\n"),
+        );
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn corpus_version_binds_staged_support_content_and_set() {
     let without_support = tempfile::TempDir::new().expect("tempdir");

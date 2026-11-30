@@ -44,6 +44,7 @@ const DIVERGENCE_FIXTURE_LOCK_RETRY_BACKOFF_MILLIS: [u64; 3] = [100, 200, 400];
 
 #[derive(Debug, Deserialize)]
 struct LockstepCorpusManifest {
+    schema_version: Option<String>,
     cases: Vec<LockstepCorpusCase>,
 }
 
@@ -51,6 +52,7 @@ struct LockstepCorpusManifest {
 struct LockstepCorpusCase {
     id: String,
     file: String,
+    project_files: Option<serde::de::IgnoredAny>,
 }
 
 fn extend_bounded(items: &mut Vec<u8>, new_data: &[u8], max_total_bytes: usize) {
@@ -575,6 +577,16 @@ impl LockstepHarness {
                 manifest_path.display()
             )
         })?;
+
+        // This command runs original paths in place. A project manifest needs
+        // the corpus runner's per-leg staging of its declared input bytes.
+        if manifest.schema_version.as_deref() == Some("compat-corpus-fixture-v2")
+            || manifest.cases.iter().any(|case| case.project_files.is_some())
+        {
+            anyhow::bail!(
+                "project fixture manifests require `ops compat-corpus-run --corpus-root <corpus-root>`"
+            );
+        }
 
         if manifest.cases.is_empty() {
             anyhow::bail!(
@@ -2443,6 +2455,30 @@ mod tests {
             "/configured/franken-engine".to_string()
         });
         assert_eq!(resolved, "/configured/franken-engine");
+    }
+
+    #[test]
+    fn project_corpus_manifest_requires_the_runner_that_stages_declared_files() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = root.path().join("app.js");
+        std::fs::write(&entry, "console.log(42)").unwrap();
+        let path = root.path().join("manifest.json");
+        let mut manifest = serde_json::json!({"cases": [{"id": "app", "file": "app.js"}]});
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        assert_eq!(
+            LockstepHarness::resolve_lockstep_corpus_entries(&path).unwrap(),
+            Some(vec![entry])
+        );
+        manifest["schema_version"] = serde_json::json!("compat-corpus-fixture-v2");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let error = LockstepHarness::resolve_lockstep_corpus_entries(&path).unwrap_err();
+        assert!(error.to_string().contains("ops compat-corpus-run"));
+
+        manifest["schema_version"] = serde_json::json!("compat-corpus-fixture-v1");
+        manifest["cases"][0]["project_files"] = serde_json::json!(["lib.cjs"]);
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let error = LockstepHarness::resolve_lockstep_corpus_entries(&path).unwrap_err();
+        assert!(error.to_string().contains("ops compat-corpus-run"));
     }
 
     #[test]

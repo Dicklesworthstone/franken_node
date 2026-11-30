@@ -1,7 +1,7 @@
 //! bd-kfseq: genuine compatibility-corpus lockstep runner.
 //!
 //! Walks the committed compat-corpus fixture tree (one
-//! `compat-corpus-fixture-v1` manifest per Node API family), executes every
+//! manifest per Node API family, optionally with case-private projects), executes every
 //! case on Bun plus the native in-process franken_engine (a fresh
 //! `franken-node run --console-only` subprocess of this very binary). Release
 //! mode additionally requires a distinct, identity-checked Node.js reference
@@ -82,6 +82,10 @@ use crate::{
 
 /// Manifest schema accepted for per-family corpus fixture directories.
 pub const CORPUS_FIXTURE_SCHEMA_VERSION: &str = "compat-corpus-fixture-v1";
+pub const PROJECT_CORPUS_FIXTURE_SCHEMA_VERSION: &str = "compat-corpus-fixture-v2";
+/// Additional regular files owned by one project case and all project cases.
+pub const MAX_PROJECT_FILES_PER_CASE: usize = 64;
+pub const MAX_PROJECT_FILES_TOTAL: usize = 4_096;
 /// Upper bound on total cases across every family manifest.
 pub const MAX_CORPUS_TOTAL_CASES: usize = 4_096;
 /// Upper bound for one family manifest read (parser-bomb defense).
@@ -127,6 +131,11 @@ const CORPUS_PROCESS_ALIASES: [&str; 6] = ["cat", "echo", "false", "printf", "sh
 pub struct CorpusCaseSpec {
     pub id: String,
     pub file: String,
+    /// Explicit additional files under this entry's private parent directory.
+    /// Omission retains family-wide underscore helpers. An empty array selects
+    /// project semantics with just the entry itself.
+    #[serde(default, deserialize_with = "deserialize_project_files")]
+    pub project_files: Option<Vec<String>>,
     #[serde(default)]
     pub api: Option<String>,
     #[serde(default)]
@@ -140,7 +149,16 @@ pub struct CorpusCaseSpec {
     pub suppress_runtime_warnings: bool,
 }
 
-/// One per-family corpus fixture manifest (`compat-corpus-fixture-v1`).
+fn deserialize_project_files<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(Some)
+}
+
+/// One per-family corpus fixture manifest.
 #[derive(Clone, Debug, Deserialize)]
 pub struct CorpusFamilyManifest {
     pub schema_version: String,
@@ -186,6 +204,7 @@ struct SnapshotCase {
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     staged_relative_path: PathBuf,
     source_bytes: Vec<u8>,
+    project_files: Option<Vec<SnapshotSupportFile>>,
 }
 
 #[derive(Debug)]
@@ -402,6 +421,7 @@ fn capture_corpus_with_probe(
     }
 
     let mut snapshot_bytes = 0usize;
+    let mut project_file_count = 0usize;
     let mut manifests = Vec::with_capacity(open_families.len());
     let mut snapshot_cases = Vec::new();
     let mut seen_ids = BTreeSet::new();
@@ -463,6 +483,45 @@ fn capture_corpus_with_probe(
             if snapshot_cases.len() >= MAX_CORPUS_TOTAL_CASES {
                 bail!("corpus exceeds the {MAX_CORPUS_TOTAL_CASES}-case bound; refusing to run");
             }
+            let project_files = if let Some(paths) = &case.project_files {
+                project_file_count = project_file_count
+                    .checked_add(paths.len())
+                    .context("corpus project file count overflow")?;
+                if project_file_count > MAX_PROJECT_FILES_TOTAL {
+                    bail!("corpus exceeds the {MAX_PROJECT_FILES_TOTAL}-project-file limit");
+                }
+                let mut files = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let staged = Path::new(path);
+                    let relative = Path::new(&family.key).join(staged);
+                    let bytes = read_verified_relative_file(
+                        &family.descriptor,
+                        staged,
+                        &relative,
+                        CaptureKind::SupportDirectory,
+                        CaptureKind::Support,
+                        MAX_CASE_FILE_BYTES,
+                        probe,
+                        &mut directory_identities,
+                    )
+                    .with_context(|| format!("capture project file {path:?} for {}", case.id))?;
+                    add_bounded_bytes(
+                        &mut snapshot_bytes,
+                        bytes.len(),
+                        MAX_CORPUS_SNAPSHOT_BYTES,
+                        "corpus executable-input snapshot",
+                    )?;
+                    files.push(SnapshotSupportFile {
+                        corpus_relative_path: normalized_relative_path(&relative, "project file")?,
+                        staged_relative_path: staged.to_owned(),
+                        bytes,
+                    });
+                }
+                files.sort_by(|a, b| a.corpus_relative_path.cmp(&b.corpus_relative_path));
+                Some(files)
+            } else {
+                None
+            };
             let source_bytes = read_verified_relative_file(
                 &family.descriptor,
                 &staged_relative_path,
@@ -499,16 +558,18 @@ fn capture_corpus_with_probe(
                 );
             }
             let family_support_dirs = support_dirs.entry(family.key.clone()).or_default();
-            family_support_dirs.insert(PathBuf::new());
-            let mut support_parent = staged_relative_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty());
-            while let Some(relative_parent) = support_parent {
-                let next_parent = relative_parent
+            if project_files.is_none() {
+                family_support_dirs.insert(PathBuf::new());
+                let mut support_parent = staged_relative_path
                     .parent()
-                    .filter(|ancestor| !ancestor.as_os_str().is_empty());
-                family_support_dirs.insert(relative_parent.to_path_buf());
-                support_parent = next_parent;
+                    .filter(|parent| !parent.as_os_str().is_empty());
+                while let Some(relative_parent) = support_parent {
+                    let next_parent = relative_parent
+                        .parent()
+                        .filter(|ancestor| !ancestor.as_os_str().is_empty());
+                    family_support_dirs.insert(relative_parent.to_path_buf());
+                    support_parent = next_parent;
+                }
             }
 
             snapshot_cases.push(SnapshotCase {
@@ -528,6 +589,7 @@ fn capture_corpus_with_probe(
                 )?,
                 staged_relative_path,
                 source_bytes,
+                project_files,
             });
         }
     }
@@ -657,12 +719,14 @@ fn validate_family_manifest(
     manifest_relative: &Path,
 ) -> Result<()> {
     let manifest_display = corpus_root.join(manifest_relative);
-    if manifest.schema_version != CORPUS_FIXTURE_SCHEMA_VERSION {
+    if !matches!(
+        manifest.schema_version.as_str(),
+        CORPUS_FIXTURE_SCHEMA_VERSION | PROJECT_CORPUS_FIXTURE_SCHEMA_VERSION
+    ) {
         bail!(
-            "corpus manifest {} has schema_version `{}`; only `{}` is supported",
+            "corpus manifest {} has unsupported schema_version {}",
             manifest_display.display(),
-            manifest.schema_version,
-            CORPUS_FIXTURE_SCHEMA_VERSION
+            manifest.schema_version
         );
     }
     if manifest.api_family.trim().is_empty() {
@@ -677,7 +741,80 @@ fn validate_family_manifest(
             manifest_display.display()
         );
     }
+    if manifest.cases.len() > MAX_CORPUS_TOTAL_CASES {
+        bail!("corpus exceeds the {MAX_CORPUS_TOTAL_CASES}-case bound; refusing to run");
+    }
+    if manifest.cases.iter().any(|case| case.project_files.is_some()) {
+        if manifest.schema_version != PROJECT_CORPUS_FIXTURE_SCHEMA_VERSION {
+            bail!("project_files requires {PROJECT_CORPUS_FIXTURE_SCHEMA_VERSION}");
+        }
+        validate_project_layout(manifest)?;
+    }
     Ok(())
+}
+
+fn validate_project_layout(manifest: &CorpusFamilyManifest) -> Result<()> {
+    let mut roots = BTreeSet::new();
+    for case in &manifest.cases {
+        let Some(files) = &case.project_files else {
+            continue;
+        };
+        if files.len() > MAX_PROJECT_FILES_PER_CASE {
+            bail!("project case {} exceeds the additional file count limit", case.id);
+        }
+        let entry = canonical_project_path(&case.file)?;
+        let root = entry
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("project entry must have a dedicated parent directory")?;
+        if !roots.insert(root) {
+            bail!("multiple project cases share root {}", root.display());
+        }
+        let mut paths = BTreeSet::from([entry]);
+        for name in files {
+            let path = canonical_project_path(name)?;
+            if path == root || !path.starts_with(root) {
+                bail!("project file {name:?} must be below {}", root.display());
+            }
+            if !paths.insert(path) {
+                bail!("duplicate project path {name:?} in case {}", case.id);
+            }
+        }
+        for path in &paths {
+            if path.ancestors().skip(1).any(|parent| paths.contains(parent)) {
+                bail!("project file/directory collision at {}", path.display());
+            }
+        }
+    }
+    // Validate after collecting every root, independent of manifest order.
+    // A legacy case cannot cause support discovery inside a private project.
+    for case in &manifest.cases {
+        let entry = validated_case_relative_path(&case.id, &case.file)?;
+        let own_root = case.project_files.as_ref().and(entry.parent());
+        if entry
+            .ancestors()
+            .any(|p| Some(p) != own_root && roots.contains(p))
+        {
+            bail!("corpus case {} overlaps another case's project root", case.id);
+        }
+    }
+    Ok(())
+}
+
+fn canonical_project_path(name: &str) -> Result<&Path> {
+    if name.is_empty() || name.len() > 4096 || name.trim() != name || name.starts_with('-')
+        || name.contains(['\\', ':']) || name.chars().any(char::is_control)
+        || name.split('/').count() > 64
+        || name.split('/').any(|part| {
+            matches!(part, "" | "." | "..")
+                || [".git", ".beads", ".franken-node", "franken_node.toml"]
+                    .iter()
+                    .any(|reserved| part.eq_ignore_ascii_case(reserved))
+        })
+    {
+        bail!("noncanonical or reserved project file path: {name:?}");
+    }
+    Ok(Path::new(name))
 }
 
 fn validate_case_spec(case: &CorpusCaseSpec) -> Result<()> {
@@ -1180,7 +1317,12 @@ fn add_bounded_bytes(total: &mut usize, added: usize, limit: usize, label: &str)
 /// exposes 128 digest bits.
 pub fn content_addressed_corpus_version(snapshot: &CorpusSnapshot) -> Result<String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"ccg_corpus_content_version_v2\0");
+    let has_projects = snapshot.cases.iter().any(|case| case.project_files.is_some());
+    if has_projects {
+        hasher.update(b"ccg_corpus_content_version_v3\0");
+    } else {
+        hasher.update(b"ccg_corpus_content_version_v2\0");
+    }
     hasher.update(b"manifests\0");
     hash_count(&mut hasher, snapshot.manifests.len())?;
     for manifest in &snapshot.manifests {
@@ -1206,6 +1348,19 @@ pub fn content_addressed_corpus_version(snapshot: &CorpusSnapshot) -> Result<Str
             None => hasher.update([0]),
         }
         hash_field(&mut hasher, &case.source_bytes)?;
+        if has_projects {
+            match &case.project_files {
+                None => hasher.update([0]),
+                Some(files) => {
+                    hasher.update([1]);
+                    hash_count(&mut hasher, files.len())?;
+                    for file in files {
+                        hash_field(&mut hasher, file.corpus_relative_path.as_bytes())?;
+                        hash_field(&mut hasher, &file.bytes)?;
+                    }
+                }
+            }
+        }
     }
 
     let support_count: usize = snapshot
@@ -1223,7 +1378,8 @@ pub fn content_addressed_corpus_version(snapshot: &CorpusSnapshot) -> Result<Str
     }
 
     let digest = hex::encode(hasher.finalize());
-    Ok(format!("compat-corpus-v2-{}", &digest[..32]))
+    let version = if has_projects { "v3" } else { "v2" };
+    Ok(format!("compat-corpus-{version}-{}", &digest[..32]))
 }
 
 fn hash_count(hasher: &mut Sha256, count: usize) -> Result<()> {
@@ -1339,6 +1495,15 @@ fn configure_runtime_leg_environment(command: &mut Command, suppress_runtime_war
         // Do not let the operator's launch environment silently widen this
         // fixture-scoped exception to the rest of the corpus.
         command.env_remove(NODE_NO_WARNINGS_ENV);
+    }
+}
+
+/// Project legs load staged sources without inheriting operator loader hooks.
+/// This input policy does not sandbox arbitrary guest filesystem or network I/O.
+#[cfg(feature = "engine")]
+fn remove_project_loader_overrides(command: &mut Command) {
+    for key in ["NODE_OPTIONS", "NODE_PATH", "BUN_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
+        command.env_remove(key);
     }
 }
 
@@ -2068,6 +2233,10 @@ pub fn run_corpus(
         // Reference leg sandbox: same workspace scaffold as the franken leg so
         // filesystem-observing fixtures receive identical ambient inputs.
         let mut bun_cmd = Command::new(&bun_executable);
+        if snapshot_case.project_files.is_some() {
+            bun_cmd.arg("--no-install");
+            remove_project_loader_overrides(&mut bun_cmd);
+        }
         bun_cmd
             .arg(&snapshot_case.staged_relative_path)
             .current_dir(&bun_dir);
@@ -2082,6 +2251,10 @@ pub fn run_corpus(
                 .zip(node_dir.as_ref())
                 .map(|((node_executable, _), node_dir)| {
                     let mut command = Command::new(node_executable);
+                    if snapshot_case.project_files.is_some() {
+                        command.arg("--no-global-search-paths");
+                        remove_project_loader_overrides(&mut command);
+                    }
                     command
                         .arg(&snapshot_case.staged_relative_path)
                         .current_dir(node_dir);
@@ -2108,6 +2281,10 @@ pub fn run_corpus(
             .env("XDG_STATE_HOME", state_home.path());
         #[cfg(windows)]
         franken_cmd.env("LOCALAPPDATA", state_home.path());
+        if snapshot_case.project_files.is_some() {
+            franken_cmd.arg("--frozen-modules");
+            remove_project_loader_overrides(&mut franken_cmd);
+        }
         configure_runtime_leg_environment(&mut franken_cmd, case.suppress_runtime_warnings);
         if process_authority.is_some() {
             configure_child_process_leg_environment(&mut franken_cmd);
@@ -2526,7 +2703,7 @@ fn stage_snapshot_case(case: &SnapshotCase, family: &SnapshotFamily, sandbox: &P
         &case.source_bytes,
         "corpus case",
     )?;
-    for support in &family.support_files {
+    for support in case.project_files.as_deref().unwrap_or(&family.support_files) {
         write_staged_input(
             sandbox,
             &support.staged_relative_path,
@@ -2573,6 +2750,11 @@ fn preflight_snapshot_targets(snapshot: &CorpusSnapshot, template: &Path) -> Res
             &case.staged_relative_path,
             &format!("corpus case `{}`", case.case.test_id),
         )?;
+        if let Some(files) = &case.project_files {
+            for file in files {
+                preflight_staged_path(template, &file.staged_relative_path, "corpus project file")?;
+            }
+        }
     }
     for family in snapshot.families.values() {
         for support in &family.support_files {
