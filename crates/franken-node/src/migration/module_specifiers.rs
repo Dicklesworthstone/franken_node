@@ -223,6 +223,12 @@ pub(super) fn rewrite_typescript(source: &str, tsx: bool) -> Rewrite {
     rewrite(source, if tsx { Syntax::Tsx } else { Syntax::TypeScript })
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RelativeLoad {
+    Import(String),
+    Require(String),
+}
+
 /// Discover literal relative load sites using the same complete-program
 /// grammar as rewriting. This is a source inventory, not proof that a branch
 /// executes or that a local `require` binding is Node's loader. Type-only
@@ -231,7 +237,7 @@ pub(super) fn relative_module_specifiers(
     source: &str,
     path: &Path,
     deadline: Instant,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<RelativeLoad>, String> {
     let syntax = match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension) if extension.eq_ignore_ascii_case("tsx") => Syntax::Tsx,
         Some(extension)
@@ -299,7 +305,15 @@ pub(super) fn relative_module_specifiers(
             {
                 let specifier = &raw[1..raw.len() - 1];
                 if specifier.starts_with("./") || specifier.starts_with("../") {
-                    specifiers.insert(specifier.to_owned());
+                    let require = node.kind() == "import_require_clause"
+                        || node.child_by_field_name("function").is_some_and(|f| {
+                            f.kind() == "identifier" && text(source, f) == "require"
+                        });
+                    specifiers.insert(if require {
+                        RelativeLoad::Require(specifier.to_owned())
+                    } else {
+                        RelativeLoad::Import(specifier.to_owned())
+                    });
                     if specifiers.len() > MAX_EDITS {
                         return Err("module graph request count limit exceeded".into());
                     }
@@ -596,6 +610,7 @@ fn add_literal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use RelativeLoad::{Import, Require};
     use std::fs;
     use std::process::{Command, Output};
 
@@ -632,14 +647,14 @@ mod tests {
         assert_eq!(
             found,
             [
-                "./common.cts",
-                "./dynamic.mts",
-                "./effect.ts",
-                "./empty-import.ts",
-                "./inline-exports.ts",
-                "./inline-types.ts",
-                "./reexport.ts",
-                "./value.mts",
+                Import("./dynamic.mts".into()),
+                Import("./effect.ts".into()),
+                Import("./empty-import.ts".into()),
+                Import("./inline-exports.ts".into()),
+                Import("./inline-types.ts".into()),
+                Import("./reexport.ts".into()),
+                Import("./value.mts".into()),
+                Require("./common.cts".into()),
             ]
         );
     }
@@ -656,7 +671,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         assert_eq!(
             relative_module_specifiers(source, Path::new("view.tsx"), deadline).unwrap(),
-            ["./inside-expression.ts", "./view.tsx"]
+            [Import("./inside-expression.ts".into()), Import("./view.tsx".into())]
         );
         assert!(relative_module_specifiers(source, Path::new("view.ts"), deadline).is_err());
     }
@@ -672,7 +687,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(5)
             )
             .unwrap(),
-            ["./value.cts"]
+            [Require("./value.cts".into())]
         );
     }
 
@@ -697,10 +712,10 @@ mod tests {
             )
             .unwrap(),
             [
-                "./assertion-live.ts",
-                "./cast-live.ts",
-                "./generic-live.ts",
-                "./satisfies-live.ts",
+                Import("./assertion-live.ts".into()),
+                Import("./cast-live.ts".into()),
+                Import("./generic-live.ts".into()),
+                Import("./satisfies-live.ts".into()),
             ]
         );
     }
@@ -727,7 +742,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(5),
                 )
                 .unwrap(),
-                ["./live.ts", "./types.ts"]
+                [Import("./live.ts".into()), Import("./types.ts".into())]
             );
         }
     }

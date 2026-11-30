@@ -5149,9 +5149,17 @@ fn collect_module_graph_files(
 
         let source = read_file_bounded(&path).map_err(|error| error.to_string())?;
         let base_dir = path.parent().unwrap_or(&project_root);
-        for specifier in module_specifiers::relative_module_specifiers(&source, &path, deadline)? {
+        let importer_url = url::Url::from_file_path(&path).ok();
+        for load in module_specifiers::relative_module_specifiers(&source, &path, deadline)? {
+            let candidate = match load {
+                module_specifiers::RelativeLoad::Require(name) => base_dir.join(name),
+                module_specifiers::RelativeLoad::Import(name) => {
+                    let importer = importer_url.as_ref().ok_or("invalid importer file URL")?;
+                    relative_import_file(importer, &name)?
+                }
+            };
             if let Some(next_path) =
-                resolve_relative_module_specifier(&project_root, base_dir, &specifier)
+                resolve_migration_source_path(&project_root, &candidate)
                 && !discovered.contains(&next_path)
             {
                 if pending.len() == MAX_PENDING_DIRS {
@@ -5168,18 +5176,30 @@ fn collect_module_graph_files(
         .collect())
 }
 
-fn resolve_relative_module_specifier(
-    project_root: &Path,
-    base_dir: &Path,
-    specifier: &str,
-) -> Option<PathBuf> {
-    let specifier = specifier
-        .split_once('?')
-        .map_or(specifier, |(path, _query)| path)
-        .split_once('#')
-        .map_or(specifier, |(path, _fragment)| path);
-    let candidate = base_dir.join(specifier);
-    resolve_migration_source_path(project_root, &candidate)
+/// ESM resolves a relative request as a URL. The migration inventory counts
+/// physical sources once even when multiple URL identities address one file.
+fn relative_import_file(importer: &url::Url, specifier: &str) -> Result<PathBuf, String> {
+    let url = importer.join(specifier).map_err(|error| error.to_string())?;
+    // to_file_path accepts malformed percent escapes on Unix. Node requires a
+    // decodable path and rejects encoded separators before filesystem lookup.
+    let mut bytes = url.path().bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(|b| char::from(b).to_digit(16));
+            let low = bytes.next().and_then(|b| char::from(b).to_digit(16));
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err("invalid percent escape in relative module URL".into());
+            };
+            if matches!((high * 16 + low) as u8, 0 | b'/' | b'\\') {
+                return Err("encoded separator or NUL in relative module URL".into());
+            }
+        }
+    }
+    let path = url.to_file_path().map_err(|()| "invalid module file URL")?;
+    if path.to_str().is_none() {
+        return Err("invalid UTF-8 in relative module URL".into());
+    }
+    Ok(path)
 }
 
 /// Discovery is informational; it never rewrites an import or substitutes
@@ -6349,6 +6369,26 @@ mod tests {
         assert!(graph_entry.detail.contains("src/index.js"));
         assert!(graph_entry.detail.contains("src/util.js"));
         assert!(graph_entry.detail.contains("src/nested.mjs"));
+    }
+
+    #[test]
+    fn migration_import_urls_refuse_invalid_path_escapes() {
+        let root = tempfile::tempdir().unwrap();
+        let importer = url::Url::from_file_path(root.path().join("app.js")).unwrap();
+        for specifier in [
+            "./bad%.js",
+            "./bad%0g.js",
+            "./bad%2fpart.js",
+            "./bad%5Cpart.js",
+            "./bad%00.js",
+            "./bad%ff.js",
+        ] {
+            assert!(relative_import_file(&importer, specifier).is_err(), "{specifier}");
+        }
+        assert_eq!(
+            relative_import_file(&importer, "./valid.js?value=%2f#%00").unwrap(),
+            root.path().join("valid.js"),
+        );
     }
 
     #[test]

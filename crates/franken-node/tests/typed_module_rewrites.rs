@@ -174,6 +174,61 @@ fn typed_package_graph_discovers_runtime_sources_and_ignores_types_and_text() {
 }
 
 #[test]
+fn migration_graph_preserves_literal_require_paths_and_decodes_import_urls() {
+    let root = project("commonjs");
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"name":"mixed-loads","type":"commonjs","scripts":{"start":"node entry.cjs"}}"#,
+    )
+    .unwrap();
+    let entry = r#"
+        require('./asset%20name.cjs');
+        require('./tag#part.cjs');
+        require('./tag?part.cjs');
+        (async () => {
+            await import('./asset%20name.cjs');
+            await import('./child%23x.mjs?instance=1');
+            await import('./child%23x.mjs#another');
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    "#;
+    fs::write(root.path().join("entry.cjs"), entry).unwrap();
+    let files = [
+        "asset name.cjs",
+        "asset%20name.cjs",
+        "child#x.mjs",
+        "tag#part.cjs",
+        "tag?part.cjs",
+    ];
+    for name in files {
+        fs::write(root.path().join(name), format!("console.log({name:?});")).unwrap();
+    }
+    fs::write(root.path().join("tag.js"), "throw new Error('wrong file');").unwrap();
+    let output = Command::new("node")
+        .arg("entry.cjs")
+        .current_dir(root.path())
+        .output()
+        .expect("real Node required");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut observed: Vec<_> = stdout.lines().collect();
+    observed.sort_unstable();
+    observed.dedup();
+    assert_eq!(observed, files);
+
+    let report = run_rewrite(root.path(), false).unwrap();
+    let graph = report
+        .entries
+        .iter()
+        .find(|entry| entry.action == migration::MigrationRewriteAction::ModuleGraphDiscovery)
+        .expect("module graph discovery");
+    assert!(graph.detail.contains("6 JS/MJS/CJS file(s)"), "{graph:#?}");
+    for name in observed {
+        assert!(graph.detail.contains(name), "{graph:#?}");
+    }
+    assert!(!graph.detail.contains("tag.js"), "{graph:#?}");
+}
+
+#[test]
 fn ambiguous_typed_graph_reports_manual_review_without_partial_discovery() {
     let root = project("module");
     fs::write(
