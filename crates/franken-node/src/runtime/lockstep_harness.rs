@@ -480,17 +480,42 @@ impl LockstepHarness {
         }
         let input_scope = Self::capture_input_scope(app_path)?;
         if let Some(corpus_entries) = Self::resolve_lockstep_corpus_entries(app_path)? {
-            for entry in corpus_entries {
+            return Self::verify_corpus_entries(&corpus_entries, |entry| {
                 input_scope.enforce_reference_execution()?;
-                self.verify_lockstep_entry(&entry, emit_fixtures, &input_scope)
-                    .with_context(|| {
-                        format!("lockstep corpus fixture failed: {}", entry.display())
-                    })?;
-            }
-            return Ok(());
+                self.verify_lockstep_entry(entry, emit_fixtures, &input_scope)
+            });
         }
 
-        self.verify_lockstep_entry(app_path, emit_fixtures, &input_scope)
+        let report = self.verify_lockstep_entry(app_path, emit_fixtures, &input_scope)?;
+        Self::ensure_report_passes(&report)
+    }
+
+    fn verify_corpus_entries(
+        entries: &[PathBuf],
+        mut verify_case: impl FnMut(&Path) -> Result<DivergenceReport>,
+    ) -> Result<()> {
+        let mut divergences = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            // A completed comparison has an oracle verdict. A supervisor,
+            // containment or evidence error does not, and stops further launches.
+            let report = verify_case(entry).with_context(|| {
+                format!(
+                    "lockstep corpus fixture failed: {} ({} of {} comparisons completed, {} diverged)",
+                    entry.display(), index, entries.len(), divergences.len()
+                )
+            })?;
+            if let Err(error) = Self::ensure_report_passes(&report) {
+                divergences.push(format!("{}: {error}", entry.display()));
+            }
+        }
+        anyhow::ensure!(
+            divergences.is_empty(),
+            "lockstep corpus: {} of {} comparisons diverged\n{}",
+            divergences.len(),
+            entries.len(),
+            divergences.join("\n")
+        );
+        Ok(())
     }
 
     fn capture_input_scope(
@@ -615,7 +640,7 @@ impl LockstepHarness {
         app_path: &Path,
         emit_fixtures: bool,
         original_scope: &crate::runtime::safe_mode::AdmittedSafeModeProject,
-    ) -> Result<()> {
+    ) -> Result<DivergenceReport> {
         let input_scope = Self::capture_input_scope(app_path)?;
         let mut oracle = RuntimeOracle::new("lockstep-harness-trace", 100);
 
@@ -731,7 +756,7 @@ impl LockstepHarness {
         })?;
         println!("{}", canonical_json);
 
-        Self::ensure_report_passes(&report)
+        Ok(report)
     }
 
     fn ensure_report_passes(report: &DivergenceReport) -> Result<()> {
@@ -3264,6 +3289,58 @@ mod tests {
                 details: BTreeMap::new(),
             }],
         }
+    }
+
+    #[test]
+    fn corpus_runs_past_completed_divergences_and_retains_each_verdict() {
+        let entries = ["a.js", "b.js", "c.js", "d.js"].map(PathBuf::from);
+        let mut visited = Vec::new();
+        let error = LockstepHarness::verify_corpus_entries(&entries, |entry| {
+            visited.push(entry.to_path_buf());
+            let verdict = if entry == entries[0] {
+                OracleVerdict::BlockRelease {
+                    blocking_divergence_ids: vec!["blocked".into()],
+                }
+            } else if entry == entries[2] {
+                OracleVerdict::RequiresReceipt {
+                    pending_divergence_ids: vec!["pending".into()],
+                }
+            } else {
+                OracleVerdict::Pass
+            };
+            Ok(sample_divergence_report(verdict))
+        })
+        .expect_err("completed divergences must block the corpus");
+        assert_eq!(visited.as_slice(), &entries);
+        let message = error.to_string();
+        assert!(message.contains("2 of 4 comparisons diverged"));
+        assert!(message.contains("a.js: lockstep verification diverged; verdict=block_release"));
+        assert!(message.contains("c.js: lockstep verification diverged; verdict=requires_receipt"));
+
+        LockstepHarness::verify_corpus_entries(&entries, |_| {
+            Ok(sample_divergence_report(OracleVerdict::Pass))
+        })
+        .expect("every completed comparison passed");
+    }
+
+    #[test]
+    fn corpus_stops_before_next_launch_on_operational_error() {
+        let entries = ["a.js", "b.js", "c.js"].map(PathBuf::from);
+        let mut visited = Vec::new();
+        let error = LockstepHarness::verify_corpus_entries(&entries, |entry| {
+            visited.push(entry.to_path_buf());
+            if entry == entries[1] {
+                anyhow::bail!("reference execution refused");
+            }
+            Ok(sample_divergence_report(OracleVerdict::BlockRelease {
+                blocking_divergence_ids: vec!["blocked".into()],
+            }))
+        })
+        .expect_err("reference refusal must abort the campaign");
+        assert_eq!(visited.as_slice(), &entries[..2]);
+        let message = format!("{error:#}");
+        assert!(message.contains("b.js (1 of 3 comparisons completed, 1 diverged)"));
+        assert!(message.contains("reference execution refused"));
     }
 
     #[test]
