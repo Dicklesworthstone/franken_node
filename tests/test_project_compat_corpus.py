@@ -173,7 +173,7 @@ class CorpusTests(unittest.TestCase):
                     receipt = runner.supervise(runner.reference_command(node, case),
                                                base / "execution", cwd=workspace, wall_time_ms=10000,
                                                max_output_bytes=1024 * 1024,
-                                               stdin_data=case["stdin"].encode("utf-8") if "stdin" in case else None)
+                                               stdin_data=runner.content_bytes(case["stdin"], "stdin") if "stdin" in case else None)
                     expected = dict(case["expected"])
                     if node_major >= 25 and case["id"] in node_25_plus_stdout:
                         expected["stdout"] = node_25_plus_stdout[case["id"]]

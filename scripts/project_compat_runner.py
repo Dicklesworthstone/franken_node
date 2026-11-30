@@ -29,6 +29,8 @@ all completed runtime observations and do not stop later cases.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
@@ -103,6 +105,23 @@ def relative_path(value: Any) -> str:
     return name
 
 
+def content_bytes(value: Any, label: str) -> bytes:
+    """Decode an ordinary text value or an explicit, bounded binary payload."""
+    if isinstance(value, str):
+        return _text(value, label, MAX_PROJECT_BYTES).encode("utf-8")
+    _keys(value, {"base64"}, set(), label)
+    data = value["base64"]
+    if not isinstance(data, str) or len(data) > 4 * ((MAX_PROJECT_BYTES + 2) // 3):
+        raise ValueError(f"{label}: invalid or oversized base64 payload")
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError(f"{label}: invalid base64 payload") from error
+    if len(decoded) > MAX_PROJECT_BYTES or base64.b64encode(decoded).decode("ascii") != data:
+        raise ValueError(f"{label}: oversized or noncanonical base64 payload")
+    return decoded
+
+
 def validate_corpus(corpus: Any) -> dict[str, Any]:
     _keys(corpus, {"schema_version", "cases"}, {"description"}, "corpus")
     if corpus["schema_version"] != SCHEMA:
@@ -128,9 +147,9 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
             raise ValueError(f"{name}: project needs 1..{MAX_FILES} files")
         paths = set()
         total = 0
-        for path, text in files.items():
+        for path, content in files.items():
             paths.add(relative_path(path))
-            total += len(_text(text, path, MAX_PROJECT_BYTES).encode("utf-8"))
+            total += len(content_bytes(content, path))
         if total > MAX_PROJECT_BYTES:
             raise ValueError(f"{name}: project exceeds {MAX_PROJECT_BYTES} bytes")
         for path in paths:
@@ -160,21 +179,21 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
         if sum(len(arg.encode("utf-8")) for arg in args) > 32768:
             raise ValueError(f"{name}: total argument bytes exceed 32768")
         if "stdin" in case:
-            _text(case["stdin"], "stdin", MAX_PROJECT_BYTES)
+            content_bytes(case["stdin"], "stdin")
         expected = case["expected"]
         _keys(expected, {"stdout", "stderr", "exit_code"}, {"files"}, "expected")
-        _text(expected["stdout"], "expected.stdout", MAX_PROJECT_BYTES)
-        _text(expected["stderr"], "expected.stderr", MAX_PROJECT_BYTES)
+        content_bytes(expected["stdout"], "expected.stdout")
+        content_bytes(expected["stderr"], "expected.stderr")
         code = expected["exit_code"]
         if type(code) is not int or not 0 <= code <= 255:
             raise ValueError("expected.exit_code must be an integer in 0..255")
         output_files = expected.get("files", {})
         if not isinstance(output_files, dict) or len(output_files) > 32:
-            raise ValueError("expected.files must map at most 32 paths to text or null")
+            raise ValueError("expected.files must map at most 32 paths to content or null")
         for path, value in output_files.items():
             relative_path(path)
             if value is not None:
-                _text(value, "expected file", MAX_PROJECT_BYTES)
+                content_bytes(value, "expected file")
     if len(encoded(corpus)) > MAX_MANIFEST_BYTES:
         raise ValueError("canonical corpus manifest exceeds size limit")
     return corpus
@@ -202,7 +221,7 @@ def load_corpus(path: Path) -> dict[str, Any]:
 
 
 def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
-    """Freeze selected on-disk UTF-8 inputs into a replayable ordinary project corpus."""
+    """Freeze selected on-disk inputs into a byte-exact replayable project corpus."""
     contract = read_manifest(contract_path)
     _keys(contract, {"schema_version", "id", "category", "entry", "sources", "expected"},
           {"args", "stdin", "description", "conditions"}, "capture contract")
@@ -215,7 +234,7 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
     selected = set(paths)
     if len(paths) != len(selected) or any(selected.intersection(path.parents) for path in paths):
         raise ValueError("capture sources overlap")
-    files: dict[str, str] = {}
+    files: dict[str, str | dict[str, str]] = {}
     remaining = MAX_PROJECT_BYTES
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -250,9 +269,13 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
                 if len(data) != before.st_size or identity(os.fstat(fd)) != identity(before):
                     raise ValueError(f"project file changed during capture: {name}")
             try:
-                files[name] = data.decode("utf-8")
-            except UnicodeDecodeError as error:
-                raise ValueError(f"project file is not UTF-8: {name}") from error
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            if text is None or "\x00" in text:
+                files[name] = {"base64": base64.b64encode(data).decode("ascii")}
+            else:
+                files[name] = text
             remaining -= len(data)
         else:
             raise ValueError(f"capture requires regular files and directories: {name}")
@@ -395,11 +418,11 @@ def probe_source_revision(binary: Path, directory: Path, expected: dict[str, str
 
 def stage(case: dict[str, Any], workspace: Path) -> None:
     workspace.mkdir(parents=True, exist_ok=False)
-    for name, text in sorted(case["files"].items()):
+    for name, content in sorted(case["files"].items()):
         target = workspace / name
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as output:
-            output.write(text.encode("utf-8"))
+            output.write(content_bytes(content, name))
 
 
 def observation(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -427,7 +450,7 @@ def differences(receipt: dict[str, Any], expected: dict[str, Any]) -> list[str]:
     if receipt["runtime_exit_code"] != expected["exit_code"]:
         failures.append("exit_code")
     for stream in ("stdout", "stderr"):
-        if Path(receipt[f"{stream}_path"]).read_bytes() != expected[stream].encode("utf-8"):
+        if Path(receipt[f"{stream}_path"]).read_bytes() != content_bytes(expected[stream], stream):
             failures.append(stream)
     return failures
 
@@ -468,7 +491,7 @@ def publish_report(path: Path, report: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def inspect_output_file(workspace: Path, name: str, expected: str | None) -> dict[str, Any]:
+def inspect_output_file(workspace: Path, name: str, expected: str | dict[str, str] | None) -> dict[str, Any]:
     """Read bounded regular output via no-follow directory-relative descriptors.
 
     Symlinks (including intermediate parents), devices and FIFOs cannot satisfy
@@ -501,7 +524,7 @@ def inspect_output_file(workspace: Path, name: str, expected: str | None) -> dic
                     or len(data) != before.st_size):
                 return {"status": "changed", "matches": False}
             return {"status": "regular", "bytes": len(data), "sha256": digest(data),
-                    "matches": expected is not None and data == expected.encode("utf-8")}
+                    "matches": expected is not None and data == content_bytes(expected, name)}
     except FileNotFoundError:
         return {"status": "absent", "matches": expected is None}
     except OSError as error:
@@ -524,7 +547,7 @@ def observe_project(case: dict[str, Any], command: list[str], directory: Path,
     workspace = directory / "project"
     stdin = case.get("stdin")
     receipt = supervise(command, directory / "execution", cwd=workspace, env=env,
-                        stdin_data=stdin.encode("utf-8") if stdin is not None else None, **limits)
+                        stdin_data=content_bytes(stdin, "stdin") if stdin is not None else None, **limits)
     observed = observation(receipt)
     observed["differences"] = differences(receipt, case["expected"])
     observed["files"] = {}
@@ -550,9 +573,9 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     if setup["outcome"] != "completed":
         result["detail"] = "candidate initialization failed"
         return result
-    for name, text in case["files"].items():
+    for name, content in case["files"].items():
         target = workspace / name
-        if target.is_symlink() or not target.is_file() or target.read_bytes() != text.encode("utf-8"):
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != content_bytes(content, name):
             result["detail"] = f"candidate initialization changed fixture input: {name}"
             return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]

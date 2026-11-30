@@ -124,19 +124,17 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "executable not found"):
             runner.executable("/definitely-not-installed/franken-node")
 
-    def test_project_capture_enforces_tree_and_text_bounds(self):
+    def test_project_capture_enforces_tree_and_byte_bounds(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             project = root / "project"
             project.mkdir()
             (project / "main.js").write_bytes(b"42\r\n")
             (project / "empty").mkdir()
-            (project / "binary").write_bytes(b"\xff")
-            (project / "nul").write_bytes(b"a\x00b")
             (project / "outside").symlink_to(root)
             os.mkfifo(project / "pipe")
             for sources in (["../outside"], [".git"], ["main.js", "main.js"],
-                            ["empty", "empty/file"], ["empty"], ["binary"], ["nul"],
+                            ["empty", "empty/file"], ["empty"],
                             ["outside"], ["outside/project/main.js"], ["pipe"], ["absent"]):
                 with self.subTest(sources=sources), self.assertRaises((OSError, ValueError)):
                     runner.capture_project(project, contract(root / "case.json", sources))
@@ -147,6 +145,34 @@ class ValidationTests(unittest.TestCase):
             (project / "src" / "b").write_text("two")
             with patch.object(runner, "MAX_FILES", 1), self.assertRaisesRegex(ValueError, "file count"):
                 runner.capture_project(project, contract(root / "case.json", ["src"]))
+
+    def test_binary_capture_round_trips_without_changing_text_representation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            contents = {"main.js": b"// text\r\n", "invalid.bin": b"\xff\x80", "nul": b"a\0b"}
+            for path, data in contents.items():
+                (root / path).write_bytes(data)
+            captured = runner.capture_project(root, contract(root / "contract.json", list(contents)))
+            fixture = captured["cases"][0]
+            self.assertEqual(fixture["files"], {"main.js": "// text\r\n",
+                             "invalid.bin": {"base64": "/4A="}, "nul": {"base64": "YQBi"}})
+            staged = root / "copy"
+            runner.stage(fixture, staged)
+            for path, data in contents.items():
+                self.assertEqual((staged / path).read_bytes(), data)
+
+    def test_binary_content_validation_and_limits(self):
+        with patch.object(runner, "MAX_PROJECT_BYTES", 2):
+            self.assertEqual(runner.content_bytes({"base64": "AP8="}, "data"), b"\x00\xff")
+            for invalid in ("AAAA", "AP9=", "AA", "%%==", "é", "AQI=\n", None):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    runner.content_bytes({"base64": invalid}, "data")
+            with self.assertRaises(ValueError):
+                runner.content_bytes({"base64": "", "length": 0}, "data")
+        fixture = case()
+        fixture["files"] = {"main.js": "", "a": {"base64": "AP8="}, "b": {"base64": "AP8="}}
+        with patch.object(runner, "MAX_PROJECT_BYTES", 3), self.assertRaisesRegex(ValueError, "project exceeds"):
+            runner.validate_corpus(corpus(fixture))
 
     def test_project_capture_rejects_replaced_file(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -67,7 +67,7 @@ the names in the saved corpus. The `package-conditions.corpus.json` project
 exercises nested conditions through ESM imports and CommonJS require.
 
 Every case requires the selected references and native candidate to match the
-literal UTF-8 stdout/stderr, declared exit code, and file expectations. No
+exact stdout/stderr bytes, declared exit code, and file expectations. No
 whitespace, float, path, or timestamp normalization can hide a difference.
 Expected nonzero exits are supported, but deadlines, signals, output truncation,
 failed initialization, and incomplete evidence never count as compatible. Cases
@@ -98,9 +98,13 @@ files, or `.` for the project root. The runner passes directory operands to each
 runtime unchanged by package lookup. The `directory-entry.corpus.json` cases
 exercise CommonJS and ESM package mains, directory mains and index fallback.
 
-Each case's files map contains the initial project files as text, including
-package manifests and captured dependencies. expected.files optionally maps
-relative paths to exact text; null requires absence. File checks reject symlinks,
+Use ordinary JSON strings for UTF-8 file contents and streams. To supply raw
+bytes, use an object such as `{"base64":"AP8="}` (the bytes 0x00 and 0xff).
+This form works in the initial files map, stdin, expected stdout/stderr and
+expected.files. Use standard padded base64 with no whitespace. Capture keeps
+UTF-8 files as text and uses base64 for invalid UTF-8 or embedded NUL bytes.
+Size limits apply to decoded content and to the complete serialized manifest.
+In expected.files, null requires absence. File checks reject symlinks,
 symlink parents, devices, FIFOs, changing files, and oversized outputs. Node,
 optional Bun, and native processes run in independent workspaces so one role
 cannot seed another with cached results or written files.

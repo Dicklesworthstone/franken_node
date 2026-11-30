@@ -1,0 +1,21 @@
+{
+  "schema_version": "franken-node/project-compat-corpus/v1",
+  "cases": [
+    {
+      "id": "binary-filter-frame-and-payload",
+      "category": "binary-io",
+      "entry": "filter.cjs",
+      "files": {
+        "filter.cjs": "const fs = require('node:fs');\nconst header = fs.readFileSync('format/header.bin');\nconst input = fs.readFileSync(0);\nprocess.stdout.write(Buffer.concat([header, input]));\nprocess.stderr.write(input.subarray(1, 3));\n",
+        "format/header.bin": {"base64": "AP8="}
+      },
+      "stdin": {"base64": "gADB/g=="},
+      "expected": {
+        "stdout": {"base64": "AP+AAMH+"},
+        "stderr": {"base64": "AME="},
+        "exit_code": 0,
+        "files": {"format/header.bin": {"base64": "AP8="}}
+      }
+    }
+  ]
+}
