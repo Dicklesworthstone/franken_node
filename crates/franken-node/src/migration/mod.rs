@@ -21,7 +21,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod builtin_inventory;
 mod module_specifiers;
+
+pub use builtin_inventory::{BuiltinInventory, BuiltinUsage};
 
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::os::unix::process::CommandExt;
@@ -553,6 +556,10 @@ pub struct MigrationReportApiInventory {
     pub ts_files: usize,
     pub package_manifests: usize,
     pub lockfiles: Vec<String>,
+    /// Static Node builtin load sites in non-declaration project sources.
+    /// Historical reports predate the source scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_inventory: Option<BuiltinInventory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +917,14 @@ fn record_rewrite_rollback_entry(
 }
 
 pub fn run_rewrite(project_path: &Path, apply: bool) -> anyhow::Result<MigrationRewriteReport> {
+    run_rewrite_with_inventory(project_path, apply, None)
+}
+
+fn run_rewrite_with_inventory(
+    project_path: &Path,
+    apply: bool,
+    mut scanner: Option<&mut builtin_inventory::Scanner>,
+) -> anyhow::Result<MigrationRewriteReport> {
     ensure_migration_project_path(project_path, "rewrite")?;
 
     // Hold the cooperative lock through recovery AND planning. A previous
@@ -1095,7 +1110,13 @@ pub fn run_rewrite(project_path: &Path, apply: bool) -> anyhow::Result<Migration
             continue;
         }
 
-        let raw = match read_file_bounded(&path) {
+        let source = read_file_bounded(&path);
+        if let Some(scanner) = scanner.as_deref_mut()
+            && !is_declaration_source_file(&path)
+        {
+            scanner.observe(&path, &relative_path, source.as_deref().ok());
+        }
+        let raw = match source {
             Ok(content) => content,
             Err(err) => {
                 manual_review_items = manual_review_items.saturating_add(1);
@@ -3349,13 +3370,15 @@ pub fn run_one_command_report(
     options: MigrationValidationOptions<'_>,
 ) -> anyhow::Result<OneCommandMigrationReport> {
     let audit = run_audit(project_path)?;
-    let rewrite_suggestions = run_rewrite(project_path, false)?;
+    let mut scanner = builtin_inventory::Scanner::default();
+    let rewrite_suggestions = run_rewrite_with_inventory(project_path, false, Some(&mut scanner))?;
     let validation = run_validate(project_path, options)?;
     Ok(build_one_command_report(
         project_path,
         audit,
         rewrite_suggestions,
         validation,
+        scanner.report,
     ))
 }
 
@@ -3364,6 +3387,7 @@ fn build_one_command_report(
     audit: MigrationAuditReport,
     rewrite_suggestions: MigrationRewriteReport,
     validation: MigrationValidateReport,
+    builtin_inventory: BuiltinInventory,
 ) -> OneCommandMigrationReport {
     let risk_assessment = build_migration_report_risk_assessment(&audit, &rewrite_suggestions);
     let blocking_validation_checks = validation
@@ -3395,6 +3419,7 @@ fn build_one_command_report(
         ts_files: audit.summary.ts_files,
         package_manifests: audit.summary.package_manifests,
         lockfiles: audit.summary.lockfiles.clone(),
+        builtin_inventory: Some(builtin_inventory),
     };
     let rollout_plan =
         build_migration_report_rollout_plan(&risk_assessment, &rewrite_suggestions, &validation);
@@ -3616,13 +3641,35 @@ fn render_one_command_report_html(report: &OneCommandMigrationReport) -> String 
     );
     let _ = writeln!(
         &mut output,
-        "<section id=\"api-inventory\"><h2>API Inventory</h2><p>files={} js={} ts={} package_manifests={} lockfiles={}</p></section>",
+        "<section id=\"api-inventory\"><h2>API Inventory</h2><p>files={} js={} ts={} package_manifests={} lockfiles={}</p>",
         report.api_inventory.files_scanned,
         report.api_inventory.js_files,
         report.api_inventory.ts_files,
         report.api_inventory.package_manifests,
         escape_html(&report.api_inventory.lockfiles.join(", "))
     );
+    if let Some(inventory) = &report.api_inventory.builtin_inventory {
+        let _ = writeln!(
+            &mut output,
+            "<h3>Node builtin source references</h3><p>Parsed {} source files. Unreadable: {}. Unparsed: {}. Skipped for scan limits: {}. Unresolved requests: {}.</p><ul>",
+            inventory.parsed_files,
+            inventory.unreadable_files,
+            inventory.unparsed_files,
+            inventory.budget_skipped_files,
+            inventory.unresolved_requests
+        );
+        for (module, usage) in &inventory.modules {
+            let _ = writeln!(
+                &mut output,
+                "<li>{}: {} source file(s) (examples: {})</li>",
+                escape_html(module),
+                usage.source_files,
+                escape_html(&usage.example_paths.join(", "))
+            );
+        }
+        let _ = writeln!(&mut output, "</ul>");
+    }
+    let _ = writeln!(&mut output, "</section>");
     let _ = writeln!(
         &mut output,
         "<section id=\"risk-assessment\"><h2>Risk Assessment</h2><p>high={} medium={} low={} info={} manual_review_items={}</p></section>",
@@ -5763,6 +5810,9 @@ mod tests {
         assert_eq!(report.executive_summary.go_no_go, "no_go");
         assert!(report.executive_summary.risk_score > 0);
         assert_eq!(report.api_inventory.package_manifests, 1);
+        let builtins = report.api_inventory.builtin_inventory.as_ref().unwrap();
+        assert_eq!(builtins.parsed_files, 1);
+        assert_eq!(builtins.modules["node:fs"].example_paths, ["index.js"]);
         assert_eq!(report.audit.summary.risky_scripts, 1);
         assert!(!report.rewrite_suggestions.apply_mode);
         assert!(!report.validation.is_pass());
@@ -5793,6 +5843,7 @@ mod tests {
         let html = render_one_command_report(&report, OneCommandMigrationReportFormat::Html)
             .expect("HTML report");
 
+        assert!(html.contains("node:fs: 1 source file(s) (examples: index.js)"));
         assert!(html.contains("project&lt;unsafe&amp;name&gt;"));
         assert!(!html.contains("project<unsafe&name>"));
         assert!(html.contains("<section id=\"executive-summary\">"));

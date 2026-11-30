@@ -40,7 +40,15 @@ pub(super) struct Rewrite {
 /// export. New prefix-only APIs (`test`, `sqlite`, `sea`, etc.) are NOT aliases
 /// for packages with those names. Unknown names are left untouched.
 pub(super) fn normalize_import_specifier(specifier: &str) -> String {
-    if matches!(
+    if is_unprefixed_builtin(specifier) {
+        format!("node:{specifier}")
+    } else {
+        specifier.to_owned()
+    }
+}
+
+fn is_unprefixed_builtin(specifier: &str) -> bool {
+    matches!(
         specifier,
         "assert"
             | "assert/strict"
@@ -95,11 +103,7 @@ pub(super) fn normalize_import_specifier(specifier: &str) -> String {
             | "wasi"
             | "worker_threads"
             | "zlib"
-    ) {
-        format!("node:{specifier}")
-    } else {
-        specifier.to_owned()
-    }
+    )
 }
 
 /// Preserve CommonJS wrapper semantics and load sites. Syntax establishes safe
@@ -558,6 +562,61 @@ pub(super) fn relative_module_specifiers(
     path: &Path,
     deadline: Instant,
 ) -> Result<Vec<RelativeLoad>, String> {
+    let mut specifiers = BTreeSet::new();
+    visit_module_requests(source, path, deadline, |value, require| {
+        if let Some(specifier) = value
+            && (specifier.starts_with("./") || specifier.starts_with("../"))
+        {
+            specifiers.insert(if require {
+                RelativeLoad::Require(specifier)
+            } else {
+                RelativeLoad::Import(specifier)
+            });
+            if specifiers.len() > MAX_EDITS {
+                return Err("module graph request count limit exceeded".into());
+            }
+        }
+        Ok(())
+    })?;
+    Ok(specifiers.into_iter().collect())
+}
+
+/// File-level lexical inventory for migration planning. A direct require
+/// identifier may be shadowed; these are source references, not runtime traces.
+pub(super) fn builtin_requests(
+    source: &str,
+    path: &Path,
+    deadline: Instant,
+) -> Result<(BTreeSet<String>, usize), String> {
+    let mut builtins = BTreeSet::new();
+    let mut unresolved_sites = 0;
+    visit_module_requests(source, path, deadline, |value, _| {
+        if let Some(specifier) = value {
+            let name = specifier.strip_prefix("node:").unwrap_or(&specifier);
+            if is_unprefixed_builtin(name)
+                || matches!(
+                    specifier.as_str(),
+                    "node:test" | "node:test/reporters" | "node:sqlite" | "node:sea"
+                )
+            {
+                builtins.insert(format!("node:{name}"));
+            } else if specifier.starts_with("node:") {
+                unresolved_sites += 1;
+            }
+        } else {
+            unresolved_sites += 1;
+        }
+        Ok(())
+    })?;
+    Ok((builtins, unresolved_sites))
+}
+
+fn visit_module_requests(
+    source: &str,
+    path: &Path,
+    deadline: Instant,
+    mut visit: impl FnMut(Option<String>, bool) -> Result<(), String>,
+) -> Result<(), String> {
     let syntax = match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension) if extension.eq_ignore_ascii_case("tsx") => Syntax::Tsx,
         Some(extension)
@@ -572,7 +631,6 @@ pub(super) fn relative_module_specifiers(
     let tree = source_syntax::parse(source, syntax, deadline)?;
     let mut cursor = tree.walk();
     let mut visited = 0;
-    let mut specifiers = BTreeSet::new();
     loop {
         visited += 1;
         if visited > MAX_NODES || Instant::now() >= deadline {
@@ -616,22 +674,12 @@ pub(super) fn relative_module_specifiers(
                 _ => None,
             }
         };
-        if let Some(literal) = literal
-            && let Some(specifier) = static_literal(source, literal)
-            && (specifier.starts_with("./") || specifier.starts_with("../"))
-        {
+        if let Some(literal) = literal {
             let require = node.kind() == "import_require_clause"
                 || node.child_by_field_name("function").is_some_and(|f| {
                     f.kind() == "identifier" && text(source, f) == "require"
                 });
-            specifiers.insert(if require {
-                RelativeLoad::Require(specifier)
-            } else {
-                RelativeLoad::Import(specifier)
-            });
-            if specifiers.len() > MAX_EDITS {
-                return Err("module graph request count limit exceeded".into());
-            }
+            visit(static_literal(source, literal), require)?;
         }
         if !skip_children && cursor.goto_first_child() {
             continue;
@@ -641,7 +689,7 @@ pub(super) fn relative_module_specifiers(
                 break;
             }
             if !cursor.goto_parent() {
-                return Ok(specifiers.into_iter().collect());
+                return Ok(());
             }
         }
     }
