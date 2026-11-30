@@ -1111,8 +1111,11 @@ installations. The presence of `overrides`, including an empty object, takes
 precedence over `resolutions`. Every selected rule must match `bun.lock.overrides`,
 including unused rules; original dependency declarations and input hashes remain
 unchanged. Bun permits direct dependency replacement and treats literal `*` as an
-active replacement. Versioned `npm:` aliases keep their original requirements.
-Nested or version-qualified rules, reference/catalog replacements, replacement
+active replacement. A scalar rule can redirect a registry range to an explicit
+fork such as `"original": "npm:@maintained/fork@^2"`. The lockfile and installed manifest
+must identify the fork at the original dependency's lookup location. Dependencies
+already declared as versioned `npm:` aliases keep their original requirements.
+Nested or version-qualified rules, reference/catalog replacements, nonregistry
 sources and contextual workspace replacements still require review. Lifecycle,
 native-addon, patch and trusted-dependency checks remain in force.
 

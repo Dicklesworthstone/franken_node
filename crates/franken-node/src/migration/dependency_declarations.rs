@@ -195,7 +195,7 @@ fn selector_matches(package: &str, selector: &str, request: &str) -> Result<bool
     .context("version-qualified override requires bounded, verifiable registry ranges")
 }
 
-fn npm_registry_replacement(installed_as: &str, request: &str) -> bool {
+fn registry_replacement(installed_as: &str, request: &str) -> bool {
     if !request.starts_with("npm:") {
         return graph::supports_range(request);
     }
@@ -308,7 +308,7 @@ impl Overrides {
                     };
                     if let Some(request) = request {
                         if selector
-                            .is_some_and(|(package, _)| npm_registry_replacement(package, request))
+                            .is_some_and(|(package, _)| registry_replacement(package, request))
                         {
                             effective = Some(request);
                         } else {
@@ -536,8 +536,8 @@ impl Overrides {
                 );
                 let request = bounded_text(value, "Bun override request")?;
                 ensure!(
-                    graph::supports_range(request),
-                    "{source} Bun override replacements must be supported registry ranges; references, catalogs and replacement sources require explicit review"
+                    registry_replacement(key, request),
+                    "{source} Bun override replacements require a registry range or an npm alias with an explicit registry range"
                 );
             }
         }
@@ -572,6 +572,12 @@ impl Overrides {
             return Ok(None);
         }
         if let Some(replacement) = self.rules.get(installed_as) {
+            if self.bun && replacement.starts_with("npm:") {
+                ensure!(
+                    graph::supports_range(request),
+                    "Bun registry fork overrides require an original registry range"
+                );
+            }
             return Ok(Some(replacement));
         }
         let mut selected = None;

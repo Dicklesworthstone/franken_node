@@ -771,6 +771,84 @@ mod tests {
         }
     }
 
+    // Bun v1.4.5, test/cli/install/overrides.test.ts, "the rule is an npm: alias".
+    // The lock key is the original installation name and the tuple names the fork.
+    #[test]
+    fn bun_registry_fork_checks_the_transitive_lock_and_installed_identities() {
+        let declarations = json!({"dependencies":{"one-dep":"1.0.0"}});
+        let rules = json!({"no-deps":"npm:a-dep@^1.0.1"});
+        let parent_edges = json!({"dependencies":{"no-deps":"1.0.1"}});
+        let mut document = lock(
+            declarations.clone(),
+            json!({
+                "one-dep":tuple("one-dep@1.0.0", parent_edges.clone()),
+                "no-deps":tuple("a-dep@1.0.10", json!({}))
+            }),
+        );
+        document["overrides"] = rules.clone();
+        for field in ["overrides", "resolutions"] {
+            let mut manifest = declarations.clone();
+            manifest[field] = rules.clone();
+            let root = fixture(&manifest, &document);
+            installed(
+                root.path(),
+                "node_modules/one-dep",
+                json!({"name":"one-dep","version":"1.0.0","dependencies":parent_edges["dependencies"]}),
+            );
+            installed(
+                root.path(),
+                "node_modules/no-deps",
+                json!({"name":"a-dep","version":"1.0.10"}),
+            );
+            let report = super::super::inspect_for_execution(root.path(), deadline()).unwrap();
+            assert!(
+                report.installation_checked && !report.requires_review(),
+                "{report:?}"
+            );
+            installed(
+                root.path(),
+                "node_modules/no-deps",
+                json!({"name":"no-deps","version":"1.0.10"}),
+            );
+            let report = super::super::inspect_for_execution(root.path(), deadline()).unwrap();
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "installed_identity_mismatch")
+            );
+            for (identity, code) in [
+                ("no-deps@1.0.10", "unresolved_transitive_dependency"),
+                ("a-dep@2.0.0", "dependency_version_mismatch"),
+            ] {
+                let mut changed = document.clone();
+                changed["packages"]["no-deps"][0] = json!(identity);
+                let root = fixture(&manifest, &changed);
+                let report = super::super::inspect(root.path(), deadline()).unwrap();
+                assert!(report.findings.iter().any(|f| f.code == code), "{report:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bun_fork_override_does_not_turn_an_opaque_request_into_a_registry_pin() {
+        for request in ["file:../original", "latest", "workspace:*"] {
+            let rules = json!({"original":"npm:@scope/fork@^2"});
+            let manifest = json!({"dependencies":{"original":request},"overrides":rules});
+            let mut document = lock(
+                json!({"dependencies":{"original":request}}),
+                json!({"original":tuple("@scope/fork@2.0.0",json!({}))}),
+            );
+            document["overrides"] = rules;
+            let root = fixture(&manifest, &document);
+            let error = super::super::inspect(root.path(), deadline()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("original registry range"),
+                "{error:#}"
+            );
+        }
+    }
+
     #[test]
     fn bun_root_rules_reach_optional_and_peer_edges_without_inheriting_package_overrides() {
         for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
@@ -985,7 +1063,8 @@ mod tests {
             json!({"parent/unused":"2"}),
             json!({"unused":"$child"}),
             json!({"unused":"catalog:"}),
-            json!({"unused":"npm:other@2"}),
+            json!({"unused":"npm:other"}),
+            json!({"unused":"npm:@scope/other@latest"}),
             json!({"unused":"file:./local"}),
             json!({"unused":"latest"}),
             json!({"unused":""}),
