@@ -24,10 +24,13 @@ pub use module_capsule::{
 #[path = "native_session_archive.rs"]
 mod archive;
 pub use archive::{
-    MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_SESSIONS,
+    MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES,
+    MAX_NATIVE_SESSION_COLD_ARCHIVE_SESSIONS, NATIVE_SESSION_ARCHIVE_PROOF_SCHEMA,
     NATIVE_SESSION_COLD_ARCHIVE_SCHEMA, NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA,
-    NativeSessionColdArchiveError, VerifiedArchivedAdmission, VerifiedNativeSessionColdArchive,
-    verify_native_session_cold_archive, verify_native_session_cold_archive_with_expected_admission,
+    NativeSessionColdArchiveError, VerifiedArchivedAdmission, VerifiedNativeSessionArchiveProof,
+    VerifiedNativeSessionColdArchive, create_native_session_archive_proof,
+    verify_native_session_archive_proof, verify_native_session_cold_archive,
+    verify_native_session_cold_archive_with_expected_admission,
     verify_native_session_cold_archive_with_expected_root,
 };
 

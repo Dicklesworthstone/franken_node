@@ -29,6 +29,11 @@ pub const NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA: &str =
 /// Oversized archives must be produced in smaller compaction batches.
 pub const MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_NATIVE_SESSION_COLD_ARCHIVE_SESSIONS: usize = 16_384;
+pub const NATIVE_SESSION_ARCHIVE_PROOF_SCHEMA: &str =
+    "franken-node/native-session-archive-proof/v1";
+/// One bounded admission/outcome, original identity, and at most 14 siblings.
+/// The original archive's signed operator metadata is retained verbatim.
+pub const MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES: usize = MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES;
 
 const LEAF_DOMAIN: &[u8] = b"franken-node/native-session-cold-archive-leaf/v1\0";
 const LEAF_V2_DOMAIN: &[u8] = b"franken-node/native-session-cold-archive-leaf/v2\0";
@@ -66,6 +71,31 @@ pub struct VerifiedArchivedAdmission {
     pub leaf_sha256: String,
 }
 
+/// Membership of one selected session in a signed archive. Other sessions are
+/// not disclosed or validated by this proof; the signed count is metadata,
+/// not a claim that the verifier inspected the entire archived population.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedNativeSessionArchiveProof {
+    pub schema_version: &'static str,
+    pub scope: &'static str,
+    pub proof_sha256: String,
+    pub archive_schema_version: &'static str,
+    pub signer_public_key_hex: String,
+    pub product_root_key_id: String,
+    pub archived_at: String,
+    pub archive_session_count: usize,
+    pub leaf_index: usize,
+    pub merkle_root_sha256: String,
+    pub matched_session: VerifiedArchivedAdmission,
+    pub identity_capture_verified: bool,
+    pub source_bound: bool,
+    pub archive_population_verified: bool,
+    pub original_receipt_signatures_verified: bool,
+    pub replay_certified: bool,
+    pub quiescence_certified: bool,
+    pub historical_completeness: bool,
+}
+
 /// Stable errors contain no private or attacker-controlled record values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeSessionColdArchiveError {
@@ -84,6 +114,7 @@ pub enum NativeSessionColdArchiveError {
     IdentityCaptureInvalid,
     LeafMismatch,
     MerkleRootMismatch,
+    MembershipInvalid,
 }
 
 impl NativeSessionColdArchiveError {
@@ -104,6 +135,7 @@ impl NativeSessionColdArchiveError {
             Self::IdentityCaptureInvalid => "ARCHIVE_IDENTITY_CAPTURE_INVALID",
             Self::LeafMismatch => "ARCHIVE_LEAF_MISMATCH",
             Self::MerkleRootMismatch => "ARCHIVE_ROOT_MISMATCH",
+            Self::MembershipInvalid => "ARCHIVE_MEMBERSHIP_INVALID",
         }
     }
 }
@@ -132,6 +164,7 @@ impl fmt::Display for NativeSessionColdArchiveError {
             }
             Self::LeafMismatch => "native session cold archive leaf commitment does not match",
             Self::MerkleRootMismatch => "native session cold archive Merkle root does not match",
+            Self::MembershipInvalid => "native session archive membership path is invalid",
         })
     }
 }
@@ -161,6 +194,23 @@ struct Entry {
     outcome: Outcome,
     #[serde(default, deserialize_with = "super::nonnull_option")]
     identity_capture: Option<IdentityCapture>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveProof {
+    schema_version: String,
+    archive_schema_version: String,
+    archived_at: DateTime<Utc>,
+    operator_id: String,
+    reason: String,
+    session_count: usize,
+    merkle_root_sha256: String,
+    signing_public_key_hex: String,
+    signature_hex: String,
+    leaf_index: usize,
+    sibling_hashes: Vec<String>,
+    entry: Entry,
 }
 
 // Field order and optional-field omission are part of the producer's protocol.
@@ -352,6 +402,15 @@ fn leaf_hash(entry: &Entry, schema: &str) -> Result<String, NativeSessionColdArc
     Ok(hex::encode(hash.finalize()))
 }
 
+fn parent_hash(left: &str, right: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(NODE_DOMAIN);
+    hash.update(left.as_bytes());
+    hash.update(b":");
+    hash.update(right.as_bytes());
+    hex::encode(hash.finalize())
+}
+
 fn merkle_root(mut level: Vec<String>) -> String {
     while level.len() > 1 {
         level = level
@@ -359,12 +418,7 @@ fn merkle_root(mut level: Vec<String>) -> String {
             .map(|pair| {
                 let left = &pair[0];
                 let right = pair.get(1).unwrap_or(left);
-                let mut hash = Sha256::new();
-                hash.update(NODE_DOMAIN);
-                hash.update(left.as_bytes());
-                hash.update(b":");
-                hash.update(right.as_bytes());
-                hex::encode(hash.finalize())
+                parent_hash(left, right)
             })
             .collect();
     }
@@ -399,6 +453,75 @@ fn signature_preimage(archive: &Archive) -> Result<Vec<u8>, NativeSessionColdArc
     let mut preimage = SIGNATURE_DOMAIN.to_vec();
     preimage.extend_from_slice(&payload);
     Ok(preimage)
+}
+
+fn authenticate_archive_header(
+    archive: &Archive,
+    trusted_root: &VerifyingKey,
+) -> Result<&'static str, NativeSessionColdArchiveError> {
+    let schema = match archive.schema_version.as_str() {
+        NATIVE_SESSION_COLD_ARCHIVE_SCHEMA => NATIVE_SESSION_COLD_ARCHIVE_SCHEMA,
+        NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA => NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA,
+        _ => return Err(NativeSessionColdArchiveError::SchemaUnsupported),
+    };
+    if archive.session_count == 0
+        || archive.session_count > MAX_NATIVE_SESSION_COLD_ARCHIVE_SESSIONS
+        || archive.operator_id.trim().is_empty()
+        || archive.reason.trim().is_empty()
+        || archive.archived_at.nanosecond() >= 1_000_000_000
+        || !digest_valid(&archive.merkle_root_sha256)
+    {
+        return Err(NativeSessionColdArchiveError::ArchiveInvalid);
+    }
+    if trusted_root.is_weak()
+        || archive.signing_public_key_hex != hex::encode(trusted_root.as_bytes())
+    {
+        return Err(NativeSessionColdArchiveError::SignerUntrusted);
+    }
+    if !lowercase_hex(&archive.signature_hex, 128) {
+        return Err(NativeSessionColdArchiveError::SignatureMalformed);
+    }
+    let mut signature_bytes = [0_u8; 64];
+    hex::decode_to_slice(&archive.signature_hex, &mut signature_bytes)
+        .map_err(|_| NativeSessionColdArchiveError::SignatureMalformed)?;
+    trusted_root
+        .verify_strict(
+            &signature_preimage(archive)?,
+            &Signature::from_bytes(&signature_bytes),
+        )
+        .map_err(|_| NativeSessionColdArchiveError::SignatureInvalid)?;
+    Ok(schema)
+}
+
+fn authenticate_archive_entry(
+    entry: &Entry,
+    schema: &str,
+    trusted_root: &VerifyingKey,
+) -> Result<String, NativeSessionColdArchiveError> {
+    if entry.session_nonce != entry.admission.session_nonce
+        || entry.admission.product_root_key_id
+            != format!("ed25519:{}", hex::encode(trusted_root.as_bytes()))
+    {
+        return Err(NativeSessionColdArchiveError::SessionInvalid);
+    }
+    validate_admission(&entry.admission)
+        .and_then(|()| validate_outcome(&entry.admission, &entry.outcome))
+        .map_err(|_| NativeSessionColdArchiveError::SessionInvalid)?;
+    if let Some(capture) = &entry.identity_capture {
+        capture
+            .verify_for_session(
+                trusted_root,
+                &entry.admission.session_nonce,
+                &entry.admission.product_root_key_id,
+                entry.admission.security_epoch,
+            )
+            .map_err(|_| NativeSessionColdArchiveError::IdentityCaptureInvalid)?;
+    }
+    let leaf = leaf_hash(entry, schema)?;
+    if entry.leaf_sha256 != leaf {
+        return Err(NativeSessionColdArchiveError::LeafMismatch);
+    }
+    Ok(leaf)
 }
 
 /// Authenticate a cold archive using an independently enrolled product root.
@@ -463,37 +586,14 @@ fn verify_archive(
         decode_evidence_json(input).map_err(|_| NativeSessionColdArchiveError::JsonInvalid)?;
     let archive: Archive =
         serde_json::from_value(value).map_err(|_| NativeSessionColdArchiveError::JsonInvalid)?;
-    let schema_version = match archive.schema_version.as_str() {
-        NATIVE_SESSION_COLD_ARCHIVE_SCHEMA => NATIVE_SESSION_COLD_ARCHIVE_SCHEMA,
-        NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA => NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA,
-        _ => return Err(NativeSessionColdArchiveError::SchemaUnsupported),
-    };
     if archive.entries.is_empty()
         || archive.session_count != archive.entries.len()
         || archive.entries.len() > MAX_NATIVE_SESSION_COLD_ARCHIVE_SESSIONS
-        || archive.operator_id.trim().is_empty()
-        || archive.reason.trim().is_empty()
-        || archive.archived_at.nanosecond() >= 1_000_000_000
-        || !digest_valid(&archive.merkle_root_sha256)
     {
         return Err(NativeSessionColdArchiveError::ArchiveInvalid);
     }
+    let schema_version = authenticate_archive_header(&archive, trusted_root)?;
     let key_hex = hex::encode(trusted_root.as_bytes());
-    if trusted_root.is_weak() || archive.signing_public_key_hex != key_hex {
-        return Err(NativeSessionColdArchiveError::SignerUntrusted);
-    }
-    if !lowercase_hex(&archive.signature_hex, 128) {
-        return Err(NativeSessionColdArchiveError::SignatureMalformed);
-    }
-    let mut signature_bytes = [0_u8; 64];
-    hex::decode_to_slice(&archive.signature_hex, &mut signature_bytes)
-        .map_err(|_| NativeSessionColdArchiveError::SignatureMalformed)?;
-    trusted_root
-        .verify_strict(
-            &signature_preimage(&archive)?,
-            &Signature::from_bytes(&signature_bytes),
-        )
-        .map_err(|_| NativeSessionColdArchiveError::SignatureInvalid)?;
 
     let product_root_key_id = format!("ed25519:{key_hex}");
     let mut seen = BTreeSet::new();
@@ -502,35 +602,17 @@ fn verify_archive(
     let mut identity_captures_verified = 0;
     let mut matched_session = None;
     for entry in &archive.entries {
-        if entry.session_nonce != entry.admission.session_nonce
-            || entry.admission.product_root_key_id != product_root_key_id
-            || !seen.insert(&entry.session_nonce)
-        {
+        if !seen.insert(&entry.session_nonce) {
             return Err(NativeSessionColdArchiveError::SessionInvalid);
         }
-        validate_admission(&entry.admission)
-            .and_then(|()| validate_outcome(&entry.admission, &entry.outcome))
-            .map_err(|_| NativeSessionColdArchiveError::SessionInvalid)?;
-        if let Some(capture) = &entry.identity_capture {
-            capture
-                .verify_for_session(
-                    trusted_root,
-                    &entry.admission.session_nonce,
-                    &entry.admission.product_root_key_id,
-                    entry.admission.security_epoch,
-                )
-                .map_err(|_| NativeSessionColdArchiveError::IdentityCaptureInvalid)?;
-            identity_captures_verified += 1;
-        }
-        let leaf = leaf_hash(entry, schema_version)?;
-        if entry.leaf_sha256 != leaf {
-            return Err(NativeSessionColdArchiveError::LeafMismatch);
-        }
+        let leaf = authenticate_archive_entry(entry, schema_version, trusted_root)?;
+        identity_captures_verified += usize::from(entry.identity_capture.is_some());
         if let Some(expected) = expected_identity
             && entry.session_nonce == expected.session_nonce
         {
             let bytes = admission_bytes(&entry.admission)?;
-            let commitment = hex::encode(Sha256::digest(signing_bytes(ADMISSION_HASH_DOMAIN, &bytes)));
+            let commitment =
+                hex::encode(Sha256::digest(signing_bytes(ADMISSION_HASH_DOMAIN, &bytes)));
             if commitment == expected.admission_sha256 {
                 matched_session = Some(VerifiedArchivedAdmission {
                     session_nonce: entry.session_nonce.clone(),
@@ -573,6 +655,184 @@ fn verify_archive(
     })
 }
 
+/// Produce a selective disclosure from an already signed archive, without
+/// signing new authority. The complete source archive is verified first. Only
+/// the selected session, original signed metadata and sibling hashes leave
+/// this function; unrelated admissions and outcomes are excluded.
+pub fn create_native_session_archive_proof(
+    input: &[u8],
+    trusted_root: &VerifyingKey,
+    expected: &NativeSessionExpectedIdentity,
+) -> Result<Vec<u8>, NativeSessionColdArchiveError> {
+    verify_native_session_cold_archive_with_expected_admission(
+        input,
+        trusted_root,
+        expected,
+        None,
+    )?;
+    let mut value =
+        decode_evidence_json(input).map_err(|_| NativeSessionColdArchiveError::JsonInvalid)?;
+    let object = value
+        .as_object_mut()
+        .ok_or(NativeSessionColdArchiveError::JsonInvalid)?;
+    let Some(serde_json::Value::Array(entries)) = object.remove("entries") else {
+        return Err(NativeSessionColdArchiveError::JsonInvalid);
+    };
+    let leaf_index = entries
+        .iter()
+        .position(|entry| entry["session_nonce"].as_str() == Some(&expected.session_nonce))
+        .ok_or(NativeSessionColdArchiveError::ExpectedIdentityMismatch)?;
+    let mut level = entries
+        .iter()
+        .map(|entry| {
+            entry["leaf_sha256"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(NativeSessionColdArchiveError::LeafMismatch)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut index = leaf_index;
+    let mut sibling_hashes = Vec::new();
+    while level.len() > 1 {
+        sibling_hashes.push(level.get(index ^ 1).unwrap_or(&level[index]).clone());
+        level = level
+            .chunks(2)
+            .map(|pair| parent_hash(&pair[0], pair.get(1).unwrap_or(&pair[0])))
+            .collect();
+        index /= 2;
+    }
+    let archive_schema = object
+        .insert(
+            "schema_version".to_owned(),
+            serde_json::json!(NATIVE_SESSION_ARCHIVE_PROOF_SCHEMA),
+        )
+        .ok_or(NativeSessionColdArchiveError::SchemaUnsupported)?;
+    object.insert("archive_schema_version".to_owned(), archive_schema);
+    object.insert("leaf_index".to_owned(), serde_json::json!(leaf_index));
+    object.insert(
+        "sibling_hashes".to_owned(),
+        serde_json::json!(sibling_hashes),
+    );
+    object.insert("entry".to_owned(), entries[leaf_index].clone());
+    let bytes = bounded_json(&value, MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES)?;
+    verify_native_session_archive_proof(&bytes, trusted_root, Some(expected), None)?;
+    Ok(bytes)
+}
+
+/// Verify one session's membership without receiving other sessions' private
+/// evidence. Trust must come from the caller, not the proof's embedded key.
+/// Optional admission/root pins prevent substituting another valid historical
+/// observation. No filesystem, clock, private key or runtime is consulted.
+pub fn verify_native_session_archive_proof(
+    input: &[u8],
+    trusted_root: &VerifyingKey,
+    expected: Option<&NativeSessionExpectedIdentity>,
+    expected_root: Option<&str>,
+) -> Result<VerifiedNativeSessionArchiveProof, NativeSessionColdArchiveError> {
+    if let Some(expected) = expected {
+        expected
+            .validate()
+            .map_err(|_| NativeSessionColdArchiveError::ExpectedIdentityInvalid)?;
+    }
+    if expected_root.is_some_and(|root| !digest_valid(root)) {
+        return Err(NativeSessionColdArchiveError::ExpectedRootInvalid);
+    }
+    if input.len() > MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES {
+        return Err(NativeSessionColdArchiveError::InputTooLarge);
+    }
+    let value =
+        decode_evidence_json(input).map_err(|_| NativeSessionColdArchiveError::JsonInvalid)?;
+    let proof: ArchiveProof =
+        serde_json::from_value(value).map_err(|_| NativeSessionColdArchiveError::JsonInvalid)?;
+    if proof.schema_version != NATIVE_SESSION_ARCHIVE_PROOF_SCHEMA {
+        return Err(NativeSessionColdArchiveError::SchemaUnsupported);
+    }
+    let archive = Archive {
+        schema_version: proof.archive_schema_version,
+        archived_at: proof.archived_at,
+        operator_id: proof.operator_id,
+        reason: proof.reason,
+        session_count: proof.session_count,
+        merkle_root_sha256: proof.merkle_root_sha256,
+        signing_public_key_hex: proof.signing_public_key_hex,
+        signature_hex: proof.signature_hex,
+        entries: vec![proof.entry],
+    };
+    let schema = authenticate_archive_header(&archive, trusted_root)?;
+    if proof.leaf_index >= archive.session_count || proof.sibling_hashes.len() > 14 {
+        return Err(NativeSessionColdArchiveError::MembershipInvalid);
+    }
+    let entry = &archive.entries[0];
+    let leaf = authenticate_archive_entry(entry, schema, trusted_root)?;
+    let mut root = leaf.clone();
+    let mut index = proof.leaf_index;
+    let mut width = archive.session_count;
+    for sibling in &proof.sibling_hashes {
+        if width <= 1 || !digest_valid(sibling) {
+            return Err(NativeSessionColdArchiveError::MembershipInvalid);
+        }
+        // Odd levels duplicate their final node. The signed count and index
+        // determine this shape; accepting an arbitrary sibling here would
+        // authenticate a position outside the original ordered population.
+        if index % 2 == 0 {
+            if index + 1 == width && sibling != &root {
+                return Err(NativeSessionColdArchiveError::MembershipInvalid);
+            }
+            root = parent_hash(&root, sibling);
+        } else {
+            root = parent_hash(sibling, &root);
+        }
+        index /= 2;
+        width = width.div_ceil(2);
+    }
+    if width != 1 {
+        return Err(NativeSessionColdArchiveError::MembershipInvalid);
+    }
+    if root != archive.merkle_root_sha256 {
+        return Err(NativeSessionColdArchiveError::MerkleRootMismatch);
+    }
+    if expected_root.is_some_and(|expected| expected != root) {
+        return Err(NativeSessionColdArchiveError::ExpectedRootMismatch);
+    }
+    let admission = admission_bytes(&entry.admission)?;
+    let admission_sha256 = hex::encode(Sha256::digest(signing_bytes(
+        ADMISSION_HASH_DOMAIN,
+        &admission,
+    )));
+    if expected.is_some_and(|expected| {
+        expected.session_nonce != entry.session_nonce
+            || expected.admission_sha256 != admission_sha256
+    }) {
+        return Err(NativeSessionColdArchiveError::ExpectedIdentityMismatch);
+    }
+    Ok(VerifiedNativeSessionArchiveProof {
+        schema_version: NATIVE_SESSION_ARCHIVE_PROOF_SCHEMA,
+        scope: "authenticated_archived_session_membership",
+        proof_sha256: hex::encode(Sha256::digest(input)),
+        archive_schema_version: schema,
+        signer_public_key_hex: hex::encode(trusted_root.as_bytes()),
+        product_root_key_id: entry.admission.product_root_key_id.clone(),
+        archived_at: archive
+            .archived_at
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        archive_session_count: archive.session_count,
+        leaf_index: proof.leaf_index,
+        merkle_root_sha256: root,
+        matched_session: VerifiedArchivedAdmission {
+            session_nonce: entry.session_nonce.clone(),
+            admission_sha256,
+            leaf_sha256: leaf,
+        },
+        identity_capture_verified: entry.identity_capture.is_some(),
+        source_bound: entry.admission.source_capsule.is_some(),
+        archive_population_verified: false,
+        original_receipt_signatures_verified: false,
+        replay_certified: false,
+        quiescence_certified: false,
+        historical_completeness: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +864,211 @@ mod tests {
         value: &Value,
     ) -> Result<VerifiedNativeSessionColdArchive, NativeSessionColdArchiveError> {
         verify_native_session_cold_archive(&serde_json::to_vec(value).unwrap(), key)
+    }
+
+    fn expected_entry(value: &Value, index: usize) -> NativeSessionExpectedIdentity {
+        let entry: Entry = serde_json::from_value(value["entries"][index].clone()).unwrap();
+        NativeSessionExpectedIdentity {
+            session_nonce: entry.session_nonce,
+            admission_sha256: hex::encode(Sha256::digest(signing_bytes(
+                ADMISSION_HASH_DOMAIN,
+                &admission_bytes(&entry.admission).unwrap(),
+            ))),
+        }
+    }
+
+    #[test]
+    fn archive_proofs_select_each_independent_vector_leaf_without_disclosing_neighbors() {
+        for name in ["single", "triple", "triple_alternate_timestamps"] {
+            let (key, value) = candidate(name);
+            let entries = value["entries"].as_array().unwrap();
+            for index in 0..entries.len() {
+                let expected = expected_entry(&value, index);
+                let bytes = create_native_session_archive_proof(
+                    &serde_json::to_vec(&value).unwrap(),
+                    &key,
+                    &expected,
+                )
+                .unwrap();
+                let proof: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(proof["entry"], entries[index]);
+                assert_eq!(proof["signature_hex"], value["signature_hex"]);
+                assert_eq!(proof["merkle_root_sha256"], value["merkle_root_sha256"]);
+                assert!(proof.get("entries").is_none());
+                let text = std::str::from_utf8(&bytes).unwrap();
+                for (other, entry) in entries.iter().enumerate() {
+                    if other != index {
+                        assert!(!text.contains(entry["session_nonce"].as_str().unwrap()));
+                    }
+                }
+                let verified = verify_native_session_archive_proof(
+                    &bytes,
+                    &key,
+                    Some(&expected),
+                    value["merkle_root_sha256"].as_str(),
+                )
+                .unwrap();
+                assert_eq!(verified.archive_session_count, entries.len());
+                assert_eq!(verified.leaf_index, index);
+                assert_eq!(
+                    verified.matched_session.session_nonce,
+                    expected.session_nonce
+                );
+                assert_eq!(
+                    verified.matched_session.admission_sha256,
+                    expected.admission_sha256
+                );
+                assert_eq!(
+                    verified.matched_session.leaf_sha256,
+                    entries[index]["leaf_sha256"]
+                );
+                assert!(!verified.archive_population_verified);
+                assert!(!verified.original_receipt_signatures_verified);
+                assert!(!verified.identity_capture_verified);
+                assert!(!verified.replay_certified);
+                assert!(!verified.quiescence_certified);
+                assert!(!verified.historical_completeness);
+                let facts = serde_json::to_string(&verified).unwrap();
+                for private in ["/project", "/state", "operator:test", "capacity recovery"] {
+                    assert!(!facts.contains(private));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn archive_proof_path_metadata_and_selected_evidence_tampering_fail_closed() {
+        let (key, archive) = candidate("triple");
+        let expected = expected_entry(&archive, 2);
+        let bytes = create_native_session_archive_proof(
+            &serde_json::to_vec(&archive).unwrap(),
+            &key,
+            &expected,
+        )
+        .unwrap();
+        let original: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            original["sibling_hashes"][0],
+            original["entry"]["leaf_sha256"]
+        );
+        for mutation in 0..13 {
+            let mut proof = original.clone();
+            match mutation {
+                0 => proof["leaf_index"] = json!(3),
+                1 => proof["leaf_index"] = json!(0),
+                2 => proof["sibling_hashes"] = json!([]),
+                3 => proof["sibling_hashes"][0] = json!("00".repeat(32)),
+                4 => proof["sibling_hashes"][1] = json!("00".repeat(32)),
+                5 => proof["sibling_hashes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("00".repeat(32))),
+                6 => proof["session_count"] = json!(4),
+                7 => proof["reason"] = json!("substituted"),
+                8 => proof["entry"]["admission"]["entrypoint"] = json!("/project/changed.js"),
+                9 => proof["entry"]["outcome"]["effects"]["denied_count"] = json!(1),
+                10 => proof["entry"]["leaf_sha256"] = json!("00".repeat(32)),
+                11 => proof["signature_hex"] = json!("00".repeat(64)),
+                12 => proof["unrecognized"] = json!(true),
+                _ => unreachable!(),
+            }
+            assert!(
+                verify_native_session_archive_proof(
+                    &serde_json::to_vec(&proof).unwrap(),
+                    &key,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "mutation {mutation}"
+            );
+        }
+        let mut wrong = expected.clone();
+        wrong.admission_sha256 = "00".repeat(32);
+        assert_eq!(
+            verify_native_session_archive_proof(&bytes, &key, Some(&wrong), None).unwrap_err(),
+            NativeSessionColdArchiveError::ExpectedIdentityMismatch
+        );
+        assert_eq!(
+            verify_native_session_archive_proof(&bytes, &key, None, Some(&"00".repeat(32)))
+                .unwrap_err(),
+            NativeSessionColdArchiveError::ExpectedRootMismatch
+        );
+        let foreign = ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key();
+        assert_eq!(
+            verify_native_session_archive_proof(&bytes, &foreign, None, None).unwrap_err(),
+            NativeSessionColdArchiveError::SignerUntrusted
+        );
+        let duplicate = String::from_utf8(bytes).unwrap().replacen(
+            "\"leaf_index\":2",
+            "\"leaf_index\":2,\"leaf_index\":2",
+            1,
+        );
+        assert_eq!(
+            verify_native_session_archive_proof(duplicate.as_bytes(), &key, None, None)
+                .unwrap_err(),
+            NativeSessionColdArchiveError::JsonInvalid
+        );
+    }
+
+    #[test]
+    fn archive_proof_creation_authenticates_unselected_population_before_disclosure() {
+        let (key, archive) = candidate("triple");
+        let expected = expected_entry(&archive, 0);
+        let mut changed_admission = archive.clone();
+        changed_admission["entries"][2]["admission"]["entrypoint"] = json!("/project/changed.js");
+        assert_eq!(
+            create_native_session_archive_proof(
+                &serde_json::to_vec(&changed_admission).unwrap(),
+                &key,
+                &expected,
+            )
+            .unwrap_err(),
+            NativeSessionColdArchiveError::SessionInvalid
+        );
+        let mut changed_leaf = archive;
+        changed_leaf["entries"][2]["leaf_sha256"] = json!("00".repeat(32));
+        assert_eq!(
+            create_native_session_archive_proof(
+                &serde_json::to_vec(&changed_leaf).unwrap(),
+                &key,
+                &expected,
+            )
+            .unwrap_err(),
+            NativeSessionColdArchiveError::LeafMismatch
+        );
+    }
+
+    #[test]
+    fn archive_proof_v2_preserves_and_authenticates_original_engine_identity() {
+        let (key, archive) = candidate_v2();
+        let expected = expected_entry(&archive, 0);
+        let bytes = create_native_session_archive_proof(
+            &serde_json::to_vec(&archive).unwrap(),
+            &key,
+            &expected,
+        )
+        .unwrap();
+        let verified =
+            verify_native_session_archive_proof(&bytes, &key, Some(&expected), Some(V2_ROOT))
+                .unwrap();
+        assert!(verified.identity_capture_verified);
+        assert_eq!(
+            verified.archive_schema_version,
+            NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA
+        );
+        let mut changed: Value = serde_json::from_slice(&bytes).unwrap();
+        changed["entry"]["identity_capture"]["signature_hex"] = json!("00".repeat(64));
+        assert_eq!(
+            verify_native_session_archive_proof(
+                &serde_json::to_vec(&changed).unwrap(),
+                &key,
+                None,
+                None,
+            )
+            .unwrap_err(),
+            NativeSessionColdArchiveError::IdentityCaptureInvalid
+        );
     }
 
     #[test]

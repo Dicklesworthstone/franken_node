@@ -27,9 +27,10 @@ use frankenengine_verifier_sdk::incident_bundle::{
     inspect_incident_bundle,
 };
 use frankenengine_verifier_sdk::native_session::{
-    MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES, MAX_NATIVE_SESSION_FORENSICS_V3_BYTES,
-    NativeSessionExpectedIdentity, NativeSessionForensicError, verify_native_session_cold_archive,
-    verify_native_session_cold_archive_with_expected_admission,
+    MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES,
+    MAX_NATIVE_SESSION_FORENSICS_V3_BYTES, NativeSessionExpectedIdentity,
+    NativeSessionForensicError, verify_native_session_archive_proof,
+    verify_native_session_cold_archive, verify_native_session_cold_archive_with_expected_admission,
     verify_native_session_cold_archive_with_expected_root, verify_native_session_forensics,
     verify_native_session_forensics_with_expected_identity,
     verify_native_session_forensics_with_graph_report,
@@ -67,7 +68,7 @@ const COUNTERFACTUAL_PROMOTION_INPUT_SCHEMA: &str =
 const LTV_INPUT_SCHEMA: &str = "franken-verifier/ltv-evidence-input/v1";
 const LTV_WITNESS_ANCHOR_DOMAIN: &[u8] = b"franken-verifier/ltv-witness-anchor/v1:";
 const MAX_LTV_WITNESS_ANCHOR_BYTES: usize = 64 * 1024;
-const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|native-session-drain-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--expected-drain-archive-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
+const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|native-session-archive-proof|native-session-drain-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--expected-drain-archive-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
 
 #[derive(Debug)]
 struct PublisherTrustRequest {
@@ -381,6 +382,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         "incident-bundle"
             | "native-session-forensics"
             | "native-session-cold-archive"
+            | "native-session-archive-proof"
             | "native-session-drain-archive"
             | "capsule"
             | "signed-bundle"
@@ -683,7 +685,12 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
     let expected_native_identity = match (expected_native_nonce, expected_admission) {
         (None, None) => None,
         (Some(session_nonce), Some(admission_sha256))
-            if matches!(format.as_str(), "native-session-forensics" | "native-session-cold-archive") =>
+            if matches!(
+                format.as_str(),
+                "native-session-forensics"
+                    | "native-session-cold-archive"
+                    | "native-session-archive-proof"
+            ) =>
         {
             let expected = NativeSessionExpectedIdentity {
                 session_nonce,
@@ -695,20 +702,22 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         _ => {
             return Err(failure(
                 "EXPECTED_NATIVE_IDENTITY_INVALID",
-                "admission pins require both a session nonce and admission SHA-256 for native-session-forensics or native-session-cold-archive",
+                "admission pins require both a session nonce and admission SHA-256 for native-session-forensics, native-session-cold-archive or native-session-archive-proof",
             ));
         }
     };
     if let Some(root) = &expected_archive_root
-        && (format != "native-session-cold-archive"
-            || root.len() != 64
+        && (!matches!(
+            format.as_str(),
+            "native-session-cold-archive" | "native-session-archive-proof"
+        ) || root.len() != 64
             || !root
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
     {
         return Err(failure(
             "EXPECTED_ARCHIVE_ROOT_INVALID",
-            "an archive root pin requires native-session-cold-archive and a lowercase SHA-256",
+            "an archive root pin requires native-session-cold-archive or native-session-archive-proof and a lowercase SHA-256",
         ));
     }
     if let Some(digest) = &expected_drain_archive_sha256
@@ -1118,6 +1127,24 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
             Ok(
                 json!({"scope": "authenticated_archived_supervisor_observations", "facts": verified}),
             )
+        }
+        "native-session-archive-proof" => {
+            let verified = verify_native_session_archive_proof(
+                bytes,
+                trusted_key,
+                request.expected_native_identity.as_ref(),
+                request.expected_archive_root.as_deref(),
+            )
+            .map_err(|error| {
+                failure(
+                    error.code(),
+                    "native session archive proof verification failed",
+                )
+            })?;
+            Ok(json!({
+                "scope": "authenticated_archived_session_membership",
+                "facts": verified,
+            }))
         }
         "native-session-forensics" => {
             let verified = if let Some(report) = &request.graph_report {
@@ -1624,6 +1651,7 @@ fn run(args: &[String], input: &mut impl Read) -> Result<Value, Failure> {
         }
         "native-session-forensics" => MAX_NATIVE_SESSION_FORENSICS_V3_BYTES,
         "native-session-cold-archive" => MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES,
+        "native-session-archive-proof" => MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES,
         "native-session-drain-archive" => MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES,
         "publisher-source" => MAX_PUBLISHER_SOURCE_INPUT_BYTES,
         "publisher-source-trust" => MAX_PUBLISHER_SOURCE_TRUST_INPUT_BYTES,
@@ -1964,6 +1992,209 @@ mod tests {
             arguments.extend([option.into(), ANCHOR.into()]);
             assert_eq!(run(&arguments, &mut Unreadable).unwrap_err().code, "USAGE");
         }
+    }
+
+    fn independent_archive_membership_fixture() -> (Vec<u8>, NativeSessionExpectedIdentity, String)
+    {
+        use frankenengine_verifier_sdk::native_session::create_native_session_archive_proof;
+
+        let fixtures: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/native_session_cold_archives.json"
+        ))
+        .unwrap();
+        let case = fixtures["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "triple")
+            .unwrap();
+        let archive = serde_json::to_vec(&case["archive"]).unwrap();
+        // Reuse the independently signed archive and its original admission pin;
+        // creating a membership path must not introduce replacement signed claims.
+        let expected = NativeSessionExpectedIdentity {
+            session_nonce: "018f03f2-7938-70d5-8b64-19b7f2a5b6c1".into(),
+            admission_sha256: "9772af055bcbe454630e32be9f863d2103eed38c9dc72a9ed3e36ca96fa85bb3"
+                .into(),
+        };
+        let key =
+            VerifyingKey::from_bytes(&hex::decode(ANCHOR).unwrap().try_into().unwrap()).unwrap();
+        let proof = create_native_session_archive_proof(&archive, &key, &expected).unwrap();
+        let root = case["expected"]["merkle_root_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (proof, expected, root)
+    }
+
+    #[test]
+    fn archive_proof_cli_authenticates_one_session_without_disclosing_archive_population() {
+        let (proof, expected, root) = independent_archive_membership_fixture();
+        let mut request = args("native-session-archive-proof", ANCHOR);
+        let unpinned = run(&request, &mut proof.as_slice()).unwrap();
+        request.extend([
+            "--expected-session-nonce".into(),
+            expected.session_nonce.clone(),
+            "--expected-admission-sha256".into(),
+            expected.admission_sha256.clone(),
+            "--expected-archive-root-sha256".into(),
+            root.clone(),
+        ]);
+        let pinned = run(&request, &mut proof.as_slice()).unwrap();
+        assert_eq!(pinned, unpinned);
+        assert_eq!(pinned["format"], "native-session-archive-proof");
+        assert_eq!(pinned["scope"], "authenticated_archived_session_membership");
+        assert_eq!(pinned["facts"]["archive_session_count"], 3);
+        assert_eq!(pinned["facts"]["leaf_index"], 1);
+        assert_eq!(pinned["facts"]["merkle_root_sha256"], root);
+        assert_eq!(
+            pinned["facts"]["matched_session"]["session_nonce"],
+            expected.session_nonce
+        );
+        assert_eq!(
+            pinned["facts"]["matched_session"]["admission_sha256"],
+            expected.admission_sha256
+        );
+        for flag in [
+            "archive_population_verified",
+            "identity_capture_verified",
+            "original_receipt_signatures_verified",
+            "replay_certified",
+            "quiescence_certified",
+            "historical_completeness",
+        ] {
+            assert_eq!(pinned["facts"][flag], false, "{flag}");
+        }
+        let output = serde_json::to_string(&pinned).unwrap();
+        for private in [
+            "/project",
+            "package://",
+            "operator:test",
+            "018f03f2-7938-70d5-8b64-19b7f2a5b6c0",
+            "018f03f2-7938-70d5-8b64-19b7f2a5b6c2",
+        ] {
+            assert!(!output.contains(private), "{private}");
+        }
+    }
+
+    #[test]
+    fn archive_proof_cli_enforces_independent_authority_and_admission_root_pins() {
+        let (proof, expected, root) = independent_archive_membership_fixture();
+        let mut request = args("native-session-archive-proof", ANCHOR);
+        request.extend([
+            "--expected-session-nonce".into(),
+            expected.session_nonce,
+            "--expected-admission-sha256".into(),
+            expected.admission_sha256,
+            "--expected-archive-root-sha256".into(),
+            root,
+        ]);
+        let unrelated_key = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[42; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        for (flag, incorrect, code) in [
+            (
+                "--expected-session-nonce",
+                "018f03f2-7938-70d5-8b64-19b7f2a5b6c2".to_owned(),
+                "EXPECTED_NATIVE_IDENTITY_MISMATCH",
+            ),
+            (
+                "--expected-admission-sha256",
+                "a".repeat(64),
+                "EXPECTED_NATIVE_IDENTITY_MISMATCH",
+            ),
+            (
+                "--expected-archive-root-sha256",
+                "b".repeat(64),
+                "EXPECTED_ARCHIVE_ROOT_MISMATCH",
+            ),
+            ("--trusted-key-hex", unrelated_key, "SIGNER_UNTRUSTED"),
+        ] {
+            let mut changed = request.clone();
+            let index = changed
+                .iter()
+                .position(|argument| argument == flag)
+                .unwrap();
+            changed[index + 1] = incorrect;
+            assert_eq!(run(&changed, &mut proof.as_slice()).unwrap_err().code, code);
+        }
+        let mut tampered: Value = serde_json::from_slice(&proof).unwrap();
+        tampered["entry"]["admission"]["dependency_ids"] = json!(["private-archive-tamper"]);
+        let bytes = serde_json::to_vec(&tampered).unwrap();
+        let error = run(&request, &mut bytes.as_slice()).unwrap_err();
+        assert_eq!(error.code, "ARCHIVE_LEAF_MISMATCH");
+        assert_eq!(
+            error.message,
+            "native session archive proof verification failed"
+        );
+        assert!(!error.message.contains("private"));
+    }
+
+    #[test]
+    fn archive_proof_cli_rejects_bad_options_before_reading_candidate_evidence() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("invalid archive proof options must not consume candidate evidence");
+            }
+        }
+        let missing = vec![
+            "verify".into(),
+            "--format".into(),
+            "native-session-archive-proof".into(),
+        ];
+        assert_eq!(run(&missing, &mut Unreadable).unwrap_err().code, "USAGE");
+        for (option, value, code) in [
+            (
+                "--expected-session-nonce",
+                "018f03f2-7938-70d5-8b64-19b7f2a5b6c1",
+                "EXPECTED_NATIVE_IDENTITY_INVALID",
+            ),
+            (
+                "--expected-admission-sha256",
+                ANCHOR,
+                "EXPECTED_NATIVE_IDENTITY_INVALID",
+            ),
+            (
+                "--expected-archive-root-sha256",
+                "short",
+                "EXPECTED_ARCHIVE_ROOT_INVALID",
+            ),
+            ("--trusted-run-key-hex", ANCHOR, "USAGE"),
+            ("--trusted-runtime-key-hex", ANCHOR, "USAGE"),
+            ("--signature-hex", ANCHOR, "USAGE"),
+            ("--graph-report", "never-opened.json", "USAGE"),
+            ("--timeline-from", "1", "USAGE"),
+            (
+                "--expected-drain-archive-sha256",
+                ANCHOR,
+                "EXPECTED_DRAIN_ARCHIVE_DIGEST_INVALID",
+            ),
+        ] {
+            let mut request = args("native-session-archive-proof", ANCHOR);
+            request.extend([option.into(), value.into()]);
+            assert_eq!(run(&request, &mut Unreadable).unwrap_err().code, code);
+        }
+    }
+
+    #[test]
+    fn archive_proof_cli_bounds_stdin_and_redacts_malformed_input() {
+        let request = args("native-session-archive-proof", ANCHOR);
+        let mut oversized =
+            io::repeat(b' ').take(MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES as u64 + 1);
+        assert_eq!(
+            run(&request, &mut oversized).unwrap_err().code,
+            "INPUT_TOO_LARGE"
+        );
+        let mut malformed = &br#"{"project_root":"/private/archive-project"}"#[..];
+        let error = run(&request, &mut malformed).unwrap_err();
+        assert_eq!(error.code, "JSON_INVALID");
+        assert_eq!(
+            error.message,
+            "native session archive proof verification failed"
+        );
+        assert!(!error.message.contains("private"));
     }
 
     #[test]

@@ -268,11 +268,11 @@ fn passive_commonjs_loader_use(source: &str, mut node: Node<'_>) -> bool {
                 "member_expression" => parent
                     .child_by_field_name("property")
                     .is_some_and(|property| text(source, property) == "main"),
-                "subscript_expression" => parent
-                    .child_by_field_name("index")
-                    .is_some_and(|index| {
+                "subscript_expression" => {
+                    parent.child_by_field_name("index").is_some_and(|index| {
                         matches!(text(source, index), "'main'" | "\"main\"" | "`main`")
-                    }),
+                    })
+                }
                 _ => false,
             };
             let mut children = parent.walk();
@@ -791,7 +791,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         assert_eq!(
             relative_module_specifiers(source, Path::new("view.tsx"), deadline).unwrap(),
-            [Import("./inside-expression.ts".into()), Import("./view.tsx".into())]
+            [
+                Import("./inside-expression.ts".into()),
+                Import("./view.tsx".into())
+            ]
         );
         assert!(relative_module_specifiers(source, Path::new("view.ts"), deadline).is_err());
     }
@@ -937,8 +940,7 @@ mod tests {
     fn commonjs_literal_imports_preserve_lazy_calls_options_and_module_format() {
         let source = "#!/usr/bin/env node\r\nconst fs=require('fs');\r\nmodule.exports=async function load(on) {\r\n if (!on) return;\r\n const path=await import(/* deferred */ 'path', options());\r\n const local=await import(`./lazy.mjs`);\r\n return [path,local,import(`fs/promises`)];\r\n};\r\n";
         let expected = "#!/usr/bin/env node\r\nconst fs=require('node:fs');\r\nmodule.exports=async function load(on) {\r\n if (!on) return;\r\n const path=await import(/* deferred */ 'node:path', options());\r\n const local=await import(`./lazy.mjs`);\r\n return [path,local,import(`node:fs/promises`)];\r\n};\r\n";
-        let (actual, count) =
-            rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+        let (actual, count) = rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
         assert_eq!((actual.as_str(), count), (expected, 3));
         assert_eq!(
             rewrite_commonjs(&actual, Instant::now() + REWRITE_TIMEOUT).unwrap(),
