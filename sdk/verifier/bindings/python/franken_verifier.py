@@ -186,11 +186,33 @@ class SourceGraphCommitment(TypedDict):
     declared_fully_resolved: bool
 
 
-class _IncidentGraphFacts(TypedDict, total=False):
+class IncidentTimelineEffect(TypedDict):
+    effect_kind: Literal["fs_read", "fs_write", "net_connect", "http_request", "spawn", "module_resolve", "random_read", "env_read"]
+    outcome: Literal["allowed", "denied", "failed"]
+    receipt_hash: str
+    chain_hash: str
+
+
+class IncidentTimelineEvent(TypedDict):
+    sequence_number: int
+    timestamp: str
+    event_type: Literal["state_change", "policy_eval", "external_signal", "operator_action"]
+    causal_parent: int | None
+    effect: IncidentTimelineEffect | None
+
+
+class IncidentTimelinePage(TypedDict):
+    first_sequence: int
+    next_sequence: int | None
+    events: list[IncidentTimelineEvent]
+
+
+class _OptionalIncidentFacts(TypedDict, total=False):
+    timeline_page: IncidentTimelinePage
     graph_report: SourceGraphCommitment
 
 
-class IncidentFacts(_IncidentGraphFacts):
+class IncidentFacts(_OptionalIncidentFacts):
     bundle_id: str
     incident_id: str
     created_at: str
@@ -1320,12 +1342,59 @@ def _fleet_facts_valid(facts: Any, raw_policy: bytes, policy: dict[str, Any], da
     )
 
 
+def _timeline_matches(page: Any, first: int, total: int, data: bytes) -> bool:
+    """Check the requested window and the exact public projection of the verified bytes."""
+    try:
+        timeline = json.loads(data.decode("utf-8"), object_pairs_hook=_object)["timeline"]
+        if not isinstance(timeline, list) or len(timeline) != total or first > max(1, total):
+            return False
+        rows = timeline[first - 1:first - 1 + 32]
+        next_sequence = first + len(rows) if first + len(rows) <= total else None
+        if (not isinstance(page, dict) or set(page) != {"first_sequence", "next_sequence", "events"}
+                or type(page["first_sequence"]) is not int or page["first_sequence"] != first
+                or type(page["next_sequence"]) is not type(next_sequence) or page["next_sequence"] != next_sequence
+                or not isinstance(page["events"], list) or len(page["events"]) != len(rows)):
+            return False
+        for sequence, (row, source) in enumerate(zip(page["events"], rows), first):
+            if (not isinstance(row, dict) or set(row) != {"sequence_number", "causal_parent", "timestamp", "event_type", "effect"}
+                    or type(row["sequence_number"]) is not int or row["sequence_number"] != sequence
+                    or row["event_type"] not in ("state_change", "policy_eval", "external_signal", "operator_action")
+                    or not isinstance(row["timestamp"], str)
+                    or (row["causal_parent"] is not None and (type(row["causal_parent"]) is not int
+                        or not 1 <= row["causal_parent"] < sequence))
+                    or any(row[key] != source[key] for key in ("sequence_number", "causal_parent", "timestamp", "event_type"))):
+                return False
+            payload = source["payload"]
+            if not isinstance(payload, dict) or "effect_receipt_chain_entry" not in payload:
+                if row["effect"] is not None:
+                    return False
+                continue
+            entry = payload["effect_receipt_chain_entry"]
+            effect = row["effect"]
+            if (not isinstance(effect, dict)
+                    or effect.get("effect_kind") not in ("fs_read", "fs_write", "net_connect", "http_request",
+                                                         "spawn", "module_resolve", "random_read", "env_read")
+                    or effect.get("outcome") not in ("allowed", "denied", "failed")
+                    or not _digest(effect.get("receipt_hash")) or not _digest(effect.get("chain_hash"))):
+                return False
+            if effect != {
+                "effect_kind": entry["receipt"]["effect_kind"],
+                "outcome": entry["receipt"]["policy_outcome"]["outcome"],
+                "receipt_hash": entry["receipt_hash"],
+                "chain_hash": entry["chain_hash"],
+            }:
+                return False
+        return True
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
+
+
 def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
                  runtime_anchor: str | None, revocation_anchor: str | None = None,
                  provenance_anchor: str | None = None, evaluation_time: str | None = None,
                  max_age: str | None = None, incident_anchor: str | None = None,
                  expected_baseline: str | None = None, graph_report_requested: bool = False,
-                 archive_admission_requested: bool = False) -> bool:
+                 archive_admission_requested: bool = False, timeline_requested: bool = False) -> bool:
     if format == "native-session-forensics":
         return _native_session_valid(facts, anchor, graph_report_requested)
     if format == "native-session-cold-archive":
@@ -1421,6 +1490,8 @@ def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
     }[format]
     if format in ("incident-bundle", "publisher-source") and graph_report_requested:
         expected.add("graph_report")
+    if timeline_requested:
+        expected.add("timeline_page")
     if run_anchor is not None:
         expected.add("run_origin")
     if runtime_anchor is not None:
@@ -1489,6 +1560,8 @@ def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
         if key == "event_count":
             if type(value) is not int or not 0 <= value <= 2**53 - 1:
                 return False
+        elif key == "timeline_page":
+            continue  # Checked against the exact input bytes after the response shape.
         elif key == "run_origin":
             if run_anchor is None or not _run_origin_valid(value, run_anchor):
                 return False
@@ -1541,6 +1614,7 @@ def verify_artifact(
     expected_graph_input_hash: str | None = None,
     expected_resolution_hash: str | None = None,
     graph_report: str | os.PathLike[str] | None = None,
+    timeline_from: int | None = None,
     expected_session_nonce: str | None = None,
     expected_admission_sha256: str | None = None,
     expected_archive_root_sha256: str | None = None,
@@ -1550,6 +1624,9 @@ def verify_artifact(
 ) -> Verification:
     """Authenticate raw artifact bytes using an explicit trusted executable/key.
 
+    ``timeline_from`` selects up to 32 signed incident events, starting at a
+    one-based sequence. Follow ``timeline_page.next_sequence`` until it is None.
+    Only event metadata and effect dispositions are exposed.
     ``graph_report`` supplies a bounded regular SourceGraphReport JSON file for
     incident-bundle, native-session-forensics or publisher-source formats. The
     returned commitment must match the caller-read report and authenticated
@@ -1636,6 +1713,10 @@ def verify_artifact(
         raise VerifierError("INPUT_INVALID", "data must be the original bytes")
     if not isinstance(format, str) or format not in _SCOPES:
         raise VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format")
+    if timeline_from is not None and (
+        format != "incident-bundle" or type(timeline_from) is not int or not 1 <= timeline_from <= 2**53 - 1
+    ):
+        raise VerifierError("INPUT_INVALID", "timeline_from requires an incident bundle and a positive safe integer")
     input_limit = (MAX_NATIVE_SESSION_INPUT_BYTES if format == "native-session-forensics" else
                    MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES if format == "native-session-cold-archive" else
                    MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES if format == "native-session-drain-archive" else
@@ -1786,6 +1867,8 @@ def verify_artifact(
         args.extend(["--expected-source-artifact-sha256", expected_source_artifact_sha256])
     if expected_graph_input_hash is not None:
         args.extend(["--expected-graph-input-hash", expected_graph_input_hash])
+    if timeline_from is not None:
+        args.extend(["--timeline-from", str(timeline_from)])
     if expected_resolution_hash is not None:
         args.extend(["--expected-resolution-hash", expected_resolution_hash])
     if graph_report_path is not None:
@@ -1836,7 +1919,9 @@ def verify_artifact(
                     _facts_valid(result.get("facts"), format, anchor, run_anchor, runtime_anchor,
                                  revocation_anchor, provenance_anchor, evaluation_time, max_revocation_age_secs,
                                  incident_anchor, expected_baseline_integrity_hash,
-                                 graph_report_path is not None, expected_session_nonce is not None))
+                                 graph_report_path is not None, expected_session_nonce is not None, timeline_from is not None))
+            or (timeline_from is not None and not _timeline_matches(
+                result["facts"]["timeline_page"], timeline_from, result["facts"]["event_count"], data))
             or (format == "ltv-evidence" and not _ltv_policy_matches(result["facts"], data))):
         raise VerifierError("PROTOCOL_INVALID", "verification response does not match the request")
     if graph_report_path is not None:

@@ -57,6 +57,11 @@ for (const name of invalidWitnesses) {
     { verifier: resolve("verifier"), format: "incident-bundle" }),
     (error: unknown) => error instanceof VerifierError && error.code === "EVIDENCE_INVALID", name);
 }
+const lastEvent = await verifyArtifact(Buffer.from(positive.input_hex, "hex"), positive.anchor,
+  { verifier: resolve("verifier"), format: "incident-bundle", timelineFrom: 3 });
+if (lastEvent.format !== "incident-bundle" || lastEvent.facts.timeline_page?.next_sequence !== null
+    || lastEvent.facts.timeline_page.events.length !== 1
+    || lastEvent.facts.timeline_page.events[0].sequence_number !== 3) throw new Error("incident timeline tail mismatch");
 const original = cases.find((item) => item.name === "producer_signed_run_origin")!;
 const strong: Verification = await verifyArtifact(Buffer.from(original.input_hex, "hex"), original.anchor,
   { verifier: resolve("verifier"), trustedRunPublicKeyHex: original.run_anchor });

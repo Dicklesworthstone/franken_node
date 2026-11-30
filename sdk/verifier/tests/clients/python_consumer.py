@@ -120,6 +120,16 @@ for case in cases:
         assert case["expected"] == "verified", case["name"]
         assert result["artifact_sha256"] == hashlib.sha256(data).hexdigest()
         if case["format"] == "incident-bundle":
+            assert "timeline_page" not in result["facts"]
+            if case["name"] == "producer_signed_run_origin":
+                paged = verify_artifact(data, case["anchor"], verifier=executable, timeline_from=1,
+                                        trusted_run_public_key_hex=case["run_anchor"])
+                assert paged["scope"] == "authenticated_run_incident"
+                page = paged["facts"]["timeline_page"]
+                assert page["first_sequence"] == 1 and page["next_sequence"] is None
+                row, = page["events"]
+                assert row["sequence_number"] == 1 and row["effect"]["effect_kind"] == "fs_read"
+                assert row["effect"]["outcome"] == "allowed" and "payload" not in row
             if "incident_graph_report" in case:
                 assert result["facts"]["graph_report"] == case["incident_graph_report"], case["name"]
                 assert result["facts"]["native_capture"] is not None
@@ -262,6 +272,34 @@ for case in cases:
             assert "trace-maintenance" not in json.dumps(result)
         assert "PRIVATE-" not in json.dumps(result)
         print(json.dumps({"case": case["name"], "result": "verified", "scope": result["scope"]}), flush=True)
+
+def check_timeline_pages():
+    timeline = [{"sequence_number": seq, "timestamp": "2026-01-01T00:00:00.000000Z",
+                 "event_type": "state_change", "causal_parent": seq - 1 if seq > 1 else None,
+                 "payload": {"private": True}} for seq in range(1, 34)]
+    def inspect(mode, first):
+        data = json.dumps({"timeline": timeline, "protocol_control": "timeline_" + mode}).encode()
+        return verify_artifact(data, "11" * 32, verifier=str(root / "fake_verifier"), timeline_from=first)
+
+    page = inspect("valid", 1)["facts"]["timeline_page"]
+    assert len(page["events"]) == 32 and page["next_sequence"] == 33
+    tail = inspect("valid", page["next_sequence"])["facts"]["timeline_page"]
+    assert len(tail["events"]) == 1 and tail["events"][0]["causal_parent"] == 32 and tail["next_sequence"] is None
+    for mode, cursor, code in [
+        ("missing", 1, "PROTOCOL_INVALID"), ("wrong_next", 1, "PROTOCOL_INVALID"),
+        ("truncated", 1, "PROTOCOL_INVALID"), ("changed_type", 33, "PROTOCOL_INVALID"),
+        ("private_payload", 33, "PROTOCOL_INVALID"), ("valid", None, "PROTOCOL_INVALID"),
+        ("valid", True, "INPUT_INVALID"), ("valid", 0, "INPUT_INVALID"),
+    ]:
+        try:
+            inspect(mode, cursor)
+        except VerifierError as error:
+            assert error.code == code, (mode, cursor, error.code)
+        else:
+            raise AssertionError((mode, cursor, "unexpected acceptance"))
+
+
+check_timeline_pages()
 
 cf_incident_case = next(case for case in cases if case["name"] == "counterfactual_incident_runtime_origin")
 cf_incident_options = {

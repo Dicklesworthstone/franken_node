@@ -80,6 +80,25 @@ response = {
         "signing_identity": "339eefa3a988f613", "native_capture": None,
     },
 }
+if mode.startswith("timeline_"):
+    # Transport controls for a 33-event chronology. This process has no signing key.
+    first = int(sys.argv[sys.argv.index("--timeline-from") + 1]) if "--timeline-from" in sys.argv else 1
+    rows = [{"sequence_number": seq, "timestamp": "2026-01-01T00:00:00.000000Z",
+             "event_type": "state_change", "causal_parent": seq - 1 if seq > 1 else None,
+             "effect": None} for seq in range(first, min(first + 32, 34))]
+    page = {"first_sequence": first, "next_sequence": 33 if first == 1 else None, "events": rows}
+    response["facts"]["event_count"] = 33
+    if mode != "timeline_missing":
+        response["facts"]["timeline_page"] = page
+    if mode == "timeline_truncated":
+        rows.pop()
+    elif mode == "timeline_wrong_next":
+        page["next_sequence"] = first
+    elif mode == "timeline_changed_type":
+        rows[0]["event_type"] = "operator_action"
+    elif mode == "timeline_private_payload":
+        rows[0]["payload"] = {"private": True}
+
 if mode.startswith(("run_", "runtime_")):
     response["scope"] = "authenticated_run_incident"
     response["facts"]["run_origin"] = {

@@ -742,9 +742,44 @@ function fleetFactsValid(facts, trusted, bytes, coordinator) {
     && facts.current_quiescence_proven === false;
 }
 
+// Match exactly the bounded public projection of the authenticated input bytes.
+function timelineMatches(page, first, total, bytes) {
+  try {
+    const { timeline } = sessionPolicyJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    if (!Array.isArray(timeline) || timeline.length !== total || first > Math.max(1, total)) return false;
+    const rows = timeline.slice(first - 1, first - 1 + 32);
+    const next = first + rows.length <= total ? first + rows.length : null;
+    if (!keys(page, ["first_sequence", "next_sequence", "events"])
+        || page.first_sequence !== first || page.next_sequence !== next
+        || !Array.isArray(page.events) || page.events.length !== rows.length) return false;
+    return rows.every((source, i) => {
+      const row = page.events[i];
+      if (!keys(row, ["sequence_number", "causal_parent", "timestamp", "event_type", "effect"])
+          || row.sequence_number !== first + i || row.sequence_number !== source.sequence_number
+          || !["state_change", "policy_eval", "external_signal", "operator_action"].includes(row.event_type)
+          || typeof row.timestamp !== "string"
+          || (row.causal_parent !== null && (!Number.isSafeInteger(row.causal_parent)
+            || row.causal_parent < 1 || row.causal_parent >= row.sequence_number))
+          || row.causal_parent !== source.causal_parent || row.timestamp !== source.timestamp
+          || row.event_type !== source.event_type) return false;
+      const entry = source.payload?.effect_receipt_chain_entry;
+      if (entry === undefined) return row.effect === null;
+      return keys(row.effect, ["effect_kind", "outcome", "receipt_hash", "chain_hash"])
+        && ["fs_read", "fs_write", "net_connect", "http_request", "spawn", "module_resolve", "random_read", "env_read"].includes(row.effect.effect_kind)
+        && ["allowed", "denied", "failed"].includes(row.effect.outcome)
+        && digest(row.effect.receipt_hash) && digest(row.effect.chain_hash)
+        && row.effect.effect_kind === entry.receipt.effect_kind
+        && row.effect.outcome === entry.receipt.policy_outcome.outcome
+        && row.effect.receipt_hash === entry.receipt_hash && row.effect.chain_hash === entry.chain_hash;
+    });
+  } catch {
+    return false;
+  }
+}
+
 function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
   revocationAnchor, provenanceAnchor, evaluationTime, maxAge, incidentAnchor, expectedBaseline,
-  graphReportRequested = false, archiveAdmissionRequested = false) {
+  graphReportRequested = false, archiveAdmissionRequested = false, timelineRequested = false) {
   if (format === "native-session-forensics") return nativeSessionValid(facts, anchor, graphReportRequested);
   if (format === "native-session-cold-archive") return nativeArchiveValid(facts, anchor, archiveAdmissionRequested);
   if (format === "native-session-drain-archive") return nativeDrainArchiveValid(facts, anchor);
@@ -806,6 +841,7 @@ function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
     "ltv-evidence": ["artifact_id", "artifact_hash", "crypto_suite", "as_of_unix_seconds", "claimed_at_unix_seconds", "witness_group_id", "witness_policy_id", "trust_policy_sha256", "reattestation_count", "hybrid_survived_algo_death", "signer_public_key_hex"],
   }[format];
   if (["incident-bundle", "publisher-source"].includes(format) && graphReportRequested) expected.push("graph_report");
+  if (timelineRequested) expected.push("timeline_page");
   if (runAnchor !== undefined) expected.push("run_origin");
   if (runtimeAnchor !== undefined) expected.push("runtime_origin");
   if (!keys(facts, expected) || facts.signer_public_key_hex !== anchor) return false;
@@ -852,6 +888,8 @@ function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
   for (const [key, value] of Object.entries(facts)) {
     if (key === "event_count") {
       if (!count(value)) return false;
+    } else if (key === "timeline_page") {
+      continue; // Checked against the exact input bytes after the response shape.
     } else if (key === "run_origin") {
       if (!runOriginValid(value, runAnchor)) return false;
     } else if (key === "runtime_origin") {
@@ -929,10 +967,13 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     trustedRevocationPublicKeyHex, trustedProvenancePublicKeyHex, evaluationTime, maxRevocationAgeSecs,
     expectedManifestSha256, expectedSourceArtifactSha256, expectedGraphInputHash, graphReport,
     expectedSessionNonce, expectedAdmissionSha256, expectedArchiveRootSha256, expectedDrainArchiveSha256,
-    expectedResolutionHash,
+    expectedResolutionHash, timelineFrom,
     signatureHex, timeoutMs = 10_000 } = options ?? {};
   if (!(data instanceof Uint8Array)) throw new VerifierError("INPUT_INVALID", "data must contain the original bytes");
   if (typeof format !== "string" || !Object.hasOwn(SCOPES, format)) throw new VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format");
+  if (timelineFrom !== undefined && (format !== "incident-bundle" || !Number.isSafeInteger(timelineFrom) || timelineFrom < 1)) {
+    throw new VerifierError("INPUT_INVALID", "timelineFrom requires an incident bundle and a positive safe integer");
+  }
   const inputLimit = format === "native-session-forensics" ? MAX_NATIVE_SESSION_INPUT_BYTES
     : format === "native-session-cold-archive" ? MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES
     : format === "native-session-drain-archive" ? MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES
@@ -1059,6 +1100,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
   if (expectedManifestSha256 !== undefined) args.push("--expected-manifest-sha256", expectedManifestSha256);
   if (expectedSourceArtifactSha256 !== undefined) args.push("--expected-source-artifact-sha256", expectedSourceArtifactSha256);
   if (expectedGraphInputHash !== undefined) args.push("--expected-graph-input-hash", expectedGraphInputHash);
+  if (timelineFrom !== undefined) args.push("--timeline-from", String(timelineFrom));
   if (expectedResolutionHash !== undefined) args.push("--expected-resolution-hash", expectedResolutionHash);
   if (graphReport !== undefined) args.push("--graph-report", graphReport);
   if (expectedSessionNonce !== undefined) args.push("--expected-session-nonce", expectedSessionNonce,
@@ -1105,7 +1147,8 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
             : sessionPolicy !== undefined ? sessionPolicyFactsValid(result.facts, anchor, sessionPolicy)
             : factsValid(result.facts, format, anchor, runAnchor, runtimeAnchor,
               revocationAnchor, provenanceAnchor, evaluationTime, maxRevocationAgeSecs,
-              incidentAnchor, expectedBaselineIntegrityHash, graphReport !== undefined, expectedSessionNonce !== undefined))
+              incidentAnchor, expectedBaselineIntegrityHash, graphReport !== undefined, expectedSessionNonce !== undefined, timelineFrom !== undefined))
+          || (timelineFrom !== undefined && !timelineMatches(result.facts.timeline_page, timelineFrom, result.facts.event_count, bytes))
           || (format === "ltv-evidence" && !ltvPolicyMatches(result.facts, bytes))) {
         return reject(new VerifierError("PROTOCOL_INVALID", "verification response does not match the request"));
       }

@@ -27,6 +27,8 @@ export interface VerifierOptions {
   expectedResolutionHash?: string;
   /** Bounded regular SourceGraphReport file for incident-bundle, native-session-forensics or publisher-source formats. Binds caller-read bytes and authenticated sources without upgrading proof scope or reconstructing resolver semantics. */
   graphReport?: string;
+  /** One-based incident-bundle cursor. Returns at most 32 authenticated events. */
+  timelineFrom?: number;
   /** Independently retained native admission nonce for native-session-forensics or native-session-cold-archive. Requires expectedAdmissionSha256. */
   expectedSessionNonce?: string;
   /** Original receipt's domain-separated admission commitment: 64 lowercase hex digits, without sha256:. Requires expectedSessionNonce. Does not prove outcome freshness. */
@@ -40,7 +42,7 @@ export interface VerifierOptions {
   timeoutMs?: number;
 }
 /** A signed counterfactual tied to one independently authenticated incident. */
-export interface CounterfactualIncidentOptions extends Omit<VerifierOptions, "format" | "signatureHex"> {
+export interface CounterfactualIncidentOptions extends Omit<VerifierOptions, "format" | "signatureHex" | "timelineFrom"> {
   format: "counterfactual-incident";
   /** Independent exporter authority for the nested baseline bundle, not the receipt signer. */
   trustedIncidentPublicKeyHex: string;
@@ -114,7 +116,26 @@ export interface NativeCaptureMetadata {
   captured_terminal_state: "completed" | "uncaught_exception" | "engine_failure";
   host_io_exchange_count: number;
 }
+export interface IncidentTimelineEffect {
+  effect_kind: "fs_read" | "fs_write" | "net_connect" | "http_request" | "spawn" | "module_resolve" | "random_read" | "env_read";
+  outcome: "allowed" | "denied" | "failed";
+  receipt_hash: string;
+  chain_hash: string;
+}
+export interface IncidentTimelinePage {
+  first_sequence: number;
+  next_sequence: number | null;
+  events: Array<{
+    sequence_number: number;
+    causal_parent: number | null;
+    timestamp: string;
+    event_type: "state_change" | "policy_eval" | "external_signal" | "operator_action";
+    effect: IncidentTimelineEffect | null;
+  }>;
+}
 export interface IncidentFacts {
+  /** Present only when timelineFrom was requested. */
+  timeline_page?: IncidentTimelinePage;
   bundle_id: string;
   incident_id: string;
   created_at: string;

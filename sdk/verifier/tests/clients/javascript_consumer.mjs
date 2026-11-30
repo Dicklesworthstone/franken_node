@@ -35,6 +35,20 @@ for (const test of cases) {
     assert.equal(test.expected, "verified", test.name);
     assert.equal(result.artifact_sha256, createHash("sha256").update(data).digest("hex"));
     if (test.format === "incident-bundle") {
+      assert.equal(Object.hasOwn(result.facts, "timeline_page"), false);
+      if (test.name === "producer_signed_run_origin") {
+        const paged = await verifyArtifact(data, test.anchor, { verifier: executable,
+          timelineFrom: 1, trustedRunPublicKeyHex: test.run_anchor });
+        assert.equal(paged.scope, "authenticated_run_incident");
+        const page = paged.facts.timeline_page;
+        assert.equal(page.first_sequence, 1);
+        assert.equal(page.next_sequence, null);
+        assert.equal(page.events.length, 1);
+        assert.equal(page.events[0].sequence_number, 1);
+        assert.equal(page.events[0].effect.effect_kind, "fs_read");
+        assert.equal(page.events[0].effect.outcome, "allowed");
+        assert.equal(Object.hasOwn(page.events[0], "payload"), false);
+      }
       if (test.incident_graph_report !== undefined) {
         assert.deepEqual(result.facts.graph_report, test.incident_graph_report, test.name);
         assert.notEqual(result.facts.native_capture, null);
@@ -192,6 +206,33 @@ for (const test of cases) {
     console.log(JSON.stringify({ case: test.name, result: error.code }));
   }
 }
+async function checkTimelinePages() {
+  const timeline = Array.from({ length: 33 }, (_, index) => ({
+    sequence_number: index + 1, timestamp: "2026-01-01T00:00:00.000000Z", event_type: "state_change",
+    causal_parent: index || null, payload: { private: true },
+  }));
+  const inspect = (mode, cursor) => verifyArtifact(
+    Buffer.from(JSON.stringify({ timeline, protocol_control: "timeline_" + mode })),
+    "11".repeat(32), { verifier: resolve("fake_verifier"), timelineFrom: cursor });
+  const page = (await inspect("valid", 1)).facts.timeline_page;
+  assert.equal(page.events.length, 32);
+  assert.equal(page.next_sequence, 33);
+  const tail = (await inspect("valid", page.next_sequence)).facts.timeline_page;
+  assert.equal(tail.events.length, 1);
+  assert.equal(tail.events[0].causal_parent, 32);
+  assert.equal(tail.next_sequence, null);
+  for (const [mode, cursor, code] of [
+    ["missing", 1, "PROTOCOL_INVALID"], ["wrong_next", 1, "PROTOCOL_INVALID"],
+    ["truncated", 1, "PROTOCOL_INVALID"], ["changed_type", 33, "PROTOCOL_INVALID"],
+    ["private_payload", 33, "PROTOCOL_INVALID"], ["valid", undefined, "PROTOCOL_INVALID"],
+    ["valid", true, "INPUT_INVALID"], ["valid", 0, "INPUT_INVALID"],
+  ]) {
+    await assert.rejects(inspect(mode, cursor), (error) => error.code === code, mode);
+  }
+}
+
+await checkTimelinePages();
+
 const cfIncidentCase = cases.find((test) => test.name === "counterfactual_incident_runtime_origin");
 const cfIncidentOptions = {
   verifier: resolve("fake_verifier"), format: "counterfactual-incident",

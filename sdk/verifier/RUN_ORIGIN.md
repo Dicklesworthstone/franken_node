@@ -323,3 +323,19 @@ responses. For an empty timeline, sequence 1 returns an empty page. Sequence
 numbers beyond the signed timeline fail with `TIMELINE_SEQUENCE_OUT_OF_RANGE`.
 The optional run key, runtime key and source-graph witness retain their existing
 meaning. The Rust entry point is `incident_bundle::inspect_incident_bundle`.
+
+Python callers pass `timeline_from` to `verify_artifact`. JavaScript and
+TypeScript callers pass `timelineFrom` in the options for `verifyArtifact`.
+Both clients check the cursor, event count, causal links and effect metadata
+against the original bundle bytes before returning each page.
+
+```python
+cursor = 1
+while cursor is not None:
+    result = verify_artifact(bundle_bytes, exporter_key, verifier=verifier_path,
+                             trusted_run_public_key_hex=run_key, timeline_from=cursor)
+    page = result["facts"]["timeline_page"]
+    for event in page["events"]:
+        print(event["sequence_number"], event["event_type"], event["effect"])
+    cursor = page["next_sequence"]
+```
