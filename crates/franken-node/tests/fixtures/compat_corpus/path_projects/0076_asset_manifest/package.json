@@ -1,0 +1,10 @@
+{
+  "name": "asset-manifest",
+  "private": true,
+  "imports": {
+    "#asset-key": {
+      "import": "./src/posix.mjs",
+      "require": "./src/windows.cjs"
+    }
+  }
+}

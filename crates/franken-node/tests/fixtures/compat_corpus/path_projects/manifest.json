@@ -1,0 +1,39 @@
+{
+  "schema_version": "compat-corpus-fixture-v2",
+  "api_family": "path",
+  "description": "Multi-file path compatibility fixtures for package-aware asset processing.",
+  "investigation_bead_id": "bd-reality-20260923-26n9r.4",
+  "lockstep": {
+    "runtimes": [
+      "bun",
+      "franken-node"
+    ],
+    "runtime_exclusions": [
+      {
+        "runtime": "node",
+        "reason": "Default corpus runs exclude node because this checkout may resolve node to the Bun shim; explicit real-Node triad runs must opt in."
+      }
+    ],
+    "harness": "franken-node ops compat-corpus-run --corpus-root crates/franken-node/tests/fixtures/compat_corpus --out artifacts/13/compatibility_corpus_results.json"
+  },
+  "cases": [
+    {
+      "id": "tc::path::0076",
+      "file": "0076_asset_manifest/main.mjs",
+      "project_files": [
+        "0076_asset_manifest/legacy.cjs",
+        "0076_asset_manifest/package.json",
+        "0076_asset_manifest/src/posix.mjs",
+        "0076_asset_manifest/src/windows.cjs"
+      ],
+      "api": "path.posix.relative / path.win32.relative",
+      "requirement": "An ESM asset builder and its CommonJS legacy reader select their respective private package import targets and emit portable relative asset keys from POSIX and Windows paths.",
+      "divergence_axes": [
+        "output",
+        "exit"
+      ],
+      "band": "high-value",
+      "risk_band": "medium"
+    }
+  ]
+}
