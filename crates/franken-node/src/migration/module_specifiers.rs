@@ -17,6 +17,7 @@ const MAX_SOURCE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_NODES: usize = 1_000_000;
 const MAX_EDITS: usize = 65_536;
 const MAX_LOADER_PROBE_DEPTH: usize = 64;
+const MAX_RESOLVE_PATHS: usize = 64;
 const REWRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -130,7 +131,10 @@ pub(super) fn rewrite_commonjs(source: &str, deadline: Instant) -> Result<(Strin
                                 .child_by_field_name("function")
                                 .is_some_and(|function| function.id() == node.id())
                     });
-                    if !direct_call && !passive_commonjs_loader_use(source, node) {
+                    if !direct_call
+                        && !passive_commonjs_loader_use(source, node)
+                        && !commonjs_resolution_use(source, node)
+                    {
                         return Err("require rebinding, aliasing or property/cache access requires manual migration; no partial source rewrite applied".into());
                     }
                 }
@@ -331,6 +335,172 @@ fn parenthesized_operand(node: Node<'_>) -> Option<Node<'_>> {
         .filter(|child| child.kind() != "comment");
     let operand = children.next()?;
     children.next().is_none().then_some(operand)
+}
+
+/// Metadata lookup is not a module load. Preserve the complete call, including
+/// its request spelling: `require.resolve('path')` returns `path`, whereas
+/// `require.resolve('node:path')` returns `node:path`. Normalizing that string
+/// would change observable results even though both actual loads use a builtin.
+/// Only direct literal requests qualify; aliases, mutations and custom option
+/// evaluation retain the whole-file review barrier.
+fn commonjs_resolution_use(source: &str, node: Node<'_>) -> bool {
+    let mut remaining = MAX_LOADER_PROBE_DEPTH;
+    let Some(loader) = parenthesized_parents(node, &mut remaining) else {
+        return false;
+    };
+    let Some(resolve) = loader.parent() else {
+        return false;
+    };
+    if !literal_member(source, resolve, loader, "resolve") {
+        return false;
+    }
+    let Some(mut callee) = parenthesized_parents(resolve, &mut remaining) else {
+        return false;
+    };
+    let paths_query = callee
+        .parent()
+        .is_some_and(|parent| literal_member(source, parent, callee, "paths"));
+    if paths_query {
+        let Some(parent) = callee.parent() else {
+            return false;
+        };
+        let Some(paths) = parenthesized_parents(parent, &mut remaining) else {
+            return false;
+        };
+        callee = paths;
+    }
+    let Some(call) = callee.parent() else {
+        return false;
+    };
+    if call.kind() != "call_expression"
+        || !call
+            .child_by_field_name("function")
+            .is_some_and(|function| function.id() == callee.id())
+        || has_optional_chain(call)
+    {
+        return false;
+    }
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = arguments.walk();
+    let mut actual = arguments
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    if !actual
+        .next()
+        .is_some_and(|request| unescaped_literal(source, request))
+    {
+        return false;
+    }
+    let options = actual.next();
+    actual.next().is_none()
+        && if paths_query {
+            options.is_none()
+        } else {
+            options.is_none_or(|options| literal_resolution_options(source, options))
+        }
+}
+
+fn parenthesized_parents<'tree>(
+    mut node: Node<'tree>,
+    remaining: &mut usize,
+) -> Option<Node<'tree>> {
+    while let Some(parent) = node.parent() {
+        if parent.kind() != "parenthesized_expression" {
+            break;
+        }
+        if *remaining == 0
+            || !parenthesized_operand(parent).is_some_and(|operand| operand.id() == node.id())
+        {
+            return None;
+        }
+        *remaining -= 1;
+        node = parent;
+    }
+    Some(node)
+}
+
+fn has_optional_chain(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|child| child.kind() == "optional_chain")
+}
+
+fn literal_member(source: &str, member: Node<'_>, object: Node<'_>, name: &str) -> bool {
+    if !member
+        .child_by_field_name("object")
+        .is_some_and(|parent| parent.id() == object.id())
+        || has_optional_chain(member)
+    {
+        return false;
+    }
+    match member.kind() {
+        "member_expression" => member
+            .child_by_field_name("property")
+            .is_some_and(|property| text(source, property) == name),
+        "subscript_expression" => member.child_by_field_name("index").is_some_and(|index| {
+            let raw = text(source, index);
+            unescaped_literal(source, index) && &raw[1..raw.len() - 1] == name
+        }),
+        _ => false,
+    }
+}
+
+fn unescaped_literal(source: &str, node: Node<'_>) -> bool {
+    let raw = text(source, node);
+    matches!(node.kind(), "string" | "template_string")
+        && raw.len() >= 2
+        && !raw.contains('\\')
+        && !(node.kind() == "template_string" && raw.contains("${"))
+}
+
+fn literal_resolution_options(source: &str, options: Node<'_>) -> bool {
+    if options.kind() != "object" {
+        return false;
+    }
+    let mut cursor = options.walk();
+    let mut properties = options
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let Some(property) = properties.next() else {
+        return true;
+    };
+    if properties.next().is_some()
+        || property.kind() != "pair"
+        || !property
+            .child_by_field_name("key")
+            .is_some_and(|key| matches!(text(source, key), "paths" | "'paths'" | "\"paths\""))
+    {
+        return false;
+    }
+    let Some(paths) = property.child_by_field_name("value") else {
+        return false;
+    };
+    if paths.kind() != "array" {
+        return false;
+    }
+    let mut cursor = paths.walk();
+    let mut count = 0;
+    let mut expect_value = true;
+    for (inspected, child) in paths.children(&mut cursor).enumerate() {
+        if inspected > MAX_RESOLVE_PATHS * 4 + 2 {
+            return false;
+        }
+        match child.kind() {
+            "[" | "]" | "comment" => {}
+            "," if !expect_value => expect_value = true,
+            "string" | "template_string" if expect_value && unescaped_literal(source, child) => {
+                count += 1;
+                if count > MAX_RESOLVE_PATHS {
+                    return false;
+                }
+                expect_value = false;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub(super) fn rewrite_esm(source: &str) -> Rewrite {
@@ -949,6 +1119,124 @@ mod tests {
     }
 
     #[test]
+    fn commonjs_metadata_lookups_keep_requests_options_and_return_spellings_exact() {
+        for lookup in [
+            "require.resolve('path');",
+            "require.resolve('node:path');",
+            "require.resolve('./asset.cjs');",
+            "require['resolve'](`./asset.json`);",
+            "((require) /* loader */ . resolve)(/* request */ 'package',);",
+            "require.resolve('package', {});",
+            "require.resolve('package', {paths: []});",
+            "require.resolve('package', {'paths': ['./one','./two'],});",
+            "require.resolve('package', {\"paths\": [/* first */ `./one`, /* last */ './two',]});",
+            "require.resolve.paths('path');",
+            "(require.resolve).paths('package');",
+            "((require)['resolve'])[\"paths\"](/* request */ './asset.cjs');",
+        ] {
+            let source = format!("const path=require('path');\n{lookup}\n");
+            let expected = source.replacen("'path'", "'node:path'", 1);
+            let (actual, count) =
+                rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+            assert_eq!((actual.as_str(), count), (expected.as_str(), 1), "{lookup}");
+            assert!(actual.contains(lookup));
+            assert_eq!(
+                rewrite_commonjs(&actual, Instant::now() + REWRITE_TIMEOUT).unwrap(),
+                (actual, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn commonjs_metadata_lookups_reject_dynamic_aliased_or_modified_loaders() {
+        for lookup in [
+            "require.resolve(name);",
+            "require.resolve('pa' + 'th');",
+            "require.resolve(`./${name}.js`);",
+            r"require.resolve('p\x61th');",
+            "require.resolve();",
+            "require.resolve(...['path']);",
+            "require.resolve('path', {}, extra);",
+            "require.resolve('path', options);",
+            "require.resolve('path', undefined);",
+            "require.resolve('path', {paths: roots});",
+            "require.resolve('path', {paths: [__dirname]});",
+            "require.resolve('path', {paths: ['./one', ...roots]});",
+            "require.resolve('path', {paths: [,'./one']});",
+            "require.resolve('path', {paths: ['./one',,'./two']});",
+            "require.resolve('path', {paths: ['./one'], paths: ['./two']});",
+            "require.resolve('path', {['paths']: ['./one']});",
+            "require.resolve('path', {get paths() {return ['./one'];}});",
+            "require.resolve('path', {paths() {return ['./one'];}});",
+            "require.resolve('path', {...options});",
+            "require.resolve('path', {other: ['./one']});",
+            "require.resolve.paths(name);",
+            "require.resolve.paths('path', {});",
+            "const lookup=require.resolve; lookup('path');",
+            "const {resolve}=require; resolve('path');",
+            "const lookup=require.resolve.paths; lookup('path');",
+            "require.resolve.call(null,'path');",
+            "require.resolve.apply(null,['path']);",
+            "require.resolve.bind(require)('path');",
+            "(0,require.resolve)('path');",
+            "new require.resolve('path');",
+            "require?.resolve('path');",
+            "require.resolve?.('path');",
+            "require.resolve?.paths('path');",
+            "require.resolve.paths?.('path');",
+            "require['res'+'olve']('path');",
+            r"require['res\u006flve']('path');",
+            "require.resolve=custom; require.resolve('path');",
+            "require.resolve.paths=custom; require.resolve.paths('path');",
+            "delete require.resolve;",
+            "function check(require){return require.resolve('path');}",
+            "const require=custom; require.resolve('path');",
+            "Object.assign(require,{resolve:custom});",
+        ] {
+            let source = format!("const path=require('path');\n{lookup}\n");
+            assert!(
+                rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).is_err(),
+                "{lookup}"
+            );
+        }
+    }
+
+    #[test]
+    fn commonjs_metadata_lookups_bound_lookup_paths_and_transparent_parentheses() {
+        let roots = vec!["'./plugins'"; MAX_RESOLVE_PATHS];
+        let source = format!(
+            "const path=require('path');require.resolve('plugin',{{paths:[{}]}});",
+            roots.join(",")
+        );
+        assert_eq!(
+            rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT)
+                .unwrap()
+                .1,
+            1
+        );
+        let too_many = source.replace("'./plugins']", "'./plugins','./extra']");
+        assert!(rewrite_commonjs(&too_many, Instant::now() + REWRITE_TIMEOUT).is_err());
+        for operand in ["require", "require.resolve", "require.resolve.paths"] {
+            let nested = format!(
+                "{}{}{}",
+                "(".repeat(MAX_LOADER_PROBE_DEPTH + 1),
+                operand,
+                ")".repeat(MAX_LOADER_PROBE_DEPTH + 1)
+            );
+            let request = if operand == "require" {
+                format!("{nested}.resolve('path')")
+            } else {
+                format!("{nested}('path')")
+            };
+            let source = format!("const path=require('path');{request};");
+            assert!(
+                rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).is_err(),
+                "{operand}"
+            );
+        }
+    }
+
+    #[test]
     fn commonjs_probe_exceptions_never_admit_mutated_or_escaping_loaders() {
         for suffix in [
             "require = custom;",
@@ -1256,6 +1544,64 @@ mod tests {
             assert_eq!(before.stdout, after.stdout, "{entry}");
             assert_eq!(before.stderr, after.stderr, "{entry}");
         }
+    }
+
+    #[test]
+    fn real_node_commonjs_metadata_resolution_preserves_lookup_results_and_load_order() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            (
+                "node_modules/choice/package.json",
+                r#"{"name":"choice","exports":{"import":"./wrong.mjs","require":"./right.cjs"}}"#,
+            ),
+            (
+                "node_modules/choice/right.cjs",
+                "console.log('loaded default');module.exports='default';",
+            ),
+            (
+                "node_modules/choice/wrong.mjs",
+                "throw new Error('require resolution must not select import condition');",
+            ),
+            (
+                "alternates/node_modules/choice/package.json",
+                r#"{"name":"choice","main":"alternate.cjs"}"#,
+            ),
+            (
+                "alternates/node_modules/choice/alternate.cjs",
+                "throw new Error('alternate lookup must not evaluate its target');",
+            ),
+            (
+                "never.cjs",
+                "throw new Error('metadata lookup must not evaluate JavaScript');",
+            ),
+            ("broken.json", "{not valid JSON"),
+            ("addon.node", "not a native addon"),
+        ] {
+            let path = root.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let source = "const path=require('path');\nconsole.log('start');\nconsole.log('builtin',require.resolve('path'),require.resolve('node:path'));\nconsole.log('lookup',require.resolve.paths('path')===null);\nconsole.log('default',path.basename(require.resolve('choice')));\nconsole.log('alternate',path.basename(require.resolve('choice',{paths:['./alternates']})));\nconsole.log('asset',path.basename(require.resolve('./never.cjs')),path.basename(require.resolve('./broken.json')),path.basename(require.resolve('./addon.node')));\ntry {require.resolve('./missing.cjs');} catch(error) {console.log('missing',error.code);}\nconsole.log('before-load');\nconsole.log(require('choice'));\nconsole.log('after-load');\n";
+        let expected = "start\nbuiltin path node:path\nlookup true\ndefault right.cjs\nalternate alternate.cjs\nasset never.cjs broken.json addon.node\nmissing MODULE_NOT_FOUND\nbefore-load\nloaded default\ndefault\nafter-load\n";
+        let (rewritten, count) =
+            rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(rewritten, source.replacen("'path'", "'node:path'", 1));
+        let run = |program: &str| {
+            fs::write(root.path().join("case.cjs"), program).unwrap();
+            Command::new("node")
+                .arg("case.cjs")
+                .current_dir(root.path())
+                .output()
+                .expect("real Node required")
+        };
+        let before = run(source);
+        let after = run(&rewritten);
+        assert!(before.status.success(), "{:?}", before.stderr);
+        assert!(after.status.success(), "{:?}", after.stderr);
+        assert_eq!(before.stdout, expected.as_bytes());
+        assert_eq!(before.stdout, after.stdout);
+        assert_eq!(before.stderr, after.stderr);
     }
 
     #[test]

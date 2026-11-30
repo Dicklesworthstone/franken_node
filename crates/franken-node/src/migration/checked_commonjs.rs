@@ -405,7 +405,7 @@ mod tests {
             "const {require} = obj;",
             "const load=require;",
             "require.cache.path={exports:{}};",
-            "require.resolve('path');",
+            "require.resolve(name);",
             "require(name);",
             "require(`fs/${part}`);",
             r"require('p\x61th');",
@@ -948,6 +948,51 @@ mod tests {
             CheckedRewriteStatus::Unchanged,
             "{repeated:#?}"
         );
+    }
+
+    #[test]
+    fn checked_commonjs_metadata_lookups_preserve_resolved_identity_before_apply() {
+        let root = project();
+        install_admitted_dependency(
+            root.path(),
+            "late",
+            "console.log('loaded');module.exports='late';",
+        );
+        fs::write(
+            root.path().join("asset.cjs"),
+            "throw new Error('metadata lookup cannot evaluate this asset');\n",
+        )
+        .unwrap();
+        let source = "const path=require('path');\nconsole.log('builtin',require.resolve('path'),require.resolve('node:path'));\nconsole.log('paths',require.resolve.paths('path')===null);\nconsole.log('asset',path.basename(require.resolve('./asset.cjs')));\nconsole.log('package',path.basename(require.resolve('late',{paths:['.']})));\nconsole.log('before');console.log(require('late'));console.log('after');\n";
+        fs::write(root.path().join("case.test.cjs"), source).unwrap();
+        let preview = planned(root.path());
+        assert_eq!(preview.manual_review_items, 0, "{preview:#?}");
+        assert_eq!(preview.rewrites_planned, 1);
+        assert_eq!(
+            fs::read_to_string(root.path().join("case.test.cjs")).unwrap(),
+            source
+        );
+        let report = pair(root.path());
+        assert_eq!(report.status, CheckedRewriteStatus::Applied, "{report:#?}");
+        let validation = report.validation.as_ref().unwrap();
+        assert_eq!(validation.passed, 1);
+        let row = &validation.cases[0];
+        assert_eq!(row.reference, row.native);
+        assert_eq!(
+            row.reference.as_ref().unwrap().stdout.sha256,
+            hex::encode(sha2::Sha256::digest(
+                b"builtin path node:path\npaths true\nasset asset.cjs\npackage index.js\nbefore\nloaded\nlate\nafter\n"
+            ))
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("case.test.cjs")).unwrap(),
+            source.replacen("'path'", "'node:path'", 1)
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join(".migrate-backup/case.test.cjs")).unwrap(),
+            source
+        );
+        assert_eq!(pair(root.path()).status, CheckedRewriteStatus::Unchanged);
     }
 
     #[test]
