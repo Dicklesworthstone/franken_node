@@ -1035,6 +1035,9 @@ pub(crate) fn project_bun_lock_for_topology(
     manifests: &mut BTreeMap<String, Value>,
     deadline: Instant,
 ) -> Result<Value> {
+    for manifest in manifests.values_mut() {
+        bun::expand_optional_peers(manifest, deadline)?;
+    }
     let root = manifests
         .get("")
         .context("Bun topology requires a captured root manifest")?;
@@ -1082,7 +1085,7 @@ fn inspect_with_installation(
     check_installation: bool,
 ) -> Result<DependencyAdmission> {
     let mut capture = Capture::new(project, deadline)?;
-    let manifest = capture
+    let mut manifest = capture
         .read("package.json", MAX_MANIFEST_BYTES)?
         .context("dependency admission requires package.json")?;
     capture.refuse_binary_bun_lock("bun.lockb")?;
@@ -1104,6 +1107,7 @@ fn inspect_with_installation(
         "Bun and npm lockfiles are both present; select one dependency authority before checked execution"
     );
     let (source, lock, catalogs) = if let Some(bun_lock) = bun_lock {
+        bun::expand_optional_peers(&mut manifest, deadline)?;
         let (projection, catalogs) = bun::project_lock(bun_lock, &manifest, deadline)?;
         ("bun.lock", Some(projection), Some(catalogs))
     } else {
@@ -1118,7 +1122,15 @@ fn inspect_with_installation(
         },
     };
     let mut manifests = match &catalogs {
-        Some(catalogs) => catalogs.capture_workspaces(&mut capture, manifest)?,
+        Some(catalogs) => {
+            let mut manifests = catalogs.capture_workspaces(&mut capture, manifest)?;
+            for (directory, manifest) in &mut manifests {
+                if !directory.is_empty() {
+                    bun::expand_optional_peers(manifest, deadline)?;
+                }
+            }
+            manifests
+        }
         None => workspaces::capture(
             &mut capture,
             manifest,

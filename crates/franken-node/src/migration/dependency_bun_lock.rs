@@ -258,6 +258,38 @@ fn declarations(record: &mut Map<String, Value>, root: bool, deadline: Instant) 
     Ok(())
 }
 
+/// Bun treats an optional peer named only in peerDependenciesMeta as a "*"
+/// request. Reconstruct that request from the captured manifest itself before
+/// comparing with the lock and checking the nearest installed peer. The byte
+/// evidence retained by Capture is independent of this in-memory projection.
+pub(super) fn expand_optional_peers(manifest: &mut Value, deadline: Instant) -> Result<()> {
+    let Some(metadata) = manifest.get("peerDependenciesMeta") else {
+        return Ok(());
+    };
+    let metadata = metadata.as_object().context("peerDependenciesMeta must be an object")?;
+    ensure!(metadata.len() <= MAX_PACKAGES, "Bun peer metadata exceeds limit");
+    let peers = manifest.get("peerDependencies")
+        .map(|value| value.as_object().context("peerDependencies must be an object"))
+        .transpose()?;
+    let mut missing = Vec::new();
+    for (package, value) in metadata {
+        time_remaining(deadline)?;
+        let entry = value.as_object().context("peer dependency metadata must be an object")?;
+        if super::flag(entry, "optional")? && peers.is_none_or(|peers| !peers.contains_key(package)) {
+            missing.push(name(package)?.to_owned());
+        }
+    }
+    if !missing.is_empty() {
+        let peers = manifest.as_object_mut().context("Bun manifest must be an object")?
+            .entry("peerDependencies").or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut().context("peerDependencies must be an object")?;
+        for package in missing {
+            peers.insert(package, Value::String("*".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Each slash separates an installed package except the slash inside a scoped
 /// name. No URL, version suffix, dot segment, store identifier or host path is
 /// accepted as an installation key. Scoped parents stay whole at every level.
@@ -846,6 +878,47 @@ mod tests {
                 format!("{error:#}").contains("original registry range"),
                 "{error:#}"
             );
+        }
+    }
+
+    #[test]
+    fn bun_meta_only_optional_peers_bind_root_workspace_and_installed_manifests() {
+        let meta = json!({"extra":{"optional":true}});
+        let manifest = json!({
+            "workspaces":["packages/*"],"dependencies":{"ordinary":"1"},
+            "peerDependenciesMeta":meta
+        });
+        let member = json!({"name":"member","version":"1.0.0","peerDependenciesMeta":meta});
+        let mut document = lock(
+            json!({"dependencies":{"ordinary":"1"},"peerDependencies":{"extra":"*"},"optionalPeers":["extra"]}),
+            json!({
+                "ordinary":tuple("ordinary@1.0.0",json!({"peerDependencies":{"extra":"*"},"optionalPeers":["extra"]})),
+                "member":["member@workspace:packages/member"]
+            }),
+        );
+        document["workspaces"]["packages/member"] = json!({
+            "name":"member","version":"1.0.0","peerDependencies":{"extra":"*"},"optionalPeers":["extra"]
+        });
+        let root = fixture(&manifest, &document);
+        installed(root.path(), "packages/member", member);
+        let actual = json!({"name":"ordinary","version":"1.0.0","peerDependenciesMeta":meta});
+        installed(root.path(), "node_modules/ordinary", actual.clone());
+        std::os::unix::fs::symlink("../packages/member", root.path().join("node_modules/member")).unwrap();
+        let report = super::super::inspect_for_execution(root.path(), deadline()).unwrap();
+        assert!(report.installation_checked && !report.requires_review(), "{report:?}");
+        let topology = crate::supply_chain::module_resolution_graph::dependency_topology::build(root.path()).unwrap();
+        let dependencies = topology.trust_dependencies(".", false).unwrap();
+        assert!(dependencies.iter().any(|edge| edge.dependency_name == "extra"
+            && edge.requested_range == "*" && edge.optional));
+
+        // Neither an explicit narrow range nor the absence of an optional
+        // marker can justify the lockfile's synthesized wildcard edge.
+        let mut explicit = actual.clone();
+        explicit["peerDependencies"] = json!({"extra":"^3"});
+        for changed in [explicit, json!({"name":"ordinary","version":"1.0.0"})] {
+            installed(root.path(), "node_modules/ordinary", changed);
+            let report = super::super::inspect_for_execution(root.path(), deadline()).unwrap();
+            assert!(report.findings.iter().any(|f| f.code == "installed_dependency_metadata_mismatch"), "{report:?}");
         }
     }
 

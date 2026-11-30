@@ -216,9 +216,12 @@ impl Inspector<'_> {
         &mut self,
         path: &str,
         installed_as: &str,
-        manifest: Value,
+        mut manifest: Value,
         linked: bool,
     ) -> Result<()> {
+        if !linked && self.capture.inputs.contains_key("bun.lock") {
+            super::bun::expand_optional_peers(&mut manifest, self.capture.deadline)?;
+        }
         let Some(package_name) = manifest.get("name") else {
             return self.finding(
                 path,
