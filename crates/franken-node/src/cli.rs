@@ -372,7 +372,9 @@ pub struct RunArgs {
     /// for an entry-only capture. Captured data may contain application secrets.
     /// Supports completed native runs, certified uncaught-exception
     /// prefixes, and finalized capability-denial/instruction-budget stops; the
-    /// original run's exit status is retained.
+    /// original run's exit status is retained. Set runtime.capture_replay = true
+    /// in configuration to enable capture for ordinary runs and deployments
+    /// without repeating this flag.
     #[arg(long)]
     pub capture_replay: bool,
 

@@ -350,6 +350,9 @@ struct NativeSessionRequest {
 #[cfg(feature = "engine")]
 impl NativeSessionRequest {
     fn validate_module_requirements(&self) -> Result<()> {
+        if self.config.runtime.capture_replay == Some(true) && !self.capture_replay {
+            anyhow::bail!("native-session replay capture does not satisfy its configuration");
+        }
         if self.capture_replay && self.config.runtime.frozen_modules.is_none() {
             anyhow::bail!("native-session replay source mode was not resolved before dispatch");
         }
@@ -11348,7 +11351,9 @@ impl EngineDispatcher {
     }
 
     /// Capture source and recorded host I/O for subsequent incident reexecution.
-    /// The default leaves these potentially sensitive bytes out of reports.
+    /// Without this request or `runtime.capture_replay = true`, potentially
+    /// sensitive replay bytes are left out of reports. A false builder value
+    /// preserves configured capture rather than disabling it.
     /// Unless explicitly disabled in configuration, capture executes from the
     /// same immutable module-source closure later retained in the replay.
     #[must_use]
@@ -11361,11 +11366,15 @@ impl EngineDispatcher {
     /// validating source policy, publisher admission or dependency preflight.
     /// An explicit false keeps the existing entry-only capture mode; callers
     /// must apply any explicit `--frozen-modules` override before this default.
-    /// This changes no capabilities, package conditions, symlink policy or pin.
-    pub fn apply_replay_capture_defaults(config: &mut Config, capture_replay: bool) {
+    /// Returns the effective capture selection from the explicit request and
+    /// persistent configuration. This changes no capabilities, package
+    /// conditions, symlink policy, pin or configured capture setting.
+    pub fn apply_replay_capture_defaults(config: &mut Config, requested: bool) -> bool {
+        let capture_replay = requested || config.runtime.capture_replay == Some(true);
         if capture_replay && config.runtime.frozen_modules.is_none() {
             config.runtime.frozen_modules = Some(true);
         }
+        capture_replay
     }
 
     /// Retain existing conventional operator roots and their canonical
@@ -11565,7 +11574,10 @@ impl EngineDispatcher {
         // any execution-side effect. Resolve capture defaults before admission
         // and carry that exact configuration through the worker protocol.
         let mut execution_config = config.clone();
-        Self::apply_replay_capture_defaults(&mut execution_config, self.capture_replay);
+        let capture_replay =
+            Self::apply_replay_capture_defaults(&mut execution_config, self.capture_replay);
+        #[cfg(not(feature = "engine"))]
+        let _ = capture_replay;
         execution_config.runtime.validate_execution_budget()?;
         execution_config.runtime.validate_parse_budget()?;
         validate_native_frozen_modules(&execution_config)?;
@@ -12152,7 +12164,7 @@ impl EngineDispatcher {
                 process_spawn_admission.as_ref(),
                 process_spawn_trust_key_hex.as_deref(),
                 &self.app_args,
-                self.capture_replay,
+                capture_replay,
                 if defer_finalizer {
                     Some(&mut deferred_finalizer)
                 } else {
@@ -18549,6 +18561,33 @@ mod tests {
             validate_native_frozen_modules(&config).is_err(),
             "a configured false still refuses graph-pin and symlink requirements"
         );
+    }
+
+    #[test]
+    fn configured_replay_capture_preserves_authority_and_explicit_source_mode() {
+        for configured in [None, Some(false), Some(true)] {
+            for requested in [false, true] {
+                for source_mode in [None, Some(false), Some(true)] {
+                    let mut config = Config::for_profile(Profile::Balanced);
+                    config.runtime.capture_replay = configured;
+                    config.runtime.frozen_modules = source_mode;
+                    config.runtime.module_conditions = vec!["production".to_string()];
+                    let original = config.clone();
+                    let selected = EngineDispatcher::apply_replay_capture_defaults(
+                        &mut config,
+                        requested,
+                    );
+                    let expected = requested || configured == Some(true);
+                    assert_eq!(selected, expected);
+                    assert_eq!(
+                        config.runtime.frozen_modules,
+                        source_mode.or(expected.then_some(true)),
+                    );
+                    config.runtime.frozen_modules = source_mode;
+                    assert_eq!(config, original, "capture must not change signed authority");
+                }
+            }
+        }
     }
 
     #[cfg(feature = "engine")]
@@ -31700,6 +31739,19 @@ exec "$2" pinned-worker-image"#,
         assert_eq!(decoded.frozen_modules, None);
         assert!(decoded.module_conditions.is_empty());
         decoded.validate_module_requirements().unwrap();
+        let mut configured: NativeSessionRequest =
+            decode_native_session_frame(&frame, NATIVE_SESSION_MAX_REQUEST_BYTES, false).unwrap();
+        configured.config.runtime.capture_replay = Some(true);
+        configured.validate_module_requirements().unwrap();
+        configured.capture_replay = false;
+        assert!(
+            configured
+                .validate_module_requirements()
+                .unwrap_err()
+                .to_string()
+                .contains("replay capture does not satisfy its configuration"),
+            "the worker must refuse a dropped persistent capture requirement"
+        );
         assert!(
             serde_json::to_value(&request)
                 .unwrap()

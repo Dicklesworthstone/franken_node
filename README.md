@@ -598,6 +598,22 @@ franken-node incident replay --bundle INCIDENT_ID.fnbundle --execute \
     --trusted-public-key .franken-node/keys/receipt-signing.pub --json
 ```
 
+For ordinary runs and supervised deployments, enable capture persistently in
+`franken_node.toml` instead of adding a flag to every launch:
+
+```toml
+[runtime]
+capture_replay = true
+```
+
+The same opt-in is available as `FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY=true`.
+File, selected profile, and environment settings follow the normal configuration
+precedence; admitted deployment configurations use their pinned file bytes and
+ignore ambient overrides. The default remains disabled. An explicit
+`--capture-replay` enables capture even when configuration selects false.
+Persistent capture has the same size, source-mode, privacy, and replay-scope
+limits as the flag. It cannot reconstruct replay inputs for earlier runs.
+
 Replay authenticates the bundle before executing its captured source through
 the native engine. It consumes the exact recorded host requests and responses;
 it does not repeat filesystem writes, network requests, or child processes.

@@ -1248,6 +1248,7 @@ mod tests {
             lanes,
             drain_timeout_ms: None,
             allow_process_shape: None,
+            capture_replay: None,
             frozen_modules: None,
             frozen_module_symlinks: None,
             frozen_module_graph_hash: None,

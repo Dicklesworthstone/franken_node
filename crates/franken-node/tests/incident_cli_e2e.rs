@@ -3679,6 +3679,125 @@ fn native_incident_replay_restores_process_arguments_for_completed_and_failed_ru
     }
 }
 
+#[cfg(all(feature = "engine", target_os = "linux"))]
+#[test]
+fn configured_native_replay_retains_completion_and_failure_without_a_capture_flag() {
+    for failing in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state_home = tempfile::tempdir().unwrap();
+        let invoke = |args: &[&str]| {
+            let mut command = Command::new(resolve_binary_path());
+            command.current_dir(workspace.path()).args(args);
+            for (name, _) in std::env::vars_os() {
+                if name.to_str().is_some_and(|name| name.starts_with("FRANKEN_NODE_")) {
+                    command.env_remove(name);
+                }
+            }
+            command
+                .env("XDG_STATE_HOME", state_home.path())
+                .env("XDG_CONFIG_HOME", state_home.path().join("config"))
+                .output()
+                .unwrap()
+        };
+        let initialized = invoke(&["init", "--profile", "balanced", "--out-dir", ".", "--json"]);
+        assert!(
+            initialized.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initialized.stderr)
+        );
+        let config_path = workspace.path().join("franken_node.toml");
+        let mut config: frankenengine_node::config::Config =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config.runtime.capture_replay, None);
+        config.runtime.capture_replay = Some(true);
+        assert_eq!(config.runtime.frozen_modules, None);
+        fs::write(&config_path, config.to_toml().unwrap()).unwrap();
+        fs::write(
+            workspace.path().join("lib.cjs"),
+            "module.exports = value => 'configured:' + value;\n",
+        )
+        .unwrap();
+        fs::write(workspace.path().join("input.txt"), "ORIGINAL").unwrap();
+        let source = format!(
+            "const {{readFileSync}} = require('fs');\n\
+             const render = require('./lib.cjs');\n\
+             console.log(render(readFileSync('input.txt', 'utf8')));\n{}",
+            if failing {
+                "throw new Error('configured replay failure');\n"
+            } else {
+                ""
+            }
+        );
+        fs::write(workspace.path().join("app.cjs"), source).unwrap();
+
+        // Neither capture nor frozen execution is selected on this command:
+        // the configured opt-in must reach preflight and the actual worker.
+        let recorded = invoke(&["run", "app.cjs", "--json"]);
+        assert_eq!(
+            recorded.status.code(),
+            Some(if failing { 1 } else { 0 }),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&recorded.stdout),
+            String::from_utf8_lossy(&recorded.stderr)
+        );
+        let run: serde_json::Value = serde_json::from_slice(&recorded.stdout).unwrap();
+        assert_eq!(run["success"], !failing);
+        assert_eq!(
+            run["dispatch"]["captured_output"]["stdout"],
+            "configured:ORIGINAL\n"
+        );
+        let capture = &run["dispatch"]["native_replay"];
+        assert!(capture.is_object(), "{run}");
+        assert_eq!(
+            run["receipt"]["native_replay_payload_sha256"],
+            capture["payload_sha256"]
+        );
+        let (bundle_name, bundle) = capture_native_run_bundle_with(
+            workspace.path(),
+            run["receipt"]["receipt_id"].as_str().unwrap(),
+            &invoke,
+        );
+        assert_eq!(bundle["initial_state_snapshot"]["native_replay"], *capture);
+
+        // Keep the originals but replace every live input. Offline replay
+        // must use the configured capture's source closure and host outcomes.
+        for name in ["app.cjs", "lib.cjs", "input.txt"] {
+            fs::rename(
+                workspace.path().join(name),
+                workspace.path().join(format!("retained-{name}")),
+            )
+            .unwrap();
+        }
+        fs::write(
+            workspace.path().join("app.cjs"),
+            "throw new Error('LIVE_SOURCE_MUST_NOT_RUN');\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join("lib.cjs"),
+            "throw new Error('LIVE_MODULE_MUST_NOT_RUN');\n",
+        )
+        .unwrap();
+        fs::write(workspace.path().join("input.txt"), "LIVE_INPUT_MUST_NOT_BE_READ").unwrap();
+        let replay = execute_native_replay_with(&bundle_name, &invoke);
+        assert!(
+            replay.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&replay.stdout),
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        let replay: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+        assert_eq!(replay["execution_result"]["matched"], true, "{replay}");
+        assert_eq!(replay["execution_result"]["console_match"], true);
+        assert_eq!(replay["execution_result"]["host_effects_match"], true);
+        assert_eq!(replay["execution_result"]["module_load_disabled"], false);
+        assert_eq!(
+            replay["execution_result"]["verification_scope"],
+            if failing { "guest_failure_prefix" } else { "guest_execution" }
+        );
+    }
+}
+
 #[cfg(feature = "engine")]
 #[test]
 fn native_incident_replay_uses_captured_code_and_io_after_original_files_change() {

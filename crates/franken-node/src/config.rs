@@ -1525,6 +1525,14 @@ impl Config {
                     MAX_MERGE_DECISIONS,
                 );
             }
+            if let Some(value) = section.capture_replay {
+                self.runtime.capture_replay = Some(value);
+                push_bounded(
+                    decisions,
+                    MergeDecision::new(stage.clone(), "runtime.capture_replay", value),
+                    MAX_MERGE_DECISIONS,
+                );
+            }
             if let Some(value) = section.frozen_modules {
                 self.runtime.frozen_modules = Some(value);
                 push_bounded(
@@ -2253,6 +2261,15 @@ impl Config {
             push_bounded(
                 decisions,
                 MergeDecision::new(MergeStage::Env, "runtime.frozen_modules", parsed),
+                MAX_MERGE_DECISIONS,
+            );
+        }
+        if let Some(raw) = env_lookup("FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY") {
+            let parsed = parse_env_bool("FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY", &raw)?;
+            self.runtime.capture_replay = Some(parsed);
+            push_bounded(
+                decisions,
+                MergeDecision::new(MergeStage::Env, "runtime.capture_replay", parsed),
                 MAX_MERGE_DECISIONS,
             );
         }
@@ -3554,6 +3571,7 @@ struct RuntimeOverrides {
     pub lanes: Option<BTreeMap<String, RuntimeLaneOverrides>>,
     pub drain_timeout_ms: Option<u64>,
     pub allow_process_shape: Option<bool>,
+    pub capture_replay: Option<bool>,
     pub frozen_modules: Option<bool>,
     pub frozen_module_symlinks: Option<bool>,
     pub frozen_module_graph_hash: Option<String>,
@@ -4684,6 +4702,15 @@ pub struct RuntimeConfig {
     /// Native replay capture cannot record this ambient process state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_process_shape: Option<bool>,
+    /// Opt into bounded native replay capture for every run using this
+    /// configuration, including supervised deployment runs. Retains source,
+    /// supplied arguments and raw host-I/O results, which may contain secrets.
+    /// Omission or false leaves capture disabled unless explicitly requested
+    /// with `run --capture-replay` or the dispatcher builder. Capture defaults
+    /// to frozen modules; explicit `frozen_modules = false` keeps entry-only
+    /// capture. This grants no capabilities or broader replay equivalence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_replay: Option<bool>,
     /// Capture supported literal import/require routes and source bytes before
     /// native execution. Supported CommonJS builtin loads remain subject to
     /// runtime policy. Unknown routes, unsupported builtin forms and computed
@@ -5070,6 +5097,7 @@ impl RuntimeConfig {
             ),
             drain_timeout_ms: None,
             allow_process_shape: None,
+            capture_replay: None,
             frozen_modules: None,
             frozen_module_symlinks: None,
             frozen_module_graph_hash: None,
@@ -5113,6 +5141,7 @@ impl RuntimeConfig {
             ),
             drain_timeout_ms: None,
             allow_process_shape: None,
+            capture_replay: None,
             frozen_modules: None,
             frozen_module_symlinks: None,
             frozen_module_graph_hash: None,
@@ -5156,6 +5185,7 @@ impl RuntimeConfig {
             ),
             drain_timeout_ms: None,
             allow_process_shape: None,
+            capture_replay: None,
             frozen_modules: None,
             frozen_module_symlinks: None,
             frozen_module_graph_hash: None,
@@ -7607,6 +7637,116 @@ registry_signing_key = "x8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8c="
         }
         runtime.frozen_module_graph_hash = Some(format!("sha256:{}", "a0".repeat(32)));
         runtime.validate_frozen_module_graph_hash().unwrap();
+    }
+
+    #[test]
+    fn replay_capture_preserves_default_privacy_and_historical_configuration() {
+        for profile in [Profile::Strict, Profile::Balanced, Profile::LegacyRisky] {
+            let config = Config::for_profile(profile);
+            assert_eq!(config.runtime.capture_replay, None);
+            let serialized = serde_json::to_value(&config.runtime).unwrap();
+            assert!(serialized.get("capture_replay").is_none());
+            let historical: RuntimeConfig = serde_json::from_value(serialized).unwrap();
+            assert_eq!(historical, config.runtime);
+        }
+
+        let mut config = valid_base_config(Profile::Balanced);
+        config.runtime.capture_replay = Some(true);
+        let source = config.to_toml().unwrap();
+        let parsed: Config = toml::from_str(&source).unwrap();
+        assert_eq!(parsed, config);
+        config.runtime.capture_replay = Some(false);
+        let parsed: Config = toml::from_str(&config.to_toml().unwrap()).unwrap();
+        assert_eq!(parsed.runtime.capture_replay, Some(false));
+    }
+
+    #[test]
+    fn replay_capture_merges_file_profile_and_explicit_environment_selection() {
+        let (_dir, path) = security_baseline_file();
+        let baseline = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{baseline}\n[runtime]\ncapture_replay = false\n\
+                 [profiles.balanced.runtime]\ncapture_replay = true\n",
+            ),
+        )
+        .unwrap();
+        let profile = Config::resolve_with_env(
+            Some(&path),
+            CliOverrides::default(),
+            &map_lookup(BTreeMap::new()),
+        )
+        .unwrap();
+        assert_eq!(profile.config.runtime.capture_replay, Some(true));
+        assert!(profile.decisions.iter().any(|decision| {
+            decision.field == "runtime.capture_replay" && decision.stage == MergeStage::File
+        }));
+        assert!(profile.decisions.iter().any(|decision| {
+            decision.field == "runtime.capture_replay" && decision.stage == MergeStage::Profile
+        }));
+        for (value, expected) in [("false", false), ("true", true)] {
+            let resolved = Config::resolve_with_env(
+                Some(&path),
+                CliOverrides::default(),
+                &map_lookup(BTreeMap::from([(
+                    "FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY".into(),
+                    value.into(),
+                )])),
+            )
+            .unwrap();
+            assert_eq!(resolved.config.runtime.capture_replay, Some(expected));
+            assert!(resolved.decisions.iter().any(|decision| {
+                decision.field == "runtime.capture_replay" && decision.stage == MergeStage::Env
+            }));
+            assert_eq!(
+                resolved.config.runtime.frozen_modules,
+                None,
+                "source defaults are resolved at execution admission, after CLI overrides"
+            );
+        }
+        assert!(
+            Config::resolve_with_env(
+                Some(&path),
+                CliOverrides::default(),
+                &map_lookup(BTreeMap::from([(
+                    "FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY".into(),
+                    "sometimes".into(),
+                )])),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY")
+        );
+        std::fs::write(&path, format!("{baseline}\n[runtime]\ncapture_replay = 'true'\n"))
+            .unwrap();
+        assert!(
+            Config::resolve_with_env(
+                Some(&path),
+                CliOverrides::default(),
+                &map_lookup(BTreeMap::new()),
+            )
+            .is_err(),
+            "a string must not silently select sensitive replay capture"
+        );
+    }
+
+    #[test]
+    fn admitted_config_and_process_authority_bind_persistent_replay_selection() {
+        let (_dir, path) = security_baseline_file();
+        let baseline = std::fs::read_to_string(&path).unwrap();
+        let source = format!("{baseline}\n[runtime]\ncapture_replay = true\n");
+        let commitment = format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())));
+        let admitted = Config::resolve_pinned_content(&path, &source, &commitment).unwrap();
+        assert_eq!(admitted.config.runtime.capture_replay, Some(true));
+        let replacement = format!("{baseline}\n[runtime]\ncapture_replay = false\n");
+        assert!(Config::resolve_pinned_content(&path, &replacement, &commitment).is_err());
+
+        let mut config = Config::for_profile(Profile::Balanced);
+        config.security.child_process_spawn = Some(child_process_spawn_fixture());
+        let subject = config.child_process_spawn_policy_subject().unwrap();
+        config.runtime.capture_replay = Some(true);
+        assert_ne!(config.child_process_spawn_policy_subject().unwrap(), subject);
     }
 
     #[test]
