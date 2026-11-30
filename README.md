@@ -5193,12 +5193,25 @@ one pass.
   admission.
   Frozen capture also supports immutable top-level request strings such as
   `const target = './adapter.cjs'; require(target)`, earlier constant aliases,
-  string concatenation, templates, and bounded conditional string choices.
+  string concatenation, templates, and bounded conditional or logical string choices.
   The same captured targets work with `require.resolve`, `import()` and
   supported `createRequire` bindings. Capture includes every possible string
   branch; it does not execute conditions or predict the branch that will run.
   Mutable, shadowed, forward-referenced and otherwise unproved bindings remain
   refused, and these expressions grant no access to uncaptured modules.
+  Logical `||`, `&&` and `??` requests use only proved primitive-string
+  truthiness/nullishness; an unknown operand that can contribute a result
+  invalidates the complete request. Syntactically nested loads and dynamic
+  code remain visible even in a provably skipped operand.
+  Dynamic import attribute capture also supports private top-level constants
+  such as `const attributes = {type:'json'}; const options = {with:attributes};
+  import('./data.json', options)`, including backward aliases. Every shared
+  object's uses must remain within proved aliases, exact `with` containers
+  and real import arguments. Mutation, escape, export, shadowing or an early
+  reference invalidates the whole sharing group. Named options need an own
+  `with` data property; inherited getters and arbitrary option evaluation do
+  not supply capture authority. The engine still checks the exact attribute
+  map on each actual load.
   Captured CommonJS loaders also support `require.resolve(request, { paths:
   ['./plugins', __dirname + '/fallback'] })`. The literal array can contain up
   to 32 roots, each proved from an immutable string or this

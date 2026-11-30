@@ -2455,6 +2455,7 @@ fn scan(
     let bindings = CreateRequireBindings::discover(tree.root_node(), text)?;
     let mut strings = ConstStringBindings::default();
     let mut strings_discovered = false;
+    let mut attribute_bindings = None;
     let mut directory_origin_stable = None;
     let mut path_bindings = None;
     let mut function_methods = None;
@@ -2815,13 +2816,19 @@ fn scan(
                     Err(failure) => return Err(failure),
                 }
             } else if kind == LoadKind::DynamicImport {
-                match import_attributes::capture_dynamic(node, text, budget) {
+                match import_attributes::capture_dynamic(
+                    node,
+                    text,
+                    budget,
+                    language,
+                    &mut attribute_bindings,
+                ) {
                     Ok(attributes) => attributes,
                     Err(failure) if failure.code == "ERR_MODULE_GRAPH_IMPORT_ATTRIBUTES" => {
                         if !erased {
                             issue = Some((
                                 "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED",
-                                "dynamic import options require bounded literal objects with unique string attributes and no computed, inherited or mutable origins",
+                                "dynamic import options require bounded literal or proved private constant objects with unique string attributes and no computed, inherited or mutable origins",
                             ));
                         }
                         ImportAttributes::new()

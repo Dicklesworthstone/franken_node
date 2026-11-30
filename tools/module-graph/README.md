@@ -636,11 +636,31 @@ the JSON report.
 
 Dynamic requests such as
 `await import('settings', {with: {type: 'json'}})` capture the same exact map.
-The optional second argument must be a fresh literal object containing only
-one own `with` data property whose value is a literal attribute object; empty
-option and attribute objects are also captured. Parentheses, supported
-TypeScript erasure wrappers, comments, and decoded identifier/string keys retain
-their meaning. Aliases, computed keys or values, getters, spreads, duplicate
+The optional second argument may be a fresh literal object or a proved private
+top-level constant object with one own `with` data property. Its attribute
+object may be literal or independently proved. Backward aliases are supported:
+
+```js
+const attributes = {type: 'json'};
+const options = {with: attributes};
+const forwarded = options;
+await import('settings', forwarded);
+await import('settings', {with: attributes});
+```
+
+The proof examines every use of each shared object. Only other proved constant
+initializers, exact `with` containers, and the second argument of a real
+`import()` call are accepted. Mutation, shadowing, exports, early references
+or another escape invalidates the entire connected sharing group, including
+attributes reachable through an exposed options alias. Unrelated objects keep
+their own proof. Discovery is lazy and shares syntax, reference-count and
+retained-data limits with capture.
+
+Empty literal options and empty attribute objects are supported. Named empty
+options are refused because an inherited `with` getter could expose or mutate
+them. Parentheses, supported TypeScript erasure wrappers, comments, and decoded
+identifier/string keys retain their meaning; erased type declarations cannot
+supply runtime objects. Computed keys or values, getters, spreads, duplicate
 decoded keys, prototype setters, extra options, and non-string attribute values
 produce `DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED`. Capture never executes an
 option expression. The original call still evaluates inside the engine, and

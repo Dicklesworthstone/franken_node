@@ -2385,3 +2385,118 @@ fn logical_capture_refuses_unknown_results_and_preserves_skipped_load_obligation
         edge["specifier"] == "./missing.cjs" && edge["state"] == "unresolved"
     }));
 }
+
+#[test]
+fn const_json_import_options_match_node_and_replay_shared_attribute_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("shared JSON options");
+    put(
+        &project,
+        "app.mjs",
+        r#"
+const attributes = {type:'json'};
+const options = {with:attributes};
+const forwarded = options;
+const first = await import('data-kit', forwarded);
+const second = await import('data-kit', {with:attributes});
+const bridge = await import('./bridge.mjs');
+console.log(first === second, first.default.answer, (await bridge.load()).answer);
+"#,
+    );
+    put(
+        &project,
+        "bridge.mjs",
+        r#"
+const attributes = {type:'json'};
+const options = {with:attributes};
+export async function load() { return (await import('data-kit', options)).default; }
+"#,
+    );
+    put(
+        &project,
+        "node_modules/data-kit/package.json",
+        r#"{"exports":{"import":"./payload.json","require":"./unused.json"}}"#,
+    );
+    put(&project, "node_modules/data-kit/payload.json", r#"{"answer":42}"#);
+
+    let reference = Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .arg(project.join("app.mjs"))
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(reference.stdout, b"true 42 42\n");
+
+    let capsule = temp.path().join("shared-attributes.fnsc");
+    let (code, captured) = export_capsule(&project, "app.mjs", &capsule, &[]);
+    assert_eq!(code, 0, "{captured}");
+    assert_eq!(
+        paths(&captured),
+        ["app.mjs", "bridge.mjs", "node_modules/data-kit/payload.json"]
+    );
+    let edges = captured["source_graph"]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 4, "{captured}");
+    assert!(edges.iter().all(|edge| edge["kind"] == "dynamic_import"));
+    let typed = edges.iter().filter(|edge| edge["specifier"] == "data-kit").collect::<Vec<_>>();
+    assert_eq!(typed.len(), 3, "{captured}");
+    for edge in typed {
+        assert_eq!(edge["state"], "resolved");
+        assert_eq!(edge["import_attributes"], serde_json::json!({"type":"json"}));
+        assert_eq!(edge["target"]["path"], "node_modules/data-kit/payload.json");
+        assert_eq!(edge["conditions"], serde_json::json!(["node", "import"]));
+    }
+    let untyped = edges.iter().find(|edge| edge["specifier"] == "./bridge.mjs").unwrap();
+    assert!(untyped["import_attributes"].is_null());
+    assert_node_edges(&project, &captured);
+    assert_eq!(captured["execution_performed"], false);
+
+    std::fs::rename(&project, temp.path().join("original")).unwrap();
+    put(&project, "app.mjs", "throw Error('replacement source');");
+    put(&project, "node_modules/data-kit/payload.json", r#"{"answer":0}"#);
+    let (code, replayed) = replay_capsule(
+        &capsule,
+        captured["capsule_hash"].as_str().unwrap(),
+        &project,
+    );
+    assert_eq!(code, 0, "{replayed}");
+    assert_eq!(replayed["source_graph"], captured["source_graph"]);
+    assert_eq!(replayed["replay_verified"], true);
+    assert_eq!(replayed["execution_performed"], false);
+}
+
+#[test]
+fn escaped_or_mutated_import_option_aliases_never_capture_typed_routes() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "data.json", r#"{"answer":42}"#);
+    for use_site in [
+        "alias.with.type = 'text';",
+        "Object.assign(attributes, {type:'text'});",
+        "globalThis.exposed = alias;",
+        "function shadow(options) {}",
+        "export {attributes};",
+    ] {
+        put(
+            root.path(),
+            "app.mjs",
+            &format!(
+                "const attributes={{type:'json'}}; const options={{with:attributes}}; const alias=options; {use_site} import('./data.json', options); import('./data.json', {{with:attributes}});"
+            ),
+        );
+        let (code, captured) = run(root.path(), "app.mjs", &[]);
+        assert_eq!(code, 1, "{use_site}: {captured}");
+        assert_eq!(captured["source_graph"]["fully_resolved"], false);
+        let edges = captured["source_graph"]["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 2, "{captured}");
+        assert!(edges.iter().all(|edge| edge["import_attributes"].is_null()));
+        let diagnostics = captured["source_graph"]["diagnostics"].as_array().unwrap();
+        assert_eq!(
+            diagnostics.iter().filter(|notice| {
+                notice["code"] == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED"
+            }).count(),
+            2,
+            "{use_site}: {captured}"
+        );
+        assert_eq!(captured["execution_performed"], false);
+    }
+}
