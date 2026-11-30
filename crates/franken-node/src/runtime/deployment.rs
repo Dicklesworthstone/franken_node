@@ -58,7 +58,7 @@ pub const MAX_ACTIVATIONS: u64 = 4_096;
 /// Recoveries retained per deployment.
 pub const MAX_RECOVERIES: u64 = 4_096;
 /// Health events retained per release; the oldest healthy runs are evicted
-/// first; native panic and crash-loop marks are never evicted.
+/// first; native panic, indeterminate-effect and crash-loop marks are never evicted.
 pub const MAX_HEALTH_EVENTS: usize = 512;
 /// Reserve one retained event for the threshold-crossing crash-loop mark.
 pub const MAX_DEPLOYMENT_CRASH_THRESHOLD: u32 = (MAX_HEALTH_EVENTS - 1) as u32;
@@ -244,6 +244,33 @@ pub struct NativePanicEvidence {
     pub no_admitted_host_effects: bool,
 }
 
+/// The authenticated native outcome retained by deployment health. A failed
+/// guest evaluation is distinct from a panic and from unresolved host effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeRunOutcome {
+    Completed,
+    ExecutionFailed,
+    ControlStopped,
+    Interrupted,
+    TelemetryFailed,
+    Panicked,
+    SupervisionIncomplete,
+}
+
+/// One authenticated native launch whose effects or descendant cleanup remain
+/// unresolved under the inventory's canonical terminal-outcome rules. This is
+/// a durable execution/recovery blocker, never an additional panic count.
+/// The caller authenticates the exact admission and outcome before recording it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeEffectsIndeterminateEvidence {
+    pub session_nonce: String,
+    pub entrypoint: String,
+    pub observed_at_epoch_secs: u64,
+    pub outcome: NativeRunOutcome,
+}
+
 /// The supervisor's validated crash-loop observation for the failed release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +294,10 @@ pub enum HealthEvent {
     },
     /// An independently authenticated native panic from this exact release.
     NativePanic { evidence: NativePanicEvidence },
+    /// A signed outcome cannot establish terminal effects and descendant cleanup.
+    NativeEffectsIndeterminate {
+        evidence: NativeEffectsIndeterminateEvidence,
+    },
     /// The native supervisor saw this release crash-loop.
     CrashLoop { evidence: CrashLoopEvidence },
 }
@@ -305,18 +336,22 @@ impl ReleaseHealth {
                     observed_at_epoch_secs,
                     ..
                 } => Some(*observed_at_epoch_secs),
-                HealthEvent::NativePanic { .. } | HealthEvent::CrashLoop { .. } => None,
+                HealthEvent::NativePanic { .. }
+                | HealthEvent::NativeEffectsIndeterminate { .. }
+                | HealthEvent::CrashLoop { .. } => None,
             })
             .max()
     }
 
-    /// An unresolved admitted effect remains a recovery blocker even after its
-    /// panic leaves the counting window. A later clean panic cannot erase it.
+    /// Unresolved native effects or descendant cleanup remain recovery blockers
+    /// independently of panic classification and counting windows. Later healthy
+    /// reports or clean panics cannot erase the retained obligation.
     #[must_use]
     pub fn has_indeterminate_native_effects(&self) -> bool {
-        self.events.iter().any(|event| {
-            matches!(event, HealthEvent::NativePanic { evidence }
-                if !evidence.no_admitted_host_effects)
+        self.events.iter().any(|event| match event {
+            HealthEvent::NativePanic { evidence } => !evidence.no_admitted_host_effects,
+            HealthEvent::NativeEffectsIndeterminate { .. } => true,
+            HealthEvent::HealthyRun { .. } | HealthEvent::CrashLoop { .. } => false,
         })
     }
 
@@ -392,8 +427,8 @@ pub enum RecoveryOutcome {
     Contained,
     /// Policy is `rollback` but no candidate verified; nothing was switched.
     ContainedNoKnownGood,
-    /// A prior authenticated panic may have committed an external effect.
-    /// Neither activation nor automatic restart is authorized by recovery.
+    /// A prior authenticated native outcome retains unresolved effects or
+    /// descendant cleanup. Neither activation nor restart is authorized.
     ContainedEffectsIndeterminate,
     /// The activation pointer now names the selected known-good release.
     RolledBack,
@@ -2126,6 +2161,19 @@ impl DeploymentStore {
             !health.has_indeterminate_native_effects(),
             "release `{release_id}` retains authenticated indeterminate native effects; resolve the effects and admit a repaired release with a new release ID"
         );
+        // Every admitted run must leave room for a durable failure observation.
+        // Already-running attempts can race to fill the last slot; exhaustion
+        // itself therefore remains a blocker even when their aggregate health
+        // write failed. Their original protected native receipts are not erased.
+        anyhow::ensure!(
+            health
+                .events
+                .iter()
+                .filter(|event| !matches!(event, HealthEvent::HealthyRun { .. }))
+                .count()
+                < MAX_HEALTH_EVENTS,
+            "release `{release_id}` exhausted its retained native-failure history; admit and activate a new release ID before further execution"
+        );
         Ok(())
     }
 
@@ -2144,23 +2192,71 @@ impl DeploymentStore {
                 !receipt_id.is_empty() && receipt_id.len() <= MAX_REASON_BYTES,
                 "healthy run receipt id is invalid"
             );
+            anyhow::ensure!(
+                !health.events.iter().any(|existing| {
+                    matches!(
+                        existing,
+                        HealthEvent::NativeEffectsIndeterminate { evidence }
+                            if receipt_id == &format!("native-session:{}", evidence.session_nonce)
+                    )
+                }),
+                "indeterminate native session cannot establish a healthy run"
+            );
             if health.events.iter().any(|existing| {
                 matches!(existing, HealthEvent::HealthyRun { receipt_id: seen, .. } if seen == receipt_id)
             }) {
                 return Ok(health);
             }
         }
-        if let HealthEvent::NativePanic { evidence } = &event {
-            let nonce = uuid::Uuid::parse_str(&evidence.session_nonce)
-                .context("native panic session identity is not a UUID")?;
-            anyhow::ensure!(
-                nonce.to_string() == evidence.session_nonce
-                    && !nonce.is_nil()
-                    && Path::new(&evidence.entrypoint)
-                        == release.release_dir.join(&release.entrypoint),
-                "native panic is not bound to the admitted release entrypoint"
-            );
+        if let HealthEvent::NativeEffectsIndeterminate { evidence } = &event {
+            validate_native_health_identity(
+                &release,
+                &evidence.session_nonce,
+                &evidence.entrypoint,
+                "indeterminate native outcome",
+            )?;
             for existing in &health.events {
+                if let HealthEvent::NativeEffectsIndeterminate { evidence: seen } = existing
+                    && seen.session_nonce == evidence.session_nonce
+                {
+                    anyhow::ensure!(
+                        seen == evidence,
+                        "indeterminate native session nonce was replayed with different evidence"
+                    );
+                    return Ok(health);
+                }
+                if let HealthEvent::NativePanic { evidence: seen } = existing
+                    && seen.session_nonce == evidence.session_nonce
+                {
+                    anyhow::ensure!(
+                        evidence.outcome == NativeRunOutcome::Panicked
+                            && evidence.entrypoint == seen.entrypoint
+                            && evidence.observed_at_epoch_secs == seen.observed_at_epoch_secs
+                            && !seen.no_admitted_host_effects,
+                        "indeterminate native outcome contradicts the retained panic"
+                    );
+                }
+            }
+        }
+        if let HealthEvent::NativePanic { evidence } = &event {
+            validate_native_health_identity(
+                &release,
+                &evidence.session_nonce,
+                &evidence.entrypoint,
+                "native panic",
+            )?;
+            for existing in &health.events {
+                if let HealthEvent::NativeEffectsIndeterminate { evidence: seen } = existing
+                    && seen.session_nonce == evidence.session_nonce
+                {
+                    anyhow::ensure!(
+                        seen.outcome == NativeRunOutcome::Panicked
+                            && evidence.entrypoint == seen.entrypoint
+                            && evidence.observed_at_epoch_secs == seen.observed_at_epoch_secs
+                            && !evidence.no_admitted_host_effects,
+                        "native panic contradicts the retained indeterminate outcome"
+                    );
+                }
                 if let HealthEvent::NativePanic { evidence: seen } = existing {
                     if seen.session_nonce == evidence.session_nonce {
                         anyhow::ensure!(
@@ -2202,7 +2298,7 @@ impl DeploymentStore {
                 .position(|event| matches!(event, HealthEvent::HealthyRun { .. }))
             else {
                 anyhow::bail!(
-                    "release `{release_id}` retains {MAX_HEALTH_EVENTS} native panic or crash-loop marks; none may be evicted"
+                    "release `{release_id}` retains {MAX_HEALTH_EVENTS} native failure marks; none may be evicted"
                 );
             };
             health.events.remove(oldest_healthy);
@@ -2660,6 +2756,23 @@ fn write_identical_or_new<T: Serialize + DeserializeOwned + PartialEq>(
     }
 }
 
+fn validate_native_health_identity(
+    release: &ReleaseRecord,
+    session_nonce: &str,
+    entrypoint: &str,
+    label: &str,
+) -> Result<()> {
+    let nonce = uuid::Uuid::parse_str(session_nonce)
+        .with_context(|| format!("{label} session identity is not a UUID"))?;
+    anyhow::ensure!(
+        nonce.to_string() == session_nonce
+            && !nonce.is_nil()
+            && Path::new(entrypoint) == release.release_dir.join(&release.entrypoint),
+        "{label} is not bound to the admitted release entrypoint"
+    );
+    Ok(())
+}
+
 /// Persist newly created directories and the parent entries that name them.
 /// Syncing only a record's immediate parent can lose the entire new history
 /// directory after power loss even when its activation pointer was flushed.
@@ -2798,6 +2911,22 @@ mod tests {
                 entrypoint: format!("/releases/{release_id}/app.js"),
                 observed_at_epoch_secs: at,
                 no_admitted_host_effects: no_effects,
+            },
+        }
+    }
+
+    fn indeterminate_native_run(
+        release_id: &str,
+        nonce: u128,
+        at: u64,
+        outcome: NativeRunOutcome,
+    ) -> HealthEvent {
+        HealthEvent::NativeEffectsIndeterminate {
+            evidence: NativeEffectsIndeterminateEvidence {
+                session_nonce: uuid::Uuid::from_u128(nonce).to_string(),
+                entrypoint: format!("/releases/{release_id}/app.js"),
+                observed_at_epoch_secs: at,
+                outcome,
             },
         }
     }
@@ -3479,6 +3608,397 @@ mod tests {
     }
 
     #[test]
+    fn indeterminate_native_health_round_trips_and_rejects_rebound_observations() {
+        let f = fixture();
+        let lock = f.store.lock().unwrap();
+        f.store
+            .install_release(&lock, &f.authority, test_release(&f.store, "v1"))
+            .unwrap();
+        let event = indeterminate_native_run("v1", 1, 42, NativeRunOutcome::Completed);
+        let first = f
+            .store
+            .record_health(&lock, &f.authority, "v1", event.clone())
+            .unwrap();
+        assert!(first.has_indeterminate_native_effects());
+        assert_eq!(first.healthy_runs(), 0);
+        assert!(!first.crash_looped());
+        let bytes = fs::read(f.store.health_path("v1")).unwrap();
+        assert_eq!(
+            f.store
+                .record_health(&lock, &f.authority, "v1", event.clone())
+                .unwrap(),
+            first,
+        );
+        assert_eq!(fs::read(f.store.health_path("v1")).unwrap(), bytes);
+
+        let HealthEvent::NativeEffectsIndeterminate { evidence } = event else {
+            unreachable!();
+        };
+        for mutation in 0..5 {
+            let mut changed = evidence.clone();
+            match mutation {
+                0 => changed.session_nonce = uuid::Uuid::nil().to_string(),
+                1 => changed.session_nonce = format!("{{{}}}", changed.session_nonce),
+                2 => changed.entrypoint = "/releases/v2/app.js".to_owned(),
+                3 => changed.observed_at_epoch_secs += 1,
+                _ => changed.outcome = NativeRunOutcome::ExecutionFailed,
+            }
+            assert!(
+                f.store
+                    .record_health(
+                        &lock,
+                        &f.authority,
+                        "v1",
+                        HealthEvent::NativeEffectsIndeterminate { evidence: changed },
+                    )
+                    .is_err(),
+                "a new time, outcome, entrypoint or nonce cannot reuse a retained observation"
+            );
+            assert_eq!(fs::read(f.store.health_path("v1")).unwrap(), bytes);
+        }
+        assert!(
+            f.store
+                .record_health(
+                    &lock,
+                    &f.authority,
+                    "v1",
+                    healthy(&format!("native-session:{}", evidence.session_nonce), 43),
+                )
+                .is_err(),
+            "the same unresolved launch cannot also become readiness"
+        );
+        assert_eq!(fs::read(f.store.health_path("v1")).unwrap(), bytes);
+        let reopened = DeploymentStore::open(f._dir.path(), "app").unwrap();
+        assert_eq!(reopened.health(&f.authority, "v1").unwrap(), first);
+        assert!(reopened.health(&authority(8), "v1").is_err());
+        assert!(
+            reopened
+                .enforce_release_execution_health(&f.authority, "v1")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn indeterminate_panic_and_effect_health_are_consistent_and_idempotent() {
+        for mark_first in [false, true] {
+            let f = fixture();
+            let lock = f.store.lock().unwrap();
+            f.store
+                .install_release(&lock, &f.authority, test_release(&f.store, "v1"))
+                .unwrap();
+            let mark = indeterminate_native_run("v1", 1, 42, NativeRunOutcome::Panicked);
+            let panic = native_panic("v1", 1, 42, false);
+            let events = if mark_first {
+                [mark.clone(), panic.clone()]
+            } else {
+                [panic.clone(), mark.clone()]
+            };
+            for event in events.into_iter().chain([mark, panic]) {
+                f.store
+                    .record_health(&lock, &f.authority, "v1", event)
+                    .unwrap();
+            }
+            let health = f.store.health(&f.authority, "v1").unwrap();
+            assert_eq!(health.events.len(), 2);
+            assert!(health.has_indeterminate_native_effects());
+            let counted = health
+                .native_crash_loop_evidence(
+                    &uuid::Uuid::from_u128(1).to_string(),
+                    1,
+                    60,
+                    Path::new("/releases/v1/safe-mode.json"),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(counted.crashes_in_window, 1);
+            let bytes = fs::read(f.store.health_path("v1")).unwrap();
+            assert!(
+                f.store
+                    .record_health(&lock, &f.authority, "v1", native_panic("v1", 1, 42, true))
+                    .is_err(),
+                "a clean panic cannot replace retained indeterminate effects"
+            );
+            assert_eq!(fs::read(f.store.health_path("v1")).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn indeterminate_outcomes_never_count_as_panics_or_permit_recovery() {
+        let f = fixture();
+        let lock = f.store.lock().unwrap();
+        for id in ["v1", "v2", "v3"] {
+            f.store
+                .install_release(&lock, &f.authority, test_release(&f.store, id))
+                .unwrap();
+        }
+        f.store
+            .activate(
+                &lock,
+                &f.authority,
+                "v1",
+                ActivationReason::Operator,
+                Some("ops"),
+                None,
+                20,
+            )
+            .unwrap();
+        f.store
+            .record_health(&lock, &f.authority, "v1", healthy("ready", 25))
+            .unwrap();
+        f.store
+            .activate(
+                &lock,
+                &f.authority,
+                "v2",
+                ActivationReason::Operator,
+                Some("ops"),
+                None,
+                30,
+            )
+            .unwrap();
+        let mut policy = rollback_policy(&f.store);
+        policy.restart = RestartPolicy::Automatic;
+        f.store
+            .set_policy(&lock, &f.authority, policy.clone())
+            .unwrap();
+        let health = f
+            .store
+            .record_health(
+                &lock,
+                &f.authority,
+                "v2",
+                indeterminate_native_run("v2", 1, 40, NativeRunOutcome::ExecutionFailed),
+            )
+            .unwrap();
+        assert!(
+            health
+                .native_crash_loop_evidence(
+                    &uuid::Uuid::from_u128(1).to_string(),
+                    1,
+                    60,
+                    Path::new("/releases/v2/.franken-node/safe-mode/state.json"),
+                )
+                .is_err()
+        );
+        for nonce in 2..=4 {
+            f.store
+                .record_health(
+                    &lock,
+                    &f.authority,
+                    "v2",
+                    native_panic("v2", nonce, 100 + u64::try_from(nonce).unwrap(), true),
+                )
+                .unwrap();
+        }
+        let crossing = f
+            .store
+            .health(&f.authority, "v2")
+            .unwrap()
+            .native_crash_loop_evidence(
+                &uuid::Uuid::from_u128(4).to_string(),
+                3,
+                60,
+                Path::new("/releases/v2/.franken-node/safe-mode/state.json"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(crossing.crashes_in_window, 3);
+        let pointer = fs::read(f.store.pointer_path()).unwrap();
+        let recovery = f
+            .store
+            .recover_from_crash_loop(
+                &lock,
+                &f.authority,
+                "v2",
+                crossing,
+                &policy,
+                105,
+                &|_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            recovery.outcome,
+            RecoveryOutcome::ContainedEffectsIndeterminate
+        );
+        assert!(recovery.selected_release_id.is_none());
+        assert_eq!(fs::read(f.store.pointer_path()).unwrap(), pointer);
+        assert_eq!(
+            f.store
+                .select_known_good(&f.authority, "v2", 105, &|_| Ok(()))
+                .unwrap()
+                .selected
+                .unwrap()
+                .release_id,
+            "v1"
+        );
+
+        f.store
+            .record_health(
+                &lock,
+                &f.authority,
+                "v1",
+                indeterminate_native_run("v1", 5, 106, NativeRunOutcome::Completed),
+            )
+            .unwrap();
+        f.store
+            .record_health(&lock, &f.authority, "v1", healthy("later-ready", 107))
+            .unwrap();
+        let selection = f
+            .store
+            .select_known_good(&f.authority, "v2", 108, &|_| Ok(()))
+            .unwrap();
+        assert!(selection.selected.is_none());
+        assert!(selection.refusals.iter().any(|refusal| {
+            refusal.release_id == "v1" && refusal.reason.contains("indeterminate native effects")
+        }));
+        let journal = journal_bytes(&f.store);
+        assert!(
+            f.store
+                .activate(
+                    &lock,
+                    &f.authority,
+                    "v1",
+                    ActivationReason::Operator,
+                    Some("ops"),
+                    None,
+                    108,
+                )
+                .is_err()
+        );
+        assert_eq!(journal_bytes(&f.store), journal);
+        assert_eq!(fs::read(f.store.pointer_path()).unwrap(), pointer);
+        f.store
+            .activate(
+                &lock,
+                &f.authority,
+                "v3",
+                ActivationReason::Operator,
+                Some("ops"),
+                None,
+                108,
+            )
+            .expect("a separately admitted repaired release still permits recovery");
+    }
+
+    #[test]
+    fn full_retained_failure_history_blocks_launch_even_when_a_new_mark_cannot_append() {
+        let f = fixture();
+        let lock = f.store.lock().unwrap();
+        for id in ["v1", "v2"] {
+            f.store
+                .install_release(&lock, &f.authority, test_release(&f.store, id))
+                .unwrap();
+        }
+        f.store
+            .activate(
+                &lock,
+                &f.authority,
+                "v1",
+                ActivationReason::Operator,
+                Some("ops"),
+                None,
+                20,
+            )
+            .unwrap();
+        for index in 1..=MAX_HEALTH_EVENTS {
+            f.store
+                .enforce_release_execution_health(&f.authority, "v1")
+                .expect("the final available failure slot still permits one attempt");
+            f.store
+                .record_health(
+                    &lock,
+                    &f.authority,
+                    "v1",
+                    native_panic(
+                        "v1",
+                        u128::try_from(index).unwrap(),
+                        61 * u64::try_from(index).unwrap(),
+                        true,
+                    ),
+                )
+                .unwrap();
+        }
+        let health = f.store.health(&f.authority, "v1").unwrap();
+        assert_eq!(health.events.len(), MAX_HEALTH_EVENTS);
+        assert!(!health.crash_looped());
+        assert!(!health.has_indeterminate_native_effects());
+        assert!(
+            health
+                .native_crash_loop_evidence(
+                    &uuid::Uuid::from_u128(u128::try_from(MAX_HEALTH_EVENTS).unwrap()).to_string(),
+                    2,
+                    60,
+                    Path::new("/releases/v1/safe-mode.json"),
+                )
+                .unwrap()
+                .is_none(),
+            "the history can fill without crossing a crash-loop window"
+        );
+        let retained = fs::read(f.store.health_path("v1")).unwrap();
+        assert!(
+            f.store
+                .record_health(
+                    &lock,
+                    &f.authority,
+                    "v1",
+                    indeterminate_native_run(
+                        "v1",
+                        10_000,
+                        100_000,
+                        NativeRunOutcome::Completed,
+                    ),
+                )
+                .is_err(),
+            "critical retained marks cannot be evicted to make room"
+        );
+        assert_eq!(fs::read(f.store.health_path("v1")).unwrap(), retained);
+        let reopened = DeploymentStore::open(f._dir.path(), "app").unwrap();
+        let error = reopened
+            .enforce_release_execution_health(&f.authority, "v1")
+            .unwrap_err();
+        assert!(error.to_string().contains("exhausted its retained native-failure history"));
+        let pointer = fs::read(f.store.pointer_path()).unwrap();
+        assert!(
+            f.store
+                .activate(
+                    &lock,
+                    &f.authority,
+                    "v1",
+                    ActivationReason::Operator,
+                    Some("ops"),
+                    None,
+                    100_001,
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(f.store.pointer_path()).unwrap(), pointer);
+        assert_eq!(fs::read(f.store.health_path("v1")).unwrap(), retained);
+        f.store
+            .activate(
+                &lock,
+                &f.authority,
+                "v2",
+                ActivationReason::Operator,
+                Some("ops"),
+                None,
+                100_001,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_health_event_encodings_remain_byte_identical() {
+        for encoded in [
+            r#"{"kind":"healthy_run","receipt_id":"legacy","observed_at_epoch_secs":42}"#,
+            r#"{"kind":"native_panic","evidence":{"session_nonce":"00000000-0000-0000-0000-000000000001","entrypoint":"/releases/v1/app.js","observed_at_epoch_secs":42,"no_admitted_host_effects":true}}"#,
+            r#"{"kind":"crash_loop","evidence":{"session_nonce":"legacy-panic","entrypoint":"/releases/v1/app.js","observed_at_epoch_secs":42,"crashes_in_window":3,"threshold":3,"window_secs":60,"safe_mode_state_path":"/releases/v1/safe-mode.json"}}"#,
+        ] {
+            let event: HealthEvent = serde_json::from_str(encoded).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), encoded);
+        }
+    }
+
+    #[test]
     fn signed_failure_history_blocks_execution_and_activation_without_erasing_recovery() {
         let f = fixture();
         let lock = f.store.lock().unwrap();
@@ -3862,6 +4382,21 @@ mod tests {
         let health = f.store.health(&f.authority, "v1").expect("health");
         assert_eq!(health.events.len(), MAX_HEALTH_EVENTS);
         assert!(health.crash_looped());
+        f.store
+            .record_health(
+                &lock,
+                &f.authority,
+                "v1",
+                indeterminate_native_run("v1", 9, 45, NativeRunOutcome::TelemetryFailed),
+            )
+            .unwrap();
+        f.store
+            .record_health(&lock, &f.authority, "v1", healthy("after-unknown", 46))
+            .unwrap();
+        let health = f.store.health(&f.authority, "v1").unwrap();
+        assert_eq!(health.events.len(), MAX_HEALTH_EVENTS);
+        assert!(health.crash_looped());
+        assert!(health.has_indeterminate_native_effects());
     }
 
     fn pending_operator(f: &Fixture, lock: &DeploymentLock) -> ActivationTransaction {

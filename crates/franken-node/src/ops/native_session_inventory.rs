@@ -4710,6 +4710,19 @@ fn terminal_outcome_observed(
     admission: &NativeSessionAdmission,
     outcome: &NativeSessionOutcome,
 ) -> bool {
+    native_session_outcome_is_terminal(admission.process_spawn_authority_granted, outcome)
+}
+
+/// Apply the same terminal-effect and descendant-cleanup rules used by native
+/// inventory drains and compaction. Callers must first authenticate the exact
+/// admission and outcome; this predicate alone does not verify their receipts.
+/// Failed admitted effects remain indeterminate even when the guest completed,
+/// while denied effects and terminal guest errors do not create that obligation.
+#[must_use]
+pub fn native_session_outcome_is_terminal(
+    process_spawn_authority_granted: Option<bool>,
+    outcome: &NativeSessionOutcome,
+) -> bool {
     match (&outcome.process, &outcome.effects) {
         (
             NativeSessionProcessObservation::NotSpawned,
@@ -4720,7 +4733,7 @@ fn terminal_outcome_observed(
             NativeSessionEffectObservation::NoAdmittedHostEffects,
         ) => {
             outcome.kind == NativeSessionOutcomeKind::Panicked
-                && admission.process_spawn_authority_granted == Some(false)
+                && process_spawn_authority_granted == Some(false)
         }
         (
             NativeSessionProcessObservation::WorkerReaped,
@@ -4728,8 +4741,8 @@ fn terminal_outcome_observed(
                 failed_count: 0, ..
             },
         ) => {
-            admission.process_spawn_authority_granted == Some(false)
-                || (admission.process_spawn_authority_granted == Some(true)
+            process_spawn_authority_granted == Some(false)
+                || (process_spawn_authority_granted == Some(true)
                     && outcome.containment_empty_observed)
         }
         _ => false,
@@ -12782,6 +12795,103 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_guest_completion_does_not_resolve_failed_admitted_effects() {
+        for kind in [
+            NativeSessionOutcomeKind::Completed,
+            NativeSessionOutcomeKind::ExecutionFailed,
+            NativeSessionOutcomeKind::ControlStopped,
+        ] {
+            for failed_count in [0, 1] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().join("evidence");
+                let operator = temp.path().join("operator");
+                let admission = operator_fixture(&root, 119, &operator, 0);
+                let guard =
+                    NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
+                let outcome = NativeSessionOutcome {
+                    kind,
+                    effects: NativeSessionEffectObservation::FinalLedgerObserved {
+                        effect_count: 2,
+                        allowed_count: 1,
+                        denied_count: 1 - failed_count,
+                        failed_count,
+                        chain_head_hash: format!("sha256:{}", "1".repeat(64)),
+                        ledger_sha256: "2".repeat(64),
+                    },
+                    ..terminal_outcome()
+                };
+                // Publish real signed receipts without fabricating their lost
+                // SQL projection. This verifies receipt recovery and the shared
+                // accounting predicate, not execution of an external effect.
+                abandon_after_receipt(&root, guard, &outcome);
+                let authenticated = authenticate_native_session_outcome_at(
+                    &root,
+                    &admission.session_nonce,
+                    &admission.project_root,
+                    &admission.entrypoint,
+                    &operator,
+                )
+                .unwrap();
+                let retained = authenticated.outcome.unwrap();
+                assert_eq!(retained, outcome);
+                assert_eq!(
+                    native_session_outcome_is_terminal(
+                        authenticated.admission.process_spawn_authority_granted,
+                        &retained,
+                    ),
+                    failed_count == 0,
+                    "a terminal denial/guest failure differs from an admitted failed effect"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_unproven_worker_outcomes_remain_distinct_from_unspawned_refusals() {
+        for (process, effects, terminal) in [
+            (
+                NativeSessionProcessObservation::Unproven,
+                NativeSessionEffectObservation::Unknown,
+                false,
+            ),
+            (
+                NativeSessionProcessObservation::NotSpawned,
+                NativeSessionEffectObservation::NotStarted,
+                true,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("evidence");
+            let admission = fixture(&root, 120);
+            let guard = NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
+            let outcome = NativeSessionOutcome {
+                kind: NativeSessionOutcomeKind::SupervisionIncomplete,
+                process,
+                effects,
+                ..terminal_outcome()
+            };
+            abandon_after_receipt(&root, guard, &outcome);
+            let authenticated = authenticate_native_session_outcome_at(
+                &root,
+                &admission.session_nonce,
+                &admission.project_root,
+                &admission.entrypoint,
+                &admission.project_root,
+            )
+            .unwrap();
+            let retained = authenticated.outcome.unwrap();
+            assert_eq!(retained, outcome);
+            assert_eq!(
+                native_session_outcome_is_terminal(
+                    authenticated.admission.process_spawn_authority_granted,
+                    &retained,
+                ),
+                terminal,
+            );
+        }
+    }
+
+    #[test]
     fn launch_outcome_authentication_binds_nonce_release_and_operator() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("evidence");
@@ -12966,6 +13076,61 @@ mod tests {
         assert_eq!(outcome.kind, NativeSessionOutcomeKind::Panicked);
         assert!(outcome.effects.unknown());
         assert!(!terminal_outcome_observed(&admission, &outcome));
+    }
+
+    #[test]
+    fn a_signed_no_effects_panic_cannot_claim_an_unproven_worker() {
+        use ed25519_dalek::Signer as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let admission = fixture(&root, 123);
+        let guard = NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
+        let outcome = NativeSessionOutcome {
+            kind: NativeSessionOutcomeKind::Panicked,
+            effects: NativeSessionEffectObservation::NoAdmittedHostEffects,
+            ..terminal_outcome()
+        };
+        abandon_after_receipt(&root, guard, &outcome);
+        let authenticated = authenticate_native_session_outcome_at(
+            &root,
+            &admission.session_nonce,
+            &admission.project_root,
+            &admission.entrypoint,
+            &admission.project_root,
+        )
+        .unwrap();
+        assert!(native_session_outcome_is_terminal(
+            authenticated.admission.process_spawn_authority_granted,
+            authenticated.outcome.as_ref().unwrap(),
+        ));
+
+        let path = outcome_receipt_path(&root, &admission.session_nonce);
+        let mut receipt: NativeSessionOutcomeReceipt =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        receipt.outcome.process = NativeSessionProcessObservation::Unproven;
+        let signing_key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap();
+        receipt.signature_hex =
+            hex::encode(signing_key.sign(&receipt.preimage().unwrap()).to_bytes());
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(!native_session_outcome_is_terminal(
+            admission.process_spawn_authority_granted,
+            &receipt.outcome,
+        ));
+        let error = authenticate_native_session_outcome_at(
+            &root,
+            &admission.session_nonce,
+            &admission.project_root,
+            &admission.entrypoint,
+            &admission.project_root,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("parent-observed worker reap"),
+            "valid signatures cannot authorize contradictory process observations: {error:#}"
+        );
     }
 
     #[test]

@@ -7546,15 +7546,7 @@ struct DeployReleaseChild {
     safe_mode_state_path: PathBuf,
 }
 
-#[cfg_attr(not(feature = "engine"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum DeployNativeOutcome {
-    Completed,
-    ControlStopped,
-    Panicked,
-    Other,
-}
+type DeployNativeOutcome = runtime::deployment::NativeRunOutcome;
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct DeployNativeObservation {
@@ -7563,6 +7555,9 @@ struct DeployNativeObservation {
     observed_at_epoch_secs: u64,
     outcome: DeployNativeOutcome,
     no_admitted_host_effects: bool,
+    /// Canonical inventory accounting of final effects and descendant cleanup,
+    /// independent of guest exit status, stdout, or panic classification.
+    terminal_native_outcome: bool,
     /// A cooperative stop with a validated, nonfailed final ledger and
     /// authenticated descendant cleanup, never inferred from process reap.
     activation_retirement_safe: bool,
@@ -7679,6 +7674,20 @@ fn spawn_deploy_release_child(
     })
 }
 
+fn deploy_child_report(stdout: &[u8], release_id: &str) -> serde_json::Value {
+    serde_json::from_slice(stdout).unwrap_or_else(|error| {
+        // A broken child report must not prevent authentication and retention
+        // of the independently signed native outcome for the parent-issued nonce.
+        serde_json::json!({
+            "schema_version": "franken-node/deployment-child-report-error/v1",
+            "success": false,
+            "error": format!(
+                "supervised run of release `{release_id}` did not emit a JSON report: {error}"
+            ),
+        })
+    })
+}
+
 fn finish_deploy_release_child(
     child: DeployReleaseChild,
     release: &runtime::deployment::ReleaseRecord,
@@ -7687,12 +7696,7 @@ fn finish_deploy_release_child(
         .child
         .wait_with_output()
         .context("failed waiting for the supervised release run")?;
-    let report = serde_json::from_slice(&output.stdout).with_context(|| {
-        format!(
-            "supervised run of release `{}` did not emit a JSON report",
-            release.release_id
-        )
-    })?;
+    let report = deploy_child_report(&output.stdout, &release.release_id);
     let authenticated = authenticate_deploy_native_observation(
         &child.session_nonce,
         release,
@@ -7727,7 +7731,7 @@ fn authenticate_deploy_native_observation(
     {
         use ops::native_session_inventory::{
             NativeSessionEffectObservation, NativeSessionOutcomeKind,
-            NativeSessionProcessObservation, authenticate_local_native_session_outcome,
+            authenticate_local_native_session_outcome, native_session_outcome_is_terminal,
         };
         let record = authenticate_local_native_session_outcome(
             nonce,
@@ -7738,15 +7742,15 @@ fn authenticate_deploy_native_observation(
         let outcome = record
             .outcome
             .context("authenticated deployment outcome is absent")?;
-        anyhow::ensure!(
-            outcome.process == NativeSessionProcessObservation::WorkerReaped,
-            "deployment outcome has no parent-observed worker reap"
-        );
         let observed_at_epoch_secs = u64::try_from(outcome.observed_at.timestamp())
             .context("authenticated deployment observation predates the Unix epoch")?;
         anyhow::ensure!(
             observed_at_epoch_secs <= current_unix_secs(),
             "authenticated deployment observation is future-dated"
+        );
+        let terminal_native_outcome = native_session_outcome_is_terminal(
+            record.admission.process_spawn_authority_granted,
+            &outcome,
         );
         Ok(DeployNativeObservation {
             session_nonce: record.admission.session_nonce,
@@ -7754,14 +7758,21 @@ fn authenticate_deploy_native_observation(
             observed_at_epoch_secs,
             outcome: match outcome.kind {
                 NativeSessionOutcomeKind::Completed => DeployNativeOutcome::Completed,
+                NativeSessionOutcomeKind::ExecutionFailed => DeployNativeOutcome::ExecutionFailed,
                 NativeSessionOutcomeKind::ControlStopped => DeployNativeOutcome::ControlStopped,
+                NativeSessionOutcomeKind::Interrupted => DeployNativeOutcome::Interrupted,
+                NativeSessionOutcomeKind::TelemetryFailed => DeployNativeOutcome::TelemetryFailed,
                 NativeSessionOutcomeKind::Panicked => DeployNativeOutcome::Panicked,
-                _ => DeployNativeOutcome::Other,
+                NativeSessionOutcomeKind::SupervisionIncomplete => {
+                    DeployNativeOutcome::SupervisionIncomplete
+                }
             },
-            no_admitted_host_effects: matches!(
-                outcome.effects,
-                NativeSessionEffectObservation::NoAdmittedHostEffects
-            ),
+            no_admitted_host_effects: terminal_native_outcome
+                && matches!(
+                    outcome.effects,
+                    NativeSessionEffectObservation::NoAdmittedHostEffects
+                ),
+            terminal_native_outcome,
             activation_retirement_safe: deploy_control_stop_is_followable(
                 record.admission.process_spawn_authority_granted,
                 &outcome,
@@ -7776,20 +7787,12 @@ fn deploy_control_stop_is_followable(
     outcome: &ops::native_session_inventory::NativeSessionOutcome,
 ) -> bool {
     use ops::native_session_inventory::{
-        NativeSessionEffectObservation, NativeSessionOutcomeKind, NativeSessionProcessObservation,
+        NativeSessionOutcomeKind, native_session_outcome_is_terminal,
     };
     // The caller has authenticated both the admission and outcome. A reaped
     // worker alone says nothing about an interrupted provider or descendants.
     outcome.kind == NativeSessionOutcomeKind::ControlStopped
-        && outcome.process == NativeSessionProcessObservation::WorkerReaped
-        && matches!(
-            outcome.effects,
-            NativeSessionEffectObservation::FinalLedgerObserved {
-                failed_count: 0,
-                ..
-            }
-        )
-        && (process_spawn_authority_granted == Some(false) || outcome.containment_empty_observed)
+        && native_session_outcome_is_terminal(process_spawn_authority_granted, outcome)
 }
 
 /// How the supervisor reads one child run.
@@ -7819,6 +7822,7 @@ fn classify_deploy_run(run: &DeployChildRun) -> DeployRunVerdict {
             && report["control_trigger"]["kind"] == "activation_interrupted"
             && report["admission_only"] != true
             && observation.outcome == DeployNativeOutcome::ControlStopped
+            && observation.terminal_native_outcome
             && observation.activation_retirement_safe
         {
             return DeployRunVerdict::ActivationRetired {
@@ -7834,7 +7838,11 @@ fn classify_deploy_run(run: &DeployChildRun) -> DeployRunVerdict {
         return DeployRunVerdict::Failed;
     }
     match observation.outcome {
-        DeployNativeOutcome::Completed if run.exit_code == 0 && report["success"] == true => {
+        DeployNativeOutcome::Completed
+            if observation.terminal_native_outcome
+                && run.exit_code == 0
+                && report["success"] == true =>
+        {
             DeployRunVerdict::Healthy {
                 // The signed native outcome supplies this identity. Child
                 // stdout cannot manufacture a healthy receipt or reuse one.
@@ -7863,6 +7871,28 @@ fn classify_and_record_deploy_run(
     release: &runtime::deployment::ReleaseRecord,
     run: &DeployChildRun,
 ) -> Result<DeployRunVerdict> {
+    // Preserve the independently authenticated obligation even when child stdout
+    // is absent, malformed, names another nonce, or claims a successful run.
+    // Ordinary pre-admission refusals have no authenticated native observation
+    // and cannot manufacture either this mark or a panic.
+    if let Some(observation) = &run.native_observation
+        && !observation.terminal_native_outcome
+    {
+        let lock = store.lock()?;
+        store.record_health(
+            &lock,
+            authority,
+            &release.release_id,
+            runtime::deployment::HealthEvent::NativeEffectsIndeterminate {
+                evidence: runtime::deployment::NativeEffectsIndeterminateEvidence {
+                    session_nonce: observation.session_nonce.clone(),
+                    entrypoint: observation.entrypoint.clone(),
+                    observed_at_epoch_secs: observation.observed_at_epoch_secs,
+                    outcome: observation.outcome,
+                },
+            },
+        )?;
+    }
     let verdict = classify_deploy_run(run);
     let DeployRunVerdict::NativePanic(evidence) = verdict else {
         return Ok(verdict);
@@ -54323,6 +54353,7 @@ mod run_trust_gate_tests {
             observed_at_epoch_secs: 42,
             outcome: DeployNativeOutcome::Panicked,
             no_admitted_host_effects: true,
+            terminal_native_outcome: true,
             activation_retirement_safe: false,
         });
         run.authentication_error = None;
@@ -54353,6 +54384,194 @@ mod run_trust_gate_tests {
             classify_deploy_run(&run),
             DeployRunVerdict::Failed
         ));
+    }
+
+    #[test]
+    fn deployment_health_requires_terminal_effects_even_when_the_guest_succeeds() {
+        let nonce = uuid::Uuid::from_u128(200).to_string();
+        for outcome in [
+            DeployNativeOutcome::Completed,
+            DeployNativeOutcome::ExecutionFailed,
+            DeployNativeOutcome::ControlStopped,
+            DeployNativeOutcome::Interrupted,
+            DeployNativeOutcome::TelemetryFailed,
+            DeployNativeOutcome::SupervisionIncomplete,
+        ] {
+            let mut run = deployment_report(
+                0,
+                serde_json::json!({"success": true, "session_nonce": nonce}),
+            );
+            run.native_observation = Some(DeployNativeObservation {
+                session_nonce: nonce.clone(),
+                entrypoint: "/release/app.js".to_owned(),
+                observed_at_epoch_secs: 42,
+                outcome,
+                no_admitted_host_effects: false,
+                terminal_native_outcome: false,
+                activation_retirement_safe: false,
+            });
+            run.authentication_error = None;
+            assert!(matches!(classify_deploy_run(&run), DeployRunVerdict::Failed));
+            run.native_observation.as_mut().unwrap().terminal_native_outcome = true;
+            if outcome == DeployNativeOutcome::Completed {
+                assert!(matches!(
+                    classify_deploy_run(&run),
+                    DeployRunVerdict::Healthy { .. }
+                ));
+            } else {
+                assert!(matches!(classify_deploy_run(&run), DeployRunVerdict::Failed));
+            }
+        }
+    }
+
+    #[test]
+    fn deployment_indeterminate_outcomes_survive_missing_or_conflicting_child_reports() {
+        use runtime::deployment::{DeploymentStore, HealthEvent};
+
+        for outcome in [
+            DeployNativeOutcome::Completed,
+            DeployNativeOutcome::ExecutionFailed,
+            DeployNativeOutcome::ControlStopped,
+            DeployNativeOutcome::Interrupted,
+            DeployNativeOutcome::TelemetryFailed,
+            DeployNativeOutcome::Panicked,
+            DeployNativeOutcome::SupervisionIncomplete,
+        ] {
+            for report_case in 0..4 {
+                let fixture = DeploymentContinuationFixture::new();
+                fixture.install("v1");
+                fixture.activate("v1");
+                let release = fixture.store.release(&fixture.authority, "v1").unwrap();
+                let nonce = uuid::Uuid::from_u128(201).to_string();
+                let report = match report_case {
+                    0 => serde_json::json!({"success": true, "session_nonce": nonce}),
+                    1 => serde_json::json!({
+                        "success": true,
+                        "session_nonce": uuid::Uuid::from_u128(202).to_string(),
+                    }),
+                    2 => deploy_child_report(br#"{"success":true,"session_nonce":"#, "v1"),
+                    _ => serde_json::json!({
+                        "session_nonce": nonce,
+                        "control_trigger": {"kind": "activation_interrupted"},
+                    }),
+                };
+                let mut run = deployment_report(if report_case == 3 { 1 } else { 0 }, report);
+                run.native_observation = Some(DeployNativeObservation {
+                    session_nonce: nonce.clone(),
+                    entrypoint: release
+                        .release_dir
+                        .join(&release.entrypoint)
+                        .to_string_lossy()
+                        .into_owned(),
+                    observed_at_epoch_secs: 42,
+                    outcome,
+                    no_admitted_host_effects: false,
+                    terminal_native_outcome: false,
+                    activation_retirement_safe: false,
+                });
+                run.authentication_error = None;
+                for _ in 0..2 {
+                    let verdict = classify_and_record_deploy_run(
+                        &fixture.store,
+                        &fixture.authority,
+                        &release,
+                        &run,
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        verdict,
+                        DeployRunVerdict::Failed | DeployRunVerdict::ActivationInterrupted
+                    ));
+                }
+                let reopened = DeploymentStore::open(fixture.root.path(), "follow").unwrap();
+                let health = reopened.health(&fixture.authority, "v1").unwrap();
+                assert_eq!(health.events.len(), 1, "duplicate retention must be idempotent");
+                assert_eq!(health.healthy_runs(), 0);
+                assert!(!health.crash_looped());
+                assert!(health.has_indeterminate_native_effects());
+                let HealthEvent::NativeEffectsIndeterminate { evidence } = &health.events[0] else {
+                    panic!("an unresolved native outcome must survive child report failure");
+                };
+                assert_eq!(evidence.session_nonce, nonce);
+                assert_eq!(evidence.outcome, outcome);
+                assert_eq!(evidence.observed_at_epoch_secs, 42);
+                assert!(
+                    health
+                        .native_crash_loop_evidence(
+                            &nonce,
+                            1,
+                            60,
+                            &run.safe_mode_state_path,
+                        )
+                        .is_err(),
+                    "indeterminate effects cannot manufacture a panic"
+                );
+                assert!(
+                    reopened
+                        .enforce_release_execution_health(&fixture.authority, "v1")
+                        .is_err(),
+                    "a new supervisor invocation must not silently retry the release"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deployment_terminal_failures_and_pre_admission_refusals_do_not_latch_effects() {
+        let fixture = DeploymentContinuationFixture::new();
+        fixture.install("v1");
+        let release = fixture.store.release(&fixture.authority, "v1").unwrap();
+        let nonce = uuid::Uuid::from_u128(203).to_string();
+        let mut run = deployment_report(
+            1,
+            serde_json::json!({"success": false, "session_nonce": nonce}),
+        );
+        assert!(matches!(
+            classify_and_record_deploy_run(
+                &fixture.store,
+                &fixture.authority,
+                &release,
+                &run,
+            )
+            .unwrap(),
+            DeployRunVerdict::Failed
+        ));
+        run.native_observation = Some(DeployNativeObservation {
+            session_nonce: nonce,
+            entrypoint: release
+                .release_dir
+                .join(&release.entrypoint)
+                .to_string_lossy()
+                .into_owned(),
+            observed_at_epoch_secs: 42,
+            outcome: DeployNativeOutcome::ExecutionFailed,
+            no_admitted_host_effects: false,
+            terminal_native_outcome: true,
+            activation_retirement_safe: false,
+        });
+        run.authentication_error = None;
+        assert!(matches!(
+            classify_and_record_deploy_run(
+                &fixture.store,
+                &fixture.authority,
+                &release,
+                &run,
+            )
+            .unwrap(),
+            DeployRunVerdict::Failed
+        ));
+        assert!(
+            fixture
+                .store
+                .health(&fixture.authority, "v1")
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        fixture
+            .store
+            .enforce_release_execution_health(&fixture.authority, "v1")
+            .unwrap();
     }
 
     #[test]
@@ -54424,6 +54643,7 @@ mod run_trust_gate_tests {
             observed_at_epoch_secs: 42,
             outcome: DeployNativeOutcome::ControlStopped,
             no_admitted_host_effects: false,
+            terminal_native_outcome: true,
             activation_retirement_safe: true,
         });
         run.authentication_error = None;
@@ -54490,6 +54710,7 @@ mod run_trust_gate_tests {
         assert!(!deploy_control_stop_is_followable(Some(true), &outcome));
         outcome.containment_empty_observed = true;
         assert!(deploy_control_stop_is_followable(Some(true), &outcome));
+        assert!(!deploy_control_stop_is_followable(None, &outcome));
         outcome.process = Process::Unproven;
         assert!(!deploy_control_stop_is_followable(Some(true), &outcome));
         outcome.process = Process::WorkerReaped;
