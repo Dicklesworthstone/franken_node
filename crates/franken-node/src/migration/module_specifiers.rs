@@ -9,6 +9,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tree_sitter::Node;
 
+// Reuse the native capture decoder without depending on its Unix filesystem
+// host. This same pure source also serves the focused migration build hosts.
+#[path = "../supply_chain/module_string_literals.rs"]
+mod string_literals;
+use string_literals::append_cooked_segment;
+
 #[path = "source_syntax.rs"]
 mod source_syntax;
 use source_syntax::Syntax;
@@ -18,6 +24,8 @@ const MAX_NODES: usize = 1_000_000;
 const MAX_EDITS: usize = 65_536;
 const MAX_LOADER_PROBE_DEPTH: usize = 64;
 const MAX_RESOLVE_PATHS: usize = 64;
+const MAX_SPECIFIER_BYTES: usize = 4096;
+const MAX_LITERAL_BYTES: usize = 16 * MAX_SPECIFIER_BYTES;
 const REWRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -192,23 +200,19 @@ pub(super) fn rewrite_commonjs(source: &str, deadline: Instant) -> Result<(Strin
                         {
                             return Err("computed or unsupported require call requires manual migration; no partial source rewrite applied".into());
                         }
-                        let raw = text(source, literal);
-                        if raw.len() < 2
-                            || raw.contains('\\')
-                            || (literal.kind() == "template_string" && raw.contains("${"))
-                        {
-                            return Err("escaped or interpolated require specifier requires manual migration; no partial source rewrite applied".into());
-                        }
-                        let name = &raw[1..raw.len() - 1];
-                        let normalized = normalize_import_specifier(name);
+                        let name = static_literal(source, literal).ok_or_else(|| {
+                            "unsupported or interpolated require literal requires manual migration; no partial source rewrite applied".to_owned()
+                        })?;
+                        let normalized = normalize_import_specifier(&name);
                         if normalized != name {
                             if edits.len() == MAX_EDITS {
                                 return Err("CommonJS edit limit exceeded".into());
                             }
-                            edits.push((
-                                literal.start_byte() + 1..literal.end_byte() - 1,
-                                normalized,
-                            ));
+                            // Retain a nonempty edit range so duplicate source
+                            // sites still trigger the existing overlap guard.
+                            let start = literal.start_byte();
+                            let quote = &source[start..start + 1];
+                            edits.push((start..start + 1, format!("{quote}node:")));
                         }
                     }
                 }
@@ -389,7 +393,7 @@ fn commonjs_resolution_use(source: &str, node: Node<'_>) -> bool {
         .filter(|child| child.kind() != "comment");
     if !actual
         .next()
-        .is_some_and(|request| unescaped_literal(source, request))
+        .is_some_and(|request| static_literal(source, request).is_some())
     {
         return false;
     }
@@ -439,20 +443,44 @@ fn literal_member(source: &str, member: Node<'_>, object: Node<'_>, name: &str) 
         "member_expression" => member
             .child_by_field_name("property")
             .is_some_and(|property| text(source, property) == name),
-        "subscript_expression" => member.child_by_field_name("index").is_some_and(|index| {
-            let raw = text(source, index);
-            unescaped_literal(source, index) && &raw[1..raw.len() - 1] == name
-        }),
+        "subscript_expression" => member
+            .child_by_field_name("index")
+            .is_some_and(|index| static_literal(source, index).as_deref() == Some(name)),
         _ => false,
     }
 }
 
-fn unescaped_literal(source: &str, node: Node<'_>) -> bool {
+/// Decode only a parsed, bounded string or substitution-free template. Native
+/// source capture shares the cooked-string decoder; syntax establishes that no
+/// guest expression, tagged-template hook or coercion can run here. Keep the
+/// original bytes for edits: only a literal `node:` prefix is ever inserted.
+fn static_literal(source: &str, node: Node<'_>) -> Option<String> {
+    if !matches!(node.kind(), "string" | "template_string") {
+        return None;
+    }
     let raw = text(source, node);
-    matches!(node.kind(), "string" | "template_string")
-        && raw.len() >= 2
-        && !raw.contains('\\')
-        && !(node.kind() == "template_string" && raw.contains("${"))
+    if !(2..=MAX_LITERAL_BYTES + 2).contains(&raw.len()) {
+        return None;
+    }
+    let template = node.kind() == "template_string";
+    if template {
+        let mut cursor = node.walk();
+        if node
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "template_substitution")
+        {
+            return None;
+        }
+    }
+    let mut units = Vec::new();
+    append_cooked_segment(
+        &raw[1..raw.len() - 1],
+        template,
+        &mut units,
+        MAX_SPECIFIER_BYTES,
+    )?;
+    let value = String::from_utf16(&units).ok()?;
+    (value.len() <= MAX_SPECIFIER_BYTES).then_some(value)
 }
 
 fn literal_resolution_options(source: &str, options: Node<'_>) -> bool {
@@ -490,7 +518,9 @@ fn literal_resolution_options(source: &str, options: Node<'_>) -> bool {
         match child.kind() {
             "[" | "]" | "comment" => {}
             "," if !expect_value => expect_value = true,
-            "string" | "template_string" if expect_value && unescaped_literal(source, child) => {
+            "string" | "template_string"
+                if expect_value && static_literal(source, child).is_some() =>
+            {
                 count += 1;
                 if count > MAX_RESOLVE_PATHS {
                     return false;
@@ -586,28 +616,21 @@ pub(super) fn relative_module_specifiers(
                 _ => None,
             }
         };
-        if let Some(literal) = literal {
-            let raw = text(source, literal);
-            if matches!(literal.kind(), "string" | "template_string")
-                && raw.len() >= 2
-                && !raw.contains('\\')
-                && !(literal.kind() == "template_string" && raw.contains("${"))
-            {
-                let specifier = &raw[1..raw.len() - 1];
-                if specifier.starts_with("./") || specifier.starts_with("../") {
-                    let require = node.kind() == "import_require_clause"
-                        || node.child_by_field_name("function").is_some_and(|f| {
-                            f.kind() == "identifier" && text(source, f) == "require"
-                        });
-                    specifiers.insert(if require {
-                        RelativeLoad::Require(specifier.to_owned())
-                    } else {
-                        RelativeLoad::Import(specifier.to_owned())
-                    });
-                    if specifiers.len() > MAX_EDITS {
-                        return Err("module graph request count limit exceeded".into());
-                    }
-                }
+        if let Some(literal) = literal
+            && let Some(specifier) = static_literal(source, literal)
+            && (specifier.starts_with("./") || specifier.starts_with("../"))
+        {
+            let require = node.kind() == "import_require_clause"
+                || node.child_by_field_name("function").is_some_and(|f| {
+                    f.kind() == "identifier" && text(source, f) == "require"
+                });
+            specifiers.insert(if require {
+                RelativeLoad::Require(specifier)
+            } else {
+                RelativeLoad::Import(specifier)
+            });
+            if specifiers.len() > MAX_EDITS {
+                return Err("module graph request count limit exceeded".into());
             }
         }
         if !skip_children && cursor.goto_first_child() {
@@ -872,27 +895,26 @@ fn add_literal(
     edits: &mut Vec<(Range<usize>, String)>,
     findings: &mut BTreeSet<String>,
 ) -> Result<(), String> {
-    let raw = text(source, literal);
     if literal.kind() != "string" && literal.kind() != "template_string" {
         findings.insert("computed import() specifier requires manual migration; no partial source rewrite applied".into());
         return Ok(());
     }
-    if raw.contains('\\') || (literal.kind() == "template_string" && raw.contains("${")) {
-        findings.insert("escaped or interpolated module specifier requires manual migration; no partial source rewrite applied".into());
+    let Some(specifier) = static_literal(source, literal) else {
+        findings.insert("unsupported or interpolated module literal requires manual migration; no partial source rewrite applied".into());
         return Ok(());
-    }
-    if raw.len() < 2 {
-        return Err("invalid module specifier literal".into());
-    }
-    let specifier = &raw[1..raw.len() - 1];
-    let normalized = normalize_import_specifier(specifier);
+    };
+    let normalized = normalize_import_specifier(&specifier);
     if normalized != specifier {
         if edits.len() == MAX_EDITS {
             return Err(
                 "ESM rewrite edit limit exceeded; no partial source rewrite applied".into(),
             );
         }
-        edits.push((literal.start_byte() + 1..literal.end_byte() - 1, normalized));
+        // Keep the original quote and raw spelling, and preserve nonempty
+        // ranges for the all-or-none overlap check in plan().
+        let start = literal.start_byte();
+        let quote = &source[start..start + 1];
+        edits.push((start..start + 1, format!("{quote}node:")));
     }
     Ok(())
 }
@@ -1123,6 +1145,10 @@ mod tests {
         for lookup in [
             "require.resolve('path');",
             "require.resolve('node:path');",
+            r"require.resolve('p\x61th');",
+            r"require['res\u006flve']('p\x61th');",
+            r"require.resolve.paths('\u0070ath');",
+            r"require.resolve('package', {paths: ['./on\u0065']});",
             "require.resolve('./asset.cjs');",
             "require['resolve'](`./asset.json`);",
             "((require) /* loader */ . resolve)(/* request */ 'package',);",
@@ -1153,7 +1179,7 @@ mod tests {
             "require.resolve(name);",
             "require.resolve('pa' + 'th');",
             "require.resolve(`./${name}.js`);",
-            r"require.resolve('p\x61th');",
+            r"require.resolve('p\uD800th');",
             "require.resolve();",
             "require.resolve(...['path']);",
             "require.resolve('path', {}, extra);",
@@ -1185,7 +1211,7 @@ mod tests {
             "require.resolve?.paths('path');",
             "require.resolve.paths?.('path');",
             "require['res'+'olve']('path');",
-            r"require['res\u006flve']('path');",
+            r"require['ca\u0063he'];",
             "require.resolve=custom; require.resolve('path');",
             "require.resolve.paths=custom; require.resolve.paths('path');",
             "delete require.resolve;",
@@ -1278,7 +1304,7 @@ mod tests {
             "import(runtimeName);",
             "import(`fs/${part}`);",
             "import('pa' + 'th');",
-            r"import('p\x61th');",
+            r"import('p\uD800th');",
             "import(...['path']);",
             "import('path', ...options);",
             "import('path', {}, extra);",
@@ -1469,7 +1495,7 @@ mod tests {
         for suffix in [
             "import(name);",
             "import(`fs/${part}`);",
-            r"import('f\x73');",
+            r"import('f\uD800');",
         ] {
             let source = format!("import fs from 'fs';{suffix}");
             let result = rewrite_esm(&source);
@@ -1499,6 +1525,179 @@ mod tests {
             .current_dir(root)
             .output()
             .expect("real Node required")
+    }
+
+    #[test]
+    fn escaped_literals_add_only_builtin_prefixes_without_reserializing_source() {
+        let source = r#"const path=require('p\x61th');const fs=require(`\u0066s`);const later=import('o\u{73}');const found=require['res\u006flve']('p\x61th');module.exports={path,fs,later,found};"#;
+        let expected = r#"const path=require('node:p\x61th');const fs=require(`node:\u0066s`);const later=import('node:o\u{73}');const found=require['res\u006flve']('p\x61th');module.exports={path,fs,later,found};"#;
+        let (actual, count) =
+            rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+        assert_eq!((actual.as_str(), count), (expected, 3));
+        assert_eq!(
+            rewrite_commonjs(&actual, Instant::now() + REWRITE_TIMEOUT).unwrap(),
+            (actual, 0)
+        );
+        changed_with(
+            r#"import {basename} from 'p\u0061th';export {sep} from "\x70ath";const later=import(`f\u0073/promises`);const existing=import("node:\x66s");"#,
+            r#"import {basename} from 'node:p\u0061th';export {sep} from "node:\x70ath";const later=import(`node:f\u0073/promises`);const existing=import("node:\x66s");"#,
+            3,
+            Syntax::JavaScript,
+        );
+        changed_with(
+            r#"import type {Stats} from '\x66s';type A=import('f\u0073').Stats;export type {PlatformPath} from 'pa\u0074h';"#,
+            r#"import type {Stats} from 'node:\x66s';type A=import('node:f\u0073').Stats;export type {PlatformPath} from 'node:pa\u0074h';"#,
+            3,
+            Syntax::TypeScript,
+        );
+        let opaque = r#"const a=require('\x74est');const b=require('fs\u002fcustom');const c=require('./quoted\'s.cjs');const d=import(`./\${name}.mjs`);const e=require('fs\0');"#;
+        assert_eq!(
+            rewrite_commonjs(opaque, Instant::now() + REWRITE_TIMEOUT).unwrap(),
+            (opaque.to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn escaped_relative_graph_edges_preserve_utf16_and_literal_template_dollars() {
+        let source = r#"
+            import type {T} from './types\u002ets';
+            import './\u0061/\x62.mjs';
+            export {value} from './unicode-\uD83D\uDE00.mjs';
+            const common=require('./l\u{00000069}b.cjs');
+            const literal=import(`./\${name}.mjs`);
+            const dynamic=import(`./${name}.mjs`);
+            const decoy="import('./not-an-edge.mjs')";
+        "#;
+        assert_eq!(
+            relative_module_specifiers(
+                source,
+                Path::new("case.mts"),
+                Instant::now() + REWRITE_TIMEOUT,
+            )
+            .unwrap(),
+            vec![
+                Import("./${name}.mjs".into()),
+                Import("./a/b.mjs".into()),
+                Import("./unicode-😀.mjs".into()),
+                Require("./lib.cjs".into()),
+            ]
+        );
+        let source = "import './dir/\\\r\nsub.mjs';const path=require('p\\\nath');const fs=require('f\\\u{2028}s');";
+        let expected = "import './dir/\\\r\nsub.mjs';const path=require('node:p\\\nath');const fs=require('node:f\\\u{2028}s');";
+        // Keep ESM and CJS independent while checking physical line escapes.
+        let common = source.split_once(';').unwrap().1;
+        let common_expected = expected.split_once(';').unwrap().1;
+        assert_eq!(
+            rewrite_commonjs(common, Instant::now() + REWRITE_TIMEOUT).unwrap(),
+            (common_expected.to_owned(), 2)
+        );
+        assert_eq!(
+            relative_module_specifiers(
+                source,
+                Path::new("case.js"),
+                Instant::now() + REWRITE_TIMEOUT,
+            )
+            .unwrap(),
+            vec![Import("./dir/sub.mjs".into())]
+        );
+    }
+
+    #[test]
+    fn ambiguous_legacy_or_malformed_literals_still_refuse_complete_rewrites() {
+        for request in [
+            r"'\141'",
+            r"'\08'",
+            r"'\9'",
+            r"'\uD800'",
+            r"'\uDE00'",
+            r"'\u{110000}'",
+            r"'\xGG'",
+            r"'\u{}'",
+            "`f${'s'}`",
+            r"`f\\${part}`",
+            "String.raw`fs`",
+        ] {
+            let common = format!("const path=require('path');require({request});");
+            assert!(
+                rewrite_commonjs(&common, Instant::now() + REWRITE_TIMEOUT).is_err(),
+                "{request}"
+            );
+            for syntax in [Syntax::JavaScript, Syntax::TypeScript, Syntax::Tsx] {
+                let source = format!("import path from 'path';import({request});");
+                let result = rewrite(&source, syntax);
+                assert_eq!(result.rewritten_content, source, "{request}");
+                assert_eq!(result.rewrite_count, 0, "{request}");
+                assert!(!result.manual_findings.is_empty(), "{request}");
+            }
+        }
+        for request in [
+            format!("'{}'", "a".repeat(MAX_SPECIFIER_BYTES + 1)),
+            format!("'{}'", "é".repeat(MAX_SPECIFIER_BYTES / 2 + 1)),
+            format!("'{}'", "\\\n".repeat(MAX_LITERAL_BYTES / 2 + 1)),
+        ] {
+            let source = format!("const path=require('path');require({request});");
+            assert!(rewrite_commonjs(&source, Instant::now() + REWRITE_TIMEOUT).is_err());
+        }
+    }
+
+    #[test]
+    fn real_node_escaped_requests_preserve_targets_lookup_identity_and_load_order() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            ("dep.cjs", "console.log('dep');module.exports=41;"),
+            ("unicode-😀.cjs", "module.exports=43;"),
+            ("quoted's.cjs", "module.exports=47;"),
+            ("${name}.mjs", "export const value=7;"),
+        ] {
+            fs::write(root.path().join(name), contents).unwrap();
+        }
+        let source = r#"console.log('start');
+const path=require('p\x61th');
+console.log('resolved',require['res\u006flve']('p\x61th'));
+if(false) require('./n\u006f-such.cjs');
+const first=require('./d\u0065p.cjs');
+const unicode=require('./unicode-\uD83D\uDE00.cjs');
+const quoted=require('./quoted\'s.cjs');
+console.log('sync',path.basename('/tmp/42'),first,unicode,quoted);
+async function later(){
+ const mod=await import(`./\${name}.mjs`);
+ const fs=await import('f\u0073/promises');
+ console.log('async',mod.value,typeof fs.readFile);
+}
+later();console.log('end');
+"#;
+        let (rewritten, count) =
+            rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+        assert_eq!(count, 2);
+        let run = |text: &str| {
+            fs::write(root.path().join("case.cjs"), text).unwrap();
+            Command::new("node")
+                .arg("case.cjs")
+                .current_dir(root.path())
+                .output()
+                .expect("real Node required")
+        };
+        let before = run(source);
+        let after = run(&rewritten);
+        assert!(before.status.success(), "{:?}", before.stderr);
+        assert!(after.status.success(), "{:?}", after.stderr);
+        assert_eq!(
+            before.stdout,
+            b"start\nresolved path\ndep\nsync 42 41 43 47\nend\nasync 7 function\n"
+        );
+        assert_eq!(before.stdout, after.stdout);
+        assert_eq!(before.stderr, after.stderr);
+
+        let source = r#"import {basename} from 'p\u0061th';import value from './unicode-\uD83D\uDE00.cjs';export {basename} from 'p\x61th';console.log(basename('/a/42'),value);const later=await import('f\u0073/promises');console.log(typeof later.readFile);"#;
+        let rewritten = rewrite_esm(source);
+        assert_eq!(rewritten.rewrite_count, 3, "{rewritten:?}");
+        let before = execute(root.path(), source);
+        let after = execute(root.path(), &rewritten.rewritten_content);
+        assert!(before.status.success(), "{:?}", before.stderr);
+        assert!(after.status.success(), "{:?}", after.stderr);
+        assert_eq!(before.stdout, b"42 43\nfunction\n");
+        assert_eq!(before.stdout, after.stdout);
+        assert_eq!(before.stderr, after.stderr);
     }
 
     #[test]
@@ -1717,7 +1916,7 @@ mod tests {
     fn typed_computed_escaped_and_malformed_imports_keep_the_entire_original() {
         for suffix in [
             "const x:string='fs';import(x);",
-            "type T=import('f\\x73').Stats;",
+            "type T=import('f\\uD800').Stats;",
             "const x:string='fs';import(`${x}`);",
             "interface X {value:}",
         ] {

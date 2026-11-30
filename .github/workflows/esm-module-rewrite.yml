@@ -6,12 +6,14 @@ on:
     paths:
       - '.github/workflows/esm-module-rewrite.yml'
       - 'crates/franken-node/src/migration/**'
+      - 'crates/franken-node/src/supply_chain/module_string_literals.rs'
       - 'crates/franken-node/tests/native_rewrite_transactions.rs'
       - 'crates/franken-node/tests/typed_module_rewrites.rs'
   pull_request:
     paths:
       - '.github/workflows/esm-module-rewrite.yml'
       - 'crates/franken-node/src/migration/**'
+      - 'crates/franken-node/src/supply_chain/module_string_literals.rs'
       - 'crates/franken-node/tests/native_rewrite_transactions.rs'
       - 'crates/franken-node/tests/typed_module_rewrites.rs'
   workflow_dispatch:
@@ -139,6 +141,8 @@ jobs:
             printf '%s ' "$file" >> evidence/source-blobs.txt
             git hash-object "$source/migration/$file" >> evidence/source-blobs.txt
           done
+          printf '%s ' 'supply_chain/module_string_literals.rs' >> evidence/source-blobs.txt
+          git hash-object "$source/supply_chain/module_string_literals.rs" >> evidence/source-blobs.txt
           rustfmt +stable --edition 2024 --emit stdout "$source/migration/module_specifiers.rs" > evidence/module_specifiers.formatted.rs
           cargo +stable check --manifest-path "$primary/Cargo.toml" --lib 2>&1 | tee evidence/primary-check.log
           cargo +stable test --manifest-path "$tests/Cargo.toml" -- --nocapture --test-threads=2 2>&1 | tee evidence/esm-tests.log
@@ -176,6 +180,7 @@ jobs:
             crates/franken-node/src/migration/mod.rs
             crates/franken-node/src/migration/module_specifiers.rs
             crates/franken-node/src/migration/source_syntax.rs
+            crates/franken-node/src/supply_chain/module_string_literals.rs
             crates/franken-node/src/migration/validation_suite.rs
             crates/franken-node/src/migration/test_inventory.rs
             crates/franken-node/tests/typed_module_rewrites.rs

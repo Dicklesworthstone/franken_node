@@ -408,7 +408,7 @@ mod tests {
             "require.resolve(name);",
             "require(name);",
             "require(`fs/${part}`);",
-            r"require('p\x61th');",
+            r"require('p\uD800th');",
             "eval('var require=custom');",
             "with (obj) { require('os'); }",
             "export const value=1;",
@@ -996,6 +996,47 @@ mod tests {
     }
 
     #[test]
+    fn checked_escaped_loads_preserve_original_bytes_and_measured_execution() {
+        let root = project();
+        fs::write(root.path().join("dep.cjs"), "module.exports=41;\n").unwrap();
+        let source = r#"const path=require('p\x61th');
+const value=require('./d\u0065p.cjs');
+console.log(path.basename('/a/42'),value,require.resolve('p\x61th'));
+"#;
+        let expected = r#"const path=require('node:p\x61th');
+const value=require('./d\u0065p.cjs');
+console.log(path.basename('/a/42'),value,require.resolve('p\x61th'));
+"#;
+        fs::write(root.path().join("case.test.cjs"), source).unwrap();
+        let preview = planned(root.path());
+        assert_eq!(preview.manual_review_items, 0, "{preview:#?}");
+        assert_eq!(preview.rewrites_planned, 1);
+        assert_eq!(
+            fs::read_to_string(root.path().join("case.test.cjs")).unwrap(),
+            source
+        );
+        let report = pair(root.path());
+        assert_eq!(report.status, CheckedRewriteStatus::Applied, "{report:#?}");
+        let validation = report.validation.as_ref().unwrap();
+        assert_eq!(validation.passed, 1);
+        let row = &validation.cases[0];
+        assert_eq!(row.reference, row.native);
+        assert_eq!(
+            row.reference.as_ref().unwrap().stdout.sha256,
+            hex::encode(sha2::Sha256::digest(b"42 41 path\n"))
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("case.test.cjs")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join(".migrate-backup/case.test.cjs")).unwrap(),
+            source
+        );
+        assert_eq!(pair(root.path()).status, CheckedRewriteStatus::Unchanged);
+    }
+
+    #[test]
     fn unsupported_export_conversion_becomes_a_measured_unchanged_plan() {
         let root = project();
         let source =
@@ -1049,6 +1090,9 @@ mod tests {
             "function load(require) {\n const path = require('path');\n return path;\n}\nconsole.log(42);\n",
             "const name='path';\nconst path=require(name);\nconsole.log(path.sep);\n",
             "const path=require('path');const name='node:fs';import(name);\n",
+            r"const path=require('path');require('./d\uD800.cjs');",
+            r"const path=require('path');require('./d\08.cjs');",
+            "const path=require('path');require(`./${'dep'}.cjs`);",
         ] {
             let root = project();
             fs::write(root.path().join("case.test.cjs"), source).unwrap();

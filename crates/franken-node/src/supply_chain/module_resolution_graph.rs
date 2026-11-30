@@ -28,6 +28,12 @@ pub mod package_targets;
 #[path = "module_dependency_topology.rs"]
 pub mod dependency_topology;
 
+// Native capture and the portable migration parser include this same pure
+// cooked-string codec, with their own source and output budgets.
+#[cfg(unix)]
+#[path = "module_string_literals.rs"]
+pub(crate) mod string_literals;
+
 /// CommonJS LOAD_AS_FILE and LOAD_INDEX probe these suffixes in this order.
 /// Callers retain their own containment, capture and resource-limit checks.
 pub(crate) const COMMONJS_FILE_EXTENSIONS: [&str; 3] = [".js", ".json", ".node"];
