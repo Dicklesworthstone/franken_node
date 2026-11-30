@@ -23335,6 +23335,7 @@ mod tests {
                             release_id: "first".to_string(),
                             release_dir: release_root.clone(),
                             entrypoint: "app.cjs".to_string(),
+                            source_policy: crate::runtime::deployment::ReleaseSourcePolicy::Live,
                             config_sha256: file_sha256(&config_path).unwrap(),
                             registry_manifest: release_root.join("artifact.manifest.json"),
                             publisher_public_key_path: publisher_key_path,

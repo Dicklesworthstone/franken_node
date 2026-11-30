@@ -22,8 +22,8 @@
 //! an operator safe mode on the deployment root still blocks every release.
 //! A known-good release is one that previously ran healthy under this
 //! deployment, never crash-looped, and still verifies: its record signature,
-//! directory, config bytes, publisher approval, on-disk source graph, current
-//! trust admission (no publisher or artifact revocation) and engine
+//! directory, config bytes, publisher approval, the source graph selected by
+//! its signed source policy, current trust admission and engine
 //! compatibility (checked by the caller-supplied verifier).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,6 +133,23 @@ struct SignedRecord<T> {
     signature_hex: String,
 }
 
+/// Which source must remain available for an admitted deployment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseSourcePolicy {
+    /// Recheck the live source tree against its publisher approval.
+    #[default]
+    Live,
+    /// Execute the authenticated source capsule without reopening guest source.
+    Capsule,
+}
+
+impl ReleaseSourcePolicy {
+    fn is_live(&self) -> bool {
+        *self == Self::Live
+    }
+}
+
 /// One admitted, immutable application release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +161,10 @@ pub struct ReleaseRecord {
     pub release_dir: PathBuf,
     /// Release-relative entrypoint the publisher approved.
     pub entrypoint: String,
+    /// Signed source availability policy. Omission preserves historical live
+    /// admission and its exact signing preimage.
+    #[serde(default, skip_serializing_if = "ReleaseSourcePolicy::is_live")]
+    pub source_policy: ReleaseSourcePolicy,
     /// SHA-256 of the release's `franken_node.toml` at admission.
     pub config_sha256: String,
     /// Absolute path of the publisher-signed source-capsule manifest.
@@ -2876,6 +2897,7 @@ mod tests {
             release_id: id.to_string(),
             release_dir: PathBuf::from(format!("/releases/{id}")),
             entrypoint: "app.js".to_string(),
+            source_policy: ReleaseSourcePolicy::Live,
             config_sha256: format!("sha256:{}", "6".repeat(64)),
             registry_manifest: PathBuf::from("/registry/artifact.manifest.json"),
             publisher_public_key_path: PathBuf::from("/keys/publisher.pub"),
@@ -2954,6 +2976,81 @@ mod tests {
             store,
             authority: authority(7),
         }
+    }
+
+
+    #[test]
+    fn release_source_policy_preserves_historical_signatures_and_binds_capsule_mode() {
+        // Recreate the historical struct's exact field order, not a generic
+        // JSON map whose serializer could reorder the signed bytes.
+        #[derive(Serialize)]
+        struct HistoricalRelease<'a> {
+            schema_version: &'a str,
+            deployment: &'a str,
+            release_id: &'a str,
+            release_dir: &'a Path,
+            entrypoint: &'a str,
+            config_sha256: &'a str,
+            registry_manifest: &'a Path,
+            publisher_public_key_path: &'a Path,
+            approval: &'a PublisherSourceGraphApproval,
+            engine_compatibility: &'a str,
+            installed_at_epoch_secs: u64,
+        }
+        let f = fixture();
+        let release = test_release(&f.store, "v1");
+        let old = HistoricalRelease {
+            schema_version: &release.schema_version,
+            deployment: &release.deployment,
+            release_id: &release.release_id,
+            release_dir: &release.release_dir,
+            entrypoint: &release.entrypoint,
+            config_sha256: &release.config_sha256,
+            registry_manifest: &release.registry_manifest,
+            publisher_public_key_path: &release.publisher_public_key_path,
+            approval: &release.approval,
+            engine_compatibility: &release.engine_compatibility,
+            installed_at_epoch_secs: release.installed_at_epoch_secs,
+        };
+        assert_eq!(signing_message(&old).unwrap(), signing_message(&release).unwrap());
+        let historical = f.authority.seal(old).unwrap();
+        let bytes = serde_json::to_vec(&historical).unwrap();
+        let mut decoded: SignedRecord<ReleaseRecord> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.payload.source_policy, ReleaseSourcePolicy::Live);
+        f.authority.open(&decoded, "historical release").unwrap();
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+
+        decoded.payload.source_policy = ReleaseSourcePolicy::Capsule;
+        assert!(f.authority.open(&decoded, "forged capsule policy").is_err());
+        let signed_capsule = f.authority.seal(decoded.payload).unwrap();
+        f.authority.open(&signed_capsule, "capsule release").unwrap();
+        let mut value = serde_json::to_value(&signed_capsule).unwrap();
+        assert_eq!(value["payload"]["source_policy"], "capsule");
+        let capsule: SignedRecord<ReleaseRecord> =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(capsule, signed_capsule);
+        for invalid in [serde_json::Value::Null, serde_json::json!("unverified")] {
+            value["payload"]["source_policy"] = invalid;
+            assert!(serde_json::from_value::<SignedRecord<ReleaseRecord>>(value.clone()).is_err());
+        }
+        value["payload"].as_object_mut().unwrap().remove("source_policy");
+        let downgrade: SignedRecord<ReleaseRecord> = serde_json::from_value(value).unwrap();
+        assert!(f.authority.open(&downgrade, "removed capsule policy").is_err());
+    }
+
+    #[test]
+    fn installed_release_cannot_change_its_signed_source_policy_in_place() {
+        let f = fixture();
+        let lock = f.store.lock().unwrap();
+        let mut release = test_release(&f.store, "v1");
+        f.store.install_release(&lock, &f.authority, release.clone()).unwrap();
+        release.source_policy = ReleaseSourcePolicy::Capsule;
+        let error = f.store.install_release(&lock, &f.authority, release).unwrap_err();
+        assert!(error.to_string().contains("already exists with different content"));
+        assert_eq!(
+            f.store.release(&f.authority, "v1").unwrap().source_policy,
+            ReleaseSourcePolicy::Live,
+        );
     }
 
     #[cfg(unix)]

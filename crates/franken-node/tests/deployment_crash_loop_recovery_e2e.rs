@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use frankenengine_node::runtime::deployment::ReleaseRecord;
+use frankenengine_node::runtime::deployment::{ReleaseRecord, ReleaseSourcePolicy};
 use serde_json::Value;
 
 const PANIC_MARKER: &str = "__FRANKEN_NODE_TEST_SUPPORT_NATIVE_ENGINE_PANIC__";
@@ -338,6 +338,31 @@ impl Drill {
         );
         assert_eq!(installed["release"]["release_id"], version, "{installed}");
         assert_eq!(installed["created"], true);
+    }
+
+    fn install_capsule_published(&self, version: &str, dir: &Path, manifest: &Path) {
+        let installed = self.ok(
+            self.root.path(),
+            &[
+                "deploy",
+                "install",
+                "app",
+                "--release-dir",
+                dir.to_str().unwrap(),
+                "--entrypoint",
+                "app.js",
+                "--source-policy",
+                "capsule",
+                "--registry-artifact",
+                manifest.to_str().unwrap(),
+                "--publisher-public-key",
+                self.public_key.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(installed["release"]["release_id"], version, "{installed}");
+        assert_eq!(installed["release"]["source_policy"], "capsule", "{installed}");
+        assert_eq!(installed["created"], true, "{installed}");
     }
 
     fn activate(&self, version: &str) {
@@ -744,6 +769,251 @@ fn assert_workspace_run(run: &Value, admitted: &ReleaseRecord, expected: &str) {
         serde_json::to_value(admitted.approval.identity()).unwrap(),
     );
     assert!(!run.to_string().contains("UNAPPROVED_DEFAULT_BRANCH"));
+}
+
+fn retire_capsule_source_inputs(drill: &Drill, release: &Path, paths: &[&str]) {
+    let retained = drill.registry.path().join("retired-source");
+    fs::create_dir(&retained).unwrap();
+    for path in paths {
+        fs::rename(release.join(path), retained.join(path)).unwrap();
+        assert!(!release.join(path).exists());
+    }
+}
+
+#[test]
+fn capsule_deployment_installs_and_runs_retired_cjs_and_esm_workspace_sources() {
+    for esm in [false, true] {
+        let drill = Drill::new();
+        let (release, manifest) = drill.publish_workspace_release("1.0.0", esm);
+        drill.ok(&release, &["trust", "scan", ".", "--json"]);
+        retire_capsule_source_inputs(
+            &drill,
+            &release,
+            &["app.js", "package.json", "packages", "node_modules"],
+        );
+        // Historical/default admission still requires the exact live tree.
+        let refused = drill.cli(
+            drill.root.path(),
+            &[
+                "deploy",
+                "install",
+                "app",
+                "--release-dir",
+                release.to_str().unwrap(),
+                "--entrypoint",
+                "app.js",
+                "--registry-artifact",
+                manifest.to_str().unwrap(),
+                "--publisher-public-key",
+                drill.public_key.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(!refused.status.success());
+        assert!(!drill.state_path("releases/1.0.0.json").exists());
+
+        drill.install_capsule_published("1.0.0", &release, &manifest);
+        let admitted = drill.admitted_release("1.0.0");
+        assert_eq!(admitted.source_policy, ReleaseSourcePolicy::Capsule);
+        if esm {
+            drill.interrupt_activation("intent");
+            assert_eq!(drill.reconcile()["reconciled"], true);
+            assert_eq!(drill.status()["releases"][0]["healthy_runs"], 0);
+        } else {
+            drill.activate("1.0.0");
+        }
+        let expected = if esm {
+            "WORKSPACE_SELECTED_ESM\n"
+        } else {
+            "WORKSPACE_SELECTED_CJS\n"
+        };
+        let (code, healthy) = drill.run();
+        assert_eq!(code, Some(0), "{healthy}");
+        assert_eq!(healthy["phase"], "healthy", "{healthy}");
+        assert_eq!(healthy["observation_authentication"]["verified"], true, "{healthy}");
+        assert_workspace_run(&healthy["run"], &admitted, expected);
+
+        // A later source replacement must not replace the signed capsule.
+        fs::write(release.join("app.js"), "throw Error('LIVE_SOURCE_REPLACEMENT');\n").unwrap();
+        let (code, replayed) = drill.run();
+        assert_eq!(code, Some(0), "{replayed}");
+        assert_workspace_run(&replayed["run"], &admitted, expected);
+        assert!(!replayed.to_string().contains("LIVE_SOURCE_REPLACEMENT"));
+        assert!(!release.join("package.json").exists());
+        assert!(!release.join("packages").exists());
+        assert!(!release.join("node_modules").exists());
+    }
+}
+
+#[test]
+fn capsule_deployment_rolls_back_to_retired_known_good_source() {
+    let drill = Drill::new();
+    let (release, manifest) = drill.publish_workspace_release("1.0.0", false);
+    drill.ok(&release, &["trust", "scan", ".", "--json"]);
+    drill.install_capsule_published("1.0.0", &release, &manifest);
+    let admitted = drill.admitted_release("1.0.0");
+    drill.activate("1.0.0");
+    assert_eq!(drill.run().1["phase"], "healthy");
+    retire_capsule_source_inputs(
+        &drill,
+        &release,
+        &["app.js", "package.json", "packages", "node_modules"],
+    );
+
+    drill.install("2.0.0", &crashing_v2());
+    drill.policy("rollback", "automatic");
+    drill.activate("2.0.0");
+    let (code, recovered) = drill.crash_until_loop();
+    assert_eq!(code, Some(0), "{recovered}");
+    assert_eq!(recovered["phase"], "resumed_healthy", "{recovered}");
+    assert_eq!(recovered["recovery"]["selected_release_id"], "1.0.0");
+    assert_eq!(recovered["recovery"]["candidate_refusals"], serde_json::json!([]));
+    assert_workspace_run(
+        &recovered["resumed"]["run"],
+        &admitted,
+        "WORKSPACE_SELECTED_CJS\n",
+    );
+    assert_eq!(drill.status()["active"]["release_id"], "1.0.0");
+    assert!(!release.join("app.js").exists());
+    assert!(!release.join("package.json").exists());
+}
+
+#[test]
+fn capsule_deployment_retains_dependency_revocation_without_live_metadata() {
+    let drill = Drill::new();
+    let (release, manifest) = drill.publish_workspace_release("1.0.0", false);
+    drill.ok(&release, &["trust", "scan", ".", "--json"]);
+    retire_capsule_source_inputs(
+        &drill,
+        &release,
+        &["app.js", "package.json", "packages", "node_modules"],
+    );
+    drill.install_capsule_published("1.0.0", &release, &manifest);
+    drill.activate("1.0.0");
+    assert_eq!(drill.run().1["phase"], "healthy");
+    let revoked = drill.ok(&release, &["trust", "revoke", "npm:shared", "--json"]);
+    assert_eq!(revoked["revocation_status"]["status"], "revoked", "{revoked}");
+
+    let active = fs::read(drill.state_path("active.json")).unwrap();
+    let (code, blocked) = drill.run();
+    assert_ne!(code, Some(0), "{blocked}");
+    let reason = blocked["error"].as_str().unwrap();
+    assert!(
+        reason.contains("trust admission")
+            && reason.contains("npm:shared")
+            && reason.contains("revoked"),
+        "{blocked}"
+    );
+    assert!(blocked.get("run").is_none(), "{blocked}");
+    assert_eq!(fs::read(drill.state_path("active.json")).unwrap(), active);
+
+    // Historical healthy evidence cannot bypass a current dependency
+    // revocation when recovery considers the source-free candidate.
+    drill.install("2.0.0", &crashing_v2());
+    drill.policy("rollback", "automatic");
+    drill.activate("2.0.0");
+    let (code, recovered) = drill.crash_until_loop();
+    assert_ne!(code, Some(0), "{recovered}");
+    assert_eq!(recovered["phase"], "contained_no_known_good", "{recovered}");
+    let refusals = recovered["recovery"]["candidate_refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 1, "{recovered}");
+    let reason = refusals[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("npm:shared") && reason.contains("revoked"), "{recovered}");
+    assert!(recovered.get("resumed").is_none(), "{recovered}");
+    assert_eq!(drill.status()["active"]["release_id"], "2.0.0");
+}
+
+#[test]
+fn capsule_deployment_rejects_artifact_config_key_and_source_policy_tampering() {
+    let drill = Drill::new();
+    let (release, manifest) = drill.publish_workspace_release("1.0.0", false);
+    drill.ok(&release, &["trust", "scan", ".", "--json"]);
+    retire_capsule_source_inputs(
+        &drill,
+        &release,
+        &["app.js", "package.json", "packages", "node_modules"],
+    );
+    drill.install_capsule_published("1.0.0", &release, &manifest);
+    drill.activate("1.0.0");
+    let active = fs::read(drill.state_path("active.json")).unwrap();
+    let envelope: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let artifact = manifest.with_file_name(envelope["artifact_file_name"].as_str().unwrap());
+    let config = release.join("franken_node.toml");
+    let record = drill.state_path("releases/1.0.0.json");
+    for path in [artifact, config, drill.public_key.clone(), record.clone()] {
+        let original = fs::read(&path).unwrap();
+        let replacement = if path == record {
+            let mut value: Value = serde_json::from_slice(&original).unwrap();
+            value["payload"]["source_policy"] = serde_json::json!("live");
+            serde_json::to_vec(&value).unwrap()
+        } else {
+            let mut corrupted = original.clone();
+            corrupted[0] ^= 1;
+            corrupted
+        };
+        fs::write(&path, replacement).unwrap();
+        let (code, blocked) = drill.run();
+        assert_ne!(code, Some(0), "{}: {blocked}", path.display());
+        assert_eq!(blocked["ok"], false, "{blocked}");
+        assert!(blocked.get("run").is_none(), "{blocked}");
+        assert_eq!(fs::read(drill.state_path("active.json")).unwrap(), active);
+        fs::write(&path, original).unwrap();
+    }
+    let (code, healthy) = drill.run();
+    assert_eq!(code, Some(0), "{healthy}");
+    assert_eq!(guest_stdout(&healthy["run"]), "WORKSPACE_SELECTED_CJS\n");
+}
+
+#[test]
+fn capsule_deployment_preserves_resolved_entry_scope_after_source_symlink_retirement() {
+    let drill = Drill::new();
+    let release = drill.root.path().join("releases/1.0.0");
+    fs::create_dir_all(release.join("captured")).unwrap();
+    fs::write(release.join("package.json"), r#"{"name":"deployed-app","version":"1.0.0"}"#)
+        .unwrap();
+    fs::write(release.join("captured/app.cjs"), HEALTHY_V1).unwrap();
+    std::os::unix::fs::symlink("captured/app.cjs", release.join("app.js")).unwrap();
+    drill.init_project(&release);
+    let (_, manifest) = drill.publish_source_graph(
+        "1.0.0",
+        &release,
+        &["--allow-contained-symlinks"],
+    );
+    set_release_runtime(&release, "frozen_module_symlinks", toml::Value::Boolean(true));
+    retire_capsule_source_inputs(&drill, &release, &["app.js", "package.json", "captured"]);
+    drill.install_capsule_published("1.0.0", &release, &manifest);
+    drill.activate("1.0.0");
+    let (code, healthy) = drill.run();
+    assert_eq!(code, Some(0), "{healthy}");
+    assert_eq!(healthy["observation_authentication"]["verified"], true, "{healthy}");
+    assert_eq!(guest_stdout(&healthy["run"]), "RELEASE_ONE_HEALTHY\n");
+
+    // The live requested entry no longer points to the captured origin.
+    fs::create_dir(release.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere/other.cjs", release.join("app.js")).unwrap();
+    let state_dir = release.join("captured/.franken-node/safe-mode");
+    drill.ok(
+        drill.root.path(),
+        &[
+            "safe-mode",
+            "enter",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--reason",
+            "explicit-flag",
+            "--operator-id",
+            "ops-capsule",
+            "--trust-state-hash",
+            "operator:captured-origin",
+            "--json",
+        ],
+    );
+    let (code, blocked) = drill.run();
+    assert_ne!(code, Some(0), "{blocked}");
+    let reason = blocked["error"].as_str().unwrap();
+    assert!(reason.contains("safe mode") && reason.contains("captured"), "{blocked}");
+    assert!(blocked.get("run").is_none(), "{blocked}");
+    assert_eq!(drill.status()["releases"][0]["healthy_runs"], 1);
 }
 
 #[test]

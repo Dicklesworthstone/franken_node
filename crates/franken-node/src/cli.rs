@@ -709,9 +709,14 @@ pub struct DeployInstallArgs {
     #[arg(default_value = "")]
     pub name: String,
 
-    /// Release project directory: its own `franken_node.toml` and the approved source.
+    /// Release project directory containing its admitted config and operator state.
     #[arg(long)]
     pub release_dir: Option<PathBuf>,
+
+    /// `live` rechecks disk source; `capsule` uses authenticated artifact bytes
+    /// and permits source files and package metadata to be absent.
+    #[arg(long, default_value = "live", value_parser = ["live", "capsule"])]
+    pub source_policy: String,
 
     /// Release-relative entrypoint the publisher approved.
     #[arg(long)]
@@ -7576,6 +7581,30 @@ mod tests {
         assert_eq!(
             parse_error_kind(&[]),
             clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+    }
+
+
+    #[test]
+    fn deploy_install_source_policy_is_explicit_and_defaults_to_live() {
+        for (extra, expected) in [
+            (Vec::<&str>::new(), "live"),
+            (vec!["--source-policy", "live"], "live"),
+            (vec!["--source-policy", "capsule"], "capsule"),
+        ] {
+            let mut args = vec!["franken-node", "deploy", "install", "app"];
+            args.extend(extra);
+            let cli = <Cli as clap::Parser>::try_parse_from(args).unwrap();
+            match cli.command {
+                Command::Deploy(DeployCommand::Install(args)) => {
+                    assert_eq!(args.source_policy, expected);
+                }
+                other => panic!("expected deploy install, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse_error_kind(&["deploy", "install", "app", "--source-policy", "unsigned"]),
+            clap::error::ErrorKind::InvalidValue,
         );
     }
 

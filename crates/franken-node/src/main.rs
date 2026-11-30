@@ -7179,10 +7179,9 @@ fn deploy_publisher_key(
 }
 
 /// Everything a release must still satisfy before it is activated or run:
-/// its directory and config bytes, the identical publisher approval, the
-/// exact on-disk source graph that approval pins, the release's current
-/// authenticated trust admission (dependency cards and publisher/artifact
-/// revocations), and this build.
+/// its directory and config bytes, the identical publisher approval, its
+/// signed source policy, the release's current authenticated trust admission
+/// (dependency cards and publisher/artifact revocations), and this build.
 fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result<()> {
     #[cfg(not(unix))]
     {
@@ -7210,11 +7209,18 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
         // Refuse installation, activation, reconciliation, and known-good
         // rollback selection when the release directory (or any ancestor
         // workspace) is in active or malformed operator safe mode.
-        let _containment_permit = runtime::safe_mode::ContainmentGate::acquire_deploy_release(
-            &directory,
-            &directory.join(&release.entrypoint),
-            None,
-        )
+        let containment_permit = match release.source_policy {
+            runtime::deployment::ReleaseSourcePolicy::Live => {
+                runtime::safe_mode::ContainmentGate::acquire_deploy_release(
+                    &directory,
+                    &directory.join(&release.entrypoint),
+                    None,
+                )
+            }
+            runtime::deployment::ReleaseSourcePolicy::Capsule => {
+                runtime::safe_mode::ContainmentGate::acquire_project(&directory)
+            }
+        }
         .context("release fails operator safe-mode containment")?;
         // Hash and parse the same bounded buffer. Deployment policy comes
         // only from the admitted file and its profile block, never from the
@@ -7248,17 +7254,43 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
             .approval
             .enforce_attenuated_capability_envelope(&release_config.config)
             .context("release fails capability envelope attenuation")?;
-        let options = GraphOptions {
-            symlink_policy: if contained_symlinks {
-                SymlinkPolicy::Contained
-            } else {
-                SymlinkPolicy::Reject
-            },
-            additional_conditions: runtime.module_conditions.clone(),
-            ..GraphOptions::default()
+        let captured = match release.source_policy {
+            runtime::deployment::ReleaseSourcePolicy::Live => {
+                capture(
+                    &directory,
+                    &release.entrypoint,
+                    GraphOptions {
+                        symlink_policy: if contained_symlinks {
+                            SymlinkPolicy::Contained
+                        } else {
+                            SymlinkPolicy::Reject
+                        },
+                        additional_conditions: runtime.module_conditions.clone(),
+                        ..GraphOptions::default()
+                    },
+                )
+                .context("release source graph is unreadable")?
+            }
+            runtime::deployment::ReleaseSourcePolicy::Capsule => release
+                .approval
+                .revalidate_source_graph()
+                .context("release source capsule no longer verifies")?,
         };
-        let captured = capture(&directory, &release.entrypoint, options)
-            .context("release source graph is unreadable")?;
+        // Source origins are safe-mode scopes even after their files retire.
+        // Derive both origins only from the authenticated, replayed capsule;
+        // a replacement live symlink cannot select another containment scope.
+        let capsule_permit =
+            if release.source_policy == runtime::deployment::ReleaseSourcePolicy::Capsule {
+                Some(runtime::safe_mode::ContainmentGate::acquire_deploy_capsule(
+                    &directory,
+                    Path::new(&captured.report().entrypoint),
+                    Path::new(&captured.report().resolved_entrypoint.path),
+                    None,
+                )
+                .context("release capsule fails operator safe-mode containment")?)
+            } else {
+                None
+            };
         let protected_paths =
             run_operator_protected_paths(&release_config, &directory, &directory)?;
         let operator_requirements =
@@ -7277,6 +7309,8 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
         // as the release's own `run`, including aliases and transitive packages.
         // Healthy history cannot authorize a dependency revoked since that
         // run, or an untracked dependency under the release's strict policy.
+        // Capsule package identities are independently merged by the approval;
+        // absent live metadata cannot remove their current trust requirements.
         let dependencies = supply_chain::trust_card::CapturedDependencyTrust::capture(&directory)
             .context("release dependency graph is unreadable")?;
         let requirements = ops::engine_dispatcher::RunTrustRequirements::new(&[], &[], false)?
@@ -7295,12 +7329,22 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
             "release was admitted under {} but this build is {current}; re-admit it with `deploy install`",
             release.engine_compatibility
         );
+        containment_permit.recheck()?;
+        if let Some(permit) = capsule_permit {
+            permit.recheck()?;
+        }
         Ok(())
     }
 }
 
 fn handle_deploy_install(args: &cli::DeployInstallArgs) -> Result<serde_json::Value> {
+    use runtime::deployment::ReleaseSourcePolicy;
     use supply_chain::registry_artifact::PublisherSourceGraphApproval;
+    let source_policy = match args.source_policy.as_str() {
+        "live" => ReleaseSourcePolicy::Live,
+        "capsule" => ReleaseSourcePolicy::Capsule,
+        other => anyhow::bail!("--source-policy `{other}` must be `live` or `capsule`"),
+    };
     let release_dir = args
         .release_dir
         .as_deref()
@@ -7338,6 +7382,7 @@ fn handle_deploy_install(args: &cli::DeployInstallArgs) -> Result<serde_json::Va
         release_id,
         release_dir,
         entrypoint: entrypoint.to_string(),
+        source_policy,
         config_sha256,
         registry_manifest: manifest,
         publisher_public_key_path: key_path,
@@ -7431,6 +7476,7 @@ fn handle_deploy_status(args: &cli::DeployStatusArgs) -> Result<serde_json::Valu
             "release_id": release.release_id,
             "release_dir": release.release_dir,
             "entrypoint": release.entrypoint,
+            "source_policy": release.source_policy,
             "artifact": release.approval.identity(),
             "graph_input_hash": release.approval.graph_input_hash(),
             "engine_compatibility": release.engine_compatibility,
@@ -7613,7 +7659,13 @@ fn spawn_deploy_release_child(
     command
         .current_dir(&release.release_dir)
         .arg("run")
-        .arg(&release.entrypoint)
+        // A directory target admits the capsule's logical entrypoint without
+        // requiring an on-disk source file. The signed approval still binds
+        // the requested and resolved origins and every module's bytes.
+        .arg(match release.source_policy {
+            runtime::deployment::ReleaseSourcePolicy::Live => release.entrypoint.as_str(),
+            runtime::deployment::ReleaseSourcePolicy::Capsule => ".",
+        })
         .args([
             "--config",
             "franken_node.toml",
@@ -59056,6 +59108,7 @@ mod time_math_wraparound_tests {
                 release_id: id.to_string(),
                 release_dir: canonical_dir,
                 entrypoint: "app.js".to_string(),
+                source_policy: runtime::deployment::ReleaseSourcePolicy::Live,
                 config_sha256: format!("sha256:{}", "6".repeat(64)),
                 registry_manifest: PathBuf::from("/registry/artifact.manifest.json"),
                 publisher_public_key_path: PathBuf::from("/keys/publisher.pub"),

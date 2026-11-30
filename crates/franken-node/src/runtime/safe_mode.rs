@@ -568,7 +568,7 @@ impl std::fmt::Display for ContainmentDenial {
 impl std::error::Error for ContainmentDenial {}
 
 /// Typestate-sealed proof that operator safe-mode containment was checked for
-/// a canonical project, entrypoint, and optional supervisor anchor.
+/// a canonical project, retained entrypoint origins, and optional supervisor anchor.
 ///
 /// Deliberately implements neither `Clone`, `Default`, nor `Deserialize`: a
 /// permit can only be minted by [`ContainmentGate`] after verifying persisted
@@ -579,6 +579,7 @@ pub struct GuestExecutionPermit {
     scope_kind: ContainmentScopeKind,
     project_scope: AdmittedSafeModeProject,
     entrypoint: Option<std::path::PathBuf>,
+    resolved_entrypoint: Option<std::path::PathBuf>,
     operator_scope: Option<AdmittedSafeModeScope>,
     _sealed: (),
 }
@@ -610,7 +611,7 @@ impl GuestExecutionPermit {
                 target_path: self.project_scope.root().display().to_string(),
                 reason: format!("{err:#}"),
             })?;
-        if let Some(entrypoint) = &self.entrypoint {
+        for entrypoint in self.entrypoint.iter().chain(self.resolved_entrypoint.iter()) {
             enforce_admitted_run_safe_mode(entrypoint).map_err(|err| ContainmentDenial {
                 scope_kind,
                 target_path: entrypoint.display().to_string(),
@@ -645,6 +646,7 @@ impl ContainmentGate {
             scope_kind: ContainmentScopeKind::Project,
             project_scope,
             entrypoint: None,
+            resolved_entrypoint: None,
             operator_scope: None,
             _sealed: (),
         })
@@ -684,9 +686,74 @@ impl ContainmentGate {
             scope_kind: ContainmentScopeKind::Entrypoint,
             project_scope,
             entrypoint: Some(canonical_entry),
+            resolved_entrypoint: None,
             operator_scope: None,
             _sealed: (),
         })
+    }
+
+    /// Retain containment for a source capsule's authenticated requested and
+    /// resolved origins. The caller must replay and authenticate the capsule
+    /// before supplying these relative paths. Source leaves need not exist;
+    /// persisted controller state is checked using both original ancestries.
+    pub fn acquire_deploy_capsule(
+        release_dir: &std::path::Path,
+        requested_origin: &std::path::Path,
+        resolved_origin: &std::path::Path,
+        operator_anchor: Option<&std::path::Path>,
+    ) -> Result<GuestExecutionPermit, ContainmentDenial> {
+        let scope_kind = ContainmentScopeKind::DeployRelease;
+        let deny = |path: &std::path::Path, reason: String| ContainmentDenial {
+            scope_kind,
+            target_path: path.display().to_string(),
+            reason,
+        };
+        let project_scope = AdmittedSafeModeProject::capture(release_dir)
+            .map_err(|err| deny(release_dir, format!("{err:#}")))?;
+        if project_scope.root() != release_dir {
+            return Err(deny(
+                release_dir,
+                "capsule release root must retain its canonical spelling".to_string(),
+            ));
+        }
+        let logical_origin = |relative: &std::path::Path| {
+            let valid = relative.to_str().is_some_and(|text| {
+                !text.is_empty()
+                    && text.len() <= 4096
+                    && !text.contains('\\')
+                    && !text.contains('\0')
+                    && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                    && relative.components().count() <= 128
+                    && relative.components().all(|part| {
+                        matches!(part, std::path::Component::Normal(_))
+                    })
+            });
+            if !valid {
+                return Err(deny(
+                    relative,
+                    "capsule source origin must be a bounded normalized relative path".to_string(),
+                ));
+            }
+            Ok(project_scope.root().join(relative))
+        };
+        let entrypoint = logical_origin(requested_origin)?;
+        let resolved_entrypoint = logical_origin(resolved_origin)?;
+        let operator_scope = operator_anchor
+            .map(|anchor| {
+                AdmittedSafeModeScope::capture(anchor)
+                    .map_err(|err| deny(anchor, format!("{err:#}")))
+            })
+            .transpose()?;
+        let permit = GuestExecutionPermit {
+            scope_kind,
+            project_scope,
+            entrypoint: Some(entrypoint),
+            resolved_entrypoint: Some(resolved_entrypoint),
+            operator_scope,
+            _sealed: (),
+        };
+        permit.recheck()?;
+        Ok(permit)
     }
 
     pub fn acquire_deploy_release(
@@ -2564,6 +2631,209 @@ fn push_bounded<T>(items: &mut Vec<T>, item: T, cap: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn block_deploy_capsule_scope(scope: &std::path::Path) -> std::path::PathBuf {
+        let state = scope.join(".franken-node/safe-mode/state.json");
+        update_persisted_safe_mode(&state, true, |controller| {
+            controller.enter_safe_mode(
+                SafeModeEntryReason::ExplicitFlag,
+                "2026-10-10T00:00:00Z",
+                "operator:capsule-containment-test",
+                Vec::new(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        state
+    }
+
+    #[test]
+    fn deploy_capsule_permit_retains_missing_source_and_both_origin_scopes() {
+        for blocked in ["ancestor", "project", "requested", "resolved"] {
+            let directory = tempfile::tempdir().unwrap();
+            let ancestor = directory.path().canonicalize().unwrap();
+            let project = ancestor.join("release");
+            std::fs::create_dir(&project).unwrap();
+            let requested = std::path::Path::new("selected/app.cjs");
+            let resolved = std::path::Path::new("captured/app.cjs");
+            let permit = ContainmentGate::acquire_deploy_capsule(
+                &project,
+                requested,
+                resolved,
+                None,
+            )
+            .unwrap();
+            assert_eq!(permit.scope_kind(), ContainmentScopeKind::DeployRelease);
+            assert_eq!(permit.project_root(), project.as_path());
+            assert_eq!(permit.entrypoint(), Some(project.join(requested).as_path()));
+            assert!(!project.join(requested).exists());
+            assert!(!project.join(resolved).exists());
+            permit.recheck().unwrap();
+            let scope = match blocked {
+                "ancestor" => ancestor,
+                "project" => project.clone(),
+                "requested" => project.join("selected"),
+                "resolved" => project.join("captured"),
+                _ => unreachable!(),
+            };
+            let state = block_deploy_capsule_scope(&scope);
+            let denial = permit.recheck().unwrap_err();
+            assert_eq!(denial.scope_kind, ContainmentScopeKind::DeployRelease);
+            assert!(denial.reason.contains("active safe mode"), "{denial}");
+            assert!(denial.reason.contains(state.to_str().unwrap()), "{denial}");
+            assert!(
+                ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None)
+                    .is_err(),
+                "{blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn deploy_capsule_permit_retains_operator_scope_after_anchor_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let project = root.join("release");
+        let operator = root.join("operator");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir_all(operator.join("deployments/app")).unwrap();
+        let anchor = operator.join("deployments/app/deployment.lock");
+        std::fs::write(&anchor, "").unwrap();
+        let requested = std::path::Path::new("retired/app.cjs");
+        let resolved = std::path::Path::new("original/app.cjs");
+        let permit = ContainmentGate::acquire_deploy_capsule(
+            &project,
+            requested,
+            resolved,
+            Some(&anchor),
+        )
+        .unwrap();
+        std::fs::rename(&anchor, operator.join("retained.lock")).unwrap();
+        permit.recheck().unwrap();
+        let state = block_deploy_capsule_scope(&operator);
+        // The release ancestry is clear; the retained supervisor scope must
+        // still enforce the action after its original anchor is retired.
+        ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None)
+            .unwrap()
+            .recheck()
+            .unwrap();
+        let denial = permit.recheck().unwrap_err();
+        assert!(denial.reason.contains(state.to_str().unwrap()), "{denial}");
+        assert!(!project.join(requested).exists());
+        assert!(!project.join(resolved).exists());
+    }
+
+    #[test]
+    fn deploy_capsule_permit_refuses_malformed_controller_at_either_origin() {
+        for parent in ["selected", "captured"] {
+            let directory = tempfile::tempdir().unwrap();
+            let project = directory.path().canonicalize().unwrap();
+            let requested = std::path::Path::new("selected/app.cjs");
+            let resolved = std::path::Path::new("captured/app.cjs");
+            let permit = ContainmentGate::acquire_deploy_capsule(
+                &project,
+                requested,
+                resolved,
+                None,
+            )
+            .unwrap();
+            let state = project.join(parent).join(".franken-node/safe-mode/state.json");
+            std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::fs::write(&state, "{\"truncated\":").unwrap();
+            let denial = permit.recheck().unwrap_err();
+            assert!(denial.reason.contains("invalid safe-mode"), "{denial}");
+            assert!(denial.reason.contains(state.to_str().unwrap()), "{denial}");
+            assert!(
+                ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deploy_capsule_permit_keeps_resolved_scope_when_live_alias_points_elsewhere() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
+        std::fs::create_dir(project.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", project.join("selected")).unwrap();
+        let requested = std::path::Path::new("selected/app.cjs");
+        let resolved = std::path::Path::new("captured/app.cjs");
+        let permit = ContainmentGate::acquire_deploy_capsule(
+            &project,
+            requested,
+            resolved,
+            None,
+        )
+        .unwrap();
+        let state = block_deploy_capsule_scope(&project.join("captured"));
+        let denial = permit.recheck().unwrap_err();
+        assert!(denial.reason.contains(state.to_str().unwrap()), "{denial}");
+        assert!(
+            ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None)
+                .is_err()
+        );
+        assert!(!project.join(requested).exists());
+        assert!(!project.join(resolved).exists());
+    }
+
+    #[test]
+    fn deploy_capsule_permit_rejects_unbounded_or_non_normal_origins_and_bad_anchors() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
+        let valid = std::path::Path::new("missing/app.cjs");
+        for invalid in [
+            String::new(),
+            ".".into(),
+            "./app.cjs".into(),
+            "../app.cjs".into(),
+            "nested/../app.cjs".into(),
+            "nested/./app.cjs".into(),
+            "nested//app.cjs".into(),
+            "nested/".into(),
+            "/outside/app.cjs".into(),
+            "nested\\app.cjs".into(),
+            "app\0.cjs".into(),
+            "x".repeat(4097),
+            format!("{}app.cjs", "nested/".repeat(129)),
+        ] {
+            let invalid = std::path::Path::new(&invalid);
+            for (requested, resolved) in [(invalid, valid), (valid, invalid)] {
+                assert!(
+                    ContainmentGate::acquire_deploy_capsule(
+                        &project,
+                        requested,
+                        resolved,
+                        None,
+                    )
+                    .is_err(),
+                    "requested={requested:?} resolved={resolved:?}"
+                );
+            }
+        }
+        assert!(
+            ContainmentGate::acquire_deploy_capsule(
+                &project.join("missing-project"),
+                valid,
+                valid,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            ContainmentGate::acquire_deploy_capsule(
+                &project,
+                valid,
+                valid,
+                Some(&project.join("missing.lock")),
+            )
+            .is_err()
+        );
+        assert!(
+            ContainmentGate::acquire_deploy_capsule(&project, valid, valid, Some(&project))
+                .is_err()
+        );
+    }
 
     #[test]
     fn retained_operator_scope_controls_external_release_after_anchor_rename() {

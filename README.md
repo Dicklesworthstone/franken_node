@@ -1583,7 +1583,7 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 
 | Command | Purpose |
 |---|---|
-| `franken-node deploy install <name>` | Admit an immutable release project through its publisher-signed source-graph approval. Required: `--release-dir`, `--entrypoint`, `--registry-artifact`, `--publisher-public-key` (outside the release). Optional `--release-id` (default: artifact version). |
+| `franken-node deploy install <name>` | Admit an immutable release project through its publisher-signed source-graph approval. Required: `--release-dir`, `--entrypoint`, `--registry-artifact`, `--publisher-public-key` (outside the release). Optional `--release-id` (default: artifact version) and `--source-policy live\|capsule` (default: `live`). Capsule releases execute authenticated captured sources without retaining their source files. |
 | `franken-node deploy activate <name>` | Re-verify an admitted release and append a signed, hash-chained activation (the pointer). Required: `--release`, `--operator-id`. |
 | `franken-node deploy policy <name>` | Set the signed crash-loop policy: `--on-crash-loop contain\|rollback`, `--restart operator\|automatic` (default `operator`), `--operator-id`. |
 | `franken-node deploy run <name>` | Verify and run the active release natively; record readiness on a healthy run; on a validated crash loop apply the policy (signed recovery record, pointer switch to the newest verified known-good release, optional single restart). Optional `--retire-on-activation` interrupts this run when its admitted activation or retained transition history changes; it does not start the replacement. Program args after `--`. |
@@ -5769,12 +5769,20 @@ record and readiness remain intact.
 
 - `deploy install <name> --release-dir <dir> --entrypoint <file>
   --registry-artifact <manifest> --publisher-public-key <key>` admits one
-  immutable release. A release is its own project directory (its own
-  `franken_node.toml`) holding the source a publisher signed with `registry
-  publish` (a `verify source-graph --write-source-capsule` capsule). Admission
-  verifies the publisher approval and re-captures the on-disk source graph,
-  which must equal the approved pin. `--release-id` defaults to the artifact
-  version. Capture the capsule with the same contained-symlink policy and
+  immutable release. A release retains its own project directory and
+  `franken_node.toml`, plus the source capsule and manifest signed by `registry
+  publish`. The default `--source-policy live` re-captures the on-disk source
+  graph and requires it to equal the approved pin before each deployment
+  transition. Select `--source-policy capsule` to install, activate, run and
+  recover from the authenticated capsule even when its original source files
+  are absent or have changed. This choice is signed into the release record;
+  changing it requires a new admission. Existing records retain `live` policy.
+  The release directory, pinned configuration, manifest, capsule, publisher key
+  and required current trust state must still be retained. Capsule releases
+  preserve safe-mode checks for both the requested entrypoint and its captured
+  resolved origin, including contained workspace links, and still enforce
+  current publisher and dependency revocations. `--release-id` defaults to the
+  artifact version. Capture the capsule with the same contained-symlink policy and
   additional export conditions as the release's effective configuration:
   `runtime.frozen_module_symlinks` and `runtime.module_conditions`, including
   settings in its selected profile. This supports contained npm workspace links
@@ -5791,8 +5799,8 @@ record and readiness remain intact.
   operator|automatic --operator-id <op>` sets the signed policy. Without one
   the deployment is `contain` / `operator`.
 - `deploy run <name> [--json] [-- args]` verifies the active release (its
-  directory, config bytes, the identical publisher approval, the exact
-  approved source graph, its current trust admission, and this build) and
+  directory, config bytes, the identical publisher approval, the source graph
+  selected by its signed source policy, its current trust admission, and this build) and
   runs it through the complete
   native `run` path with `--frozen-modules` and the publisher approval. The
   child hashes and parses the same bounded configuration buffer against the
