@@ -37599,6 +37599,15 @@ fn run_fleet_serve(args: &cli::FleetServeArgs) -> Result<()> {
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
     let state_dir = resolve_fleet_state_dir(Path::new("."), &resolved)?;
     let mut service = FleetControlPlaneService::open(state_dir.clone(), &token)
+        .and_then(|service| {
+            service.with_epoch_barrier_timeout_ms(
+                resolved
+                    .config
+                    .fleet
+                    .barrier_timeout_ms
+                    .unwrap_or(config::timeouts::FLEET_BARRIER_TIMEOUT_MS),
+            )
+        })
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
     if let Some(signer) = coordinator_signer {
         service = service

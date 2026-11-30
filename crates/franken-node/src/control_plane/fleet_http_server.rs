@@ -45,7 +45,9 @@ use super::fleet_transport::{
     SeqlockControlPage, validate_action_record, validate_node_id, validate_node_status,
     validate_zone_id,
 };
-use super::fleet_transport_durable::{DurableFleetTransport, FleetCertifiedMaintenanceAuthority};
+use super::fleet_transport_durable::{
+    DurableFleetTransport, FleetCertifiedMaintenanceAuthority, FleetEpochBarrierExecution,
+};
 use super::fleet_transport_http::FLEET_HTTP_GUARDED_RESUME_PATH;
 use super::fleet_transport_http::{
     FLEET_HTTP_ACTIONS_PATH, FLEET_HTTP_API_SCHEMA, FLEET_HTTP_EPOCH_BARRIER_PATH,
@@ -461,6 +463,7 @@ pub struct FleetControlPlaneService {
     /// operations but must still join any operation that already started.
     store_closing: Arc<Mutex<bool>>,
     store_request_timeout: Duration,
+    epoch_barrier_timeout_ms: u64,
     /// Join handle for the store thread so dropping the service synchronously
     /// drains and closes `DurableFleetTransport` (releasing `fleet-state.db`
     /// locks before any successor coordinator incarnation opens `state_dir`).
@@ -868,6 +871,7 @@ impl FleetControlPlaneService {
             store: Mutex::new(Some(jobs)),
             store_closing,
             store_request_timeout: request_timeout,
+            epoch_barrier_timeout_ms: crate::config::timeouts::FLEET_BARRIER_TIMEOUT_MS,
             store_thread: Mutex::new(Some(store_thread)),
             state_dir,
             token: token.to_string(),
@@ -877,6 +881,18 @@ impl FleetControlPlaneService {
             seqlock_page,
             clock: Utc::now,
         })
+    }
+
+    /// Apply the operator's bound to new epoch admissions. Queueing, retries,
+    /// projection and signature verification consume this same monotonic budget.
+    /// HTTP cancellation and a shorter request deadline can only reduce it.
+    pub fn with_epoch_barrier_timeout_ms(
+        mut self,
+        timeout_ms: u64,
+    ) -> Result<Self, FleetTransportError> {
+        FleetEpochBarrierExecution::new(timeout_ms, Utc::now, || Ok(()))?;
+        self.epoch_barrier_timeout_ms = timeout_ms;
+        Ok(self)
     }
 
     /// Require a distinct enrolled credential for every node acknowledgement.
@@ -1293,17 +1309,20 @@ impl FleetControlPlaneService {
                             )
                         })?;
                         let roots = enrollment.supervisor_roots()?;
-                        transport.resume_native_sessions_with_certified_maintenance_guard_projected(
-                            &resume,
-                            &FleetCertifiedMaintenanceAuthority {
-                                epoch_signing_key: &epoch_signing_key,
-                                coordinator_signer: signer,
-                                enrolled_supervisors: &roots,
-                            },
-                            MAX_GUARDED_POLICY_STALE_AFTER,
-                            clock,
-                            |nodes| enrolled_node_view(nodes, &enrollment, authenticated, clock()),
-                        )?
+                        transport
+                            .resume_native_sessions_with_certified_maintenance_guard_projected(
+                                &resume,
+                                &FleetCertifiedMaintenanceAuthority {
+                                    epoch_signing_key: &epoch_signing_key,
+                                    coordinator_signer: signer,
+                                    enrolled_supervisors: &roots,
+                                },
+                                MAX_GUARDED_POLICY_STALE_AFTER,
+                                clock,
+                                |nodes| {
+                                    enrolled_node_view(nodes, &enrollment, authenticated, clock())
+                                },
+                            )?
                     } else {
                         transport.resume_native_sessions_with_maintenance_guard_projected(
                             &resume,
@@ -1365,25 +1384,52 @@ impl FleetControlPlaneService {
                 let epoch_commit_signer = self.epoch_commit_signer.clone();
                 let seqlock_page = Arc::clone(&self.seqlock_page);
                 let seqlock_path = self.state_dir.join("seqlock.page");
+                let request_budget = budget.clone();
+                let execution = match FleetEpochBarrierExecution::new(
+                    self.epoch_barrier_timeout_ms,
+                    clock,
+                    move || {
+                        if request_budget.permits_start() {
+                            Ok(())
+                        } else {
+                            Err(FleetTransportError::stale_state(
+                                "fleet epoch request expired or was cancelled before commit; no new epoch was admitted",
+                            ))
+                        }
+                    },
+                ) {
+                    Ok(execution) => execution.with_deadline(budget.deadline),
+                    Err(error) => return invalid_record(&error).into(),
+                };
+                let budget = StoreRequestBudget {
+                    deadline: budget.deadline.min(execution.deadline()),
+                    ..budget
+                };
+                let deadline = budget.deadline;
                 self.with_transport(&budget, move |transport, authenticated| {
-                    let (evidence, certificate, max_qv, already_committed) =
-                        transport.certify_epoch_quiescence_projected(
-                            &epoch_signing_key,
-                            epoch_commit_signer.as_deref(),
-                            &roots,
-                            super::fleet_transport::FleetEpochBarrierParams {
-                                operation_id: barrier_req.operation_id.as_deref(),
-                                operation_request_sha256: None,
-                                expected_action_log: barrier_req.expected_action_log.as_ref(),
-                                initiator: &barrier_req.initiator,
-                                reason: &barrier_req.reason,
-                                now: clock(),
-                                stale_after: barrier_req.stale_after,
-                                trace_id: &barrier_req.trace_id,
-                            },
-                            clock,
-                            |nodes| enrolled_node_view(nodes, &enrollment, authenticated, clock()),
-                        )?;
+                    // Bound SQLite lock/retry waits as well as the final epoch
+                    // admission. Reset only after the operation has returned;
+                    // the worker owns all in-flight work even if HTTP timed out.
+                    transport.set_operation_deadline(Some(deadline))?;
+                    let result = transport.certify_epoch_quiescence_projected(
+                        &epoch_signing_key,
+                        epoch_commit_signer.as_deref(),
+                        &roots,
+                        super::fleet_transport::FleetEpochBarrierParams {
+                            operation_id: barrier_req.operation_id.as_deref(),
+                            operation_request_sha256: None,
+                            expected_action_log: barrier_req.expected_action_log.as_ref(),
+                            initiator: &barrier_req.initiator,
+                            reason: &barrier_req.reason,
+                            now: clock(),
+                            stale_after: barrier_req.stale_after,
+                            trace_id: &barrier_req.trace_id,
+                        },
+                        execution,
+                        |nodes| enrolled_node_view(nodes, &enrollment, authenticated, clock()),
+                    );
+                    transport.set_operation_deadline(None)?;
+                    let (evidence, certificate, max_qv, already_committed) = result?;
                     let commit_proof = epoch_commit_signer
                         .as_ref()
                         .map(|signer| {
@@ -2443,6 +2489,132 @@ mod tests {
             })
             .unwrap(),
         ))
+    }
+
+    #[test]
+    fn configured_epoch_deadline_includes_queue_wait_and_allows_a_fresh_retry() {
+        let root = ed25519_dalek::SigningKey::from_bytes(&[93; 32]);
+        let (_dir, service) = service_with_held_population(&root, None);
+        let service = service.with_epoch_barrier_timeout_ms(20).unwrap();
+        let (active, release) = stall_store(&service);
+        let response = epoch_barrier_response(&service, "short-epoch-budget");
+        release.send(()).unwrap();
+        active.wait().unwrap();
+        assert_eq!(response.status, 504);
+        assert_eq!(response_code(&response), "FLEET_HTTP_STORE_NOT_STARTED");
+        let key = Arc::clone(&service.epoch_signing_key);
+        assert_eq!(
+            service
+                .with_store(move |store, _| store.current_fleet_epoch(&key))
+                .unwrap(),
+            0,
+            "a queued request cannot renew its configured barrier deadline"
+        );
+        let service = service.with_epoch_barrier_timeout_ms(30_000).unwrap();
+        let response = epoch_barrier_response(&service, "fresh-epoch-budget");
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let result: FleetHttpEpochBarrierResponse = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(result.certificate.committed_epoch, 1);
+        assert!(service.with_epoch_barrier_timeout_ms(0).is_err());
+    }
+
+    #[test]
+    fn request_cancellation_before_epoch_commit_rolls_back_the_running_transaction() {
+        use std::cell::{Cell, RefCell};
+
+        thread_local! {
+            static CANCEL_CONTEXT: RefCell<Option<asupersync::Cx>> = const { RefCell::new(None) };
+            static CLOCK_READS: Cell<u32> = const { Cell::new(0) };
+        }
+        fn cancel_at_commit_clock() -> DateTime<Utc> {
+            let call = CLOCK_READS.with(|reads| {
+                let call = reads.get() + 1;
+                reads.set(call);
+                call
+            });
+            // Request capture, enrolled projection and certification use the
+            // first three reads. The final read checks a prepared transaction.
+            if call == 4 {
+                CANCEL_CONTEXT.with(|context| {
+                    context
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .set_cancel_requested(true);
+                });
+            }
+            fixed_clock()
+        }
+
+        let root = ed25519_dalek::SigningKey::from_bytes(&[94; 32]);
+        let (_dir, mut service) = service_with_held_population(&root, None);
+        service.clock = cancel_at_commit_clock;
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let response = runtime.block_on(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let request_cx = cx.clone();
+            service
+                .with_store(move |_, _| {
+                    CANCEL_CONTEXT.with(|context| *context.borrow_mut() = Some(request_cx));
+                    CLOCK_READS.with(|reads| reads.set(0));
+                    Ok(())
+                })
+                .unwrap();
+            let body = serde_json::to_vec(&FleetHttpEpochBarrierRequest {
+                operation_id: None,
+                expected_action_log: None,
+                initiator: "operator".into(),
+                reason: "cancel at the durable boundary".into(),
+                trace_id: "cancel-prepared-epoch".into(),
+                stale_after: Duration::from_secs(30),
+            })
+            .unwrap();
+            wait_response(service.dispatch_request(
+                request(
+                    "POST",
+                    FLEET_HTTP_EPOCH_BARRIER_PATH,
+                    Some(&bearer()),
+                    &body,
+                ),
+                StoreRequestBudget {
+                    deadline: Instant::now() + FLEET_STORE_REQUEST_TIMEOUT,
+                    request_context: Some((cx, None)),
+                },
+            ))
+        });
+        assert_eq!(
+            response.status,
+            409,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(String::from_utf8_lossy(&response.body).contains("cancelled before commit"));
+        let key = Arc::clone(&service.epoch_signing_key);
+        let (epoch, clock_reads) = service
+            .with_store(move |store, _| {
+                Ok((
+                    store.current_fleet_epoch(&key)?,
+                    CLOCK_READS.with(Cell::get),
+                ))
+            })
+            .unwrap();
+        assert_eq!(epoch, 0);
+        assert_eq!(
+            clock_reads, 4,
+            "exercise cancellation after certificate preparation"
+        );
+        service.clock = fixed_clock;
+        assert_eq!(
+            epoch_barrier_response(&service, "retry-after-cancel").status,
+            200
+        );
     }
 
     fn service_with_committed_epoch(

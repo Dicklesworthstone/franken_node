@@ -75,6 +75,68 @@ pub struct FleetCertifiedMaintenanceAuthority<'a> {
     pub enrolled_supervisors: &'a BTreeMap<(String, String), ed25519_dalek::VerifyingKey>,
 }
 
+/// Execution authority for one epoch admission, created before queueing work.
+/// The observation clock authenticates historical facts; the monotonic deadline
+/// and caller checkpoint independently govern whether a new commit may begin.
+/// Retries share this budget and cannot refresh it from a later observation.
+pub struct FleetEpochBarrierExecution<Clock, Checkpoint> {
+    clock: Clock,
+    checkpoint: Checkpoint,
+    deadline: Instant,
+    timeout_ms: u64,
+}
+
+impl<Clock, Checkpoint> FleetEpochBarrierExecution<Clock, Checkpoint>
+where
+    Clock: Fn() -> DateTime<Utc>,
+    Checkpoint: Fn() -> Result<(), FleetTransportError>,
+{
+    pub fn new(
+        timeout_ms: u64,
+        clock: Clock,
+        checkpoint: Checkpoint,
+    ) -> Result<Self, FleetTransportError> {
+        if timeout_ms == 0 {
+            return Err(FleetTransportError::serialization(
+                "fleet epoch barrier timeout must be positive",
+            ));
+        }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or_else(|| {
+                FleetTransportError::serialization("fleet epoch barrier deadline overflow")
+            })?;
+        Ok(Self {
+            clock,
+            checkpoint,
+            deadline,
+            timeout_ms,
+        })
+    }
+
+    #[must_use]
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// An enclosing request may shorten, never renew, the epoch budget.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = self.deadline.min(deadline);
+        self
+    }
+
+    fn check(&self) -> Result<(), FleetTransportError> {
+        (self.checkpoint)()?;
+        if Instant::now() >= self.deadline {
+            return Err(FleetTransportError::stale_state(
+                "fleet epoch barrier deadline elapsed before commit; no new epoch was admitted",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Coordinator-authenticated recovery state. The canonical epoch event MAC
 /// binds the entire evidence/certificate pair, including every held population.
 /// The operator-owned HMAC key does not make this an independent public proof.
@@ -1550,13 +1612,19 @@ impl DurableFleetTransport {
     /// An existing operation returns its original historical commit before
     /// projecting current nodes. Recovery never renews supervisor observations
     /// or proves that the presently admitted population remains quiescent.
+    /// Check the caller's cancellation and monotonic budget after projection
+    /// and immediately before COMMIT. A refusal rolls back the prepared epoch;
+    /// cancellation racing an already-started COMMIT remains outcome-unknown.
     pub fn certify_epoch_quiescence_projected(
         &mut self,
         key: &EpochSigningKey,
         signer: Option<&FleetEpochCommitSigner>,
         roots: &BTreeMap<(String, String), ed25519_dalek::VerifyingKey>,
         params: FleetEpochBarrierParams<'_>,
-        now: impl Fn() -> DateTime<Utc>,
+        execution: FleetEpochBarrierExecution<
+            impl Fn() -> DateTime<Utc>,
+            impl Fn() -> Result<(), FleetTransportError>,
+        >,
         project_nodes: impl Fn(&mut Vec<NodeStatus>) -> Result<(), FleetTransportError>,
     ) -> Result<
         (
@@ -1613,8 +1681,10 @@ impl DurableFleetTransport {
             operation_request_sha256: request_sha256.as_deref(),
             ..params
         };
+        execution.check()?;
         self.ensure_initialized()?;
         self.with_connection(|connection| {
+            execution.check()?;
             let mut tx = connection
                 .transaction()
                 .map_err(|error| FleetTransportError::io(error.to_string()))?;
@@ -1671,20 +1741,30 @@ impl DurableFleetTransport {
                 ));
             }
             project_nodes(&mut state.nodes)?;
+            execution.check()?;
             let quarantine_version = state
                 .nodes
                 .iter()
                 .map(|node| node.quarantine_version)
                 .max()
                 .unwrap_or(0);
-            let mut coordinator =
-                ProductEpochCoordinator::new(epoch, 2, BarrierConfig::default(), key.clone());
+            let mut coordinator = ProductEpochCoordinator::new(
+                epoch,
+                2,
+                BarrierConfig::new(
+                    execution.timeout_ms,
+                    execution
+                        .timeout_ms
+                        .min(crate::config::timeouts::EPOCH_TRANSITION_DRAIN_TIMEOUT_MS),
+                ),
+                key.clone(),
+            );
             let (evidence, certificate) = certify_fleet_epoch_quiescence(
                 &mut coordinator,
                 &state,
                 roots,
                 FleetEpochBarrierParams {
-                    now: now(),
+                    now: (execution.clock)(),
                     stale_after: params.stale_after.min(MAX_GUARDED_POLICY_STALE_AFTER),
                     ..params
                 },
@@ -1741,8 +1821,9 @@ impl DurableFleetTransport {
             validate_fleet_observation_commit_time(
                 certificate.certified_at,
                 observations_expire_at,
-                now(),
+                (execution.clock)(),
             )?;
+            execution.check()?;
             tx.commit()
                 .map_err(|error| FleetTransportError::io(error.to_string()))?;
             Ok((evidence, certificate, quarantine_version, false))

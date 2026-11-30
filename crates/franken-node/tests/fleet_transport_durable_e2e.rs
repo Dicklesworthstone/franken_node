@@ -27,7 +27,7 @@ use frankenengine_node::control_plane::fleet_transport::{
     fleet_native_session_holds, validate_guarded_fleet_policy_publication, validate_node_status,
 };
 use frankenengine_node::control_plane::fleet_transport_durable::{
-    DurableFleetTransport, count_active_quarantine_actions,
+    DurableFleetTransport, FleetEpochBarrierExecution, count_active_quarantine_actions,
 };
 use fsqlite::compat::TransactionExt;
 use fsqlite::{Connection, SqliteValue};
@@ -724,11 +724,16 @@ fn epoch_barrier_rolls_back_when_signed_observations_expire_before_commit() {
             None,
             &roots,
             params,
-            || {
-                let call = clock_calls.get();
-                clock_calls.set(call + 1);
-                if call == 0 { now } else { commit_at }
-            },
+            FleetEpochBarrierExecution::new(
+                30_000,
+                || {
+                    let call = clock_calls.get();
+                    clock_calls.set(call + 1);
+                    if call == 0 { now } else { commit_at }
+                },
+                || Ok(()),
+            )
+            .unwrap(),
             |_| Ok(()),
         );
         let error =
@@ -754,15 +759,20 @@ fn epoch_barrier_rolls_back_when_signed_observations_expire_before_commit() {
             None,
             &roots,
             params,
-            || {
-                let call = clock_calls.get();
-                clock_calls.set(call + 1);
-                if call == 0 {
-                    now
-                } else {
-                    expires_at - chrono::TimeDelta::nanoseconds(1)
-                }
-            },
+            FleetEpochBarrierExecution::new(
+                30_000,
+                || {
+                    let call = clock_calls.get();
+                    clock_calls.set(call + 1);
+                    if call == 0 {
+                        now
+                    } else {
+                        expires_at - chrono::TimeDelta::nanoseconds(1)
+                    }
+                },
+                || Ok(()),
+            )
+            .unwrap(),
             |_| Ok(()),
         )
         .expect("valid signed observations permit a durable epoch advance");
@@ -771,6 +781,178 @@ fn epoch_barrier_rolls_back_when_signed_observations_expire_before_commit() {
     assert_eq!(evidence.observed_at, now);
     assert_eq!(certificate.committed_epoch, 1);
     assert_eq!(transport.current_fleet_epoch(&key).unwrap(), 1);
+}
+
+#[test]
+fn epoch_barrier_cancellation_rolls_back_projection_and_prepared_commit() {
+    use frankenengine_node::control_plane::control_epoch::EpochSigningKey;
+    use frankenengine_node::control_plane::fleet_transport::FleetEpochBarrierParams;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut state, now) = maintenance_state();
+    state.actions.truncate(2);
+    state.nodes.retain(|node| node.zone_id == "zone-a");
+    acknowledge_maintenance(&mut state, now);
+    let root = ed25519_dalek::SigningKey::from_bytes(&[86; 32]);
+    sign_maintenance_observations(&mut state, &root, now);
+    let roots: BTreeMap<_, _> = state
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                (node.zone_id.clone(), node.node_id.clone()),
+                root.verifying_key(),
+            )
+        })
+        .collect();
+    let key = EpochSigningKey::new(&[87; 32]).unwrap();
+    let mut transport = seed_guarded_policy_transport(temp.path(), &state);
+    let original_nodes = transport.list_node_statuses().unwrap();
+    let params = FleetEpochBarrierParams {
+        initiator: "release-operator",
+        reason: "cancelled work cannot admit an epoch",
+        now,
+        stale_after: Duration::from_secs(30),
+        trace_id: "cancel-before-epoch-commit",
+        operation_id: None,
+        operation_request_sha256: None,
+        expected_action_log: None,
+    };
+    for cancel_after_projection in [true, false] {
+        let cancelled = std::cell::Cell::new(false);
+        let clock_calls = std::cell::Cell::new(0);
+        let execution = FleetEpochBarrierExecution::new(
+            30_000,
+            || {
+                let call = clock_calls.get();
+                clock_calls.set(call + 1);
+                if call == 1 {
+                    // This read occurs after the certificate, signed commit,
+                    // epoch row and head update have been prepared in the tx.
+                    cancelled.set(true);
+                }
+                now
+            },
+            || {
+                if cancelled.get() {
+                    Err(FleetTransportError::stale_state("test cancellation"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        let error = transport
+            .certify_epoch_quiescence_projected(&key, None, &roots, params, execution, |_| {
+                if cancel_after_projection {
+                    cancelled.set(true);
+                }
+                Ok(())
+            })
+            .expect_err("cancelled epoch preparation must roll back its transaction");
+        assert!(error.to_string().contains("test cancellation"), "{error}");
+        assert_eq!(
+            clock_calls.get(),
+            if cancel_after_projection { 0 } else { 2 }
+        );
+        assert_eq!(transport.current_fleet_epoch(&key).unwrap(), 0);
+        assert_eq!(transport.list_actions().unwrap(), state.actions);
+        assert_eq!(transport.list_node_statuses().unwrap(), original_nodes);
+        let connection =
+            Connection::open(temp.path().join(FLEET_DB_FILE).to_string_lossy().as_ref()).unwrap();
+        let rows = connection
+            .query("SELECT COUNT(*) FROM fleet_epoch_commits;")
+            .unwrap();
+        assert_eq!(rows[0].values(), &[SqliteValue::Integer(0)]);
+    }
+    let (_, certificate, _, recovered) = transport
+        .certify_epoch_quiescence_projected(
+            &key,
+            None,
+            &roots,
+            params,
+            FleetEpochBarrierExecution::new(30_000, || now, || Ok(())).unwrap(),
+            |_| Ok(()),
+        )
+        .expect("a fresh uncancelled attempt can admit the unchanged held population");
+    assert!(!recovered);
+    assert_eq!(certificate.committed_epoch, 1);
+    drop(transport);
+    let reopened = DurableFleetTransport::new(temp.path()).unwrap();
+    assert_eq!(reopened.current_fleet_epoch(&key).unwrap(), 1);
+}
+
+#[test]
+fn epoch_barrier_monotonic_deadline_rejects_a_prepared_commit_with_fresh_wall_time() {
+    use frankenengine_node::control_plane::control_epoch::EpochSigningKey;
+    use frankenengine_node::control_plane::fleet_transport::FleetEpochBarrierParams;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut state, now) = maintenance_state();
+    state.actions.truncate(2);
+    state.nodes.retain(|node| node.zone_id == "zone-a");
+    acknowledge_maintenance(&mut state, now);
+    let root = ed25519_dalek::SigningKey::from_bytes(&[88; 32]);
+    sign_maintenance_observations(&mut state, &root, now);
+    let roots: BTreeMap<_, _> = state
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                (node.zone_id.clone(), node.node_id.clone()),
+                root.verifying_key(),
+            )
+        })
+        .collect();
+    let key = EpochSigningKey::new(&[89; 32]).unwrap();
+    let mut transport = seed_guarded_policy_transport(temp.path(), &state);
+    let clock_calls = std::cell::Cell::new(0);
+    let deadline = std::cell::Cell::new(Instant::now());
+    let execution = FleetEpochBarrierExecution::new(
+        2_000,
+        || {
+            let call = clock_calls.get();
+            clock_calls.set(call + 1);
+            if call == 1 {
+                // Exercise slow work after all participants ACK. Keep wall
+                // time frozen so freshness alone would still allow COMMIT.
+                std::thread::sleep(deadline.get().saturating_duration_since(Instant::now()));
+            }
+            now
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    deadline.set(execution.deadline());
+    let error = transport
+        .certify_epoch_quiescence_projected(
+            &key,
+            None,
+            &roots,
+            FleetEpochBarrierParams {
+                initiator: "release-operator",
+                reason: "elapsed time bounds epoch commit independently of signed freshness",
+                now,
+                stale_after: Duration::from_secs(30),
+                trace_id: "deadline-before-epoch-commit",
+                operation_id: None,
+                operation_request_sha256: None,
+                expected_action_log: None,
+            },
+            execution,
+            |_| Ok(()),
+        )
+        .expect_err("a prepared epoch cannot commit after its monotonic deadline");
+    assert!(error.to_string().contains("deadline elapsed"), "{error}");
+    assert_eq!(clock_calls.get(), 2, "exercise the final transaction guard");
+    assert_eq!(transport.current_fleet_epoch(&key).unwrap(), 0);
+    drop(transport);
+    let reopened = DurableFleetTransport::new(temp.path()).unwrap();
+    assert_eq!(reopened.current_fleet_epoch(&key).unwrap(), 0);
+    assert_eq!(reopened.list_actions().unwrap(), state.actions);
 }
 
 #[test]
@@ -4946,7 +5128,7 @@ mod certified_maintenance_boundaries {
                     operation_request_sha256: None,
                     expected_action_log: Some(&checkpoint),
                 },
-                || now,
+                FleetEpochBarrierExecution::new(30_000, || now, || Ok(())).unwrap(),
                 |_| Ok(()),
             )
             .unwrap()
@@ -6207,7 +6389,7 @@ mod certified_rollout_workflow_tests {
                         operation_request_sha256: None,
                         expected_action_log: Some(&operation.expected_action_log),
                     },
-                    Utc::now,
+                    FleetEpochBarrierExecution::new(30_000, Utc::now, || Ok(()))?,
                     |_| Ok(()),
                 )?;
             let (_, _, commit_proof) = inner.export_epoch_commit(
