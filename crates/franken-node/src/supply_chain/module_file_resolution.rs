@@ -2386,6 +2386,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalid_external_names_stop_both_loaders_before_a_real_fallback() {
+        let root = fixture();
+        put(
+            root.path(),
+            "package.json",
+            br##"{"imports":{"#bad":["pkg%20name/sub.js","./fallback.cjs"],"#name/*":["@scope/*/sub.js","./fallback.cjs"],"#self":"#self","#query":"?self"}}"##,
+        );
+        put(root.path(), "fallback.cjs", b"module.exports = 42;");
+        for mode in [ResolutionMode::Import, ResolutionMode::Require] {
+            for alias in ["#bad", "#name/x%20y"] {
+                assert_eq!(
+                    rejected(root.path(), "app.js", alias, mode),
+                    "ERR_INVALID_MODULE_SPECIFIER"
+                );
+            }
+            for alias in ["#self", "#query"] {
+                assert_eq!(
+                    rejected(root.path(), "app.js", alias, mode),
+                    "ERR_INVALID_PACKAGE_TARGET"
+                );
+            }
+        }
+    }
+
     fn package_cache_fixture() -> tempfile::TempDir {
         let root = fixture();
         put(

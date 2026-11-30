@@ -608,6 +608,22 @@ fn select_target(
             if result.len() > MAX_TARGET_BYTES {
                 return Err(bound());
             }
+            if target_kind == TargetKind::ExternalPackage {
+                // PACKAGE_RESOLVE parses the bare package name before its URL
+                // subpath. A malformed name is terminal even inside an array.
+                // Check after substitution: the capture may supply the name.
+                let segments = if result.starts_with('@') { 2 } else { 1 };
+                if result
+                    .split('/')
+                    .take(segments)
+                    .any(|part| part.contains('%'))
+                {
+                    return Err(error(
+                        "ERR_INVALID_MODULE_SPECIFIER",
+                        "percent encoding is not permitted in external package names",
+                    ));
+                }
+            }
             // A pattern may split a percent escape across '*'. Materialize
             // before checking URL syntax; a malformed selected URL cannot
             // masquerade as an invalid original target and select an array
@@ -678,15 +694,10 @@ fn external_package_request(value: &str) -> bool {
     {
         return false;
     }
-    // PACKAGE_RESOLVE treats the package name literally. Its subpath is a
-    // URL, so keep escapes intact until exports selection or file resolution.
+    // Keep URL escapes intact until the external request is materialized.
     let mut parts = path.split('/');
     let name = parts.next().unwrap_or_default();
-    if name.contains('%')
-        || (name.starts_with('@')
-            && (name.len() == 1
-                || parts.next().is_none_or(|part| part.is_empty() || part.contains('%'))))
-    {
+    if name.starts_with('@') && (name.len() == 1 || parts.next().is_none_or(str::is_empty)) {
         return false;
     }
     !path.split('/').any(|part| {
@@ -1159,12 +1170,23 @@ mod tests {
             "@sc%20ope/pkg/data.js",
             "@scope/pkg%20name/data.js",
         ] {
-            let source = serde_json::json!({"imports":{"#data":target}}).to_string();
+            let source = serde_json::json!({"imports":{"#data":[target,"./fallback.js"]}}).to_string();
             assert_eq!(
                 select(&source, MapKind::Imports, "#data", &[]).unwrap_err().code,
-                "ERR_INVALID_PACKAGE_TARGET",
+                "ERR_INVALID_MODULE_SPECIFIER",
             );
         }
+        let patterned = r##"{"imports":{"#load/*":["@scope/*/entry.js","./fallback.js"]}}"##;
+        assert_eq!(
+            select(patterned, MapKind::Imports, "#load/a%20b", &[]).unwrap_err().code,
+            "ERR_INVALID_MODULE_SPECIFIER",
+        );
+        // Bare package targets remain invalid in exports, where fallback is allowed.
+        let exports = r#"{"exports":["pkg%20name/data.js","./fallback.js"]}"#;
+        assert_eq!(
+            select(exports, MapKind::Exports, ".", &[]).unwrap().target,
+            "./fallback.js",
+        );
         for target in [
             "pkg/%2Ffile",
             "pkg/%5cfile",
