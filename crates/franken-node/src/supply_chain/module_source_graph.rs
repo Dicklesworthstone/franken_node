@@ -1890,7 +1890,7 @@ struct ConstStringValue {
     scope_end: usize,
 }
 
-/// Private object literals can hold finite module choices without becoming
+/// Private object and dense array literals can hold finite module choices without becoming
 /// mutable loader registries. Only proved own data properties are readable;
 /// the object itself must never escape, be aliased, or acquire a write path.
 struct ConstModuleTable {
@@ -2270,7 +2270,7 @@ fn discover_module_tables<'source>(
                 continue;
             };
             let value = runtime_operand(value);
-            if name.kind() != "identifier" || value.kind() != "object" {
+            if name.kind() != "identifier" || !matches!(value.kind(), "object" | "array") {
                 continue;
             }
             let spelling = name.utf8_text(source.as_bytes()).unwrap_or("");
@@ -2282,10 +2282,22 @@ fn discover_module_tables<'source>(
                 continue;
             }
             let mut properties = BTreeMap::new();
+            let array = value.kind() == "array";
+            let mut expect_element = true;
             let mut valid = true;
             let mut cursor = value.walk();
-            for property in value.named_children(&mut cursor) {
-                if property.kind() == "comment" {
+            for property in value.children(&mut cursor) {
+                if array && property.kind() == "," {
+                    // An elision can read an inherited value. A single trailing
+                    // comma after an own element does not create an elision.
+                    if expect_element {
+                        valid = false;
+                        break;
+                    }
+                    expect_element = true;
+                    continue;
+                }
+                if !property.is_named() || property.kind() == "comment" {
                     continue;
                 }
                 budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
@@ -2294,32 +2306,31 @@ fn discover_module_tables<'source>(
                     return Err(limit());
                 }
                 let captured = (|| {
-                    if property.kind() != "pair"
-                        || properties.len() >= MAX_STRING_ALTERNATIVES
-                    {
+                    if properties.len() >= MAX_STRING_ALTERNATIVES {
                         return None;
                     }
-                    let key = module_table_literal_key(
-                        property.child_by_field_name("key")?,
-                        source,
-                    )?;
-                    // __proto__ in an object initializer is a prototype
-                    // setter, not an own data property.
-                    if key.iter().copied().eq("__proto__".encode_utf16())
-                        || properties.contains_key(&key)
-                    {
-                        return None;
-                    }
-                    inference.copied_units =
-                        inference.copied_units.checked_sub(key.len())?;
-                    let choices = finite_strings(
-                        property.child_by_field_name("value")?,
-                        source,
-                        strings,
-                        inference,
-                        0,
-                        None,
-                    )?;
+                    let (key, value) = if array {
+                        if !expect_element {
+                            return None;
+                        }
+                        expect_element = false;
+                        (properties.len().to_string().encode_utf16().collect(), property)
+                    } else {
+                        if property.kind() != "pair" {
+                            return None;
+                        }
+                        let key = module_table_literal_key(property.child_by_field_name("key")?, source)?;
+                        // __proto__ in an object initializer is a prototype
+                        // setter, not an own data property.
+                        if key.iter().copied().eq("__proto__".encode_utf16())
+                            || properties.contains_key(&key)
+                        {
+                            return None;
+                        }
+                        (key, property.child_by_field_name("value")?)
+                    };
+                    inference.copied_units = inference.copied_units.checked_sub(key.len())?;
+                    let choices = finite_strings(value, source, strings, inference, 0, None)?;
                     Some((key, choices))
                 })();
                 let Some((key, choices)) = captured else {
@@ -2468,15 +2479,51 @@ fn module_table_keys(
             budget.copied_units = budget.copied_units.checked_sub(key.len())?;
             Some(BTreeSet::from([key]))
         }
-        "subscript_expression" => finite_strings(
-            member.child_by_field_name("index")?,
-            source,
-            strings,
-            budget,
-            depth + 1,
-            None,
+        "subscript_expression" => module_table_index_keys(
+            member.child_by_field_name("index")?, source, strings, budget, depth + 1,
         ),
         _ => None,
+    }
+}
+
+/// JavaScript converts primitive array indices to property names. Recognize
+/// only canonical unsigned decimal literals, not general numeric expressions
+/// or objects with user-defined coercion. Never convert a module request itself.
+fn module_table_index_keys(
+    node: Node<'_>,
+    source: &str,
+    strings: &ConstStringBindings<'_>,
+    budget: &mut FiniteStringBudget,
+    depth: usize,
+) -> Option<StringAlternatives> {
+    if depth > MAX_STRING_EXPRESSION_DEPTH {
+        return None;
+    }
+    match node.kind() {
+        "number" => {
+            budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
+            let key = node.utf8_text(source.as_bytes()).ok()?;
+            if key.len() > 10 || key.parse::<u32>().ok()?.to_string() != key {
+                return None;
+            }
+            budget.copied_units = budget.copied_units.checked_sub(key.len())?;
+            Some(BTreeSet::from([key.encode_utf16().collect()]))
+        }
+        "ternary_expression" => {
+            budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
+            let mut keys = module_table_index_keys(
+                node.child_by_field_name("consequence")?, source, strings, budget, depth + 1,
+            )?;
+            keys.extend(module_table_index_keys(
+                node.child_by_field_name("alternative")?, source, strings, budget, depth + 1,
+            )?);
+            (keys.len() <= MAX_STRING_ALTERNATIVES).then_some(keys)
+        }
+        _ if wrapper_operand(node).is_some() => {
+            budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
+            module_table_index_keys(wrapper_operand(node)?, source, strings, budget, depth + 1)
+        }
+        _ => finite_strings(node, source, strings, budget, depth, None),
     }
 }
 
@@ -6556,6 +6603,16 @@ if (false) { import.meta.resolve('./unused.node'); }
     fn module_dispatch_tables_capture_own_finite_properties_and_string_aliases() {
         for (source, language, expected) in [
             (
+                "const prefix='./'; const table=[prefix+'dev.cjs', /* prod */ './prod.cjs',]; require(table[0]); require.resolve(table[flag ? 1 : '0']); import(table['1']);",
+                SourceLanguage::JavaScript,
+                vec!["./dev.cjs", "./dev.cjs", "./prod.cjs", "./prod.cjs"],
+            ),
+            (
+                "const table=['./one.cjs','./two.cjs'] as const; require(table[(1 as const)]);",
+                SourceLanguage::TypeScript,
+                vec!["./two.cjs"],
+            ),
+            (
                 "const targets={dev:'./dev.cjs',prod:'./prod.cjs'}; const key=active?'dev':'prod'; const selected=targets[key]; const alias=selected; require(alias); require.resolve(targets.dev); import(targets['prod']);",
                 SourceLanguage::JavaScript,
                 vec!["./dev.cjs", "./prod.cjs", "./dev.cjs", "./prod.cjs"],
@@ -6654,7 +6711,17 @@ if (false) { import.meta.resolve('./unused.node'); }
             "const table={'__pr\\u006fto__':'./proto.cjs',dev:'./dev.cjs'}; require(table.dev);",
             "const table={dev:unknown}; require(table.dev);",
             "const table=Object.freeze({dev:'./dev.cjs'}); require(table.dev);",
-            "const table=['./dev.cjs']; require(table[0]);",
+            "const table=[,'./dev.cjs']; require(table[0]);",
+            "const table=['./dev.cjs',,]; require(table[0]);",
+            "const table=[...paths,'./dev.cjs']; require(table[0]);",
+            "const table=['./dev.cjs']; require(table[1]);",
+            "const table=['./dev.cjs']; require(table[flag ? 0 : 1]);",
+            "const table=['./dev.cjs']; require(table[unknown]);",
+            "const table=['./dev.cjs']; table[0]='./other.cjs'; require(table[0]);",
+            "const table=['./dev.cjs']; table.push('./other.cjs'); require(table[0]);",
+            "const table=['./dev.cjs']; consume(table); require(table[0]);",
+            "const table=['./dev.cjs']; require(table.length);",
+            "const table=['./dev.cjs']; require(table.constructor);",
             "require(table.dev); const table={dev:'./dev.cjs'};",
             "const table={dev:name}; const name='./dev.cjs'; require(table.dev);",
             "const name='./dev.cjs'; const table={dev:name}; name='./other.cjs'; require(table.dev);",
@@ -6740,7 +6807,7 @@ if (false) { import.meta.resolve('./unused.node'); }
     fn module_dispatch_tables_keep_exact_routes_capsule_bytes_and_missing_dependencies() {
         use super::registry::{PinnedModuleRegistry, RequestStyle};
         let root = tempfile::tempdir().unwrap();
-        let source = "const table={one:'./one.cjs',two:'./two.cjs',optional:'optional'}; require(table[flag?'one':'two']); try{require(table.optional)}catch(error){}";
+        let source = "const table={one:'./one.cjs',optional:'optional'}; const targets=['./one.cjs','./two.cjs']; require(table.one); require(targets[flag?0:1]); try{require(table.optional)}catch(error){}";
         put(root.path(), "app.cjs", source);
         put(root.path(), "one.cjs", "module.exports='one';");
         put(root.path(), "two.cjs", "module.exports='two';");
