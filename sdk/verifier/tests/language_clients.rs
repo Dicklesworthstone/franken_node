@@ -222,6 +222,9 @@ fn external_python_and_javascript_consumers_verify_signed_evidence() {
                 verifier.args([option, value]);
             }
         }
+        if let Some(first) = case["timeline_from"].as_u64() {
+            verifier.arg("--timeline-from").arg(first.to_string());
+        }
         let mut child = verifier
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -248,6 +251,31 @@ fn external_python_and_javascript_consumers_verify_signed_evidence() {
             if case["format"] == "ltv-evidence" {
                 assert_eq!(response["scope"], "authenticated_ltv_anteriority");
                 assert_eq!(response["facts"], case["ltv_facts"]);
+            }
+            if case["format"] == "native-session-forensics" {
+                assert_eq!(response["scope"], "authenticated_supervisor_observations");
+                assert_eq!(
+                    response["facts"], case["native_facts"],
+                    "native case {}",
+                    case["name"]
+                );
+                for flag in [
+                    "replay_certified",
+                    "quiescence_certified",
+                    "historical_completeness",
+                ] {
+                    assert_eq!(response["facts"][flag], false);
+                }
+                if case["timeline_from"].is_number() {
+                    assert!(output.stdout.len() <= 64 * 1024);
+                    assert!(
+                        !response["facts"]["timeline_page"]
+                            .to_string()
+                            .contains("PRIVATE-")
+                    );
+                } else {
+                    assert!(response["facts"].get("timeline_page").is_none());
+                }
             }
             if case["format"] == "native-session-cold-archive" {
                 assert_eq!(

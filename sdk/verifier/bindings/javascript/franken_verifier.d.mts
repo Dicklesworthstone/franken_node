@@ -27,7 +27,7 @@ export interface VerifierOptions {
   expectedResolutionHash?: string;
   /** Bounded regular SourceGraphReport file for incident-bundle, native-session-forensics or publisher-source formats. Binds caller-read bytes and authenticated sources without upgrading proof scope or reconstructing resolver semantics. */
   graphReport?: string;
-  /** One-based incident-bundle cursor. Returns at most 32 authenticated events. */
+  /** One-based incident-bundle or native-session-forensics cursor. Returns at most 32 authenticated events/calls after verifying all evidence. Native pages expose request commitments and return markers, never success or replay certification; an absent journal is unavailable. */
   timelineFrom?: number;
   /** Independently retained native admission nonce for native-session-forensics, native-session-cold-archive or native-session-archive-proof. Requires expectedAdmissionSha256. */
   expectedSessionNonce?: string;
@@ -245,6 +245,29 @@ export interface NativeSessionDrainArchiveFacts {
   historical_completeness: false;
   latest_generation_retention_proven: false;
 }
+/** A provider return marker does not establish success, commitment or rollback. */
+export interface NativeSessionTimelineCall {
+  /** One-based display cursor. */
+  sequence_number: number;
+  /** Original zero-based provider sequence, bounded to 0..1023. */
+  provider_sequence: number;
+  /** Unknown/private kinds are withheld; their exact UTF-8 commitment remains below. */
+  effect_kind: "fs_read" | "fs_write" | "fs_meta" | "network_send" | "network_recv"
+    | "network_request" | "random_read" | "env_read" | null;
+  effect_kind_sha256: string;
+  request_hash: string;
+  /** An indeterminate call may not have entered the provider. */
+  state: "provider_returned" | "interrupted_indeterminate";
+}
+export interface NativeSessionTimelinePage {
+  scope: "authenticated_host_io_provider_calls";
+  first_sequence: number;
+  next_sequence: number | null;
+  total_calls: number;
+  /** Binds the page to the retained prefix, not the latest history of a worker. */
+  journal_head_sha256: string;
+  events: NativeSessionTimelineCall[];
+}
 export type NativeSessionForensicsFacts = {
   scope: "authenticated_supervisor_observations";
   session_nonce: string;
@@ -255,6 +278,8 @@ export type NativeSessionForensicsFacts = {
   /** Exact decimal u64, never a rounded JavaScript number. */
   security_epoch: string;
   admitted_at: string;
+  /** Present only for an explicitly requested page from an authenticated journal. */
+  timeline_page?: NativeSessionTimelinePage;
   replay_certified: false;
   quiescence_certified: false;
   historical_completeness: false;

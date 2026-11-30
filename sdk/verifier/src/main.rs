@@ -29,11 +29,10 @@ use frankenengine_verifier_sdk::incident_bundle::{
 use frankenengine_verifier_sdk::native_session::{
     MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES,
     MAX_NATIVE_SESSION_FORENSICS_V3_BYTES, NativeSessionExpectedIdentity,
-    NativeSessionForensicError, verify_native_session_archive_proof,
-    verify_native_session_cold_archive, verify_native_session_cold_archive_with_expected_admission,
-    verify_native_session_cold_archive_with_expected_root, verify_native_session_forensics,
-    verify_native_session_forensics_with_expected_identity,
-    verify_native_session_forensics_with_graph_report,
+    NativeSessionForensicError, inspect_native_session_forensics,
+    verify_native_session_archive_proof, verify_native_session_cold_archive,
+    verify_native_session_cold_archive_with_expected_admission,
+    verify_native_session_cold_archive_with_expected_root,
 };
 use frankenengine_verifier_sdk::publisher_source::{
     MAX_PUBLISHER_SOURCE_INPUT_BYTES, MAX_PUBLISHER_SOURCE_TRUST_INPUT_BYTES,
@@ -399,12 +398,18 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
     ) {
         return Err(failure("UNSUPPORTED_FORMAT", "unsupported evidence format"));
     }
-    let timeline_from = timeline_from.map(|text| {
-        if format != "incident-bundle" || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(usage());
-        }
-        text.parse::<std::num::NonZeroUsize>().map_err(|_| usage())
-    }).transpose()?;
+    let timeline_from = timeline_from
+        .map(|text| {
+            if !matches!(
+                format.as_str(),
+                "incident-bundle" | "native-session-forensics"
+            ) || !text.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(usage());
+            }
+            text.parse::<std::num::NonZeroUsize>().map_err(|_| usage())
+        })
+        .transpose()?;
     if let Some(expected_hash) = &expected_resolution_hash {
         if format != "resolution-receipt" {
             return Err(failure(
@@ -852,6 +857,8 @@ fn native_session_failure(error: NativeSessionForensicError) -> Failure {
         | NativeSessionForensicError::OutcomeSignatureInvalid
         | NativeSessionForensicError::JournalSignatureInvalid => "SIGNATURE_INVALID",
         NativeSessionForensicError::JournalInvalid => "JOURNAL_INVALID",
+        NativeSessionForensicError::JournalMissing => "JOURNAL_MISSING",
+        NativeSessionForensicError::TimelineSequenceOutOfRange => "TIMELINE_SEQUENCE_OUT_OF_RANGE",
         NativeSessionForensicError::SourceCapsuleInvalid => "SOURCE_CAPSULE_INVALID",
         NativeSessionForensicError::SourceGraphMissing => "GRAPH_REPORT_MISSING",
         NativeSessionForensicError::SourceGraphInvalid => "GRAPH_REPORT_INVALID",
@@ -1147,23 +1154,16 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
             }))
         }
         "native-session-forensics" => {
-            let verified = if let Some(report) = &request.graph_report {
-                verify_native_session_forensics_with_graph_report(
-                    bytes,
-                    trusted_key,
-                    request.expected_native_identity.as_ref(),
-                    &report.bytes,
-                )
-            } else {
-                match request.expected_native_identity.as_ref() {
-                    Some(expected) => verify_native_session_forensics_with_expected_identity(
-                        bytes,
-                        trusted_key,
-                        expected,
-                    ),
-                    None => verify_native_session_forensics(bytes, trusted_key),
-                }
-            }
+            let verified = inspect_native_session_forensics(
+                bytes,
+                trusted_key,
+                request.expected_native_identity.as_ref(),
+                request
+                    .graph_report
+                    .as_ref()
+                    .map(|report| report.bytes.as_slice()),
+                request.timeline_from,
+            )
             .map_err(native_session_failure)?;
             // The result authenticates original supervisor statements only.
             // It contains no private panic text or host-effect request data.
@@ -2302,6 +2302,38 @@ mod tests {
         assert!(output.len() < MAX_RESPONSE_BYTES);
         assert!(!output.contains("node-a") && !output.contains("hold-east"));
         assert!(!format!("{request:?}").contains("node-a"));
+    }
+
+    #[test]
+    fn native_timeline_cli_refuses_missing_journal_and_inapplicable_options() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("invalid timeline options must not consume candidate evidence");
+            }
+        }
+        for cursor in ["0", "+1", "-1", "1.0", "", "18446744073709551616"] {
+            let mut request = args("native-session-forensics", ANCHOR);
+            request.extend(["--timeline-from".into(), cursor.into()]);
+            assert_eq!(run(&request, &mut Unreadable).unwrap_err().code, "USAGE");
+        }
+        for format in ["capsule", "signed-session", "native-session-cold-archive"] {
+            let mut request = args(format, ANCHOR);
+            request.extend(["--timeline-from".into(), "1".into()]);
+            assert_eq!(run(&request, &mut Unreadable).unwrap_err().code, "USAGE");
+        }
+        let (bytes, root) = native_session_fixture(false);
+        let mut request = args("native-session-forensics", &root);
+        let summary = run(&request, &mut bytes.as_slice()).unwrap();
+        assert!(summary["facts"].get("timeline_page").is_none());
+        request.extend(["--timeline-from".into(), "1".into()]);
+        assert_eq!(arguments(&request).unwrap().timeline_from.unwrap().get(), 1);
+        assert_eq!(
+            run(&request, &mut bytes.as_slice()).unwrap_err().code,
+            "JOURNAL_MISSING"
+        );
+        request.extend(["--timeline-from".into(), "1".into()]);
+        assert_eq!(run(&request, &mut Unreadable).unwrap_err().code, "USAGE");
     }
 
     fn native_session_fixture(outcome: bool) -> (Vec<u8>, String) {

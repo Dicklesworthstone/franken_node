@@ -49,6 +49,8 @@ pub const NATIVE_SESSION_EFFECT_JOURNAL_SCHEMA: &str =
     "franken-node/native-effect-journal-record/v1";
 pub const MAX_NATIVE_SESSION_EFFECT_JOURNAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_NATIVE_SESSION_EFFECT_JOURNAL_RECORD_BYTES: usize = 4096;
+/// A page never expands private request bodies or arbitrary recorded kind text.
+pub const MAX_NATIVE_SESSION_TIMELINE_CALLS: usize = 32;
 const MAX_ADMISSION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OUTCOME_BYTES: usize = MAX_WAL_BYTES + 1024 * 1024;
@@ -218,6 +220,10 @@ pub struct VerifiedNativeSessionForensics {
     /// This does not reconstruct resolver semantics or certify guest execution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph_report: Option<SourceGraphCommitment>,
+    /// Explicitly requested provider-call metadata from the authenticated
+    /// durable journal. This does not report external effect outcomes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeline_page: Option<NativeSessionTimelinePage>,
     pub replay_certified: bool,
     pub quiescence_certified: bool,
     pub historical_completeness: bool,
@@ -239,6 +245,8 @@ pub enum NativeSessionForensicError {
     OutcomeSignatureInvalid,
     JournalSignatureInvalid,
     JournalInvalid,
+    JournalMissing,
+    TimelineSequenceOutOfRange,
     SourceCapsuleInvalid,
     SourceGraphMissing,
     SourceGraphInvalid,
@@ -265,6 +273,10 @@ impl fmt::Display for NativeSessionForensicError {
             Self::OutcomeSignatureInvalid => "native-session outcome signature is invalid",
             Self::JournalSignatureInvalid => "native-session effect journal signature is invalid",
             Self::JournalInvalid => "native-session effect journal prefix is inconsistent",
+            Self::JournalMissing => "native-session timeline requires a retained signed journal",
+            Self::TimelineSequenceOutOfRange => {
+                "native-session timeline sequence is outside the authenticated journal"
+            }
             Self::SourceCapsuleInvalid => {
                 "native-session sources do not match the authenticated admission"
             }
@@ -302,6 +314,50 @@ pub struct VerifiedNativeSessionEffectJournal {
     pub replay_certified: bool,
     pub quiescence_certified: bool,
     pub historical_completeness: bool,
+}
+
+/// One page of the complete verified journal prefix. Display sequences are
+/// one-based; each row also preserves the original zero-based provider sequence.
+/// The head binds this page to the same retained prefix as its summary, not to
+/// the latest state of a running worker or a complete execution history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeSessionTimelinePage {
+    pub scope: &'static str,
+    pub first_sequence: usize,
+    pub next_sequence: Option<usize>,
+    pub total_calls: usize,
+    pub journal_head_sha256: String,
+    pub events: Vec<NativeSessionTimelineCall>,
+}
+
+/// Authenticated provider-call metadata, without private arguments or results.
+/// `provider_returned` means the supervisor observed a return marker. It does
+/// not mean that the operation succeeded, committed, or was rolled back.
+/// `interrupted_indeterminate` means no return marker is present in this prefix;
+/// the provider might not even have started. Unknown effect kinds are withheld
+/// while their exact UTF-8 SHA-256 commitment remains available for comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeSessionTimelineCall {
+    pub sequence_number: usize,
+    pub provider_sequence: u64,
+    pub effect_kind: Option<&'static str>,
+    pub effect_kind_sha256: String,
+    pub request_hash: String,
+    pub state: &'static str,
+}
+
+fn public_effect_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "fs_read" => Some("fs_read"),
+        "fs_write" => Some("fs_write"),
+        "fs_meta" => Some("fs_meta"),
+        "network_send" => Some("network_send"),
+        "network_recv" => Some("network_recv"),
+        "network_request" => Some("network_request"),
+        "random_read" => Some("random_read"),
+        "env_read" => Some("env_read"),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -362,6 +418,44 @@ pub fn verify_native_session_effect_journal(
 struct VerifiedEffectJournalPrefix {
     summary: VerifiedNativeSessionEffectJournal,
     entries: Vec<WalEntry>,
+}
+
+impl VerifiedEffectJournalPrefix {
+    fn timeline_page(
+        &self,
+        first: std::num::NonZeroUsize,
+    ) -> Result<NativeSessionTimelinePage, NativeSessionForensicError> {
+        let first = first.get();
+        let total = self.entries.len();
+        if first > total.max(1) {
+            return Err(NativeSessionForensicError::TimelineSequenceOutOfRange);
+        }
+        let start = first - 1;
+        let end = (start + MAX_NATIVE_SESSION_TIMELINE_CALLS).min(total);
+        let events = self.entries[start..end]
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| NativeSessionTimelineCall {
+                sequence_number: start + index + 1,
+                provider_sequence: entry.sequence,
+                effect_kind: public_effect_kind(&entry.effect_kind),
+                effect_kind_sha256: hex::encode(Sha256::digest(entry.effect_kind.as_bytes())),
+                request_hash: entry.request_hash.clone(),
+                state: match entry.state {
+                    WalState::ProviderReturned => "provider_returned",
+                    WalState::InterruptedIndeterminate => "interrupted_indeterminate",
+                },
+            })
+            .collect();
+        Ok(NativeSessionTimelinePage {
+            scope: "authenticated_host_io_provider_calls",
+            first_sequence: first,
+            next_sequence: (end < total).then_some(end + 1),
+            total_calls: total,
+            journal_head_sha256: self.summary.head_record_sha256.clone(),
+            events,
+        })
+    }
 }
 
 fn verify_effect_journal_prefix(
@@ -1106,14 +1200,29 @@ pub fn verify_native_session_forensics(
     input: &[u8],
     trusted_root: &VerifyingKey,
 ) -> Result<VerifiedNativeSessionForensics, NativeSessionForensicError> {
-    verify_native_session_forensics_inner(input, trusted_root, None, None)
+    inspect_native_session_forensics(input, trusted_root, None, None, None)
 }
 
-fn verify_native_session_forensics_inner(
+/// Authenticate all original supervisor evidence before inspecting an optional
+/// page of its signed provider-call journal. Every record, including records
+/// outside the requested page, must verify. Identity pins and a requested graph
+/// witness retain the same checks as the summary-only APIs.
+///
+/// Pages contain at most [`MAX_NATIVE_SESSION_TIMELINE_CALLS`] calls. Cursor 1
+/// accepts a signed header-only journal; missing journals are unavailable rather
+/// than empty. A torn final record is never interpreted as an admitted call or
+/// a return. Summary-only callers retain their existing serialized output.
+///
+/// # Errors
+/// Returns any original forensic, identity or graph error before page selection.
+/// A requested page without a journal returns [`NativeSessionForensicError::JournalMissing`];
+/// an invalid cursor returns [`NativeSessionForensicError::TimelineSequenceOutOfRange`].
+pub fn inspect_native_session_forensics(
     input: &[u8],
     trusted_root: &VerifyingKey,
     expected: Option<&NativeSessionExpectedIdentity>,
     graph_report_bytes: Option<&[u8]>,
+    timeline_from: Option<std::num::NonZeroUsize>,
 ) -> Result<VerifiedNativeSessionForensics, NativeSessionForensicError> {
     if let Some(expected) = expected {
         expected.validate()?;
@@ -1242,6 +1351,7 @@ fn verify_native_session_forensics_inner(
             .map(|prefix| prefix.summary.clone()),
         source_capsule,
         graph_report: None,
+        timeline_page: None,
         replay_certified: false,
         quiescence_certified: false,
         historical_completeness: false,
@@ -1318,6 +1428,14 @@ fn verify_native_session_forensics_inner(
                 .map_err(|_| NativeSessionForensicError::SourceGraphInvalid)?,
         );
     }
+    if let Some(first) = timeline_from {
+        verified.timeline_page = Some(
+            durable_journal
+                .as_ref()
+                .ok_or(NativeSessionForensicError::JournalMissing)?
+                .timeline_page(first)?,
+        );
+    }
     Ok(verified)
 }
 
@@ -1330,7 +1448,7 @@ pub fn verify_native_session_forensics_with_expected_identity(
     trusted_root: &VerifyingKey,
     expected: &NativeSessionExpectedIdentity,
 ) -> Result<VerifiedNativeSessionForensics, NativeSessionForensicError> {
-    verify_native_session_forensics_inner(input, trusted_root, Some(expected), None)
+    inspect_native_session_forensics(input, trusted_root, Some(expected), None, None)
 }
 
 /// Authenticate retained supervisor evidence and independently rehash a
@@ -1355,7 +1473,13 @@ pub fn verify_native_session_forensics_with_graph_report(
     expected: Option<&NativeSessionExpectedIdentity>,
     graph_report_bytes: &[u8],
 ) -> Result<VerifiedNativeSessionForensics, NativeSessionForensicError> {
-    verify_native_session_forensics_inner(input, trusted_root, expected, Some(graph_report_bytes))
+    inspect_native_session_forensics(
+        input,
+        trusted_root,
+        expected,
+        Some(graph_report_bytes),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -2679,6 +2803,223 @@ mod tests {
     fn journal_admission(sequence: usize) -> Value {
         json!({"kind":"admitted","sequence":sequence,"effect_kind":"http",
             "request_hash":format!("sha256:{}", "a".repeat(64))})
+    }
+
+    fn timeline_fixture(calls: usize) -> (SigningKey, NativeSessionForensicBundle) {
+        let (key, mut bundle) = pending_fixture();
+        let binding = &bundle.admission_receipt.admission_sha256;
+        let mut journal = journal_header(&key, binding);
+        for sequence in 0..calls {
+            let kind = if sequence == 0 {
+                "private/unknown-effect"
+            } else {
+                "fs_write"
+            };
+            append_journal_event(
+                &mut journal,
+                &key,
+                binding,
+                json!({
+                    "kind": "admitted", "sequence": sequence, "effect_kind": kind,
+                    "request_hash": format!(
+                        "sha256:{}", hex::encode(Sha256::digest(sequence.to_string()))
+                    ),
+                }),
+            );
+            if sequence + 1 < calls {
+                append_journal_event(
+                    &mut journal,
+                    &key,
+                    binding,
+                    json!({"kind": "provider_returned", "sequence": sequence}),
+                );
+            }
+        }
+        bundle.schema_version = NATIVE_SESSION_FORENSICS_V2_SCHEMA.into();
+        bundle.journal_jsonl = Some(journal);
+        (key, bundle)
+    }
+
+    #[test]
+    fn forensic_timeline_pages_preserve_call_identity_and_indeterminate_tail() {
+        let (key, bundle) = timeline_fixture(33);
+        let bytes = serde_json::to_vec(&bundle).unwrap();
+        let expected = NativeSessionExpectedIdentity {
+            session_nonce: NONCE.into(),
+            admission_sha256: bundle.admission_receipt.admission_sha256.clone(),
+        };
+        let baseline = verify_bundle(&bundle, &key).unwrap();
+        assert!(
+            serde_json::to_value(&baseline)
+                .unwrap()
+                .get("timeline_page")
+                .is_none()
+        );
+        let mut verified = inspect_native_session_forensics(
+            &bytes,
+            &key.verifying_key(),
+            Some(&expected),
+            None,
+            std::num::NonZeroUsize::new(1),
+        )
+        .unwrap();
+        let page = verified.timeline_page.take().unwrap();
+        assert_eq!(verified, baseline);
+        assert_eq!(page.scope, "authenticated_host_io_provider_calls");
+        assert_eq!(page.first_sequence, 1);
+        assert_eq!(page.next_sequence, Some(33));
+        assert_eq!(page.total_calls, 33);
+        assert_eq!(page.events.len(), 32);
+        assert_eq!(
+            page.journal_head_sha256,
+            baseline.durable_journal.unwrap().head_record_sha256
+        );
+        for (index, event) in page.events.iter().enumerate() {
+            assert_eq!(event.sequence_number, index + 1);
+            assert_eq!(event.provider_sequence, index as u64);
+            assert_eq!(
+                event.request_hash,
+                format!("sha256:{}", hex::encode(Sha256::digest(index.to_string())))
+            );
+            assert_eq!(event.state, "provider_returned");
+        }
+        assert_eq!(page.events[0].effect_kind, None);
+        assert_eq!(
+            page.events[0].effect_kind_sha256,
+            hex::encode(Sha256::digest(b"private/unknown-effect"))
+        );
+        assert_eq!(page.events[1].effect_kind, Some("fs_write"));
+        assert!(!serde_json::to_string(&page).unwrap().contains("private"));
+        let tail = inspect_native_session_forensics(
+            &bytes,
+            &key.verifying_key(),
+            Some(&expected),
+            None,
+            std::num::NonZeroUsize::new(33),
+        )
+        .unwrap()
+        .timeline_page
+        .unwrap();
+        assert_eq!(tail.events.len(), 1);
+        assert_eq!(tail.events[0].sequence_number, 33);
+        assert_eq!(tail.events[0].provider_sequence, 32);
+        assert_eq!(tail.events[0].state, "interrupted_indeterminate");
+        assert_eq!(tail.next_sequence, None);
+        for cursor in [34, usize::MAX] {
+            assert_eq!(
+                inspect_native_session_forensics(
+                    &bytes,
+                    &key.verifying_key(),
+                    Some(&expected),
+                    None,
+                    std::num::NonZeroUsize::new(cursor),
+                )
+                .unwrap_err(),
+                NativeSessionForensicError::TimelineSequenceOutOfRange
+            );
+        }
+    }
+
+    #[test]
+    fn forensic_timeline_authenticates_off_page_records_pins_and_outcomes() {
+        let (key, bundle) = timeline_fixture(33);
+        let inspect = |candidate: &NativeSessionForensicBundle| {
+            inspect_native_session_forensics(
+                &serde_json::to_vec(candidate).unwrap(),
+                &key.verifying_key(),
+                None,
+                None,
+                std::num::NonZeroUsize::new(1),
+            )
+        };
+        let wrong = NativeSessionExpectedIdentity {
+            session_nonce: NONCE.into(),
+            admission_sha256: "b".repeat(64),
+        };
+        assert_eq!(
+            inspect_native_session_forensics(
+                &serde_json::to_vec(&bundle).unwrap(),
+                &key.verifying_key(),
+                Some(&wrong),
+                None,
+                std::num::NonZeroUsize::new(1),
+            )
+            .unwrap_err(),
+            NativeSessionForensicError::ExpectedIdentityMismatch
+        );
+
+        // A signed row beyond the requested first page is still mandatory.
+        let mut changed = bundle.clone();
+        let journal = changed.journal_jsonl.as_mut().unwrap();
+        let last = journal[..journal.len() - 1].rfind('\n').unwrap() + 1;
+        let mut record: Value = serde_json::from_str(&journal[last..]).unwrap();
+        record["signature_hex"] = json!("00".repeat(64));
+        journal.replace_range(last.., &format!("{record}\n"));
+        assert_eq!(
+            inspect(&changed).unwrap_err(),
+            NativeSessionForensicError::JournalSignatureInvalid
+        );
+
+        // The page cannot bypass either a contradictory or unauthentic outcome.
+        let mut changed = bundle.clone();
+        issue_outcome(
+            &mut changed,
+            &key,
+            json!({
+                "observed_at": "2026-11-14T12:00:01Z", "kind": "panicked",
+                "process": "worker_reaped", "containment_empty_observed": false,
+                "effects": {"kind": "no_admitted_host_effects"},
+            }),
+        );
+        assert_eq!(
+            inspect(&changed).unwrap_err(),
+            NativeSessionForensicError::JournalInvalid
+        );
+        changed.outcome.as_mut().unwrap().signature_hex = "00".repeat(64);
+        assert_eq!(
+            inspect(&changed).unwrap_err(),
+            NativeSessionForensicError::OutcomeSignatureInvalid
+        );
+    }
+
+    #[test]
+    fn forensic_timeline_distinguishes_missing_empty_and_torn_journals() {
+        let (key, missing) = pending_fixture();
+        let inspect = |candidate: &NativeSessionForensicBundle| {
+            inspect_native_session_forensics(
+                &serde_json::to_vec(candidate).unwrap(),
+                &key.verifying_key(),
+                None,
+                None,
+                std::num::NonZeroUsize::new(1),
+            )
+        };
+        assert_eq!(
+            inspect(&missing).unwrap_err(),
+            NativeSessionForensicError::JournalMissing
+        );
+        let (_, empty) = timeline_fixture(0);
+        let page = inspect(&empty).unwrap().timeline_page.unwrap();
+        assert!(page.events.is_empty());
+        assert_eq!(page.total_calls, 0);
+        assert_eq!(page.next_sequence, None);
+
+        let (_, mut torn) = timeline_fixture(1);
+        let binding = torn.admission_receipt.admission_sha256.clone();
+        let journal = torn.journal_jsonl.as_mut().unwrap();
+        let head = journal_hash(journal.lines().last().unwrap());
+        append_journal_event(
+            journal,
+            &key,
+            &binding,
+            json!({"kind": "provider_returned", "sequence": 0}),
+        );
+        journal.pop();
+        let verified = inspect(&torn).unwrap();
+        assert!(verified.durable_journal.unwrap().trailing_partial_record);
+        let page = verified.timeline_page.unwrap();
+        assert_eq!(page.journal_head_sha256, head);
+        assert_eq!(page.events[0].state, "interrupted_indeterminate");
     }
 
     #[test]

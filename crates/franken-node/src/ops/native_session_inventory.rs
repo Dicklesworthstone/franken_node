@@ -17415,8 +17415,7 @@ mod tests {
             }
 
             begin_drain_at(&root, &project, "node-a", "prod", &actions(1)).unwrap();
-            let drain =
-                finish_drain_at(&root, &project, "node-a", "prod", &actions(1)).unwrap();
+            let drain = finish_drain_at(&root, &project, "node-a", "prod", &actions(1)).unwrap();
             assert_eq!(
                 drain.checkpoint.indeterminate_sessions,
                 u64::from(!archivable)
@@ -17519,12 +17518,8 @@ mod tests {
 
             let project = &admission.project_root;
             let drain = begin_drain_at(&root, project, "node-a", "prod", &actions(1)).unwrap();
-            assert_eq!(
-                drain.session_nonces,
-                vec![admission.session_nonce.clone()]
-            );
-            let drained =
-                finish_drain_at(&root, project, "node-a", "prod", &actions(1)).unwrap();
+            assert_eq!(drain.session_nonces, vec![admission.session_nonce.clone()]);
+            let drained = finish_drain_at(&root, project, "node-a", "prod", &actions(1)).unwrap();
             assert_eq!(drained.checkpoint.indeterminate_sessions, 1);
             assert!(drained.checkpoint.fence_held);
             assert!(!drained.checkpoint.is_complete());

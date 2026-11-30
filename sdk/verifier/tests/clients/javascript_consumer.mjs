@@ -28,6 +28,7 @@ for (const test of cases) {
       expectedGraphInputHash: test.expected_graph_input_hash,
       expectedResolutionHash: test.expected_resolution_hash,
       graphReport: test.graph_report_path,
+      timelineFrom: test.timeline_from,
       expectedSessionNonce: test.expected_session_nonce,
       expectedAdmissionSha256: test.expected_admission_sha256,
       expectedArchiveRootSha256: test.expected_archive_root_sha256,
@@ -77,6 +78,8 @@ for (const test of cases) {
       assert.equal(result.facts.quiescence_certified, false);
       assert.equal(result.facts.historical_completeness, false);
       assert.equal(typeof result.facts.security_epoch, "string");
+      assert.equal(Object.hasOwn(result.facts, "timeline_page"), Object.hasOwn(test, "timeline_from"));
+      if (test.timeline_from !== undefined) assert.equal(JSON.stringify(result.facts.timeline_page).includes("PRIVATE-"), false);
     } else if (test.format === "native-session-cold-archive") {
       assert.equal(result.scope, "authenticated_archived_supervisor_observations");
       assert.deepEqual(result.facts, test.archive_facts, test.name);
@@ -1157,7 +1160,41 @@ for (const mode of ltvControls) {
   (error) => error instanceof VerifierError && error.code === "PROTOCOL_INVALID", `protocol_${mode}`);
   console.log(JSON.stringify({ case: `protocol_${mode}`, result: "PROTOCOL_INVALID" }));
 }
+// Protocol-only child controls retain real original journal bytes. They prove
+// projection checking, not signature verification by the intentionally fake child.
+const nativeTimelineCase = cases.find((test) => test.name === "native_timeline_page_1");
+const nativeTimelineOriginal = JSON.parse(Buffer.from(nativeTimelineCase.input_hex, "hex"));
+const nativeTimelineControls = [
+  "missing", "truncated", "wrong_next", "wrong_first", "wrong_total", "wrong_head",
+  "head_consistent_lie", "changed_request", "changed_kind_hash", "private_kind",
+  "changed_provider", "boolean_sequence", "changed_state", "private_payload",
+  "wrong_scope", "excessive_page",
+];
+const nativeTimelineControl = (mode, first) => verifyArtifact(Buffer.from(JSON.stringify({
+  ...nativeTimelineOriginal, protocol_control: "native_timeline_" + mode,
+  protocol_facts: nativeTimelineCase.native_facts,
+})), nativeTimelineCase.anchor, {
+  verifier: resolve("fake_verifier"), format: "native-session-forensics", timelineFrom: first,
+});
+assert.deepEqual((await nativeTimelineControl("valid", 1)).facts, nativeTimelineCase.native_facts);
+for (const mode of nativeTimelineControls) {
+  await assert.rejects(nativeTimelineControl(mode, 1),
+    (error) => error instanceof VerifierError && error.code === "PROTOCOL_INVALID"
+      && !String(error).includes("PRIVATE-"), "native timeline protocol " + mode);
+}
+for (const first of [undefined, 2]) {
+  await assert.rejects(nativeTimelineControl("valid", first),
+    (error) => error instanceof VerifierError && error.code === "PROTOCOL_INVALID");
+}
+for (const first of [0, -1, true, Number.MAX_SAFE_INTEGER + 1, "1", NaN, Infinity]) {
+  await assert.rejects(nativeTimelineControl("valid", first),
+    (error) => error instanceof VerifierError && error.code === "INPUT_INVALID");
+}
+await assert.rejects(verifyArtifact(Buffer.from("{}"), nativeTimelineCase.anchor, {
+  verifier: resolve("fake_verifier"), format: "native-session-archive-proof", timelineFrom: 1,
+}), (error) => error instanceof VerifierError && error.code === "INPUT_INVALID");
 console.log(JSON.stringify({ consumer: "javascript", matrix_cases: cases.length,
+  native_timeline_controls: nativeTimelineControls.length + 11,
   client_cases: clientControls.length + publisherTrustInputs.length + identityClientCases + graphClientCases + archiveClientCases + drainClientCases + promotionInputs.length,
   protocol_cases: controls.length + runControls.length + runtimeControls.length + resolutionControls.length
     + publisherControls.length + publisherHostPositives.length + publisherTrustControls.length + publisherTrustPositives.length + identityProtocolCases + graphProtocolCases

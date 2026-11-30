@@ -1300,6 +1300,49 @@ elif mode == "session_bad_hash":
     response["facts"]["transcript_hash"] = "sha256:" + "a" * 64
 elif mode == "session_uppercase_hash":
     response["facts"]["transcript_hash"] = "A" * 64
+if mode.startswith("native_timeline_"):
+    # Protocol-only controls echo a caller-provided summary of real test
+    # evidence, then deliberately lie about one projected row or page bound.
+    # This child never verifies a signature and is never a verifier substitute.
+    response["format"] = "native-session-forensics"
+    response["scope"] = "authenticated_supervisor_observations"
+    response["facts"] = json.loads(data)["protocol_facts"]
+    page = response["facts"]["timeline_page"]
+    rows = page["events"]
+    if mode == "native_timeline_missing":
+        del response["facts"]["timeline_page"]
+    elif mode == "native_timeline_truncated":
+        rows.pop()
+    elif mode == "native_timeline_wrong_next":
+        page["next_sequence"] = None
+    elif mode == "native_timeline_wrong_first":
+        page["first_sequence"] = 2
+    elif mode == "native_timeline_wrong_total":
+        page["total_calls"] = 32
+    elif mode == "native_timeline_wrong_head":
+        page["journal_head_sha256"] = "e" * 64
+    elif mode == "native_timeline_head_consistent_lie":
+        page["journal_head_sha256"] = "e" * 64
+        response["facts"]["durable_journal"]["head_record_sha256"] = "e" * 64
+    elif mode == "native_timeline_changed_request":
+        rows[0]["request_hash"] = "sha256:" + "e" * 64
+    elif mode == "native_timeline_changed_kind_hash":
+        rows[0]["effect_kind_sha256"] = "e" * 64
+    elif mode == "native_timeline_private_kind":
+        rows[0]["effect_kind"] = "PRIVATE-kind-🧪"
+    elif mode == "native_timeline_changed_provider":
+        rows[0]["provider_sequence"] = 99
+    elif mode == "native_timeline_boolean_sequence":
+        rows[0]["sequence_number"] = True
+    elif mode == "native_timeline_changed_state":
+        rows[0]["state"] = "interrupted_indeterminate"
+    elif mode == "native_timeline_private_payload":
+        rows[0]["request"] = "PRIVATE-request-body"
+    elif mode == "native_timeline_wrong_scope":
+        page["scope"] = "native_replay_verified"
+    elif mode == "native_timeline_excessive_page":
+        rows.append(dict(rows[-1]))
+
 encoded = json.dumps(response, separators=(",", ":"), sort_keys=True)
 if mode == "duplicate":
     encoded = encoded[:-1] + ',"verdict":"verified"}'

@@ -19,6 +19,7 @@ type KeyCase = { name: string; input_hex: string; anchor: string; format: Exclud
   expected_drain_archive_sha256?: string; drain_archive_facts?: NativeSessionDrainArchiveFacts;
   incident_graph_report?: SourceGraphCommitment;
   native_facts?: NativeSessionForensicsFacts;
+  timeline_from?: number;
   session_facts?: SignedSessionFacts;
   ltv_facts?: LtvEvidenceFacts;
   expected: string; artifact_sha256: string };
@@ -374,11 +375,35 @@ for (const observation of cases.filter((item) => item.format === "native-session
     const verified = await verifyArtifact(Buffer.from(observation.input_hex, "hex"), observation.anchor,
       { verifier: resolve("verifier"), format: "native-session-forensics",
         graphReport: observation.graph_report_path,
+        timelineFrom: observation.timeline_from,
         expectedSessionNonce: observation.expected_session_nonce,
         expectedAdmissionSha256: observation.expected_admission_sha256 });
     if (observation.expected !== "verified" || verified.format !== "native-session-forensics"
         || verified.scope !== "authenticated_supervisor_observations") throw new Error("native-session scope mismatch");
     assert.deepEqual(verified.facts, observation.native_facts, observation.name);
+    if (observation.timeline_from !== undefined) {
+      const page = verified.facts.timeline_page;
+      assert(page !== undefined);
+      const first: number = page.first_sequence;
+      const next: number | null = page.next_sequence;
+      const scope: "authenticated_host_io_provider_calls" = page.scope;
+      assert.equal(first, observation.timeline_from);
+      assert.equal(scope, "authenticated_host_io_provider_calls");
+      assert(page.events.length <= 32);
+      assert.equal(next, observation.native_facts?.timeline_page?.next_sequence);
+      for (const event of page.events) {
+        const state: "provider_returned" | "interrupted_indeterminate" = event.state;
+        const providerSequence: number = event.provider_sequence;
+        const kind: string | null = event.effect_kind;
+        const kindHash: string = event.effect_kind_sha256;
+        assert(["provider_returned", "interrupted_indeterminate"].includes(state));
+        assert.equal(providerSequence + 1, event.sequence_number);
+        assert.equal(typeof kindHash, "string");
+        assert(kind === null || !kind.includes("PRIVATE-"));
+      }
+    } else {
+      assert.equal(verified.facts.timeline_page, undefined);
+    }
     const epoch: string = verified.facts.security_epoch;
     const replay: false = verified.facts.replay_certified;
     const cleanup: false = verified.facts.quiescence_certified;
@@ -432,7 +457,7 @@ for (const observation of cases.filter((item) => item.format === "native-session
   }
 }
 if (nativePositive === 0 || nativeNegative === 0) throw new Error("native-session matrix is missing");
-assert.deepEqual([nativeGraphPositive, nativeGraphNegative], [5, 13],
+assert.deepEqual([nativeGraphPositive, nativeGraphNegative], [6, 14],
   "all accepted and rejected native graph witnesses must execute");
 let archivePositive = 0;
 let archiveNegative = 0;

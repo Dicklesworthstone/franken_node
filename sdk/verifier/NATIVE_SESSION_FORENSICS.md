@@ -196,6 +196,72 @@ guest execution history, and worker cleanup are outside this journal's scope.
 Replay certification, quiescence certification and historical completeness
 remain false, including for an empty signed header or an all-returned prefix.
 
+## Inspecting authenticated provider-call pages
+
+Request a bounded timeline with `--timeline-from` to inspect retained provider
+admissions and return markers. The cursor is one-based and each page contains at
+most 32 calls. The default summary output is unchanged.
+
+```sh
+franken-verifier verify --format native-session-forensics \
+  --trusted-key-hex "$TRUSTED_PRODUCT_ROOT_PUBLIC_KEY_HEX" \
+  --expected-session-nonce "$EXPECTED_SESSION_NONCE" \
+  --expected-admission-sha256 "$EXPECTED_ADMISSION_SHA256" \
+  --timeline-from 1 \
+  < INC-SESSION-UUID.fnforensics.json
+```
+
+The optional `facts.timeline_page` has scope
+`authenticated_host_io_provider_calls`. It contains `first_sequence`,
+`next_sequence`, `total_calls`, `journal_head_sha256` and `events`. Continue
+with `next_sequence` until it is `null`; retain the original artifact SHA-256,
+session/admission identity and journal head when combining pages. The head binds
+each page to the same retained signed prefix. It does not establish that the
+prefix is the worker's latest history.
+
+Each event exposes these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `sequence_number` | One-based call position and display cursor. |
+| `provider_sequence` | Original zero-based provider sequence, bounded to 0–1023. |
+| `effect_kind` | A recognized public host-I/O tag, or `null` for an unknown kind. |
+| `effect_kind_sha256` | Plain lowercase SHA-256 of the original kind's exact UTF-8 bytes, including unknown/private kinds. |
+| `request_hash` | Original signed `sha256:` request commitment; request contents are withheld. |
+| `state` | `provider_returned` or `interrupted_indeterminate`. |
+
+Recognized tags are `fs_read`, `fs_write`, `fs_meta`, `network_send`,
+`network_recv`, `network_request`, `random_read` and `env_read`. Unknown kind
+text is not echoed. A return marker means the supervisor recorded a provider
+return; it does not establish that the operation succeeded, committed, or was
+rolled back. An indeterminate call has no return marker in the retained prefix
+and may not have started. Pages include no request body, provider result, panic
+text or source bytes.
+
+The verifier authenticates every original admission, retained source capsule,
+journal record and outcome before selecting a page. Invalid records outside
+the requested page still reject the input. Requested admission pins and source
+graph witnesses remain mandatory checks. No page upgrades the top-level
+replay, quiescence or historical-completeness claims.
+
+A signed header-only journal accepts cursor 1 and returns an empty page.
+An absent journal returns `JOURNAL_MISSING`, including older v1 exports whose
+outcome contains a WAL but no durable journal. A cursor past the retained call
+count returns `TIMELINE_SEQUENCE_OUT_OF_RANGE`; zero or malformed cursors fail
+argument validation. A final non-newline journal fragment remains torn and is
+ignored, even when it contains an apparent admission or provider-return record.
+Only fully authenticated, newline-terminated records supply page rows.
+
+Rust callers use
+`native_session::inspect_native_session_forensics(input, trusted_root, expected_identity, graph_report_bytes, timeline_from)`,
+where the cursor is `Option<NonZeroUsize>`. Existing summary verification
+functions retain their behavior. Python uses `timeline_from=1`; JavaScript and
+TypeScript use `timelineFrom: 1`. These options also retain their existing
+incident-bundle behavior and remain invalid for other formats. The bindings
+check the requested page, every row's public projection, counts and prefix head
+against the original input bytes before returning a result; the separately
+trusted SDK performs signature verification.
+
 ## Sources retained before guest entry (v3)
 
 Frozen and publisher-capsule native launches retain the existing `FNSGCAP1`

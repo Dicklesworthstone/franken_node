@@ -304,11 +304,34 @@ class SourceCapsuleSummary(TypedDict):
     additional_condition_count: int
 
 
+class NativeSessionTimelineCall(TypedDict):
+    """Signed provider-call metadata; a return marker does not establish success."""
+
+    sequence_number: int
+    provider_sequence: int
+    effect_kind: Literal["fs_read", "fs_write", "fs_meta", "network_send",
+                         "network_recv", "network_request", "random_read", "env_read"] | None
+    effect_kind_sha256: str
+    request_hash: str
+    state: Literal["provider_returned", "interrupted_indeterminate"]
+
+
+class NativeSessionTimelinePage(TypedDict):
+    scope: Literal["authenticated_host_io_provider_calls"]
+    first_sequence: int
+    next_sequence: int | None
+    total_calls: int
+    journal_head_sha256: str
+    events: list[NativeSessionTimelineCall]
+
+
 class _NativeSessionSourceFacts(TypedDict, total=False):
     # Required by v3 and absent from v1/v2; checked before returning a result.
     source_capsule: SourceCapsuleSummary
     # Present only for a requested witness over an authenticated v3 capsule.
     graph_report: SourceGraphCommitment
+    # Explicitly requested signed journal metadata, at most 32 provider calls.
+    timeline_page: NativeSessionTimelinePage
 
 
 class ArchivedAdmission(TypedDict):
@@ -1090,7 +1113,8 @@ def _native_archive_proof_valid(facts: Any, anchor: str) -> bool:
     )
 
 
-def _native_session_valid(facts: Any, anchor: str, graph_report_requested: bool = False) -> bool:
+def _native_session_valid(facts: Any, anchor: str, graph_report_requested: bool = False,
+                          timeline_requested: bool = False) -> bool:
     source_backed = isinstance(facts, dict) and facts.get("schema_version") == "franken-node/native-session-forensics/v3"
     if (not isinstance(facts, dict) or set(facts) != {
             "schema_version", "scope", "session_nonce", "product_root_key_id", "admission_sha256",
@@ -1100,6 +1124,7 @@ def _native_session_valid(facts: Any, anchor: str, graph_report_requested: bool 
             "durable_journal", "replay_certified", "quiescence_certified", "historical_completeness",
             *({"source_capsule"} if source_backed else set()),
             *({"graph_report"} if graph_report_requested else set()),
+            *({"timeline_page"} if timeline_requested else set()),
         }
             or facts["schema_version"] not in ("franken-node/native-session-forensics/v1",
                                                "franken-node/native-session-forensics/v2",
@@ -1408,6 +1433,92 @@ def _fleet_facts_valid(facts: Any, raw_policy: bytes, policy: dict[str, Any], da
     )
 
 
+def _native_timeline_matches(facts: dict[str, Any], first: int, data: bytes) -> bool:
+    """Bind the requested projection to original journal bytes, counts and head."""
+    try:
+        page, summary = facts["timeline_page"], facts["durable_journal"]
+        if (not isinstance(summary, dict) or not isinstance(page, dict)
+                or set(page) != {"scope", "first_sequence", "next_sequence", "total_calls",
+                                 "journal_head_sha256", "events"}
+                or page["scope"] != "authenticated_host_io_provider_calls"
+                or type(page["first_sequence"]) is not int or page["first_sequence"] != first
+                or type(page["total_calls"]) is not int
+                or page["total_calls"] != summary["admitted_provider_calls"]
+                or not 0 <= page["total_calls"] <= 1024 or first > max(1, page["total_calls"])
+                or page["journal_head_sha256"] != summary["head_record_sha256"]):
+            return False
+        journal = json.loads(data.decode("utf-8"), object_pairs_hook=_object)["journal_jsonl"]
+        if not isinstance(journal, str) or len(journal.encode("utf-8")) > 4 * 1024 * 1024:
+            return False
+        fragments = journal.split("\n")
+        lines, torn = fragments[:-1], bool(fragments[-1])
+        if (not 1 <= len(lines) <= 2049 or len(lines) != summary["record_count"]
+                or len(lines) - 1 != summary["event_count"]
+                or torn is not summary["trailing_partial_record"]
+                or len(fragments[-1].encode("utf-8")) > 4096):
+            return False
+        calls: list[dict[str, Any]] = []
+        head, pending = "0" * 64, None
+        public_kinds = {"fs_read", "fs_write", "fs_meta", "network_send", "network_recv",
+                        "network_request", "random_read", "env_read"}
+        for index, line in enumerate(lines):
+            raw = line.encode("utf-8")
+            if len(raw) > 4096:
+                return False
+            record = json.loads(line, object_pairs_hook=_object)
+            payload = json.loads(record["payload_json"], object_pairs_hook=_object)
+            if (payload["schema_version"] != "franken-node/native-effect-journal-record/v1"
+                    or type(payload["event_index"]) is not int or payload["event_index"] != index
+                    or payload["previous_record_sha256"] != head
+                    or any(payload[key] != facts[key] for key in
+                           ("session_nonce", "product_root_key_id", "admission_sha256"))):
+                return False
+            event = payload["event"]
+            if index == 0:
+                if event != {"kind": "header", "scope": "host_io_provider_calls",
+                             "event_cap": 2048, "byte_cap": 4194304}:
+                    return False
+            elif event["kind"] == "admitted":
+                if (pending is not None or len(calls) >= 1024
+                        or type(event["sequence"]) is not int or event["sequence"] != len(calls)
+                        or not isinstance(event["effect_kind"], str)
+                        or not _digest(event["request_hash"])):
+                    return False
+                kind = event["effect_kind"]
+                pending = len(calls)
+                calls.append({
+                    "sequence_number": len(calls) + 1, "provider_sequence": event["sequence"],
+                    "effect_kind": kind if kind in public_kinds else None,
+                    "effect_kind_sha256": hashlib.sha256(kind.encode("utf-8")).hexdigest(),
+                    "request_hash": event["request_hash"], "state": "interrupted_indeterminate",
+                })
+            elif event["kind"] == "provider_returned":
+                if pending is None or type(event["sequence"]) is not int or event["sequence"] != pending:
+                    return False
+                calls[pending]["state"] = "provider_returned"
+                pending = None
+            else:
+                return False
+            head = hashlib.sha256(
+                b"franken-node/native-effect-journal-record/v1\0"
+                + len(raw).to_bytes(8, "big") + raw
+            ).hexdigest()
+        if (head != page["journal_head_sha256"] or len(calls) != page["total_calls"]
+                or summary["returned_provider_calls"] != len(calls) - int(pending is not None)
+                or summary["indeterminate_provider_calls"] != int(pending is not None)):
+            return False
+        rows = calls[first - 1:first - 1 + 32]
+        next_sequence = first + len(rows) if first + len(rows) <= len(calls) else None
+        if (type(page["next_sequence"]) is not type(next_sequence) or page["next_sequence"] != next_sequence
+                or not isinstance(page["events"], list) or len(page["events"]) != len(rows)):
+            return False
+        return all(isinstance(row, dict) and type(row.get("sequence_number")) is int
+                   and type(row.get("provider_sequence")) is int and row == original
+                   for row, original in zip(page["events"], rows))
+    except (KeyError, TypeError, ValueError, UnicodeError, OverflowError, RecursionError):
+        return False
+
+
 def _timeline_matches(page: Any, first: int, total: int, data: bytes) -> bool:
     """Check the requested window and the exact public projection of the verified bytes."""
     try:
@@ -1462,7 +1573,7 @@ def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
                  expected_baseline: str | None = None, graph_report_requested: bool = False,
                  archive_admission_requested: bool = False, timeline_requested: bool = False) -> bool:
     if format == "native-session-forensics":
-        return _native_session_valid(facts, anchor, graph_report_requested)
+        return _native_session_valid(facts, anchor, graph_report_requested, timeline_requested)
     if format == "native-session-cold-archive":
         return _native_archive_valid(facts, anchor, archive_admission_requested)
     if format == "native-session-archive-proof":
@@ -1692,9 +1803,13 @@ def verify_artifact(
 ) -> Verification:
     """Authenticate raw artifact bytes using an explicit trusted executable/key.
 
-    ``timeline_from`` selects up to 32 signed incident events, starting at a
-    one-based sequence. Follow ``timeline_page.next_sequence`` until it is None.
-    Only event metadata and effect dispositions are exposed.
+    ``timeline_from`` selects up to 32 signed incident events or native-session
+    provider calls, starting at a one-based sequence. Follow
+    ``timeline_page.next_sequence`` until it is None. Native pages expose only
+    request commitments, recognized public kinds, and observed return markers;
+    an indeterminate call might not have started. Neither state proves success.
+    Missing native journals are unavailable rather than empty. Every retained
+    record must authenticate before any page is returned.
     ``graph_report`` supplies a bounded regular SourceGraphReport JSON file for
     incident-bundle, native-session-forensics or publisher-source formats. The
     returned commitment must match the caller-read report and authenticated
@@ -1785,9 +1900,10 @@ def verify_artifact(
     if not isinstance(format, str) or format not in _SCOPES:
         raise VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format")
     if timeline_from is not None and (
-        format != "incident-bundle" or type(timeline_from) is not int or not 1 <= timeline_from <= 2**53 - 1
+        format not in ("incident-bundle", "native-session-forensics")
+        or type(timeline_from) is not int or not 1 <= timeline_from <= 2**53 - 1
     ):
-        raise VerifierError("INPUT_INVALID", "timeline_from requires an incident bundle and a positive safe integer")
+        raise VerifierError("INPUT_INVALID", "timeline_from requires an incident bundle or native session and a positive safe integer")
     input_limit = (MAX_NATIVE_SESSION_INPUT_BYTES if format == "native-session-forensics" else
                    MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES if format == "native-session-cold-archive" else
                    MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES if format == "native-session-archive-proof" else
@@ -1992,8 +2108,10 @@ def verify_artifact(
                                  revocation_anchor, provenance_anchor, evaluation_time, max_revocation_age_secs,
                                  incident_anchor, expected_baseline_integrity_hash,
                                  graph_report_path is not None, expected_session_nonce is not None, timeline_from is not None))
-            or (timeline_from is not None and not _timeline_matches(
-                result["facts"]["timeline_page"], timeline_from, result["facts"]["event_count"], data))
+            or (timeline_from is not None and not (
+                _native_timeline_matches(result["facts"], timeline_from, data)
+                if format == "native-session-forensics" else
+                _timeline_matches(result["facts"]["timeline_page"], timeline_from, result["facts"]["event_count"], data)))
             or (format == "ltv-evidence" and not _ltv_policy_matches(result["facts"], data))):
         raise VerifierError("PROTOCOL_INVALID", "verification response does not match the request")
     if graph_report_path is not None:

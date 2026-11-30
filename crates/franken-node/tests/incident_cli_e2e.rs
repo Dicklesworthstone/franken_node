@@ -3689,7 +3689,10 @@ fn configured_native_replay_retains_completion_and_failure_without_a_capture_fla
             let mut command = Command::new(resolve_binary_path());
             command.current_dir(workspace.path()).args(args);
             for (name, _) in std::env::vars_os() {
-                if name.to_str().is_some_and(|name| name.starts_with("FRANKEN_NODE_")) {
+                if name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("FRANKEN_NODE_"))
+                {
                     command.env_remove(name);
                 }
             }
@@ -3778,7 +3781,11 @@ fn configured_native_replay_retains_completion_and_failure_without_a_capture_fla
             "throw new Error('LIVE_MODULE_MUST_NOT_RUN');\n",
         )
         .unwrap();
-        fs::write(workspace.path().join("input.txt"), "LIVE_INPUT_MUST_NOT_BE_READ").unwrap();
+        fs::write(
+            workspace.path().join("input.txt"),
+            "LIVE_INPUT_MUST_NOT_BE_READ",
+        )
+        .unwrap();
         let replay = execute_native_replay_with(&bundle_name, &invoke);
         assert!(
             replay.status.success(),
@@ -3793,7 +3800,11 @@ fn configured_native_replay_retains_completion_and_failure_without_a_capture_fla
         assert_eq!(replay["execution_result"]["module_load_disabled"], false);
         assert_eq!(
             replay["execution_result"]["verification_scope"],
-            if failing { "guest_failure_prefix" } else { "guest_execution" }
+            if failing {
+                "guest_failure_prefix"
+            } else {
+                "guest_execution"
+            }
         );
     }
 }

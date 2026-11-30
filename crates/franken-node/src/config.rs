@@ -7700,8 +7700,7 @@ registry_signing_key = "x8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8c="
                 decision.field == "runtime.capture_replay" && decision.stage == MergeStage::Env
             }));
             assert_eq!(
-                resolved.config.runtime.frozen_modules,
-                None,
+                resolved.config.runtime.frozen_modules, None,
                 "source defaults are resolved at execution admission, after CLI overrides"
             );
         }
@@ -7718,8 +7717,11 @@ registry_signing_key = "x8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8c="
             .to_string()
             .contains("FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY")
         );
-        std::fs::write(&path, format!("{baseline}\n[runtime]\ncapture_replay = 'true'\n"))
-            .unwrap();
+        std::fs::write(
+            &path,
+            format!("{baseline}\n[runtime]\ncapture_replay = 'true'\n"),
+        )
+        .unwrap();
         assert!(
             Config::resolve_with_env(
                 Some(&path),
@@ -7746,7 +7748,10 @@ registry_signing_key = "x8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8c="
         config.security.child_process_spawn = Some(child_process_spawn_fixture());
         let subject = config.child_process_spawn_policy_subject().unwrap();
         config.runtime.capture_replay = Some(true);
-        assert_ne!(config.child_process_spawn_policy_subject().unwrap(), subject);
+        assert_ne!(
+            config.child_process_spawn_policy_subject().unwrap(),
+            subject
+        );
     }
 
     #[test]

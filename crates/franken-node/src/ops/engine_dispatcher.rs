@@ -18573,10 +18573,8 @@ mod tests {
                     config.runtime.frozen_modules = source_mode;
                     config.runtime.module_conditions = vec!["production".to_string()];
                     let original = config.clone();
-                    let selected = EngineDispatcher::apply_replay_capture_defaults(
-                        &mut config,
-                        requested,
-                    );
+                    let selected =
+                        EngineDispatcher::apply_replay_capture_defaults(&mut config, requested);
                     let expected = requested || configured == Some(true);
                     assert_eq!(selected, expected);
                     assert_eq!(

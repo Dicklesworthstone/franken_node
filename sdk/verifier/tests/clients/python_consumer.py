@@ -107,6 +107,7 @@ for case in cases:
                                  expected_graph_input_hash=case.get("expected_graph_input_hash"),
                                  expected_resolution_hash=case.get("expected_resolution_hash"),
                                  graph_report=Path(case["graph_report_path"]) if "graph_report_path" in case else None,
+                                 timeline_from=case.get("timeline_from"),
                                  expected_session_nonce=case.get("expected_session_nonce"),
                                  expected_admission_sha256=case.get("expected_admission_sha256"),
                                  expected_archive_root_sha256=case.get("expected_archive_root_sha256"),
@@ -156,6 +157,9 @@ for case in cases:
             assert result["facts"]["quiescence_certified"] is False
             assert result["facts"]["historical_completeness"] is False
             assert isinstance(result["facts"]["security_epoch"], str)
+            assert ("timeline_page" in result["facts"]) == ("timeline_from" in case)
+            if "timeline_from" in case:
+                assert "PRIVATE-" not in json.dumps(result["facts"]["timeline_page"])
         elif case["format"] == "native-session-cold-archive":
             assert result["scope"] == "authenticated_archived_supervisor_observations"
             assert result["facts"] == case["archive_facts"], case["name"]
@@ -1418,8 +1422,61 @@ for mode in ltv_controls:
         print(json.dumps({"case": f"protocol_{mode}", "result": error.code}), flush=True)
     else:
         raise AssertionError(f"protocol_{mode}")
+# Compare actual child responses against a genuine independently generated
+# journal. These transport controls make no signature-verification claim.
+native_timeline_case = next(case for case in cases if case["name"] == "native_timeline_page_1")
+native_timeline_original = json.loads(bytes.fromhex(native_timeline_case["input_hex"]))
+native_timeline_controls = [
+    "missing", "truncated", "wrong_next", "wrong_first", "wrong_total", "wrong_head",
+    "head_consistent_lie", "changed_request", "changed_kind_hash", "private_kind",
+    "changed_provider", "boolean_sequence", "changed_state", "private_payload",
+    "wrong_scope", "excessive_page",
+]
+
+
+def native_timeline_control(mode: str, first: int | None = 1):
+    evidence = dict(native_timeline_original)
+    evidence["protocol_control"] = "native_timeline_" + mode
+    evidence["protocol_facts"] = native_timeline_case["native_facts"]
+    return verify_artifact(json.dumps(evidence).encode(), native_timeline_case["anchor"],
+                           verifier=str(root / "fake_verifier"), format="native-session-forensics",
+                           timeline_from=first)
+
+
+assert native_timeline_control("valid")["facts"] == native_timeline_case["native_facts"]
+for mode in native_timeline_controls:
+    try:
+        native_timeline_control(mode)
+    except VerifierError as error:
+        assert error.code == "PROTOCOL_INVALID", (mode, error.code)
+        assert "PRIVATE-" not in str(error)
+    else:
+        raise AssertionError("native timeline protocol control accepted: " + mode)
+for first in [None, 2]:
+    try:
+        native_timeline_control("valid", first)
+    except VerifierError as error:
+        assert error.code == "PROTOCOL_INVALID", (first, error.code)
+    else:
+        raise AssertionError("unsolicited or mismatched native timeline page accepted")
+for first in [0, -1, True, 2**53, "1"]:
+    try:
+        native_timeline_control("valid", first)
+    except VerifierError as error:
+        assert error.code == "INPUT_INVALID", (first, error.code)
+    else:
+        raise AssertionError("invalid native timeline cursor accepted")
+try:
+    verify_artifact(b"{}", native_timeline_case["anchor"], verifier=str(root / "fake_verifier"),
+                    format="native-session-archive-proof", timeline_from=1)
+except VerifierError as error:
+    assert error.code == "INPUT_INVALID"
+else:
+    raise AssertionError("timeline option accepted for an unrelated format")
+
 print(json.dumps({"consumer": "python", "matrix_cases": len(cases),
                   "transport_cases": check_bounded_transport(),
+                  "native_timeline_controls": len(native_timeline_controls) + 9,
                   "client_cases": len(client_controls) + len(publisher_trust_inputs) + identity_client_cases + graph_client_cases + archive_client_cases + drain_client_cases + len(promotion_inputs),
                   "protocol_cases": len(controls) + len(run_controls) + len(runtime_controls)
                   + len(resolution_controls) + len(publisher_controls) + len(publisher_host_positives)

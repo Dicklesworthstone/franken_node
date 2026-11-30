@@ -3806,15 +3806,9 @@ mod tests {
         let pointer = fs::read(f.store.pointer_path()).unwrap();
         let recovery = f
             .store
-            .recover_from_crash_loop(
-                &lock,
-                &f.authority,
-                "v2",
-                crossing,
-                &policy,
-                105,
-                &|_| Ok(()),
-            )
+            .recover_from_crash_loop(&lock, &f.authority, "v2", crossing, &policy, 105, &|_| {
+                Ok(())
+            })
             .unwrap();
         assert_eq!(
             recovery.outcome,
@@ -3941,12 +3935,7 @@ mod tests {
                     &lock,
                     &f.authority,
                     "v1",
-                    indeterminate_native_run(
-                        "v1",
-                        10_000,
-                        100_000,
-                        NativeRunOutcome::Completed,
-                    ),
+                    indeterminate_native_run("v1", 10_000, 100_000, NativeRunOutcome::Completed,),
                 )
                 .is_err(),
             "critical retained marks cannot be evicted to make room"
@@ -3956,7 +3945,11 @@ mod tests {
         let error = reopened
             .enforce_release_execution_health(&f.authority, "v1")
             .unwrap_err();
-        assert!(error.to_string().contains("exhausted its retained native-failure history"));
+        assert!(
+            error
+                .to_string()
+                .contains("exhausted its retained native-failure history")
+        );
         let pointer = fs::read(f.store.pointer_path()).unwrap();
         assert!(
             f.store

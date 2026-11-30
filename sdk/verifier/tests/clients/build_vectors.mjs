@@ -2025,6 +2025,115 @@ nativeOutcome(nativeContradiction, contradictoryOutcome, {
 nativeJournal(nativeContradiction, [nativeAdmit(0), nativeReturn(0)]);
 addNative("native_complete_outcome_contradicts_durable_return", nativeContradiction, "JOURNAL_INVALID");
 
+// Provider-call pages are computed independently from the original generated
+// event list. They retain the signed prefix head and never copy private kind text.
+const nativeTimelineEvents = [];
+const nativeTimelineRows = [];
+const publicNativeKinds = ["fs_read", "fs_write", "fs_meta", "network_send", "network_recv",
+  "network_request", "random_read", "env_read"];
+for (let sequence = 0; sequence < 33; sequence++) {
+  const effectKind = sequence === 0 ? "PRIVATE-kind-🧪" : publicNativeKinds[(sequence - 1) % publicNativeKinds.length];
+  const requestHash = "sha256:" + hash("PRIVATE-request-" + sequence);
+  nativeTimelineEvents.push({ kind: "admitted", sequence, effect_kind: effectKind, request_hash: requestHash });
+  if (sequence < 32) nativeTimelineEvents.push(nativeReturn(sequence));
+  nativeTimelineRows.push({
+    sequence_number: sequence + 1, provider_sequence: sequence,
+    effect_kind: sequence === 0 ? null : effectKind, effect_kind_sha256: hash(effectKind),
+    request_hash: requestHash, state: sequence < 32 ? "provider_returned" : "interrupted_indeterminate",
+  });
+}
+const nativeTimeline = nativeJournal(nativeFixture(), nativeTimelineEvents);
+function withNativeTimeline(fixture, first, rows) {
+  const paged = clone(fixture);
+  const events = rows.slice(first - 1, first - 1 + 32);
+  paged.facts.timeline_page = {
+    scope: "authenticated_host_io_provider_calls", first_sequence: first,
+    next_sequence: first + events.length <= rows.length ? first + events.length : null,
+    total_calls: rows.length, journal_head_sha256: fixture.facts.durable_journal.head_record_sha256,
+    events,
+  };
+  return paged;
+}
+addNative("native_timeline_summary_33", nativeTimeline);
+for (const first of [1, 32, 33]) {
+  addNative("native_timeline_page_" + first, withNativeTimeline(nativeTimeline, first, nativeTimelineRows),
+    "verified", { timeline_from: first, ...nativePins(nativeTimeline) });
+}
+addNative("native_timeline_out_of_range", nativeTimeline, "TIMELINE_SEQUENCE_OUT_OF_RANGE",
+  { timeline_from: 34 });
+addNative("native_timeline_large_cursor", nativeTimeline, "TIMELINE_SEQUENCE_OUT_OF_RANGE",
+  { timeline_from: 2_147_483_647 });
+addNative("native_timeline_missing_journal", nativePending, "JOURNAL_MISSING", { timeline_from: 1 });
+addNative("native_timeline_empty_journal",
+  withNativeTimeline(nativeJournal(nativeFixture(), []), 1, []), "verified", { timeline_from: 1 });
+const nativeTimelineTorn = nativeJournal(nativeFixture(),
+  [{ kind: "admitted", sequence: 0, effect_kind: "fs_write", request_hash: "sha256:" + hash("torn") }], true);
+addNative("native_timeline_torn_return_unproven", withNativeTimeline(nativeTimelineTorn, 1, [{
+  sequence_number: 1, provider_sequence: 0, effect_kind: "fs_write",
+  effect_kind_sha256: hash("fs_write"), request_hash: "sha256:" + hash("torn"),
+  state: "interrupted_indeterminate",
+}]), "verified", { timeline_from: 1 });
+const nativeTimelineForeignRecord = clone(nativeTimeline);
+{
+  const records = nativeTimelineForeignRecord.bundle.journal_jsonl.trimEnd().split("\n");
+  const last = JSON.parse(records.at(-1));
+  last.signature_hex = "00".repeat(64);
+  records[records.length - 1] = ordered(last);
+  nativeTimelineForeignRecord.bundle.journal_jsonl = records.join("\n") + "\n";
+}
+addNative("native_timeline_bad_signature_outside_page", nativeTimelineForeignRecord,
+  "SIGNATURE_INVALID", { timeline_from: 1 });
+addNative("native_timeline_foreign_root", nativeTimeline, "SIGNER_UNTRUSTED",
+  { timeline_from: 1, anchor: foreign });
+addNative("native_timeline_wrong_admission_pin", nativeTimeline, "EXPECTED_NATIVE_IDENTITY_MISMATCH",
+  { timeline_from: 1, ...nativePins(nativeTimeline), expected_admission_sha256: "b".repeat(64) });
+addNative("native_timeline_contradictory_outcome", nativeContradiction, "JOURNAL_INVALID", { timeline_from: 1 });
+const nativeTimelineBadOutcome = clone(nativeDurable);
+nativeTimelineBadOutcome.bundle.outcome.signature_hex = "00".repeat(64);
+addNative("native_timeline_bad_outcome_signature", nativeTimelineBadOutcome, "SIGNATURE_INVALID",
+  { timeline_from: 1 });
+const nativeTimelineWithGraph = withNativeTimeline(
+  nativeJournal(clone(nativeGraphPending), nativeTimelineEvents), 33, nativeTimelineRows);
+nativeTimelineWithGraph.facts.graph_report = clone(graphCommitment);
+addNative("native_timeline_graph_and_identity_pins", nativeTimelineWithGraph, "verified", {
+  timeline_from: 33, graph_report_path: graphReportPath, ...nativePins(nativeTimelineWithGraph),
+});
+addNative("native_timeline_changed_graph", nativeTimelineWithGraph, "GRAPH_REPORT_INVALID", {
+  timeline_from: 33, graph_report_path: changedGraphReportPath, ...nativePins(nativeTimelineWithGraph),
+});
+
+const nativeTimelineBadAdmission = clone(nativeTimeline);
+nativeTimelineBadAdmission.bundle.admission_receipt.signature_hex = "00".repeat(64);
+addNative("native_timeline_bad_admission_signature", nativeTimelineBadAdmission,
+  "SIGNATURE_INVALID", { timeline_from: 1 });
+const nativeTimelineBadSources = clone(nativeTimelineWithGraph);
+nativeTimelineBadSources.bundle.source_capsule_base64 = Buffer.from("PRIVATE-corrupt-source").toString("base64");
+addNative("native_timeline_bad_retained_sources", nativeTimelineBadSources,
+  "SOURCE_CAPSULE_INVALID", { timeline_from: 33 });
+
+// Rust's Unicode White_Space classification is authoritative. JS trim drops
+// U+FEFF and Python strip drops U+001C..001F, but all five are nonblank to Rust.
+// Unknown names remain withheld and retain their exact UTF-8 commitment.
+for (const codepoint of [0xfeff, 0x1c, 0x1d, 0x1e, 0x1f]) {
+  const kind = String.fromCodePoint(codepoint);
+  const requestHash = "sha256:" + hash("unicode-kind-" + codepoint);
+  const fixture = nativeJournal(nativeFixture(), [
+    { kind: "admitted", sequence: 0, effect_kind: kind, request_hash: requestHash },
+  ]);
+  addNative("native_timeline_unknown_kind_u" + codepoint.toString(16),
+    withNativeTimeline(fixture, 1, [{
+      sequence_number: 1, provider_sequence: 0, effect_kind: null,
+      effect_kind_sha256: hash(kind), request_hash: requestHash, state: "interrupted_indeterminate",
+    }]), "verified", { timeline_from: 1 });
+}
+// Removing a redundant binding-side check must not weaken the signed SDK
+// journal semantics: empty or Rust-whitespace-only kinds still fail.
+for (const [name, kind] of [["empty", ""], ["nbsp", "\u00a0"], ["nel", "\u0085"], ["em_space", "\u2003"]]) {
+  addNative("native_timeline_blank_kind_" + name, nativeJournal(nativeFixture(), [
+    { kind: "admitted", sequence: 0, effect_kind: kind, request_hash: "sha256:" + "d".repeat(64) },
+  ]), "JOURNAL_INVALID", { timeline_from: 1 });
+}
+
 // Public-key session attestations, produced independently of the Rust SDK.
 // The test signer chooses canonical opaque step tags; the public transcript
 // authenticates those statements, without claiming to reconstruct private HMACs.

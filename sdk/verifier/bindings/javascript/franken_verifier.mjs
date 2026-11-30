@@ -451,14 +451,15 @@ function nativeArchiveProofValid(facts, anchor) {
       "quiescence_certified", "historical_completeness"].every((key) => facts[key] === false);
 }
 
-function nativeSessionValid(facts, anchor, graphReportRequested = false) {
+function nativeSessionValid(facts, anchor, graphReportRequested = false, timelineRequested = false) {
   const sourceBacked = object(facts) && facts.schema_version === "franken-node/native-session-forensics/v3";
   if (!keys(facts, ["schema_version", "scope", "session_nonce", "product_root_key_id", "admission_sha256",
     "project_root", "entrypoint", "security_epoch", "admitted_at", "observed_at", "outcome_kind",
     "process_observation", "effect_observation", "containment_empty_observed", "completed_provider_calls",
     "indeterminate_provider_calls", "final_ledger_effect_count", "failed_effect_count", "journal_complete",
     "durable_journal", "replay_certified", "quiescence_certified", "historical_completeness",
-    ...(sourceBacked ? ["source_capsule"] : []), ...(graphReportRequested ? ["graph_report"] : [])])
+    ...(sourceBacked ? ["source_capsule"] : []), ...(graphReportRequested ? ["graph_report"] : []),
+    ...(timelineRequested ? ["timeline_page"] : [])])
       || !["franken-node/native-session-forensics/v1", "franken-node/native-session-forensics/v2",
         "franken-node/native-session-forensics/v3"].includes(facts.schema_version)
       || facts.scope !== "authenticated_supervisor_observations"
@@ -774,6 +775,79 @@ function fleetFactsValid(facts, trusted, bytes, coordinator) {
 }
 
 // Match exactly the bounded public projection of the authenticated input bytes.
+function nativeTimelineMatches(facts, first, bytes) {
+  // The trusted SDK authenticates every signature first. Check that the child
+  // returned exactly the requested public projection of these original bytes.
+  try {
+    const page = facts.timeline_page;
+    const summary = facts.durable_journal;
+    if (!object(summary) || !keys(page, ["scope", "first_sequence", "next_sequence",
+      "total_calls", "journal_head_sha256", "events"])
+        || page.scope !== "authenticated_host_io_provider_calls" || page.first_sequence !== first
+        || !count(page.total_calls) || page.total_calls > 1024
+        || page.total_calls !== summary.admitted_provider_calls || first > Math.max(1, page.total_calls)
+        || page.journal_head_sha256 !== summary.head_record_sha256) return false;
+    const input = sessionPolicyJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    const journal = input.journal_jsonl;
+    if (typeof journal !== "string" || Buffer.byteLength(journal, "utf8") > 4 * 1024 * 1024) return false;
+    const fragments = journal.split("\n");
+    const suffix = fragments.pop();
+    if (fragments.length < 1 || fragments.length > 2049
+        || fragments.length !== summary.record_count || fragments.length - 1 !== summary.event_count
+        || (suffix.length > 0) !== summary.trailing_partial_record
+        || Buffer.byteLength(suffix, "utf8") > 4096) return false;
+    const calls = [];
+    let head = "0".repeat(64), pending = null;
+    const publicKinds = new Set(["fs_read", "fs_write", "fs_meta", "network_send", "network_recv",
+      "network_request", "random_read", "env_read"]);
+    for (const [index, line] of fragments.entries()) {
+      const raw = Buffer.from(line, "utf8");
+      if (raw.length > 4096) return false;
+      const record = sessionPolicyJson(line);
+      const payload = sessionPolicyJson(record.payload_json);
+      if (payload.schema_version !== "franken-node/native-effect-journal-record/v1"
+          || payload.event_index !== index || payload.previous_record_sha256 !== head
+          || ["session_nonce", "product_root_key_id", "admission_sha256"].some((key) =>
+            payload[key] !== facts[key])) return false;
+      const event = payload.event;
+      if (index === 0) {
+        if (!keys(event, ["kind", "scope", "event_cap", "byte_cap"]) || event.kind !== "header"
+            || event.scope !== "host_io_provider_calls" || event.event_cap !== 2048
+            || event.byte_cap !== 4194304) return false;
+      } else if (event.kind === "admitted") {
+        if (pending !== null || calls.length >= 1024 || event.sequence !== calls.length
+            || typeof event.effect_kind !== "string"
+            || !digest(event.request_hash)) return false;
+        pending = calls.length;
+        calls.push({
+          sequence_number: calls.length + 1, provider_sequence: event.sequence,
+          effect_kind: publicKinds.has(event.effect_kind) ? event.effect_kind : null,
+          effect_kind_sha256: createHash("sha256").update(event.effect_kind, "utf8").digest("hex"),
+          request_hash: event.request_hash, state: "interrupted_indeterminate",
+        });
+      } else if (event.kind === "provider_returned") {
+        if (pending === null || event.sequence !== pending) return false;
+        calls[pending].state = "provider_returned";
+        pending = null;
+      } else return false;
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64BE(BigInt(raw.length));
+      head = createHash("sha256").update("franken-node/native-effect-journal-record/v1\0")
+        .update(length).update(raw).digest("hex");
+    }
+    if (head !== page.journal_head_sha256 || calls.length !== page.total_calls
+        || summary.returned_provider_calls !== calls.length - Number(pending !== null)
+        || summary.indeterminate_provider_calls !== Number(pending !== null)) return false;
+    const rows = calls.slice(first - 1, first - 1 + 32);
+    const next = first + rows.length <= calls.length ? first + rows.length : null;
+    return page.next_sequence === next && Array.isArray(page.events) && page.events.length === rows.length
+      && rows.every((source, index) => keys(page.events[index], Object.keys(source))
+        && Object.keys(source).every((key) => page.events[index][key] === source[key]));
+  } catch {
+    return false;
+  }
+}
+
 function timelineMatches(page, first, total, bytes) {
   try {
     const { timeline } = sessionPolicyJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
@@ -811,7 +885,7 @@ function timelineMatches(page, first, total, bytes) {
 function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
   revocationAnchor, provenanceAnchor, evaluationTime, maxAge, incidentAnchor, expectedBaseline,
   graphReportRequested = false, archiveAdmissionRequested = false, timelineRequested = false) {
-  if (format === "native-session-forensics") return nativeSessionValid(facts, anchor, graphReportRequested);
+  if (format === "native-session-forensics") return nativeSessionValid(facts, anchor, graphReportRequested, timelineRequested);
   if (format === "native-session-cold-archive") return nativeArchiveValid(facts, anchor, archiveAdmissionRequested);
   if (format === "native-session-archive-proof") return nativeArchiveProofValid(facts, anchor);
   if (format === "native-session-drain-archive") return nativeDrainArchiveValid(facts, anchor);
@@ -1003,8 +1077,9 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     signatureHex, timeoutMs = 10_000 } = options ?? {};
   if (!(data instanceof Uint8Array)) throw new VerifierError("INPUT_INVALID", "data must contain the original bytes");
   if (typeof format !== "string" || !Object.hasOwn(SCOPES, format)) throw new VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format");
-  if (timelineFrom !== undefined && (format !== "incident-bundle" || !Number.isSafeInteger(timelineFrom) || timelineFrom < 1)) {
-    throw new VerifierError("INPUT_INVALID", "timelineFrom requires an incident bundle and a positive safe integer");
+  if (timelineFrom !== undefined && (!["incident-bundle", "native-session-forensics"].includes(format)
+      || !Number.isSafeInteger(timelineFrom) || timelineFrom < 1)) {
+    throw new VerifierError("INPUT_INVALID", "timelineFrom requires an incident bundle or native session and a positive safe integer");
   }
   const inputLimit = format === "native-session-forensics" ? MAX_NATIVE_SESSION_INPUT_BYTES
     : format === "native-session-cold-archive" ? MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES
@@ -1181,7 +1256,9 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
             : factsValid(result.facts, format, anchor, runAnchor, runtimeAnchor,
               revocationAnchor, provenanceAnchor, evaluationTime, maxRevocationAgeSecs,
               incidentAnchor, expectedBaselineIntegrityHash, graphReport !== undefined, expectedSessionNonce !== undefined, timelineFrom !== undefined))
-          || (timelineFrom !== undefined && !timelineMatches(result.facts.timeline_page, timelineFrom, result.facts.event_count, bytes))
+          || (timelineFrom !== undefined && !(format === "native-session-forensics"
+            ? nativeTimelineMatches(result.facts, timelineFrom, bytes)
+            : timelineMatches(result.facts.timeline_page, timelineFrom, result.facts.event_count, bytes)))
           || (format === "ltv-evidence" && !ltvPolicyMatches(result.facts, bytes))) {
         return reject(new VerifierError("PROTOCOL_INVALID", "verification response does not match the request"));
       }
