@@ -84,6 +84,14 @@ for (const test of cases) {
       for (const field of ["original_receipt_signatures_verified", "replay_certified",
         "quiescence_certified", "historical_completeness"]) assert.equal(result.facts[field], false);
       assert.equal(JSON.stringify(result.facts).includes("PRIVATE-"), false);
+    } else if (test.format === "native-session-archive-proof") {
+      assert.equal(result.scope, "authenticated_archived_session_membership");
+      assert.deepEqual(result.facts, test.archive_proof_facts, test.name);
+      assert.equal(result.facts.proof_sha256, result.artifact_sha256);
+      for (const field of ["archive_population_verified", "original_receipt_signatures_verified",
+        "replay_certified", "quiescence_certified", "historical_completeness"]) assert.equal(result.facts[field], false);
+      assert.equal(JSON.stringify(result.facts).includes("PRIVATE-"), false);
+      assert.equal(Object.hasOwn(result.facts, "entry"), false);
     } else if (test.format === "native-session-drain-archive") {
       assert.equal(result.scope, "authenticated_historical_released_drains");
       assert.deepEqual(result.facts, test.drain_archive_facts, test.name);
@@ -202,7 +210,7 @@ for (const test of cases) {
   } catch (error) {
     assert(error instanceof VerifierError, `${test.name}: ${error}`);
     assert.equal(error.code, test.expected, test.name);
-    if (["publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "native-session-drain-archive", "signed-session"].includes(test.format)) assert.equal(error.message.includes("PRIVATE-"), false);
+    if (["publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "native-session-archive-proof", "native-session-drain-archive", "signed-session"].includes(test.format)) assert.equal(error.message.includes("PRIVATE-"), false);
     console.log(JSON.stringify({ case: test.name, result: error.code }));
   }
 }

@@ -693,6 +693,79 @@ compatibility, not live compaction or recovery qualification. Independently
 Node-signed language-client vectors also cover v2 identity signatures, nonce and
 epoch bindings, population pins, and refusal of identity injection into v1.
 
+### Export one archived session without disclosing its neighbors
+
+`franken-node incident capture --from-session UUID --out session.json --json`
+first exports the original per-session receipts when available. After clean
+session compaction has retired those receipts, it exports a selective Merkle
+membership proof from the protected cold archive. Moving the operator's archive
+copy does not remove this capability. Existing conflicting hot records, invalid
+archive signatures or content addresses, and missing committed sources fail
+closed; export never repairs or signs evidence.
+
+The JSON command report identifies the resulting `format`. For an archived
+session it is `native-session-archive-proof`:
+
+```sh
+franken-verifier verify --format native-session-archive-proof \
+  --trusted-key-hex "$ENROLLED_PRODUCT_ROOT_HEX" \
+  --expected-session-nonce "$RECORDED_SESSION_NONCE" \
+  --expected-admission-sha256 "$RECORDED_ADMISSION_SHA256" \
+  --expected-archive-root-sha256 "$RECORDED_ARCHIVE_MERKLE_ROOT" \
+  < session.json
+```
+
+The standalone Rust API is
+`native_session::verify_native_session_archive_proof(bytes, &trusted_root,
+expected_admission, expected_root)`. Callers with a complete archive can create
+the same proof using `create_native_session_archive_proof`. Creation authenticates
+the entire input archive before selecting a session; it needs only the enrolled
+public key and never creates a signature. The proof retains the original signed
+archive metadata, the selected admission/outcome and optional v2 identity, its
+leaf index, and at most fourteen sibling hashes. Other sessions' paths, sources,
+admissions and outcomes are excluded. Signed operator/reason metadata and the
+selected session's own private fields remain in the artifact.
+
+Verification binds the path's length and odd-node duplication to the signed
+population count, checks the original archive signature and selected leaf, and
+optionally pins the independently retained admission and Merkle root. Its scope
+is `authenticated_archived_session_membership`. `archive_session_count` reports
+the signed count; `archive_population_verified` remains false because this
+selective verifier did not receive the other sessions. Original admission/outcome
+signature verification, replay, quiescence and historical completeness also
+remain false.
+
+The Python and JavaScript/TypeScript clients accept the same format and pins.
+Keep the proof as its original bytes; the clients check that the verifier's
+proof digest matches the supplied artifact and preserve the narrow membership
+scope:
+
+```python
+verified = verify_artifact(
+    proof_bytes,
+    enrolled_product_root_hex,
+    verifier="/trusted/bin/franken-verifier",
+    format="native-session-archive-proof",
+    expected_session_nonce=recorded_session_nonce,
+    expected_admission_sha256=recorded_admission_sha256,
+    expected_archive_root_sha256=retained_population_root,
+)
+assert verified["facts"]["archive_population_verified"] is False
+```
+
+```typescript
+const verified = await verifyArtifact(proofBytes, enrolledProductRootHex, {
+  verifier: "/trusted/bin/franken-verifier",
+  format: "native-session-archive-proof",
+  expectedSessionNonce: recordedSessionNonce,
+  expectedAdmissionSha256: recordedAdmissionSha256,
+  expectedArchiveRootSha256: retainedPopulationRoot,
+});
+if (verified.format === "native-session-archive-proof") {
+  console.log(verified.facts.matched_session.session_nonce);
+}
+```
+
 ## Independently verify compacted drain history
 
 `franken-node ops session-inventory compact-drains` produces a

@@ -113,7 +113,7 @@ for case in cases:
                                  expected_drain_archive_sha256=case.get("expected_drain_archive_sha256"))
     except VerifierError as error:
         assert error.code == case["expected"], (case["name"], error.code, case["expected"])
-        if case["format"] in ("publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "native-session-drain-archive", "signed-session"):
+        if case["format"] in ("publisher-source", "publisher-source-trust", "native-session-forensics", "native-session-cold-archive", "native-session-archive-proof", "native-session-drain-archive", "signed-session"):
             assert "PRIVATE-" not in str(error)
         print(json.dumps({"case": case["name"], "result": error.code}), flush=True)
     else:
@@ -165,6 +165,16 @@ for case in cases:
                 "quiescence_certified", "historical_completeness",
             ))
             assert "PRIVATE-" not in json.dumps(result["facts"])
+        elif case["format"] == "native-session-archive-proof":
+            assert result["scope"] == "authenticated_archived_session_membership"
+            assert result["facts"] == case["archive_proof_facts"], case["name"]
+            assert result["facts"]["proof_sha256"] == result["artifact_sha256"]
+            assert all(result["facts"][field] is False for field in (
+                "archive_population_verified", "original_receipt_signatures_verified",
+                "replay_certified", "quiescence_certified", "historical_completeness",
+            ))
+            assert "PRIVATE-" not in json.dumps(result["facts"])
+            assert "entry" not in result["facts"]
         elif case["format"] == "native-session-drain-archive":
             assert result["scope"] == "authenticated_historical_released_drains"
             assert result["facts"] == case["drain_archive_facts"], case["name"]

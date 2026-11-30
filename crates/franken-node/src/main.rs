@@ -15980,8 +15980,9 @@ fn load_authenticated_run_ledger_record(
 
 const INCIDENT_CAPTURE_CLI_SCHEMA_VERSION: &str = "franken-node/incident-capture-cli/v1";
 
-/// Export the original supervisor signatures without granting an interrupted
-/// session the stronger native replay or fleet-quiescence proof scopes.
+/// Export original supervisor signatures, or a selected session's membership
+/// in its retained signed archive after compaction. Neither proof grants native
+/// replay, current liveness or fleet-quiescence certification.
 fn handle_incident_session_forensics(
     args: &cli::IncidentCaptureArgs,
     session_nonce: &str,
@@ -15993,22 +15994,50 @@ fn handle_incident_session_forensics(
     }
     #[cfg(feature = "engine")]
     {
-        let export =
-            ops::native_session_inventory::export_local_native_session_forensics(session_nonce)?;
-        let bytes = serde_json::to_vec(&export.bundle)
-            .context("failed serializing authenticated native-session forensics")?;
-        let byte_cap = match export.bundle.schema_version.as_str() {
-            frankenengine_verifier_sdk::native_session::NATIVE_SESSION_FORENSICS_V3_SCHEMA => {
-                frankenengine_verifier_sdk::native_session::MAX_NATIVE_SESSION_FORENSICS_V3_BYTES
-            }
-            frankenengine_verifier_sdk::native_session::NATIVE_SESSION_FORENSICS_V2_SCHEMA => {
-                frankenengine_verifier_sdk::native_session::MAX_NATIVE_SESSION_FORENSICS_V2_BYTES
-            }
-            _ => frankenengine_verifier_sdk::native_session::MAX_NATIVE_SESSION_FORENSICS_BYTES,
-        };
-        if bytes.len() > byte_cap {
-            anyhow::bail!("native-session forensic export exceeds its byte bound");
-        }
+        let (bytes, format, verification, inventory_projection, inventory_diagnostic) =
+            match ops::native_session_inventory::export_local_native_session_forensics(
+                session_nonce,
+            ) {
+                Ok(export) => {
+                    let bytes = serde_json::to_vec(&export.bundle)
+                        .context("failed serializing authenticated native-session forensics")?;
+                    let byte_cap = match export.bundle.schema_version.as_str() {
+                        frankenengine_verifier_sdk::native_session::NATIVE_SESSION_FORENSICS_V3_SCHEMA => {
+                            frankenengine_verifier_sdk::native_session::MAX_NATIVE_SESSION_FORENSICS_V3_BYTES
+                        }
+                        frankenengine_verifier_sdk::native_session::NATIVE_SESSION_FORENSICS_V2_SCHEMA => {
+                            frankenengine_verifier_sdk::native_session::MAX_NATIVE_SESSION_FORENSICS_V2_BYTES
+                        }
+                        _ => frankenengine_verifier_sdk::native_session::MAX_NATIVE_SESSION_FORENSICS_BYTES,
+                    };
+                    if bytes.len() > byte_cap {
+                        anyhow::bail!("native-session forensic export exceeds its byte bound");
+                    }
+                    (
+                        bytes,
+                        "native-session-forensics",
+                        serde_json::to_value(export.verification)?,
+                        export.inventory_projection,
+                        export.inventory_diagnostic,
+                    )
+                }
+                Err(original_error) => {
+                    let Some(export) =
+                        ops::native_session_inventory::export_local_native_session_archive_proof(
+                            session_nonce,
+                        )?
+                    else {
+                        return Err(original_error);
+                    };
+                    (
+                        export.proof,
+                        "native-session-archive-proof",
+                        serde_json::to_value(export.verification)?,
+                        export.inventory_projection,
+                        export.inventory_diagnostic,
+                    )
+                }
+            };
         let bundle_path = args.out.clone().unwrap_or_else(|| {
             PathBuf::from(format!("INC-SESSION-{session_nonce}.fnforensics.json"))
         });
@@ -16028,9 +16057,10 @@ fn handle_incident_session_forensics(
             "session_nonce": session_nonce,
             "bundle_path": bundle_path.display().to_string(),
             "bundle_sha256": bundle_sha256,
-            "inventory_projection": export.inventory_projection,
-            "inventory_diagnostic": export.inventory_diagnostic,
-            "verification": export.verification,
+            "format": format,
+            "inventory_projection": inventory_projection,
+            "inventory_diagnostic": inventory_diagnostic,
+            "verification": verification,
         });
         if args.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -16038,13 +16068,18 @@ fn handle_incident_session_forensics(
             println!("Exported authenticated native-session forensics for {session_nonce}");
             println!("  bundle: {}", bundle_path.display());
             println!("  sha256: {bundle_sha256}");
-            println!("  inventory: {}", export.inventory_projection.as_str());
-            if let Some(diagnostic) = &export.inventory_diagnostic {
+            println!("  inventory: {}", inventory_projection.as_str());
+            if let Some(diagnostic) = &inventory_diagnostic {
                 println!("  inventory diagnostic: {diagnostic}");
             }
-            println!("  scope: signed supervisor observations; replay and quiescence uncertified");
             println!(
-                "  offline verification: franken-verifier verify --format native-session-forensics --trusted-key-hex TRUSTED_PRODUCT_ROOT_HEX < BUNDLE_PATH"
+                "  scope: {}; replay and quiescence uncertified",
+                verification["scope"]
+                    .as_str()
+                    .unwrap_or("authenticated supervisor observations")
+            );
+            println!(
+                "  offline verification: franken-verifier verify --format {format} --trusted-key-hex TRUSTED_PRODUCT_ROOT_HEX < BUNDLE_PATH"
             );
         }
         Ok(())

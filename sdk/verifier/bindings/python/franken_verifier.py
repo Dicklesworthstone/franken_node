@@ -27,6 +27,7 @@ PROTOCOL = "franken-verifier-cli/v1"
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 MAX_NATIVE_SESSION_INPUT_BYTES = 96 * 1024 * 1024
 MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES = MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES
 MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES = 16 * 1024 * 1024
 MAX_FLEET_QUIESCENCE_INPUT_BYTES = 8 * 1024 * 1024
 MAX_FLEET_QUIESCENCE_POLICY_BYTES = 1024 * 1024
@@ -34,7 +35,7 @@ MAX_SIGNED_SESSION_POLICY_BYTES = 256 * 1024
 MAX_SOURCE_GRAPH_REPORT_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 + 1
 EvidenceFormat = Literal[
-    "incident-bundle", "native-session-forensics", "native-session-cold-archive", "native-session-drain-archive", "capsule", "signed-bundle", "signed-session", "resolution-receipt",
+    "incident-bundle", "native-session-forensics", "native-session-cold-archive", "native-session-archive-proof", "native-session-drain-archive", "capsule", "signed-bundle", "signed-session", "resolution-receipt",
     "publisher-source", "publisher-source-trust", "counterfactual-receipt", "counterfactual-incident",
     "counterfactual-promotion", "ltv-evidence",
     "fleet-quiescence-observations", "fleet-epoch-commit",
@@ -43,6 +44,7 @@ _SCOPES = {
     "incident-bundle": "authenticated_recorded_incident",
     "native-session-forensics": "authenticated_supervisor_observations",
     "native-session-cold-archive": "authenticated_archived_supervisor_observations",
+    "native-session-archive-proof": "authenticated_archived_session_membership",
     "native-session-drain-archive": "authenticated_historical_released_drains",
     "capsule": "authenticated_capsule_content",
     "signed-bundle": "authenticated_sdk_replay_bundle",
@@ -66,6 +68,7 @@ class Verification(TypedDict):
     scope: Literal["authenticated_recorded_incident", "authenticated_run_incident",
                    "authenticated_runtime_incident", "authenticated_supervisor_observations",
                    "authenticated_archived_supervisor_observations",
+                   "authenticated_archived_session_membership",
                    "authenticated_historical_released_drains",
                    "authenticated_capsule_content", "authenticated_sdk_replay_bundle",
                    "authenticated_verification_session",
@@ -332,6 +335,30 @@ class NativeSessionColdArchiveFacts(_ArchiveAdmissionBinding):
     source_bound_sessions: int
     identity_captures_verified: int
     merkle_root_sha256: str
+    original_receipt_signatures_verified: Literal[False]
+    replay_certified: Literal[False]
+    quiescence_certified: Literal[False]
+    historical_completeness: Literal[False]
+
+
+class NativeSessionArchiveProofFacts(TypedDict):
+    """One archived session's membership; the undisclosed population is not verified."""
+
+    schema_version: Literal["franken-node/native-session-archive-proof/v1"]
+    scope: Literal["authenticated_archived_session_membership"]
+    proof_sha256: str
+    archive_schema_version: Literal["franken-node/native-session-cold-archive/v1",
+                                    "franken-node/native-session-cold-archive/v2"]
+    signer_public_key_hex: str
+    product_root_key_id: str
+    archived_at: str
+    archive_session_count: int
+    leaf_index: int
+    merkle_root_sha256: str
+    matched_session: ArchivedAdmission
+    identity_capture_verified: bool
+    source_bound: bool
+    archive_population_verified: Literal[False]
     original_receipt_signatures_verified: Literal[False]
     replay_certified: Literal[False]
     quiescence_certified: Literal[False]
@@ -1024,6 +1051,45 @@ def _native_archive_valid(facts: Any, anchor: str, admission_requested: bool) ->
     )
 
 
+def _native_archive_proof_valid(facts: Any, anchor: str) -> bool:
+    return (
+        isinstance(facts, dict)
+        and set(facts) == {
+            "schema_version", "scope", "proof_sha256", "archive_schema_version",
+            "signer_public_key_hex", "product_root_key_id", "archived_at", "archive_session_count",
+            "leaf_index", "merkle_root_sha256", "matched_session", "identity_capture_verified", "source_bound",
+            "archive_population_verified", "original_receipt_signatures_verified", "replay_certified",
+            "quiescence_certified", "historical_completeness",
+        }
+        and facts["schema_version"] == "franken-node/native-session-archive-proof/v1"
+        and facts["scope"] == "authenticated_archived_session_membership"
+        and facts["archive_schema_version"] in ("franken-node/native-session-cold-archive/v1",
+                                                "franken-node/native-session-cold-archive/v2")
+        and facts["signer_public_key_hex"] == anchor
+        and facts["product_root_key_id"] == "ed25519:" + anchor
+        and all(isinstance(facts[field], str) and re.fullmatch(r"[0-9a-f]{64}", facts[field]) is not None
+                for field in ("proof_sha256", "merkle_root_sha256"))
+        and _instant_ns(facts["archived_at"]) is not None
+        and type(facts["archive_session_count"]) is int and 1 <= facts["archive_session_count"] <= 16_384
+        and type(facts["leaf_index"]) is int and 0 <= facts["leaf_index"] < facts["archive_session_count"]
+        and isinstance(facts["matched_session"], dict)
+        and set(facts["matched_session"]) == {"session_nonce", "admission_sha256", "leaf_sha256"}
+        and isinstance(facts["matched_session"]["session_nonce"], str)
+        and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                         facts["matched_session"]["session_nonce"]) is not None
+        and facts["matched_session"]["session_nonce"] != "00000000-0000-0000-0000-000000000000"
+        and all(isinstance(facts["matched_session"][field], str)
+                and re.fullmatch(r"[0-9a-f]{64}", facts["matched_session"][field]) is not None
+                for field in ("admission_sha256", "leaf_sha256"))
+        and facts["identity_capture_verified"] is (facts["archive_schema_version"] == "franken-node/native-session-cold-archive/v2")
+        and type(facts["source_bound"]) is bool
+        and all(facts[field] is False for field in (
+            "archive_population_verified", "original_receipt_signatures_verified", "replay_certified",
+            "quiescence_certified", "historical_completeness",
+        ))
+    )
+
+
 def _native_session_valid(facts: Any, anchor: str, graph_report_requested: bool = False) -> bool:
     source_backed = isinstance(facts, dict) and facts.get("schema_version") == "franken-node/native-session-forensics/v3"
     if (not isinstance(facts, dict) or set(facts) != {
@@ -1399,6 +1465,8 @@ def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
         return _native_session_valid(facts, anchor, graph_report_requested)
     if format == "native-session-cold-archive":
         return _native_archive_valid(facts, anchor, archive_admission_requested)
+    if format == "native-session-archive-proof":
+        return _native_archive_proof_valid(facts, anchor)
     if format == "native-session-drain-archive":
         return _native_drain_archive_valid(facts, anchor)
     if format == "publisher-source-trust":
@@ -1675,6 +1743,9 @@ def verify_artifact(
     Native-session cold archives require the independently enrolled product root
     as the primary key. They authenticate compaction-time observations, without
     original receipt signatures, replay, quiescence, or historical completeness.
+    Native-session archive proofs authenticate one selected session's membership
+    without disclosing or verifying the other sessions. Admission and root pins
+    apply to this format with the same independently retained authorities.
     Optional ``expected_archive_root_sha256`` pins an independently retained
     ordered session population with 64 lowercase hex digits, without ``sha256:``.
     The pin does not fix archive metadata or establish freshness. The returned
@@ -1719,6 +1790,7 @@ def verify_artifact(
         raise VerifierError("INPUT_INVALID", "timeline_from requires an incident bundle and a positive safe integer")
     input_limit = (MAX_NATIVE_SESSION_INPUT_BYTES if format == "native-session-forensics" else
                    MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES if format == "native-session-cold-archive" else
+                   MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES if format == "native-session-archive-proof" else
                    MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES if format == "native-session-drain-archive" else
                    MAX_FLEET_QUIESCENCE_INPUT_BYTES if format in ("fleet-quiescence-observations", "fleet-epoch-commit") else MAX_INPUT_BYTES)
     if len(data) > input_limit:
@@ -1804,7 +1876,7 @@ def verify_artifact(
     ):
         raise VerifierError("EXPECTED_IDENTITY_INVALID", "publisher identity pins require an exact manifest SHA-256 and canonical optional source commitments")
     if expected_session_nonce is not None or expected_admission_sha256 is not None:
-        if (format not in ("native-session-forensics", "native-session-cold-archive")
+        if (format not in ("native-session-forensics", "native-session-cold-archive", "native-session-archive-proof")
                 or not isinstance(expected_session_nonce, str)
                 or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", expected_session_nonce) is None
                 or expected_session_nonce == "00000000-0000-0000-0000-000000000000"
@@ -1812,11 +1884,11 @@ def verify_artifact(
                 or re.fullmatch(r"[0-9a-f]{64}", expected_admission_sha256) is None):
             raise VerifierError("EXPECTED_NATIVE_IDENTITY_INVALID", "native-session identity pins require a canonical session nonce and admission SHA-256")
     if expected_archive_root_sha256 is not None and (
-        format != "native-session-cold-archive"
+        format not in ("native-session-cold-archive", "native-session-archive-proof")
         or not isinstance(expected_archive_root_sha256, str)
         or re.fullmatch(r"[0-9a-f]{64}", expected_archive_root_sha256) is None
     ):
-        raise VerifierError("EXPECTED_ARCHIVE_ROOT_INVALID", "an archive root pin requires native-session-cold-archive and a lowercase SHA-256")
+        raise VerifierError("EXPECTED_ARCHIVE_ROOT_INVALID", "an archive root pin requires native-session-cold-archive or native-session-archive-proof and a lowercase SHA-256")
     if expected_drain_archive_sha256 is not None and (
         format != "native-session-drain-archive"
         or not isinstance(expected_drain_archive_sha256, str)
@@ -1938,7 +2010,9 @@ def verify_artifact(
         and result["facts"]["archive_sha256"] != expected_drain_archive_sha256
     ):
         raise VerifierError("DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH", "authenticated drain archive does not match the expected bytes")
-    if format == "native-session-cold-archive":
+    if format == "native-session-archive-proof" and result["facts"]["proof_sha256"] != result["artifact_sha256"]:
+        raise VerifierError("PROTOCOL_INVALID", "archive proof facts do not match the supplied bytes")
+    if format in ("native-session-cold-archive", "native-session-archive-proof"):
         if (expected_archive_root_sha256 is not None
                 and result["facts"]["merkle_root_sha256"] != expected_archive_root_sha256):
             raise VerifierError("EXPECTED_ARCHIVE_ROOT_MISMATCH", "authenticated native archive does not match the expected root")
@@ -1949,7 +2023,8 @@ def verify_artifact(
                 or (expected_graph_input_hash is not None and source["capsule"]["graph_input_hash"] != expected_graph_input_hash)):
             raise VerifierError("EXPECTED_IDENTITY_MISMATCH", "authenticated publisher source does not match the expected identity")
     if expected_session_nonce is not None:
-        admission = result["facts"]["matched_session"] if format == "native-session-cold-archive" else result["facts"]
+        admission = (result["facts"]["matched_session"]
+                     if format in ("native-session-cold-archive", "native-session-archive-proof") else result["facts"])
         if admission["session_nonce"] != expected_session_nonce or admission["admission_sha256"] != expected_admission_sha256:
             raise VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission")
     if expected_resolution_hash is not None and result["facts"]["canonical_hash"] != expected_resolution_hash:

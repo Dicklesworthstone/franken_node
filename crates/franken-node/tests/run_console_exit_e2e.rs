@@ -578,6 +578,164 @@ fn native_session_forensics_recovers_inventory_loss_and_refuses_conflicting_evid
     }
 }
 
+/// Keep one real run independently verifiable after compaction retires its
+/// original receipts. Export must use retained signed history, even if the
+/// operator moves the project source and the external archive copy away.
+#[cfg(unix)]
+#[test]
+fn native_session_forensics_exports_archived_membership_after_compaction() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use frankenengine_node::ops::native_session_inventory::NativeSessionAdmission;
+    use frankenengine_verifier_sdk::native_session::{
+        NativeSessionExpectedIdentity, NativeSessionForensicBundle,
+        verify_native_session_archive_proof, verify_native_session_forensics,
+    };
+
+    let state_home = tempfile::tempdir().unwrap();
+    let (project, run) = run_app_with_policy_and_env(
+        "require('fs').writeFileSync('archived-effect.marker', 'completed');\n",
+        "legacy-risky",
+        &["--frozen-modules", "--json"],
+        &[("XDG_STATE_HOME", state_home.path().to_str().unwrap())],
+    );
+    assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        std::fs::read(project.path().join("archived-effect.marker")).unwrap(),
+        b"completed"
+    );
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
+    let capture = &report["dispatch"]["runtime_evidence_identity_capture"];
+    let nonce = capture["session_nonce"].as_str().unwrap();
+    let root_bytes: [u8; 32] = hex::decode(
+        capture["product_root_verification_key_hex"]
+            .as_str()
+            .expect("retain trust independently before archiving"),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let trusted_root = ed25519_dalek::VerifyingKey::from_bytes(&root_bytes).unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let export = |filename: &str| {
+        Command::new(franken_node_bin())
+            .args([
+                "incident",
+                "capture",
+                "--from-session",
+                nonce,
+                "--out",
+                filename,
+                "--json",
+            ])
+            .env("XDG_STATE_HOME", state_home.path())
+            .current_dir(destination.path())
+            .output()
+            .expect("export one real native session")
+    };
+    let baseline = export("original.json");
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let original = std::fs::read(destination.path().join("original.json")).unwrap();
+    let original_facts = verify_native_session_forensics(&original, &trusted_root).unwrap();
+    let bundle: NativeSessionForensicBundle = serde_json::from_slice(&original).unwrap();
+    let admission: NativeSessionAdmission = serde_json::from_str(&bundle.admission_json).unwrap();
+    let expected = NativeSessionExpectedIdentity {
+        session_nonce: nonce.to_owned(),
+        admission_sha256: original_facts.admission_sha256,
+    };
+
+    let archive_directory = tempfile::tempdir().unwrap();
+    let compact = Command::new(franken_node_bin())
+        .args(["ops", "session-inventory", "compact", "--archive-dir"])
+        .arg(archive_directory.path())
+        .args([
+            "--max-sessions",
+            "1",
+            "--operator-id",
+            "archive-e2e",
+            "--reason",
+            "retain one real completed session",
+            "--json",
+        ])
+        .env("XDG_STATE_HOME", state_home.path())
+        .current_dir(project.path())
+        .output()
+        .expect("compact real completed native session");
+    assert!(
+        compact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compact.stderr)
+    );
+    let compact_report: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(compact_report["archived_clean_sessions"], 1);
+    let archive_root = compact_report["archive_merkle_root_sha256"]
+        .as_str()
+        .expect("compaction root pin");
+    assert!(
+        !admission.identity_capture_path.exists(),
+        "original capture was retired"
+    );
+    let archive_path = std::path::Path::new(compact_report["archive_path"].as_str().unwrap());
+    let archive: Value = serde_json::from_slice(&std::fs::read(archive_path).unwrap()).unwrap();
+    std::fs::rename(
+        archive_path,
+        archive_directory.path().join("moved-archive.json"),
+    )
+    .unwrap();
+    std::fs::rename(
+        project.path().join("app.js"),
+        project.path().join("moved-app.js"),
+    )
+    .unwrap();
+
+    let archived = export("archived.json");
+    assert!(
+        archived.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archived.stderr)
+    );
+    let archived_report: Value = serde_json::from_slice(&archived.stdout).unwrap();
+    assert_eq!(archived_report["format"], "native-session-archive-proof");
+    assert_eq!(archived_report["inventory_projection"], "missing_admission");
+    let proof_path = destination.path().join("archived.json");
+    let proof = std::fs::read(&proof_path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&proof_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let verified = verify_native_session_archive_proof(
+        &proof,
+        &trusted_root,
+        Some(&expected),
+        Some(archive_root),
+    )
+    .unwrap();
+    assert_eq!(verified.matched_session.session_nonce, nonce);
+    assert!(verified.identity_capture_verified);
+    assert!(verified.source_bound);
+    assert!(!verified.original_receipt_signatures_verified);
+    assert!(!verified.archive_population_verified);
+    assert!(!verified.replay_certified);
+    assert!(!verified.quiescence_certified);
+    assert!(!verified.historical_completeness);
+    let proof_json: Value = serde_json::from_slice(&proof).unwrap();
+    assert_eq!(proof_json["signature_hex"], archive["signature_hex"]);
+    assert_eq!(
+        proof_json["merkle_root_sha256"],
+        archive["merkle_root_sha256"]
+    );
+    assert!(proof_json.get("entries").is_none());
+    assert!(
+        !export("archived.json").status.success(),
+        "existing evidence cannot be replaced"
+    );
+    assert_eq!(std::fs::read(&proof_path).unwrap(), proof);
+}
+
 /// Exercise the product argv -> engine process shape -> native util factory
 /// path, not a Node/Bun fallback or a standalone JavaScript reference shim.
 #[test]
@@ -4777,15 +4935,28 @@ fn verify_lockstep_json_fails_closed_on_single_runtime() {
         .join(",");
     for (runtimes, expected) in [
         ("bun", "at least two distinct runtimes"),
-        ("franken_engine,franken-node", "at least two distinct runtimes"),
+        (
+            "franken_engine,franken-node",
+            "at least two distinct runtimes",
+        ),
         (over_limit.as_str(), "at most 32 distinct runtimes"),
     ] {
         let output = Command::new(franken_node_bin())
-            .args(["verify", "lockstep", "app.js", "--json", "--runtimes", runtimes])
+            .args([
+                "verify",
+                "lockstep",
+                "app.js",
+                "--json",
+                "--runtimes",
+                runtimes,
+            ])
             .current_dir(dir.path())
             .output()
             .expect("spawn verify lockstep");
-        assert!(!output.status.success(), "unexpected success for {runtimes}");
+        assert!(
+            !output.status.success(),
+            "unexpected success for {runtimes}"
+        );
         let payload: Value = serde_json::from_slice(&output.stdout)
             .expect("verify lockstep --json early failure must be JSON");
         assert_eq!(
@@ -4795,7 +4966,10 @@ fn verify_lockstep_json_fails_closed_on_single_runtime() {
         assert_eq!(payload["command"], "verify.lockstep");
         assert_eq!(payload["ok"], false);
         assert!(
-            payload["error"].as_str().unwrap_or_default().contains(expected),
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected),
             "unexpected diagnostic for {runtimes}: {payload}"
         );
         assert!(!String::from_utf8_lossy(&output.stderr).contains("Lockstep harness failed"));
@@ -5082,7 +5256,10 @@ fn run_directory_main_preserves_literal_paths_and_normalizes_terminal_separators
                 vec![
                     ("pkg/package.json", r#"{"main":"lib"}"#),
                     ("pkg/lib/package.json", r#"{"main":"alternate.js"}"#),
-                    ("pkg/lib/alternate.js", "console.log('wrong-nested-main');\n"),
+                    (
+                        "pkg/lib/alternate.js",
+                        "console.log('wrong-nested-main');\n",
+                    ),
                     ("pkg/lib/index.js", "console.log('directory-index');\n"),
                 ],
                 "directory-index\n",
@@ -5110,7 +5287,10 @@ fn native_data_and_addon_entries_never_execute_as_javascript_or_fall_back() {
             let outcome = run_project_target_with_setup(
                 &[
                     ("pkg/package.json", r#"{"main":"entry"}"#),
-                    (source_path.as_str(), "console.log('wrong-data-execution');\n"),
+                    (
+                        source_path.as_str(),
+                        "console.log('wrong-data-execution');\n",
+                    ),
                     ("pkg/index.js", "console.log('wrong-index-fallback');\n"),
                 ],
                 target,

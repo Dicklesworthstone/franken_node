@@ -343,6 +343,30 @@ export async function auditColdArchive(
   return `${verified.facts.merkle_root_sha256}:${verified.facts.archive_sha256}:${population}`;
 }
 
+export async function auditArchivedSessionMembership(
+  data: Uint8Array, productRootAnchor: string, sessionNonce: string,
+  admissionSha256: string, archiveRoot: string, executable: string,
+): Promise<string> {
+  const verified = await verifyArtifact(data, productRootAnchor, {
+    verifier: executable, format: "native-session-archive-proof",
+    expectedSessionNonce: sessionNonce, expectedAdmissionSha256: admissionSha256,
+    expectedArchiveRootSha256: archiveRoot,
+  });
+  if (verified.format !== "native-session-archive-proof"
+      || verified.scope !== "authenticated_archived_session_membership") throw new Error("archive membership required");
+  const population: false = verified.facts.archive_population_verified;
+  const originals: false = verified.facts.original_receipt_signatures_verified;
+  const replay: false = verified.facts.replay_certified;
+  const quiescence: false = verified.facts.quiescence_certified;
+  const history: false = verified.facts.historical_completeness;
+  if (population || originals || replay || quiescence || history) throw new Error("membership scope exceeded");
+  // @ts-expect-error A membership proof does not disclose other sessions' entries.
+  verified.facts.entries;
+  // @ts-expect-error A signed population count does not verify the undisclosed population.
+  const fullArchiveVerified: true = verified.facts.archive_population_verified;
+  return verified.facts.matched_session.admission_sha256 + ":" + verified.facts.merkle_root_sha256;
+}
+
 export async function auditHistoricalDrains(
   data: Uint8Array, productRootAnchor: string, expectedBytes: string, executable: string,
 ): Promise<string> {

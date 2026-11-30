@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { verifyArtifact, VerifierError } from "./franken_verifier.mjs";
-import type { Verification, EvidenceFormat, PublisherSourceTrustFacts, NativeSessionForensicsFacts, NativeSessionColdArchiveFacts, NativeSessionDrainArchiveFacts, SignedSessionFacts, LtvEvidenceFacts, FleetQuiescenceFacts, FleetEpochCommitFacts, CounterfactualPromotionFacts, SourceGraphCommitment } from "./franken_verifier.mjs";
+import type { Verification, EvidenceFormat, PublisherSourceTrustFacts, NativeSessionForensicsFacts, NativeSessionColdArchiveFacts, NativeSessionArchiveProofFacts, NativeSessionDrainArchiveFacts, SignedSessionFacts, LtvEvidenceFacts, FleetQuiescenceFacts, FleetEpochCommitFacts, CounterfactualPromotionFacts, SourceGraphCommitment } from "./franken_verifier.mjs";
 
 type KeyCase = { name: string; input_hex: string; anchor: string; format: Exclude<EvidenceFormat, "fleet-quiescence-observations" | "fleet-epoch-commit">;
   signature_hex?: string; run_anchor?: string; runtime_anchor?: string; event_count?: number;
@@ -15,6 +15,7 @@ type KeyCase = { name: string; input_hex: string; anchor: string; format: Exclud
   expected_resolution_hash?: string; decision?: "admit" | "reject";
   expected_session_nonce?: string; expected_admission_sha256?: string; graph_report_path?: string;
   expected_archive_root_sha256?: string; archive_facts?: NativeSessionColdArchiveFacts;
+  archive_proof_facts?: NativeSessionArchiveProofFacts;
   expected_drain_archive_sha256?: string; drain_archive_facts?: NativeSessionDrainArchiveFacts;
   incident_graph_report?: SourceGraphCommitment;
   native_facts?: NativeSessionForensicsFacts;
@@ -476,6 +477,38 @@ for (const archive of cases.filter((item) => item.format === "native-session-col
 // (two verified matches and two identity mismatches).
 assert.deepEqual([archivePositive, archiveNegative], [11, 24],
   "archive population and authority matrix must execute");
+let archiveProofPositive = 0;
+let archiveProofNegative = 0;
+for (const proof of cases.filter((item) => item.format === "native-session-archive-proof")) {
+  try {
+    const verified = await verifyArtifact(Buffer.from(proof.input_hex, "hex"), proof.anchor, {
+      verifier: resolve("verifier"), format: "native-session-archive-proof",
+      expectedArchiveRootSha256: proof.expected_archive_root_sha256,
+      expectedSessionNonce: proof.expected_session_nonce, expectedAdmissionSha256: proof.expected_admission_sha256,
+    });
+    if (proof.expected !== "verified" || verified.format !== "native-session-archive-proof"
+        || verified.scope !== "authenticated_archived_session_membership") throw new Error("archive membership scope mismatch");
+    const facts: NativeSessionArchiveProofFacts = verified.facts;
+    assert.deepEqual(facts, proof.archive_proof_facts, proof.name);
+    assert.equal(facts.proof_sha256, proof.artifact_sha256);
+    const population: false = facts.archive_population_verified;
+    const originals: false = facts.original_receipt_signatures_verified;
+    const replay: false = facts.replay_certified;
+    const quiescence: false = facts.quiescence_certified;
+    const history: false = facts.historical_completeness;
+    assert.equal(population || originals || replay || quiescence || history, false);
+    if (proof.expected_session_nonce !== undefined) {
+      assert.equal(facts.matched_session.session_nonce, proof.expected_session_nonce);
+      assert.equal(facts.matched_session.admission_sha256, proof.expected_admission_sha256);
+    }
+    archiveProofPositive += 1;
+  } catch (error: unknown) {
+    if (proof.expected === "verified" || !(error instanceof VerifierError) || error.code !== proof.expected) throw error;
+    archiveProofNegative += 1;
+  }
+}
+assert.deepEqual([archiveProofPositive, archiveProofNegative], [5, 11],
+  "independent archive membership, authority, tampering and identity pin matrix must execute");
 let drainArchivePositive = 0;
 let drainArchiveNegative = 0;
 for (const archive of cases.filter((item) => item.format === "native-session-drain-archive")) {
@@ -601,14 +634,15 @@ for (const candidate of allCases.filter((item): item is EpochCase => item.format
   }
 }
 assert(epochPositive >= 6 && epochNegative >= 30, "independent epoch commit and authority controls must execute");
-console.log(JSON.stringify({ consumer: "typescript", positive: 9 + graphPositive + incidentGraphPositive + trustPositive + nativePositive + archivePositive + drainArchivePositive + sessionPositive + identityPositive + ltvPositive + fleetPositive + epochPositive,
-  negative: 2 + invalidWitnesses.length + graphNegative + incidentGraphNegative + trustNegative + nativeNegative + archiveNegative + drainArchiveNegative + sessionNegative + identityNegative + ltvNegative + fleetNegative + epochNegative, publisher_trust_cases: trustPositive + trustNegative,
+console.log(JSON.stringify({ consumer: "typescript", positive: 9 + graphPositive + incidentGraphPositive + trustPositive + nativePositive + archivePositive + archiveProofPositive + drainArchivePositive + sessionPositive + identityPositive + ltvPositive + fleetPositive + epochPositive,
+  negative: 2 + invalidWitnesses.length + graphNegative + incidentGraphNegative + trustNegative + nativeNegative + archiveNegative + archiveProofNegative + drainArchiveNegative + sessionNegative + identityNegative + ltvNegative + fleetNegative + epochNegative, publisher_trust_cases: trustPositive + trustNegative,
   publisher_identity_cases: identityPositive + identityNegative,
   publisher_graph_cases: graphPositive + graphNegative,
   incident_graph_cases: incidentGraphPositive + incidentGraphNegative,
   native_session_cases: nativePositive + nativeNegative, signed_session_cases: sessionPositive + sessionNegative,
   completed_witness_cases: 1 + invalidWitnesses.length,
   cold_archive_cases: archivePositive + archiveNegative,
+  archive_proof_cases: archiveProofPositive + archiveProofNegative,
   drain_archive_cases: drainArchivePositive + drainArchiveNegative,
   ltv_policy_cases: ltvPositive + ltvNegative,
   fleet_observation_cases: fleetPositive + fleetNegative,

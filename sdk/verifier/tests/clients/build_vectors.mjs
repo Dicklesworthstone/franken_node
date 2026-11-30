@@ -1572,6 +1572,77 @@ function archivedAdmission(canonicalJson, leaf) {
 const targetEntry = tripleArchive.expected.entries[1];
 const archivedTarget = archivedAdmission(targetEntry.canonical_admission_json, targetEntry.leaf_sha256);
 const archivePins = { expected_session_nonce: archivedTarget.session_nonce, expected_admission_sha256: archivedTarget.admission_sha256 };
+// A membership export retains the independent archive signature and exact u64
+// admission bytes. Construct only the path; never invent replacement receipts.
+function archiveProofWire(fixture, leafIndex) {
+  const metadata = JSON.parse(fixture.expected.canonical_signature_metadata_json);
+  metadata.archive_schema_version = metadata.schema_version;
+  metadata.schema_version = "franken-node/native-session-archive-proof/v1";
+  metadata.signature_hex = fixture.expected.signature_hex;
+  metadata.leaf_index = leafIndex;
+  metadata.sibling_hashes = [];
+  let level = fixture.expected.entries.map((entry) => entry.leaf_sha256);
+  let index = leafIndex;
+  const parent = (left, right) => hash(Buffer.from(`franken-node/native-session-cold-archive-node/v1\0${left}:${right}`));
+  while (level.length > 1) {
+    metadata.sibling_hashes.push(level[index ^ 1] ?? level[index]);
+    const next = [];
+    for (let i = 0; i < level.length; i += 2) next.push(parent(level[i], level[i + 1] ?? level[i]));
+    level = next;
+    index = Math.floor(index / 2);
+  }
+  assert.equal(level[0], fixture.expected.merkle_root_sha256);
+  const selected = fixture.expected.entries[leafIndex];
+  const entry = `{"session_nonce":${JSON.stringify(JSON.parse(selected.canonical_admission_json).session_nonce)},"leaf_sha256":${JSON.stringify(selected.leaf_sha256)},"admission":${selected.canonical_admission_json},"outcome":${selected.canonical_outcome_json}}`;
+  return `${ordered(metadata).slice(0, -1)},"entry":${entry}}`;
+}
+function archiveProofFacts(fixture, wire, leafIndex) {
+  const selected = fixture.expected.entries[leafIndex];
+  return {
+    schema_version: "franken-node/native-session-archive-proof/v1",
+    scope: "authenticated_archived_session_membership", proof_sha256: hash(wire),
+    archive_schema_version: "franken-node/native-session-cold-archive/v1",
+    signer_public_key_hex: anchor, product_root_key_id: `ed25519:${anchor}`,
+    archived_at: JSON.parse(fixture.expected.canonical_signature_metadata_json).archived_at,
+    archive_session_count: fixture.expected.session_count, leaf_index: leafIndex,
+    merkle_root_sha256: fixture.expected.merkle_root_sha256,
+    matched_session: archivedAdmission(selected.canonical_admission_json, selected.leaf_sha256),
+    identity_capture_verified: false,
+    source_bound: Object.hasOwn(JSON.parse(selected.canonical_admission_json), "source_capsule"),
+    archive_population_verified: false, original_receipt_signatures_verified: false,
+    replay_certified: false, quiescence_certified: false, historical_completeness: false,
+  };
+}
+const tripleProofWire = archiveProofWire(tripleArchive, 1);
+const tripleProofFacts = archiveProofFacts(tripleArchive, tripleProofWire, 1);
+const proofPins = { ...archivePins, expected_archive_root_sha256: tripleArchive.expected.merkle_root_sha256 };
+add("archive_proof_selected_session", "native-session-archive-proof", tripleProofWire, "verified", {
+  archive_proof_facts: tripleProofFacts,
+});
+add("archive_proof_original_admission_and_population", "native-session-archive-proof", tripleProofWire, "verified", {
+  ...proofPins, archive_proof_facts: tripleProofFacts,
+});
+for (const [name, fixture, index] of [["single", singleArchive, 0], ["odd_final_leaf", tripleArchive, 2]]) {
+  const wire = archiveProofWire(fixture, index);
+  add("archive_proof_" + name, "native-session-archive-proof", wire, "verified", {
+    expected_archive_root_sha256: fixture.expected.merkle_root_sha256,
+    archive_proof_facts: archiveProofFacts(fixture, wire, index),
+  });
+}
+assert(tripleProofWire.includes('"security_epoch":18446744073709551615'));
+for (const [name, wire, expected, options] of [
+  ["foreign_authority", tripleProofWire, "SIGNER_UNTRUSTED", { anchor: foreign }],
+  ["invalid_signature", tripleProofWire.replace(tripleArchive.expected.signature_hex, "00".repeat(64)), "SIGNATURE_INVALID", {}],
+  ["wrong_population", tripleProofWire, "EXPECTED_ARCHIVE_ROOT_MISMATCH", { ...proofPins, expected_archive_root_sha256: "0".repeat(64) }],
+  ["wrong_admission", tripleProofWire, "EXPECTED_NATIVE_IDENTITY_MISMATCH", { ...proofPins, expected_admission_sha256: "0".repeat(64) }],
+  ["nonce_without_hash", tripleProofWire, "EXPECTED_NATIVE_IDENTITY_INVALID", { expected_session_nonce: archivedTarget.session_nonce }],
+  ["hash_without_nonce", tripleProofWire, "EXPECTED_NATIVE_IDENTITY_INVALID", { expected_admission_sha256: archivedTarget.admission_sha256 }],
+  ["invalid_root_pin", tripleProofWire, "EXPECTED_ARCHIVE_ROOT_INVALID", { expected_archive_root_sha256: "a".repeat(63) }],
+  ["tampered_leaf", tripleProofWire.replace(`"leaf_sha256":"${targetEntry.leaf_sha256}"`, `"leaf_sha256":"${"0".repeat(64)}"`), "ARCHIVE_LEAF_MISMATCH", {}],
+  ["tampered_path", tripleProofWire.replace(tripleArchive.expected.entries[0].leaf_sha256, "0".repeat(64)), "ARCHIVE_ROOT_MISMATCH", {}],
+  ["missing_path", tripleProofWire.replace(/"sibling_hashes":\[[^\]]+\]/u, '"sibling_hashes":[]'), "ARCHIVE_MEMBERSHIP_INVALID", {}],
+  ["out_of_population", tripleProofWire.replace('"leaf_index":1', '"leaf_index":3'), "ARCHIVE_MEMBERSHIP_INVALID", {}],
+]) add("archive_proof_" + name, "native-session-archive-proof", wire, expected, options);
 add("cold_archive_original_admission", "native-session-cold-archive", tripleArchiveWire, "verified", {
   ...archivePins, archive_facts: { ...coldArchiveFacts(tripleArchive, tripleArchiveWire), matched_session: archivedTarget },
 });
@@ -1653,6 +1724,21 @@ add("cold_archive_v2_identity", "native-session-cold-archive", coldArchiveV2, "v
 add("cold_archive_v2_pinned_identity", "native-session-cold-archive", coldArchiveV2, "verified",
   { archive_facts: coldArchiveV2Facts, expected_archive_root_sha256: coldArchiveV2Root });
 const v2Target = archivedAdmission(ordered(coldArchiveV2Admission), coldArchiveV2Root);
+const { entries: v2ProofEntries, ...v2ProofMetadata } = JSON.parse(coldArchiveV2);
+const v2ProofWire = ordered({
+  ...v2ProofMetadata, schema_version: "franken-node/native-session-archive-proof/v1",
+  archive_schema_version: v2ProofMetadata.schema_version,
+  leaf_index: 0, sibling_hashes: [], entry: v2ProofEntries[0],
+});
+add("archive_proof_v2_original_identity", "native-session-archive-proof", v2ProofWire, "verified", {
+  expected_session_nonce: v2Target.session_nonce, expected_admission_sha256: v2Target.admission_sha256,
+  expected_archive_root_sha256: coldArchiveV2Root,
+  archive_proof_facts: {
+    ...archiveProofFacts(singleArchive, v2ProofWire, 0),
+    archive_schema_version: "franken-node/native-session-cold-archive/v2",
+    identity_capture_verified: true, merkle_root_sha256: coldArchiveV2Root, matched_session: v2Target,
+  },
+});
 add("cold_archive_v2_admission_and_population", "native-session-cold-archive", coldArchiveV2, "verified", {
   expected_session_nonce: v2Target.session_nonce, expected_admission_sha256: v2Target.admission_sha256,
   expected_archive_root_sha256: coldArchiveV2Root, archive_facts: { ...coldArchiveV2Facts, matched_session: v2Target },

@@ -9,6 +9,7 @@ export const PROTOCOL = "franken-verifier-cli/v1";
 export const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const MAX_NATIVE_SESSION_INPUT_BYTES = 96 * 1024 * 1024;
 export const MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES = 64 * 1024 * 1024;
+export const MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES = MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES;
 export const MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES = 16 * 1024 * 1024;
 export const MAX_FLEET_QUIESCENCE_INPUT_BYTES = 8 * 1024 * 1024;
 export const MAX_FLEET_QUIESCENCE_POLICY_BYTES = 1024 * 1024;
@@ -19,6 +20,7 @@ const SCOPES = Object.freeze({
   "incident-bundle": "authenticated_recorded_incident",
   "native-session-forensics": "authenticated_supervisor_observations",
   "native-session-cold-archive": "authenticated_archived_supervisor_observations",
+  "native-session-archive-proof": "authenticated_archived_session_membership",
   "native-session-drain-archive": "authenticated_historical_released_drains",
   capsule: "authenticated_capsule_content",
   "signed-bundle": "authenticated_sdk_replay_bundle",
@@ -420,6 +422,35 @@ function nativeArchiveValid(facts, anchor, admissionRequested) {
       "historical_completeness"].every((key) => facts[key] === false);
 }
 
+function nativeArchiveProofValid(facts, anchor) {
+  return keys(facts, ["schema_version", "scope", "proof_sha256", "archive_schema_version",
+    "signer_public_key_hex", "product_root_key_id", "archived_at", "archive_session_count",
+    "leaf_index", "merkle_root_sha256", "matched_session", "identity_capture_verified", "source_bound",
+    "archive_population_verified", "original_receipt_signatures_verified", "replay_certified",
+    "quiescence_certified", "historical_completeness"])
+    && facts.schema_version === "franken-node/native-session-archive-proof/v1"
+    && facts.scope === "authenticated_archived_session_membership"
+    && ["franken-node/native-session-cold-archive/v1", "franken-node/native-session-cold-archive/v2"]
+      .includes(facts.archive_schema_version)
+    && facts.signer_public_key_hex === anchor && facts.product_root_key_id === `ed25519:${anchor}`
+    && ["proof_sha256", "merkle_root_sha256"].every((key) => typeof facts[key] === "string"
+      && facts[key].length === 64 && /^[0-9a-f]{64}$/u.test(facts[key]))
+    && instantNs(facts.archived_at) !== null
+    && count(facts.archive_session_count) && facts.archive_session_count >= 1 && facts.archive_session_count <= 16_384
+    && count(facts.leaf_index) && facts.leaf_index < facts.archive_session_count
+    && keys(facts.matched_session, ["session_nonce", "admission_sha256", "leaf_sha256"])
+    && typeof facts.matched_session.session_nonce === "string"
+    && facts.matched_session.session_nonce.length === 36
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(facts.matched_session.session_nonce)
+    && facts.matched_session.session_nonce !== "00000000-0000-0000-0000-000000000000"
+    && ["admission_sha256", "leaf_sha256"].every((key) => typeof facts.matched_session[key] === "string"
+      && facts.matched_session[key].length === 64 && /^[0-9a-f]{64}$/u.test(facts.matched_session[key]))
+    && facts.identity_capture_verified === (facts.archive_schema_version === "franken-node/native-session-cold-archive/v2")
+    && typeof facts.source_bound === "boolean"
+    && ["archive_population_verified", "original_receipt_signatures_verified", "replay_certified",
+      "quiescence_certified", "historical_completeness"].every((key) => facts[key] === false);
+}
+
 function nativeSessionValid(facts, anchor, graphReportRequested = false) {
   const sourceBacked = object(facts) && facts.schema_version === "franken-node/native-session-forensics/v3";
   if (!keys(facts, ["schema_version", "scope", "session_nonce", "product_root_key_id", "admission_sha256",
@@ -782,6 +813,7 @@ function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
   graphReportRequested = false, archiveAdmissionRequested = false, timelineRequested = false) {
   if (format === "native-session-forensics") return nativeSessionValid(facts, anchor, graphReportRequested);
   if (format === "native-session-cold-archive") return nativeArchiveValid(facts, anchor, archiveAdmissionRequested);
+  if (format === "native-session-archive-proof") return nativeArchiveProofValid(facts, anchor);
   if (format === "native-session-drain-archive") return nativeDrainArchiveValid(facts, anchor);
   if (format === "publisher-source-trust") {
     return publisherSourceTrustValid(facts, anchor, revocationAnchor, provenanceAnchor, evaluationTime, maxAge,
@@ -976,6 +1008,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
   }
   const inputLimit = format === "native-session-forensics" ? MAX_NATIVE_SESSION_INPUT_BYTES
     : format === "native-session-cold-archive" ? MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES
+    : format === "native-session-archive-proof" ? MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES
     : format === "native-session-drain-archive" ? MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES
     : ["fleet-quiescence-observations", "fleet-epoch-commit"].includes(format) ? MAX_FLEET_QUIESCENCE_INPUT_BYTES : MAX_INPUT_BYTES;
   if (data.byteLength > inputLimit) throw new VerifierError("INPUT_TOO_LARGE", `evidence exceeds ${inputLimit / (1024 * 1024)} MiB`);
@@ -1056,7 +1089,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     throw new VerifierError("EXPECTED_IDENTITY_INVALID", "publisher identity pins require an exact manifest SHA-256 and canonical optional source commitments");
   }
   if (expectedSessionNonce !== undefined || expectedAdmissionSha256 !== undefined) {
-    if (!["native-session-forensics", "native-session-cold-archive"].includes(format)
+    if (!["native-session-forensics", "native-session-cold-archive", "native-session-archive-proof"].includes(format)
         || typeof expectedSessionNonce !== "string" || expectedSessionNonce.length !== 36
         || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(expectedSessionNonce)
         || expectedSessionNonce === "00000000-0000-0000-0000-000000000000"
@@ -1066,9 +1099,9 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     }
   }
   if (expectedArchiveRootSha256 !== undefined
-      && (format !== "native-session-cold-archive" || typeof expectedArchiveRootSha256 !== "string"
+      && (!["native-session-cold-archive", "native-session-archive-proof"].includes(format) || typeof expectedArchiveRootSha256 !== "string"
         || expectedArchiveRootSha256.length !== 64 || !/^[0-9a-f]{64}$/u.test(expectedArchiveRootSha256))) {
-    throw new VerifierError("EXPECTED_ARCHIVE_ROOT_INVALID", "an archive root pin requires native-session-cold-archive and a lowercase SHA-256");
+    throw new VerifierError("EXPECTED_ARCHIVE_ROOT_INVALID", "an archive root pin requires native-session-cold-archive or native-session-archive-proof and a lowercase SHA-256");
   }
   if (expectedDrainArchiveSha256 !== undefined
       && (format !== "native-session-drain-archive" || typeof expectedDrainArchiveSha256 !== "string"
@@ -1180,13 +1213,17 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
           && result.facts.archive_sha256 !== expectedDrainArchiveSha256) {
         return reject(new VerifierError("DRAIN_ARCHIVE_EXPECTED_DIGEST_MISMATCH", "authenticated drain archive does not match the expected bytes"));
       }
-      if (format === "native-session-cold-archive") {
+      if (format === "native-session-archive-proof" && result.facts.proof_sha256 !== result.artifact_sha256) {
+        return reject(new VerifierError("PROTOCOL_INVALID", "archive proof facts do not match the supplied bytes"));
+      }
+      if (["native-session-cold-archive", "native-session-archive-proof"].includes(format)) {
         if (expectedArchiveRootSha256 !== undefined && result.facts.merkle_root_sha256 !== expectedArchiveRootSha256) {
           return reject(new VerifierError("EXPECTED_ARCHIVE_ROOT_MISMATCH", "authenticated native archive does not match the expected root"));
         }
       }
       if (expectedSessionNonce !== undefined) {
-        const admission = format === "native-session-cold-archive" ? result.facts.matched_session : result.facts;
+        const admission = ["native-session-cold-archive", "native-session-archive-proof"].includes(format)
+          ? result.facts.matched_session : result.facts;
         if (admission.session_nonce !== expectedSessionNonce || admission.admission_sha256 !== expectedAdmissionSha256) {
           return reject(new VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission"));
         }

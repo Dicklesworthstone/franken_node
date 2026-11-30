@@ -1,4 +1,4 @@
-export type EvidenceFormat = "incident-bundle" | "native-session-forensics" | "native-session-cold-archive" | "native-session-drain-archive" | "capsule" | "signed-bundle" | "signed-session" | "resolution-receipt" | "publisher-source" | "publisher-source-trust" | "counterfactual-receipt" | "counterfactual-incident" | "counterfactual-promotion" | "ltv-evidence" | "fleet-quiescence-observations" | "fleet-epoch-commit";
+export type EvidenceFormat = "incident-bundle" | "native-session-forensics" | "native-session-cold-archive" | "native-session-archive-proof" | "native-session-drain-archive" | "capsule" | "signed-bundle" | "signed-session" | "resolution-receipt" | "publisher-source" | "publisher-source-trust" | "counterfactual-receipt" | "counterfactual-incident" | "counterfactual-promotion" | "ltv-evidence" | "fleet-quiescence-observations" | "fleet-epoch-commit";
 export interface VerifierOptions {
   /** Trusted SDK executable, installed separately; never supplied by evidence. */
   verifier: string;
@@ -29,11 +29,11 @@ export interface VerifierOptions {
   graphReport?: string;
   /** One-based incident-bundle cursor. Returns at most 32 authenticated events. */
   timelineFrom?: number;
-  /** Independently retained native admission nonce for native-session-forensics or native-session-cold-archive. Requires expectedAdmissionSha256. */
+  /** Independently retained native admission nonce for native-session-forensics, native-session-cold-archive or native-session-archive-proof. Requires expectedAdmissionSha256. */
   expectedSessionNonce?: string;
   /** Original receipt's domain-separated admission commitment: 64 lowercase hex digits, without sha256:. Requires expectedSessionNonce. Does not prove outcome freshness. */
   expectedAdmissionSha256?: string;
-  /** Independently retained ordered population root: 64 lowercase hex digits, without sha256:. Cold archives only; does not pin metadata or establish freshness. */
+  /** Independently retained ordered population root: 64 lowercase hex digits, without sha256:. Cold archives and archive proofs only; does not pin metadata or establish freshness. */
   expectedArchiveRootSha256?: string;
   /** Optional exact raw archive SHA-256: 64 lowercase hex digits. Native-session-drain-archive only; does not establish current quiescence, complete history or latest-generation retention. */
   expectedDrainArchiveSha256?: string;
@@ -203,6 +203,27 @@ export interface NativeSessionColdArchiveFacts {
   merkle_root_sha256: string;
   /** Present only when both original admission pins match a verified archive entry. */
   matched_session?: { session_nonce: string; admission_sha256: string; leaf_sha256: string };
+  original_receipt_signatures_verified: false;
+  replay_certified: false;
+  quiescence_certified: false;
+  historical_completeness: false;
+}
+/** One archived session's membership; the undisclosed population is not verified. */
+export interface NativeSessionArchiveProofFacts {
+  schema_version: "franken-node/native-session-archive-proof/v1";
+  scope: "authenticated_archived_session_membership";
+  proof_sha256: string;
+  archive_schema_version: "franken-node/native-session-cold-archive/v1" | "franken-node/native-session-cold-archive/v2";
+  signer_public_key_hex: string;
+  product_root_key_id: string;
+  archived_at: string;
+  archive_session_count: number;
+  leaf_index: number;
+  merkle_root_sha256: string;
+  matched_session: { session_nonce: string; admission_sha256: string; leaf_sha256: string };
+  identity_capture_verified: boolean;
+  source_bound: boolean;
+  archive_population_verified: false;
   original_receipt_signatures_verified: false;
   replay_certified: false;
   quiescence_certified: false;
@@ -467,6 +488,7 @@ export type Verification = {
   | { format: "incident-bundle"; scope: "authenticated_runtime_incident"; facts: RuntimeIncidentFacts }
   | { format: "native-session-forensics"; scope: "authenticated_supervisor_observations"; facts: NativeSessionForensicsFacts }
   | { format: "native-session-cold-archive"; scope: "authenticated_archived_supervisor_observations"; facts: NativeSessionColdArchiveFacts }
+  | { format: "native-session-archive-proof"; scope: "authenticated_archived_session_membership"; facts: NativeSessionArchiveProofFacts }
   | { format: "native-session-drain-archive"; scope: "authenticated_historical_released_drains"; facts: NativeSessionDrainArchiveFacts }
   | { format: "fleet-quiescence-observations"; scope: "authenticated_fleet_supervisor_observations"; facts: FleetQuiescenceFacts }
   | { format: "fleet-epoch-commit"; scope: "authenticated_fleet_epoch_commit"; facts: FleetEpochCommitFacts }
@@ -492,6 +514,7 @@ export const MAX_INPUT_BYTES: number;
 /** Native-session transport limit; other formats retain MAX_INPUT_BYTES. */
 export const MAX_NATIVE_SESSION_INPUT_BYTES: number;
 export const MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES: number;
+export const MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES: number;
 export const MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES: number;
 export const MAX_FLEET_QUIESCENCE_INPUT_BYTES: number;
 export const MAX_FLEET_QUIESCENCE_POLICY_BYTES: number;

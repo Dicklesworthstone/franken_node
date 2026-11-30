@@ -6424,6 +6424,26 @@ pub struct NativeSessionForensicExport {
     pub inventory_diagnostic: Option<String>,
 }
 
+/// Selective evidence from the original signed cold archive. The proof carries
+/// one session and Merkle siblings, never neighboring admissions or outcomes.
+/// It authenticates archive membership, not the retired original receipts.
+pub struct NativeSessionArchiveProofExport {
+    pub proof: Vec<u8>,
+    pub verification: frankenengine_verifier_sdk::native_session::VerifiedNativeSessionArchiveProof,
+    pub inventory_projection: NativeSessionForensicProjection,
+    pub inventory_diagnostic: Option<String>,
+}
+
+/// Find an archived session when its original hot receipts have been retired.
+/// Existing contradictory hot evidence remains fatal. This read neither
+/// provisions keys nor restores, rewrites or signs any retained evidence.
+pub fn export_local_native_session_archive_proof(
+    nonce: &str,
+) -> Result<Option<NativeSessionArchiveProofExport>> {
+    validate_forensic_session_nonce(nonce)?;
+    export_native_session_archive_proof_at(&inventory_root()?, nonce)
+}
+
 /// Export one retained signed admission and its optional signed supervisor
 /// observation. Missing terminal evidence remains explicitly pending, even if
 /// an unsigned database projection claims completion. This operation neither
@@ -6687,6 +6707,55 @@ fn read_optional_forensic_projection(
     )))
 }
 
+struct ForensicProjectionState {
+    row: Option<(SqliteValue, SqliteValue, bool)>,
+    status: NativeSessionForensicProjection,
+    diagnostic: Option<String>,
+}
+
+fn read_forensic_projection_state(
+    protected_root: &Path,
+    nonce: &str,
+) -> Result<ForensicProjectionState> {
+    if !validate_forensic_inventory_paths(protected_root)? {
+        return Ok(ForensicProjectionState {
+            row: None,
+            status: NativeSessionForensicProjection::MissingDatabase,
+            diagnostic: None,
+        });
+    }
+    let projection = (|| -> Result<_> {
+        let connection = open_forensic_inventory(protected_root)?;
+        read_optional_forensic_projection(&connection, nonce)
+    })();
+    match projection {
+        Ok(row) => Ok(ForensicProjectionState {
+            status: if row.is_some() {
+                NativeSessionForensicProjection::Matched
+            } else {
+                NativeSessionForensicProjection::MissingAdmission
+            },
+            row,
+            diagnostic: None,
+        }),
+        Err(error) => {
+            let Some(unavailable) =
+                error.downcast_ref::<NativeSessionForensicInventoryUnavailable>()
+            else {
+                return Err(error);
+            };
+            if !validate_forensic_inventory_paths(protected_root)? {
+                bail!("native-session forensic database disappeared while reading");
+            }
+            Ok(ForensicProjectionState {
+                row: None,
+                status: NativeSessionForensicProjection::UnreadableDatabase,
+                diagnostic: Some(unavailable.detail.clone()),
+            })
+        }
+    }
+}
+
 fn authenticate_forensic_admission(
     protected_root: &Path,
     nonce: &str,
@@ -6927,38 +6996,11 @@ fn export_native_session_forensics_at(
     )?;
     let key = root.verifying_key();
     drop(root);
-    let (projection, inventory_projection, inventory_diagnostic) =
-        if !validate_forensic_inventory_paths(protected_root)? {
-            (None, NativeSessionForensicProjection::MissingDatabase, None)
-        } else {
-            let projection = (|| -> Result<_> {
-                let connection = open_forensic_inventory(protected_root)?;
-                read_optional_forensic_projection(&connection, nonce)
-            })();
-            match projection {
-                Ok(Some(values)) => (Some(values), NativeSessionForensicProjection::Matched, None),
-                Ok(None) => (
-                    None,
-                    NativeSessionForensicProjection::MissingAdmission,
-                    None,
-                ),
-                Err(error) => {
-                    let Some(unavailable) =
-                        error.downcast_ref::<NativeSessionForensicInventoryUnavailable>()
-                    else {
-                        return Err(error);
-                    };
-                    if !validate_forensic_inventory_paths(protected_root)? {
-                        bail!("native-session forensic database disappeared while reading");
-                    }
-                    (
-                        None,
-                        NativeSessionForensicProjection::UnreadableDatabase,
-                        Some(unavailable.detail.clone()),
-                    )
-                }
-            }
-        };
+    let ForensicProjectionState {
+        row: projection,
+        status: inventory_projection,
+        diagnostic: inventory_diagnostic,
+    } = read_forensic_projection_state(protected_root, nonce)?;
     let (admission, receipt, projected_outcome, outcome_within_bound) = match projection {
         Some((admission_value, projected_outcome, outcome_within_bound)) => {
             if !matches!(admission_value, SqliteValue::Text(_)) || !outcome_within_bound {
@@ -7014,6 +7056,84 @@ fn export_native_session_forensics_at(
         inventory_projection,
         inventory_diagnostic,
     })
+}
+
+fn export_native_session_archive_proof_at(
+    protected_root: &Path,
+    nonce: &str,
+) -> Result<Option<NativeSessionArchiveProofExport>> {
+    use frankenengine_verifier_sdk::native_session::{
+        NativeSessionExpectedIdentity, create_native_session_archive_proof,
+        verify_native_session_archive_proof,
+    };
+
+    validate_forensic_session_nonce(nonce)?;
+    match std::fs::symlink_metadata(protected_root.join(COLD_ARCHIVE_DIRECTORY)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect native-session archive proof source"),
+        Ok(_) => {}
+    }
+    for directory in [
+        protected_root
+            .parent()
+            .context("native-session evidence has no product directory")?
+            .to_path_buf(),
+        protected_root.to_path_buf(),
+        protected_root.join("keys"),
+    ] {
+        validate_existing_forensic_directory(&directory)?;
+    }
+    let root = load_runtime_evidence_product_root(
+        &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+    )?;
+    let key = root.verifying_key();
+    drop(root);
+    let mut archives = read_retained_cold_archives(protected_root, &key)?;
+    let Some((path, entry)) = archives.entries.remove(nonce) else {
+        return Ok(None);
+    };
+    // Retirement may leave these directories empty or remove them entirely.
+    // Every surviving parent must still be private and non-symlink: checking
+    // only the final receipt would follow an unsafe intermediate component or
+    // conceal a rejected hot-evidence directory behind an absent receipt.
+    // This shared validator only inspects paths; it never creates or repairs.
+    archive_retirement_directories(protected_root)?;
+    let projection = read_forensic_projection_state(protected_root, nonce)?;
+    if let Some((admission, outcome, within_bound)) = &projection.row {
+        if !*within_bound {
+            bail!("archived session has an invalid or oversized hot outcome projection");
+        }
+        let admission: NativeSessionAdmission = parse_json(admission, MAX_ADMISSION_BYTES)?;
+        if admission != entry.admission {
+            bail!("archived session disagrees with its hot admission projection");
+        }
+        if !matches!(outcome, SqliteValue::Null)
+            && parse_json::<NativeSessionOutcome>(outcome, MAX_OUTCOME_BYTES)? != entry.outcome
+        {
+            bail!("archived session disagrees with its hot outcome projection");
+        }
+    }
+    let mut retained_bytes = 0;
+    validate_archived_hot_residue(protected_root, &key, &entry, &mut retained_bytes)?;
+    // Compaction keeps shared sources. A missing or altered retained source
+    // must not be concealed by falling back to the weaker membership scope.
+    read_retained_native_session_source_capsule(protected_root, &entry.admission)?;
+    let bytes = read_runtime_evidence_private_file(&path, MAX_COLD_ARCHIVE_BYTES)?;
+    if retained_cold_archive_path(protected_root, &bytes) != path {
+        bail!("native-session archive changed during forensic export");
+    }
+    let expected = NativeSessionExpectedIdentity {
+        session_nonce: nonce.to_owned(),
+        admission_sha256: admission_digest(&entry.admission)?,
+    };
+    let proof = create_native_session_archive_proof(&bytes, &key, &expected)?;
+    let verification = verify_native_session_archive_proof(&proof, &key, Some(&expected), None)?;
+    Ok(Some(NativeSessionArchiveProofExport {
+        proof,
+        verification,
+        inventory_projection: projection.status,
+        inventory_diagnostic: projection.diagnostic,
+    }))
 }
 
 /// Authenticate the supervisor outcome of one independently selected launch.
@@ -17781,6 +17901,179 @@ mod tests {
         assert!(!forensics.replay_certified);
         assert!(!forensics.quiescence_certified);
         assert!(read_inventory_at(&root, None).unwrap().records.is_empty());
+    }
+
+    #[test]
+    fn archived_session_export_proves_one_session_after_hot_evidence_retirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let admissions: Vec<_> = (201..204)
+            .map(|marker| clean_test_cold_archive(&root, marker).0)
+            .collect();
+        let compact = compact_native_session_inventory_at(
+            &root,
+            &compaction_request(Some(temp.path().join("operator-archive")), false),
+        )
+        .unwrap();
+        assert_eq!(compact.archived_clean_sessions, 3);
+        std::fs::rename(
+            compact.archive_path.unwrap(),
+            temp.path().join("moved-archive.json"),
+        )
+        .unwrap();
+        let key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+        let before = forensic_state_snapshot(&root);
+        for admission in &admissions {
+            assert!(export_native_session_forensics_at(&root, &admission.session_nonce).is_err());
+            let exported = export_native_session_archive_proof_at(&root, &admission.session_nonce)
+                .unwrap()
+                .expect("archived session remains exportable");
+            assert_eq!(
+                exported.inventory_projection,
+                NativeSessionForensicProjection::MissingAdmission
+            );
+            assert!(exported.inventory_diagnostic.is_none());
+            let verified = frankenengine_verifier_sdk::native_session::verify_native_session_archive_proof(
+                &exported.proof, &key,
+                Some(&frankenengine_verifier_sdk::native_session::NativeSessionExpectedIdentity {
+                    session_nonce: admission.session_nonce.clone(),
+                    admission_sha256: admission_digest(admission).unwrap(),
+                }),
+                compact.archive_merkle_root_sha256.as_deref(),
+            ).unwrap();
+            assert_eq!(verified, exported.verification);
+            assert_eq!(verified.archive_session_count, 3);
+            assert!(verified.identity_capture_verified);
+            assert!(!verified.archive_population_verified);
+            assert!(!verified.original_receipt_signatures_verified);
+            assert!(!verified.replay_certified && !verified.quiescence_certified);
+            let text = std::str::from_utf8(&exported.proof).unwrap();
+            for other in &admissions {
+                if other.session_nonce != admission.session_nonce {
+                    assert!(!text.contains(&other.session_nonce));
+                }
+            }
+        }
+        assert_eq!(forensic_state_snapshot(&root), before);
+    }
+
+    #[test]
+    fn archived_session_export_refuses_hot_conflicts_and_content_address_tampering() {
+        for conflict in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("runtime-evidence");
+            let (admission, _) = clean_test_cold_archive(&root, 204);
+            let compact = compact_native_session_inventory_at(
+                &root,
+                &compaction_request(Some(temp.path().join("operator-archive")), false),
+            )
+            .unwrap();
+            if conflict {
+                let mut changed = admission.clone();
+                changed.entrypoint = changed.project_root.join("substituted.js");
+                create_new_runtime_evidence_private_file(
+                    &admission_record_path(&root, &admission.session_nonce),
+                    &serde_json::to_vec(&changed).unwrap(),
+                )
+                .unwrap();
+            } else {
+                let bytes = std::fs::read(compact.archive_path.unwrap()).unwrap();
+                let path = retained_cold_archive_path(&root, &bytes);
+                let mut changed = bytes;
+                changed.push(b' ');
+                std::fs::write(path, changed).unwrap();
+            }
+            let before = forensic_state_snapshot(&root);
+            assert!(
+                export_native_session_archive_proof_at(&root, &admission.session_nonce).is_err()
+            );
+            assert_eq!(forensic_state_snapshot(&root), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archived_session_export_allows_absent_retired_parents_but_refuses_unsafe_ones() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let (admission, _) = clean_test_cold_archive(&root, 205);
+        compact_native_session_inventory_at(
+            &root,
+            &compaction_request(Some(temp.path().join("operator-archive")), false),
+        )
+        .unwrap();
+        for (index, name) in [
+            ADMISSION_RECORD_DIRECTORY,
+            ADMISSION_RECEIPT_DIRECTORY,
+            OUTCOME_RECEIPT_DIRECTORY,
+            RUNTIME_EVIDENCE_CAPTURE_DIR_RELATIVE_PATH,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let directory = root.join(name);
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+            let retired = temp.path().join(format!("retired-parent-{index}"));
+            std::fs::rename(&directory, &retired).unwrap();
+            let before = forensic_state_snapshot(&root);
+            assert!(
+                export_native_session_archive_proof_at(&root, &admission.session_nonce)
+                    .unwrap()
+                    .is_some(),
+                "missing retired directory {name}"
+            );
+            assert!(!directory.exists());
+            assert_eq!(forensic_state_snapshot(&root), before);
+
+            symlink(&retired, &directory).unwrap();
+            let before = forensic_state_snapshot(&root);
+            let error = export_native_session_archive_proof_at(&root, &admission.session_nonce)
+                .err()
+                .expect("an intermediate symlink must not enable archive fallback");
+            assert!(
+                error.to_string().contains("non-symlink directory"),
+                "{name}: {error:#}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&directory)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(forensic_state_snapshot(&root), before);
+            std::fs::rename(
+                &directory,
+                temp.path().join(format!("rejected-link-{index}")),
+            )
+            .unwrap();
+            std::fs::rename(&retired, &directory).unwrap();
+
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let before = forensic_state_snapshot(&root);
+            let error = export_native_session_archive_proof_at(&root, &admission.session_nonce)
+                .err()
+                .expect("a nonprivate parent must not enable archive fallback");
+            assert!(
+                error.to_string().contains("private and owned"),
+                "{name}: {error:#}"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&directory)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "forensic export must not repair the parent"
+            );
+            assert_eq!(forensic_state_snapshot(&root), before);
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]
