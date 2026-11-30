@@ -684,8 +684,9 @@ pub struct NativeSessionInventoryReport {
     pub unknown_effect_sessions: usize,
     pub records: Vec<NativeSessionInventoryRecord>,
     /// Older captures and captures provisioned before admission failed have no
-    /// lifecycle evidence. Their project is unknown, so filtering never hides
-    /// them. A capture alone never proves a worker was actually spawned.
+    /// lifecycle evidence. Unresolved archived identities whose hot records
+    /// were retired also remain here. Project filtering never hides these
+    /// obligations; a capture alone never proves a worker was actually spawned.
     pub untracked_identity_captures: Vec<UntrackedNativeIdentityCapture>,
 }
 
@@ -7140,7 +7141,7 @@ fn untracked_identity_captures_at(
         .map(|record| (record.admission.session_nonce.clone(), &record.admission))
         .collect();
     let mut matched = BTreeSet::new();
-    let mut untracked = Vec::new();
+    let mut untracked = BTreeMap::new();
     let capture_directory = protected_root.join(RUNTIME_EVIDENCE_CAPTURE_DIR_RELATIVE_PATH);
     let captures_present = match std::fs::symlink_metadata(&capture_directory) {
         Ok(_) => true,
@@ -7181,19 +7182,72 @@ fn untracked_identity_captures_at(
                     bail!("native-session inventory and captured identity disagree");
                 }
             } else {
-                untracked.push(UntrackedNativeIdentityCapture {
+                let nonce = capture.session_nonce.clone();
+                let identity = UntrackedNativeIdentityCapture {
                     session_nonce: capture.session_nonce,
                     product_root_key_id: capture.product_root_key_id,
                     identity_capture_path: path,
-                });
+                };
+                if untracked.insert(nonce, identity).is_some() {
+                    bail!("native identity capture inventory repeats an untracked session nonce");
+                }
             }
         }
     }
     if matched.len() != records.len() {
         bail!("native-session inventory is missing a retained identity capture");
     }
-    untracked.sort_by(|left, right| left.session_nonce.cmp(&right.session_nonce));
-    Ok(untracked)
+    // Older compactors could retire an exit-0 worker even though its admitted
+    // descendants had never been observed contained. Keep that archived
+    // identity as an unresolved census obligation after its hot files are
+    // gone. The compaction signature never becomes a new admission or terminal
+    // outcome; missing original records remain indeterminate in drain_report.
+    let archive_directory = protected_root.join(COLD_ARCHIVE_DIRECTORY);
+    match std::fs::symlink_metadata(&archive_directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect archived native identity obligations"),
+        Ok(_) => {
+            validate_existing_forensic_directory(&protected_root.join("keys"))?;
+            let root = load_runtime_evidence_product_root(
+                &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+            )?;
+            let key = root.verifying_key();
+            let archived = read_retained_cold_archives(protected_root, &key)?;
+            let mut inspected_bytes = 0usize;
+            for (_, entry) in archived.entries.into_values() {
+                if is_archivable_clean_session(&entry.admission, &entry.outcome) {
+                    continue;
+                }
+                validate_archived_hot_residue(protected_root, &key, &entry, &mut inspected_bytes)?;
+                if let Some(admission) = tracked.get(&entry.session_nonce) {
+                    if **admission != entry.admission {
+                        bail!("archived unresolved identity conflicts with its hot admission");
+                    }
+                    continue;
+                }
+                let identity = UntrackedNativeIdentityCapture {
+                    session_nonce: entry.session_nonce.clone(),
+                    product_root_key_id: entry.admission.product_root_key_id,
+                    identity_capture_path: entry.admission.identity_capture_path,
+                };
+                match untracked.get(&entry.session_nonce) {
+                    Some(existing) if existing != &identity => {
+                        bail!("archived unresolved identity conflicts with its retained capture");
+                    }
+                    Some(_) => {}
+                    None => {
+                        untracked.insert(entry.session_nonce, identity);
+                    }
+                }
+                if untracked.len() > MAX_IDENTITY_CAPTURES {
+                    bail!(
+                        "native identity obligations exceed their bound; refusing incomplete coverage"
+                    );
+                }
+            }
+        }
+    }
+    Ok(untracked.into_values().collect())
 }
 
 fn read_inventory_at(
@@ -7411,6 +7465,18 @@ fn is_clean_completed_outcome(outcome: &NativeSessionOutcome) -> bool {
         )
 }
 
+fn is_archivable_clean_session(
+    admission: &NativeSessionAdmission,
+    outcome: &NativeSessionOutcome,
+) -> bool {
+    // A successful worker can leave admitted descendants running. Removing
+    // its hot evidence must not erase an obligation from a later fleet census,
+    // even if no drain currently holds the session. Historical unknown spawn
+    // authority is not proof that descendants were absent. Keep this separate
+    // from archive authenticity so old signed observations remain inspectable.
+    is_clean_completed_outcome(outcome) && terminal_outcome_observed(admission, outcome)
+}
+
 fn cold_archive_leaf_sha256(
     admission: &NativeSessionAdmission,
     outcome: &NativeSessionOutcome,
@@ -7589,8 +7655,9 @@ fn retained_cold_archive_path(protected_root: &Path, bytes: &[u8]) -> PathBuf {
         .join(format!("{}.json", hex::encode(Sha256::digest(bytes))))
 }
 
-/// Cold evidence belongs to forensic discovery only. It must never re-enter
-/// the hot admission, lease, drain, or effect-accounting population.
+/// Cold evidence never authorizes hot admission, lease ownership, or completed
+/// effect accounting. Historical archives with unresolved process obligations
+/// also retain their identity in drain censuses, always as indeterminate.
 fn read_retained_cold_archives(
     protected_root: &Path,
     key: &ed25519_dalek::VerifyingKey,
@@ -7887,13 +7954,19 @@ fn inspect_status_in_tx(
             SqliteValue::Text(out_raw) => {
                 completed_sessions = completed_sessions.saturating_add(1);
                 actual_payload_bytes = actual_payload_bytes.saturating_add(out_raw.len());
-                match serde_json::from_str::<NativeSessionOutcome>(out_raw) {
-                    Ok(outcome) if is_clean_completed_outcome(&outcome) => {
-                        clean_completed_sessions = clean_completed_sessions.saturating_add(1);
+                let clean = match (
+                    parse_json::<NativeSessionAdmission>(admission_val, MAX_ADMISSION_BYTES),
+                    parse_json::<NativeSessionOutcome>(outcome_val, MAX_OUTCOME_BYTES),
+                ) {
+                    (Ok(admission), Ok(outcome)) => {
+                        is_archivable_clean_session(&admission, &outcome)
                     }
-                    _ => {
-                        incident_or_failed_sessions = incident_or_failed_sessions.saturating_add(1);
-                    }
+                    _ => false,
+                };
+                if clean {
+                    clean_completed_sessions = clean_completed_sessions.saturating_add(1);
+                } else {
+                    incident_or_failed_sessions = incident_or_failed_sessions.saturating_add(1);
                 }
             }
             _ => bail!("native-session inventory contains a non-text outcome column"),
@@ -8188,7 +8261,10 @@ fn resume_archived_sidecar_retirement(
         if candidates.len() >= max_sessions {
             break;
         }
-        if admitted.contains(nonce.as_str()) || protected_sessions.contains(nonce) {
+        if admitted.contains(nonce.as_str())
+            || protected_sessions.contains(nonce)
+            || !is_archivable_clean_session(&entry.admission, &entry.outcome)
+        {
             continue;
         }
         let mut residue_present = false;
@@ -8627,7 +8703,7 @@ fn compact_inventory_with_archive_limit(
             let Some(outcome) = record.outcome else {
                 continue;
             };
-            if !is_clean_completed_outcome(&outcome) {
+            if !is_archivable_clean_session(&record.admission, &outcome) {
                 continue;
             }
             let admission_sha256 = admission_digest(&record.admission)?;
@@ -16978,6 +17054,248 @@ mod tests {
         assert!(verify_native_session_cold_archive(&bundle, &root_key.verifying_key()).is_err());
     }
 
+    #[test]
+    fn compact_preserves_uncontained_process_obligations_for_later_fleet_drain() {
+        for (authority, containment_empty, archivable) in [
+            (None, false, false),
+            (None, true, false),
+            (Some(true), false, false),
+            (Some(true), true, true),
+            (Some(false), false, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("runtime-evidence");
+            let mut admission = fixture(&root, 116);
+            admission.process_spawn_authority_granted = authority;
+            let project = admission.project_root.clone();
+            let mut guard =
+                NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
+            guard.worker_started();
+            guard.worker_reaped();
+            if containment_empty {
+                guard.containment_empty();
+            }
+            guard.finish(
+                NativeSessionOutcomeKind::Completed,
+                clean_compaction_ledger_observation(),
+            );
+            drop(guard);
+            let before = read_inventory_at(&root, None).unwrap();
+            let sidecars: Vec<_> = archived_session_sidecar_paths(
+                &root,
+                &admission.session_nonce,
+                &admission.identity_capture_path,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|path| path.exists())
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+            assert!(sidecars.len() >= 4);
+
+            // No fleet census exists yet. A local exit-0 response must not
+            // allow compaction to hide unresolved descendants from a later one.
+            let report = compact_native_session_inventory_at(
+                &root,
+                &compaction_request(Some(temp.path().join("archive")), false),
+            )
+            .unwrap();
+            assert_eq!(
+                report.archived_clean_sessions,
+                usize::from(archivable),
+                "authority={authority:?} containment_empty={containment_empty}",
+            );
+            assert_eq!(
+                report.before.clean_completed_sessions,
+                usize::from(archivable)
+            );
+            assert_eq!(report.after.retained_sessions, usize::from(!archivable));
+            assert_eq!(report.after.clean_completed_sessions, 0);
+            assert_eq!(
+                report.after.incident_or_failed_sessions,
+                usize::from(!archivable)
+            );
+            if !archivable {
+                assert_eq!(
+                    read_inventory_at(&root, None).unwrap().records,
+                    before.records
+                );
+                for (path, bytes) in &sidecars {
+                    assert_eq!(std::fs::read(path).unwrap(), *bytes);
+                }
+                assert!(report.archive_path.is_none());
+            }
+
+            begin_drain_at(&root, &project, "node-a", "prod", &actions(1)).unwrap();
+            let drain =
+                finish_drain_at(&root, &project, "node-a", "prod", &actions(1)).unwrap();
+            assert_eq!(
+                drain.checkpoint.indeterminate_sessions,
+                u64::from(!archivable)
+            );
+            assert_eq!(drain.checkpoint.fence_held, !archivable);
+            assert_eq!(drain.checkpoint.is_complete(), archivable);
+            assert_eq!(admission_ticket_at(&root, &project).is_ok(), archivable);
+        }
+    }
+
+    #[test]
+    fn cold_archived_uncontained_sessions_remain_obligations_after_hot_retirement() {
+        for (authority, containment_empty) in [(None, false), (None, true), (Some(true), false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("runtime-evidence");
+            let (admission, bundle) =
+                completed_test_cold_archive(&root, 117, authority, containment_empty);
+            let key = load_runtime_evidence_product_root(
+                &root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+            )
+            .unwrap()
+            .verifying_key();
+
+            // Verification still authenticates truthful historical snapshots;
+            // it never upgrades a compaction signature into proof of cleanup.
+            for schema in [
+                NATIVE_SESSION_COLD_ARCHIVE_V1_SCHEMA,
+                NATIVE_SESSION_COLD_ARCHIVE_SCHEMA,
+            ] {
+                let mut historical = bundle.clone();
+                historical.schema_version = schema.to_owned();
+                if schema == NATIVE_SESSION_COLD_ARCHIVE_V1_SCHEMA {
+                    historical.entries[0].identity_capture = None;
+                }
+                reseal_test_cold_archive(&root, &mut historical);
+                verify_native_session_cold_archive(&historical, &key).unwrap();
+                let portable =
+                    frankenengine_verifier_sdk::native_session::verify_native_session_cold_archive(
+                        &serde_json::to_vec(&historical).unwrap(),
+                        &key,
+                    )
+                    .unwrap();
+                assert!(!portable.quiescence_certified);
+            }
+
+            // Model an old compactor that committed row retirement before
+            // being interrupted. Its remaining evidence must not be unlinked.
+            let archive = retain_archive_then_remove_row(&root, &admission, &bundle);
+            let archive_bytes = std::fs::read(&archive).unwrap();
+            let before = read_inventory_at(&root, None).unwrap();
+            assert_eq!(before.untracked_identity_captures.len(), 1);
+            assert_eq!(
+                before.untracked_identity_captures[0].session_nonce,
+                admission.session_nonce
+            );
+            let sidecars: Vec<_> = archived_session_sidecar_paths(
+                &root,
+                &admission.session_nonce,
+                &admission.identity_capture_path,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|path| path.exists())
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+            let report = compact_native_session_inventory_at(
+                &root,
+                &compaction_request(Some(temp.path().join("archive-export")), false),
+            )
+            .unwrap();
+            assert_eq!(report.archived_clean_sessions, 0);
+            assert_eq!(report.retired_archived_sessions, 0);
+            assert_eq!(report.retired_archived_sidecars, 0);
+            for (path, bytes) in &sidecars {
+                assert_eq!(std::fs::read(path).unwrap(), *bytes);
+            }
+
+            // Model the old producer completing retirement. The original
+            // root-signed identity in its v2 archive must retain the obligation
+            // even with every per-session hot file gone.
+            let retired = temp.path().join("retired-hot-evidence");
+            std::fs::create_dir(&retired).unwrap();
+            for (index, (path, _)) in sidecars.iter().enumerate() {
+                std::fs::rename(path, retired.join(index.to_string())).unwrap();
+            }
+            let inventory = read_inventory_at(&root, None).unwrap();
+            assert!(inventory.records.is_empty());
+            assert_eq!(
+                inventory.untracked_identity_captures,
+                before.untracked_identity_captures
+            );
+            let forensics = read_native_session_forensics_at(&root, None).unwrap();
+            assert!(forensics.source_errors.is_empty());
+            assert_eq!(forensics.records.len(), 1);
+            assert_eq!(forensics.records[0].admission, admission);
+            assert!(!forensics.quiescence_certified);
+
+            let project = &admission.project_root;
+            let drain = begin_drain_at(&root, project, "node-a", "prod", &actions(1)).unwrap();
+            assert_eq!(
+                drain.session_nonces,
+                vec![admission.session_nonce.clone()]
+            );
+            let drained =
+                finish_drain_at(&root, project, "node-a", "prod", &actions(1)).unwrap();
+            assert_eq!(drained.checkpoint.indeterminate_sessions, 1);
+            assert!(drained.checkpoint.fence_held);
+            assert!(!drained.checkpoint.is_complete());
+            assert!(admission_ticket_at(&root, project).is_err());
+            assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+        }
+    }
+
+    #[test]
+    fn held_census_refuses_newly_discovered_archived_process_obligation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let (admission, bundle) = completed_test_cold_archive(&root, 118, Some(true), false);
+        let archive = retain_archive_then_remove_row(&root, &admission, &bundle);
+        let unavailable_archive = temp.path().join("unavailable-archive.json");
+        std::fs::rename(&archive, &unavailable_archive).unwrap();
+        for (index, path) in archived_session_sidecar_paths(
+            &root,
+            &admission.session_nonce,
+            &admission.identity_capture_path,
+        )
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        {
+            if path.exists() {
+                std::fs::rename(path, temp.path().join(format!("retired-{index}"))).unwrap();
+            }
+        }
+        let project = &admission.project_root;
+        let history = vec![maintenance_action("archived-process-hold", None)];
+        let checkpoint = fleet_application_checkpoint(&history, "prod").unwrap();
+        super::begin_drain_at(&root, project, "node-a", "prod", &checkpoint, &history).unwrap();
+        let held = finish_drain_at(&root, project, "node-a", "prod", &checkpoint).unwrap();
+        assert!(held.checkpoint.fence_held);
+        assert!(held.session_nonces.is_empty());
+        attest_drain_at(&root, project, "node-a", "prod", &checkpoint).unwrap();
+        let before = drain_compaction_rows(&root);
+
+        std::fs::rename(unavailable_archive, &archive).unwrap();
+        for result in [
+            super::begin_drain_at(&root, project, "node-a", "prod", &checkpoint, &history),
+            finish_drain_at(&root, project, "node-a", "prod", &checkpoint),
+            attest_drain_at(&root, project, "node-a", "prod", &checkpoint),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("population changed")
+            );
+        }
+        assert_eq!(drain_compaction_rows(&root), before);
+        assert!(admission_ticket_at(&root, project).is_err());
+    }
+
     fn reseal_test_cold_archive(root: &Path, bundle: &mut NativeSessionColdArchiveBundle) {
         use ed25519_dalek::Signer as _;
 
@@ -17012,9 +17330,22 @@ mod tests {
         root: &Path,
         marker: u8,
     ) -> (NativeSessionAdmission, NativeSessionColdArchiveBundle) {
-        let admission = fixture(root, marker);
+        completed_test_cold_archive(root, marker, Some(false), false)
+    }
+
+    fn completed_test_cold_archive(
+        root: &Path,
+        marker: u8,
+        authority: Option<bool>,
+        containment_empty: bool,
+    ) -> (NativeSessionAdmission, NativeSessionColdArchiveBundle) {
+        let mut admission = fixture(root, marker);
+        admission.process_spawn_authority_granted = authority;
         let mut guard = NativeSessionInventoryGuard::admit(root, admission.clone(), 0).unwrap();
         guard.worker_reaped();
+        if containment_empty {
+            guard.containment_empty();
+        }
         guard.finish(
             NativeSessionOutcomeKind::Completed,
             clean_compaction_ledger_observation(),
@@ -17734,7 +18065,9 @@ mod tests {
         );
         assert!(admission.identity_capture_path.exists());
         assert!(admission_record_path(&root, &admission.session_nonce).exists());
-        assert_eq!(read_inventory_at(&root, None).unwrap().records.len(), 1);
+        assert!(read_inventory_at(&root, None).is_err());
+        let connection = open_inventory(&root, false).unwrap().unwrap();
+        assert_eq!(read_records(&connection).unwrap().len(), 1);
         assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
     }
 

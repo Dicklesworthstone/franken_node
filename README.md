@@ -1640,6 +1640,14 @@ seals authenticated clean sessions into an Ed25519-signed Merkle cold archive
 (`--finalize-orphaned-pending --confirm --operator-id <id> --reason <reason>`)
 without discarding incident evidence.
 
+A clean completed session is eligible for retirement only when its worker was
+reaped, its final ledger has no denied or failed effects, and process accounting
+shows either explicit absence of spawn authority or an observed empty admitted
+containment. Unknown spawn authority and uncontained descendants keep their hot
+evidence, even before any fleet drain begins. The JSON compaction report uses
+this same rule for `before.clean_completed_sessions` and
+`after.clean_completed_sessions`.
+
 New cold archives use `franken-node/native-session-cold-archive/v2` and retain
 each session's original product-signed runtime identity. Before retiring hot
 rows or sidecars, compaction writes, verifies and syncs both the operator's
@@ -1648,12 +1656,18 @@ Historical run-ledger authentication and incident capture can therefore use
 the retained identity even if the operator moves the exported archive.
 Forensic discovery merges authenticated hot and cold observations, checks
 remaining files after interrupted retirement, and reports conflicting or
-corrupt evidence. Archived sessions do not re-enter the live drain census.
+corrupt evidence. Safely retired sessions stay outside the live drain census.
+If an older v2 archive contains an unresolved process obligation whose hot
+records were already retired, its authenticated identity remains an
+indeterminate obligation in new or held drain censuses. An archive signature
+does not create a new admission or terminal outcome, release that obligation,
+or retroactively revoke a previously released historical census.
 
 Rerunning `compact --archive-dir <dir>` also completes interrupted retirement
 of previously archived sessions. It authenticates the retained archive and every
-remaining sidecar, refuses active leases or held drain obligations, and syncs
-the evidence directories before reporting reclaimed capacity. The JSON and
+remaining sidecar, requires the same terminal process accounting as new
+archives, refuses active leases or held drain obligations, and syncs the
+evidence directories before reporting reclaimed capacity. The JSON and
 human reports distinguish `retired_archived_sessions` and
 `retired_archived_sidecars` from newly archived sessions; `--max-sessions`
 bounds both groups together.
