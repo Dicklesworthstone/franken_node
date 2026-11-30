@@ -669,19 +669,27 @@ fn select_target(
 }
 
 fn external_package_request(value: &str) -> bool {
-    if value.is_empty()
-        || value.starts_with(['.', '/', '#', '\\'])
-        || value.contains([':', '%', '\\'])
+    let path = value.split(['?', '#']).next().unwrap_or_default();
+    if path.is_empty()
+        || path.starts_with(['.', '/', '\\'])
+        || path.contains(':')
+        || value.contains('\\')
         || value.chars().any(char::is_control)
     {
         return false;
     }
-    let mut parts = value.split('/');
+    // PACKAGE_RESOLVE treats the package name literally. Its subpath is a
+    // URL, so keep escapes intact until exports selection or file resolution.
+    let mut parts = path.split('/');
     let name = parts.next().unwrap_or_default();
-    if name.starts_with('@') && (name.len() == 1 || parts.next().is_none_or(str::is_empty)) {
+    if name.contains('%')
+        || (name.starts_with('@')
+            && (name.len() == 1
+                || parts.next().is_none_or(|part| part.is_empty() || part.contains('%'))))
+    {
         return false;
     }
-    !value.split('/').any(|part| {
+    !path.split('/').any(|part| {
         part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case("node_modules")
     })
 }
@@ -1142,6 +1150,34 @@ mod tests {
                 .code,
             "ERR_PACKAGE_IMPORT_NOT_DEFINED"
         );
+    }
+
+    #[test]
+    fn external_aliases_allow_url_escapes_only_in_the_package_subpath() {
+        for target in [
+            "pkg%20name/data.js",
+            "@sc%20ope/pkg/data.js",
+            "@scope/pkg%20name/data.js",
+        ] {
+            let source = serde_json::json!({"imports":{"#data":target}}).to_string();
+            assert_eq!(
+                select(&source, MapKind::Imports, "#data", &[]).unwrap_err().code,
+                "ERR_INVALID_PACKAGE_TARGET",
+            );
+        }
+        for target in [
+            "pkg/%2Ffile",
+            "pkg/%5cfile",
+            "pkg/%2e%2e/file",
+            "pkg/%6eode_modules/file",
+            "pkg/invalid%ZZ",
+        ] {
+            let source = serde_json::json!({"imports":{"#data":[target,"./fallback.js"]}}).to_string();
+            assert_eq!(
+                select(&source, MapKind::Imports, "#data", &[]).unwrap_err().code,
+                "ERR_INVALID_MODULE_SPECIFIER",
+            );
+        }
     }
 
     #[test]

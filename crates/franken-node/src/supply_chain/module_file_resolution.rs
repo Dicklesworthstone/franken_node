@@ -2340,6 +2340,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn escaped_external_import_targets_capture_and_replay_exact_package_files() {
+        use source_graph::{GraphOptions, capsule, capture};
+
+        let root = fixture();
+        put(
+            root.path(),
+            "package.json",
+            br##"{"imports":{"#asset":"@scope/assets/data%20set.json","#tag":"assets/tag%23file.cjs?version=urn:one"}}"##,
+        );
+        let asset = "node_modules/@scope/assets/data set.json";
+        let tagged = "node_modules/assets/tag#file.cjs";
+        put(root.path(), asset, br#"{"value":42}"#);
+        put(root.path(), tagged, b"module.exports = 17;");
+        put(
+            root.path(),
+            "app.js",
+            b"require('#asset'); require('#tag'); import('#tag');",
+        );
+        let captured = capture(root.path(), "app.js", GraphOptions::default()).unwrap();
+        assert!(captured.report().fully_resolved);
+        for (path, suffix, expected) in [
+            (asset, "", br#"{"value":42}"#.as_slice()),
+            (tagged, "", b"module.exports = 17;".as_slice()),
+            (tagged, "?version=urn:one", b"module.exports = 17;".as_slice()),
+        ] {
+            let id = source_graph::ModuleId {
+                path: path.into(),
+                url_suffix: suffix.into(),
+            };
+            assert_eq!(captured.source_bytes(&id), Some(expected));
+        }
+        let encoded = capsule::encode(&captured).unwrap();
+        put(root.path(), "package.json", br#"{}"#);
+        put(root.path(), asset, br#"{"value":0}"#);
+        put(root.path(), tagged, b"module.exports = 0;");
+        let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(replayed.report(), captured.report());
+        for module in &captured.report().modules {
+            assert_eq!(
+                replayed.source_bytes(&module.id),
+                captured.source_bytes(&module.id)
+            );
+        }
+    }
+
     fn package_cache_fixture() -> tempfile::TempDir {
         let root = fixture();
         put(
