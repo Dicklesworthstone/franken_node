@@ -362,7 +362,7 @@ impl GraphManifest {
         let map = match mapping.kind {
             GraphMapKind::Exports if request == "." || request.starts_with("./") => &self.exports,
             GraphMapKind::Imports
-                if request.starts_with('#') && request != "#" && !request.starts_with("#/") =>
+                if request.starts_with('#') && request != "#" && !request.ends_with('/') =>
             {
                 &self.imports
             }
@@ -1745,7 +1745,7 @@ pub(super) mod tests {
 
     #[test]
     fn package_branches_bind_conditions_arrays_and_wildcard_substitution() {
-        let source = br##"{"exports":{"./features/*.js":[null,{"import":{"default":"./esm/*/*.mjs"}}]},"imports":{"#alias/*":"dep/*"}}"##;
+        let source = br##"{"exports":{"./features/*.js":[null,{"import":{"default":"./esm/*/*.mjs"}}]},"imports":{"#alias/*":"dep/*","#/*":"./constant.js"}}"##;
         let manifest =
             GraphManifest::from_source(&[b"\xef\xbb\xbf".as_slice(), source].concat()).unwrap();
         let mut mapping = json!({
@@ -1790,6 +1790,17 @@ pub(super) mod tests {
             "target": "dep/core", "target_kind": "external_package",
         });
         assert!(matches(&mapping, &[]));
+
+        mapping["request"] = json!("#/feature");
+        mapping["selection"] = json!({
+            "matched_key": "#/*", "branch": [],
+            "target": "./constant.js", "target_kind": "package_relative",
+        });
+        assert!(matches(&mapping, &[]));
+        for invalid in ["#/", "#/feature/"] {
+            mapping["request"] = json!(invalid);
+            assert!(!matches(&mapping, &[]));
+        }
     }
 
     #[test]

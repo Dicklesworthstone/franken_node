@@ -62,6 +62,40 @@ console.log(path.relative(root,selected));
 }
 
 #[test]
+fn rooted_private_imports_capture_conditional_sources_and_replay_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    put(
+        &project,
+        "package.json",
+        r##"{"imports":{"#/lib/*":{"import":"./esm/*.mjs","require":"./cjs/*.cjs"}}}"##,
+    );
+    put(&project, "app.mjs", "import '#/lib/math'; import './reader.cjs';");
+    put(&project, "reader.cjs", "module.exports = require('#/lib/math');");
+    put(&project, "esm/math.mjs", "export default 41;");
+    put(&project, "cjs/math.cjs", "module.exports = 42;");
+
+    let capsule = temp.path().join("private-imports.fnsc");
+    let (code, captured) = export_capsule(&project, "app.mjs", &capsule, &[]);
+    assert_eq!(code, 0, "{captured}");
+    let edges = captured["source_graph"]["edges"].as_array().unwrap();
+    for (importer, target) in [("app.mjs", "esm/math.mjs"), ("reader.cjs", "cjs/math.cjs")] {
+        assert!(edges.iter().any(|edge| {
+            edge["importer"]["path"] == importer && edge["specifier"] == "#/lib/math"
+                && edge["state"] == "resolved" && edge["target"]["path"] == target
+        }), "{edges:?}");
+    }
+
+    std::fs::rename(&project, temp.path().join("original")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let (code, replayed) = replay_capsule(
+        &capsule, captured["capsule_hash"].as_str().unwrap(), &project,
+    );
+    assert_eq!(code, 0, "{replayed}");
+    assert_eq!(replayed["source_graph"], captured["source_graph"]);
+}
+
+#[test]
 fn static_json_import_attributes_match_node_routes_and_survive_capsule_replay() {
     for commonjs_first in [false, true] {
         let temp = tempfile::tempdir().unwrap();

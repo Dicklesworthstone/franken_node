@@ -465,7 +465,10 @@ impl PackageMap {
                 }
             }
             MapKind::Imports => {
-                if !specifier.starts_with('#') || specifier == "#" || specifier.starts_with("#/") {
+                // Node 24.14+ allows "#/" as a prefix for private aliases.
+                // A trailing slash still invalidates the request, even if a
+                // wildcard mapping could return a file without using its match.
+                if !specifier.starts_with('#') || specifier == "#" || specifier.ends_with('/') {
                     return Err(error(
                         "ERR_INVALID_MODULE_SPECIFIER",
                         "import request must be a nonempty # name",
@@ -1288,7 +1291,11 @@ mod tests {
             .code,
             "ERR_PACKAGE_PATH_NOT_EXPORTED"
         );
-        for request in ["#", "#/bad", "bare", ""] {
+        assert_eq!(
+            select("{}", MapKind::Imports, "#/missing", &[]).unwrap_err().code,
+            "ERR_PACKAGE_IMPORT_NOT_DEFINED"
+        );
+        for request in ["#", "#/", "#mapped/", "#/nested/", "bare", ""] {
             assert_eq!(
                 select("{}", MapKind::Imports, request, &[])
                     .unwrap_err()
