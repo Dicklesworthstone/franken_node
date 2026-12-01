@@ -128,13 +128,27 @@ impl Admission<'_> {
         } else {
             None
         };
-        if !represented || native || version_issue.is_some() {
-            let (code, detail) = if native {
-                (
-                    "native_addon",
-                    "Transitive declaration names a native-addon/build dependency; explicit migration review is required",
-                )
-            } else if overridden_link {
+        // Native-code risk must not mask an independent graph/identity/range
+        // failure, even when the selected optional installation is absent.
+        let mut add = |code: &str, detail: &str| {
+            self.report.finding(DependencyFinding {
+                code: code.into(),
+                source: format!("{}#{}#{}", self.source, edge.consumer, edge.section),
+                package: actual.into(),
+                installed_as: edge.installed_as.into(),
+                package_path: selected.map(|package| package.path.clone()),
+                version: Some(request.into()),
+                detail: detail.into(),
+            })
+        };
+        if native {
+            add(
+                "native_addon",
+                "Transitive declaration names a native-addon/build dependency; explicit migration review is required",
+            )?;
+        }
+        if !represented || version_issue.is_some() {
+            let (code, detail) = if overridden_link {
                 (
                     "unsupported_npm_override_context",
                     "A root registry override cannot certify replacement of a captured local workspace link; explicit review is required",
@@ -150,15 +164,7 @@ impl Admission<'_> {
                     "Transitive declaration has no matching complete nearest lockfile identity; version satisfaction is not established",
                 ))
             };
-            self.report.finding(DependencyFinding {
-                code: code.into(),
-                source: format!("{}#{}#{}", self.source, edge.consumer, edge.section),
-                package: actual.into(),
-                installed_as: edge.installed_as.into(),
-                package_path: selected.map(|package| package.path.clone()),
-                version: Some(request.into()),
-                detail: detail.into(),
-            })?;
+            add(code, detail)?;
         }
         Ok(())
     }
@@ -850,6 +856,9 @@ mod tests {
         .unwrap();
         assert_eq!(report.findings[0].code, "native_addon");
         assert_eq!(report.findings[0].package, "sharp");
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "unresolved_transitive_dependency"
+        }));
     }
 
     #[test]
@@ -882,6 +891,7 @@ mod tests {
             findings: Vec::new(),
             installation_checked: false,
             installed_packages_scanned: 0,
+            omitted_optional_dependencies: Vec::new(),
         };
         let packages = BTreeMap::new();
         let overrides = Overrides::default();
@@ -942,6 +952,7 @@ mod tests {
             findings: Vec::new(),
             installation_checked: false,
             installed_packages_scanned: 0,
+            omitted_optional_dependencies: Vec::new(),
         }
     }
 

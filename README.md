@@ -1094,6 +1094,18 @@ Selectors for one package must be disjoint, and each original request must match
 at most one rule; ambiguous overlaps require review even when one rule is a
 literal no-op. At most 64 sibling selectors per package are admitted.
 
+Checked execution can also accept platform-omitted optional dependencies from
+npm v2/v3 lockfiles. Only native-addon and install-script findings on exact,
+nonlinked pins marked `optional: true` can be resolved this way: a no-follow
+filesystem check must prove each installation directory absent, the complete
+staged dependency inventory must still pass, and the absence is checked again.
+The report retains the original findings under `omitted_optional_dependencies`.
+A missing required dependency, a present package (including an empty directory
+or dangling link), an unproved pin, and every other metadata finding still
+require review. Ordinary `migrate audit` and `migrate validate` keep their conservative
+metadata findings; the exception belongs to the captured installed tree
+used by checked execution and does not attest to prior install-script safety.
+
 Ancestor-scoped rules such as `"parent": {"vulnerable": "npm:@maintained/fork@^2"}`
 also apply through logical dependency edges, so a descendant can be hoisted into
 the root `node_modules` without losing its parent-specific repair. Nested

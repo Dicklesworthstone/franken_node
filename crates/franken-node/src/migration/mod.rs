@@ -712,7 +712,16 @@ fn ensure_migration_project_path(project_path: &Path, operation: &str) -> anyhow
 }
 
 pub fn run_audit(project_path: &Path) -> anyhow::Result<MigrationAuditReport> {
+    run_audit_with_staged_installation(project_path, None)
+}
+
+fn run_audit_with_staged_installation(
+    project_path: &Path,
+    staged_deadline: Option<std::time::Instant>,
+) -> anyhow::Result<MigrationAuditReport> {
     ensure_migration_project_path(project_path, "audit")?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = staged_deadline;
 
     let files: Vec<PathBuf> = collect_project_files(project_path)?;
     let mut findings = Vec::new();
@@ -768,7 +777,7 @@ pub fn run_audit(project_path: &Path) -> anyhow::Result<MigrationAuditReport> {
     let (dependency_admission, dependency_admission_error) = if summary.package_manifests == 0 {
         (None, None)
     } else {
-        audit_project_dependencies(project_path, &mut findings)?
+        audit_project_dependencies(project_path, &mut findings, staged_deadline)?
     };
     sort_and_assign_ids(&mut findings);
 
@@ -785,15 +794,16 @@ pub fn run_audit(project_path: &Path) -> anyhow::Result<MigrationAuditReport> {
     })
 }
 
-/// Share the checked-rewrite metadata contract with the ordinary shipped audit
-/// and validation commands. Inspection reads no installed module content and
-/// executes no package manager, lifecycle hook, reference or native runtime.
-/// Metadata errors remain actionable audit findings; only a report-size limit
-/// aborts instead of returning an incomplete dependency inventory.
+/// Ordinary audit and validation retain their conservative metadata contract.
+/// Only the internal checked-rewrite path supplies a private-stage deadline to
+/// inspect installed content. Neither mode executes a package manager, lifecycle
+/// hook or runtime. Capture errors remain actionable audit findings; only a
+/// report-size limit aborts instead of returning an incomplete inventory.
 #[cfg(target_os = "linux")]
 fn audit_project_dependencies(
     project_path: &Path,
     findings: &mut Vec<MigrationAuditFinding>,
+    staged_deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<(
     Option<dependency_admission::DependencyAdmission>,
     Option<String>,
@@ -808,8 +818,14 @@ fn audit_project_dependencies(
         let package_root = manifest
             .parent()
             .context("package manifest has no parent")?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let mut report = dependency_admission::inspect(package_root, deadline)?;
+        let mut report = if let Some(deadline) = staged_deadline {
+            dependency_admission::inspect_for_execution(package_root, deadline)?
+        } else {
+            dependency_admission::inspect(
+                package_root,
+                std::time::Instant::now() + Duration::from_secs(30),
+            )?
+        };
         let prefix = relative_display(&project, package_root);
         if !prefix.is_empty() {
             for input in &mut report.inputs {
@@ -819,6 +835,16 @@ fn audit_project_dependencies(
                 finding.source = format!("{prefix}/{}", finding.source);
                 if let Some(path) = &mut finding.package_path {
                     *path = format!("{prefix}/{path}");
+                }
+            }
+            for omitted in &mut report.omitted_optional_dependencies {
+                omitted.package_path = format!("{prefix}/{}", omitted.package_path);
+                omitted.absent_path = format!("{prefix}/{}", omitted.absent_path);
+                for finding in &mut omitted.findings {
+                    finding.source = format!("{prefix}/{}", finding.source);
+                    if let Some(path) = &mut finding.package_path {
+                        *path = format!("{prefix}/{path}");
+                    }
                 }
             }
         }
@@ -3136,7 +3162,34 @@ pub fn run_validate(
     options: MigrationValidationOptions<'_>,
 ) -> anyhow::Result<MigrationValidateReport> {
     let audit = run_audit(project_path)?;
+    validate_with_audit(project_path, options, audit)
+}
 
+/// The checked-rewrite caller owns an immutable captured stage. Its static
+/// prerequisites include a fresh complete installation assessment; a caller
+/// cannot supply or deserialize a dependency report to authorize execution.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn run_validate_staged(
+    project_path: &Path,
+    deadline: std::time::Instant,
+) -> anyhow::Result<MigrationValidateReport> {
+    let audit = run_audit_with_staged_installation(project_path, Some(deadline))?;
+    validate_with_audit(
+        project_path,
+        MigrationValidationOptions {
+            static_only: true,
+            ..Default::default()
+        },
+        audit,
+    )
+}
+
+fn validate_with_audit(
+    project_path: &Path,
+    options: MigrationValidationOptions<'_>,
+    audit: MigrationAuditReport,
+) -> anyhow::Result<MigrationValidateReport> {
     let blocking_findings = audit
         .findings
         .iter()

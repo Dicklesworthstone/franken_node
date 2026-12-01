@@ -40,6 +40,9 @@ mod declaration_selection;
 #[path = "dependency_bun_lock.rs"]
 mod bun;
 
+#[path = "dependency_omissions.rs"]
+mod omissions;
+
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_LOCK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
@@ -73,6 +76,17 @@ pub struct DependencyFinding {
     pub detail: String,
 }
 
+/// Original metadata risks retained after the complete staged installation
+/// proves this optional npm pin absent. This is neither an installed-package
+/// exemption nor evidence that an earlier package-manager invocation was safe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmittedOptionalDependency {
+    pub package_path: String,
+    /// First missing component, checked without following any parent link.
+    pub absent_path: String,
+    pub findings: Vec<DependencyFinding>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyAdmission {
     pub schema_version: String,
@@ -90,6 +104,11 @@ pub struct DependencyAdmission {
     pub installed_packages_scanned: usize,
     pub inputs: Vec<MetadataInput>,
     pub findings: Vec<DependencyFinding>,
+    /// Only native/install-script findings on exact optional npm v2/v3 pins
+    /// can be resolved by repeated physical absence checks. Every original
+    /// finding remains here; remaining findings still block checked execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_optional_dependencies: Vec<OmittedOptionalDependency>,
 }
 
 impl DependencyAdmission {
@@ -782,26 +801,29 @@ fn declarations(
                 "Declaration has no matching complete nearest lockfile identity; version satisfaction is not established",
             )
         };
-        if !represented || native || version_issue.is_some() {
+        // Native-code risk and metadata validity are independent. Retain both
+        // findings when applicable: proving an optional package absent cannot
+        // resolve a stale version, opaque request or wrong dependency identity.
+        let mut add = |code: &str, detail: &str| {
             report.finding(DependencyFinding {
-                code: if native {
-                    "native_addon"
-                } else {
-                    version_issue.unwrap_or(unresolved).0
-                }
-                .into(),
+                code: code.into(),
                 source: format!("{source}#{}", edge.section),
                 package: actual.into(),
                 installed_as: edge.installed_as.into(),
-                package_path: None,
+                package_path: selected.map(|package| package.path.clone()),
                 version: Some(request.into()),
-                detail: if native {
-                    "Declared native-addon/build dependency requires explicit migration review"
-                } else {
-                    version_issue.unwrap_or(unresolved).1
-                }
-                .into(),
-            })?;
+                detail: detail.into(),
+            })
+        };
+        if native {
+            add(
+                "native_addon",
+                "Declared native-addon/build dependency requires explicit migration review",
+            )?;
+        }
+        if !represented || version_issue.is_some() {
+            let (code, detail) = version_issue.unwrap_or(unresolved);
+            add(code, detail)?;
         }
     }
     Ok(())
@@ -898,6 +920,7 @@ pub(crate) fn capture_topology_overrides(
         findings: Vec::new(),
         installation_checked: false,
         installed_packages_scanned: 0,
+        omitted_optional_dependencies: Vec::new(),
     };
     let mut effective = if bun {
         declaration_selection::Overrides::capture_bun(
@@ -1154,6 +1177,7 @@ fn inspect_with_installation(
         findings: Vec::new(),
         installation_checked: false,
         installed_packages_scanned: 0,
+        omitted_optional_dependencies: Vec::new(),
     };
     let workspace_links = workspaces::bind_links(
         &mut capture,
@@ -1248,7 +1272,17 @@ fn inspect_with_installation(
         }
     }
     if check_installation {
-        if report.requires_review() {
+        // Metadata remains complete and conservative. Only exact native/build
+        // findings on physically absent optional npm pins can proceed to the
+        // complete installed gate, which independently checks required edges.
+        let pending = omissions::Pending::capture(
+            &capture,
+            &packages,
+            lock.as_ref(),
+            source,
+            &report,
+        )?;
+        if report.requires_review() && pending.is_none() {
             report.scope.push_str(
                 "; installed tree not inspected because metadata already requires review",
             );
@@ -1262,6 +1296,9 @@ fn inspect_with_installation(
                 &local.directories,
                 &mut report,
             )?;
+            if let Some(pending) = pending {
+                pending.complete(&capture, &mut report)?;
+            }
         }
     }
     if source == "bun.lock" {
@@ -1670,7 +1707,7 @@ mod tests {
             }))),
         );
         let report = inspect(root.path(), deadline()).unwrap();
-        assert_eq!(codes(&report), ["native_addon"]);
+        assert_eq!(codes(&report), ["native_addon", "unresolved_declaration"]);
         assert_eq!(report.findings[0].package, "sharp");
         assert_eq!(report.findings[0].source, "package.json#dependencies");
     }

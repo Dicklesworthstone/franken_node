@@ -549,13 +549,12 @@ impl Snapshot {
             observed.inputs.as_slice() == expected,
             "dependency metadata changed after audit; no runtime was resolved or executed"
         );
-        ensure!(
-            !observed.requires_review(),
-            "captured dependency metadata requires review; no runtime was resolved or executed"
-        );
         // The static audit intentionally needs no installed modules. Runtime
-        // admission additionally binds actual installed manifests and routes
-        // from this same private capture, before any executable is selected.
+        // admission recomputes all metadata findings and binds actual installed
+        // manifests and routes from this same private capture. Only its proven
+        // optional-absence evidence can resolve a native/install finding; the
+        // audited input hashes above still must match before any executable is
+        // selected.
         let installed = dependency_admission::inspect_for_execution(&staged, deadline).context(
             "captured installation could not be assessed; no runtime was resolved or executed",
         )?;
@@ -1833,6 +1832,62 @@ mod tests {
     }
 
     #[test]
+    fn bound_validation_resolves_only_proven_optional_absence_before_dispatch() {
+        for state in ["optional-absent", "required-absent", "present-native"] {
+            let project = fixture();
+            let manifest = if state == "required-absent" {
+                r#"{"name":"checked","dependencies":{"bcrypt":"1"}}"#
+            } else {
+                r#"{"name":"checked","optionalDependencies":{"bcrypt":"1"}}"#
+            };
+            write(project.path(), "package.json", manifest);
+            write(
+                project.path(),
+                "package-lock.json",
+                r#"{"lockfileVersion":3,"packages":{
+                    "node_modules/bcrypt":{
+                        "version":"1.0.0","optional":true,"hasInstallScript":true
+                    }
+                }}"#,
+            );
+            if state == "present-native" {
+                write(
+                    project.path(),
+                    "node_modules/bcrypt/package.json",
+                    r#"{"name":"bcrypt","version":"1.0.0"}"#,
+                );
+            }
+            let metadata = dependency_admission::inspect(
+                project.path(),
+                Instant::now() + Duration::from_secs(20),
+            ).unwrap();
+            assert!(metadata.requires_review());
+            let result = with_captured_dependency_inputs(
+                project.path(),
+                &metadata.inputs,
+                |staged| {
+                    assert_eq!(state, "optional-absent", "unadmitted installation dispatched");
+                    assert_ne!(staged, project.path());
+                    assert!(!staged.join("node_modules").exists());
+                    Ok(42)
+                },
+            );
+            if state == "optional-absent" {
+                assert_eq!(result.unwrap(), 42);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("captured installation requires review"), "{error:#}");
+                let code = if state == "required-absent" {
+                    "missing_installed_dependency"
+                } else {
+                    "native_addon"
+                };
+                assert!(error.to_string().contains(code), "{state}: {error:#}");
+            }
+        }
+    }
+
+    #[test]
     fn audited_dependency_inputs_reject_changed_bytes_before_runtime_resolution() {
         for changed in ["package.json", "package-lock.json"] {
             let project = fixture();
@@ -1927,7 +1982,7 @@ mod tests {
             )
             .unwrap_err();
             let message = if added == "native_build" {
-                "captured dependency metadata requires review"
+                "captured installation requires review"
             } else {
                 "dependency metadata changed after audit"
             };

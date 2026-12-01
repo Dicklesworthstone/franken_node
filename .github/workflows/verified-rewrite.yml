@@ -99,7 +99,7 @@ jobs:
           TOML
           cat > "$tests/lib.rs" <<RUST
           #![forbid(unsafe_code)]
-          pub use verified_primary::migration::{AuditOutputFormat, MigrationCategory, MigrationSeverity, MigrationRewriteAction, MigrationRewriteEntry, MigrationRollbackEntry, MigrationRewriteReport, MigrationValidateReport, dependency_admission, render_audit_report, run_audit, run_one_command_report, run_rewrite, run_validate};
+          pub use verified_primary::migration::{AuditOutputFormat, MigrationCategory, MigrationSeverity, MigrationRewriteAction, MigrationRewriteEntry, MigrationRollbackEntry, MigrationRewriteReport, MigrationValidateReport, dependency_admission, render_audit_report, run_audit, run_one_command_report, run_rewrite, run_validate, run_validate_staged};
           #[allow(dead_code)]
           #[path = "$source/migration/module_specifiers.rs"]
           mod module_specifiers;
@@ -121,7 +121,7 @@ jobs:
           rustc +stable --version > evidence/rust-version.txt
           node --version > evidence/node-version.txt
           bun --version > evidence/bun-version.txt
-          for file in mod.rs validation_suite.rs product_oracle.rs rewrite_candidate.rs verified_rewrite.rs checked_commonjs.rs module_specifiers.rs rewrite_transaction.rs workspace_effects.rs smoke_supervisor.rs; do
+          for file in mod.rs validation_suite.rs product_oracle.rs rewrite_candidate.rs verified_rewrite.rs checked_commonjs.rs module_specifiers.rs dependency_omissions.rs rewrite_transaction.rs workspace_effects.rs smoke_supervisor.rs; do
             printf '%s ' "$file" >> evidence/compiled-source-blobs.txt
             git hash-object "$source/migration/$file" >> evidence/compiled-source-blobs.txt
           done
@@ -157,6 +157,7 @@ jobs:
             crates/franken-node/src/migration/verified_rewrite.rs
             crates/franken-node/src/migration/checked_commonjs.rs
             crates/franken-node/src/migration/module_specifiers.rs
+            crates/franken-node/src/migration/dependency_omissions.rs
             crates/franken-node/src/migration/rewrite_transaction.rs
             crates/franken-node/src/cli.rs
             crates/franken-node/src/main.rs

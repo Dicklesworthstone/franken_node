@@ -12,9 +12,10 @@ use super::rewrite_transaction::{AppliedRewrite, Edit, RewriteTransaction};
 use super::validation_suite::rewrite_candidate::{Replacement, RewriteCandidate};
 use super::validation_suite::{SuiteReport, product_oracle::ProductReport};
 use super::{
-    MigrationRewriteAction, MigrationRewriteReport, MigrationValidateReport,
-    MigrationValidationOptions, run_rewrite, run_validate,
+    MigrationRewriteAction, MigrationRewriteReport, MigrationValidateReport, run_rewrite,
 };
+#[cfg(test)]
+use super::{MigrationValidationOptions, run_validate};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -269,13 +270,7 @@ fn execute_with_evidence(
             .tempdir()?;
         let staged = temporary.path().join("project");
         candidate.stage_original(&staged)?;
-        let mut prerequisites = run_validate(
-            &staged,
-            MigrationValidationOptions {
-                static_only: true,
-                ..Default::default()
-            },
-        )?;
+        let mut prerequisites = super::run_validate_staged(&staged, deadline)?;
         prerequisites.project_path.clone_from(&report.project_path);
         let prerequisites_passed = prerequisites.is_pass();
         let dependency_error = prerequisites.dependency_admission_error.clone();
@@ -298,26 +293,15 @@ fn execute_with_evidence(
             });
             return Ok(());
         }
-        // Static audit remains useful before installation. Checked execution
-        // additionally assesses the exact staged package tree that both
-        // runtimes will receive; metadata evidence cannot replace this gate.
-        let dependencies = dependency_admission::inspect_for_execution(&staged, deadline)?;
-        let review_count = dependencies.findings.len();
-        let dependency_review = dependencies.requires_review();
-        let installation_checked = dependencies.installation_checked;
-        report.dependency_admission = Some(dependencies);
-        if dependency_review {
-            report.status = CheckedRewriteStatus::Rejected;
-            report.errors.push(format!(
-                "{review_count} dependency review findings; no runtime or new rewrite installation attempted"
-            ));
-            return Ok(());
-        }
-        // A metadata-only report must never become execution permission,
-        // even when it has no findings. The inspected tree above was staged
-        // from the same immutable capture the comparison runtimes will use.
+        // Ordinary audit remains metadata-only. The internal prerequisite
+        // path above inspects this exact immutable stage and preserves any
+        // optional omission evidence together with installed review barriers.
+        // Never replace that assessment with a free-standing metadata report.
         ensure!(
-            installation_checked,
+            report
+                .dependency_admission
+                .as_ref()
+                .is_some_and(|admission| admission.installation_checked),
             "checked execution requires completed staged dependency inspection"
         );
         let mut plan = run_rewrite(&staged, false)?;
@@ -461,6 +445,22 @@ pub fn render(report: &CheckedRewriteReport) -> String {
                 finding.detail
             );
         }
+        for omitted in &dependencies.omitted_optional_dependencies {
+            let _ = writeln!(
+                text,
+                "dependency_omitted_optional={} absent_path={} retained_findings={}",
+                omitted.package_path,
+                omitted.absent_path,
+                omitted.findings.len()
+            );
+            for finding in &omitted.findings {
+                let _ = writeln!(
+                    text,
+                    "dependency_omitted_review={} source={} package={}: {}",
+                    finding.code, finding.source, finding.package, finding.detail
+                );
+            }
+        }
         let _ = writeln!(text, "{}", dependencies.scope);
     }
     if let Some(plan) = &report.rewrite {
@@ -549,6 +549,30 @@ mod tests {
         .unwrap();
         root
     }
+    fn omitted_optional_project() -> tempfile::TempDir {
+        let root = project();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.path().join("package.json")).unwrap()).unwrap();
+        manifest["optionalDependencies"] = serde_json::json!({"fsevents":"^2"});
+        fs::write(
+            root.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        ).unwrap();
+        fs::write(
+            root.path().join("package-lock.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "lockfileVersion":3,
+                "packages":{
+                    "":manifest,
+                    "node_modules/fsevents":{
+                        "version":"2.3.3","optional":true,"hasInstallScript":true,"os":["darwin"]
+                    }
+                }
+            })).unwrap(),
+        ).unwrap();
+        root
+    }
+
     fn node_pair(project: &Path) -> CheckedRewriteReport {
         run_with_validator(project, RewriteCandidate::validate_node_pair)
     }
@@ -562,6 +586,168 @@ mod tests {
         candidate
             .validate_node_pair()
             .map(|report| ValidationEvidence::Pair(Box::new(report)))
+    }
+
+    #[test]
+    fn checked_apply_accepts_proven_platform_omissions_and_retains_metadata_review() {
+        let root = omitted_optional_project();
+        let original = source(root.path());
+        let lock = fs::read(root.path().join("package-lock.json")).unwrap();
+        let metadata = run_audit(root.path()).unwrap();
+        let original_findings = &metadata.dependency_admission.as_ref().unwrap().findings;
+        assert!(original_findings.iter().any(|finding| finding.code == "install_script"));
+        assert!(!run_validate(
+            root.path(),
+            MigrationValidationOptions { static_only: true, ..Default::default() },
+        ).unwrap().is_pass());
+
+        let report = node_pair(root.path());
+        assert_eq!(report.status, CheckedRewriteStatus::Applied, "{report:#?}");
+        assert_eq!(report.validation.as_ref().unwrap().verdict, "PASS");
+        assert_eq!(report.validation.as_ref().unwrap().passed, 1);
+        let staged = report.static_validation.as_ref().unwrap();
+        let dependencies = report.dependency_admission.as_ref().unwrap();
+        assert!(staged.is_pass());
+        assert_eq!(staged.dependency_admission.as_ref(), Some(dependencies));
+        assert!(dependencies.installation_checked && !dependencies.requires_review());
+        assert_eq!(dependencies.omitted_optional_dependencies.len(), 1);
+        let omitted = &dependencies.omitted_optional_dependencies[0];
+        assert_eq!(omitted.package_path, "node_modules/fsevents");
+        assert_eq!(&omitted.findings, original_findings);
+        assert!(source(root.path()).contains("\"node:path\""));
+        assert_eq!(
+            fs::read_to_string(root.path().join(".migrate-backup/helper.mjs")).unwrap(),
+            original,
+        );
+        assert_eq!(fs::read(root.path().join("package-lock.json")).unwrap(), lock);
+        assert!(!root.path().join("node_modules").exists());
+        let text = render(&report);
+        assert!(text.contains("dependency_omitted_optional=node_modules/fsevents"));
+        assert!(text.contains("dependency_omitted_review=install_script"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["dependency_admission"]["omitted_optional_dependencies"][0]["findings"][0]["code"],
+            "install_script",
+        );
+        assert!(run_audit(root.path()).unwrap().dependency_admission.unwrap().requires_review());
+        let repeated = node_pair(root.path());
+        assert_eq!(repeated.status, CheckedRewriteStatus::Unchanged, "{repeated:#?}");
+    }
+
+    #[test]
+    fn optional_omission_cannot_clear_unrelated_static_or_module_review() {
+        for issue in ["risky-build", "dynamic-module"] {
+            let root = omitted_optional_project();
+            if issue == "risky-build" {
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&fs::read(root.path().join("package.json")).unwrap()).unwrap();
+                manifest["scripts"] = serde_json::json!({"build":"curl https://example.invalid/build"});
+                fs::write(root.path().join("package.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            } else {
+                fs::write(
+                    root.path().join("helper.mjs"),
+                    "const specifier = 'path';\nexport const value = (await import(specifier)).basename('/tmp/42');\n",
+                ).unwrap();
+            }
+            let original = source(root.path());
+            let report = run_with_evidence(root.path(), |_| {
+                panic!("unrelated review must prevent every comparison runtime")
+            });
+            assert_eq!(report.status, CheckedRewriteStatus::Rejected, "{issue}: {report:#?}");
+            let dependencies = report.dependency_admission.as_ref().unwrap();
+            assert!(dependencies.installation_checked && !dependencies.requires_review());
+            assert_eq!(dependencies.omitted_optional_dependencies.len(), 1);
+            if issue == "risky-build" {
+                assert!(!report.static_validation.as_ref().unwrap().is_pass());
+                assert!(report.rewrite.is_none());
+            } else {
+                assert!(report.static_validation.as_ref().unwrap().is_pass());
+                assert!(report.rewrite.as_ref().unwrap().manual_review_items > 0);
+            }
+            assert!(report.validation.is_none() && report.product_validation.is_none());
+            assert_eq!(source(root.path()), original);
+            assert!(!root.path().join(".migrate-backup/helper.mjs").exists());
+        }
+    }
+
+    #[test]
+    fn native_version_mismatch_cannot_become_a_checked_optional_omission() {
+        let root = omitted_optional_project();
+        let original = source(root.path());
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.path().join("package.json")).unwrap()).unwrap();
+        manifest["optionalDependencies"] = serde_json::json!({"bcrypt":"^2"});
+        fs::write(root.path().join("package.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(
+            root.path().join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{
+                "node_modules/bcrypt":{"version":"1.0.0","optional":true,"hasInstallScript":true}
+            }}"#,
+        ).unwrap();
+        let report = run_with_evidence(root.path(), |_| {
+            panic!("a native marker must never conceal a stale optional pin")
+        });
+        assert_eq!(report.status, CheckedRewriteStatus::Rejected, "{report:#?}");
+        let dependencies = report.dependency_admission.as_ref().unwrap();
+        assert!(!dependencies.installation_checked);
+        assert!(dependencies.omitted_optional_dependencies.is_empty());
+        assert!(dependencies.findings.iter().any(|finding| finding.code == "native_addon"));
+        assert!(dependencies.findings.iter().any(|finding| finding.code == "dependency_version_mismatch"));
+        assert!(!report.static_validation.as_ref().unwrap().is_pass());
+        assert!(report.rewrite.is_none() && report.validation.is_none() && report.product_validation.is_none());
+        assert_eq!(source(root.path()), original);
+        assert!(!root.path().join(".migrate-backup/helper.mjs").exists());
+    }
+
+    #[test]
+    fn public_autopilot_reaches_runtime_selection_after_verified_optional_absence() {
+        let root = omitted_optional_project();
+        let executables = tempfile::tempdir().unwrap();
+        let original = source(root.path());
+        let report = run_autopilot(
+            root.path(),
+            &executables.path().join("missing-native"),
+            &executables.path().join("missing-bun"),
+            CheckedRewriteMode::Preview,
+        );
+        // Missing runtimes are still errors. This demonstrates that the public
+        // command reaches runtime selection, not that a native triad passed.
+        assert_eq!(report.status, CheckedRewriteStatus::Error, "{report:#?}");
+        assert!(report.static_validation.as_ref().unwrap().is_pass());
+        assert!(report.dependency_admission.as_ref().unwrap().installation_checked);
+        assert_eq!(
+            report.dependency_admission.as_ref().unwrap().omitted_optional_dependencies.len(),
+            1,
+        );
+        assert!(report.rewrite.is_some());
+        assert!(report.validation.is_none() && report.product_validation.is_none());
+        assert!(report.transaction.is_none());
+        assert_eq!(source(root.path()), original);
+    }
+
+    #[test]
+    fn nested_staged_omission_evidence_keeps_every_path_relative_to_the_audit_root() {
+        let selected = omitted_optional_project();
+        let container = tempfile::tempdir().unwrap();
+        let app = container.path().join("app");
+        fs::create_dir(&app).unwrap();
+        for name in ["package.json", "package-lock.json", "helper.mjs", "case.test.mjs"] {
+            fs::write(app.join(name), fs::read(selected.path().join(name)).unwrap()).unwrap();
+        }
+        let report = super::super::run_validate_staged(
+            container.path(),
+            Instant::now() + Duration::from_secs(30),
+        ).unwrap();
+        assert!(report.is_pass(), "{report:#?}");
+        let dependencies = report.dependency_admission.unwrap();
+        assert!(dependencies.inputs.iter().all(|input| input.path.starts_with("app/")));
+        let omitted = &dependencies.omitted_optional_dependencies[0];
+        assert_eq!(omitted.package_path, "app/node_modules/fsevents");
+        assert_eq!(omitted.absent_path, "app/node_modules");
+        assert!(omitted.findings.iter().all(|finding| {
+            finding.source.starts_with("app/")
+                && finding.package_path.as_deref() == Some("app/node_modules/fsevents")
+        }));
     }
 
     #[test]
@@ -735,11 +921,9 @@ mod tests {
         });
         assert_eq!(report.status, CheckedRewriteStatus::Rejected, "{report:#?}");
         let admission = report.dependency_admission.as_ref().unwrap();
-        assert_eq!(
-            report.static_validation.as_ref().unwrap().is_pass(),
-            admission.installation_checked,
-            "metadata findings fail static validation; installed findings follow clean static prerequisites"
-        );
+        let static_report = report.static_validation.as_ref().unwrap();
+        assert!(!static_report.is_pass());
+        assert_eq!(static_report.dependency_admission.as_ref(), Some(admission));
         assert!(
             admission
                 .findings
@@ -809,6 +993,15 @@ mod tests {
             }}"#,
         )
         .unwrap();
+        // Optional absence is admissible only after inspection; a physically
+        // present nested native package retains the original review barrier.
+        for (path, manifest) in [
+            ("node_modules/ordinary", r#"{"name":"ordinary","version":"1.0.0"}"#),
+            ("node_modules/ordinary/node_modules/sharp", r#"{"name":"sharp","version":"0.33.0"}"#),
+        ] {
+            fs::create_dir_all(root.path().join(path)).unwrap();
+            fs::write(root.path().join(path).join("package.json"), manifest).unwrap();
+        }
         assert_dependency_rejection(root.path(), "native_addon");
     }
 
@@ -949,15 +1142,9 @@ mod tests {
                 anyhow::bail!("valid captured installation reached candidate validation")
             });
             let static_report = report.static_validation.as_ref().unwrap();
-            assert!(static_report.is_pass(), "{report:#?}");
-            assert!(
-                !static_report
-                    .dependency_admission
-                    .as_ref()
-                    .unwrap()
-                    .installation_checked
-            );
+            assert_eq!(static_report.is_pass(), code.is_none(), "{report:#?}");
             let installed = report.dependency_admission.as_ref().unwrap();
+            assert_eq!(static_report.dependency_admission.as_ref(), Some(installed));
             assert!(installed.installation_checked, "{report:#?}");
             if let Some(code) = code {
                 assert_eq!(report.status, CheckedRewriteStatus::Rejected, "{report:#?}");
