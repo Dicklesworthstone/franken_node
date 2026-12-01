@@ -357,6 +357,7 @@ struct WireResolutionError {
 fn static_resolution_error_code(code: &str) -> Option<&'static str> {
     match code {
         "ERR_RUNTIME_MODULE_REQUIRED" => Some("ERR_RUNTIME_MODULE_REQUIRED"),
+        "ERR_MODULE_RESOLVED_FILENAME_REQUIRED" => Some("ERR_MODULE_RESOLVED_FILENAME_REQUIRED"),
         "MODULE_NOT_FOUND" => Some("MODULE_NOT_FOUND"),
         "ERR_MODULE_NOT_FOUND" => Some("ERR_MODULE_NOT_FOUND"),
         "ERR_PACKAGE_PATH_NOT_EXPORTED" => Some("ERR_PACKAGE_PATH_NOT_EXPORTED"),
@@ -384,6 +385,8 @@ struct WireSourceEdge {
     dirname_request: bool,
     #[serde(default)]
     normalized_dirname_request: bool,
+    #[serde(default)]
+    resolved_filename_request: Option<SourceSite>,
     #[serde(default)]
     commonjs_search: Option<CommonJsSearch>,
     #[serde(default)]
@@ -469,6 +472,7 @@ impl AdmittedSourceGraphWire {
                 specifier: edge.specifier.clone(),
                 dirname_request: edge.dirname_request,
                 normalized_dirname_request: edge.normalized_dirname_request,
+                resolved_filename_request: edge.resolved_filename_request.clone(),
                 commonjs_search: edge.commonjs_search.clone(),
                 import_attributes: edge.import_attributes.clone(),
                 conditions: edge.conditions.clone(),
@@ -578,6 +582,7 @@ impl AdmittedSourceGraphWire {
                 specifier: edge.specifier.clone(),
                 dirname_request: edge.dirname_request,
                 normalized_dirname_request: edge.normalized_dirname_request,
+                resolved_filename_request: edge.resolved_filename_request.clone(),
                 commonjs_search: edge.commonjs_search.clone(),
                 import_attributes: edge.import_attributes.clone(),
                 conditions: edge.conditions.clone(),
@@ -767,6 +772,39 @@ mod tests {
                 .content = Content::Missing;
         });
         assert_eq!(failure(&relabelled), "ERR_MODULE_CAPSULE_REPLAY_MISMATCH");
+    }
+
+    #[test]
+    fn resolved_filename_wire_preserves_successful_and_refused_proofs() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports = 42;");
+        for target in ["./dep.cjs", "./missing.cjs", "node:path"] {
+            put(root.path(), "app.cjs", format!("require(require.resolve('{target}'));"));
+            let options = GraphOptions::default();
+            let graph = capture(root.path(), "app.cjs", options.clone()).unwrap();
+            let encoded = encode(&graph).unwrap();
+            let wire = AdmittedSourceGraphWire::from_graph_and_capsule(&graph, &encoded)
+                .expect("wire records both successful filenames and explicit capture refusals");
+            let pin = graph.report().input_hash.as_str();
+            let restored = wire.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin))
+                .expect("unchanged snapshot must retain filename provenance");
+            assert_eq!(restored.report(), graph.report());
+            let derived = restored.report().edges.iter()
+                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            if target == "./dep.cjs" {
+                assert_eq!(derived.state, EdgeState::Resolved);
+                assert_eq!(derived.specifier.as_deref(), Some("./dep.cjs"));
+            } else {
+                assert_eq!(derived.state, EdgeState::NonLiteral);
+                assert_eq!(derived.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
+                assert!(derived.target.is_none());
+                assert!(!restored.report().fully_resolved);
+            }
+            let mut tampered = wire;
+            tampered.edges.iter_mut()
+                .find_map(|edge| edge.resolved_filename_request.as_mut()).unwrap().column += 1;
+            assert!(tampered.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin)).is_none());
+        }
     }
 
     #[test]

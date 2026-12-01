@@ -32,6 +32,7 @@ type Routes = BTreeSet<(
     Option<CommonJsSearch>,
     bool,
     bool,
+    bool,
 )>;
 const MAX_PREPARED_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PREPARED_METADATA_BYTES: usize = 32 * 1024 * 1024;
@@ -454,40 +455,40 @@ impl SourcePreparer {
             // Reuse the production graph scanner without a Resolver or any
             // filesystem authority. A transform cannot add a dependency or
             // erase a runtime side-effect dependency from a reviewed graph.
-            let (loads, notices, analyzed) = scan(
+            let prepared_routes = scanned_routes(
                 &mut self.parser,
-                normalized.as_bytes(),
+                &normalized,
                 SourceLanguage::JavaScript,
+                &module.id,
                 &mut self.scan_budget,
             )?;
-            if !analyzed || !notices.is_empty() {
-                return Err(error(
-                    "ERR_MODULE_ENGINE_DEPENDENCY_DRIFT",
-                    "prepared source no longer has a closed analyzable dependency surface",
-                ));
-            }
-            let mut routes = Routes::new();
-            for load in loads {
-                if load.type_only {
-                    return Err(invalid_preparation());
+            if expected.iter().any(|route| route.6) {
+                // A derived load's wire request is its physical filename;
+                // the scanner instead retains the nested lookup recipe.
+                // Normalization may move source offsets, so compare those
+                // recipes from the pinned original bytes with the prepared
+                // source. Never re-resolve a package or consult the live host.
+                let original_routes = scanned_routes(
+                    &mut self.parser,
+                    source,
+                    module.source_language,
+                    &module.id,
+                    &mut self.scan_budget,
+                )?;
+                if !original_routes.iter().any(|route| route.6)
+                    || original_routes != prepared_routes
+                    || !original_routes.iter().filter(|route| !route.6)
+                        .eq(expected.iter().filter(|route| !route.6))
+                {
+                    return Err(error(
+                        "ERR_MODULE_ENGINE_DEPENDENCY_DRIFT",
+                        "engine normalization changed a captured filename lookup or load recipe",
+                    ));
                 }
-                let commonjs_search = load.commonjs_search(&module.id)?;
-                let specifier = load.specifier.ok_or_else(invalid_preparation)?;
-                let specifier = if load.normalized_dirname_request {
-                    normalized_dirname_specifier(&module.id, &specifier)?
-                } else {
-                    specifier
-                };
-                routes.insert((
-                    specifier,
-                    request_style(load.kind),
-                    load.import_attributes,
-                    commonjs_search,
-                    load.dirname_request,
-                    load.normalized_dirname_request,
-                ));
+                expected.clone()
+            } else {
+                prepared_routes
             }
-            routes
         };
         if &routes != expected {
             return Err(error(
@@ -576,6 +577,48 @@ struct ExpectedRoutes {
     json_admitted: BTreeSet<ModuleId>,
 }
 
+fn scanned_routes(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+    language: SourceLanguage,
+    module: &ModuleId,
+    budget: &mut Budget,
+) -> Result<Routes> {
+    let (loads, notices, analyzed) = scan(parser, source.as_bytes(), language, budget)?;
+    if !analyzed || !notices.is_empty() {
+        return Err(error(
+            "ERR_MODULE_ENGINE_DEPENDENCY_DRIFT",
+            "prepared source no longer has a closed analyzable dependency surface",
+        ));
+    }
+    let mut routes = Routes::new();
+    for load in loads {
+        if load.type_only {
+            if matches!(language, SourceLanguage::JavaScript) {
+                return Err(invalid_preparation());
+            }
+            continue;
+        }
+        let search = load.commonjs_search(module)?;
+        let specifier = load.specifier.ok_or_else(invalid_preparation)?;
+        let specifier = if load.normalized_dirname_request {
+            normalized_dirname_specifier(module, &specifier)?
+        } else {
+            specifier
+        };
+        routes.insert((
+            specifier,
+            request_style(load.kind),
+            load.import_attributes,
+            search,
+            load.dirname_request,
+            load.normalized_dirname_request,
+            load.resolved_filename_request.is_some(),
+        ));
+    }
+    Ok(routes)
+}
+
 fn expected_routes(report: &SourceGraphReport) -> Result<ExpectedRoutes> {
     let mut routes: BTreeMap<_, _> = report
         .modules
@@ -610,6 +653,7 @@ fn expected_routes(report: &SourceGraphReport) -> Result<ExpectedRoutes> {
             edge.commonjs_search.clone(),
             edge.dirname_request,
             edge.normalized_dirname_request,
+            edge.resolved_filename_request.is_some(),
         ));
         if matches!(
             edge.kind,

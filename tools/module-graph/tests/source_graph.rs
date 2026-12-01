@@ -96,6 +96,74 @@ fn rooted_private_imports_capture_conditional_sources_and_replay_offline() {
 }
 
 #[test]
+fn nested_require_resolve_matches_node_selection_and_preserves_offline_load_authority() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project with spaces");
+    put(&project, "nested/app.cjs", r#"
+const load=require;
+const locate=load.resolve;
+const packageValue=load(locate('dual'));
+const jsonValue=require(require.resolve('./data.json'));
+const selected=require(require.resolve('./choice.cjs',{paths:['first','second']}));
+require.resolve('./metadata-only.cjs');
+console.log(packageValue+':'+jsonValue.answer+':'+selected);
+"#);
+    put(&project, "node_modules/dual/package.json",
+        r#"{"exports":{"import":"./entry.mjs","require":"./entry.cjs"}}"#);
+    put(&project, "node_modules/dual/entry.cjs", "module.exports=require('./child.cjs');");
+    put(&project, "node_modules/dual/child.cjs", "module.exports=40;");
+    put(&project, "node_modules/dual/entry.mjs", "export default 99;");
+    put(&project, "nested/data.json", r#"{"answer":41}"#);
+    put(&project, "first/choice.cjs", "module.exports=42;");
+    put(&project, "second/choice.cjs", "require('./not-selected.cjs');");
+    put(&project, "nested/metadata-only.cjs", "require('./not-loaded.cjs');");
+
+    let reference = Command::new("node")
+        .env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
+        .current_dir(&project).arg("nested/app.cjs").output().unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(reference.stdout, b"40:41:42\n");
+    assert!(reference.stderr.is_empty(), "{reference:?}");
+
+    let capsule = temp.path().join("resolved-filenames.fnsc");
+    let (code, captured) = export_capsule(&project, "nested/app.cjs", &capsule, &[]);
+    assert_eq!(code, 0, "{captured}");
+    assert_eq!(paths(&captured), vec![
+        "first/choice.cjs", "nested/app.cjs", "nested/data.json",
+        "node_modules/dual/child.cjs", "node_modules/dual/entry.cjs",
+    ]);
+    let edges = captured["source_graph"]["edges"].as_array().unwrap();
+    let derived = edges.iter().filter(|edge| !edge["resolved_filename_request"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(derived.len(), 3);
+    for outer in derived {
+        assert_eq!(outer["kind"], "require");
+        assert_eq!(outer["state"], "resolved");
+        assert_eq!(outer["specifier"].as_str().unwrap(),
+            format!("./{}", outer["target"]["path"].as_str().unwrap()));
+        assert!(outer["commonjs_search"].is_null());
+        assert_eq!(outer["mappings"], serde_json::json!([]));
+        assert!(edges.iter().any(|inner| inner["kind"] == "require_resolve"
+            && inner["importer"] == outer["importer"]
+            && inner["site"] == outer["resolved_filename_request"]
+            && inner["target"] == outer["target"]));
+    }
+    let metadata = captured["source_graph"]["resolution_targets"].as_array().unwrap();
+    assert!(metadata.iter().any(|target| target["id"]["path"] == "second/choice.cjs"));
+    assert!(metadata.iter().any(|target| target["id"]["path"] == "nested/metadata-only.cjs"));
+
+    // Keep the original files intact elsewhere; replay has only the capsule
+    // and an empty original location, so no live lookup can supply the graph.
+    std::fs::rename(&project, temp.path().join("retired-project")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let (code, replayed) = replay_capsule(
+        &capsule, captured["capsule_hash"].as_str().unwrap(), &project,
+    );
+    assert_eq!(code, 0, "{replayed}");
+    assert_eq!(replayed["source_graph"], captured["source_graph"]);
+}
+
+#[test]
 fn static_json_import_attributes_match_node_routes_and_survive_capsule_replay() {
     for commonjs_first in [false, true] {
         let temp = tempfile::tempdir().unwrap();

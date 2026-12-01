@@ -192,7 +192,7 @@ struct GraphModuleId {
     url_suffix: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GraphSite {
     start_byte: usize,
@@ -523,6 +523,8 @@ struct GraphEdge {
     #[serde(default, skip_serializing_if = "is_false")]
     normalized_dirname_request: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_filename_request: Option<GraphSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     commonjs_search: Option<GraphSearch>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     import_attributes: BTreeMap<String, String>,
@@ -679,6 +681,56 @@ fn normalized_graph_request_valid(specifier: &str) -> bool {
             .is_some_and(|path| valid_path(path.strip_suffix('/').unwrap_or(path)))
 }
 
+type FilenameLookupTargets<'a> = BTreeSet<(&'a GraphModuleId, &'a [String])>;
+
+/// A recorded filename lookup remains metadata. Only a separate executable
+/// edge may consume its result, and that edge must bind the exact nested site
+/// and physical target. This checks the graph's authority contract, not the
+/// JavaScript semantics that produced its signed source-site observations.
+fn resolved_filename_request_valid(
+    report: &GraphReport,
+    edge: &GraphEdge,
+    site: &GraphSite,
+    lookups: &BTreeMap<(&GraphModuleId, &GraphSite), FilenameLookupTargets<'_>>,
+) -> bool {
+    if report.schema_version != "franken-node/module-source-graph/v3"
+        || !matches!(edge.kind, GraphLoadKind::Require)
+        || !edge.deferred_or_conditional
+        || edge.dirname_request
+        || edge.normalized_dirname_request
+        || edge.commonjs_search.is_some()
+        || !edge.import_attributes.is_empty()
+        || !edge.mappings.is_empty()
+        || edge.resolved_url.is_some()
+        || edge.site.start_byte >= site.start_byte
+        || site.start_byte >= site.end_byte
+        || site.end_byte >= edge.site.end_byte
+    {
+        return false;
+    }
+    let Some(metadata) = lookups.get(&(&edge.importer, site)) else {
+        return false;
+    };
+    match edge.state {
+        GraphEdgeState::Resolved => {
+            let Some(target) = &edge.target else {
+                return false;
+            };
+            edge.error.is_none()
+                && target.url_suffix.is_empty()
+                && edge.specifier.as_deref().is_some_and(|request| {
+                    request.strip_prefix("./") == Some(target.path.as_str())
+                        && valid_path(&target.path)
+                })
+                && metadata.contains(&(target, edge.conditions.as_slice()))
+        }
+        // The producer may retain a refused nested lookup for inspection.
+        // It must not invent a filename or executable target for that case.
+        GraphEdgeState::NonLiteral => edge.specifier.is_none() && edge.target.is_none(),
+        _ => false,
+    }
+}
+
 /// Rehash a separately supplied v2/v3 graph witness only after source authority
 /// has been established by the caller. Object order/whitespace are transport
 /// details; arrays, nulls, omitted optional fields and every schema field are
@@ -825,7 +877,34 @@ pub(crate) fn inspect_graph_report(
     }
     let mut manifest_paths = BTreeMap::new();
     let mut manifests = BTreeMap::new();
+    let mut filename_lookups: BTreeMap<_, FilenameLookupTargets<'_>> = BTreeMap::new();
     for edge in &report.edges {
+        if matches!(edge.kind, GraphLoadKind::RequireResolve) {
+            let targets = filename_lookups
+                .entry((&edge.importer, &edge.site))
+                .or_default();
+            if matches!(edge.state, GraphEdgeState::Resolved)
+                && edge.deferred_or_conditional
+                && edge.resolved_filename_request.is_none()
+                && edge.error.is_none()
+                && edge.resolved_url.is_none()
+                && edge.import_attributes.is_empty()
+                && !matches!(edge.commonjs_search, Some(GraphSearch::LookupPaths))
+                && let Some(target) = &edge.target
+            {
+                targets.insert((target, edge.conditions.as_slice()));
+            }
+        }
+    }
+    for edge in &report.edges {
+        if let Some(site) = &edge.resolved_filename_request
+            && !resolved_filename_request_valid(&report, edge, site, &filename_lookups)
+        {
+            return Err(invalid(
+                FIELD,
+                "source graph filename load lacks its exact nested metadata lookup",
+            ));
+        }
         let conditions: &[&str] = if matches!(edge.state, GraphEdgeState::TypeOnly) {
             &[]
         } else if matches!(
@@ -1617,6 +1696,80 @@ pub(super) mod tests {
         edge["conditions"] = json!(["node", "require"]);
         edge["mappings"] = json!([]);
         report
+    }
+
+    fn resolved_filename_graph_report() -> Value {
+        let mut report = normalized_dirname_graph_report();
+        let outer = &mut report["edges"][0];
+        outer.as_object_mut().unwrap().remove("normalized_dirname_request");
+        outer["deferred_or_conditional"] = json!(true);
+        let mut site = outer["site"].clone();
+        site["start_byte"] = json!(site["start_byte"].as_u64().unwrap() + 1);
+        site["end_byte"] = json!(site["end_byte"].as_u64().unwrap() - 1);
+        site["column"] = json!(site["column"].as_u64().unwrap() + 1);
+        outer["resolved_filename_request"] = site.clone();
+        let mut inner = outer.clone();
+        inner.as_object_mut().unwrap().remove("resolved_filename_request");
+        inner["kind"] = json!("require_resolve");
+        inner["specifier"] = json!("workspace");
+        inner["site"] = site;
+        let target = inner["target"].clone();
+        let module = report["modules"].as_array().unwrap().iter()
+            .find(|module| module["id"] == target).unwrap();
+        report["resolution_targets"] = json!([{
+            "id": target,
+            "content_sha256": module["content_sha256"],
+            "content_bytes": module["content_bytes"],
+        }]);
+        report["edges"].as_array_mut().unwrap().insert(1, inner);
+        report
+    }
+
+    #[test]
+    fn graph_commitment_binds_filename_load_to_separate_nested_lookup() {
+        let source = resolved_filename_graph_report();
+        let (capsule, report) = reseal_graph_witness(&source);
+        let facts = inspect_graph_report(&capsule, &report).unwrap();
+        assert!(facts.graph_hash_recomputed);
+        assert!(!facts.graph_semantics_reconstructed);
+        assert_eq!(facts.edge_count, 3);
+        let mut changed: Value = serde_json::from_slice(&report).unwrap();
+        changed["edges"][0].as_object_mut().unwrap().remove("resolved_filename_request");
+        assert!(inspect_graph_report(&capsule, &serde_json::to_vec(&changed).unwrap()).is_err());
+    }
+
+    #[test]
+    fn graph_commitment_rejects_resealed_filename_load_authority_substitution() {
+        let source = resolved_filename_graph_report();
+        for (pointer, value) in [
+            ("/schema_version", json!("franken-node/module-source-graph/v2")),
+            ("/edges/0/kind", json!("dynamic_import")),
+            ("/edges/0/specifier", json!("./lib.js")),
+            ("/edges/0/dirname_request", json!(true)),
+            ("/edges/0/normalized_dirname_request", json!(true)),
+            ("/edges/0/deferred_or_conditional", json!(false)),
+            ("/edges/0/commonjs_search", json!({"kind":"paths","paths":[""]})),
+            ("/edges/0/import_attributes", json!({"type":"json"})),
+            ("/edges/0/resolved_filename_request/start_byte", json!(0)),
+            ("/edges/0/resolved_filename_request/end_byte", json!(0)),
+            ("/edges/0/resolved_filename_request/column", json!(999)),
+            ("/edges/1/kind", json!("require")),
+            ("/edges/1/deferred_or_conditional", json!(false)),
+            ("/edges/1/commonjs_search", json!({"kind":"lookup_paths"})),
+            ("/edges/1/import_attributes", json!({"type":"json"})),
+            ("/edges/1/target", source["resolved_entrypoint"].clone()),
+        ] {
+            let mut changed = source.clone();
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            changed.pointer_mut(parent).unwrap()[field] = value;
+            let (capsule, report) = reseal_graph_witness(&changed);
+            assert!(inspect_graph_report(&capsule, &report).is_err(), "{pointer}");
+        }
+        let mut missing = source;
+        missing["edges"].as_array_mut().unwrap().remove(1);
+        missing.as_object_mut().unwrap().remove("resolution_targets");
+        let (capsule, report) = reseal_graph_witness(&missing);
+        assert!(inspect_graph_report(&capsule, &report).is_err());
     }
 
     fn make_lookup_only_graph(report: &mut Value) {

@@ -16,7 +16,7 @@ use preparation::{PreparedSources, SourcePreparer};
 use super::registry::{
     ModuleKind, PinnedModuleRegistry, RegisteredLookupPaths, RegisteredModule,
     RegisteredResolution, RegisteredTarget, RegistrySummary,
-    RequestStyle, ResolutionKind,
+    RequestStyle, ResolutionKind, SourceRequestOrigin,
 };
 use super::{CapturedModuleGraph, ModuleId, ResolutionError as CaptureError, ResolutionUrl, SourceLanguage};
 use frankenengine_engine::capability::RuntimeCapability;
@@ -896,18 +896,17 @@ impl CapturedEngineResolver {
         context: &ResolutionContext,
         policy: &dyn ModulePolicyHook,
         root: Option<&Path>,
-        dirname_request: Option<&CapturedDirnameRequest>,
+        absolute_request: Option<&CapturedAbsoluteRequest>,
     ) -> ResolutionResult<Vec<ResolutionOutcome>> {
         self.validate_request(entry_request, context)?;
         let requests = self
             .registry
             .walk_source_requests(
                 entry_request.referrer.as_deref(),
-                dirname_request.map_or(entry_request.specifier.as_str(), |request| request.specifier.as_str()),
+                absolute_request.map_or(entry_request.specifier.as_str(), |request| request.specifier.as_str()),
                 source_style(entry_request.style),
                 entry_request.import_attributes.as_map(),
-                dirname_request.is_some_and(|request| !request.normalized),
-                dirname_request.is_some_and(|request| request.normalized),
+                absolute_request.map_or(SourceRequestOrigin::Literal, |request| request.origin),
             )
             .map_err(|error| registry_error(error, entry_request, context))?;
         let mut outcomes: Vec<ResolutionOutcome> = Vec::new();
@@ -915,13 +914,16 @@ impl CapturedEngineResolver {
         let mut source_bytes = 0_usize;
         for route in requests {
             let route = route.map_err(|error| registry_error(error, entry_request, context))?;
-            let specifier = if route.dirname_request || route.normalized_dirname_request {
+            let specifier = if route.dirname_request || route.normalized_dirname_request || route.resolved_filename_request {
                 let root = root.ok_or_else(|| denied(
                     ResolutionErrorCode::UnsupportedSpecifier,
-                    "dirname-derived traversal requires an installed execution root",
+                    "absolute source traversal requires an installed execution root",
                     entry_request, context, None,
                 ))?;
-                if route.normalized_dirname_request {
+                if route.resolved_filename_request {
+                    resolved_filename_runtime_specifier(root, route.specifier)
+                        .map_err(|error| registry_error(error, entry_request, context))?
+                } else if route.normalized_dirname_request {
                     normalized_dirname_runtime_specifier(root, route.specifier)
                         .map_err(|error| registry_error(error, entry_request, context))?
                 } else {
@@ -983,24 +985,24 @@ struct RootedCapturedEngineResolver {
     root: PathBuf,
 }
 
-struct CapturedDirnameRequest {
+struct CapturedAbsoluteRequest {
     specifier: String,
-    normalized: bool,
+    origin: SourceRequestOrigin,
 }
 
 impl RootedCapturedEngineResolver {
-    fn dirname_request(
+    fn absolute_request(
         &self,
         request: &ModuleRequest,
         context: &ResolutionContext,
         style: RequestStyle,
-    ) -> ResolutionResult<Option<CapturedDirnameRequest>> {
+    ) -> ResolutionResult<Option<CapturedAbsoluteRequest>> {
         if !Path::new(&request.specifier).is_absolute() {
             return Ok(None);
         }
         let invalid = || denied(
             ResolutionErrorCode::UnsupportedSpecifier,
-            "absolute module requests require an exact captured dirname origin",
+            "absolute module requests require an exact captured source origin",
             request, context, None,
         );
         if request.style != ImportStyle::Require
@@ -1012,6 +1014,23 @@ impl RootedCapturedEngineResolver {
         let origin = self.inner.registry.source_origin(request.referrer.as_deref())
             .map_err(|error| registry_error(error, request, context))?;
         let importer = request.referrer.as_deref().ok_or_else(invalid)?;
+        // Filename metadata uses the installed source location verbatim. A
+        // lexical equivalent, another caller or metadata-only capture cannot
+        // obtain this separate executable route, even after a cache hit.
+        if style == RequestStyle::Require
+            && let Ok(relative) = Path::new(&request.specifier).strip_prefix(&self.root)
+            && let Some(relative) = relative.to_str()
+        {
+            let specifier = format!("./{relative}");
+            if self.inner.registry.has_resolved_filename_request(importer, &specifier)
+                && resolved_filename_runtime_specifier(&self.root, &specifier)
+                    .is_ok_and(|filename| filename == request.specifier)
+            {
+                return Ok(Some(CapturedAbsoluteRequest {
+                    specifier, origin: SourceRequestOrigin::ResolvedFilename,
+                }));
+            }
+        }
         let root = normalized_dirname_runtime_specifier(&self.root, ".")
             .map_err(|error| registry_error(error, request, context))?;
         let captured = |specifier: &str| {
@@ -1025,8 +1044,8 @@ impl RootedCapturedEngineResolver {
         if request.specifier == root {
             for specifier in [".", "./"] {
                 if captured(specifier) {
-                    return Ok(Some(CapturedDirnameRequest {
-                        specifier: specifier.to_owned(), normalized: true,
+                    return Ok(Some(CapturedAbsoluteRequest {
+                        specifier: specifier.to_owned(), origin: SourceRequestOrigin::NormalizedDirname,
                     }));
                 }
             }
@@ -1035,7 +1054,7 @@ impl RootedCapturedEngineResolver {
         if let Some(suffix) = request.specifier.strip_prefix(&prefix) {
             let specifier = format!("./{suffix}");
             if captured(&specifier) {
-                return Ok(Some(CapturedDirnameRequest { specifier, normalized: true }));
+                return Ok(Some(CapturedAbsoluteRequest { specifier, origin: SourceRequestOrigin::NormalizedDirname }));
             }
         }
         let filename = self.root.join(&origin.path);
@@ -1048,7 +1067,7 @@ impl RootedCapturedEngineResolver {
         // exact route lookup, including reserved operator-state components.
         super::super::normalize(super::parent(&origin.path), &relative)
             .map_err(|error| registry_error(error, request, context))?;
-        Ok(Some(CapturedDirnameRequest { specifier: relative, normalized: false }))
+        Ok(Some(CapturedAbsoluteRequest { specifier: relative, origin: SourceRequestOrigin::Dirname }))
     }
 
     fn captured_paths(
@@ -1089,13 +1108,14 @@ impl ModuleResolver for RootedCapturedEngineResolver {
         &self, request: &ModuleRequest, context: &ResolutionContext, policy: &dyn ModulePolicyHook,
     ) -> ResolutionResult<ResolutionOutcome> {
         self.inner.validate_request(request, context)?;
-        let Some(derived) = self.dirname_request(request, context, RequestStyle::Require)? else {
+        let Some(derived) = self.absolute_request(request, context, RequestStyle::Require)? else {
             return self.inner.resolve(request, context, policy);
         };
-        let module = if derived.normalized {
-            self.inner.registry.lookup_normalized_dirname(request.referrer.as_deref(), &derived.specifier)
-        } else {
-            self.inner.registry.lookup_dirname(request.referrer.as_deref(), &derived.specifier)
+        let module = match derived.origin {
+            SourceRequestOrigin::ResolvedFilename => self.inner.registry.lookup_resolved_filename(request.referrer.as_deref(), &derived.specifier),
+            SourceRequestOrigin::NormalizedDirname => self.inner.registry.lookup_normalized_dirname(request.referrer.as_deref(), &derived.specifier),
+            SourceRequestOrigin::Dirname => self.inner.registry.lookup_dirname(request.referrer.as_deref(), &derived.specifier),
+            SourceRequestOrigin::Literal => Err(super::error("ERR_MODULE_REGISTRY_ROUTE", "invalid absolute request origin")),
         }
             .map_err(|error| registry_error(error, request, context))?;
         let record = self.inner.record(module, request, context)?;
@@ -1107,13 +1127,14 @@ impl ModuleResolver for RootedCapturedEngineResolver {
         &self, request: &ModuleRequest, context: &ResolutionContext, policy: &dyn ModulePolicyHook,
     ) -> ResolutionResult<SharedResolutionOutcome> {
         self.inner.validate_request(request, context)?;
-        let Some(derived) = self.dirname_request(request, context, RequestStyle::Require)? else {
+        let Some(derived) = self.absolute_request(request, context, RequestStyle::Require)? else {
             return self.inner.resolve_shared(request, context, policy);
         };
-        let module = if derived.normalized {
-            self.inner.registry.lookup_normalized_dirname(request.referrer.as_deref(), &derived.specifier)
-        } else {
-            self.inner.registry.lookup_dirname(request.referrer.as_deref(), &derived.specifier)
+        let module = match derived.origin {
+            SourceRequestOrigin::ResolvedFilename => self.inner.registry.lookup_resolved_filename(request.referrer.as_deref(), &derived.specifier),
+            SourceRequestOrigin::NormalizedDirname => self.inner.registry.lookup_normalized_dirname(request.referrer.as_deref(), &derived.specifier),
+            SourceRequestOrigin::Dirname => self.inner.registry.lookup_dirname(request.referrer.as_deref(), &derived.specifier),
+            SourceRequestOrigin::Literal => Err(super::error("ERR_MODULE_REGISTRY_ROUTE", "invalid absolute request origin")),
         }
             .map_err(|error| registry_error(error, request, context))?;
         self.inner.resolve_shared_module(module, request, context, policy)
@@ -1123,14 +1144,14 @@ impl ModuleResolver for RootedCapturedEngineResolver {
         &self, request: &ModuleRequest, context: &ResolutionContext, policy: &dyn ModulePolicyHook,
     ) -> ResolutionResult<MetadataResolutionOutcome> {
         self.inner.validate_request(request, context)?;
-        let Some(derived) = self.dirname_request(request, context, RequestStyle::RequireResolve)? else {
+        let Some(derived) = self.absolute_request(request, context, RequestStyle::RequireResolve)? else {
             return self.inner.resolve_metadata(request, context, policy);
         };
         self.inner.validate_commonjs_metadata(request, context)?;
-        let target = if derived.normalized {
-            self.inner.registry.lookup_normalized_dirname_resolution(request.referrer.as_deref(), &derived.specifier)
-        } else {
-            self.inner.registry.lookup_dirname_resolution(request.referrer.as_deref(), &derived.specifier)
+        let target = match derived.origin {
+            SourceRequestOrigin::NormalizedDirname => self.inner.registry.lookup_normalized_dirname_resolution(request.referrer.as_deref(), &derived.specifier),
+            SourceRequestOrigin::Dirname => self.inner.registry.lookup_dirname_resolution(request.referrer.as_deref(), &derived.specifier),
+            _ => Err(super::error("ERR_MODULE_REGISTRY_ROUTE", "source load cannot grant filename metadata")),
         }
             .map_err(|error| registry_error(error, request, context))?;
         metadata_outcome(request, self.inner.filename_metadata(target), context, policy)
@@ -1162,9 +1183,19 @@ impl ModuleResolver for RootedCapturedEngineResolver {
     fn resolve_chain(
         &self, request: &ModuleRequest, context: &ResolutionContext, policy: &dyn ModulePolicyHook,
     ) -> ResolutionResult<Vec<ResolutionOutcome>> {
-        let derived = self.dirname_request(request, context, RequestStyle::Require)?;
+        let derived = self.absolute_request(request, context, RequestStyle::Require)?;
         self.inner.resolve_chain_at(request, context, policy, Some(&self.root), derived.as_ref())
     }
+}
+
+fn resolved_filename_runtime_specifier(root: &Path, specifier: &str) -> Result<String, CaptureError> {
+    let suffix = specifier.strip_prefix("./").ok_or_else(|| super::error(
+        "ERR_MODULE_REGISTRY_ROUTE", "invalid resolved filename request",
+    ))?;
+    super::super::validate_path(suffix)?;
+    root.join(suffix).to_str().map(str::to_owned).ok_or_else(|| super::error(
+        "ERR_MODULE_ENGINE_SOURCE_LOCATION", "resolved filename is not UTF-8",
+    ))
 }
 
 fn normalized_dirname_runtime_specifier(root: &Path, specifier: &str) -> Result<String, CaptureError> {
@@ -1386,6 +1417,58 @@ mod tests {
     }
     fn granted() -> CapabilityPolicyHook {
         CapabilityPolicyHook::new(BTreeSet::from([RuntimeCapability::ModuleLoad]))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolved_filename_requests_relocate_exactly_and_reauthorize_cached_cycles() {
+        let source = tempfile::tempdir().unwrap();
+        put(source.path(), "app.cjs", "require(require.resolve('./dep.cjs')); require.resolve('./metadata.cjs');");
+        put(source.path(), "dep.cjs", "require(require.resolve('./app.cjs')); module.exports = 42;");
+        put(source.path(), "metadata.cjs", "require('not-captured');");
+        let graph = capture(source.path(), "app.cjs", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let inner = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
+        let entry = inner.entry_request();
+        assert!(inner.resolve_chain(&entry, &context(), &granted()).is_err());
+        put(source.path(), "dep.cjs", "throw Error('live source was reopened');");
+        for destination in [PathBuf::from("/"), source.path().join("unopened root"), source.path().join("unused/../literal root")] {
+            let rooted = RootedCapturedEngineResolver { inner: Arc::clone(&inner), root: destination.clone() };
+            let request = |specifier: String| ModuleRequest::new(specifier, ImportStyle::Require)
+                .with_referrer(entry.specifier.clone())
+                .with_compatibility_mode(CompatibilityMode::NodeCompat);
+            let filename = destination.join("dep.cjs").to_str().unwrap().to_owned();
+            let derived = request(filename.clone());
+            let policy = ChangingPolicy { allowed: Cell::new(true), calls: Cell::new(0) };
+            let metadata = rooted.resolve_metadata(&request("./dep.cjs".to_owned()), &context(), &policy).unwrap();
+            let first = rooted.resolve_shared(&derived, &context(), &policy).unwrap();
+            let repeated = rooted.resolve_shared(&derived, &context(), &policy).unwrap();
+            assert!(Arc::ptr_eq(&first.module.record, &repeated.module.record));
+            assert_eq!(first.module.record.id, metadata.module.metadata.id);
+            assert!(first.module.record.source.contains("module.exports = 42"));
+            assert_eq!(first.module.request_specifier, filename);
+            assert_eq!(rooted.resolve(&derived, &context(), &policy).unwrap().module.record.id, first.module.record.id);
+            policy.allowed.set(false);
+            assert_eq!(rooted.resolve_shared(&derived, &context(), &policy).unwrap_err().code, ResolutionErrorCode::PolicyDenied);
+            assert_eq!(policy.calls.get(), 5);
+            for invalid in [
+                request("./dep.cjs".to_owned()),
+                request(destination.join("metadata.cjs").to_str().unwrap().to_owned()),
+                request(format!("{}/./dep.cjs", destination.display())),
+                request(format!("{}//dep.cjs", destination.display())),
+                derived.clone().with_referrer(first.module.record.id.clone()),
+                ModuleRequest { style: ImportStyle::Import, ..derived.clone() },
+            ] {
+                assert!(rooted.resolve_shared(&invalid, &context(), &AllowAllPolicy).is_err(), "{}", invalid.specifier);
+            }
+            assert!(rooted.resolve_metadata(&derived, &context(), &AllowAllPolicy).is_err());
+            let chain = rooted.resolve_chain(&entry, &context(), &granted()).unwrap();
+            assert_eq!(chain.len(), 2);
+            assert_eq!(chain[1].module.request_specifier, filename);
+            let mut denial = granted();
+            denial.denied_specifiers.insert(destination.join("app.cjs").to_str().unwrap().to_owned());
+            assert_eq!(rooted.resolve_chain(&entry, &context(), &denial).unwrap_err().code, ResolutionErrorCode::PolicyDenied);
+        }
     }
 
     #[test]
@@ -4732,6 +4815,59 @@ module.exports = { State, Label, offset: require('./offset.cjs') };
         assert!(reference.status.success(), "{reference:?}");
         assert!(reference.stderr.is_empty(), "{reference:?}");
         String::from_utf8(reference.stdout).unwrap()
+    }
+
+    #[test]
+    fn native_nested_require_resolve_matches_node_after_complete_project_replacement() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            for esm in [false, true] {
+                let parent = tempfile::tempdir().unwrap();
+                let root = parent.path().join("project with spaces");
+                let (entrypoint, prefix, loader) = if esm {
+                    ("app.mjs", "import {createRequire} from 'node:module'; const local = createRequire(import.meta.url);", "local")
+                } else {
+                    ("app.cjs", "", "require")
+                };
+                put(&root, entrypoint, &format!(r#"
+{prefix}
+const first = {loader}({loader}.resolve('pkg'));
+const second = {loader}({loader}.resolve('pkg'));
+console.log(first === second, first.value, first.leaf);
+console.log({loader}({loader}.resolve('choice', {{paths:['./first','./second']}})));
+console.log({loader}.resolve('./metadata-only.cjs').endsWith('/metadata-only.cjs'));
+"#));
+                put(&root, "node_modules/pkg/package.json", r#"{"exports":{".":{"import":"./wrong.mjs","require":"./lib/main.cjs"}}}"#);
+                put(&root, "node_modules/pkg/lib/main.cjs", "module.exports = {value:42, leaf:require('./leaf.cjs')};");
+                put(&root, "node_modules/pkg/lib/leaf.cjs", "module.exports = 'leaf';");
+                put(&root, "node_modules/pkg/wrong.mjs", "throw Error('wrong resolution conditions');");
+                put(&root, "first/node_modules/choice/package.json", r#"{"main":"index.cjs"}"#);
+                put(&root, "first/node_modules/choice/index.cjs", "module.exports = 'first';");
+                put(&root, "second/node_modules/choice/package.json", r#"{"main":"index.cjs"}"#);
+                put(&root, "second/node_modules/choice/index.cjs", "require('must-not-be-captured');");
+                put(&root, "metadata-only.cjs", "require('must-not-be-captured'); function { invalid");
+                let reference = node_reference_output(&root, entrypoint);
+                assert_eq!(reference, "true 42 leaf\nfirst\ntrue\n");
+                let graph = capture(&root, entrypoint, GraphOptions::default()).unwrap();
+                assert!(graph.report().diagnostics.is_empty());
+                assert_eq!(graph.report().modules.len(), 4);
+                assert!(graph.report().modules.iter().all(|module| !module.id.path.starts_with("second/")));
+                let encoded = capsule::encode(&graph).unwrap();
+                std::fs::rename(&root, parent.path().join("original-project")).unwrap();
+                put(&root, entrypoint, "throw Error('live replacement was reopened');");
+                let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+                let result = execute_module_graph_with_policy_for_test(
+                    &root, replayed, lane,
+                    Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                        RuntimeCapability::ModuleLoad, RuntimeCapability::Builtin,
+                    ]))), || {},
+                ).expect("nested filename loads execute only captured sources");
+                let actual = result.console_output.iter().map(|line| line.message.as_str())
+                    .collect::<Vec<_>>().join("\n") + "\n";
+                assert_eq!(actual, reference, "{lane:?}, esm={esm}");
+            }
+        }
     }
 
     #[test]

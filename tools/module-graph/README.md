@@ -502,11 +502,24 @@ load still scans its target, regardless of whether the lookup or load appears
 first. Both inventories share the existing module-count limit.
 
 The sealed registry keeps resolution-only routes separate from load routes. A
-captured filename lookup cannot authorize `require` or `import`, including a
-computed `require(require.resolve(...))`. Alternate resolve search paths,
-unbounded arguments and escaped resolver functions remain incomplete. Builtin
-lookups stay explicit runtime requirements for the engine's name inventory and
-per-request metadata policy; capture never substitutes a project package.
+captured filename lookup alone cannot authorize `require` or `import`.
+An immediate `require(require.resolve(...))` captures both operations: the inner
+metadata edge retains its original request, conditions and search roots, while
+the outer load has a `resolved_filename_request` link to that inner source site
+and the exact selected realpath. The selected file is scanned with its complete
+supported dependency closure. The runtime accepts that load only from the
+captured importer and at the exact filename under its installed project root;
+an ordinary relative request cannot borrow the permission.
+
+Direct nested calls also support proved loader/metadata aliases, finite string
+operands and literal `options.paths` using the first successful lookup. Later
+search-root candidates and standalone metadata targets gain no executable
+authority. Stored filename results, arbitrary computations around a result,
+unbounded arguments and escaped or mutable resolver functions remain incomplete.
+Nested lookups with missing-file or builtin outcomes remain explicit incomplete
+loads because they do not supply a captured ordinary filename. Standalone
+builtin lookups still use the engine's name inventory and per-request metadata
+policy; capture never substitutes a project package.
 
 `import.meta.resolve(...)` has a separate `import_meta_resolve` edge kind and
 `resolved_url` descriptor. It selects packages with import conditions, preserves
