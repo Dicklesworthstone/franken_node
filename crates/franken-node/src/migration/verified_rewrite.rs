@@ -324,6 +324,10 @@ fn execute_with_evidence(
             plan.rewrites_planned == plan.rollback_entries.len(),
             "rewrite plan and preimage inventory disagree"
         );
+        let recheck_root_operand = super::smoke_directory::changed_root_operand(plan)?;
+        if recheck_root_operand {
+            super::smoke_directory::check_siblings(&project)?;
+        }
         let replacements: Vec<_> = plan
             .rollback_entries
             .iter()
@@ -363,6 +367,9 @@ fn execute_with_evidence(
         // Include unchanged dependencies/configuration in this check, not only
         // the edit preimages rechecked by the transaction writer itself.
         candidate.ensure_source_unchanged()?;
+        if recheck_root_operand {
+            super::smoke_directory::check_siblings(&project)?;
+        }
         control.enforce()?;
         candidate.ensure_execution_allowed()?;
         if installation == InstallationMode::Preview {
@@ -586,6 +593,33 @@ mod tests {
         candidate
             .validate_node_pair()
             .map(|report| ValidationEvidence::Pair(Box::new(report)))
+    }
+
+    #[test]
+    fn staged_root_directory_rewrite_rechecks_original_node_siblings() {
+        for shadow_before_validation in [true, false] {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("app");
+            let source_project = project();
+            fs::rename(source_project.path(), &root).unwrap();
+            let manifest = r#"{"name":"checked","type":"module","engines":{"node":">=20"},"main":"helper.mjs","scripts":{"start":"node . --flag"}}"#;
+            fs::write(root.join("package.json"), manifest).unwrap();
+            let sibling = root.with_extension("js");
+            if shadow_before_validation {
+                fs::write(&sibling, "console.log('outside');").unwrap();
+            }
+            let mut called = false;
+            let report = run_with_evidence(&root, |candidate| {
+                called = true;
+                assert!(!shadow_before_validation, "a private stage cannot hide a sibling");
+                let result = pair_evidence(candidate)?;
+                fs::write(&sibling, "console.log('added during validation');")?;
+                Ok(result)
+            });
+            assert_eq!(called, !shadow_before_validation, "{report:#?}");
+            assert!(report.errors.iter().any(|error| error.contains("ambiguous sibling")), "{report:#?}");
+            assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), manifest);
+        }
     }
 
     #[test]

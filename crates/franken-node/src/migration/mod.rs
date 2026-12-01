@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 mod builtin_inventory;
 mod module_specifiers;
 mod smoke_bin;
+mod smoke_directory;
 
 pub use builtin_inventory::{BuiltinInventory, BuiltinUsage};
 
@@ -622,9 +623,16 @@ struct MigrationRuntimeSmokeReceipt {
 struct MigrationRuntimeSmokeTarget {
     working_dir: PathBuf,
     entry_path: PathBuf,
-    package_bin: Option<String>,
+    invocation: SmokeInvocation,
     guest_args: Vec<String>,
     display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmokeInvocation {
+    File,
+    PackageBin(String),
+    Directory(String),
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1035,7 +1043,9 @@ fn run_rewrite_with_inventory(
                 );
             }
 
-            let (script_rewrites, script_reviews) = collect_package_script_rewrites(&manifest);
+            let (script_rewrites, script_reviews) = collect_package_script_rewrites(
+                &manifest, path.parent().unwrap_or(project_path),
+            );
             for detail in script_reviews {
                 manual_review_items = manual_review_items.saturating_add(1);
                 push_bounded(
@@ -1454,11 +1464,11 @@ fn native_migration_smoke_command(
     }
     let mut command = Command::new(native_executable);
     command.arg("run");
-    if let Some(name) = &smoke_target.package_bin {
-        command.arg(".").arg(format!("--package-bin={name}"));
-    } else {
-        command.arg(Path::new(".").join(relative));
-    }
+    match &smoke_target.invocation {
+        SmokeInvocation::File => command.arg(Path::new(".").join(relative)),
+        SmokeInvocation::PackageBin(name) => command.arg(".").arg(format!("--package-bin={name}")),
+        SmokeInvocation::Directory(operand) => command.arg(operand),
+    };
     command
         .arg("--runtime")
         .arg("franken-engine")
@@ -1687,7 +1697,7 @@ fn select_migration_runtime_smoke_target(
         } else if exports.is_some() {
             None
         } else {
-            collect_package_script_rewrites(&manifest)
+            collect_package_script_rewrites(&manifest, manifest_dir)
                 .0
                 .into_iter()
                 .next()
@@ -1720,15 +1730,26 @@ fn select_migration_runtime_smoke_target(
                 "runtime smoke cannot preserve scripts.{script_name}: {reason}; provide a direct native invocation or an explicit migration test inventory"
             )
         })?;
-        let mut target = build_runtime_smoke_target(
-            &project_root,
-            manifest_dir,
-            &manifest_display,
-            &format!("scripts.{script_name}"),
-            &entry_path,
-        ).ok_or_else(|| anyhow::anyhow!(
-            "runtime smoke scripts.{script_name} entry is missing or is not a contained runnable source file; refusing a different fallback entrypoint"
-        ))?;
+        let mut target = if smoke_directory::explicit(&entry_path) {
+            let selected = smoke_directory::resolve(manifest_dir, &entry_path)?;
+            MigrationRuntimeSmokeTarget {
+                working_dir: manifest_dir.to_owned(),
+                display: format!("{manifest_display}:scripts.{script_name} -> {}", relative_display(&project_root, &selected)),
+                entry_path: selected,
+                invocation: SmokeInvocation::Directory(entry_path),
+                guest_args: Vec::new(),
+            }
+        } else {
+            build_runtime_smoke_target(
+                &project_root,
+                manifest_dir,
+                &manifest_display,
+                &format!("scripts.{script_name}"),
+                &entry_path,
+            ).ok_or_else(|| anyhow::anyhow!(
+                "runtime smoke scripts.{script_name} entry is missing or is not a contained runnable source file; refusing a different fallback entrypoint"
+            ))?
+        };
         target.guest_args = guest_args;
         return Ok(target);
     }
@@ -1848,7 +1869,7 @@ fn select_export_smoke_target(
         return Ok(MigrationRuntimeSmokeTarget {
             entry_path,
             working_dir: manifest_dir.to_path_buf(),
-            package_bin: None,
+            invocation: SmokeInvocation::File,
             guest_args: Vec::new(),
             display: format!("{manifest_display}:exports[{mode}] -> {entry_display}"),
         });
@@ -1911,7 +1932,7 @@ fn parse_migration_smoke_invocation(command: &str) -> Result<(String, Vec<String
     // characters. Never apply the rewrite planner's outer-quote convenience
     // here: doing so could select a different filename from the invocation.
     if entry.unquoted.starts_with('-')
-        || !is_graph_source_file(Path::new(&entry.unquoted))
+        || !is_script_operand(&entry.unquoted, runtime)
         || Path::new(&entry.unquoted).is_absolute()
         || entry.unquoted.contains('\\')
         || entry.unquoted.split('/').any(|part| part == "..")
@@ -1961,7 +1982,7 @@ fn build_runtime_smoke_target(
     Some(MigrationRuntimeSmokeTarget {
         working_dir: manifest_dir.to_path_buf(),
         entry_path,
-        package_bin: None,
+        invocation: SmokeInvocation::File,
         guest_args: Vec::new(),
         display: format!("{manifest_display}:{label} -> {entry_display}"),
     })
@@ -2158,7 +2179,7 @@ mod native_migration_smoke_command_tests {
                         parse_migration_smoke_invocation(&script).unwrap();
                     assert_eq!(selected_entry, entry);
                     assert_eq!(selected_args, observed, "original {script}");
-                    let rewrite = classify_package_script_command("smoke", &script)
+                    let rewrite = classify_package_script_command("smoke", &script, Path::new("."))
                         .unwrap()
                         .unwrap();
                     let rewritten = rewrite.rewritten_command.unwrap();
@@ -2167,7 +2188,7 @@ mod native_migration_smoke_command_tests {
                     let target = MigrationRuntimeSmokeTarget {
                         working_dir: project.path().to_path_buf(),
                         entry_path: project.path().join("-arguments.js"),
-                        package_bin: None,
+                        invocation: SmokeInvocation::File,
                         guest_args: migrated_args,
                         display: "reference argv".into(),
                     };
@@ -2191,7 +2212,7 @@ mod native_migration_smoke_command_tests {
                 parse_migration_smoke_invocation(&format!("{runtime} -- -arguments.js")).is_err()
             );
         }
-        assert!(classify_package_script_command("smoke", "bun app.ts $FIRST remaining").is_err());
+        assert!(classify_package_script_command("smoke", "bun app.ts $FIRST remaining", Path::new(".")).is_err());
     }
 
     #[test]
@@ -2238,7 +2259,7 @@ mod native_migration_smoke_command_tests {
         let target = MigrationRuntimeSmokeTarget {
             working_dir: PathBuf::from("/workspace/project"),
             entry_path: PathBuf::from("/workspace/project/app.ts"),
-            package_bin: None,
+            invocation: SmokeInvocation::File,
             guest_args: ["--runtime", "bun", "--engine-bin", "foreign", "", "--"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -2452,7 +2473,7 @@ mod native_migration_smoke_command_tests {
         let target = MigrationRuntimeSmokeTarget {
             working_dir: PathBuf::from("project with spaces"),
             entry_path: PathBuf::from("project with spaces/app.js"),
-            package_bin: None,
+            invocation: SmokeInvocation::File,
             guest_args: Vec::new(),
             display: "fixture".to_string(),
         };
@@ -2487,7 +2508,7 @@ mod native_migration_smoke_command_tests {
         let target = MigrationRuntimeSmokeTarget {
             working_dir: PathBuf::from("/workspace/project"),
             entry_path: PathBuf::from("/workspace/project/src/app.js"),
-            package_bin: None,
+            invocation: SmokeInvocation::File,
             guest_args: Vec::new(),
             display: "fixture".into(),
         };
@@ -2513,7 +2534,7 @@ mod native_migration_smoke_command_tests {
             let target = MigrationRuntimeSmokeTarget {
                 working_dir: PathBuf::from("/workspace/project"),
                 entry_path: PathBuf::from(entry),
-                package_bin: None,
+                invocation: SmokeInvocation::File,
                 guest_args: Vec::new(),
                 display: "fixture".into(),
             };
@@ -2682,7 +2703,7 @@ mod native_migration_smoke_command_tests {
                 let command =
                     native_migration_smoke_command(Path::new("/trusted/native"), &target).unwrap();
                 let app_arg = if selector == "bin" {
-                    assert_eq!(target.package_bin.as_deref(), Some("typed-smoke"));
+                    assert_eq!(target.invocation, SmokeInvocation::PackageBin("typed-smoke".into()));
                     ".".to_owned()
                 } else {
                     format!("./{entry}")
@@ -2734,7 +2755,7 @@ mod native_migration_smoke_command_tests {
                 select_migration_runtime_smoke_target(root.path()).is_err(),
                 "{name}"
             );
-            assert!(classify_package_script_command("smoke", &format!("bun {name}")).is_err());
+            assert!(classify_package_script_command("smoke", &format!("bun {name}"), Path::new(".")).is_err());
             assert!(!is_graph_source_file(Path::new(&name)));
         }
     }
@@ -4515,6 +4536,7 @@ fn ensure_node_engine_pin(manifest: &mut serde_json::Value) -> bool {
 
 fn collect_package_script_rewrites(
     manifest: &serde_json::Value,
+    manifest_dir: &Path,
 ) -> (Vec<PackageScriptRewrite>, Vec<String>) {
     let mut rewrites = Vec::new();
     let mut reviews = Vec::new();
@@ -4534,7 +4556,7 @@ fn collect_package_script_rewrites(
         let Some(command) = command_value.as_str() else {
             continue;
         };
-        match classify_package_script_command(script_name, command) {
+        match classify_package_script_command(script_name, command, manifest_dir) {
             Ok(Some(rewrite)) => rewrites.push(rewrite),
             Ok(None) => {}
             Err(reason) => reviews.push(format!("script `{script_name}`: {reason}")),
@@ -4547,6 +4569,7 @@ fn collect_package_script_rewrites(
 fn classify_package_script_command(
     script_name: &str,
     command: &str,
+    manifest_dir: &Path,
 ) -> Result<Option<PackageScriptRewrite>, String> {
     let tokens = tokenize_package_script_command(command).ok_or_else(|| {
         "unsupported shell syntax or token limit; no partial script rewrite applied".to_owned()
@@ -4562,6 +4585,13 @@ fn classify_package_script_command(
         if let Some(command_match) =
             classify_package_script_segment(&tokens[segment_start..segment_end])?
         {
+            if smoke_directory::explicit(&command_match.entry_path) {
+                // No shell prelude, cwd changes or wrapper may alter the directory
+                // whose manifest the migration planner is checking.
+                let (operand, _) = parse_migration_smoke_invocation(command)?;
+                smoke_directory::resolve(manifest_dir, &operand)
+                    .map_err(|error| format!("cannot migrate directory invocation: {error:#}"))?;
+            }
             first_match.get_or_insert_with(|| command_match.clone());
             if let Some(replacement) = command_match.replacement {
                 if replacements.len() == MAX_FINDINGS_PER_CATEGORY {
@@ -4802,7 +4832,7 @@ fn classify_package_script_segment(
     if runtime == PackageScriptRuntime::FrankenNode {
         if tokens
             .get(runtime_index.saturating_add(1))
-            .is_some_and(|token| is_package_script_entry_path(&token.unquoted))
+            .is_some_and(|token| is_package_script_entry_path(&token.unquoted, runtime))
         {
             return Err("legacy franken-node package invocation lacks the run subcommand; manual migration required".into());
         }
@@ -4812,7 +4842,7 @@ fn classify_package_script_segment(
         let Some(entry_token) = tokens.get(entry_index) else {
             return Ok(None);
         };
-        if entry_token.expands || !is_package_script_entry_path(&entry_token.unquoted) {
+        if entry_token.expands || !is_package_script_entry_path(&entry_token.unquoted, runtime) {
             return Ok(None);
         }
         if !tokens
@@ -4846,7 +4876,7 @@ fn classify_package_script_segment(
         return Err("runtime options and option-like entry paths require manual migration; no partial script rewrite applied".into());
     }
     if entry_token.expands
-        || !is_package_script_entry_path(entry_path)
+        || !is_package_script_entry_path(entry_path, runtime)
         || Path::new(entry_path).is_absolute()
         || entry_path.contains('\\')
         || entry_path.contains('\0')
@@ -5101,7 +5131,7 @@ fn apply_package_script_rewrites(
 /// npm/pnpm/npx/yarn exec wrappers, and `&&`/`||`/`;`/`|` segments. More
 /// complex shell forms such as subshells, heredocs, command substitution, and
 /// nested `npm run` indirection remain manual-review territory.
-fn is_package_script_entry_path(token: &str) -> bool {
+fn is_package_script_entry_path(token: &str, runtime: PackageScriptRuntime) -> bool {
     let token = unquote_script_token(token);
     if token.is_empty()
         || token.starts_with('-')
@@ -5112,7 +5142,15 @@ fn is_package_script_entry_path(token: &str) -> bool {
     {
         return false;
     }
-    is_graph_source_file(Path::new(token))
+    is_script_operand(token, runtime)
+}
+
+fn is_script_operand(operand: &str, runtime: PackageScriptRuntime) -> bool {
+    if smoke_directory::explicit(operand) {
+        runtime != PackageScriptRuntime::Bun
+    } else {
+        is_graph_source_file(Path::new(operand))
+    }
 }
 
 fn unquote_script_token(token: &str) -> &str {
@@ -5203,6 +5241,10 @@ fn resolve_script_entry_path(
     let entry = Path::new(entry_path);
     if entry.is_absolute() {
         return None;
+    }
+    if smoke_directory::explicit(entry_path) {
+        let path = smoke_directory::resolve(manifest_dir, entry_path).ok()?;
+        return path.starts_with(project_path.canonicalize().ok()?).then_some(path);
     }
     let candidate = manifest_dir.join(entry);
     resolve_existing_graph_file(project_path, &candidate)

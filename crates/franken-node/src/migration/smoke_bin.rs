@@ -2,7 +2,7 @@
 //! Keep the named command in the native invocation so admission binds the
 //! package manifest and the exact target bytes again in the staged project.
 
-use super::{MigrationRuntimeSmokeTarget, is_graph_source_file, relative_display};
+use super::{MigrationRuntimeSmokeTarget, SmokeInvocation, is_graph_source_file, relative_display};
 use crate::ops::engine_dispatcher::RunProjectPaths;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -78,7 +78,7 @@ pub(super) fn select(
     Ok(Some(MigrationRuntimeSmokeTarget {
         working_dir: directory.to_path_buf(),
         entry_path: entry.to_path_buf(),
-        package_bin: Some(name.to_owned()),
+        invocation: SmokeInvocation::PackageBin(name.to_owned()),
         guest_args: Vec::new(),
         display: format!(
             "{display}:{label} -> {}",
@@ -128,7 +128,7 @@ mod tests {
                 target.entry_path,
                 root.join("bin/tool").canonicalize().unwrap()
             );
-            assert_eq!(target.package_bin.as_deref(), Some(expected_name));
+            assert_eq!(target.invocation, SmokeInvocation::PackageBin(expected_name.into()));
             let cmd = native_migration_smoke_command(Path::new("franken-node"), &target).unwrap();
             let cli = crate::cli::Cli::try_parse_from(
                 std::iter::once(cmd.get_program()).chain(cmd.get_args()),
