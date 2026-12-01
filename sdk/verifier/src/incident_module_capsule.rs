@@ -7,7 +7,9 @@
 //! hash is bound to the signed capture. Capsule-only inspection does not
 //! recompute it. An explicit source-graph report witness additionally permits
 //! independent commitment recomputation and source-observation binding, without
-//! claiming parser/resolver semantic reconstruction or native execution.
+//! claiming parser/resolver semantic reconstruction or native execution. It checks
+//! that recorded package-map branch steps reach the stated target in the captured
+//! manifest, including condition membership and wildcard substitution.
 //! Metadata-only file
 //! observations bind recorded existence, without admitting file contents or
 //! supplying source bytes to execution.
@@ -316,6 +318,138 @@ struct GraphMapping {
     selection: GraphSelection,
 }
 
+/// Follow the recorded branch in the captured manifest. This binds the selected
+/// leaf and its substitution, without claiming to rerun resolver precedence or
+/// decide whether an earlier conditional/array branch would have succeeded.
+struct GraphManifest {
+    hash: String,
+    exports: Value,
+    imports: Value,
+    exports_main_only: bool,
+}
+
+impl GraphManifest {
+    fn from_source(source: &[u8]) -> Result<Self> {
+        let mut document = crate::incident_bundle::decode_evidence_json_with_limit(
+            source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source),
+            MAX_MANIFEST_BYTES,
+        )
+        .map_err(|_| invalid(FIELD, "invalid captured package manifest"))?;
+        let object = document
+            .as_object_mut()
+            .ok_or_else(|| invalid(FIELD, "invalid captured package manifest"))?;
+        let exports = object.remove("exports").unwrap_or(Value::Null);
+        let imports = object.remove("imports").unwrap_or(Value::Null);
+        let exports_main_only = exports
+            .as_object()
+            .is_none_or(|keys| keys.keys().all(|key| !key.starts_with('.')));
+        let mut hash = Sha256::new();
+        hash.update(b"franken-node/package-map-input/v1\0");
+        hash.update((source.len() as u64).to_le_bytes());
+        hash.update(source);
+        Ok(Self {
+            hash: format!("sha256:{}", hex::encode(hash.finalize())),
+            exports,
+            imports,
+            exports_main_only,
+        })
+    }
+
+    fn contains_selection(&self, mapping: &GraphMapping, conditions: &[String]) -> bool {
+        let selection = &mapping.selection;
+        let key = selection.matched_key.as_str();
+        let request = mapping.request.as_str();
+        let map = match mapping.kind {
+            GraphMapKind::Exports if request == "." || request.starts_with("./") => &self.exports,
+            GraphMapKind::Imports
+                if request.starts_with('#') && request != "#" && !request.starts_with("#/") =>
+            {
+                &self.imports
+            }
+            _ => return false,
+        };
+        let mut value = if matches!(mapping.kind, GraphMapKind::Exports) && self.exports_main_only {
+            if key != "." || request != "." {
+                return false;
+            }
+            map
+        } else {
+            let Some(value) = map.get(key) else {
+                return false;
+            };
+            value
+        };
+        let substitution = if let Some((prefix, suffix)) = key.split_once('*') {
+            let Some(matched) = request
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
+            else {
+                return false;
+            };
+            if suffix.contains('*') || matched.is_empty() {
+                return false;
+            }
+            Some(matched)
+        } else {
+            if key != request || key.ends_with('/') {
+                return false;
+            }
+            None
+        };
+        for step in &selection.branch {
+            let child = match step {
+                GraphBranchStep::Condition(name)
+                    if name == "default" || conditions.contains(name) =>
+                {
+                    value.get(name)
+                }
+                GraphBranchStep::ArrayIndex(index) => value.get(*index),
+                GraphBranchStep::Condition(_) => None,
+            };
+            let Some(child) = child else {
+                return false;
+            };
+            value = child;
+        }
+        let Some(target) = value.as_str() else {
+            return false;
+        };
+        match selection.target_kind {
+            GraphTargetKind::PackageRelative if !target.starts_with("./") => return false,
+            GraphTargetKind::ExternalPackage
+                if target.starts_with("./") || !matches!(mapping.kind, GraphMapKind::Imports) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        if target.len() > 16_384 {
+            return false;
+        }
+        match substitution {
+            Some(matched) => {
+                let growth = target.matches('*').count().saturating_mul(matched.len());
+                target.len().saturating_add(growth) <= 16_384
+                    && target.replace('*', matched) == selection.target
+            }
+            None => target == selection.target,
+        }
+    }
+}
+
+fn graph_conditions<'a>(options: &'a Options, mode: &'static str) -> Vec<&'a str> {
+    let mut active = options.conditions.as_ref().map_or_else(
+        || vec!["node", mode],
+        |values| values.iter().map(String::as_str).collect(),
+    );
+    if !options.additional_conditions.is_empty() {
+        active.extend(options.additional_conditions.iter().map(String::as_str));
+        active.sort_unstable();
+        active.dedup();
+    }
+    active
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -552,8 +686,33 @@ pub(crate) fn inspect_graph_report(
             "source graph resolved entry differs from the capsule",
         ));
     }
-    let mut manifest_hashes = BTreeMap::new();
+    let import_conditions = graph_conditions(&report.options, "import");
+    let require_conditions = graph_conditions(&report.options, "require");
+    let mut manifest_paths = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
     for edge in &report.edges {
+        let conditions: &[&str] = if matches!(edge.state, GraphEdgeState::TypeOnly) {
+            &[]
+        } else if matches!(
+            edge.kind,
+            GraphLoadKind::Require | GraphLoadKind::RequireResolve
+        ) {
+            &require_conditions
+        } else {
+            &import_conditions
+        };
+        if !edge
+            .conditions
+            .iter()
+            .map(String::as_str)
+            .eq(conditions.iter().copied())
+            || (matches!(edge.state, GraphEdgeState::TypeOnly) && !edge.mappings.is_empty())
+        {
+            return Err(invalid(
+                FIELD,
+                "source graph edge conditions differ from captured options",
+            ));
+        }
         // This marker distinguishes the exact normalized absolute spelling
         // consumed by a captured CommonJS loader from raw __dirname text.
         // Check the wire contract without claiming to reevaluate path calls or
@@ -604,18 +763,22 @@ pub(crate) fn inspect_graph_report(
             }
             // Package-map reports retain logical lookup routes. A workspace
             // symlink can make that route differ from the physical observation.
-            let expected = match manifest_hashes.entry(mapping.manifest.as_str()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            let physical = match manifest_paths.entry(mapping.manifest.as_str()) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let (_, source) = frame.file_at(&mapping.manifest)?;
-                    let mut hash = Sha256::new();
-                    hash.update(b"franken-node/package-map-input/v1\0");
-                    hash.update((source.len() as u64).to_le_bytes());
-                    hash.update(source);
-                    entry.insert(format!("sha256:{}", hex::encode(hash.finalize())))
+                    let (path, source) = frame.file_at(&mapping.manifest)?;
+                    if let std::collections::btree_map::Entry::Vacant(manifest) =
+                        manifests.entry(path)
+                    {
+                        manifest.insert(GraphManifest::from_source(source)?);
+                    }
+                    *entry.insert(path)
                 }
             };
-            if mapping.input_hash.as_str() != expected.as_str() {
+            let manifest = &manifests[physical];
+            if mapping.input_hash != manifest.hash
+                || !manifest.contains_selection(mapping, &edge.conditions)
+            {
                 return Err(invalid(
                     FIELD,
                     "source graph mapping differs from captured manifest bytes",
@@ -1398,6 +1561,55 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn package_branches_bind_conditions_arrays_and_wildcard_substitution() {
+        let source = br##"{"exports":{"./features/*.js":[null,{"import":{"default":"./esm/*/*.mjs"}}]},"imports":{"#alias/*":"dep/*"}}"##;
+        let manifest =
+            GraphManifest::from_source(&[b"\xef\xbb\xbf".as_slice(), source].concat()).unwrap();
+        let mut mapping = json!({
+            "manifest": "package.json", "input_hash": manifest.hash, "kind": "exports",
+            "request": "./features/nested/name.js",
+            "selection": {
+                "matched_key": "./features/*.js", "target_kind": "package_relative",
+                "target": "./esm/nested/name/nested/name.mjs",
+                "branch": [
+                    {"kind": "array_index", "value": 1},
+                    {"kind": "condition", "value": "import"},
+                    {"kind": "condition", "value": "default"}
+                ]
+            }
+        });
+        let matches = |m: &Value, conditions: &[&str]| {
+            manifest.contains_selection(
+                &serde_json::from_value(m.clone()).unwrap(),
+                &conditions
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(matches(&mapping, &["node", "import"]));
+        assert!(!matches(&mapping, &["node", "require"]));
+        for (path, value) in [
+            ("/request", json!("./features/.js")),
+            ("/selection/branch/0/value", json!(0)),
+            ("/selection/branch/1/value", json!("node")),
+            ("/selection/target", json!("./esm/nested/name/*.mjs")),
+            ("/selection/target_kind", json!("external_package")),
+        ] {
+            let mut altered = mapping.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(!matches(&altered, &["node", "import"]), "{path}");
+        }
+        mapping["kind"] = json!("imports");
+        mapping["request"] = json!("#alias/core");
+        mapping["selection"] = json!({
+            "matched_key": "#alias/*", "branch": [],
+            "target": "dep/core", "target_kind": "external_package",
+        });
+        assert!(matches(&mapping, &[]));
+    }
+
+    #[test]
     fn graph_commitment_binds_complete_observations_even_when_report_hash_is_resealed() {
         let original: Value = serde_json::from_slice(&producer_graph_report()).unwrap();
         for (pointer, replacement) in [
@@ -1421,6 +1633,21 @@ pub(super) mod tests {
             (
                 "/edges/0/mappings/0/manifest",
                 json!("unrecorded/package.json"),
+            ),
+            ("/edges/0/conditions", json!(["node", "require"])),
+            ("/edges/0/mappings/0/request", json!("./other")),
+            ("/edges/0/mappings/0/kind", json!("imports")),
+            (
+                "/edges/0/mappings/0/selection/target",
+                json!("./different.mjs"),
+            ),
+            (
+                "/edges/0/mappings/0/selection/matched_key",
+                json!("./absent"),
+            ),
+            (
+                "/edges/0/mappings/0/selection/branch",
+                json!([{"kind":"array_index","value":0}]),
             ),
             ("/fully_resolved", json!(false)),
         ] {
