@@ -1,5 +1,6 @@
 """Read-only Yarn lock inventory used by the existing migration scanner.
 
+Modern format 8 is dispatched to yarn_berry_inventory.
 Classic format: https://classic.yarnpkg.com/en/docs/yarn-lock
 Logical descriptors are NOT installed paths. This never installs dependencies,
 executes PnP loaders/hooks, fetches archives, verifies semver/integrity, or admits
@@ -292,9 +293,18 @@ def inventory_classic(records, native: set[str], manifests: dict[str, dict]) -> 
 
 def scan_yarn_dependencies(project: Path, native: set[str], *, additional_manifests=None):
     project = Path(project)
-    if any(os.path.lexists(project / name) for name in (".yarnrc", ".yarnrc.yml")):
+    if os.path.lexists(project / ".yarnrc"):
         raise core.InventoryError("Yarn configuration requires explicit review; no hook was executed")
     raw = _raw(project / "yarn.lock", core.MAX_LOCK_BYTES)
     if raw is None:
         raise core.InventoryError("selected Yarn lockfile disappeared")
-    return inventory_classic(_classic(raw), native, _manifests(project, additional_manifests))
+    config = _raw(project / ".yarnrc.yml", core.MAX_MANIFEST_BYTES)
+    if CLASSIC_HEADER in _text(raw).splitlines():
+        if config is not None:
+            raise core.InventoryError("Yarn configuration requires explicit review")
+        return inventory_classic(_classic(raw), native, _manifests(project, additional_manifests))
+    if __package__:
+        from .yarn_berry_inventory import inventory
+    else:
+        from yarn_berry_inventory import inventory
+    return inventory(raw, native, _manifests(project, additional_manifests), config)
