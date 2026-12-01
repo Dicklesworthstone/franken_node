@@ -29,8 +29,8 @@ pub use archive::{
     NATIVE_SESSION_COLD_ARCHIVE_SCHEMA, NATIVE_SESSION_COLD_ARCHIVE_V2_SCHEMA,
     NativeSessionColdArchiveError, VerifiedArchivedAdmission, VerifiedNativeSessionArchiveProof,
     VerifiedNativeSessionColdArchive, create_native_session_archive_proof,
-    verify_native_session_archive_proof, verify_native_session_cold_archive,
-    verify_native_session_cold_archive_with_expected_admission,
+    create_native_session_archive_proof_with_pins, verify_native_session_archive_proof,
+    verify_native_session_cold_archive, verify_native_session_cold_archive_with_expected_admission,
     verify_native_session_cold_archive_with_expected_root,
 };
 

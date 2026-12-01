@@ -781,6 +781,23 @@ franken-verifier verify --format native-session-archive-proof \
   < session.json
 ```
 
+An operator with a saved archive and the standalone verifier can export a proof
+offline. Supply the public key and admission identity from trusted records. Add
+the archive root to select a particular archived population.
+
+```sh
+franken-verifier extract-archive-proof \
+  --trusted-key-hex "$ENROLLED_PRODUCT_ROOT_HEX" \
+  --expected-session-nonce "$RECORDED_SESSION_NONCE" \
+  --expected-admission-sha256 "$RECORDED_ADMISSION_SHA256" \
+  --expected-archive-root-sha256 "$RECORDED_ARCHIVE_MERKLE_ROOT" \
+  < backup.json > session.json
+```
+
+The command authenticates the complete archive before writing the proof to
+stdout. A rejected input exits nonzero and writes its diagnostic to stderr.
+The proof can be passed directly to the verification command above.
+
 The standalone Rust API is
 `native_session::verify_native_session_archive_proof(bytes, &trusted_root,
 expected_admission, expected_root)`. Callers with a complete archive can create

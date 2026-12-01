@@ -29,9 +29,9 @@ use frankenengine_verifier_sdk::incident_bundle::{
 use frankenengine_verifier_sdk::native_session::{
     MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES, MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES,
     MAX_NATIVE_SESSION_FORENSICS_V3_BYTES, NativeSessionExpectedIdentity,
-    NativeSessionForensicError, inspect_native_session_forensics,
-    verify_native_session_archive_proof, verify_native_session_cold_archive,
-    verify_native_session_cold_archive_with_expected_admission,
+    NativeSessionForensicError, create_native_session_archive_proof_with_pins,
+    inspect_native_session_forensics, verify_native_session_archive_proof,
+    verify_native_session_cold_archive, verify_native_session_cold_archive_with_expected_admission,
     verify_native_session_cold_archive_with_expected_root,
 };
 use frankenengine_verifier_sdk::publisher_source::{
@@ -67,6 +67,7 @@ const COUNTERFACTUAL_PROMOTION_INPUT_SCHEMA: &str =
 const LTV_INPUT_SCHEMA: &str = "franken-verifier/ltv-evidence-input/v1";
 const LTV_WITNESS_ANCHOR_DOMAIN: &[u8] = b"franken-verifier/ltv-witness-anchor/v1:";
 const MAX_LTV_WITNESS_ANCHOR_BYTES: usize = 64 * 1024;
+const EXTRACT_USAGE: &str = "franken-verifier extract-archive-proof --trusted-key-hex HEX --expected-session-nonce UUID --expected-admission-sha256 HEX [--expected-archive-root-sha256 HEX] < archive.json > proof.json";
 const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|native-session-archive-proof|native-session-drain-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--expected-drain-archive-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
 
 #[derive(Debug)]
@@ -314,16 +315,22 @@ fn trusted_evaluation_time(text: &str) -> Result<DateTime<Utc>, Failure> {
 }
 
 fn arguments(args: &[String]) -> Result<Request, Failure> {
+    let extracting = args
+        .first()
+        .is_some_and(|arg| arg == "extract-archive-proof");
     let usage = || Failure {
         code: "USAGE",
-        message: USAGE,
+        message: if extracting { EXTRACT_USAGE } else { USAGE },
         exit: 2,
     };
-    if args.first().map(String::as_str) != Some("verify") {
+    if !extracting && args.first().map(String::as_str) != Some("verify") {
         return Err(usage());
     }
     let (mut format, mut anchor, mut run_anchor, mut runtime_anchor, mut signature) =
         (None, None, None, None, None);
+    if extracting {
+        format = Some("native-session-cold-archive".to_owned());
+    }
     let (mut revocation_anchor, mut provenance_anchor, mut evaluation_time, mut max_age) =
         (None, None, None, None);
     let (mut expected_manifest, mut expected_source_artifact, mut expected_graph) =
@@ -1643,9 +1650,8 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
     }
 }
 
-fn run(args: &[String], input: &mut impl Read) -> Result<Value, Failure> {
-    let request = arguments(args)?;
-    let input_limit = match request.format.as_str() {
+fn read_evidence(format: &str, input: &mut impl Read) -> Result<Vec<u8>, Failure> {
+    let input_limit = match format {
         "fleet-quiescence-observations" | "fleet-epoch-commit" => {
             MAX_FLEET_QUIESCENCE_RESPONSE_BYTES
         }
@@ -1669,25 +1675,57 @@ fn run(args: &[String], input: &mut impl Read) -> Result<Value, Failure> {
     if bytes.len() > input_limit {
         return Err(failure(
             "INPUT_TOO_LARGE",
-            if request.format == "native-session-forensics" {
+            if format == "native-session-forensics" {
                 "native-session forensic evidence exceeds the 96 MiB input limit"
-            } else if request.format == "native-session-drain-archive" {
+            } else if format == "native-session-drain-archive" {
                 "historical drain archive exceeds the 16 MiB input limit"
             } else if matches!(
-                request.format.as_str(),
+                format,
                 "fleet-quiescence-observations" | "fleet-epoch-commit"
             ) {
                 "fleet supervisor evidence exceeds the 8 MiB input limit"
-            } else if matches!(
-                request.format.as_str(),
-                "publisher-source" | "publisher-source-trust"
-            ) {
+            } else if matches!(format, "publisher-source" | "publisher-source-trust") {
                 "publisher source evidence exceeds its bounded input limit"
             } else {
                 "evidence exceeds the 64 MiB input limit"
             },
         ));
     }
+    Ok(bytes)
+}
+
+fn extract_archive_proof(args: &[String], input: &mut impl Read) -> Result<Vec<u8>, Failure> {
+    let request = arguments(args)?;
+    let expected = request.expected_native_identity.ok_or_else(|| {
+        failure(
+            "EXPECTED_NATIVE_IDENTITY_INVALID",
+            "archive extraction requires the session nonce and admission SHA-256",
+        )
+    })?;
+    let anchor = request.anchor.ok_or_else(|| {
+        failure(
+            "ANCHOR_INVALID",
+            "archive extraction requires an enrolled public key",
+        )
+    })?;
+    let bytes = read_evidence(&request.format, input)?;
+    create_native_session_archive_proof_with_pins(
+        &bytes,
+        &anchor,
+        &expected,
+        request.expected_archive_root.as_deref(),
+    )
+    .map_err(|error| {
+        failure(
+            error.code(),
+            "native session archive proof extraction failed",
+        )
+    })
+}
+
+fn run(args: &[String], input: &mut impl Read) -> Result<Value, Failure> {
+    let request = arguments(args)?;
+    let bytes = read_evidence(&request.format, input)?;
     let mut result = verify(&request, &bytes)?;
     result["schema_version"] = json!(PROTOCOL);
     result["format"] = json!(request.format);
@@ -1699,8 +1737,31 @@ fn run(args: &[String], input: &mut impl Read) -> Result<Value, Failure> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] {
-        println!("{USAGE}");
+        println!("{USAGE}\n{EXTRACT_USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "extract-archive-proof")
+    {
+        // Stdout is the artifact stream. Authenticate before disclosing bytes.
+        return match extract_archive_proof(&args, &mut io::stdin().lock()) {
+            Ok(proof) => {
+                let mut output = io::stdout().lock();
+                match output.write_all(&proof).and_then(|()| output.flush()) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => ExitCode::from(2),
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    json!({"schema_version": PROTOCOL, "verdict": "rejected",
+                        "error": {"code": error.code, "message": error.message}})
+                );
+                ExitCode::from(error.exit)
+            }
+        };
     }
     let (response, code) = match run(&args, &mut io::stdin().lock()) {
         Ok(response) => (response, 0),

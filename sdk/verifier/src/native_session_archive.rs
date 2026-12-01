@@ -664,11 +664,22 @@ pub fn create_native_session_archive_proof(
     trusted_root: &VerifyingKey,
     expected: &NativeSessionExpectedIdentity,
 ) -> Result<Vec<u8>, NativeSessionColdArchiveError> {
+    create_native_session_archive_proof_with_pins(input, trusted_root, expected, None)
+}
+
+/// Select one admission and optionally require an independently recorded archive
+/// Merkle root before constructing the disclosure.
+pub fn create_native_session_archive_proof_with_pins(
+    input: &[u8],
+    trusted_root: &VerifyingKey,
+    expected: &NativeSessionExpectedIdentity,
+    expected_merkle_root_sha256: Option<&str>,
+) -> Result<Vec<u8>, NativeSessionColdArchiveError> {
     verify_native_session_cold_archive_with_expected_admission(
         input,
         trusted_root,
         expected,
-        None,
+        expected_merkle_root_sha256,
     )?;
     let mut value =
         decode_evidence_json(input).map_err(|_| NativeSessionColdArchiveError::JsonInvalid)?;
