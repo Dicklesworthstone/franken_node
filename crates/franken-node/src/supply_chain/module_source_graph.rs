@@ -1907,10 +1907,94 @@ struct ConstModuleTable {
 struct FiniteRequestFunction<'tree, 'source> {
     declaration_name: usize,
     body: Node<'tree>,
+    available_after: usize,
     parameters: Vec<(&'source str, usize)>,
     calls: Vec<Node<'tree>>,
     strict_body: bool,
     valid: bool,
+}
+
+impl<'tree, 'source> FiniteRequestFunction<'tree, 'source> {
+    fn collect(
+        name: Node<'tree>,
+        function: Node<'tree>,
+        source: &'source str,
+        budget: &mut Budget,
+        parameter_count: &mut usize,
+        functions: &mut BTreeMap<&'source str, Self>,
+    ) -> Result<()> {
+        let spelling = name.utf8_text(source.as_bytes()).unwrap_or("");
+        if name.kind() != "identifier" || spelling.contains('\\') {
+            return Ok(());
+        }
+        let Some(body) = function.child_by_field_name("body") else {
+            return Ok(());
+        };
+        let single = function.child_by_field_name("parameter");
+        let list = function
+            .child_by_field_name("parameters")
+            .unwrap_or(function);
+        let mut parsed = Vec::new();
+        let mut cursor = list.walk();
+        for parameter in list.named_children(&mut cursor) {
+            if parameter.kind() == "comment" || single.is_some_and(|one| one.id() != parameter.id())
+            {
+                continue;
+            }
+            budget.ast_nodes += 1;
+            *parameter_count += 1;
+            if budget.ast_nodes > MAX_AST_NODES || *parameter_count > MAX_SITES {
+                return Err(limit());
+            }
+            // TS wraps each parameter, even when its annotation is absent.
+            // Accept exactly an identifier with an optional erased type.
+            // Defaults, this parameters, decorators and binding patterns
+            // cannot be treated as positional runtime arguments here.
+            let identifier = if parameter.kind() == "required_parameter" {
+                if !(parameter.child_count() == 1
+                    || (parameter.child_count() == 2
+                        && parameter
+                            .child(1)
+                            .is_some_and(|n| n.kind() == "type_annotation")))
+                {
+                    return Ok(());
+                }
+                let Some(identifier) = parameter.child(0) else {
+                    return Ok(());
+                };
+                identifier
+            } else {
+                parameter
+            };
+            if identifier.kind() != "identifier" {
+                return Ok(());
+            }
+            parsed.push((
+                identifier.utf8_text(source.as_bytes()).unwrap_or(""),
+                identifier.id(),
+            ));
+        }
+        if !parsed.is_empty() {
+            if functions.len() >= MAX_SITES {
+                return Err(limit());
+            }
+            functions.entry(spelling).or_insert(Self {
+                declaration_name: name.id(),
+                body,
+                available_after: if function.kind() == "arrow_function" {
+                    function.end_byte()
+                } else {
+                    0
+                },
+                parameters: parsed,
+                calls: Vec::new(),
+                strict_body: body.kind() == "statement_block"
+                    && strict_directive(body, source, budget)?,
+                valid: true,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl<'source> ConstStringBindings<'source> {
@@ -1930,58 +2014,42 @@ impl<'source> ConstStringBindings<'source> {
             if budget.ast_nodes > MAX_AST_NODES {
                 return Err(limit());
             }
-            // Exported, nested and expression-valued functions need a separate
-            // escape/call-site contract. A top-level declaration is private in
-            // both the CommonJS wrapper and an ES module.
-            if statement.kind() != "function_declaration" {
-                continue;
-            }
-            let (Some(name), Some(parameters), Some(body)) = (
-                statement.child_by_field_name("name"),
-                statement.child_by_field_name("parameters"),
-                statement.child_by_field_name("body"),
-            ) else {
-                continue;
-            };
-            let spelling = name.utf8_text(source.as_bytes()).unwrap_or("");
-            if name.kind() != "identifier" || spelling.contains('\\') {
-                continue;
-            }
-            let mut parsed = Vec::new();
-            let mut valid = true;
-            let mut cursor = parameters.walk();
-            for parameter in parameters.named_children(&mut cursor) {
-                if parameter.kind() == "comment" {
-                    continue;
+            // Only a directly owned declaration can establish a private router.
+            // An exported variable, mutable binding or callback argument has
+            // callers whose arguments this module cannot enumerate.
+            if statement.kind() == "function_declaration" {
+                if let Some(name) = statement.child_by_field_name("name") {
+                    FiniteRequestFunction::collect(
+                        name,
+                        statement,
+                        source,
+                        budget,
+                        &mut parameter_count,
+                        &mut functions,
+                    )?;
                 }
-                budget.ast_nodes += 1;
-                parameter_count += 1;
-                if budget.ast_nodes > MAX_AST_NODES || parameter_count > MAX_SITES {
-                    return Err(limit());
+            } else if statement.kind() == "lexical_declaration" && keyword(statement, "const") {
+                let mut cursor = statement.walk();
+                for declaration in statement.named_children(&mut cursor) {
+                    budget.ast_nodes += 1;
+                    if budget.ast_nodes > MAX_AST_NODES {
+                        return Err(limit());
+                    }
+                    if declaration.kind() == "variable_declarator"
+                        && let Some(name) = declaration.child_by_field_name("name")
+                        && let Some(arrow) = declaration.child_by_field_name("value")
+                        && arrow.kind() == "arrow_function"
+                    {
+                        FiniteRequestFunction::collect(
+                            name,
+                            arrow,
+                            source,
+                            budget,
+                            &mut parameter_count,
+                            &mut functions,
+                        )?;
+                    }
                 }
-                // Defaults, rest/destructuring and typed parameter wrappers
-                // remain opaque rather than guessing their runtime values.
-                if parameter.kind() != "identifier" {
-                    valid = false;
-                    break;
-                }
-                parsed.push((
-                    parameter.utf8_text(source.as_bytes()).unwrap_or(""),
-                    parameter.id(),
-                ));
-            }
-            if valid && !parsed.is_empty() {
-                if functions.len() >= MAX_SITES {
-                    return Err(limit());
-                }
-                functions.entry(spelling).or_insert(FiniteRequestFunction {
-                    declaration_name: name.id(),
-                    body,
-                    parameters: parsed,
-                    calls: Vec::new(),
-                    strict_body: strict_directive(body, source, budget)?,
-                    valid: true,
-                });
             }
         }
         let mut call_count = 0_usize;
@@ -2052,6 +2120,7 @@ impl<'source> ConstStringBindings<'source> {
                     && node.id() != function.declaration_name
                 {
                     if let Some(call) = private_function_call(node)
+                        && node.start_byte() >= function.available_after
                         && !(function.body.start_byte() <= node.start_byte()
                             && node.end_byte() <= function.body.end_byte())
                     {
@@ -7077,6 +7146,70 @@ if (false) { import.meta.resolve('./unused.node'); }
     }
 
     #[test]
+    fn private_arrow_and_typed_routers_capture_only_observed_call_arguments() {
+        for (source, language) in [
+            (
+                "'use strict'; const load = name => require(name); load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "export {}; const load = async (unused, name) => import(name); load(1,'./one.cjs'); load(2,'./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "const load = (name) => {'use strict';return require.resolve(name)}; load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "'use strict'; const load = (name: string): Promise<unknown> => import(name); load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::TypeScript,
+            ),
+            (
+                "'use strict'; function load(n: number,name: string) {return require(name)} load(1,'./one.cjs'); load(2,'./two.cjs');",
+                SourceLanguage::TypeScript,
+            ),
+        ] {
+            assert_eq!(
+                scan_source_requests(source, language),
+                vec![Some("./one.cjs".into()), Some("./two.cjs".into())],
+                "{source}"
+            );
+        }
+        for source in [
+            "load('./early.cjs'); const load = name => require(name);",
+            "let load = name => require(name); load('./one.cjs');",
+            "const load = name => require(name); exports.load = load; load('./one.cjs');",
+            "const load = name => require(name); load('./one.cjs'); load(unknown);",
+            "const load = (name='./default.cjs') => require(name); load();",
+            "const load = name => require(name); function later(name){} load('./one.cjs');",
+            "export const load = name => require(name); load('./one.cjs');",
+        ] {
+            assert_eq!(
+                scan_source_requests(
+                    &format!("'use strict'; {source}"),
+                    SourceLanguage::JavaScript
+                ),
+                vec![None],
+                "{source}"
+            );
+        }
+        for source in [
+            "function load(this: unknown, name: string){return require(name)} load('./one.cjs');",
+            "const load = (name: string = './default.cjs') => require(name); load('./one.cjs');",
+            "const load = (name?: string) => require(name); load('./one.cjs');",
+        ] {
+            assert_eq!(
+                scan_source_requests(
+                    &format!("'use strict'; {source}"),
+                    SourceLanguage::TypeScript
+                ),
+                vec![None],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn private_dependency_router_proof_refuses_escape_mutation_and_unknown_calls() {
         for source in [
             "function load(name){return require(name);} module.exports=load; load('./one.cjs');",
@@ -7366,7 +7499,7 @@ console.log(load('./allowed.cjs'));
         );
         let package_source = r#"
 'use strict';
-function load(name) { return require(name); }
+const load = name => require(name);
 function locate(asset) { return require.resolve(asset); }
 load('./one.cjs'); load('./two.cjs');
 try { load('optional-router-addon'); } catch(error) {}

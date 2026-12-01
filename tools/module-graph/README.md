@@ -581,10 +581,12 @@ Capture records both routes at the loader site, in the helper's original module
 context. The same primitive-string proof applies to `import()`, `require.resolve`
 and `import.meta.resolve`, and to local const aliases derived from a proved
 parameter. Each syntactic use of the helper binding must be a direct call with
-a finite value for the relevant simple parameter. The function is a private
-top-level declaration; its name and parameter must be unique and unmodified.
-Calls can precede a hoisted declaration, while argument constants must already
-be initialized and remain in scope at each call.
+a finite value for the relevant simple parameter. The helper can be a private top-level function declaration or a top-level
+`const` arrow such as `const loadAdapter = name => require(name)`. Its name
+and parameter must be unique and unmodified. Simple TypeScript parameters
+can carry erased type annotations. Calls can precede a hoisted function
+declaration. Arrow calls must follow their initializer, and argument constants
+must already be initialized and in scope at each call.
 
 The helper must have strict semantics, established by an exact `use strict`
 directive in its own or the module's directive prologue, observed JavaScript
@@ -595,8 +597,8 @@ from recovering the helper through legacy caller reflection and prevents
 `arguments` writes from replacing its parameter values. An ESM file whose module
 format is not established by its syntax can conservatively use a directive.
 
-Exported or escaping helpers, recursion, default/rest/destructured or typed
-parameter wrappers, spread arguments, unknown calls and unobserved callers do
+Exported or escaping helpers, recursion, default/rest/destructured or optional
+parameters, spread arguments, unknown calls and unobserved callers do
 not establish this proof. A single unknown argument invalidates the whole
 parameter union. Dynamic code retains its existing admission diagnostics.
 The union, argument inventory and local alias work share the existing syntax,
