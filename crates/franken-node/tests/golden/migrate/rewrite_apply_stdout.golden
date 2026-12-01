@@ -1,8 +1,8 @@
 franken-node migrate rewrite
 target: [PATH]
 mode: apply
-summary: manifests=1 rewrites_planned=2 rewrites_applied=2 manual_review_items=0
+summary: manifests=1 rewrites_planned=2 rewrites_applied=2 manual_review_items=1
 entries (3):
 - [mig-rewrite-001:RewriteCommonJsRequire] normalized 1 CommonJS builtin specifier(s) without changing module format or load order (path: index.js) (applied=true)
 - [mig-rewrite-002:PinNodeEngine] set engines.node to >=20 <23 to reduce migration runtime drift (path: package.json) (applied=true)
-- [mig-rewrite-003:RewritePackageScript] rewrote package script `test` from `node` runtime to `franken-node`: `node test.js` -> `franken-node run --console-only test.js` (path: package.json) (applied=true)
+- [mig-rewrite-003:ManualModuleReview] script `test` using `node` entry `test.js` requires manual module graph review: entry `test.js` is missing or is not a contained runnable source (path: package.json) (applied=false)

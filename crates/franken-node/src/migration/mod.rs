@@ -668,8 +668,7 @@ impl PackageScriptRuntime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PackageScriptRewrite {
     script_name: String,
-    runtime: PackageScriptRuntime,
-    entry_path: String,
+    entrypoints: Vec<(PackageScriptRuntime, String)>,
     original_command: String,
     rewritten_command: Option<String>,
 }
@@ -1044,7 +1043,7 @@ fn run_rewrite_with_inventory(
                 );
             }
 
-            let (script_rewrites, script_reviews) = collect_package_script_rewrites(
+            let (mut script_rewrites, script_reviews) = collect_package_script_rewrites(
                 &manifest, path.parent().unwrap_or(project_path),
             );
             for detail in script_reviews {
@@ -1061,21 +1060,23 @@ fn run_rewrite_with_inventory(
                     MAX_TOTAL_FINDINGS,
                 );
             }
+            // Validate every entry before exposing a replacement for this script.
+            // Independent scripts in the same manifest can still be migrated.
+            script_rewrites.retain(|script_rewrite| {
+                let graph_entry =
+                    build_module_graph_entry(project_path, &path, &relative_path, script_rewrite);
+                let eligible = graph_entry.action == MigrationRewriteAction::ModuleGraphDiscovery;
+                if !eligible {
+                    manual_review_items = manual_review_items.saturating_add(1);
+                }
+                push_bounded(&mut entries, graph_entry, MAX_TOTAL_FINDINGS);
+                eligible
+            });
+
             let engine_pin_changed = ensure_node_engine_pin(&mut manifest);
             let package_script_rewrite_count =
                 apply_package_script_rewrites(&mut manifest, &script_rewrites);
             let manifest_changed = engine_pin_changed || package_script_rewrite_count > 0;
-
-            for script_rewrite in &script_rewrites {
-                if let Some(graph_entry) =
-                    build_module_graph_entry(project_path, &path, &relative_path, script_rewrite)
-                {
-                    if graph_entry.action == MigrationRewriteAction::ManualModuleReview {
-                        manual_review_items = manual_review_items.saturating_add(1);
-                    }
-                    push_bounded(&mut entries, graph_entry, MAX_TOTAL_FINDINGS);
-                }
-            }
 
             if manifest_changed {
                 rewrites_planned = rewrites_planned.saturating_add(1);
@@ -1121,9 +1122,8 @@ fn run_rewrite_with_inventory(
                                 path: Some(relative_path.clone()),
                                 action: MigrationRewriteAction::RewritePackageScript,
                                 detail: format!(
-                                    "rewrote package script `{}` from `{}` runtime to `franken-node`: `{}` -> `{}`",
+                                    "rewrote package script `{}`: `{}` -> `{}`",
                                     script_rewrite.script_name,
-                                    script_rewrite.runtime.as_str(),
                                     script_rewrite.original_command,
                                     rewritten_command
                                 ),
@@ -2800,7 +2800,7 @@ mod native_migration_smoke_command_tests {
         .unwrap();
         std::fs::write(root.path().join("package.json"), r#"{"main":"index.ts"}"#).unwrap();
         assert!(select_migration_runtime_smoke_target(root.path()).is_err());
-        assert!(collect_module_graph_files(root.path(), &root.path().join("index.ts")).is_err());
+        assert!(collect_module_graph_files(root.path(), vec![root.path().join("index.ts")]).is_err());
     }
 }
 
@@ -4601,7 +4601,8 @@ fn classify_package_script_command(
     let tokens = tokenize_package_script_command(command).ok_or_else(|| {
         "unsupported shell syntax or token limit; no partial script rewrite applied".to_owned()
     })?;
-    let mut first_match = None;
+    let mut entrypoints = Vec::new();
+    let mut changed_directory = false;
     let mut replacements = Vec::new();
     let mut segment_start = 0_usize;
     while segment_start < tokens.len() {
@@ -4609,11 +4610,17 @@ fn classify_package_script_command(
             .iter()
             .position(|token| token.kind != PackageScriptShellTokenKind::Word)
             .map_or(tokens.len(), |offset| segment_start.saturating_add(offset));
+        let segment = &tokens[segment_start..segment_end];
         if let Some(command_match) = classify_package_script_segment(
-            &tokens[segment_start..segment_end],
+            segment,
             segment_end == tokens.len(),
         )?
         {
+            if changed_directory {
+                return Err(
+                    "runtime after a shell directory change requires manual migration".into(),
+                );
+            }
             if smoke_directory::explicit(&command_match.entry_path) {
                 // No shell prelude, cwd changes or wrapper may alter the directory
                 // whose manifest the migration planner is checking.
@@ -4621,7 +4628,15 @@ fn classify_package_script_command(
                 smoke_directory::resolve(manifest_dir, &operand)
                     .map_err(|error| format!("cannot migrate directory invocation: {error:#}"))?;
             }
-            first_match.get_or_insert_with(|| command_match.clone());
+            let entry = (command_match.runtime, command_match.entry_path);
+            if !entrypoints.contains(&entry) {
+                if entrypoints.len() == MAX_FINDINGS_PER_CATEGORY {
+                    return Err(
+                        "runtime entrypoint limit exceeded; manual migration required".into(),
+                    );
+                }
+                entrypoints.push(entry);
+            }
             if let Some(replacement) = command_match.replacement {
                 if replacements.len() == MAX_FINDINGS_PER_CATEGORY {
                     return Err(
@@ -4631,11 +4646,19 @@ fn classify_package_script_command(
                 replacements.push(replacement);
             }
         }
+        if segment
+            .get(skip_shell_env_assignments(segment, 0))
+            .is_some_and(|token| {
+                matches!(token.unquoted.as_str(), "cd" | "pushd" | "popd" | "." | "source")
+            })
+        {
+            changed_directory = true;
+        }
         segment_start = segment_end.saturating_add(1);
     }
-    let Some(first_match) = first_match else {
+    if entrypoints.is_empty() {
         return Ok(None);
-    };
+    }
     if !replacements.is_empty() {
         // Earlier standalone assignments and exports can affect a later
         // runtime command. Inspect them only after finding a real rewrite;
@@ -4660,8 +4683,7 @@ fn classify_package_script_command(
         .then(|| apply_package_script_runtime_replacements(command, &replacements));
     Ok(Some(PackageScriptRewrite {
         script_name: script_name.to_string(),
-        runtime: first_match.runtime,
-        entry_path: first_match.entry_path,
+        entrypoints,
         original_command: command.to_string(),
         rewritten_command,
     }))
@@ -5204,28 +5226,42 @@ fn build_module_graph_entry(
     manifest_path: &Path,
     manifest_relative_path: &str,
     script_rewrite: &PackageScriptRewrite,
-) -> Option<MigrationRewriteEntry> {
+) -> MigrationRewriteEntry {
     let manifest_dir = manifest_path.parent().unwrap_or(project_path);
-    let entry_path =
-        resolve_script_entry_path(project_path, manifest_dir, &script_rewrite.entry_path)?;
-    let graph_files = match collect_module_graph_files(project_path, &entry_path) {
+    let entries = script_rewrite
+        .entrypoints
+        .iter()
+        .map(|(runtime, path)| format!("`{}` entry `{path}`", runtime.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let graph = || -> Result<Vec<String>, String> {
+        let root = project_path
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let mut roots = Vec::new();
+        for (_, operand) in &script_rewrite.entrypoints {
+            let path = resolve_script_entry_path(&root, manifest_dir, operand).ok_or_else(|| {
+                format!("entry `{operand}` is missing or is not a contained runnable source")
+            })?;
+            roots.push(path);
+        }
+        collect_module_graph_files(&root, roots)
+    };
+    let graph_files = match graph() {
         Ok(files) => files,
         Err(reason) => {
-            return Some(MigrationRewriteEntry {
+            return MigrationRewriteEntry {
                 id: String::new(),
                 path: Some(manifest_relative_path.to_string()),
                 action: MigrationRewriteAction::ManualModuleReview,
                 detail: format!(
-                    "script `{}` entry `{}` requires manual module graph review: {reason}",
-                    script_rewrite.script_name, script_rewrite.entry_path
+                    "script `{}` using {entries} requires manual module graph review: {reason}",
+                    script_rewrite.script_name
                 ),
                 applied: false,
-            });
+            };
         }
     };
-    if graph_files.is_empty() {
-        return None;
-    }
 
     let displayed_files = graph_files
         .iter()
@@ -5250,21 +5286,19 @@ fn build_module_graph_entry(
         "JS/MJS/CJS"
     };
 
-    Some(MigrationRewriteEntry {
+    MigrationRewriteEntry {
         id: String::new(),
         path: Some(manifest_relative_path.to_string()),
         action: MigrationRewriteAction::ModuleGraphDiscovery,
         detail: format!(
-            "script `{}` uses `{}` entry `{}`; module graph discovered {} {source_kinds} file(s): {}{}",
+            "script `{}` uses {entries}; module graph discovered {} {source_kinds} file(s): {}{}",
             script_rewrite.script_name,
-            script_rewrite.runtime.as_str(),
-            script_rewrite.entry_path,
             graph_files.len(),
             displayed_files,
             overflow_detail
         ),
         applied: false,
-    })
+    }
 }
 
 fn resolve_script_entry_path(
@@ -5286,14 +5320,12 @@ fn resolve_script_entry_path(
 
 fn collect_module_graph_files(
     project_path: &Path,
-    entry_path: &Path,
+    mut pending: Vec<PathBuf>,
 ) -> Result<Vec<String>, String> {
     let project_root = std::fs::canonicalize(project_path).map_err(|error| error.to_string())?;
-    let entry_path = resolve_existing_graph_file(&project_root, entry_path)
-        .ok_or_else(|| "module graph entry is not a contained runnable source file".to_owned())?;
-
+    // Traverse the union once so shared imports are counted once and a
+    // compound script has the same time and graph bounds as a single entry.
     let mut discovered = BTreeSet::new();
-    let mut pending = vec![entry_path];
     let deadline = Instant::now() + MODULE_GRAPH_TIMEOUT;
 
     while let Some(path) = pending.pop() {
@@ -5313,17 +5345,28 @@ fn collect_module_graph_files(
         let base_dir = path.parent().unwrap_or(&project_root);
         let importer_url = url::Url::from_file_path(&path).ok();
         for load in module_specifiers::relative_module_specifiers(&source, &path, deadline)? {
-            let candidate = match load {
-                module_specifiers::RelativeLoad::Require(name) => base_dir.join(name),
+            let (specifier, candidate) = match load {
+                module_specifiers::RelativeLoad::Require(name) => {
+                    let candidate = base_dir.join(&name);
+                    (name, candidate)
+                }
                 module_specifiers::RelativeLoad::Import(name) => {
                     let importer = importer_url.as_ref().ok_or("invalid importer file URL")?;
-                    relative_import_file(importer, &name)?
+                    let candidate = relative_import_file(importer, &name)?;
+                    (name, candidate)
                 }
             };
-            if let Some(next_path) =
-                resolve_migration_source_path(&project_root, &candidate)
-                && !discovered.contains(&next_path)
-            {
+            let Some(next_path) = resolve_migration_source_path(&project_root, &candidate) else {
+                if is_graph_source_file(&candidate) {
+                    return Err(format!(
+                        "source `{}` references missing or uncontained relative source `{specifier}`",
+                        relative_display(&project_root, &path)
+                    ));
+                }
+                // Asset loaders and data files are outside this source inventory.
+                continue;
+            };
+            if !discovered.contains(&next_path) {
                 if pending.len() == MAX_PENDING_DIRS {
                     return Err("module graph pending source limit exceeded".into());
                 }
@@ -6188,6 +6231,7 @@ mod tests {
 
         write_project_file(project, "package.json", original);
 
+        write_project_file(project, "test.js", "console.log('ready');");
         let report = run_rewrite(project, true).expect("rewrite no-op");
         let after = std::fs::read_to_string(project.join("package.json")).expect("read package");
 
@@ -6372,7 +6416,7 @@ mod tests {
                 .and_then(serde_json::Value::as_object)
                 .and_then(|scripts| scripts.get("test"))
                 .and_then(serde_json::Value::as_str),
-            Some("franken-node run --console-only test.js --")
+            Some("node test.js")
         );
     }
 
@@ -6497,6 +6541,71 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn compound_script_graph_covers_all_lanes_and_refuses_partial_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_project_file(root, "first.mjs", "import './shared.mjs'; import './bundle.css';");
+        write_project_file(root, "second.mjs", "import './shared.mjs'; import './last.mjs';");
+        write_project_file(root, "broken.mjs", "import './absent.mjs';");
+        write_project_file(root, "shared.mjs", "export {};");
+        write_project_file(root, "last.mjs", "export {};");
+        write_project_file(root, "package.json", r#"{
+            "engines":{"node":"22"},
+            "scripts":{
+                "both":"node first.mjs && bun second.mjs || node first.mjs",
+                "incomplete":"node first.mjs && node absent.mjs",
+                "broken":"node first.mjs && bun broken.mjs",
+                "moving":"cd elsewhere && node first.mjs"
+            }
+        }"#);
+        let report = run_rewrite(root, true).unwrap();
+        assert_eq!(report.rewrites_planned, 1);
+        assert_eq!(report.rewrites_applied, 1);
+        assert_eq!(report.manual_review_items, 3);
+        assert_eq!(report.entries.iter().filter(|entry| {
+            entry.action == MigrationRewriteAction::RewritePackageScript && entry.applied
+        }).count(), 1);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("package.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["scripts"]["both"],
+            "franken-node run --console-only first.mjs && franken-node run --console-only second.mjs || franken-node run --console-only first.mjs --"
+        );
+        assert_eq!(manifest["scripts"]["incomplete"], "node first.mjs && node absent.mjs");
+        assert_eq!(manifest["scripts"]["broken"], "node first.mjs && bun broken.mjs");
+        assert_eq!(manifest["scripts"]["moving"], "cd elsewhere && node first.mjs");
+        let repeated = run_rewrite(root, true).unwrap();
+        assert_eq!(repeated.rewrites_planned, 0);
+        assert_eq!(repeated.rewrites_applied, 0);
+        assert_eq!(repeated.manual_review_items, 3);
+        let discovery: Vec<_> = report
+            .entries
+            .iter()
+            .filter(|entry| entry.action == MigrationRewriteAction::ModuleGraphDiscovery)
+            .collect();
+        assert_eq!(discovery.len(), 1);
+        let detail = &discovery[0].detail;
+        assert!(detail.contains("script `both` uses `node` entry `first.mjs`, `bun` entry `second.mjs`"));
+        assert!(detail.contains("4 JS/MJS/CJS file(s): first.mjs, last.mjs, second.mjs, shared.mjs"));
+        assert!(report.entries.iter().any(|entry| {
+            entry.action == MigrationRewriteAction::ManualModuleReview
+                && entry.detail.contains("script `incomplete`")
+                && entry.detail.contains("entry `absent.mjs` is missing")
+        }));
+        assert!(report.entries.iter().any(|entry| {
+            entry.action == MigrationRewriteAction::ManualModuleReview
+                && entry.detail.contains("script `broken`")
+                && entry.detail.contains("source `broken.mjs` references")
+                && entry.detail.contains("`./absent.mjs`")
+        }));
+        assert!(report.entries.iter().any(|entry| {
+            entry.action == MigrationRewriteAction::ManualScriptReview
+                && entry.detail.contains("script `moving`")
+                && entry.detail.contains("directory change")
+        }));
     }
 
     #[test]

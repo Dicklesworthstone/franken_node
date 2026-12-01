@@ -2161,7 +2161,7 @@ fn migrate_rewrite_dry_run_json_emits_machine_report() {
     assert_eq!(payload["package_manifests_scanned"], 1);
     assert_eq!(payload["rewrites_planned"], 2);
     assert_eq!(payload["rewrites_applied"], 0);
-    assert_eq!(payload["manual_review_items"], 0);
+    assert_eq!(payload["manual_review_items"], 1);
     assert_eq!(
         payload["entries"].as_array().expect("entries array").len(),
         3
