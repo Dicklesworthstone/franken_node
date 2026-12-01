@@ -26,8 +26,17 @@ mod module_specifiers;
 mod smoke_bin;
 mod smoke_directory;
 mod smoke_script;
+mod smoke_sequence;
+mod smoke_words;
+
+use smoke_words::{
+    PackageScriptRuntime, PackageScriptShellToken, PackageScriptShellTokenKind,
+    is_script_operand, package_script_runtime_from_word, parse_migration_smoke_invocation,
+    tokenize_package_script_command,
+};
 
 pub use builtin_inventory::{BuiltinInventory, BuiltinUsage};
+pub use smoke_sequence::StepReceipt as MigrationRuntimeSmokeStepReceipt;
 
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::os::unix::process::CommandExt;
@@ -105,8 +114,6 @@ const MIGRATION_SOURCE_EXTENSIONS: &[&str] =
 const MIGRATION_BACKUP_DIR: &str = ".migrate-backup";
 const MIGRATION_VALIDATE_RUNTIME_TIMEOUT: Duration =
     crate::config::timeouts::MIGRATION_VALIDATE_RUNTIME_TIMEOUT;
-const MIGRATION_RUNTIME_SMOKE_OUTPUT_HASH_DOMAIN: &[u8] =
-    b"franken-node/migrate-validate-runtime-smoke/output-sha256/v1:";
 const MIGRATION_RUNTIME_SMOKE_STDOUT_FIELD: &[u8] = b"stdout";
 const MIGRATION_RUNTIME_SMOKE_STDERR_FIELD: &[u8] = b"stderr";
 const MIGRATION_RUNTIME_PIPE_DRAIN_TIMEOUT: Duration =
@@ -492,6 +499,10 @@ pub struct MigrationValidateReport {
     pub checks: Vec<MigrationValidationCheck>,
     pub blocking_findings: Vec<MigrationAuditFinding>,
     pub warning_findings: Vec<MigrationAuditFinding>,
+    /// Successful native smoke evidence. Multi-step receipts bind each
+    /// command and native receipt; this does not assert Node/Bun equivalence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_smoke: Option<MigrationRuntimeSmokeReceipt>,
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_admission: Option<dependency_admission::DependencyAdmission>,
@@ -611,13 +622,17 @@ pub struct OneCommandMigrationReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct MigrationRuntimeSmokeReceipt {
-    schema_version: String,
-    runtime: String,
-    target: String,
-    exit_code: i32,
-    stdout_sha256: String,
-    stderr_sha256: String,
+pub struct MigrationRuntimeSmokeReceipt {
+    pub schema_version: String,
+    pub runtime: String,
+    pub target: String,
+    pub exit_code: i32,
+    /// v1 hashes the native stream. v2 hashes the ordered step stream hashes
+    /// under a separate sequence domain, not concatenated JSON stdout.
+    pub stdout_sha256: String,
+    pub stderr_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<MigrationRuntimeSmokeStepReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -636,6 +651,115 @@ enum SmokeInvocation {
     Directory(String),
 }
 
+#[derive(Debug, Clone)]
+enum PlannedSmokeStep {
+    Resolved(MigrationRuntimeSmokeTarget),
+    Script(smoke_script::ScriptTarget),
+}
+
+#[derive(Debug, Clone)]
+struct MigrationRuntimeSmokePlan {
+    project_root: PathBuf,
+    working_dir: PathBuf,
+    manifest_path: Option<PathBuf>,
+    manifest_display: String,
+    script_guard: Option<serde_json::Value>,
+    steps: Vec<PlannedSmokeStep>,
+}
+
+impl MigrationRuntimeSmokePlan {
+    fn single(target: MigrationRuntimeSmokeTarget) -> Self {
+        Self {
+            project_root: target.working_dir.clone(),
+            working_dir: target.working_dir.clone(),
+            manifest_path: None,
+            manifest_display: String::new(),
+            script_guard: None,
+            steps: vec![PlannedSmokeStep::Resolved(target)],
+        }
+    }
+
+    fn resolve_step(&self, step: &PlannedSmokeStep) -> anyhow::Result<MigrationRuntimeSmokeTarget> {
+        let PlannedSmokeStep::Script(script) = step else {
+            let PlannedSmokeStep::Resolved(target) = step else { unreachable!() };
+            return Ok(target.clone());
+        };
+        let mut target = if smoke_directory::explicit(&script.entry_path) {
+            let selected = smoke_directory::resolve(&self.working_dir, &script.entry_path)?;
+            MigrationRuntimeSmokeTarget {
+                working_dir: self.working_dir.clone(),
+                display: format!("{}:{} -> {}", self.manifest_display, script.label,
+                    relative_display(&self.project_root, &selected)),
+                entry_path: selected,
+                invocation: SmokeInvocation::Directory(script.entry_path.clone()),
+                guest_args: Vec::new(),
+            }
+        } else {
+            build_runtime_smoke_target(&self.project_root, &self.working_dir,
+                &self.manifest_display, &script.label, &script.entry_path)
+                .ok_or_else(|| anyhow::anyhow!(
+                    "runtime smoke {} entry {} is missing or is not a contained runnable source file; refusing a different fallback entrypoint",
+                    script.label, script.entry_path,
+                ))?
+        };
+        target.guest_args.clone_from(&script.arguments);
+        Ok(target)
+    }
+
+    fn check_script_guard(&self) -> anyhow::Result<()> {
+        if let (Some(path), Some(expected)) = (&self.manifest_path, &self.script_guard) {
+            anyhow::ensure!(std::fs::canonicalize(path)? == *path && path.is_file(),
+                "selected smoke manifest moved or became an alias during execution");
+            let manifest = smoke_sequence::read_regular_json(path, "selected smoke manifest")?;
+            anyhow::ensure!(manifest.get("scripts") == Some(expected),
+                "package scripts or lifecycle hooks changed after smoke planning; later commands were not executed");
+        }
+        Ok(())
+    }
+
+    /// Lexical scopes remain meaningful before generated entrypoints exist.
+    /// Existing contained aliases also retain their original resolved scope.
+    #[cfg(target_os = "linux")]
+    fn scope_directories(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let mut directories = BTreeSet::new();
+        for step in &self.steps {
+            let (path, directory_operand) = match step {
+                PlannedSmokeStep::Resolved(target) => (target.entry_path.clone(), false),
+                PlannedSmokeStep::Script(script) => (
+                    self.working_dir.join(&script.entry_path), smoke_directory::explicit(&script.entry_path),
+                ),
+            };
+            let normalized: PathBuf = path.components().collect();
+            let directory = if directory_operand { normalized.as_path() } else {
+                normalized.parent().ok_or_else(|| anyhow::anyhow!("smoke entry has no parent"))?
+            };
+            directories.insert(directory.strip_prefix(&self.project_root)?.to_owned());
+            if !directory_operand && let Ok(resolved) = path.canonicalize()
+                && resolved.starts_with(&self.project_root)
+                && let Some(parent) = resolved.parent()
+            {
+                directories.insert(parent.strip_prefix(&self.project_root)?.to_owned());
+            }
+            // A missing leaf can still have a contained symlink ancestor.
+            // Retain that physical ancestry now, before the generator runs.
+            for ancestor in directory.ancestors() {
+                match ancestor.canonicalize() {
+                    Ok(resolved) => {
+                        anyhow::ensure!(resolved.starts_with(&self.project_root) && resolved.is_dir(),
+                            "planned smoke scope escapes its project or has a non-directory ancestor");
+                        let future = resolved.join(directory.strip_prefix(ancestor)?);
+                        directories.insert(future.strip_prefix(&self.project_root)?.to_owned());
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(directories.into_iter().collect())
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 struct RuntimeSmokePipeReader {
     label: &'static str,
@@ -648,48 +772,12 @@ enum ScriptFindingKind {
     MissingNodeEngine,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PackageScriptRuntime {
-    Node,
-    Bun,
-    FrankenNode,
-}
-
-impl PackageScriptRuntime {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Node => "node",
-            Self::Bun => "bun",
-            Self::FrankenNode => "franken-node",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PackageScriptRewrite {
     script_name: String,
     entrypoints: Vec<(PackageScriptRuntime, String)>,
     original_command: String,
     rewritten_command: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PackageScriptShellTokenKind {
-    Word,
-    AndIf,
-    OrIf,
-    Sequence,
-    Pipe,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PackageScriptShellToken {
-    kind: PackageScriptShellTokenKind,
-    raw: String,
-    unquoted: String,
-    expands: bool,
-    start: usize,
-    end: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1385,11 +1473,6 @@ fn runtime_smoke_prerequisite_failure_check() -> MigrationValidationCheck {
     }
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
-fn runtime_smoke_validation_check(project_path: &Path) -> MigrationValidationCheck {
-    runtime_smoke_result_check(execute_migration_runtime_smoke(project_path))
-}
-
 fn runtime_smoke_result_check(
     result: anyhow::Result<MigrationRuntimeSmokeReceipt>,
 ) -> MigrationValidationCheck {
@@ -1409,7 +1492,7 @@ fn runtime_smoke_result_check(
         Err(err) => MigrationValidationCheck {
             id: "mig-validate-005".to_string(),
             passed: false,
-            message: format!("runtime smoke test failed: {err}"),
+            message: format!("runtime smoke test failed: {err:#}"),
             remediation: Some(
                 "Resolve the native franken-node execution or policy failure; Node/Bun success is reference evidence, not migration readiness."
                     .to_string(),
@@ -1425,22 +1508,104 @@ fn execute_migration_runtime_smoke(
     execute_migration_runtime_smoke_guarded(project_path, None)
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn execute_migration_runtime_smoke_guarded(
     project_path: &Path,
     original_control: Option<&dyn Fn() -> anyhow::Result<()>>,
 ) -> anyhow::Result<MigrationRuntimeSmokeReceipt> {
-    let smoke_target = select_migration_runtime_smoke_target(project_path)?;
+    let plan = select_migration_runtime_smoke_plan(project_path)?;
     // Validate the implementation the operator invoked, including renamed
     // binaries. Never try a different implementation after a native failure:
     // that would turn a policy denial or unsupported feature into a false PASS.
     let native_executable = crate::resolve_product_cli_executable().map_err(|err| {
         anyhow::anyhow!("failed locating native migration smoke executable: {err}")
     })?;
-    execute_migration_runtime_smoke_with_target_guarded(
-        &native_executable,
-        &smoke_target,
-        original_control,
-    )
+    #[cfg(target_os = "linux")]
+    return execute_migration_runtime_smoke_plan_guarded(
+        &native_executable, &plan, original_control, None,
+        Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT,
+    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        anyhow::ensure!(plan.steps.len() == 1,
+            "sequential native smoke currently requires Linux process supervision");
+        plan.check_script_guard()?;
+        execute_migration_runtime_smoke_with_target_guarded(
+            &native_executable, &plan.resolve_step(&plan.steps[0])?, original_control,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn execute_migration_runtime_smoke_plan_guarded(
+    native_executable: &Path,
+    plan: &MigrationRuntimeSmokePlan,
+    original_control: Option<&dyn Fn() -> anyhow::Result<()>>,
+    original_project: Option<&crate::runtime::safe_mode::AdmittedSafeModeProject>,
+    deadline: Instant,
+) -> anyhow::Result<MigrationRuntimeSmokeReceipt> {
+    let deadline = deadline.min(Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT);
+    let stage = crate::runtime::safe_mode::AdmittedSafeModeProject::capture(&plan.project_root)?;
+    let directories = plan.scope_directories()?;
+    let resolved_original = std::cell::RefCell::new(BTreeSet::<PathBuf>::new());
+    let control = || -> anyhow::Result<()> {
+        if let Some(original_control) = original_control { original_control()?; }
+        for directory in &directories { stage.enforce_relative_execution_scope(directory)?; }
+        if let Some(original) = original_project {
+            original.enforce_reference_execution()?;
+            for directory in resolved_original.borrow().iter() {
+                original.enforce_relative_execution_scope(directory)?;
+            }
+        }
+        Ok(())
+    };
+    let steps = smoke_sequence::run(&plan.steps, deadline, MIGRATION_RUNTIME_PIPE_DRAIN_TIMEOUT, &control, |_, step| {
+        plan.check_script_guard()?;
+        let target = plan.resolve_step(step)?;
+        // The generated target's physical scope may differ from its planned
+        // lexical path. Retain that corresponding original scope as well.
+        if original_project.is_some() {
+            let parent = target.entry_path.parent().ok_or_else(|| anyhow::anyhow!("smoke entry has no parent"))?;
+            resolved_original.borrow_mut().insert(parent.strip_prefix(&plan.project_root)?.to_owned());
+        }
+        Ok(smoke_sequence::PreparedStep {
+            command: native_migration_smoke_command(native_executable, &target)?,
+            entry_path: target.entry_path,
+            display: target.display,
+            arguments: target.guest_args,
+        })
+    })?;
+    let first = &steps[0];
+    let receipt = if steps.len() == 1 {
+        MigrationRuntimeSmokeReceipt {
+            schema_version: "franken-node/migrate-validate-runtime-smoke/v1".into(),
+            runtime: "franken-node".into(), target: first.target.clone(), exit_code: first.exit_code,
+            stdout_sha256: first.stdout_sha256.clone(), stderr_sha256: first.stderr_sha256.clone(),
+            steps: Vec::new(),
+        }
+    } else {
+        let summary_hash = |field: &[u8], hashes: Vec<&str>| {
+            let mut hash = Sha256::new();
+            hash.update(b"franken-node/migrate-validate-runtime-smoke/sequence-output-sha256/v2\0");
+            update_sha256_len_prefixed(&mut hash, field);
+            hash.update((hashes.len() as u64).to_le_bytes());
+            for digest in hashes { update_sha256_len_prefixed(&mut hash, digest.as_bytes()); }
+            hex::encode(hash.finalize())
+        };
+        MigrationRuntimeSmokeReceipt {
+            schema_version: "franken-node/migrate-validate-runtime-smoke/v2".into(),
+            runtime: "franken-node".into(), target: format!("{} ({} sequential commands)", first.target, steps.len()),
+            exit_code: 0,
+            stdout_sha256: summary_hash(b"stdout", steps.iter().map(|step| step.stdout_sha256.as_str()).collect()),
+            stderr_sha256: summary_hash(b"stderr", steps.iter().map(|step| step.stderr_sha256.as_str()).collect()),
+            steps,
+        }
+    };
+    verify_runtime_smoke_receipt_round_trip(&receipt)?;
+    anyhow::ensure!(Instant::now() < deadline, "native smoke receipt exhausted sequence deadline");
+    control()?;
+    anyhow::ensure!(Instant::now() < deadline, "native smoke final control exhausted sequence deadline");
+    Ok(receipt)
 }
 
 fn native_migration_smoke_command(
@@ -1497,6 +1662,18 @@ fn execute_migration_runtime_smoke_with_target(
     execute_migration_runtime_smoke_with_target_guarded(native_executable, smoke_target, None)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn execute_migration_runtime_smoke_with_target_guarded(
+    native_executable: &Path,
+    smoke_target: &MigrationRuntimeSmokeTarget,
+    original_control: Option<&dyn Fn() -> anyhow::Result<()>>,
+) -> anyhow::Result<MigrationRuntimeSmokeReceipt> {
+    execute_migration_runtime_smoke_plan_guarded(native_executable,
+        &MigrationRuntimeSmokePlan::single(smoke_target.clone()), original_control, None,
+        Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn execute_migration_runtime_smoke_with_target_guarded(
     native_executable: &Path,
     smoke_target: &MigrationRuntimeSmokeTarget,
@@ -1512,19 +1689,6 @@ fn execute_migration_runtime_smoke_with_target_guarded(
     };
     control()?;
     let mut command = native_migration_smoke_command(native_executable, smoke_target)?;
-    #[cfg(target_os = "linux")]
-    let output = smoke_supervisor::run_command_guarded(
-        &mut command,
-        (
-            MIGRATION_VALIDATE_RUNTIME_TIMEOUT,
-            MIGRATION_RUNTIME_PIPE_DRAIN_TIMEOUT,
-        ),
-        None,
-        false,
-        None,
-        &control,
-    )?;
-    #[cfg(not(target_os = "linux"))]
     let output = run_command_with_timeout(&mut command, MIGRATION_VALIDATE_RUNTIME_TIMEOUT)?;
     control()?;
     let exit_code = output
@@ -1549,7 +1713,7 @@ fn execute_migration_runtime_smoke_with_target_guarded(
         );
     }
 
-    verify_franken_node_smoke_receipt_round_trip(&output)?;
+    smoke_sequence::verify_native_receipt(&output, &smoke_target.working_dir)?;
 
     let receipt = MigrationRuntimeSmokeReceipt {
         schema_version: "franken-node/migrate-validate-runtime-smoke/v1".to_string(),
@@ -1558,6 +1722,7 @@ fn execute_migration_runtime_smoke_with_target_guarded(
         exit_code,
         stdout_sha256: migration_runtime_smoke_stdout_sha256_hex(&output.stdout),
         stderr_sha256: migration_runtime_smoke_stderr_sha256_hex(&output.stderr),
+        steps: Vec::new(),
     };
     verify_runtime_smoke_receipt_round_trip(&receipt)?;
     Ok(receipt)
@@ -1618,11 +1783,86 @@ mod smoke_safe_mode_tests {
         );
         assert!(!staged.path().join(".franken-node").exists());
     }
+
+    fn block_scope(directory: &Path) {
+        let mut controller = SafeModeController::with_default_config();
+        controller.enter_safe_mode(SafeModeEntryReason::ExplicitFlag,
+            "2026-12-01T00:00:00Z", "trusted", Vec::new());
+        let state = directory.join(".franken-node/safe-mode/state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(state, serde_json::to_vec(&controller).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn compound_smoke_plan_defers_generated_files_and_refuses_recipe_drift() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("package.json");
+        std::fs::write(&manifest, r#"{"scripts":{"smoke":"node setup.cjs && node generated/check.cjs --json ''"}}"#).unwrap();
+        std::fs::write(root.path().join("setup.cjs"), "console.log('setup');").unwrap();
+        let plan = select_migration_runtime_smoke_plan(root.path()).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        assert!(plan.resolve_step(&plan.steps[0]).is_ok());
+        assert!(plan.resolve_step(&plan.steps[1]).is_err());
+        std::fs::create_dir(root.path().join("generated")).unwrap();
+        std::fs::write(root.path().join("generated/check.cjs"), "console.log('generated');").unwrap();
+        assert_eq!(plan.resolve_step(&plan.steps[1]).unwrap().guest_args, ["--json", ""]);
+        plan.check_script_guard().unwrap();
+        std::fs::write(&manifest, r#"{"scripts":{"smoke":"node setup.cjs && node other.cjs"}}"#).unwrap();
+        assert!(plan.check_script_guard().unwrap_err().to_string().contains("changed after smoke planning"));
+        std::fs::write(&manifest, r#"{"scripts":{"smoke":"node absent.cjs && echo unsupported"}}"#).unwrap();
+        assert!(select_migration_runtime_smoke_plan(root.path()).unwrap_err().to_string().contains("cannot preserve"));
+    }
+
+    #[test]
+    fn future_smoke_alias_retains_existing_physical_operator_ancestry() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("restricted/child")).unwrap();
+        symlink("restricted/child", root.path().join("alias")).unwrap();
+        std::fs::write(root.path().join("package.json"), r#"{"scripts":{"smoke":"node setup.cjs && node alias/generated.cjs"}}"#).unwrap();
+        std::fs::write(root.path().join("setup.cjs"), "console.log('setup');").unwrap();
+        let plan = select_migration_runtime_smoke_plan(root.path()).unwrap();
+        let directories = plan.scope_directories().unwrap();
+        assert!(directories.contains(&PathBuf::from("restricted/child")));
+        let original = crate::runtime::safe_mode::AdmittedSafeModeProject::capture(&plan.project_root).unwrap();
+        block_scope(&root.path().join("restricted"));
+        assert!(directories.iter().any(|directory| original.enforce_relative_execution_scope(directory).is_err()));
+        assert!(!root.path().join("alias/generated.cjs").exists());
+    }
+
+    #[test]
+    fn generated_smoke_alias_checks_original_resolved_scope_before_native_launch() {
+        use std::os::unix::fs::symlink;
+        let original_root = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let original = crate::runtime::safe_mode::AdmittedSafeModeProject::capture(original_root.path()).unwrap();
+        std::fs::create_dir_all(stage.path().join("restricted/child")).unwrap();
+        std::fs::write(stage.path().join("restricted/child/app.cjs"), "console.log('guarded');").unwrap();
+        std::fs::write(stage.path().join("package.json"), r#"{"scripts":{"smoke":"node generated.cjs"}}"#).unwrap();
+        let plan = select_migration_runtime_smoke_plan(stage.path()).unwrap();
+        assert!(plan.resolve_step(&plan.steps[0]).is_err());
+        symlink("restricted/child/app.cjs", stage.path().join("generated.cjs")).unwrap();
+        block_scope(&original_root.path().join("restricted"));
+        let error = execute_migration_runtime_smoke_plan_guarded(Path::new("/must-not-be-launched"),
+            &plan, Some(&|| original.enforce_reference_execution()), Some(&original),
+            Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT).unwrap_err();
+        assert!(format!("{error:#}").contains("active safe mode"), "{error:#}");
+    }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn select_migration_runtime_smoke_target(
     project_path: &Path,
 ) -> anyhow::Result<MigrationRuntimeSmokeTarget> {
+    let plan = select_migration_runtime_smoke_plan(project_path)?;
+    anyhow::ensure!(plan.steps.len() == 1,
+        "selected npm script requires sequential smoke execution");
+    plan.resolve_step(&plan.steps[0])
+}
+
+fn select_migration_runtime_smoke_plan(
+    project_path: &Path,
+) -> anyhow::Result<MigrationRuntimeSmokePlan> {
     let project_root = std::fs::canonicalize(project_path).map_err(|err| {
         anyhow::anyhow!(
             "failed canonicalizing migration smoke project {}: {err}",
@@ -1670,7 +1910,7 @@ fn select_migration_runtime_smoke_target(
                     manifest_dir,
                     &manifest_display,
                     &manifest_raw,
-                );
+                ).map(MigrationRuntimeSmokePlan::single);
             }
         }
         if exports.is_none() {
@@ -1684,14 +1924,14 @@ fn select_migration_runtime_smoke_target(
                         entry,
                     )
                 {
-                    return Ok(target);
+                    return Ok(MigrationRuntimeSmokePlan::single(target));
                 }
             }
         }
         if let Some(target) =
             smoke_bin::select(&manifest, &project_root, manifest_dir, &manifest_display)?
         {
-            return Ok(target);
+            return Ok(MigrationRuntimeSmokePlan::single(target));
         }
         if scripts.and_then(|scripts| scripts.get("start")).is_some() {
             Some("start".to_owned())
@@ -1707,37 +1947,19 @@ fn select_migration_runtime_smoke_target(
     };
 
     if let Some(script_name) = script {
-        let smoke_script::ScriptTarget {
-            label,
-            entry_path,
-            arguments: guest_args,
-        } = smoke_script::resolve(scripts, &script_name).map_err(|reason| {
+        let parsed = smoke_script::resolve(scripts, &script_name).map_err(|reason| {
             anyhow::anyhow!(
                 "runtime smoke cannot preserve scripts.{script_name}: {reason}; provide a direct native invocation or an explicit migration test inventory"
             )
         })?;
-        let mut target = if smoke_directory::explicit(&entry_path) {
-            let selected = smoke_directory::resolve(manifest_dir, &entry_path)?;
-            MigrationRuntimeSmokeTarget {
-                working_dir: manifest_dir.to_owned(),
-                display: format!("{manifest_display}:{label} -> {}", relative_display(&project_root, &selected)),
-                entry_path: selected,
-                invocation: SmokeInvocation::Directory(entry_path),
-                guest_args: Vec::new(),
-            }
-        } else {
-            build_runtime_smoke_target(
-                &project_root,
-                manifest_dir,
-                &manifest_display,
-                &label,
-                &entry_path,
-            ).ok_or_else(|| anyhow::anyhow!(
-                "runtime smoke scripts.{script_name} entry is missing or is not a contained runnable source file; refusing a different fallback entrypoint"
-            ))?
-        };
-        target.guest_args = guest_args;
-        return Ok(target);
+        return Ok(MigrationRuntimeSmokePlan {
+            project_root: project_root.clone(),
+            working_dir: manifest_dir.to_owned(),
+            manifest_path: Some(manifest_path.clone()),
+            manifest_display,
+            script_guard: scripts.cloned(),
+            steps: parsed.steps.into_iter().map(PlannedSmokeStep::Script).collect(),
+        });
     }
 
     anyhow::ensure!(
@@ -1777,7 +1999,7 @@ fn select_migration_runtime_smoke_target(
             "default_entry",
             fallback_entry,
         ) {
-            return Ok(target);
+            return Ok(MigrationRuntimeSmokePlan::single(target));
         }
     }
 
@@ -1861,109 +2083,6 @@ fn select_export_smoke_target(
         });
     }
     anyhow::bail!("no import or require condition selects a public root export")
-}
-
-/// Extract one shell-free invocation without weakening its semantics. Source
-/// rewriting may preserve arbitrary shell segments for later operator review;
-/// native smoke cannot pretend those setup commands or expansions ran.
-fn parse_migration_smoke_invocation(command: &str) -> Result<(String, Vec<String>), String> {
-    parse_migration_smoke_words(&literal_smoke_words(command)?)
-}
-
-fn literal_smoke_words(command: &str) -> Result<Vec<PackageScriptShellToken>, String> {
-    let tokens = tokenize_package_script_command(command)
-        .ok_or_else(|| "unsupported shell syntax or token limit".to_owned())?;
-    if tokens.is_empty()
-        || tokens
-            .iter()
-            .any(|token| token.kind != PackageScriptShellTokenKind::Word)
-    {
-        return Err(
-            "smoke requires one direct runtime command without shell control operators".into(),
-        );
-    }
-    if tokens
-        .iter()
-        .any(|token| token.expands || token.unquoted.contains('\0'))
-    {
-        return Err("smoke arguments must be literal words without expansion or null bytes".into());
-    }
-    Ok(tokens)
-}
-
-fn parse_migration_smoke_words(
-    tokens: &[PackageScriptShellToken],
-) -> Result<(String, Vec<String>), String> {
-    let runtime = package_script_runtime_from_word(&tokens[0].unquoted).ok_or_else(|| {
-        "environment assignments, shell commands and package-executor wrappers require explicit migration tests".to_owned()
-    })?;
-    let mut index = 1;
-    let mut output_option = None;
-    if runtime == PackageScriptRuntime::FrankenNode {
-        if !tokens
-            .get(index)
-            .is_some_and(|token| token.unquoted == "run")
-        {
-            return Err("native smoke requires the franken-node run subcommand".into());
-        }
-        index += 1;
-        while let Some(token) = tokens.get(index)
-            && matches!(token.unquoted.as_str(), "--console-only" | "--json")
-        {
-            if output_option.replace(token.unquoted.as_str()).is_some() {
-                return Err("native output options are duplicated or conflict".into());
-            }
-            index += 1;
-        }
-    } else if tokens
-        .get(index)
-        .is_some_and(|token| token.unquoted == "--")
-    {
-        index += 1;
-    }
-    let entry = tokens
-        .get(index)
-        .ok_or_else(|| "runtime command has no application entrypoint".to_owned())?;
-    // This is already the shell-decoded word, including any literal quote
-    // characters. Never apply the rewrite planner's outer-quote convenience
-    // here: doing so could select a different filename from the invocation.
-    if entry.unquoted.starts_with('-')
-        || !is_script_operand(&entry.unquoted, runtime)
-        || Path::new(&entry.unquoted).is_absolute()
-        || entry.unquoted.contains('\\')
-        || entry.unquoted.split('/').any(|part| part == "..")
-    {
-        return Err("entrypoint must be a static project-relative runnable source; loader and runtime options require explicit migration tests".into());
-    }
-    index += 1;
-    if runtime == PackageScriptRuntime::Bun
-        && tokens
-            .get(index)
-            .is_some_and(|token| token.unquoted == "--")
-    {
-        // Bun consumes one separator immediately after the entrypoint. Node
-        // preserves it, and both preserve any later separator after guest data.
-        index += 1;
-    } else if runtime == PackageScriptRuntime::FrankenNode {
-        while let Some(token) = tokens.get(index) {
-            if token.unquoted == "--" {
-                index += 1;
-                break;
-            }
-            if !matches!(token.unquoted.as_str(), "--console-only" | "--json") {
-                return Err("native runtime options cannot be discarded; guest arguments require the explicit -- separator".into());
-            }
-            if output_option.replace(token.unquoted.as_str()).is_some() {
-                return Err("native output options are duplicated or conflict".into());
-            }
-            index += 1;
-        }
-    }
-    let guest_args = tokens[index..]
-        .iter()
-        .map(|token| token.unquoted.clone())
-        .collect();
-    Ok((entry.unquoted.clone(), guest_args))
 }
 
 fn build_runtime_smoke_target(
@@ -3063,41 +3182,6 @@ fn signal_runtime_smoke_process_group(pid: u32, signal: &str) -> Result<(), std:
     Ok(())
 }
 
-fn verify_franken_node_smoke_receipt_round_trip(output: &Output) -> anyhow::Result<()> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let output_json: serde_json::Value = serde_json::from_str(&stdout).map_err(|err| {
-        anyhow::anyhow!("franken-node smoke stdout was not JSON: {err}; stdout={stdout}")
-    })?;
-    if output_json
-        .get("success")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
-        anyhow::bail!("franken-node smoke output did not report success");
-    }
-
-    let receipt = output_json
-        .get("receipt")
-        .ok_or_else(|| anyhow::anyhow!("franken-node smoke output omitted receipt"))?;
-    verify_json_round_trip(receipt, "franken-node smoke receipt")?;
-
-    let receipt_path = output_json
-        .get("receipt_path")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("franken-node smoke output omitted receipt_path"))?;
-    let persisted = read_file_bounded(Path::new(receipt_path)).map_err(|err| {
-        anyhow::anyhow!("failed reading franken-node smoke receipt {receipt_path}: {err}")
-    })?;
-    let persisted_receipt: serde_json::Value = serde_json::from_str(&persisted).map_err(|err| {
-        anyhow::anyhow!("persisted franken-node smoke receipt was not JSON: {err}")
-    })?;
-    verify_json_round_trip(&persisted_receipt, "persisted franken-node smoke receipt")?;
-    if &persisted_receipt != receipt {
-        anyhow::bail!("franken-node smoke stdout receipt did not match persisted receipt");
-    }
-    Ok(())
-}
-
 fn verify_runtime_smoke_receipt_round_trip(
     receipt: &MigrationRuntimeSmokeReceipt,
 ) -> anyhow::Result<()> {
@@ -3111,23 +3195,8 @@ fn verify_runtime_smoke_receipt_round_trip(
     Ok(())
 }
 
-fn verify_json_round_trip(value: &serde_json::Value, label: &str) -> anyhow::Result<()> {
-    let encoded = serde_json::to_vec(value)
-        .map_err(|err| anyhow::anyhow!("failed serializing {label}: {err}"))?;
-    let decoded: serde_json::Value = serde_json::from_slice(&encoded)
-        .map_err(|err| anyhow::anyhow!("failed parsing {label}: {err}"))?;
-    if decoded != *value {
-        anyhow::bail!("{label} changed across JSON round-trip");
-    }
-    Ok(())
-}
-
 fn migration_runtime_smoke_output_sha256_hex(stream_field: &'static [u8], bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(MIGRATION_RUNTIME_SMOKE_OUTPUT_HASH_DOMAIN);
-    update_sha256_len_prefixed(&mut hasher, stream_field);
-    update_sha256_len_prefixed(&mut hasher, bytes);
-    hex::encode(hasher.finalize())
+    smoke_sequence::stream_sha256(stream_field, bytes)
 }
 
 #[must_use]
@@ -3282,9 +3351,10 @@ fn validate_with_audit(
     let mut test_suite = None;
     #[cfg(target_os = "linux")]
     let mut lockstep_suite = None;
+    let mut runtime_smoke = None;
     // Static-only never starts guest code. On Linux, an existing test inventory
     // upgrades runtime validation to complete differential suite execution.
-    // Only an absent inventory retains the single-entrypoint smoke behavior;
+    // Only an absent inventory selects the bounded native smoke plan;
     // suite errors and failures may NEVER fall back to a smoke PASS.
     if !options.static_only {
         if !checks.iter().all(|check| check.passed) {
@@ -3379,20 +3449,34 @@ fn validate_with_audit(
                     });
                     test_suite = Some(report);
                 }
-                Ok((root, inputs, None)) => checks.push(runtime_smoke_result_check((|| {
-                    // The private stage has different ancestors. Retain the
-                    // original selected entry's operator scope before staging,
-                    // and poll it throughout the Linux smoke subprocess.
-                    let target = select_migration_runtime_smoke_target(&root)?;
-                    let control = crate::runtime::safe_mode::AdmittedSafeModeScope::capture(
-                        &target.entry_path,
-                    )?;
-                    validation_suite::with_captured_dependency_inputs(&root, &inputs, |staged| {
-                        execute_migration_runtime_smoke_guarded(
-                            staged, Some(&|| control.enforce_reference_execution()),
-                        )
-                    })
-                })())),
+                Ok((root, inputs, None)) => {
+                    let result = (|| {
+                        // Plan every command before staging or launching any
+                        // guest. Future targets retain original operator scopes.
+                        let original_plan = select_migration_runtime_smoke_plan(&root)?;
+                        let original = crate::runtime::safe_mode::AdmittedSafeModeProject::capture(
+                            &original_plan.project_root,
+                        )?;
+                        let directories = original_plan.scope_directories()?;
+                        let control = || -> anyhow::Result<()> {
+                            original.enforce_reference_execution()?;
+                            for directory in &directories {
+                                original.enforce_relative_execution_scope(directory)?;
+                            }
+                            Ok(())
+                        };
+                        control()?;
+                        validation_suite::with_captured_dependency_inputs_until(&root, &inputs, |staged, deadline| {
+                            let plan = select_migration_runtime_smoke_plan(staged)?;
+                            let executable = crate::resolve_product_cli_executable()
+                                .map_err(|error| anyhow::anyhow!("failed locating native migration smoke executable: {error}"))?;
+                            execute_migration_runtime_smoke_plan_guarded(&executable, &plan,
+                                Some(&control), Some(&original), deadline)
+                        })
+                    })();
+                    runtime_smoke = result.as_ref().ok().cloned();
+                    checks.push(runtime_smoke_result_check(result));
+                }
                 Err(error) => checks.push(MigrationValidationCheck {
                     id: "mig-validate-005".into(),
                     passed: false,
@@ -3403,7 +3487,11 @@ fn validate_with_audit(
                 }),
             }
             #[cfg(not(target_os = "linux"))]
-            checks.push(runtime_smoke_validation_check(project_path));
+            {
+                let result = execute_migration_runtime_smoke(project_path);
+                runtime_smoke = result.as_ref().ok().cloned();
+                checks.push(runtime_smoke_result_check(result));
+            }
         }
     }
 
@@ -3441,6 +3529,7 @@ fn validate_with_audit(
         checks,
         blocking_findings,
         warning_findings,
+        runtime_smoke,
         #[cfg(target_os = "linux")]
         dependency_admission: audit.dependency_admission,
         #[cfg(target_os = "linux")]
@@ -4689,147 +4778,6 @@ fn classify_package_script_command(
     }))
 }
 
-fn tokenize_package_script_command(command: &str) -> Option<Vec<PackageScriptShellToken>> {
-    let mut tokens = Vec::new();
-    let mut index = 0_usize;
-
-    while index < command.len() {
-        let current = command[index..].chars().next()?;
-        if matches!(current, ' ' | '\t') {
-            index = index.saturating_add(current.len_utf8());
-            continue;
-        }
-        // Other whitespace is not a supported shell word separator here.
-        if current.is_whitespace() {
-            return None;
-        }
-        if tokens.len() == MAX_TOTAL_FINDINGS {
-            return None;
-        }
-
-        if let Some((kind, width)) = package_script_control_token(command, index) {
-            let end = index.saturating_add(width);
-            let raw = command.get(index..end)?.to_string();
-            tokens.push(PackageScriptShellToken {
-                kind,
-                unquoted: raw.clone(),
-                raw,
-                expands: false,
-                start: index,
-                end,
-            });
-            index = end;
-            continue;
-        }
-
-        let start = index;
-        let mut unquoted = String::new();
-        let mut quote = None;
-        let mut expands = false;
-
-        while index < command.len() {
-            let ch = command[index..].chars().next()?;
-            if quote.is_none()
-                && (ch.is_whitespace() || package_script_control_token(command, index).is_some())
-            {
-                break;
-            }
-            if quote.is_none()
-                && (matches!(ch, '<' | '>' | '&' | '(' | ')') || (ch == '#' && index == start))
-            {
-                return None;
-            }
-            if matches!(quote, None | Some('"')) {
-                if ch == '`' || (ch == '$' && command[index..].starts_with("$(")) {
-                    return None;
-                }
-                if ch == '$' {
-                    expands = true;
-                }
-            }
-            if quote.is_none() && matches!(ch, '*' | '?' | '[' | '{' | '}' | '~') {
-                expands = true;
-            }
-
-            match quote {
-                None => match ch {
-                    '\'' | '"' => {
-                        quote = Some(ch);
-                        index = index.saturating_add(ch.len_utf8());
-                    }
-                    '\\' => {
-                        index = index.saturating_add(ch.len_utf8());
-                        let escaped = command[index..].chars().next()?;
-                        if escaped != '\n' {
-                            unquoted.push(escaped);
-                        }
-                        index = index.saturating_add(escaped.len_utf8());
-                    }
-                    _ => {
-                        unquoted.push(ch);
-                        index = index.saturating_add(ch.len_utf8());
-                    }
-                },
-                Some(active_quote) if ch == active_quote => {
-                    quote = None;
-                    index = index.saturating_add(ch.len_utf8());
-                }
-                Some('"') if ch == '\\' => {
-                    index = index.saturating_add(ch.len_utf8());
-                    let escaped = command[index..].chars().next()?;
-                    if !matches!(escaped, '$' | '`' | '"' | '\\' | '\n') {
-                        unquoted.push('\\');
-                    }
-                    if escaped != '\n' {
-                        unquoted.push(escaped);
-                    }
-                    index = index.saturating_add(escaped.len_utf8());
-                }
-                Some(_) => {
-                    unquoted.push(ch);
-                    index = index.saturating_add(ch.len_utf8());
-                }
-            }
-        }
-
-        if quote.is_some() || start == index {
-            return None;
-        }
-
-        let raw = command.get(start..index)?.to_string();
-        tokens.push(PackageScriptShellToken {
-            kind: PackageScriptShellTokenKind::Word,
-            raw,
-            unquoted,
-            expands,
-            start,
-            end: index,
-        });
-    }
-
-    Some(tokens)
-}
-
-fn package_script_control_token(
-    command: &str,
-    index: usize,
-) -> Option<(PackageScriptShellTokenKind, usize)> {
-    let rest = command.get(index..)?;
-    if rest.starts_with("&&") {
-        return Some((PackageScriptShellTokenKind::AndIf, 2));
-    }
-    if rest.starts_with("||") {
-        return Some((PackageScriptShellTokenKind::OrIf, 2));
-    }
-    if rest.starts_with(';') {
-        return Some((PackageScriptShellTokenKind::Sequence, 1));
-    }
-    if rest.starts_with('|') {
-        return Some((PackageScriptShellTokenKind::Pipe, 1));
-    }
-    None
-}
-
 fn classify_package_script_segment(
     tokens: &[PackageScriptShellToken],
     final_segment: bool,
@@ -5081,15 +5029,6 @@ fn skip_package_manager_exec_options(
     skip_shell_env_assignments(tokens, index)
 }
 
-fn package_script_runtime_from_word(word: &str) -> Option<PackageScriptRuntime> {
-    match word {
-        "node" | "node.exe" => Some(PackageScriptRuntime::Node),
-        "bun" | "bun.exe" => Some(PackageScriptRuntime::Bun),
-        "franken-node" | "franken-node.exe" => Some(PackageScriptRuntime::FrankenNode),
-        _ => None,
-    }
-}
-
 fn package_script_entry_index(
     tokens: &[PackageScriptShellToken],
     runtime_index: usize,
@@ -5199,14 +5138,6 @@ fn is_package_script_entry_path(token: &str, runtime: PackageScriptRuntime) -> b
         return false;
     }
     is_script_operand(token, runtime)
-}
-
-fn is_script_operand(operand: &str, runtime: PackageScriptRuntime) -> bool {
-    if smoke_directory::explicit(operand) {
-        runtime != PackageScriptRuntime::Bun
-    } else {
-        is_graph_source_file(Path::new(operand))
-    }
 }
 
 fn unquote_script_token(token: &str) -> &str {

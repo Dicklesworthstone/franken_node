@@ -1,79 +1,164 @@
-//! Resolve a package's explicitly declared smoke script without starting npm
-//! or a shell. Forwarded words keep their already-decoded argument boundaries.
+//! Plan a package's complete bounded smoke sequence without starting npm or
+//! a shell. Forwarded words retain their already-decoded argument boundaries.
 
-use super::{MAX_TOTAL_FINDINGS, literal_smoke_words, parse_migration_smoke_words};
+use super::smoke_words::{
+    MAX_SCRIPT_TOKENS, PackageScriptShellToken, PackageScriptShellTokenKind,
+    parse_migration_smoke_words, tokenize_package_script_command,
+};
 use serde_json::Value;
 
+pub(super) const MAX_SMOKE_STEPS: usize = 64;
+const MAX_EXPANDED_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ScriptTarget {
     pub(super) label: String,
     pub(super) entry_path: String,
     pub(super) arguments: Vec<String>,
 }
 
-pub(super) fn resolve(scripts: Option<&Value>, initial: &str) -> Result<ScriptTarget, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ScriptPlan {
+    pub(super) steps: Vec<ScriptTarget>,
+}
+
+pub(super) fn resolve(scripts: Option<&Value>, initial: &str) -> Result<ScriptPlan, String> {
     let scripts = scripts
         .and_then(Value::as_object)
         .ok_or_else(|| "package scripts must be an object".to_owned())?;
-    let mut name = initial.to_owned();
-    let mut chain = Vec::new();
-    let mut forwarded = Vec::new();
-    loop {
-        if chain.contains(&name) {
+    let mut planner = Planner {
+        scripts,
+        chain: Vec::new(),
+        steps: Vec::new(),
+        remaining_tokens: MAX_SCRIPT_TOKENS,
+        remaining_bytes: MAX_EXPANDED_BYTES,
+    };
+    planner.expand(initial, Vec::new())?;
+    Ok(ScriptPlan {
+        steps: planner.steps,
+    })
+}
+
+struct Planner<'a> {
+    scripts: &'a serde_json::Map<String, Value>,
+    chain: Vec<String>,
+    steps: Vec<ScriptTarget>,
+    remaining_tokens: usize,
+    remaining_bytes: usize,
+}
+
+impl Planner<'_> {
+    fn expand(
+        &mut self,
+        name: &str,
+        forwarded: Vec<PackageScriptShellToken>,
+    ) -> Result<(), String> {
+        if self.chain.iter().any(|ancestor| ancestor == name) {
             return Err(format!("cyclic npm script delegation at scripts.{name}"));
         }
-        if chain.len() == 16 {
+        if self.chain.len() == 16 {
             return Err("npm script delegation exceeds 16 scripts".into());
         }
-        let command = scripts.get(&name).and_then(Value::as_str).ok_or_else(|| {
-            format!("runtime smoke requires scripts.{name} to be a string command")
-        })?;
+        let command = self
+            .scripts
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!("runtime smoke requires scripts.{name} to be a string command")
+            })?;
         for hook in [format!("pre{name}"), format!("post{name}")] {
-            if scripts
+            if self
+                .scripts
                 .get(&hook)
                 .is_some_and(|value| value.as_str().is_none_or(|text| !text.trim().is_empty()))
             {
                 return Err(format!("scripts.{name} has lifecycle hook scripts.{hook}"));
             }
         }
-        chain.push(name);
-        let mut words = literal_smoke_words(command)?;
-        if words.len() + forwarded.len() > MAX_TOTAL_FINDINGS {
-            return Err("forwarded npm script arguments exceed the token limit".into());
-        }
-        words.append(&mut forwarded);
-        if words[0].unquoted != "npm" {
-            let (entry_path, arguments) = parse_migration_smoke_words(&words)?;
-            let label = chain
-                .iter()
-                .map(|name| format!("scripts.{name}"))
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            return Ok(ScriptTarget {
-                label,
-                entry_path,
-                arguments,
-            });
-        }
-
-        let [_, action, target, tail @ ..] = words.as_slice() else {
-            return Err("expected npm run <declared script>".into());
-        };
-        if !matches!(action.unquoted.as_str(), "run" | "run-script") {
-            return Err("only explicit npm run or run-script delegation is supported".into());
-        }
-        if target.unquoted.is_empty()
-            || target.unquoted.starts_with('-')
-            || !target.unquoted.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_' | b'.')
+        let forwarded_bytes = forwarded
+            .iter()
+            .try_fold(0_usize, |total, word| {
+                total.checked_add(word.unquoted.len())
+            })
+            .ok_or_else(|| "expanded npm script byte limit exceeded".to_owned())?;
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(command.len())
+            .and_then(|remaining| remaining.checked_sub(forwarded_bytes))
+            .ok_or_else(|| "expanded npm script byte limit exceeded".to_owned())?;
+        let tokens = tokenize_package_script_command(command)
+            .ok_or_else(|| "unsupported shell syntax or token limit".to_owned())?;
+        self.remaining_tokens = self
+            .remaining_tokens
+            .checked_sub(tokens.len())
+            .and_then(|remaining| remaining.checked_sub(forwarded.len()))
+            .ok_or_else(|| "expanded npm script arguments exceed the token limit".to_owned())?;
+        if tokens.is_empty()
+            || tokens.iter().any(|token| {
+                !matches!(
+                    token.kind,
+                    PackageScriptShellTokenKind::Word | PackageScriptShellTokenKind::AndIf
+                ) || token.expands
+                    || token.unquoted.contains('\0')
             })
         {
-            return Err("npm delegation requires a literal local script name".into());
+            return Err("smoke supports only literal runtime commands joined by &&".into());
         }
-        if tail.first().is_some_and(|word| word.unquoted != "--") {
-            return Err("npm script arguments require an explicit -- separator".into());
+        let mut segments: Vec<Vec<_>> = tokens
+            .split(|token| token.kind == PackageScriptShellTokenKind::AndIf)
+            .map(<[_]>::to_vec)
+            .collect();
+        if segments.iter().any(Vec::is_empty) {
+            return Err("smoke sequence has an empty command around &&".into());
         }
-        name = target.unquoted.clone();
-        forwarded = words.into_iter().skip(4).collect();
+        // npm appends individually escaped argv to the command text. It
+        // therefore reaches only the final syntactic command, recursively.
+        segments
+            .last_mut()
+            .expect("nonempty command")
+            .extend(forwarded);
+        self.chain.push(name.to_owned());
+        for words in segments {
+            if words[0].unquoted != "npm" {
+                let (entry_path, arguments) = parse_migration_smoke_words(&words)?;
+                if self.steps.len() == MAX_SMOKE_STEPS {
+                    return Err("smoke sequence exceeds 64 executable steps".into());
+                }
+                let label = self
+                    .chain
+                    .iter()
+                    .map(|name| format!("scripts.{name}"))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                self.steps.push(ScriptTarget {
+                    label,
+                    entry_path,
+                    arguments,
+                });
+                continue;
+            }
+            let [_, action, target, tail @ ..] = words.as_slice() else {
+                return Err("expected npm run <declared script>".into());
+            };
+            if !matches!(action.unquoted.as_str(), "run" | "run-script") {
+                return Err("only explicit npm run or run-script delegation is supported".into());
+            }
+            if target.unquoted.is_empty()
+                || target.unquoted.starts_with('-')
+                || !target.unquoted.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_' | b'.')
+                })
+            {
+                return Err("npm delegation requires a literal local script name".into());
+            }
+            if tail.first().is_some_and(|word| word.unquoted != "--") {
+                return Err("npm script arguments require an explicit -- separator".into());
+            }
+            let target = target.unquoted.clone();
+            self.expand(&target, words.into_iter().skip(4).collect())?;
+        }
+        self.chain.pop();
+        Ok(())
     }
 }
 
@@ -91,20 +176,15 @@ mod tests {
         });
         let expected = ["inner", "outer arg", "", "--"];
         let baseline = resolve(Some(&scripts), "test").unwrap();
-        assert_eq!(baseline.arguments, expected);
+        assert_eq!(baseline.steps[0].arguments, expected);
         assert_eq!(
-            baseline.label,
+            baseline.steps[0].label,
             "scripts.test -> scripts.verify -> scripts.test:unit"
         );
-        let rewrite = super::super::classify_package_script_command("test:unit", "node spec.js", std::path::Path::new("."))
-            .unwrap()
-            .unwrap()
-            .rewritten_command
-            .unwrap();
-        scripts["test:unit"] = json!(rewrite);
+        scripts["test:unit"] = json!("franken-node run --console-only spec.js --");
         let native = resolve(Some(&scripts), "test").unwrap();
-        assert_eq!(native.arguments, expected);
-        assert_eq!(native.entry_path, "spec.js");
+        assert_eq!(native.steps[0].arguments, expected);
+        assert_eq!(native.steps[0].entry_path, "spec.js");
     }
 
     #[test]
@@ -112,7 +192,7 @@ mod tests {
         for scripts in [
             json!({"test":"npm run unit", "unit":"npm run test"}),
             json!({"test":"npm run unit", "unit":"node app.js", "postunit":"node cleanup.js"}),
-            json!({"test":"npm run unit", "unit":"node app.js && node other.js"}),
+            json!({"test":"npm run unit", "unit":"node app.js && echo ignored"}),
             json!({"test":"npm run unit -- $MODE", "unit":"node app.js"}),
             json!({"test":"npm run --workspace sub unit", "unit":"node app.js"}),
             json!({"test":"npm run unit --if-present", "unit":"node app.js"}),

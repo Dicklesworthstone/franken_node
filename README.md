@@ -4350,6 +4350,45 @@ Stage details:
    `franken-node fleet release --incident <migration-id>` emits the
    signed release receipt and waits for fleet convergence.
 
+### Native smoke sequences
+
+On Linux, when the resolved migration policy permits native smoke and the captured
+project has no test inventory, a declared smoke script can run a bounded sequence:
+
+```json
+{
+  "scripts": {
+    "smoke": "node scripts/prepare.cjs && node generated/check.cjs"
+  }
+}
+```
+
+Each command runs on native franken-node in the same private captured workspace.
+The first command may create the next command's entrypoint. Targets are resolved
+immediately before their turn, while the complete command plan is fixed before
+execution. The original checkout remains outside that working copy.
+
+The planner accepts literal runtime invocations and declared `npm run` /
+`npm run-script` delegation joined by `&&`. Quoted operators, empty arguments
+and guest argument separators retain their argument boundaries; forwarded npm
+arguments reach the final command of the delegated script. Unsupported commands,
+shell expansion, other control operators, lifecycle hooks and delegation cycles
+refuse the complete plan before any command starts. Plans are bounded to 64
+runtime steps, 16 nested script delegations and 1,000 expanded tokens.
+
+The sequence shares one 10-second runtime deadline and retains the original
+project's operator controls across all steps, including generated entrypoints. A process failure,
+policy refusal, timeout or invalid native receipt stops the sequence before the
+next target is resolved. Each successful step's emitted native receipt must match
+its persisted receipt before another step may overwrite that file.
+
+Successful validation reports expose `runtime_smoke`. A sequence uses
+`franken-node/migrate-validate-runtime-smoke/v2` with ordered step records for
+the target, arguments, exit status, stream hashes and native receipt digest.
+Single-command smoke retains its v1 receipt. These receipts describe native smoke;
+the required Node/Bun/native inventory comparison continues to enforce its own
+policy and cannot be satisfied by smoke success.
+
 `franken-node migrate-report` produces a single-document operator
 assessment that summarizes the audit and (if run) the validation result
 in HTML or JSON. It honors the same migration validation policy and supports

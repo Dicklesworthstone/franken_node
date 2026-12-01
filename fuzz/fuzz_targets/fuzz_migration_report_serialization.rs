@@ -178,6 +178,7 @@ fn validate_report(input: &FuzzInput) -> MigrationValidateReport {
             .collect(),
         blocking_findings,
         warning_findings,
+        runtime_smoke: None,
         #[cfg(target_os = "linux")]
         dependency_admission: None,
         #[cfg(target_os = "linux")]

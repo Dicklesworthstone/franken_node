@@ -42,6 +42,10 @@ path = "apply.rs"
 name = "franken-migration-fix"
 path = "fix.rs"
 
+[[bin]]
+name = "franken-migration-smoke-tests"
+path = "smoke_tests.rs"
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }

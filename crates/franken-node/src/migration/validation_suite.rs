@@ -1098,13 +1098,27 @@ pub fn with_captured_dependency_inputs<T>(
     expected: &[MetadataInput],
     execute: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
+    with_captured_dependency_inputs_until(project, expected, |staged, _| execute(staged))
+}
+
+/// The callback inherits the capture deadline; a multi-step smoke operation
+/// must not obtain a fresh total budget after staging or between subprocesses.
+pub fn with_captured_dependency_inputs_until<T>(
+    project: &Path,
+    expected: &[MetadataInput],
+    execute: impl FnOnce(&Path, Instant) -> Result<T>,
+) -> Result<T> {
     let deadline = Instant::now() + TOTAL_TIMEOUT;
     let snapshot = Snapshot::capture(project, deadline)?;
     ensure!(
         snapshot.tests()?.is_empty(),
         "test suite appeared before smoke capture; rerun validation to measure the captured tests"
     );
-    snapshot.with_dependency_inputs(expected, deadline, execute)
+    snapshot.with_dependency_inputs(expected, deadline, |staged| {
+        let result = execute(staged, deadline)?;
+        budget(deadline)?;
+        Ok(result)
+    })
 }
 
 fn run_if_present_with(

@@ -415,6 +415,28 @@ impl AdmittedSafeModeProject {
         crate::ops::native_session_inventory::enforce_reference_admission(&self.root)?;
         Ok(())
     }
+
+    /// Retain containment for a planned descendant directory even before a
+    /// build creates it. The canonical project was admitted independently;
+    /// this relative scope adds restrictions and never grants file access.
+    /// Do not canonicalize live paths here: a guest may rename an ancestor,
+    /// but that must not detach execution from the retained operator scope.
+    pub fn enforce_relative_execution_scope(&self, directory: &std::path::Path) -> anyhow::Result<()> {
+        use std::path::Component;
+        anyhow::ensure!(
+            !directory.is_absolute()
+                && directory.as_os_str().as_encoded_bytes().len() <= 4096
+                && !directory.as_os_str().as_encoded_bytes().contains(&0)
+                && directory.components().count() <= 128
+                && directory.components().all(|component| matches!(component, Component::Normal(_))),
+            "planned execution scope must be a bounded normalized project-relative directory"
+        );
+        let scope = self.root.join(directory);
+        enforce_safe_mode_ancestors(&scope)?;
+        #[cfg(feature = "engine")]
+        crate::ops::native_session_inventory::enforce_reference_admission(&scope)?;
+        Ok(())
+    }
 }
 
 /// Check a whole project, including empty projects and ancestor restrictions.
