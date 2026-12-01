@@ -610,7 +610,7 @@ fn build(
             budget.retain(&diagnostic)?;
             diagnostics.push(diagnostic);
         }
-        for mut load in loads {
+        for load in loads {
             let mode = load.kind.mode();
             let conditions = if load.type_only {
                 Vec::new()
@@ -621,8 +621,17 @@ fn build(
             resolver.mappings.clear();
             let commonjs_search = load.commonjs_search(&id)?;
             let from_resolved_filename = load.resolved_filename_request.is_some();
+            // Normalize the metadata operand in its original module context
+            // before replacing an enclosing load with the selected filename.
+            // That outer route has no dirname authority of its own.
+            let mut specifier = if load.normalized_dirname_request {
+                let request = load.specifier.as_deref().ok_or_else(limit)?;
+                Some(normalized_dirname_specifier(&id, request)?)
+            } else {
+                load.specifier
+            };
             let metadata_request = if from_resolved_filename {
-                load.specifier.take()
+                specifier.take()
             } else {
                 None
             };
@@ -630,12 +639,6 @@ fn build(
                 (commonjs_search, None)
             } else {
                 (None, commonjs_search)
-            };
-            let specifier = if load.normalized_dirname_request {
-                let request = load.specifier.as_deref().ok_or_else(limit)?;
-                Some(normalized_dirname_specifier(&id, request)?)
-            } else {
-                load.specifier
             };
             let mut edge = SourceEdge {
                 importer: id.clone(),
@@ -650,8 +653,9 @@ fn build(
                             | LoadKind::DynamicImport
                     ),
                 specifier,
-                dirname_request: load.dirname_request,
-                normalized_dirname_request: load.normalized_dirname_request,
+                dirname_request: load.dirname_request && !from_resolved_filename,
+                normalized_dirname_request: load.normalized_dirname_request
+                    && !from_resolved_filename,
                 resolved_filename_request: load.resolved_filename_request,
                 commonjs_search,
                 import_attributes: load.import_attributes,
@@ -732,7 +736,7 @@ fn build(
                         resolver.request_from_paths(parent(&id.path), request, paths)
                     }
                     _ => resolver.request(
-                        if edge.normalized_dirname_request { "" } else { parent(&id.path) },
+                        if load.normalized_dirname_request { "" } else { parent(&id.path) },
                         request,
                         mode,
                         0,
@@ -3291,7 +3295,7 @@ fn scan(
                 && !erased
                 && !lookup_paths
                 && matches!(kind, LoadKind::Require | LoadKind::RequireResolve)
-                && let Some(requests) = capture_dirname_requests(argument, text, &strings)
+                && let Some(requests) = capture_dirname_requests(literal_argument, text, &strings)
             {
                 let stable = match directory_origin_stable {
                     Some(stable) => stable,
@@ -3313,7 +3317,7 @@ fn scan(
                 && !erased
                 && !lookup_paths
                 && matches!(kind, LoadKind::Require | LoadKind::RequireResolve)
-                && runtime_operand(argument).kind() == "call_expression"
+                && runtime_operand(literal_argument).kind() == "call_expression"
             {
                 if path_bindings.is_none() {
                     path_bindings = Some(PathFunctionBindings::discover(
@@ -3321,7 +3325,7 @@ fn scan(
                     )?);
                 }
                 if let Some(requests) = path_bindings.as_ref().and_then(|bindings| {
-                    bindings.dirname_requests(argument, text, &strings)
+                    bindings.dirname_requests(literal_argument, text, &strings)
                 }) {
                     let stable = match directory_origin_stable {
                         Some(stable) => stable,
@@ -5448,6 +5452,130 @@ mod tests {
                 inner.kind == LoadKind::RequireResolve
                     && Some(&inner.site) == outer.resolved_filename_request.as_ref()
                     && inner.target == outer.target));
+        }
+    }
+
+    #[test]
+    fn nested_require_resolve_module_paths_preserve_metadata_origins() {
+        for (entry, source, target, normalized) in [
+            (
+                "nested/app.cjs",
+                "require(require.resolve(__dirname + '/lib/entry.cjs'));",
+                "nested/lib/entry.cjs",
+                false,
+            ),
+            (
+                "nested/app.cjs",
+                "const suffix='/lib/entry.cjs'; const lookup=require.resolve; require(lookup(`${__dirname}${suffix}`));",
+                "nested/lib/entry.cjs",
+                false,
+            ),
+            (
+                "nested/app.cjs",
+                "const path=require('node:path'); require(require.resolve(path.join(__dirname,'lib','.','entry.cjs')));",
+                "nested/lib/entry.cjs",
+                true,
+            ),
+            (
+                "nested/app.cjs",
+                "const {resolve:locate}=require('node:path'); require(require.resolve(locate(__dirname,'..','root.cjs')));",
+                "root.cjs",
+                true,
+            ),
+            (
+                "nested/app.cjs",
+                "require(require.resolve(require('node:path').join(__dirname,'lib','entry.cjs')));",
+                "nested/lib/entry.cjs",
+                true,
+            ),
+            (
+                "nested/app.mjs",
+                "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(load.resolve(import.meta.dirname + '/lib/entry.cjs'));",
+                "nested/lib/entry.cjs",
+                false,
+            ),
+            (
+                "nested/app.mjs",
+                "import {join} from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(load.resolve(join(import.meta.dirname,'lib','entry.cjs')));",
+                "nested/lib/entry.cjs",
+                true,
+            ),
+            (
+                "nested/app.cts",
+                "const suffix:string='entry.cjs'; const path=require('node:path'); require((require.resolve(path.join(__dirname,'lib',suffix)) as string));",
+                "nested/lib/entry.cjs",
+                true,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), entry, source);
+            put(root.path(), "nested/lib/entry.cjs", "module.exports=require('./child.cjs');");
+            put(root.path(), "nested/lib/child.cjs", "module.exports=42;");
+            put(root.path(), "root.cjs", "module.exports=require('./nested/lib/child.cjs');");
+            let captured = capture(root.path(), entry, GraphOptions::default()).unwrap();
+            assert!(captured.report.diagnostics.is_empty(), "{source}: {:?}", captured.report);
+            let outer = captured.report.edges.iter()
+                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            assert_eq!(outer.state, EdgeState::Resolved, "{source}: {:?}", captured.report);
+            assert_eq!(outer.specifier, Some(format!("./{target}")));
+            assert_eq!(outer.target.as_ref().unwrap().path, target);
+            assert!(!outer.dirname_request && !outer.normalized_dirname_request);
+            assert!(outer.commonjs_search.is_none() && outer.mappings.is_empty());
+            let inner = captured.report.edges.iter().find(|edge|
+                edge.kind == LoadKind::RequireResolve
+                    && Some(&edge.site) == outer.resolved_filename_request.as_ref()).unwrap();
+            assert_eq!(inner.target, outer.target);
+            assert_eq!(inner.normalized_dirname_request, normalized);
+            assert_eq!(inner.dirname_request, !normalized);
+            assert_eq!(inner.importer, outer.importer);
+            assert_eq!(inner.conditions, outer.conditions);
+            assert!(paths(&captured).contains(&"nested/lib/child.cjs"));
+            let encoded = capsule::encode(&captured).unwrap();
+            put(root.path(), target, "require('./mutable-replacement.cjs');");
+            let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+            assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
+                serde_json::to_value(captured.report()).unwrap());
+        }
+    }
+
+    #[test]
+    fn nested_require_resolve_module_paths_refuse_unproved_or_rebased_origins() {
+        for source in [
+            "__dirname='/tmp'; require(require.resolve(__dirname + '/dep.cjs'));",
+            "function f(__dirname){require(require.resolve(__dirname + '/dep.cjs'));}",
+            "const path=require('node:path'); path.join=other; require(require.resolve(path.join(__dirname,'dep.cjs')));",
+            "const path=require('node:path'); observe(path); require(require.resolve(path.join(__dirname,'dep.cjs')));",
+            "const {join}=require('node:path'); observe(join); require(require.resolve(join(__dirname,'dep.cjs')));",
+            "const path=require('node:path'); require(require.resolve(path.join(__dirname,unknown)));",
+            "const path=require('node:path'); require(require.resolve(path.resolve(__dirname,'/tmp/dep.cjs')));",
+            "require(require.resolve(__dirname + '/dep.cjs',{paths:['.']}));",
+            "const path=require('node:path'); require(require.resolve(path.join(__dirname,'dep.cjs'),{paths:['.']}));",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "app.cjs", source);
+            put(root.path(), "dep.cjs", "module.exports=42;");
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!captured.report.fully_resolved, "{source}");
+            assert!(captured.report.edges.iter().any(|edge|
+                edge.kind == LoadKind::Require && edge.state == EdgeState::NonLiteral),
+                "unproved outer load lost its refusal: {source}");
+            assert!(captured.report.edges.iter().all(|edge|
+                edge.resolved_filename_request.is_none()), "{source}");
+            assert_eq!(paths(&captured), ["app.cjs"], "{source}");
+        }
+        for operand in [
+            "__dirname + '/missing.cjs'",
+            "require('node:path').join(__dirname,'missing.cjs')",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "app.cjs", &format!("require(require.resolve({operand}));"));
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let outer = captured.report.edges.iter()
+                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            assert_eq!(outer.state, EdgeState::NonLiteral);
+            assert!(outer.target.is_none() && outer.specifier.is_none());
+            assert!(!outer.dirname_request && !outer.normalized_dirname_request);
+            assert_eq!(outer.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
         }
     }
 

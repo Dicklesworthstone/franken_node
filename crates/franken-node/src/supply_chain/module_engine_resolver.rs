@@ -3988,6 +3988,64 @@ import './plain.mjs' with {purpose:'configuration'};
     }
 
     #[test]
+    fn typescript_nested_dirname_filename_recipes_survive_normalization_and_replay() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("typed project");
+        let nested = "require(require.resolve(path.join(__dirname, '..', 'lib', 'value.cjs')))";
+        let source = format!(r#"
+import type {{ Missing }} from '../missing-types.d.ts';
+const path = require('node:path');
+const answer: number = {nested};
+module.exports = answer;
+"#);
+        put(&root, "src/app.cts", &source);
+        put(&root, "lib/value.cjs", "module.exports = 42;");
+        let graph = capture(&root, "src/app.cts", GraphOptions::default()).unwrap();
+        assert!(graph.report().diagnostics.is_empty());
+        assert!(!graph.report().probes.iter().any(|probe| probe.path.contains("missing-types")));
+        let module = graph.report().modules.iter().find(|module| module.id.path == "src/app.cts").unwrap();
+        for altered in [
+            source.replace(nested, "require.resolve(path.join(__dirname, '..', 'lib', 'value.cjs'))"),
+            source.replace("'value.cjs'", "'other.cjs'"),
+        ] {
+            assert_eq!(SourcePreparer::default().prepare(module, &altered, graph.report()).err().unwrap().code,
+                "ERR_MODULE_ENGINE_DEPENDENCY_DRIFT");
+        }
+        let pin = graph.report().input_hash.clone();
+        let encoded = capsule::encode(&graph).unwrap();
+        let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+        let policy = CapabilityPolicyHook::new(BTreeSet::from([
+            RuntimeCapability::ModuleLoad, RuntimeCapability::Builtin,
+        ]));
+        let entry = resolver.resolve(&resolver.entry_request(), &context(), &policy).unwrap();
+        assert_eq!(entry.module.record.syntax, ModuleSyntax::CommonJs);
+        assert_ne!(entry.module.record.source, source);
+        assert!(!entry.module.record.source.contains("import type"));
+        assert!(!entry.module.record.source.contains(": number"));
+        assert_eq!(entry.module.record.dependencies, vec![
+            ModuleDependency::new("node:path", ImportStyle::Require),
+            ModuleDependency::new("./lib/value.cjs", ImportStyle::Require),
+        ]);
+        assert!(resolver.preparation_reports().find(|report| report.path == "src/app.cts")
+            .unwrap().normalization_witness.is_some());
+        std::fs::rename(&root, parent.path().join("original-project")).unwrap();
+        put(&root, "src/app.cts", "throw Error('live typed entry was reopened');");
+        let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        let restored = Arc::new(CapturedEngineResolver::new(replayed, &pin).ok().unwrap());
+        assert_eq!(entry, restored.resolve(&restored.entry_request(), &context(), &policy).unwrap());
+        assert_eq!(resolver.preparation_reports().collect::<Vec<_>>(), restored.preparation_reports().collect::<Vec<_>>());
+        let destination = parent.path().join("unopened runtime");
+        let request = ModuleRequest::new(destination.join("lib/value.cjs").to_str().unwrap(), ImportStyle::Require)
+            .with_referrer(restored.entry_request().specifier)
+            .with_compatibility_mode(CompatibilityMode::NodeCompat);
+        let rooted = RootedCapturedEngineResolver { inner: restored, root: destination };
+        let metadata = rooted.resolve_metadata(&request, &context(), &policy).unwrap();
+        let loaded = rooted.resolve_shared(&request, &context(), &policy).unwrap();
+        assert_eq!(loaded.module.record.id, metadata.module.metadata.id);
+        assert_eq!(loaded.module.record.source, "module.exports = 42;");
+    }
+
+    #[test]
     fn typescript_angle_assertions_keep_shared_preparation_and_frozen_routes() {
         use frankenengine_engine::ts_normalization::prepare_source_entry_for_public_entrypoints;
 
@@ -4867,6 +4925,102 @@ console.log({loader}.resolve('./metadata-only.cjs').endsWith('/metadata-only.cjs
                     .collect::<Vec<_>>().join("\n") + "\n";
                 assert_eq!(actual, reference, "{lane:?}, esm={esm}");
             }
+        }
+    }
+
+    #[test]
+    fn native_nested_dirname_filename_loads_match_node_after_project_replacement() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("project with spaces");
+            put(&root, "src/app.cjs", r#"
+const path = require('node:path');
+const raw = require(require.resolve(__dirname + '/../lib/value.cjs'));
+const joined = require(require.resolve(path.join(__dirname, '..', 'lib', 'value.cjs')));
+const resolved = require(require.resolve(path.resolve(__dirname, '../lib/value.cjs')));
+console.log(raw === joined, joined === resolved, raw.answer, raw.leaf);
+console.log(require.resolve(path.join(__dirname, 'metadata-only.cjs')).endsWith('/src/metadata-only.cjs'));
+"#);
+            put(&root, "lib/value.cjs", "module.exports = {answer:42, leaf:require(require.resolve(__dirname + '/leaf.cjs'))};");
+            put(&root, "lib/leaf.cjs", "module.exports = 'leaf';");
+            put(&root, "src/metadata-only.cjs", "require('never-captured'); function { invalid");
+            let reference = node_reference_output(&root, "src/app.cjs");
+            assert_eq!(reference, "true true 42 leaf\ntrue\n");
+            let graph = capture(&root, "src/app.cjs", GraphOptions::default()).unwrap();
+            assert!(graph.report().diagnostics.is_empty());
+            assert_eq!(graph.report().modules.len(), 3);
+            assert_eq!(graph.report().edges.iter().filter(|edge| edge.resolved_filename_request.is_some()).count(), 4);
+            let encoded = capsule::encode(&graph).unwrap();
+            std::fs::rename(&root, parent.path().join("original-project")).unwrap();
+            put(&root, "src/app.cjs", "throw Error('live replacement was reopened');");
+            assert!(!root.join("lib/value.cjs").exists());
+            let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+            let result = execute_module_graph_with_policy_for_test(
+                &root, replayed, lane,
+                Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                    RuntimeCapability::ModuleLoad, RuntimeCapability::Builtin,
+                ]))), || {},
+            ).expect("nested dirname and path lookups load only captured source");
+            let actual = result.console_output.iter().map(|line| line.message.as_str())
+                .collect::<Vec<_>>().join("\n") + "\n";
+            assert_eq!(actual, reference, "{lane:?}");
+        }
+    }
+
+    #[test]
+    fn native_nested_dirname_filename_loads_reauthorize_after_metadata_and_cache_hits() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        struct RevokeFilename {
+            filename: String,
+            metadata: AtomicUsize,
+            loads: AtomicUsize,
+        }
+        impl ModulePolicyHook for RevokeFilename {
+            fn authorize_metadata(&self, _: &ModuleRequest, _: &ModuleMetadata, _: &ResolutionContext)
+                -> ResolutionResult<()>
+            {
+                self.metadata.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn authorize(&self, request: &ModuleRequest, record: &ModuleRecord, context: &ResolutionContext)
+                -> ResolutionResult<()>
+            {
+                if request.specifier == self.filename
+                    && self.loads.fetch_add(1, Ordering::Relaxed) > 0
+                {
+                    return Err(denied(ResolutionErrorCode::PolicyDenied,
+                        "resolved filename revoked after the first load", request, context, Some(&record.id)));
+                }
+                Ok(())
+            }
+        }
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "src/app.cjs", r#"
+const path = require('node:path');
+console.log(require(require.resolve(path.join(__dirname, '..', 'lib', 'value.cjs'))));
+try { require(require.resolve(__dirname + '/../lib/value.cjs')); }
+catch (error) { console.log('caught', error.code); }
+"#);
+            put(root.path(), "lib/value.cjs", "module.exports = 42;");
+            let policy = Arc::new(RevokeFilename {
+                filename: root.path().join("lib/value.cjs").to_str().unwrap().to_owned(),
+                metadata: AtomicUsize::new(0),
+                loads: AtomicUsize::new(0),
+            });
+            let failure = execute_captured_graph_with_policy_for_test(
+                root.path(), "src/app.cjs", lane, policy.clone(), || {},
+            ).expect_err("a metadata permit and cached value cannot bypass a later load denial");
+            assert_eq!(policy.metadata.load(Ordering::Relaxed), 2, "{lane:?}");
+            assert_eq!(policy.loads.load(Ordering::Relaxed), 2, "{lane:?}");
+            let detail = failure.to_string();
+            assert!(detail.contains("closed-world module resolution refused"), "{lane:?}: {detail}");
+            assert!(detail.contains("resolved filename revoked after the first load"), "{lane:?}: {detail}");
         }
     }
 

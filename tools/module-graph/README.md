@@ -512,8 +512,13 @@ captured importer and at the exact filename under its installed project root;
 an ordinary relative request cannot borrow the permission.
 
 Direct nested calls also support proved loader/metadata aliases, finite string
-operands and literal `options.paths` using the first successful lookup. Later
-search-root candidates and standalone metadata targets gain no executable
+operands and literal `options.paths` using the first successful lookup. Module
+dirname expressions and proved native `path.join` / `path.resolve` operands
+also work, for example `require(require.resolve(path.join(__dirname, 'lib', 'adapter.cjs')))`,
+including `import.meta.dirname` through a proved `createRequire` loader. The
+inner lookup keeps its dirname origin; the outer load accepts only the selected
+realpath. Explicit search roots cannot be combined with dirname-derived operands.
+Later search-root candidates and standalone metadata targets gain no executable
 authority. Stored filename results, arbitrary computations around a result,
 unbounded arguments and escaped or mutable resolver functions remain incomplete.
 Nested lookups with missing-file or builtin outcomes remain explicit incomplete
