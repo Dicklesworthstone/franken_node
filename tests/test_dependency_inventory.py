@@ -86,6 +86,31 @@ class DependencyInventoryTests(unittest.TestCase):
                      "devDependencies": {"test-addon": "npm:bcrypt@5"}}})
         self.assertEqual([row["name"] for row in self.scan()], ["web"])
 
+    def test_npm_peers_use_the_host_tree_and_respect_optional_metadata(self):
+        plugin = "node_modules/host/node_modules/@org/plugin"
+        records = {
+            plugin: {"version": "1", "peerDependencies": {
+                "api": "^2", "image": "npm:sharp@1", "maybe": "1"},
+                "peerDependenciesMeta": {"maybe": {"optional": True}}},
+            f"{plugin}/node_modules/api": {"version": "2"},
+            "node_modules/host/node_modules/image": {"name": "sharp", "version": "1"},
+        }
+        self.modern(records)
+        missing = [row for row in self.scan() if row["package_path"] is None]
+        self.assertEqual([(row["name"], row["dependency_kind"]) for row in missing],
+                         [("api", "peerDependencies")])
+        self.assertEqual(missing[0]["declared_in"], f"package-lock.json#packages/{plugin}")
+        records["node_modules/api"] = {"version": "2"}
+        self.modern(records)
+        self.assertFalse(any(row["package_path"] is None for row in self.scan()))
+
+    def test_npm_malformed_peer_flags_do_not_hide_required_declarations(self):
+        self.modern({"node_modules/plugin": {
+            "version": "1", "peerDependencies": {"api": "1"},
+            "peerDependenciesMeta": {"api": {"optional": "true"}}}})
+        with self.assertRaises(inventory.InventoryError):
+            self.scan()
+
     def test_npm_validates_required_edges_and_budgets_resolved_requests(self):
         self.modern({"node_modules/web": {"version": "1", "dependencies": ["bad"]}})
         with self.assertRaises(inventory.InventoryError):

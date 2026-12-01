@@ -255,6 +255,26 @@ def _modern(lock: dict, source: str, native: set[str], manifests: dict):
         last = len(components) - 1 - components[::-1].index("node_modules")
         installed_as = _name("/".join(components[last + 1:]))
         linked = _bool(original, "link")
+        if not linked:
+            peers = original.get("peerDependencies", {})
+            metadata = original.get("peerDependenciesMeta", {})
+            if not isinstance(peers, dict) or not isinstance(metadata, dict):
+                raise InventoryError("invalid npm peer dependency metadata")
+            required_peers = {}
+            for alias, request in peers.items():
+                flags = metadata.get(alias, {})
+                if not isinstance(flags, dict):
+                    raise InventoryError("invalid npm peer dependency flags")
+                _name(alias)
+                _string(request, "npm peer dependency request")
+                if not _bool(flags, "optional"):
+                    required_peers[alias] = request
+            if required_peers:
+                # A private copy inside the dependent cannot fulfill an npm
+                # peer. Look alongside that dependent, then at higher levels.
+                parent = "/".join(components[:last])
+                requests.append((f"{source}#packages/{location}", parent,
+                                 {"peerDependencies": required_peers}))
         record = original
         unresolved = False
         if linked:
