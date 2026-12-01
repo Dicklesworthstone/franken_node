@@ -3691,10 +3691,14 @@ pub struct FleetCertifyQuiescenceArgs {
 
 #[derive(Debug, Parser)]
 pub struct FleetExportEpochArgs {
-    /// Positive committed epoch to retrieve. Required by the handler so
-    /// --json failures remain structured. Export never creates a new epoch.
-    #[arg(long, default_value_t = 0)]
-    pub epoch: u64,
+    /// Positive committed epoch to retrieve.
+    #[arg(long)]
+    pub epoch: Option<u64>,
+
+    /// Stable ID supplied to certify-quiescence. Retrieves an existing
+    /// commit even when its epoch number or the original response was lost.
+    #[arg(long)]
+    pub id: Option<String>,
 
     /// Emit the original retained evidence, certificate and public commit proof.
     #[arg(long)]
@@ -6467,7 +6471,7 @@ mod parser_contract_extra_tests {
         let Command::Fleet(FleetCommand::ExportEpoch(args)) = cli.command else {
             return Err("expected historical fleet epoch export".into());
         };
-        assert_eq!(args.epoch, u64::MAX);
+        assert_eq!(args.epoch, Some(u64::MAX));
         assert!(args.json);
         assert!(
             parse(&[
@@ -6484,7 +6488,19 @@ mod parser_contract_extra_tests {
         let Command::Fleet(FleetCommand::ExportEpoch(args)) = cli.command else {
             return Err("expected handler-validated historical export".into());
         };
-        assert_eq!(args.epoch, 0);
+        assert_eq!(args.epoch, None);
+        let cli = parse(&[
+            "franken-node",
+            "fleet",
+            "export-epoch",
+            "--id",
+            "drain-west",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Command::Fleet(FleetCommand::ExportEpoch(args)) = cli.command else {
+            return Err("expected operation ID lookup".into());
+        };
+        assert_eq!(args.id.as_deref(), Some("drain-west"));
         Ok(())
     }
 

@@ -35591,10 +35591,13 @@ fn fleet_epoch_cli_payload(
 }
 
 fn handle_fleet_export_epoch(args: &cli::FleetExportEpochArgs) -> Result<()> {
-    anyhow::ensure!(
-        args.epoch > 0,
-        "`fleet export-epoch` requires a positive --epoch"
-    );
+    use control_plane::fleet_transport::FleetEpochCommitLookup;
+    let lookup = match (args.epoch, &args.id) {
+        (Some(epoch), None) => FleetEpochCommitLookup::Epoch(epoch),
+        (None, Some(id)) => FleetEpochCommitLookup::OperationId(id.clone()),
+        _ => anyhow::bail!("`fleet export-epoch` requires exactly one of --epoch or --id"),
+    };
+    lookup.validate()?;
     #[cfg(not(feature = "http-client"))]
     {
         anyhow::bail!("`fleet export-epoch` requires the `http-client` feature");
@@ -35614,7 +35617,7 @@ fn handle_fleet_export_epoch(args: &cli::FleetExportEpochArgs) -> Result<()> {
             anyhow::bail!("`fleet export-epoch` requires the HTTP coordinator");
         };
         let response = transport
-            .export_epoch_commit(args.epoch)
+            .find_epoch_commit(&lookup)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let proof = response.commit_proof.as_ref().ok_or_else(|| {
             anyhow::anyhow!("retained epoch has no independent coordinator commit proof")

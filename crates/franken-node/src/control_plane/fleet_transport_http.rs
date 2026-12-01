@@ -35,11 +35,12 @@ use super::fleet_transport::{
     FLEET_EPOCH_BARRIER_CERTIFIED_DRAIN_SCOPE, FLEET_EPOCH_QUIESCENCE_CERTIFICATE_SCHEMA,
     FLEET_SHARED_STATE_SCHEMA, FleetAcknowledgementStage, FleetActionLogCheckpoint,
     FleetActionRecord, FleetCertifiedEpochBoundary, FleetEpochBarrierOperation,
-    FleetEpochCommitProof, FleetEpochQuiescenceCertificate, FleetGuardedPolicyObservationScope,
-    FleetGuardedPolicyReceipt, FleetNativeDrainEvidence, FleetNativeDrainReadiness,
-    FleetSharedState, FleetTransport, FleetTransportError, GuardedFleetPolicyPublication,
-    MAX_GUARDED_POLICY_RECEIPT_BYTES, MAX_GUARDED_POLICY_REQUEST_BYTES,
-    MAX_GUARDED_POLICY_STALE_AFTER, MAX_NATIVE_SESSION_MAINTENANCE_HOLDS, NodeHealth, NodeStatus,
+    FleetEpochCommitLookup, FleetEpochCommitProof, FleetEpochQuiescenceCertificate,
+    FleetGuardedPolicyObservationScope, FleetGuardedPolicyReceipt, FleetNativeDrainEvidence,
+    FleetNativeDrainReadiness, FleetSharedState, FleetTransport, FleetTransportError,
+    GuardedFleetPolicyPublication, MAX_GUARDED_POLICY_RECEIPT_BYTES,
+    MAX_GUARDED_POLICY_REQUEST_BYTES, MAX_GUARDED_POLICY_STALE_AFTER,
+    MAX_NATIVE_SESSION_MAINTENANCE_HOLDS, NodeHealth, NodeStatus,
     fleet_epoch_operation_request_sha256, validate_action_id, validate_action_record,
     validate_node_status,
 };
@@ -67,6 +68,9 @@ pub const FLEET_HTTP_EPOCH_BARRIER_PATH: &str = "/v2/fleet/epoch-barrier";
 /// Operator-only retained commit export; append a canonical positive epoch.
 pub const FLEET_HTTP_EPOCH_COMMITS_PREFIX: &str = "/v2/fleet/epoch-commits/";
 pub const FLEET_HTTP_EPOCH_COMMIT_ROUTE: &str = "/v2/fleet/epoch-commits/{epoch}";
+/// Historical lookup by the stable ID supplied when proposing a barrier.
+pub const FLEET_HTTP_EPOCH_OPERATIONS_PREFIX: &str = "/v2/fleet/epoch-operations/";
+pub const FLEET_HTTP_EPOCH_OPERATION_ROUTE: &str = "/v2/fleet/epoch-operations/{id}";
 /// Request body bound for ordinary fleet routes. Guarded publication has its
 /// own larger bound because it retains the complete participant identities.
 pub const FLEET_HTTP_MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -364,10 +368,19 @@ impl FleetHttpEpochBarrierResponse {
         Ok(())
     }
 
-    fn validate_for_export(&self, epoch: u64) -> Result<(), FleetTransportError> {
+    fn validate_for_export(
+        &self,
+        lookup: &FleetEpochCommitLookup,
+    ) -> Result<(), FleetTransportError> {
+        let requested = match lookup {
+            FleetEpochCommitLookup::Epoch(epoch) => self.certificate.committed_epoch == *epoch,
+            FleetEpochCommitLookup::OperationId(id) => {
+                self.certificate.operation_id.as_ref() == Some(id)
+            }
+        };
         if self.schema_version != FLEET_HTTP_EPOCH_COMMIT_RESPONSE_SCHEMA
             || self.commit_proof.is_none()
-            || self.certificate.committed_epoch != epoch
+            || !requested
         {
             return Err(FleetTransportError::stale_state(
                 "coordinator did not return an independently signed commit for the requested epoch",
@@ -1040,17 +1053,26 @@ impl HttpFleetTransport {
         &self,
         epoch: u64,
     ) -> Result<FleetHttpEpochBarrierResponse, FleetTransportError> {
-        if epoch == 0 {
-            return Err(FleetTransportError::serialization(
-                "a committed fleet epoch must be positive",
-            ));
-        }
-        let mut response: FleetHttpEpochBarrierResponse = self.get_json_with_limit(
-            &format!("{FLEET_HTTP_EPOCH_COMMITS_PREFIX}{epoch}"),
-            true,
-            MAX_GUARDED_POLICY_RECEIPT_BYTES as u64,
-        )?;
-        response.validate_for_export(epoch)?;
+        self.find_epoch_commit(&FleetEpochCommitLookup::Epoch(epoch))
+    }
+
+    /// Retrieve the original commit proof using either historical identity.
+    pub fn find_epoch_commit(
+        &self,
+        lookup: &FleetEpochCommitLookup,
+    ) -> Result<FleetHttpEpochBarrierResponse, FleetTransportError> {
+        lookup.validate()?;
+        let path = match lookup {
+            FleetEpochCommitLookup::Epoch(epoch) => {
+                format!("{FLEET_HTTP_EPOCH_COMMITS_PREFIX}{epoch}")
+            }
+            FleetEpochCommitLookup::OperationId(id) => {
+                format!("{FLEET_HTTP_EPOCH_OPERATIONS_PREFIX}{id}")
+            }
+        };
+        let mut response: FleetHttpEpochBarrierResponse =
+            self.get_json_with_limit(&path, true, MAX_GUARDED_POLICY_RECEIPT_BYTES as u64)?;
+        response.validate_for_export(lookup)?;
         // This read-only route retrieves an existing commit. Older servers
         // omit the unsigned transport hint; the verified epoch and proof
         // establish its identity independently of that presentation field.
@@ -1221,10 +1243,14 @@ mod tests {
         );
         response.schema_version = FLEET_HTTP_EPOCH_COMMIT_RESPONSE_SCHEMA.to_owned();
         response.validate_for_request(&request).unwrap();
-        response.validate_for_export(8).unwrap();
+        response
+            .validate_for_export(&FleetEpochCommitLookup::Epoch(8))
+            .unwrap();
         response.already_committed = true;
         response.validate_for_request(&request).unwrap();
-        response.validate_for_export(8).unwrap();
+        response
+            .validate_for_export(&FleetEpochCommitLookup::Epoch(8))
+            .unwrap();
 
         for field in 0..4 {
             let mut changed = request.clone();
@@ -1326,7 +1352,9 @@ mod tests {
         // Historical servers omitted the unsigned transport hint. Existing
         // independently signed exports retain their verification contract.
         assert!(!response.already_committed);
-        response.validate_for_export(8).unwrap();
+        response
+            .validate_for_export(&FleetEpochCommitLookup::Epoch(8))
+            .unwrap();
         let root_bytes: [u8; 32] = hex::decode(
             fixture["coordinator_trust"]["coordinator_public_key_hex"]
                 .as_str()
@@ -1364,7 +1392,7 @@ mod tests {
             .attest_committed(authorization, &response.evidence, &response.certificate)
             .unwrap();
         assert!(
-            response.validate_for_export(8).is_err(),
+            response.validate_for_export(&FleetEpochCommitLookup::Epoch(8)).is_err(),
             "legacy claims cannot be exported as public proof"
         );
         response.commit_proof = Some(proof);
@@ -1374,8 +1402,19 @@ mod tests {
         );
         response.schema_version = FLEET_HTTP_EPOCH_COMMIT_RESPONSE_SCHEMA.to_owned();
         response.validate_for_request(&request).unwrap();
-        response.validate_for_export(8).unwrap();
-        assert!(response.validate_for_export(7).is_err());
+        response
+            .validate_for_export(&FleetEpochCommitLookup::Epoch(8))
+            .unwrap();
+        assert!(
+            response
+                .validate_for_export(&FleetEpochCommitLookup::Epoch(7))
+                .is_err()
+        );
+        assert!(
+            response
+                .validate_for_export(&FleetEpochCommitLookup::OperationId("unrelated".into()))
+                .is_err()
+        );
         response.commit_proof = None;
         assert!(
             response.validate_for_request(&request).is_err(),

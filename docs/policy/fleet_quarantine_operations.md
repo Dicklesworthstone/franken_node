@@ -195,7 +195,16 @@ coordinator URL and operator credential:
 franken-node fleet export-epoch --epoch 8 --json > fleet-epoch-8.json
 ```
 
-This calls operator-only `GET /v2/fleet/epoch-commits/8`. It returns the retained
+If the epoch number was lost, query the operation ID used with `fleet certify-quiescence --id`:
+
+```bash
+franken-node fleet export-epoch --id drain-west --json
+```
+
+The coordinator serves these operator-only reads at `GET /v2/fleet/epoch-commits/8` and
+`GET /v2/fleet/epoch-operations/drain-west`. An unknown operation returns HTTP 404
+for the observed snapshot. An original request still in progress may commit later.
+A successful lookup returns the retained
 evidence, certificate and deterministic commit proof without advancing the epoch,
 releasing admission holds, or refreshing node authentication. Original
 observation times remain intact even if the historical evidence has expired.

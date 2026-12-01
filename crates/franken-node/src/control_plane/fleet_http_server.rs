@@ -39,11 +39,11 @@ use crate::control_plane::control_epoch::EpochSigningKey;
 
 use super::fleet_transport::GuardedFleetNativeSessionResume;
 use super::fleet_transport::{
-    FleetAction, FleetActionRecord, FleetEpochCommitSigner, FleetGuardedPolicyObservationScope,
-    FleetTransport, FleetTransportError, GuardedFleetPolicyPublication,
-    MAX_GUARDED_POLICY_REQUEST_BYTES, MAX_GUARDED_POLICY_STALE_AFTER, NodeHealth, NodeStatus,
-    SeqlockControlPage, validate_action_record, validate_node_id, validate_node_status,
-    validate_zone_id,
+    FleetAction, FleetActionRecord, FleetEpochCommitLookup, FleetEpochCommitSigner,
+    FleetGuardedPolicyObservationScope, FleetTransport, FleetTransportError,
+    GuardedFleetPolicyPublication, MAX_GUARDED_POLICY_REQUEST_BYTES,
+    MAX_GUARDED_POLICY_STALE_AFTER, NodeHealth, NodeStatus, SeqlockControlPage,
+    validate_action_record, validate_node_id, validate_node_status, validate_zone_id,
 };
 use super::fleet_transport_durable::{
     DurableFleetTransport, FleetCertifiedMaintenanceAuthority, FleetMutationExecution,
@@ -52,7 +52,8 @@ use super::fleet_transport_http::FLEET_HTTP_GUARDED_RESUME_PATH;
 use super::fleet_transport_http::{
     FLEET_HTTP_ACTIONS_PATH, FLEET_HTTP_API_SCHEMA, FLEET_HTTP_EPOCH_BARRIER_PATH,
     FLEET_HTTP_EPOCH_COMMIT_RESPONSE_SCHEMA, FLEET_HTTP_EPOCH_COMMIT_ROUTE,
-    FLEET_HTTP_EPOCH_COMMITS_PREFIX, FLEET_HTTP_GUARDED_POLICY_PATH, FLEET_HTTP_HEALTH_PATH,
+    FLEET_HTTP_EPOCH_COMMITS_PREFIX, FLEET_HTTP_EPOCH_OPERATION_ROUTE,
+    FLEET_HTTP_EPOCH_OPERATIONS_PREFIX, FLEET_HTTP_GUARDED_POLICY_PATH, FLEET_HTTP_HEALTH_PATH,
     FLEET_HTTP_MAX_REQUEST_BYTES, FLEET_HTTP_NODES_PATH, FLEET_HTTP_STATE_PATH, FleetHttpAck,
     FleetHttpActionList, FleetHttpEpochBarrierRequest, FleetHttpEpochBarrierResponse,
     FleetHttpHealth, FleetHttpNodeList, FleetHttpProblem, FleetHttpState, bearer_token_matches,
@@ -1071,7 +1072,9 @@ impl FleetControlPlaneService {
             path
         };
         let epoch_export = path.strip_prefix(FLEET_HTTP_EPOCH_COMMITS_PREFIX);
-        let known_path = epoch_export.is_some()
+        let operation_export = path.strip_prefix(FLEET_HTTP_EPOCH_OPERATIONS_PREFIX);
+        let is_export = epoch_export.is_some() || operation_export.is_some();
+        let known_path = is_export
             || matches!(
                 path,
                 FLEET_HTTP_HEALTH_PATH
@@ -1162,7 +1165,7 @@ impl FleetControlPlaneService {
         }
         if matches!(&principal, FleetPrincipal::Node { .. })
             && request.method == "GET"
-            && (path == FLEET_HTTP_STATE_PATH || epoch_export.is_some())
+            && (path == FLEET_HTTP_STATE_PATH || is_export)
         {
             return FleetHttpResponse::problem(
                 403,
@@ -1175,22 +1178,31 @@ impl FleetControlPlaneService {
 
         let enrollment = self.node_credentials.clone();
 
-        if let Some(encoded_epoch) = epoch_export {
+        if is_export {
             if request.method != "GET" {
                 return method_not_allowed(request.method, path).into();
             }
-            let Some(epoch) = encoded_epoch
-                .parse::<u64>()
-                .ok()
-                .filter(|epoch| *epoch > 0 && epoch.to_string() == encoded_epoch)
-            else {
-                return FleetHttpResponse::problem(
-                    400,
-                    "bad_request",
-                    "FLEET_HTTP_INVALID_EPOCH",
-                    "a retained epoch must be a canonical positive decimal u64",
-                )
-                .into();
+            let lookup = if let Some(id) = operation_export {
+                let lookup = FleetEpochCommitLookup::OperationId(id.to_owned());
+                if let Err(error) = lookup.validate() {
+                    return invalid_record(&error).into();
+                }
+                lookup
+            } else {
+                let Some(epoch) = epoch_export.and_then(|raw| {
+                    raw.parse::<u64>()
+                        .ok()
+                        .filter(|epoch| *epoch > 0 && epoch.to_string() == raw)
+                }) else {
+                    return FleetHttpResponse::problem(
+                        400,
+                        "bad_request",
+                        "FLEET_HTTP_INVALID_EPOCH",
+                        "a retained epoch must be a canonical positive decimal u64",
+                    )
+                    .into();
+                };
+                FleetEpochCommitLookup::Epoch(epoch)
             };
             let Some(signer) = self.epoch_commit_signer.clone() else {
                 return FleetHttpResponse::problem(
@@ -1201,9 +1213,30 @@ impl FleetControlPlaneService {
                 ).into();
             };
             let key = Arc::clone(&self.epoch_signing_key);
+            let read_budget = budget.clone();
             return self.with_transport(&budget, move |transport, _| {
-                let (evidence, certificate, proof) =
-                    transport.export_epoch_commit(&key, &signer, epoch)?;
+                let retained = transport.find_epoch_commit(&key, &signer, &lookup, || {
+                    if read_budget.permits_start() {
+                        Ok(())
+                    } else {
+                        Err(FleetTransportError::stale_state(
+                            "fleet epoch lookup expired or was cancelled",
+                        ))
+                    }
+                })?;
+                let Some((evidence, certificate, proof)) = retained else {
+                    return match lookup {
+                        FleetEpochCommitLookup::OperationId(_) => Ok(FleetHttpResponse::problem(
+                            404,
+                            "not_found",
+                            "FLEET_HTTP_EPOCH_OPERATION_NOT_COMMITTED",
+                            "no committed barrier with this operation ID in the observed history",
+                        )),
+                        FleetEpochCommitLookup::Epoch(_) => Err(FleetTransportError::stale_state(
+                            "requested fleet epoch has not committed",
+                        )),
+                    };
+                };
                 Ok(FleetHttpResponse::json(
                     200,
                     "ok",
@@ -2011,6 +2044,7 @@ fn build_fleet_app(
         .post(FLEET_HTTP_GUARDED_RESUME_PATH, route("POST"))
         .post(FLEET_HTTP_EPOCH_BARRIER_PATH, route("POST"))
         .get(FLEET_HTTP_EPOCH_COMMIT_ROUTE, route("GET"))
+        .get(FLEET_HTTP_EPOCH_OPERATION_ROUTE, route("GET"))
         .get(FLEET_HTTP_NODES_PATH, route("GET"))
         .post(FLEET_HTTP_NODES_PATH, route("POST"))
         .get(FLEET_HTTP_STATE_PATH, route("GET"))
@@ -3072,6 +3106,28 @@ mod tests {
     fn epoch_commit_export_requires_operator_and_canonical_retained_epoch() {
         let root = ed25519_dalek::SigningKey::from_bytes(&[51; 32]);
         let (_dir, service) = service_with_epoch_signer(&root, Some(coordinator_signer()));
+        for id in ["operation-one", "bad!id"] {
+            let path = format!("{FLEET_HTTP_EPOCH_OPERATIONS_PREFIX}{id}");
+            assert_eq!(service.handle(request("GET", &path, None, b"")).status, 401);
+            assert_eq!(
+                service
+                    .handle(request(
+                        "GET",
+                        &path,
+                        Some(&format!("Bearer {NODE_TOKEN}")),
+                        b""
+                    ))
+                    .status,
+                403
+            );
+        }
+        let path = format!("{FLEET_HTTP_EPOCH_OPERATIONS_PREFIX}bad!id");
+        assert_eq!(
+            service
+                .handle(request("GET", &path, Some(&bearer()), b""))
+                .status,
+            422
+        );
         let path = format!("{FLEET_HTTP_EPOCH_COMMITS_PREFIX}1");
         assert_eq!(service.handle(request("GET", &path, None, b"")).status, 401);
         assert_eq!(

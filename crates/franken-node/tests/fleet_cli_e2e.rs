@@ -8711,10 +8711,21 @@ fn fleet_http_epoch_barrier_certifies_quiescence_across_enrolled_supervisors_and
     let node_token_path = dir.path().join("node.token");
     std::fs::write(&operator_token_path, operator_token).expect("operator token file");
     std::fs::write(&node_token_path, node_a_token).expect("node token file");
-    let certify_cli = |token_path: &std::path::Path, trace_id: &str| {
+    let run_cli = |token_path: &std::path::Path, args: &[&str]| {
         franken_node_command()
             .current_dir(dir.path())
-            .args([
+            .args(args)
+            .env("FRANKEN_NODE_FLEET_CONTROL_PLANE_URL", &base_url)
+            .env("FRANKEN_NODE_FLEET_CONTROL_PLANE_TOKEN_PATH", token_path)
+            .env_remove("FRANKEN_NODE_PROFILE")
+            .env_remove("FRANKEN_NODE_FLEET_STATE_DIR")
+            .output()
+            .expect("run fleet CLI")
+    };
+    let certify_cli = |token_path: &std::path::Path, trace_id: &str| {
+        run_cli(
+            token_path,
+            &[
                 "fleet",
                 "certify-quiescence",
                 "--id",
@@ -8728,13 +8739,8 @@ fn fleet_http_epoch_barrier_certifies_quiescence_across_enrolled_supervisors_and
                 "--stale-after-secs",
                 "900",
                 "--json",
-            ])
-            .env("FRANKEN_NODE_FLEET_CONTROL_PLANE_URL", &base_url)
-            .env("FRANKEN_NODE_FLEET_CONTROL_PLANE_TOKEN_PATH", token_path)
-            .env_remove("FRANKEN_NODE_PROFILE")
-            .env_remove("FRANKEN_NODE_FLEET_STATE_DIR")
-            .output()
-            .expect("run operator certification CLI")
+            ],
+        )
     };
     let assert_cli_refusal = |output: Output, expected: &str| {
         assert!(!output.status.success());
@@ -8918,7 +8924,7 @@ fn fleet_http_epoch_barrier_certifies_quiescence_across_enrolled_supervisors_and
     let report = json_stdout(&output, "live certification CLI success");
     assert_eq!(
         report["schema_version"],
-        "franken-node/fleet-quiescence-cli/v1"
+        "franken-node/fleet-quiescence-cli/v2"
     );
     assert_eq!(report["command"], "fleet.certify-quiescence");
     assert_eq!(report["ok"], true);
@@ -8991,6 +8997,29 @@ fn fleet_http_epoch_barrier_certifies_quiescence_across_enrolled_supervisors_and
             },
         })
         .expect("publish resume");
+    let exported = run_cli(
+        &operator_token_path,
+        &[
+            "fleet",
+            "export-epoch",
+            "--id",
+            "trace-cli-certified",
+            "--json",
+        ],
+    );
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stdout)
+    );
+    let exported = json_stdout(&exported, "read-only CLI history after admission resume");
+    assert_eq!(exported["command"], "fleet.export-epoch");
+    assert_eq!(exported["schema_version"], report["schema_version"]);
+    assert_eq!(exported["already_committed"], true);
+    assert_eq!(exported["commit_proof"], report["commit_proof"]);
+    assert_eq!(exported["certificate"], report["certificate"]);
+    assert_eq!(exported["evidence"], report["evidence"]);
+
     let historical_output = certify_cli(&operator_token_path, "trace-cli-certified");
     assert!(
         historical_output.status.success(),
@@ -9526,6 +9555,26 @@ fn fleet_http_epoch_barrier_survives_coordinator_restart_and_refuses_stale_or_in
         std::fs::read(state_dir.join("seqlock.page")).unwrap(),
         cache_before_retry,
         "historical receipt recovery must not rewrite the derived control cache",
+    );
+    use frankenengine_node::control_plane::fleet_transport::FleetEpochCommitLookup;
+    let by_id = operator_2
+        .find_epoch_commit(&FleetEpochCommitLookup::OperationId(
+            "epoch-restart-operation-1".to_owned(),
+        ))
+        .expect("recover the lost epoch number by ID without resubmitting a barrier");
+    assert_eq!(by_id.certificate, cert_1.certificate);
+    assert_eq!(by_id.commit_proof, cert_1.commit_proof);
+    assert_eq!(by_id.evidence, cert_1.evidence);
+    assert!(by_id.already_committed);
+    let missing = operator_2
+        .find_epoch_commit(&FleetEpochCommitLookup::OperationId(
+            "uncommitted-operation".to_owned(),
+        ))
+        .expect_err("a read cannot create an uncommitted operation");
+    assert!(missing.to_string().contains("HTTP 404"), "{missing}");
+    assert_eq!(
+        std::fs::read(state_dir.join("seqlock.page")).unwrap(),
+        cache_before_retry
     );
     assert!(operator_2.export_epoch_commit(3).is_err());
     assert_eq!(

@@ -41,13 +41,14 @@ use crate::runtime::epoch_transition::ProductEpochCoordinator;
 
 use super::fleet_transport::{
     FLEET_ACTION_LOG_FILE, FLEET_GUARDED_POLICY_RECEIPT_SCHEMA, FleetAction, FleetActionRecord,
-    FleetEpochBarrierParams, FleetEpochCommitAuthorization, FleetEpochCommitProof,
-    FleetEpochCommitSigner, FleetEpochQuiescenceCertificate, FleetGuardedPolicyObservationScope,
-    FleetGuardedPolicyReceipt, FleetNativeDrainEvidence, FleetNativeSessionHoldEvidence,
-    FleetPolicyMaintenanceGuard, FleetSharedState, FleetTransport, FleetTransportError,
-    GuardedFleetPolicyPublication, MAX_ACTION_RECORD_BYTES, MAX_GUARDED_POLICY_RECEIPT_BYTES,
-    MAX_GUARDED_POLICY_STALE_AFTER, MAX_NATIVE_DRAIN_ATTESTATION_AGE, NativeSessionDrainCheckpoint,
-    NodeStatus, certify_fleet_epoch_quiescence, fleet_action_log_checkpoint,
+    FleetEpochBarrierParams, FleetEpochCommitAuthorization, FleetEpochCommitLookup,
+    FleetEpochCommitProof, FleetEpochCommitSigner, FleetEpochQuiescenceCertificate,
+    FleetGuardedPolicyObservationScope, FleetGuardedPolicyReceipt, FleetNativeDrainEvidence,
+    FleetNativeSessionHoldEvidence, FleetPolicyMaintenanceGuard, FleetSharedState, FleetTransport,
+    FleetTransportError, GuardedFleetPolicyPublication, MAX_ACTION_RECORD_BYTES,
+    MAX_GUARDED_POLICY_RECEIPT_BYTES, MAX_GUARDED_POLICY_STALE_AFTER,
+    MAX_NATIVE_DRAIN_ATTESTATION_AGE, NativeSessionDrainCheckpoint, NodeStatus,
+    certify_fleet_epoch_quiescence, fleet_action_log_checkpoint,
     fleet_epoch_operation_request_sha256, fleet_epoch_quiescence_manifest_hash, validate_action_id,
     validate_action_record, validate_fleet_certified_maintenance_guard,
     validate_fleet_native_session_publication, validate_fleet_policy_publication,
@@ -1531,8 +1532,10 @@ impl DurableFleetTransport {
         key: &EpochSigningKey,
         head: u64,
         operation_id: &str,
+        checkpoint: impl Fn() -> Result<(), FleetTransportError>,
     ) -> Result<Option<SignedFleetEpochCommit>, FleetTransportError> {
         for epoch in (1..=head).rev() {
+            checkpoint()?;
             let commit = Self::query_epoch_commit(connection, key, epoch)?;
             if commit.certificate.operation_id.as_deref() == Some(operation_id) {
                 return Ok(Some(commit));
@@ -1598,39 +1601,75 @@ impl DurableFleetTransport {
         ),
         FleetTransportError,
     > {
-        if epoch == 0 {
-            return Err(FleetTransportError::serialization(
-                "a committed fleet epoch must be positive",
-            ));
-        }
+        self.find_epoch_commit(
+            key,
+            signer,
+            &FleetEpochCommitLookup::Epoch(epoch),
+            || Ok(()),
+        )?
+        .ok_or_else(|| FleetTransportError::stale_state("requested fleet epoch has not committed"))
+    }
+
+    /// Search one authenticated snapshot. Unknown operations are absent as of
+    /// that read only. Cancellation or damaged history returns an error.
+    pub fn find_epoch_commit(
+        &self,
+        key: &EpochSigningKey,
+        signer: &FleetEpochCommitSigner,
+        lookup: &FleetEpochCommitLookup,
+        checkpoint: impl Fn() -> Result<(), FleetTransportError>,
+    ) -> Result<
+        Option<(
+            FleetNativeDrainEvidence,
+            FleetEpochQuiescenceCertificate,
+            FleetEpochCommitProof,
+        )>,
+        FleetTransportError,
+    > {
+        lookup.validate()?;
         self.ensure_initialized()?;
-        let retained = self.with_connection(|connection| {
-            let mut tx = connection
-                .transaction()
-                .map_err(|error| FleetTransportError::io(error.to_string()))?;
-            let head = self.query_epoch_head(connection, key)?;
-            if epoch > head {
-                return Err(FleetTransportError::stale_state(
-                    "requested fleet epoch has not committed",
-                ));
-            }
-            let retained = Self::query_epoch_commit(connection, key, epoch)?;
-            let authorization = retained.coordinator_authorization.as_ref().ok_or_else(|| {
-                FleetTransportError::stale_state(
-                    "legacy HMAC-only epoch has no independent coordinator authorization",
-                )
+        let retained =
+            self.with_connection_checked(self.operation_deadline, &checkpoint, |connection| {
+                let mut tx = connection
+                    .transaction()
+                    .map_err(|error| FleetTransportError::io(error.to_string()))?;
+                let head = self.query_epoch_head(connection, key)?;
+                let retained = match lookup {
+                    FleetEpochCommitLookup::Epoch(epoch) if *epoch <= head => {
+                        Some(Self::query_epoch_commit(connection, key, *epoch)?)
+                    }
+                    FleetEpochCommitLookup::Epoch(_) => None,
+                    FleetEpochCommitLookup::OperationId(id) => {
+                        Self::query_epoch_operation(connection, key, head, id, &checkpoint)?
+                    }
+                };
+                checkpoint()?;
+                let Some(retained) = retained else {
+                    tx.commit()
+                        .map_err(|error| FleetTransportError::io(error.to_string()))?;
+                    return Ok(None);
+                };
+                let authorization =
+                    retained.coordinator_authorization.as_ref().ok_or_else(|| {
+                        FleetTransportError::stale_state(
+                            "legacy HMAC-only epoch has no independent coordinator authorization",
+                        )
+                    })?;
+                authorization.verify(signer, &retained.evidence, &retained.certificate)?;
+                tx.commit()
+                    .map_err(|error| FleetTransportError::io(error.to_string()))?;
+                Ok(Some(retained))
             })?;
-            authorization.verify(signer, &retained.evidence, &retained.certificate)?;
-            tx.commit()
-                .map_err(|error| FleetTransportError::io(error.to_string()))?;
-            Ok(retained)
-        })?;
+        let Some(retained) = retained else {
+            return Ok(None);
+        };
+        checkpoint()?;
         let authorization = retained.coordinator_authorization.ok_or_else(|| {
             FleetTransportError::stale_state("committed epoch authorization is missing")
         })?;
         let proof =
             signer.attest_committed(authorization, &retained.evidence, &retained.certificate)?;
-        Ok((retained.evidence, retained.certificate, proof))
+        Ok(Some((retained.evidence, retained.certificate, proof)))
     }
 
     /// Recover only a coordinator-authenticated epoch from one SQL snapshot.
@@ -1739,7 +1778,7 @@ impl DurableFleetTransport {
             Self::validate_head_signer(connection, key, epoch, signer)?;
             if let Some(operation_id) = params.operation_id
                 && let Some(retained) =
-                    Self::query_epoch_operation(connection, key, epoch, operation_id)?
+                    Self::query_epoch_operation(connection, key, epoch, operation_id, || execution.check())?
             {
                 let certificate = &retained.certificate;
                 if certificate.operation_request_sha256.as_deref()

@@ -5509,6 +5509,25 @@ pub struct FleetEpochParticipantQuiescence {
     pub active_hold_ids: Vec<String>,
 }
 
+/// Identity of a retained commit for a read-only historical lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FleetEpochCommitLookup {
+    Epoch(u64),
+    OperationId(String),
+}
+
+impl FleetEpochCommitLookup {
+    pub fn validate(&self) -> Result<(), FleetTransportError> {
+        match self {
+            Self::Epoch(0) => Err(FleetTransportError::serialization(
+                "a committed fleet epoch must be positive",
+            )),
+            Self::Epoch(_) => Ok(()),
+            Self::OperationId(id) => validate_action_id(id).map(|_| ()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetEpochQuiescenceCertificate {
