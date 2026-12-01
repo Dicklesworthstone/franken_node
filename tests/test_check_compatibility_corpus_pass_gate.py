@@ -362,6 +362,20 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(mod.pass_rate(95, 100), 95.0)
         self.assertEqual(mod.pass_rate(0, 0), 0.0)
 
+    def test_display_rounding_cannot_qualify_an_underperforming_band(self):
+        core = [{"api_family": "fs", "band": "core", "status": "pass"} for _ in range(999)]
+        for row in core[:10]:
+            row["status"] = "fail"
+        others = [{"api_family": "fs", "band": band, "status": "pass"}
+                  for band in ("edge", "high-value")]
+        report = {"per_test_results": core + others}
+        gate = mod.evaluate_gate(report)
+        self.assertEqual(gate["band_breakdown"]["core"]["pass_rate_pct"], 99.0)
+        self.assertEqual(gate["low_bands"], ["core"])
+        self.assertTrue(gate["release_blocked"])
+        report["per_test_results"].append({"api_family": "fs", "band": "core", "status": "pass"})
+        self.assertTrue(mod.evaluate_gate(report)["threshold_met"])  # 990 / 1000
+
     def test_aggregate_by_key(self):
         rows = [
             {"api_family": "fs", "status": "pass"},

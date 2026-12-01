@@ -42952,6 +42952,8 @@ fn validate_compatibility_report(
     path: &Path,
     data: &serde_json::Value,
 ) -> VerifyCorpusValidationReport {
+    use ops::compat_corpus_run::{CorpusThresholds, unrounded_pass_rate_pct};
+
     let per_tests = data
         .get("per_test_results")
         .and_then(serde_json::Value::as_array)
@@ -42959,10 +42961,6 @@ fn validate_compatibility_report(
         .unwrap_or_default();
     let totals = data
         .get("totals")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let thresholds = data
-        .get("thresholds")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     let previous_release = data
@@ -43204,21 +43202,28 @@ fn validate_compatibility_report(
         "keep totals.overall_pass_rate_pct synchronized with per-test rows",
     ));
 
-    let overall_threshold =
-        verify_corpus_f64(&thresholds, "overall_pass_rate_min_pct").unwrap_or(95.0);
+    let thresholds = CorpusThresholds::from_report(Some(data)).unwrap_or_else(|error| {
+        invariants.push(verify_corpus_invariant(
+            "VCORPUS-REPORT-THRESHOLD-POLICY",
+            false,
+            error.to_string(),
+            "supply numeric percentage thresholds in the range 0..100",
+        ));
+        Default::default()
+    });
+    let overall_threshold = thresholds.overall_pass_rate_min_pct;
     invariants.push(verify_corpus_invariant(
         "VCORPUS-REPORT-OVERALL-THRESHOLD",
-        recomputed_overall >= overall_threshold,
-        format!("overall={recomputed_overall} threshold={overall_threshold}"),
+        unrounded_pass_rate_pct(passed_rows as u64, case_count as u64) >= overall_threshold,
+        format!("passed={passed_rows}/{case_count} threshold={overall_threshold}%"),
         "raise pass rate above the configured overall threshold before release",
     ));
 
-    let family_floor =
-        verify_corpus_f64(&thresholds, "per_family_pass_rate_min_pct").unwrap_or(80.0);
+    let family_floor = thresholds.per_family_pass_rate_min_pct;
     let low_families = family_breakdown
         .iter()
         .filter_map(|(family, (total, passed))| {
-            let rate = verify_corpus_pass_rate(*passed, *total);
+            let rate = unrounded_pass_rate_pct(*passed as u64, *total as u64);
             (rate < family_floor).then(|| format!("{family}:{rate}"))
         })
         .collect::<Vec<_>>();
@@ -43233,18 +43238,13 @@ fn validate_compatibility_report(
         "fix or track failing cases until every API family meets the configured floor",
     ));
 
-    let band_thresholds = thresholds
-        .get("band_pass_rate_min_pct")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let low_bands = band_thresholds
+    let low_bands = thresholds
+        .band_pass_rate_min_pct
         .iter()
         .filter_map(|(band, threshold)| {
-            let threshold = threshold.as_f64().unwrap_or(100.0);
             let (total, passed) = band_breakdown.get(band).copied().unwrap_or((0, 0));
-            let rate = verify_corpus_pass_rate(passed, total);
-            (rate < threshold).then(|| format!("{band}:{rate}<{threshold}"))
+            let rate = unrounded_pass_rate_pct(passed as u64, total as u64);
+            (total == 0 || rate < *threshold).then(|| format!("{band}:{passed}/{total} required {threshold}%"))
         })
         .collect::<Vec<_>>();
     invariants.push(verify_corpus_invariant(

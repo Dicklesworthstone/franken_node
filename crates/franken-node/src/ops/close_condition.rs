@@ -1018,8 +1018,12 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
     let errored_test_cases = get_u64(&data, &["totals", "errored_test_cases"]).unwrap_or(0);
     let skipped_test_cases = get_u64(&data, &["totals", "skipped_test_cases"]).unwrap_or(0);
     let pass_rate_pct = get_f64(&data, &["totals", "overall_pass_rate_pct"]).unwrap_or(0.0);
-    let required_pass_rate_pct =
-        get_f64(&data, &["thresholds", "overall_pass_rate_min_pct"]).unwrap_or(95.0);
+    let thresholds = super::compat_corpus_run::CorpusThresholds::from_report(Some(&data))
+        .unwrap_or_else(|error| {
+            blocking_findings.push(format!("invalid compatibility corpus thresholds: {error}"));
+            Default::default()
+        });
+    let required_pass_rate_pct = thresholds.overall_pass_rate_min_pct;
     let corpus_version = get_str(&data, &["corpus", "corpus_version"]).map(ToString::to_string);
     let corpus_provenance = get_str(&data, &["corpus", "provenance"]).map(ToString::to_string);
 
@@ -1036,9 +1040,13 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
     if total_test_cases == 0 {
         blocking_findings.push("compatibility corpus has zero test cases".to_string());
     }
-    if pass_rate_pct < required_pass_rate_pct {
+    let measured_rate = super::compat_corpus_run::unrounded_pass_rate_pct(
+        passed_test_cases,
+        total_test_cases,
+    );
+    if measured_rate < required_pass_rate_pct {
         blocking_findings.push(format!(
-            "compatibility corpus pass rate {pass_rate_pct:.2}% is below required {required_pass_rate_pct:.2}%"
+            "compatibility corpus pass rate {pass_rate_pct:.2}% is below required {required_pass_rate_pct:.2}% ({passed_test_cases}/{total_test_cases} passed)"
         ));
     }
     if errored_test_cases > 0 {
@@ -1050,12 +1058,12 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
     blocking_findings.extend(validate_l1_verdict_artifact(
         root,
         &data,
-        pass_rate_pct,
+        measured_rate,
         required_pass_rate_pct,
     ));
     blocking_findings.extend(validate_public_corpus_pass_artifact(
         root,
-        pass_rate_pct,
+        measured_rate,
         required_pass_rate_pct,
     ));
 
@@ -1481,7 +1489,7 @@ fn validate_public_corpus_pass_artifact(
             ));
         }
         Some(observed_pct) => {
-            let expected = if observed_pct >= required_pass_rate_pct {
+            let expected = if pass_rate_pct >= required_pass_rate_pct {
                 "GREEN"
             } else {
                 "RED"

@@ -1240,6 +1240,64 @@ fn document_builder_ratchets_only_against_genuine_previous_runs() {
 }
 
 #[test]
+fn document_builder_preserves_stricter_floors_and_restores_charter_minimums() {
+    let prior = json!({"thresholds": {
+        "overall_pass_rate_min_pct": 50.0,
+        "per_family_pass_rate_min_pct": 0.0,
+        "band_pass_rate_min_pct": {"high-value": 98.0, "edge": 40.0},
+    }});
+    let cases = [outcome("tc::fs::0001", "fs", "core", "high", "pass", None)];
+    let build = |prior: &serde_json::Value| {
+        build_corpus_results_document(Some(prior), &cases, "v", "b", "t", "c")
+    };
+    let report = build(&prior).expect("valid historical thresholds");
+    assert_eq!(
+        report["thresholds"],
+        json!({
+            "overall_pass_rate_min_pct": 95.0,
+            "per_family_pass_rate_min_pct": 80.0,
+            "band_pass_rate_min_pct": {"core": 99.0, "edge": 90.0, "high-value": 98.0},
+        })
+    );
+    assert_eq!(report["ci_gate"]["release_blocked"], true);
+    let invalid = json!({"thresholds": {"band_pass_rate_min_pct": {"core": "99"}}});
+    assert!(build(&invalid).unwrap_err().to_string().contains("core"));
+}
+
+#[test]
+fn core_floor_uses_measured_counts_even_when_display_rounds_up_to_99_percent() {
+    let mut cases = (0..999)
+        .map(|index| {
+            let status = if index < 989 { "pass" } else { "fail" };
+            outcome(
+                &format!("core-{index}"),
+                "fs",
+                "core",
+                "high",
+                status,
+                Some("bd-a"),
+            )
+        })
+        .collect::<Vec<_>>();
+    cases.push(outcome("edge", "path", "edge", "low", "pass", None));
+    cases.push(outcome(
+        "high-value",
+        "http",
+        "high-value",
+        "medium",
+        "pass",
+        None,
+    ));
+    let report = build_corpus_results_document(None, &cases, "v", "b", "t", "c").unwrap();
+    assert_eq!(report["bands"][0]["band"], "core");
+    assert_eq!(report["bands"][0]["pass_rate_pct"], 99.0);
+    assert_eq!(report["ci_gate"]["threshold_met"], false);
+    cases.push(outcome("core-extra", "fs", "core", "high", "pass", None));
+    let boundary = build_corpus_results_document(None, &cases, "v", "b", "t", "c").unwrap();
+    assert_eq!(boundary["ci_gate"]["threshold_met"], true);
+}
+
+#[test]
 fn document_builder_refuses_empty_and_unknown_statuses() {
     let err = build_corpus_results_document(None, &[], "v", "b", "t", "c")
         .expect_err("empty outcomes must refuse");

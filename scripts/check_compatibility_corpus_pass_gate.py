@@ -654,6 +654,11 @@ def pass_rate(passed: int, total: int) -> float:
     return round((passed / total) * 100.0, 2)
 
 
+def meets_percentage(passed: int, total: int, threshold: float) -> bool:
+    """Decide from the counts. Report percentages are rounded for display."""
+    return total > 0 and 100.0 * passed / total >= threshold
+
+
 def aggregate_by_key(per_tests: list[dict], key: str) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for row in per_tests:
@@ -705,17 +710,21 @@ def evaluate_gate(data: dict) -> dict:
     family_breakdown = aggregate_by_key(per_tests, "api_family")
     band_breakdown = aggregate_by_key(per_tests, "band")
 
-    families_ok = all(v["pass_rate_pct"] >= family_floor for v in family_breakdown.values())
-    bands_ok = all(
-        band_breakdown.get(band, {"pass_rate_pct": -1.0})["pass_rate_pct"] >= float(req)
-        for band, req in band_thresholds.items()
-    )
-    threshold_met = current_rate >= overall_threshold and families_ok and bands_ok
+    overall_met = meets_percentage(passed, total, overall_threshold)
+    low_families = [family for family, counts in family_breakdown.items()
+                    if not meets_percentage(counts["passed"], counts["total"], family_floor)]
+    low_bands = [band for band, threshold in band_thresholds.items()
+                 if band not in band_breakdown or not meets_percentage(
+                     band_breakdown[band]["passed"], band_breakdown[band]["total"], threshold)]
+    threshold_met = overall_met and not low_families and not low_bands
     regression = current_rate < prev_rate
 
     return {
         "current_rate": current_rate,
         "previous_rate": prev_rate,
+        "overall_met": overall_met,
+        "low_families": low_families,
+        "low_bands": low_bands,
         "overall_threshold": overall_threshold,
         "family_floor": family_floor,
         "band_thresholds": band_thresholds,
@@ -857,15 +866,11 @@ def check_report(data: dict | None, minimum_cases: int = DEFAULT_MIN_CASES) -> l
     gate_eval = evaluate_gate(data)
     checks.append({
         "check": "gate: overall threshold >=95 met",
-        "pass": gate_eval["current_rate"] >= gate_eval["overall_threshold"],
+        "pass": gate_eval["overall_met"],
         "detail": f"current={gate_eval['current_rate']} threshold={gate_eval['overall_threshold']}",
     })
 
-    family_floor = gate_eval["family_floor"]
-    low_families = [
-        fam for fam, stat in gate_eval["family_breakdown"].items()
-        if stat["pass_rate_pct"] < family_floor
-    ]
+    low_families = gate_eval["low_families"]
     checks.append({
         "check": "gate: no family below 80%",
         "pass": len(low_families) == 0,
@@ -877,7 +882,7 @@ def check_report(data: dict | None, minimum_cases: int = DEFAULT_MIN_CASES) -> l
         observed = gate_eval["band_breakdown"].get(band, {}).get("pass_rate_pct", -1.0)
         checks.append({
             "check": f"gate: band {band} >= {threshold}%",
-            "pass": observed >= float(threshold),
+            "pass": band not in gate_eval["low_bands"],
             "detail": f"observed={observed}",
         })
 

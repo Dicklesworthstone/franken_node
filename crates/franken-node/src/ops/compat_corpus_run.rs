@@ -2829,6 +2829,16 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// Compare this ratio with release floors before rounding a displayed percentage.
+pub fn unrounded_pass_rate_pct(passed: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let rate = (passed as f64 * 100.0) / total as f64;
+    rate
+}
+
 fn pass_rate_pct(passed: usize, total: usize) -> f64 {
     if total == 0 {
         return 0.0;
@@ -2877,37 +2887,74 @@ fn runtime_observation_is_valid(observation: &RuntimeLegObservation) -> bool {
         && termination_is_consistent
 }
 
-fn thresholds_from(existing: Option<&Value>) -> (f64, f64, BTreeMap<String, f64>) {
-    let overall = existing
-        .and_then(|doc| doc.pointer("/thresholds/overall_pass_rate_min_pct"))
-        .and_then(Value::as_f64)
-        .unwrap_or(DEFAULT_OVERALL_MIN_PCT);
-    let family_floor = existing
-        .and_then(|doc| doc.pointer("/thresholds/per_family_pass_rate_min_pct"))
-        .and_then(Value::as_f64)
-        .unwrap_or(DEFAULT_FAMILY_FLOOR_PCT);
-    let mut band_floors: BTreeMap<String, f64> = DEFAULT_BAND_FLOORS
-        .iter()
-        .map(|(band, floor)| ((*band).to_string(), *floor))
-        .collect();
-    if let Some(bands) = existing
-        .and_then(|doc| doc.pointer("/thresholds/band_pass_rate_min_pct"))
-        .and_then(Value::as_object)
-    {
-        band_floors = bands
-            .iter()
-            .filter_map(|(band, floor)| floor.as_f64().map(|f| (band.clone(), f)))
-            .collect();
+/// Release reports may tighten a charter floor. Omitted fields retain that floor.
+#[derive(Debug, Serialize)]
+pub struct CorpusThresholds {
+    pub overall_pass_rate_min_pct: f64,
+    pub per_family_pass_rate_min_pct: f64,
+    pub band_pass_rate_min_pct: BTreeMap<String, f64>,
+}
+
+impl Default for CorpusThresholds {
+    fn default() -> Self {
+        Self {
+            overall_pass_rate_min_pct: DEFAULT_OVERALL_MIN_PCT,
+            per_family_pass_rate_min_pct: DEFAULT_FAMILY_FLOOR_PCT,
+            band_pass_rate_min_pct: DEFAULT_BAND_FLOORS
+                .into_iter()
+                .map(|(band, floor)| (band.to_owned(), floor))
+                .collect(),
+        }
     }
-    (overall, family_floor, band_floors)
+}
+
+impl CorpusThresholds {
+    pub fn from_report(report: Option<&Value>) -> Result<Self> {
+        let mut policy = Self::default();
+        let Some(fields) = report.and_then(|doc| doc.get("thresholds")) else {
+            return Ok(policy);
+        };
+        let fields = fields.as_object().context("thresholds must be an object")?;
+        let floor = |name: &str, value: &Value, minimum: f64| -> Result<f64> {
+            let percentage = value
+                .as_f64()
+                .filter(|v| (0.0..=100.0).contains(v))
+                .with_context(|| format!("{name} must be a numeric percentage in 0..100"))?;
+            Ok(percentage.max(minimum))
+        };
+        if let Some(value) = fields.get("overall_pass_rate_min_pct") {
+            policy.overall_pass_rate_min_pct =
+                floor("overall_pass_rate_min_pct", value, DEFAULT_OVERALL_MIN_PCT)?;
+        }
+        if let Some(value) = fields.get("per_family_pass_rate_min_pct") {
+            policy.per_family_pass_rate_min_pct = floor(
+                "per_family_pass_rate_min_pct",
+                value,
+                DEFAULT_FAMILY_FLOOR_PCT,
+            )?;
+        }
+        if let Some(bands) = fields.get("band_pass_rate_min_pct") {
+            let bands = bands
+                .as_object()
+                .context("band_pass_rate_min_pct must be an object")?;
+            for (band, value) in bands {
+                let minimum = policy
+                    .band_pass_rate_min_pct
+                    .entry(band.clone())
+                    .or_default();
+                *minimum = floor(band, value, *minimum)?;
+            }
+        }
+        Ok(policy)
+    }
 }
 
 /// Assemble the full compatibility-corpus results document from measured
 /// outcomes. Pure: no subprocesses, no clock reads besides the injected
 /// timestamp — unit-testable without bun.
 ///
-/// Identity fields (`bead_id`, `title`, `section`, `trace_id`), the
-/// `thresholds` block, and the `proof_carrying_effects` /
+/// Identity fields (`bead_id`, `title`, `section`, `trace_id`) and the
+/// `proof_carrying_effects` /
 /// `event_codes` blocks are carried forward from the existing artifact when
 /// present so the corpus rewrite never silently drops the cross-file binding
 /// the L1 verdict artifact re-checks (bd-ry7d1).
@@ -3091,18 +3138,23 @@ pub fn build_corpus_results_document_with_references(
         })
         .collect();
 
-    let (overall_min, family_floor, band_floors) = thresholds_from(existing);
+    let thresholds = CorpusThresholds::from_report(existing)?;
+    let overall_min = thresholds.overall_pass_rate_min_pct;
+    let family_floor = thresholds.per_family_pass_rate_min_pct;
+    let band_floors = &thresholds.band_pass_rate_min_pct;
     let families_ok = family_breakdown
         .iter()
-        .all(|(_, (t, p))| pass_rate_pct(*p, *t) >= family_floor);
+        .all(|(_, (t, p))| unrounded_pass_rate_pct(*p as u64, *t as u64) >= family_floor);
     let bands_ok = band_floors.iter().all(|(band, floor)| {
         band_breakdown
             .get(band)
-            .map(|(t, p)| pass_rate_pct(*p, *t))
+            .map(|(t, p)| unrounded_pass_rate_pct(*p as u64, *t as u64))
             .unwrap_or(-1.0)
             >= *floor
     });
-    let threshold_met = overall_rate >= overall_min && families_ok && bands_ok;
+    let threshold_met = unrounded_pass_rate_pct(passed as u64, total as u64) >= overall_min
+        && families_ok
+        && bands_ok;
 
     // Ratchet: only a prior GENUINE oracle run is a valid floor. When the
     // existing artifact carries authored/synthesized provenance (or none),
@@ -3144,7 +3196,7 @@ pub fn build_corpus_results_document_with_references(
 
     let mut failing_families: Vec<String> = family_breakdown
         .iter()
-        .filter(|(_, (t, p))| pass_rate_pct(*p, *t) < family_floor)
+        .filter(|(_, (t, p))| unrounded_pass_rate_pct(*p as u64, *t as u64) < family_floor)
         .map(|(family, (t, p))| format!("{family} {:.2}%", pass_rate_pct(*p, *t)))
         .collect();
     failing_families.sort();
@@ -3255,21 +3307,7 @@ pub fn build_corpus_results_document_with_references(
             );
     }
     document.insert("corpus".to_string(), corpus_metadata);
-    document.insert(
-        "thresholds".to_string(),
-        carry(
-            "thresholds",
-            json!({
-                "overall_pass_rate_min_pct": DEFAULT_OVERALL_MIN_PCT,
-                "per_family_pass_rate_min_pct": DEFAULT_FAMILY_FLOOR_PCT,
-                "band_pass_rate_min_pct": {
-                    "core": 99.0,
-                    "high-value": 95.0,
-                    "edge": 90.0,
-                },
-            }),
-        ),
-    );
+    document.insert("thresholds".to_string(), serde_json::to_value(thresholds)?);
     document.insert(
         "totals".to_string(),
         json!({

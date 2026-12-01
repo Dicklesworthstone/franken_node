@@ -740,6 +740,7 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
     sides together (bd-ihusm / bd-kfseq)."""
     from scripts.check_compatibility_corpus_pass_gate import (
         effective_thresholds,
+        meets_percentage,
         ONLINE_PROVENANCE,
         compute_result_digest,
         compute_runtime_observations_digest,
@@ -815,13 +816,11 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
     except ValueError as error:
         errors.append(f"L1 compatibility corpus has invalid thresholds: {error}")
         return errors
-    measured_pct = (
-        round((recomputed_passed / len(per_tests)) * 100.0, 2) if per_tests else 0.0
-    )
-    if measured_pct < required_pct:
+    if not meets_percentage(recomputed_passed, len(per_tests), required_pct):
+        measured_pct = (100.0 * recomputed_passed / len(per_tests)) if per_tests else 0.0
         errors.append(
-            f"L1 compatibility corpus pass rate {measured_pct:.2f}% is below required "
-            f"{required_pct:.2f}%"
+            f"L1 compatibility corpus pass rate {measured_pct:.2f}% "
+            f"({recomputed_passed}/{len(per_tests)}) is below required {required_pct:.2f}%"
         )
     return errors
 
