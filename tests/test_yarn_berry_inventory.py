@@ -67,9 +67,8 @@ class YarnBerryInventoryTests(unittest.TestCase):
     def test_workspace_alias_group_peer_and_unmatched_optional(self):
         (self.project / ".yarnrc.yml").write_text("nodeLinker: node-modules\n")
         rows = self.scan()
-        self.assertEqual([row["name"] for row in rows], ["app", "host", "missing", "plugin", "sharp"])
-        root, peer, missing, plugin, sharp = rows
-        self.assertTrue(root["is_link"])
+        self.assertEqual([row["name"] for row in rows], ["host", "missing", "plugin", "sharp"])
+        peer, missing, plugin, sharp = rows
         self.assertEqual(peer["dependency_kind"], "peerDependencies")
         self.assertEqual(missing["dependency_kind"], "optionalDependencies")
         self.assertEqual(missing["declared_in"], "yarn.lock#plugin@npm:2.1.0")
@@ -79,6 +78,67 @@ class YarnBerryInventoryTests(unittest.TestCase):
         self.assertEqual(sharp["installed_aliases"], ["image"])
         self.assertEqual(sharp["package_path"], "sharp@npm:1.2.3")
         self.assertTrue(all(not row["resolution_verified"] for row in rows))
+
+    def test_clean_yarn_root_is_ready_and_never_counted_as_its_own_dependency(self):
+        from scripts.project_scanner import scan_project
+        for manifest, name in [({"name": "@scope/app"}, "@scope/app"), ({}, "root-workspace-0b6124")]:
+            with self.subTest(name=name):
+                (self.project / "package.json").write_text(json.dumps(manifest))
+                (self.project / "yarn.lock").write_text(HEADER + f'''
+"{name}@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "{name}@workspace:."
+  languageName: unknown
+  linkType: soft
+''')
+                self.assertEqual(self.scan(), [])
+                self.assertEqual(scan_project(self.project)["summary"]["migration_readiness"], "ready")
+
+    def test_stale_workspace_root_and_nonroot_links_remain_under_review(self):
+        self.manifest["dependencies"]["plugin"] = "~2"
+        (self.project / "package.json").write_text(json.dumps(self.manifest))
+        (self.project / "yarn.lock").write_text(
+            LOCK.replace('"plugin@npm:^2":', '"plugin@npm:^2, plugin@npm:~2":') + '''
+
+"member@workspace:packages/member":
+  version: 0.0.0-use.local
+  resolution: "member@workspace:packages/member"
+  linkType: soft
+''')
+        rows = self.scan()
+        self.assertEqual({row["name"] for row in rows if row["is_link"]}, {"app", "member"})
+        self.assertTrue(all(row["risk_level"] == "high" for row in rows if row["is_link"]))
+        self.assertIn("missing", [row["name"] for row in rows])
+
+    def test_matching_optional_and_dev_edges_are_still_inspected(self):
+        root_record = HEADER + """
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    test-tool: "npm:^2"
+    missing: "npm:~1"
+  dependenciesMeta:
+    missing:
+      optional: true
+  linkType: soft
+"""
+        manifest = {"name": "app", "devDependencies": {"test-tool": "^2"},
+                    "optionalDependencies": {"missing": "~1"}}
+        (self.project / "package.json").write_text(json.dumps(manifest))
+        (self.project / "yarn.lock").write_text(root_record)
+        rows = self.scan()
+        self.assertFalse(any(row["is_link"] for row in rows))
+        self.assertEqual({row["name"] for row in rows}, {"test-tool", "missing"})
+        self.assertEqual({row["declared_in"] for row in rows}, {"package.json", "yarn.lock#app@workspace:."})
+        self.assertTrue(all(row["risk_level"] == "high" for row in rows))
+
+    def test_unmatched_root_identity_remains_visible(self):
+        (self.project / "package.json").write_text(json.dumps({**self.manifest, "name": "other"}))
+        self.assertTrue(any(row["name"] == "app" and row["risk_level"] == "high" for row in self.scan()))
+        (self.project / "package.json").write_text(json.dumps(self.manifest))
+        rows = core.scan_dependencies(self.project, {"app"})
+        self.assertTrue(any(row["name"] == "app" and row["has_native_addon"] for row in rows))
 
     def test_changed_manifest_range_and_alias_remain_visible(self):
         self.manifest["dependencies"].update({"plugin": "^3", "image": "npm:canvas@^1"})

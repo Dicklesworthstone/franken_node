@@ -43,6 +43,39 @@ def _dependency_meta(record, field):
     return result
 
 
+def _normalized_request(request):
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", request) and "/" not in request:
+        return f"npm:{request}"
+    return request
+
+
+def _matches_project_root(name, locator, descriptors, record, manifest):
+    # Yarn's Workspace resolver uses the project-relative "." even for an
+    # anonymous root. Its generated name ends with the first six hex digits
+    # of SHA-512("."). Other soft links always remain dependency observations.
+    if (manifest is None or name != manifest.get("name", "root-workspace-0b6124")
+            or locator != f"{name}@workspace:." or descriptors != [locator]
+            or record.get("linkType") != "soft" or record.get("version") != "0.0.0-use.local"):
+        return False
+
+    # Lock generation merges ordinary and optional dependencies, then overlays
+    # dev dependencies. Peer requests are stored without registry normalization.
+    # Compare here, since a descriptor present for a different consumer cannot
+    # establish that the project root still declares the same dependency.
+    dependencies = {}
+    optional_meta = {k: dict(v) for k, v in _dependency_meta(manifest, "dependenciesMeta").items()}
+    for section in ("dependencies", "optionalDependencies", "devDependencies"):
+        for alias, request in yarn._mapping(manifest.get(section, {}), section).items():
+            alias = core._name(alias)
+            dependencies[alias] = _normalized_request(core._string(request, "Yarn dependency request"))
+            if section == "optionalDependencies":
+                optional_meta.setdefault(alias, {})["optional"] = True
+    return (dependencies == record.get("dependencies", {})
+            and manifest.get("peerDependencies", {}) == record.get("peerDependencies", {})
+            and optional_meta == record.get("dependenciesMeta", {})
+            and _dependency_meta(manifest, "peerDependenciesMeta") == record.get("peerDependenciesMeta", {}))
+
+
 def inventory(raw, native, manifests, config=None):
     if config is not None:
         settings = _parse(config)
@@ -105,7 +138,11 @@ def inventory(raw, native, manifests, config=None):
             if field in record:
                 row[field] = _dependency_meta(record, field)
         sources.append((f"yarn.lock#{locator}", record, ("dependencies", "peerDependencies")))
-        rows.append(row)
+        # The root's locked edges above are always scanned, including peers.
+        # Omit only the captured project itself from the dependency count.
+        if row["has_native_addon"] or not _matches_project_root(
+                name, locator, descriptors, record, manifests.get("package.json")):
+            rows.append(row)
 
     for source, manifest in sorted(manifests.items()):
         if manifest.get("resolutions"):
@@ -120,10 +157,7 @@ def inventory(raw, native, manifests, config=None):
                 alias = core._name(alias)
                 request = core._string(request, "Yarn dependency request")
                 name, requested_version = _identity(alias, request)
-                descriptor = f"{alias}@{request}"
-                # Yarn normalizes ordinary manifest ranges to npm: descriptors.
-                if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", request) and "/" not in request:
-                    descriptor = f"{alias}@npm:{request}"
+                descriptor = f"{alias}@{_normalized_request(request)}"
                 if section != "peerDependencies" and selectors.get(descriptor) == name:
                     continue
                 if len(rows) >= core.MAX_PACKAGES:
