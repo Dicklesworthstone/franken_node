@@ -559,7 +559,7 @@ mod tests {
             ),
             (
                 "node 'scripts/$literal.js'",
-                "franken-node run --console-only 'scripts/$literal.js'",
+                "franken-node run --console-only 'scripts/$literal.js' --",
             ),
             (
                 "node a.js && bun b.mjs || echo 'a|b'; node c.cjs | cat",
@@ -578,7 +578,10 @@ mod tests {
         .collect::<Vec<_>>();
         cases.push((
             vec!["node app.js"; 16].join(" && "),
-            vec!["franken-node run --console-only app.js"; 16].join(" && "),
+            format!(
+                "{} --",
+                vec!["franken-node run --console-only app.js"; 16].join(" && ")
+            ),
         ));
 
         for (original, expected) in cases {

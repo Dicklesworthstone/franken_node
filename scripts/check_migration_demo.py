@@ -143,7 +143,7 @@ def check_live_e2e_pipeline() -> int:
             "e2e:rewrite_mutation_checked",
             bool(re.search(
                 r'assert_eq!\(\s*rewritten_manifest\["scripts"\]\["start"\],\s*'
-                r'serde_json::json!\("franken-node run --console-only index\.js"\)\s*,?\s*\);',
+                r'serde_json::json!\("franken-node run --console-only index\.js --"\)\s*,?\s*\);',
                 body,
             )),
             "test asserts the live rewrite mutated the package manifest",

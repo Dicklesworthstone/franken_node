@@ -76,7 +76,7 @@ class TestLiveE2EPipeline(unittest.TestCase):
     def test_rewrite_guard_rejects_obsolete_wrong_and_unasserted_commands(self):
         body = checker._rust_function_body(checker.E2E_TEST_PATH.read_text(encoding="utf-8"),
                                            checker.E2E_TEST_NAME)
-        expected = '"franken-node run --console-only index.js"'
+        expected = '"franken-node run --console-only index.js --"'
         assertion = ('assert_eq!(\n        rewritten_manifest["scripts"]["start"],\n'
                      '        serde_json::json!(' + expected + ')\n    );')
         self.assertIn(assertion, body)

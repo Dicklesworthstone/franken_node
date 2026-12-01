@@ -25,6 +25,7 @@ mod builtin_inventory;
 mod module_specifiers;
 mod smoke_bin;
 mod smoke_directory;
+mod smoke_script;
 
 pub use builtin_inventory::{BuiltinInventory, BuiltinUsage};
 
@@ -1706,26 +1707,11 @@ fn select_migration_runtime_smoke_target(
     };
 
     if let Some(script_name) = script {
-        let command = scripts
-            .and_then(|scripts| scripts.get(&script_name))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "runtime smoke requires scripts.{script_name} to be a string command"
-                )
-            })?;
-        for hook in [format!("pre{script_name}"), format!("post{script_name}")] {
-            if manifest
-                .get("scripts")
-                .and_then(|scripts| scripts.get(&hook))
-                .is_some_and(|value| value.as_str().is_none_or(|text| !text.trim().is_empty()))
-            {
-                anyhow::bail!(
-                    "runtime smoke cannot preserve scripts.{script_name} lifecycle hook scripts.{hook}; provide an explicit migration test inventory"
-                );
-            }
-        }
-        let (entry_path, guest_args) = parse_migration_smoke_invocation(command).map_err(|reason| {
+        let smoke_script::ScriptTarget {
+            label,
+            entry_path,
+            arguments: guest_args,
+        } = smoke_script::resolve(scripts, &script_name).map_err(|reason| {
             anyhow::anyhow!(
                 "runtime smoke cannot preserve scripts.{script_name}: {reason}; provide a direct native invocation or an explicit migration test inventory"
             )
@@ -1734,7 +1720,7 @@ fn select_migration_runtime_smoke_target(
             let selected = smoke_directory::resolve(manifest_dir, &entry_path)?;
             MigrationRuntimeSmokeTarget {
                 working_dir: manifest_dir.to_owned(),
-                display: format!("{manifest_display}:scripts.{script_name} -> {}", relative_display(&project_root, &selected)),
+                display: format!("{manifest_display}:{label} -> {}", relative_display(&project_root, &selected)),
                 entry_path: selected,
                 invocation: SmokeInvocation::Directory(entry_path),
                 guest_args: Vec::new(),
@@ -1744,7 +1730,7 @@ fn select_migration_runtime_smoke_target(
                 &project_root,
                 manifest_dir,
                 &manifest_display,
-                &format!("scripts.{script_name}"),
+                &label,
                 &entry_path,
             ).ok_or_else(|| anyhow::anyhow!(
                 "runtime smoke scripts.{script_name} entry is missing or is not a contained runnable source file; refusing a different fallback entrypoint"
@@ -1881,6 +1867,10 @@ fn select_export_smoke_target(
 /// rewriting may preserve arbitrary shell segments for later operator review;
 /// native smoke cannot pretend those setup commands or expansions ran.
 fn parse_migration_smoke_invocation(command: &str) -> Result<(String, Vec<String>), String> {
+    parse_migration_smoke_words(&literal_smoke_words(command)?)
+}
+
+fn literal_smoke_words(command: &str) -> Result<Vec<PackageScriptShellToken>, String> {
     let tokens = tokenize_package_script_command(command)
         .ok_or_else(|| "unsupported shell syntax or token limit".to_owned())?;
     if tokens.is_empty()
@@ -1898,6 +1888,12 @@ fn parse_migration_smoke_invocation(command: &str) -> Result<(String, Vec<String
     {
         return Err("smoke arguments must be literal words without expansion or null bytes".into());
     }
+    Ok(tokens)
+}
+
+fn parse_migration_smoke_words(
+    tokens: &[PackageScriptShellToken],
+) -> Result<(String, Vec<String>), String> {
     let runtime = package_script_runtime_from_word(&tokens[0].unquoted).ok_or_else(|| {
         "environment assignments, shell commands and package-executor wrappers require explicit migration tests".to_owned()
     })?;
@@ -2083,6 +2079,37 @@ fn select_smoke_package_manifest(project_path: &Path) -> anyhow::Result<PathBuf>
 #[cfg(test)]
 mod native_migration_smoke_command_tests {
     use super::*;
+
+    #[test]
+    fn npm_delegation_selects_declared_terminal_script_and_preserves_guest_options() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.js"), "console.log('selected');").unwrap();
+        std::fs::write(dir.path().join("other.js"), "throw Error('wrong main');").unwrap();
+        let mut manifest = serde_json::json!({
+            "main": "other.js",
+            "scripts": {"test": "npm run check -- --json ''", "check": "node app.js"}
+        });
+        for terminal in ["node app.js", "franken-node run --console-only app.js --"] {
+            manifest["scripts"]["check"] = terminal.into();
+            std::fs::write(dir.path().join("package.json"), manifest.to_string()).unwrap();
+            let target = select_migration_runtime_smoke_target(dir.path()).unwrap();
+            assert!(
+                target
+                    .display
+                    .contains("scripts.test -> scripts.check -> app.js")
+            );
+            assert_eq!(target.guest_args, ["--json", ""]);
+            let command =
+                native_migration_smoke_command(Path::new("/trusted/native"), &target).unwrap();
+            assert!(
+                command
+                    .get_args()
+                    .map(|s| s.to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .ends_with(&["--", "--json", ""])
+            );
+        }
+    }
 
     #[test]
     fn literal_script_arguments_preserve_quotes_empty_values_and_guest_separators() {
@@ -4582,8 +4609,10 @@ fn classify_package_script_command(
             .iter()
             .position(|token| token.kind != PackageScriptShellTokenKind::Word)
             .map_or(tokens.len(), |offset| segment_start.saturating_add(offset));
-        if let Some(command_match) =
-            classify_package_script_segment(&tokens[segment_start..segment_end])?
+        if let Some(command_match) = classify_package_script_segment(
+            &tokens[segment_start..segment_end],
+            segment_end == tokens.len(),
+        )?
         {
             if smoke_directory::explicit(&command_match.entry_path) {
                 // No shell prelude, cwd changes or wrapper may alter the directory
@@ -4781,6 +4810,7 @@ fn package_script_control_token(
 
 fn classify_package_script_segment(
     tokens: &[PackageScriptShellToken],
+    final_segment: bool,
 ) -> Result<Option<PackageScriptCommandMatch>, String> {
     if tokens.is_empty() {
         return Ok(None);
@@ -4902,7 +4932,10 @@ fn classify_package_script_segment(
         }
     }
     let mut replacement = format!("franken-node run --console-only {}", entry_token.raw);
-    if guest_start < tokens.len() {
+    // npm appends caller-supplied argv to the end of a package script.
+    // Even a Node script with no inline arguments needs this delimiter, so
+    // later option-looking guest arguments remain data on the native CLI.
+    if guest_start < tokens.len() || (runtime == PackageScriptRuntime::Node && final_segment) {
         replacement.push_str(" --");
     }
     Ok(Some(PackageScriptCommandMatch {
@@ -5130,7 +5163,8 @@ fn apply_package_script_rewrites(
 /// MVP shell coverage: quoted words, env prefixes, cross-env/env wrappers,
 /// npm/pnpm/npx/yarn exec wrappers, and `&&`/`||`/`;`/`|` segments. More
 /// complex shell forms such as subshells, heredocs, command substitution, and
-/// nested `npm run` indirection remain manual-review territory.
+/// dynamic dispatch remain manual-review territory. Smoke selection separately
+/// resolves literal npm delegation.
 fn is_package_script_entry_path(token: &str, runtime: PackageScriptRuntime) -> bool {
     let token = unquote_script_token(token);
     if token.is_empty()
@@ -6338,7 +6372,7 @@ mod tests {
                 .and_then(serde_json::Value::as_object)
                 .and_then(|scripts| scripts.get("test"))
                 .and_then(serde_json::Value::as_str),
-            Some("franken-node run --console-only test.js")
+            Some("franken-node run --console-only test.js --")
         );
     }
 
@@ -6443,15 +6477,15 @@ mod tests {
         );
         assert_eq!(
             parsed["scripts"]["env"],
-            "env APP_MODE='test mode' franken-node run --console-only \"scripts/my task.js\""
+            "env APP_MODE='test mode' franken-node run --console-only \"scripts/my task.js\" --"
         );
         assert_eq!(
             parsed["scripts"]["pnpm"],
-            "pnpm exec -- franken-node run --console-only scripts/check.js"
+            "pnpm exec -- franken-node run --console-only scripts/check.js --"
         );
         assert_eq!(
             parsed["scripts"]["yarn"],
-            "yarn franken-node run --console-only scripts/check.js"
+            "yarn franken-node run --console-only scripts/check.js --"
         );
         assert_eq!(parsed["scripts"]["inline"], "node -e \"console.log(1)\"");
         assert_eq!(parsed["scripts"]["delegated"], "npm run build");
