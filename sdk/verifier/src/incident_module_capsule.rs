@@ -318,14 +318,58 @@ struct GraphMapping {
     selection: GraphSelection,
 }
 
-/// Follow the recorded branch in the captured manifest. This binds the selected
-/// leaf and its substitution, without claiming to rerun resolver precedence or
-/// decide whether an earlier conditional/array branch would have succeeded.
+/// Rank subpath patterns once per captured manifest. For patterns matching a
+/// single request the prefixes are nested slices of the same string, as are
+/// suffixes when the prefixes tie. Byte length and UTF-16 length rank such
+/// patterns identically, including for non-ASCII package keys.
+struct GraphPackageMap {
+    value: Value,
+    patterns: Vec<String>,
+}
+
+impl GraphPackageMap {
+    fn new(value: Value) -> Self {
+        let mut patterns: Vec<_> = value
+            .as_object()
+            .into_iter()
+            .flat_map(|members| members.keys())
+            .filter(|key| {
+                key.split_once('*')
+                    .is_some_and(|(_, suffix)| !suffix.contains('*'))
+            })
+            .cloned()
+            .collect();
+        patterns.sort_by_cached_key(|key| {
+            std::cmp::Reverse((key.find('*').unwrap_or_default(), key.len()))
+        });
+        Self { value, patterns }
+    }
+
+    fn matches_key(&self, request: &str, claimed: &str) -> bool {
+        if !request.contains('*') && !request.ends_with('/') && self.value.get(request).is_some() {
+            return request == claimed;
+        }
+        self.patterns
+            .iter()
+            .find(|key| {
+                key.split_once('*').is_some_and(|(prefix, suffix)| {
+                    request.len() > prefix.len() + suffix.len()
+                        && request.starts_with(prefix)
+                        && request.ends_with(suffix)
+                })
+            })
+            .is_some_and(|key| key == claimed)
+    }
+}
+
+/// Verify exact-key and wildcard precedence, then follow the recorded branch.
+/// The order of conditional and array alternatives is outside this check.
 struct GraphManifest {
     hash: String,
-    exports: Value,
-    imports: Value,
+    exports: GraphPackageMap,
+    imports: GraphPackageMap,
     exports_main_only: bool,
+    exports_mixed: bool,
 }
 
 impl GraphManifest {
@@ -343,15 +387,20 @@ impl GraphManifest {
         let exports_main_only = exports
             .as_object()
             .is_none_or(|keys| keys.keys().all(|key| !key.starts_with('.')));
+        let exports_mixed = !exports_main_only
+            && exports
+                .as_object()
+                .is_some_and(|keys| keys.keys().any(|key| !key.starts_with('.')));
         let mut hash = Sha256::new();
         hash.update(b"franken-node/package-map-input/v1\0");
         hash.update((source.len() as u64).to_le_bytes());
         hash.update(source);
         Ok(Self {
             hash: format!("sha256:{}", hex::encode(hash.finalize())),
-            exports,
-            imports,
+            exports: GraphPackageMap::new(exports),
+            imports: GraphPackageMap::new(imports),
             exports_main_only,
+            exports_mixed,
         })
     }
 
@@ -360,7 +409,11 @@ impl GraphManifest {
         let key = selection.matched_key.as_str();
         let request = mapping.request.as_str();
         let map = match mapping.kind {
-            GraphMapKind::Exports if request == "." || request.starts_with("./") => &self.exports,
+            GraphMapKind::Exports
+                if !self.exports_mixed && (request == "." || request.starts_with("./")) =>
+            {
+                &self.exports
+            }
             GraphMapKind::Imports
                 if request.starts_with('#') && request != "#" && !request.ends_with('/') =>
             {
@@ -372,9 +425,12 @@ impl GraphManifest {
             if key != "." || request != "." {
                 return false;
             }
-            map
+            &map.value
         } else {
-            let Some(value) = map.get(key) else {
+            if !map.matches_key(request, key) {
+                return false;
+            }
+            let Some(value) = map.value.get(key) else {
                 return false;
             };
             value
@@ -1801,6 +1857,46 @@ pub(super) mod tests {
             mapping["request"] = json!(invalid);
             assert!(!matches(&mapping, &[]));
         }
+    }
+
+    #[test]
+    fn mappings_must_use_the_winning_subpath_key_even_when_it_blocks_the_request() {
+        fn accepts(source: &str, kind: &str, request: &str, key: &str) -> bool {
+            let manifest = GraphManifest::from_source(source.as_bytes()).unwrap();
+            let mapping = serde_json::from_value(json!({
+                "manifest": "package.json", "input_hash": manifest.hash, "kind": kind,
+                "request": request,
+                "selection": {
+                    "matched_key": key, "target_kind": "package_relative",
+                    "target": "./selected.js", "branch": []
+                }
+            }))
+            .unwrap();
+            manifest.contains_selection(&mapping, &[])
+        }
+        let exports = r#"{"exports":{
+            "./*":"./selected.js","./lib/*":"./selected.js","./lib/*.js":"./selected.js",
+            "./lib/internal/*":null,"./lib/private.js":null,"./lib/exact.js":"./selected.js"
+        }}"#;
+        assert!(accepts(exports, "exports", "./lib/exact.js", "./lib/exact.js"));
+        assert!(accepts(exports, "exports", "./lib/α.js", "./lib/*.js"));
+        assert!(accepts(exports, "exports", "./lib/α", "./lib/*"));
+        for (request, key) in [
+            ("./lib/exact.js", "./lib/*.js"),
+            ("./lib/private.js", "./lib/*.js"),
+            ("./lib/private.js", "./*"),
+            ("./lib/internal/α.js", "./lib/*.js"),
+            ("./lib/α.js", "./lib/*"),
+            ("./lib/α", "./*"),
+        ] {
+            assert!(!accepts(exports, "exports", request, key), "{request} {key}");
+        }
+        let imports = r##"{"imports":{"#/*":"./selected.js","#/x/*":null}}"##;
+        assert!(accepts(imports, "imports", "#/x", "#/*"));
+        assert!(!accepts(imports, "imports", "#/x/name", "#/*"));
+
+        let mixed = r#"{"exports":{"default":"./other.js","./x":"./selected.js"}}"#;
+        assert!(!accepts(mixed, "exports", "./x", "./x"));
     }
 
     #[test]
