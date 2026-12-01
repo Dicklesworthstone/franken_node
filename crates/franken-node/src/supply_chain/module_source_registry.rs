@@ -383,6 +383,20 @@ impl PinnedModuleRegistry {
             ));
         }
         let report = graph.report();
+        // A stored-filename marker is provenance, never an independent grant.
+        // Reject malformed markers even when the graph is otherwise refused
+        // or belongs to an older schema that cannot represent this authority.
+        for edge in &report.edges {
+            if let Some(binding) = &edge.resolved_filename_binding {
+                let site = edge.resolved_filename_request.as_ref().ok_or_else(invalid_graph)?;
+                let source = graph.source_bytes(&edge.importer).ok_or_else(invalid_graph)?;
+                if report.schema_version != "franken-node/module-source-graph/v3"
+                    || !resolved_filename_sites_valid(&edge.site, site, Some(binding), source.len())
+                {
+                    return Err(invalid_graph());
+                }
+            }
+        }
         // Private imports are scoped to the importing package. Two modules
         // may spell the same alias while their captured manifests select
         // different native providers; never coalesce these route decisions.
@@ -427,14 +441,16 @@ impl PinnedModuleRegistry {
                 bounded_diagnostic_token(&unanalyzed.id.path, 160)
             )));
         }
-        // A filename load is supported only by its exact nested metadata
-        // operation, not by another resolve call that happens to name a file.
+        // A filename load is supported only by its exact metadata operation
+        // and nested-call or immutable-declaration provenance, not by another
+        // resolve call that happens to name a file.
         // Index the proof once so admission remains bounded by graph size.
         let resolved_filename_origins: BTreeSet<_> = report.edges.iter()
             .filter(|edge| edge.kind == LoadKind::RequireResolve
                 && edge.state == EdgeState::Resolved
                 && edge.deferred_or_conditional
                 && edge.resolved_filename_request.is_none()
+                && edge.resolved_filename_binding.is_none()
                 && edge.error.is_none()
                 && edge.resolved_url.is_none()
                 && edge.import_attributes.is_empty()
@@ -453,6 +469,7 @@ impl PinnedModuleRegistry {
                     )));
                 }
                 let target = edge.target.as_ref().ok_or_else(invalid_graph)?;
+                let source = graph.source_bytes(&edge.importer).ok_or_else(invalid_graph)?;
                 if report.schema_version != "franken-node/module-source-graph/v3"
                     || edge.kind != LoadKind::Require
                     || !edge.deferred_or_conditional
@@ -465,9 +482,9 @@ impl PinnedModuleRegistry {
                     || edge.error.is_some()
                     || !target.url_suffix.is_empty()
                     || edge.specifier.as_deref() != Some(format!("./{}", target.path).as_str())
-                    || edge.site.start_byte >= site.start_byte
-                    || site.start_byte >= site.end_byte
-                    || site.end_byte >= edge.site.end_byte
+                    || !resolved_filename_sites_valid(
+                        &edge.site, site, edge.resolved_filename_binding.as_ref(), source.len(),
+                    )
                     || !resolved_filename_origins.contains(&(
                         &edge.importer, site.start_byte, site.end_byte,
                         site.line, site.column, target, &edge.conditions,
@@ -1622,6 +1639,31 @@ fn invalid_graph() -> ResolutionError {
     )
 }
 
+fn resolved_filename_sites_valid(
+    outer: &super::SourceSite,
+    lookup: &super::SourceSite,
+    binding: Option<&super::SourceSite>,
+    source_bytes: usize,
+) -> bool {
+    let valid = |site: &super::SourceSite| {
+        site.start_byte < site.end_byte
+            && site.end_byte <= source_bytes
+            && site.line > 0
+            && site.column > 0
+    };
+    valid(outer)
+        && valid(lookup)
+        && match binding {
+            Some(declaration) => {
+                valid(declaration)
+                    && declaration.start_byte < lookup.start_byte
+                    && lookup.end_byte <= declaration.end_byte
+                    && declaration.end_byte <= outer.start_byte
+            }
+            None => outer.start_byte < lookup.start_byte && lookup.end_byte < outer.end_byte,
+        }
+}
+
 fn validate_url_target(target: &ResolutionUrl) -> Result<()> {
     match target {
         ResolutionUrl::File { id } => {
@@ -1798,9 +1840,121 @@ mod tests {
     }
 
     #[test]
+    fn stored_resolved_filenames_replay_with_exact_caller_and_load_authority() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "app.cjs", "const filename = require.resolve('./dep.cjs'); require(filename); require(filename); require.resolve('./metadata-only.cjs'); require('./side.cjs');");
+        put(root.path(), "dep.cjs", "module.exports = 42;");
+        put(root.path(), "metadata-only.cjs", "require('./not-captured.cjs');");
+        put(root.path(), "side.cjs", "module.exports = 'side';");
+        let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        let pin = captured.report().input_hash.clone();
+        let stored: Vec<_> = captured.report().edges.iter()
+            .filter(|edge| edge.resolved_filename_binding.is_some()).collect();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].resolved_filename_binding, stored[1].resolved_filename_binding);
+        assert_eq!(stored[0].resolved_filename_request, stored[1].resolved_filename_request);
+        let encoded = capsule::encode(&captured).unwrap();
+        put(root.path(), "dep.cjs", "throw Error('live source replaced');");
+        let replay = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        let registry = PinnedModuleRegistry::new(replay, &pin).ok().unwrap();
+        let caller = registry.entrypoint();
+        let loaded = registry.lookup_resolved_filename(Some(caller), "./dep.cjs").unwrap();
+        assert_eq!(loaded.source(), "module.exports = 42;");
+        assert_eq!(loaded.id(), registry.lookup_resolution(Some(caller), "./dep.cjs").unwrap().id());
+        assert_eq!(registry.summary().modules, 3);
+        assert!(registry.lookup(Some(caller), "./dep.cjs", RequestStyle::Require).is_err());
+        assert!(registry.lookup_resolved_filename(Some(caller), "./metadata-only.cjs").is_err());
+        assert!(registry.lookup_resolved_filename(Some(loaded.id()), "./dep.cjs").is_err());
+        let side = registry.lookup(Some(caller), "./side.cjs", RequestStyle::Require).unwrap();
+        assert!(registry.lookup_resolved_filename(Some(side.id()), "./dep.cjs").is_err());
+    }
+
+    #[test]
+    fn stored_filename_provenance_rejects_missing_reordered_or_substituted_origins() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "const filename = require.resolve('./dep.cjs'); require(filename); require('./other.cjs');";
+        put(root.path(), "app.cjs", source);
+        put(root.path(), "dep.cjs", "module.exports = 1;");
+        put(root.path(), "other.cjs", "module.exports = 2;");
+        for mutation in 0..16 {
+            let mut graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let pin = graph.report().input_hash.clone();
+            let index = graph.report.edges.iter()
+                .position(|edge| edge.resolved_filename_binding.is_some()).unwrap();
+            let edge = &mut graph.report.edges[index];
+            let lookup = edge.resolved_filename_request.clone().unwrap();
+            let binding = edge.resolved_filename_binding.clone().unwrap();
+            match mutation {
+                0 => edge.resolved_filename_binding = None,
+                1 => edge.resolved_filename_request = None,
+                2 => edge.resolved_filename_binding.as_mut().unwrap().start_byte = lookup.start_byte,
+                3 => edge.resolved_filename_binding.as_mut().unwrap().end_byte = lookup.end_byte - 1,
+                4 => edge.resolved_filename_binding.as_mut().unwrap().end_byte = edge.site.start_byte + 1,
+                5 => edge.resolved_filename_binding.as_mut().unwrap().line = 0,
+                6 => edge.resolved_filename_binding.as_mut().unwrap().column = 0,
+                7 => edge.resolved_filename_binding.as_mut().unwrap().end_byte = source.len() + 1,
+                8 => edge.resolved_filename_request.as_mut().unwrap().column += 1,
+                9 => {
+                    edge.target.as_mut().unwrap().path = "other.cjs".to_owned();
+                    edge.specifier = Some("./other.cjs".to_owned());
+                }
+                10 => edge.conditions.push("uncaptured".to_owned()),
+                11 => graph.report.edges.retain(|edge| edge.kind != LoadKind::RequireResolve),
+                12 => edge.importer.path = "other.cjs".to_owned(),
+                13 => graph.report.schema_version = "franken-node/module-source-graph/v2".to_owned(),
+                14 => {
+                    graph.report.edges.iter_mut()
+                        .find(|edge| edge.kind == LoadKind::RequireResolve).unwrap()
+                        .resolved_filename_binding = Some(binding);
+                }
+                _ => edge.deferred_or_conditional = false,
+            }
+            let prepared = std::cell::Cell::new(false);
+            let failure = PinnedModuleRegistry::new_with_kind_resolver(
+                graph, &pin,
+                |_, _, _| { prepared.set(true); Ok(ModuleKind::CommonJs) },
+                |_, _| Ok(None),
+            ).err().unwrap();
+            assert_eq!(failure.code, "ERR_MODULE_REGISTRY_GRAPH", "mutation {mutation}");
+            assert!(!prepared.get(), "mutation {mutation} reached source preparation");
+        }
+    }
+
+    #[test]
+    fn orphan_filename_bindings_are_invalid_even_in_refused_or_legacy_graphs() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "app.cjs", "require('./dep.cjs');");
+        put(root.path(), "dep.cjs", "module.exports = 1;");
+        for legacy in [false, true] {
+            for refused in [false, true] {
+                let mut graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+                let pin = graph.report().input_hash.clone();
+                let edge = &mut graph.report.edges[0];
+                edge.resolved_filename_binding = Some(edge.site.clone());
+                if refused {
+                    edge.state = EdgeState::NonLiteral;
+                    edge.target = None;
+                    edge.specifier = None;
+                }
+                if legacy {
+                    graph.report.schema_version = "franken-node/module-source-graph/v2".to_owned();
+                }
+                let failure = PinnedModuleRegistry::validate_source_closure(&graph, &pin, |_, _| Ok(None))
+                    .err().unwrap();
+                assert_eq!(failure.code, "ERR_MODULE_REGISTRY_GRAPH", "legacy={legacy} refused={refused}");
+            }
+        }
+    }
+
+    #[test]
     fn missing_or_builtin_resolved_filename_loads_remain_incomplete() {
         let root = tempfile::tempdir().unwrap();
-        for source in ["require(require.resolve('./missing.cjs'));", "require(require.resolve('node:path'));"] {
+        for source in [
+            "require(require.resolve('./missing.cjs'));",
+            "require(require.resolve('node:path'));",
+            "const filename = require.resolve('./missing.cjs'); require(filename);",
+            "const filename = require.resolve('node:path'); require(filename);",
+        ] {
             put(root.path(), "app.cjs", source);
             let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             let pin = graph.report().input_hash.clone();

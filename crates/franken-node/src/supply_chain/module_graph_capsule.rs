@@ -388,6 +388,8 @@ struct WireSourceEdge {
     #[serde(default)]
     resolved_filename_request: Option<SourceSite>,
     #[serde(default)]
+    resolved_filename_binding: Option<SourceSite>,
+    #[serde(default)]
     commonjs_search: Option<CommonJsSearch>,
     #[serde(default)]
     import_attributes: ImportAttributes,
@@ -473,6 +475,7 @@ impl AdmittedSourceGraphWire {
                 dirname_request: edge.dirname_request,
                 normalized_dirname_request: edge.normalized_dirname_request,
                 resolved_filename_request: edge.resolved_filename_request.clone(),
+                resolved_filename_binding: edge.resolved_filename_binding.clone(),
                 commonjs_search: edge.commonjs_search.clone(),
                 import_attributes: edge.import_attributes.clone(),
                 conditions: edge.conditions.clone(),
@@ -583,6 +586,7 @@ impl AdmittedSourceGraphWire {
                 dirname_request: edge.dirname_request,
                 normalized_dirname_request: edge.normalized_dirname_request,
                 resolved_filename_request: edge.resolved_filename_request.clone(),
+                resolved_filename_binding: edge.resolved_filename_binding.clone(),
                 commonjs_search: edge.commonjs_search.clone(),
                 import_attributes: edge.import_attributes.clone(),
                 conditions: edge.conditions.clone(),
@@ -778,8 +782,16 @@ mod tests {
     fn resolved_filename_wire_preserves_successful_and_refused_proofs() {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "dep.cjs", "module.exports = 42;");
-        for target in ["./dep.cjs", "./missing.cjs", "node:path"] {
-            put(root.path(), "app.cjs", format!("require(require.resolve('{target}'));"));
+        for (target, stored) in [
+            ("./dep.cjs", false), ("./missing.cjs", false), ("node:path", false),
+            ("./dep.cjs", true), ("./missing.cjs", true), ("node:path", true),
+        ] {
+            let source = if stored {
+                format!("const file = require.resolve('{target}'); require(file);")
+            } else {
+                format!("require(require.resolve('{target}'));")
+            };
+            put(root.path(), "app.cjs", source);
             let options = GraphOptions::default();
             let graph = capture(root.path(), "app.cjs", options.clone()).unwrap();
             let encoded = encode(&graph).unwrap();
@@ -791,6 +803,7 @@ mod tests {
             assert_eq!(restored.report(), graph.report());
             let derived = restored.report().edges.iter()
                 .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            assert_eq!(derived.resolved_filename_binding.is_some(), stored);
             if target == "./dep.cjs" {
                 assert_eq!(derived.state, EdgeState::Resolved);
                 assert_eq!(derived.specifier.as_deref(), Some("./dep.cjs"));
@@ -799,6 +812,16 @@ mod tests {
                 assert_eq!(derived.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
                 assert!(derived.target.is_none());
                 assert!(!restored.report().fully_resolved);
+            }
+            if stored {
+                let mut tampered = wire.clone();
+                tampered.edges.iter_mut()
+                    .find_map(|edge| edge.resolved_filename_binding.as_mut()).unwrap().column += 1;
+                assert!(tampered.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin)).is_none());
+                let mut omitted = wire.clone();
+                omitted.edges.iter_mut()
+                    .find(|edge| edge.resolved_filename_binding.is_some()).unwrap().resolved_filename_binding = None;
+                assert!(omitted.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin)).is_none());
             }
             let mut tampered = wire;
             tampered.edges.iter_mut()

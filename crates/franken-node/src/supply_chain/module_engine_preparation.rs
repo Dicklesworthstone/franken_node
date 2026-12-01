@@ -33,6 +33,7 @@ type Routes = BTreeSet<(
     bool,
     bool,
     bool,
+    bool,
 )>;
 const MAX_PREPARED_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PREPARED_METADATA_BYTES: usize = 32 * 1024 * 1024;
@@ -464,7 +465,8 @@ impl SourcePreparer {
             )?;
             if expected.iter().any(|route| route.6) {
                 // A derived load's wire request is its physical filename;
-                // the scanner instead retains the nested lookup recipe.
+                // the scanner instead retains the originating lookup recipe
+                // and whether its value is nested or stored in a const binding.
                 // Normalization may move source offsets, so compare those
                 // recipes from the pinned original bytes with the prepared
                 // source. Never re-resolve a package or consult the live host.
@@ -614,6 +616,7 @@ fn scanned_routes(
             load.dirname_request,
             load.normalized_dirname_request,
             load.resolved_filename_request.is_some(),
+            load.resolved_filename_binding.is_some(),
         ));
     }
     Ok(routes)
@@ -654,6 +657,7 @@ fn expected_routes(report: &SourceGraphReport) -> Result<ExpectedRoutes> {
             edge.dirname_request,
             edge.normalized_dirname_request,
             edge.resolved_filename_request.is_some(),
+            edge.resolved_filename_binding.is_some(),
         ));
         if matches!(
             edge.kind,
@@ -806,6 +810,36 @@ mod tests {
             source_language: language,
             analyzed: true,
         }
+    }
+
+    #[test]
+    fn stored_filename_recipes_preserve_their_origin_when_type_offsets_change() {
+        let module = ModuleId { path: "src/app.cts".into(), url_suffix: String::new() };
+        let routes = |source: &str, language| {
+            scanned_routes(
+                &mut tree_sitter::Parser::new(), source, language, &module, &mut Budget::default(),
+            )
+        };
+        let typed = routes(r#"
+import type { Missing } from '../unread-types.d.ts';
+const filename: string = require.resolve('./value.cjs');
+module.exports = require(filename as string);
+"#, SourceLanguage::TypeScript).unwrap();
+        let prepared = routes(
+            "const filename = require.resolve('./value.cjs'); module.exports = require(filename);",
+            SourceLanguage::JavaScript,
+        ).unwrap();
+        assert_eq!(typed, prepared);
+        assert_eq!(prepared.iter().filter(|route| route.6 && route.7).count(), 1);
+        let nested = routes(
+            "module.exports = require(require.resolve('./value.cjs'));",
+            SourceLanguage::JavaScript,
+        ).unwrap();
+        assert_ne!(prepared, nested, "normalization cannot replace a stored proof with a nested proof");
+        assert!(routes(
+            "let filename = require.resolve('./value.cjs'); module.exports = require(filename);",
+            SourceLanguage::JavaScript,
+        ).is_err(), "normalization cannot turn an immutable filename into a mutable value");
     }
 
     #[test]

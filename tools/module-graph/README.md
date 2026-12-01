@@ -519,9 +519,28 @@ including `import.meta.dirname` through a proved `createRequire` loader. The
 inner lookup keeps its dirname origin; the outer load accepts only the selected
 realpath. Explicit search roots cannot be combined with dirname-derived operands.
 Later search-root candidates and standalone metadata targets gain no executable
-authority. Stored filename results, arbitrary computations around a result,
-unbounded arguments and escaped or mutable resolver functions remain incomplete.
-Nested lookups with missing-file or builtin outcomes remain explicit incomplete
+authority.
+
+A direct immutable filename binding is also supported:
+
+```js
+const filename = require.resolve('adapter');
+const adapter = require(filename);
+```
+
+The constant must have one unambiguous identifier declaration, a proved direct
+filename-lookup initializer, and no writes or shadowing. The load must occur
+within the binding's lexical scope after its initializer. The graph records
+both the metadata call and the constant declarator in `resolved_filename_request`
+and `resolved_filename_binding`; replay and the independent verifier preserve
+and check both sites. The same captured package conditions, finite operands,
+dirname/path expressions and ordered search roots apply. TypeScript preparation
+preserves the stored origin even when erasing types changes source offsets.
+Repeated loads retain normal module caching and per-request policy checks.
+
+Mutable bindings, alias chains, destructuring, arbitrary computations around a
+result, unbounded arguments and escaped or mutable resolver functions remain
+incomplete. Nested or stored lookups with missing-file or builtin outcomes remain explicit incomplete
 loads because they do not supply a captured ordinary filename. Standalone
 builtin lookups still use the engine's name inventory and per-request metadata
 policy; capture never substitutes a project package.

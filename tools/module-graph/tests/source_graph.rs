@@ -250,6 +250,96 @@ console.log([raw,templated,joined,parent,data.answer,choice].join(':'));
 }
 
 #[test]
+fn stored_require_resolve_filenames_match_node_and_replay_without_live_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("stored filename project");
+    put(&project, "nested/app.cjs", r#"
+const load=require;
+const locate=load.resolve;
+const packageFile=locate('dual');
+const jsonFile=require.resolve('./data.json');
+const selected=require.resolve('./choice.cjs',{paths:['first','second']});
+const suffix='/lib/local.cjs';
+const local=require.resolve(__dirname+suffix);
+const flag=true;
+const variant=require.resolve(flag?'./lib/one.cjs':'./lib/two.cjs');
+const ignored=require.resolve('./metadata-only.cjs');
+function read(){return require(packageFile);}
+console.log([read(),load(packageFile),require(jsonFile).answer,require(selected),require(local),require(variant)].join(':'));
+"#);
+    put(&project, "node_modules/dual/package.json",
+        r#"{"exports":{"import":"./wrong.mjs","require":"./entry.cjs"}}"#);
+    put(&project, "node_modules/dual/entry.cjs",
+        "const child=require.resolve('./child.cjs'); module.exports=require(child);");
+    put(&project, "node_modules/dual/child.cjs", "module.exports=40;");
+    put(&project, "node_modules/dual/wrong.mjs", "export default 99;");
+    put(&project, "nested/data.json", r#"{"answer":41}"#);
+    put(&project, "first/choice.cjs", "module.exports=42;");
+    put(&project, "second/choice.cjs", "require('./not-selected.cjs');");
+    put(&project, "nested/lib/local.cjs", "module.exports=43;");
+    put(&project, "nested/lib/one.cjs", "module.exports=44;");
+    put(&project, "nested/lib/two.cjs", "module.exports=98;");
+    put(&project, "nested/metadata-only.cjs", "require('./not-loaded.cjs');");
+
+    let reference = Command::new("node")
+        .env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
+        .current_dir(&project).arg("nested/app.cjs").output().unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(reference.stdout, b"40:40:41:42:43:44\n");
+    assert!(reference.stderr.is_empty(), "{reference:?}");
+
+    let capsule = temp.path().join("stored-filenames.fnsc");
+    let (code, captured) = export_capsule(&project, "nested/app.cjs", &capsule, &[]);
+    assert_eq!(code, 0, "{captured}");
+    assert_eq!(paths(&captured), [
+        "first/choice.cjs", "nested/app.cjs", "nested/data.json",
+        "nested/lib/local.cjs", "nested/lib/one.cjs", "nested/lib/two.cjs",
+        "node_modules/dual/child.cjs", "node_modules/dual/entry.cjs",
+    ]);
+    let edges = captured["source_graph"]["edges"].as_array().unwrap();
+    let stored = edges.iter().filter(|edge| !edge["resolved_filename_binding"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(stored.len(), 8, "{captured}");
+    for outer in stored {
+        let declaration = &outer["resolved_filename_binding"];
+        let lookup = &outer["resolved_filename_request"];
+        assert!(declaration["start_byte"].as_u64().unwrap() < lookup["start_byte"].as_u64().unwrap());
+        assert!(lookup["end_byte"].as_u64().unwrap() <= declaration["end_byte"].as_u64().unwrap());
+        assert!(declaration["end_byte"].as_u64().unwrap() <= outer["site"]["start_byte"].as_u64().unwrap());
+        assert_eq!(outer["kind"], "require");
+        assert_eq!(outer["state"], "resolved");
+        assert_eq!(outer["specifier"].as_str().unwrap(),
+            format!("./{}", outer["target"]["path"].as_str().unwrap()));
+        assert!(outer["dirname_request"].is_null());
+        assert!(outer["normalized_dirname_request"].is_null());
+        assert!(outer["commonjs_search"].is_null());
+        assert_eq!(outer["mappings"], serde_json::json!([]));
+        assert!(edges.iter().any(|inner|
+            inner["kind"] == "require_resolve" && inner["site"] == *lookup
+                && inner["importer"] == outer["importer"] && inner["target"] == outer["target"]
+                && inner["conditions"] == outer["conditions"]
+                && inner["resolved_filename_binding"].is_null()
+                && inner["resolved_filename_request"].is_null()));
+    }
+    let metadata = captured["source_graph"]["resolution_targets"].as_array().unwrap();
+    assert!(metadata.iter().any(|target| target["id"]["path"] == "second/choice.cjs"));
+    assert!(metadata.iter().any(|target| target["id"]["path"] == "nested/metadata-only.cjs"));
+    assert!(!captured["source_graph"]["probes"].as_array().unwrap().iter().any(|probe|
+        probe["path"].as_str().is_some_and(|path|
+            path.ends_with("not-selected.cjs") || path.ends_with("not-loaded.cjs"))));
+
+    std::fs::rename(&project, temp.path().join("original-project")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let (code, replayed) = replay_capsule(
+        &capsule, captured["capsule_hash"].as_str().unwrap(), &project,
+    );
+    assert_eq!(code, 0, "{replayed}");
+    assert_eq!(replayed["source_graph"], captured["source_graph"]);
+    assert_eq!(replayed["replay_verified"], true);
+    assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
+}
+
+#[test]
 fn static_json_import_attributes_match_node_routes_and_survive_capsule_replay() {
     for commonjs_first in [false, true] {
         let temp = tempfile::tempdir().unwrap();

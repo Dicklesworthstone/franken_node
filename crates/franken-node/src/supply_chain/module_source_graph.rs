@@ -194,12 +194,17 @@ pub struct SourceEdge {
     /// ordinary relative request or an arbitrary absolute-path lookup.
     #[serde(skip_serializing_if = "is_false")]
     pub normalized_dirname_request: bool,
-    /// Executable CommonJS load of a filename returned by the nested
+    /// Executable CommonJS load of a filename returned by the captured
     /// `require.resolve` call at this source site. The exact filename is
     /// retained as a project-relative spelling; the inner edge retains its
     /// original request, package witnesses and metadata-only authority.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_filename_request: Option<SourceSite>,
+    /// A proved immutable const declarator holding the filename returned by
+    /// `resolved_filename_request`. Without this marker, the metadata call
+    /// must remain directly nested inside the executable require.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_filename_binding: Option<SourceSite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commonjs_search: Option<CommonJsSearch>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -657,6 +662,7 @@ fn build(
                 normalized_dirname_request: load.normalized_dirname_request
                     && !from_resolved_filename,
                 resolved_filename_request: load.resolved_filename_request,
+                resolved_filename_binding: load.resolved_filename_binding,
                 commonjs_search,
                 import_attributes: load.import_attributes,
                 conditions,
@@ -794,7 +800,9 @@ fn build(
                         edge.state = EdgeState::NonLiteral;
                         edge.error = Some(error(
                             "ERR_MODULE_RESOLVED_FILENAME_REQUIRED",
-                            format!("nested require.resolve did not select an ordinary file: {}", e.code),
+                            format!("{} require.resolve did not select an ordinary file: {}",
+                                if edge.resolved_filename_binding.is_some() { "stored" } else { "nested" },
+                                e.code),
                         ));
                     }
                     Err(e) => {
@@ -929,6 +937,7 @@ struct Load {
     dirname_request: bool,
     normalized_dirname_request: bool,
     resolved_filename_request: Option<SourceSite>,
+    resolved_filename_binding: Option<SourceSite>,
     import_attributes: ImportAttributes,
     type_only: bool,
     search_paths: Option<Vec<SearchRoot>>,
@@ -2774,6 +2783,122 @@ fn const_string_read(mut node: Node<'_>) -> bool {
     false
 }
 
+/// A stored filename is a primitive value with a specific metadata origin,
+/// not an ordinary inferred string. Keep its declaration separately from the
+/// nested-call proof, and reuse the original lookup operand when capturing a
+/// later exact identifier load. General filename aliases remain opaque.
+#[derive(Clone, Copy)]
+struct ResolvedFilenameValue<'tree> {
+    call: Node<'tree>,
+    argument: Node<'tree>,
+    declaration: Node<'tree>,
+    scope_end: usize,
+}
+
+#[derive(Default)]
+struct ResolvedFilenameBindings<'tree, 'source> {
+    values: BTreeMap<&'source str, ResolvedFilenameValue<'tree>>,
+}
+
+impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
+    fn discover(
+        root: Node<'tree>,
+        source: &'source str,
+        language: SourceLanguage,
+        loaders: &CreateRequireBindings<'_>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut candidates = Vec::new();
+        let mut non_reads = BTreeMap::new();
+        let mut cursor = root.walk();
+        let mut type_context = vec![false];
+        loop {
+            budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
+            if budget.ast_nodes > MAX_AST_NODES {
+                return Err(limit());
+            }
+            let node = cursor.node();
+            let erased = language.is_typescript()
+                && (*type_context.last().expect("root context") || erased_region(node));
+            if !erased
+                && node.kind() == "variable_declarator"
+                && let Some(scope) = const_string_scope(node)
+                && let (Some(name), Some(value)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                )
+                && name.kind() == "identifier"
+                && let Some((call, argument)) = nested_require_resolution(value, source, loaders)
+            {
+                if candidates.len() >= MAX_SITES {
+                    return Err(limit());
+                }
+                candidates.push((
+                    name.utf8_text(source.as_bytes()).unwrap_or(""),
+                    name.id(),
+                    ResolvedFilenameValue {
+                        call,
+                        argument,
+                        declaration: node,
+                        scope_end: scope.end_byte(),
+                    },
+                ));
+            }
+            if !erased && matches!(node.kind(),
+                "identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern")
+            {
+                let spelling = node.utf8_text(source.as_bytes()).unwrap_or("");
+                // Without decoded binding identities an escaped declaration
+                // could shadow a plain use anywhere in this module.
+                if spelling.contains('\\') {
+                    return Ok(Self::default());
+                }
+                if !const_string_read(node) {
+                    non_reads.entry(spelling)
+                        .and_modify(|id| *id = None)
+                        .or_insert(Some(node.id()));
+                }
+            }
+            if cursor.goto_first_child() {
+                type_context.push(erased);
+                continue;
+            }
+            loop {
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    let mut bindings = Self::default();
+                    for (name, declaration_name, value) in candidates {
+                        // A second declaration, shadow, write or unclassified
+                        // use invalidates the name throughout the module.
+                        if non_reads.get(name) == Some(&Some(declaration_name)) {
+                            bindings.values.insert(name, value);
+                        }
+                    }
+                    return Ok(bindings);
+                }
+                type_context.pop();
+            }
+        }
+    }
+
+    fn get(
+        &self,
+        operand: Node<'_>,
+        call: Node<'_>,
+        source: &str,
+    ) -> Option<ResolvedFilenameValue<'tree>> {
+        let operand = runtime_operand(operand);
+        if operand.kind() != "identifier" {
+            return None;
+        }
+        let value = self.values.get(operand.utf8_text(source.as_bytes()).ok()?)?;
+        (call.start_byte() >= value.declaration.end_byte()
+            && call.end_byte() <= value.scope_end).then_some(*value)
+    }
+}
+
 fn scan(
     parser: &mut Parser,
     bytes: &[u8],
@@ -2888,6 +3013,7 @@ fn scan(
     let bindings = CreateRequireBindings::discover(tree.root_node(), text)?;
     let mut strings = ConstStringBindings::default();
     let mut strings_discovered = false;
+    let mut filename_bindings = None;
     let mut attribute_bindings = None;
     let mut directory_origin_stable = None;
     let mut path_bindings = None;
@@ -3233,12 +3359,13 @@ fn scan(
         }
         if let Some((kind, argument)) = request {
             let mut site = SourceSite::of(node);
-            let nested_resolution = if kind == LoadKind::Require && !erased {
+            let mut filename_resolution = if kind == LoadKind::Require && !erased {
                 nested_require_resolution(argument, text, &bindings)
             } else {
                 None
             };
-            let literal_argument = nested_resolution
+            let mut resolved_filename_binding = None;
+            let mut literal_argument = filename_resolution
                 .map(|(_, argument)| argument)
                 .unwrap_or(argument);
             let attributes = if let Some(clause) = reexport_attributes.get(&argument.start_byte()) {
@@ -3287,6 +3414,30 @@ fn scan(
                 strings = ConstStringBindings::discover(tree.root_node(), text, language, budget)?;
                 strings_discovered = true;
                 specifiers = request_literals(literal_argument, text, &strings);
+            }
+            if specifiers.is_none()
+                && !erased
+                && kind == LoadKind::Require
+                && filename_resolution.is_none()
+                && runtime_operand(argument).kind() == "identifier"
+            {
+                if filename_bindings.is_none() {
+                    filename_bindings = Some(ResolvedFilenameBindings::discover(
+                        tree.root_node(), text, language, &bindings, budget,
+                    )?);
+                }
+                if let Some(value) = filename_bindings.as_ref()
+                    .and_then(|bindings| bindings.get(argument, node, text))
+                {
+                    // Resolve the declaration's original metadata recipe,
+                    // not the later identifier's spelling or lexical context.
+                    // The separate declaration witness never relaxes the
+                    // strict containment rule for directly nested calls.
+                    filename_resolution = Some((value.call, value.argument));
+                    resolved_filename_binding = Some(SourceSite::of(value.declaration));
+                    literal_argument = value.argument;
+                    specifiers = request_literals(literal_argument, text, &strings);
+                }
             }
             let mut search_paths = None;
             let mut dirname_request = false;
@@ -3346,7 +3497,7 @@ fn scan(
                     }
                 }
             }
-            if (kind == LoadKind::RequireResolve || nested_resolution.is_some())
+            if (kind == LoadKind::RequireResolve || filename_resolution.is_some())
                 && !lookup_paths
                 && !erased
                 && !specifiers.as_ref().is_some_and(|requests| {
@@ -3355,7 +3506,7 @@ fn scan(
                     })
                 })
             {
-                let metadata_call = nested_resolution.map(|(call, _)| call).unwrap_or(node);
+                let metadata_call = filename_resolution.map(|(call, _)| call).unwrap_or(node);
                 let mut captured = capture_search_options(metadata_call, text, &strings);
                 if captured.is_none() && !strings_discovered {
                     strings = ConstStringBindings::discover(tree.root_node(), text, language, budget)?;
@@ -3393,15 +3544,16 @@ fn scan(
             }
             let unresolved = specifiers.is_none();
             let resolved_filename_request = if unresolved {
-                if nested_resolution.is_some() {
-                    // These roots belong only to the nested metadata call.
+                if filename_resolution.is_some() {
+                    // These roots belong only to the metadata operation.
                     // An unproved outer operand cannot publish them as a
                     // CommonJS search or source-loading permission.
                     search_paths = None;
                 }
+                resolved_filename_binding = None;
                 None
             } else {
-                nested_resolution.map(|(call, _)| SourceSite::of(call))
+                filename_resolution.map(|(call, _)| SourceSite::of(call))
             };
             if unresolved {
                 // Refused options or an unproved operand retain no normalized
@@ -3446,6 +3598,7 @@ fn scan(
                         dirname_request,
                         normalized_dirname_request,
                         resolved_filename_request: resolved_filename_request.clone(),
+                        resolved_filename_binding: resolved_filename_binding.clone(),
                         import_attributes: attributes.clone(),
                         type_only: erased,
                         search_paths: selected.map(<[SearchRoot]>::to_vec),
@@ -3480,11 +3633,12 @@ fn scan(
     }
 }
 
-/// Only a direct metadata call can supply a captured filename to an enclosing
-/// executable require. The ordinary walk still visits that call independently,
-/// retaining its metadata route and checking loader bindings for mutation,
-/// shadowing and escape. Arbitrary returned strings, call/apply, expressions
-/// around the result and stored filename aliases need a separate proof.
+/// Recognize an exact metadata call at its original syntax site. A consumer
+/// must either nest it directly or separately prove an immutable declaration.
+/// The ordinary walk still visits the call independently, retaining metadata
+/// routes and checking loader bindings for mutation, shadowing and escape.
+/// Arbitrary returned strings, call/apply, expressions around the result and
+/// filename alias chains do not establish this origin.
 fn nested_require_resolution<'tree>(
     operand: Node<'tree>,
     source: &str,
@@ -5587,7 +5741,7 @@ mod tests {
             "require(require.resolve('./dep.cjs',{paths:unknown}));",
             "require(require.resolve('./dep.cjs',{get paths(){return ['.'];}}));",
             "require(require.resolve.call(require,'./dep.cjs'));",
-            "const resolved=require.resolve('./dep.cjs'); require(resolved);",
+            "const resolved=require.resolve('./dep.cjs'); const alias=resolved; require(alias);",
             "require.resolve=other; require(require.resolve('./dep.cjs'));",
             "const load=require; load.resolve=other; load(load.resolve('./dep.cjs'));",
             "const lookup=require.resolve; function shadow(lookup) {require(lookup('./dep.cjs'));}",
@@ -5611,6 +5765,179 @@ mod tests {
             assert!(outer.specifier.is_none() && outer.target.is_none());
             assert_eq!(outer.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
             assert_eq!(paths(&captured), vec!["app.cjs"]);
+            let encoded = capsule::encode(&captured).unwrap();
+            let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+            assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
+                serde_json::to_value(captured.report()).unwrap());
+        }
+    }
+
+    #[test]
+    fn stored_require_resolve_filenames_capture_separate_declaration_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "const filename=require.resolve('dual'); const data=require.resolve('./data.json'); const ignored=require.resolve('./metadata-only.cjs'); require(filename); require(filename); require(data); require(require.resolve('./direct.cjs'));";
+        put(root.path(), "app.cjs", source);
+        put(root.path(), "node_modules/dual/package.json", r#"{"exports":{"import":"./wrong.mjs","require":"./entry.cjs"}}"#);
+        put(root.path(), "node_modules/dual/entry.cjs", "const child=require.resolve('./child.cjs'); module.exports=require(child);");
+        put(root.path(), "node_modules/dual/child.cjs", "module.exports=42;");
+        put(root.path(), "node_modules/dual/wrong.mjs", "export default 0;");
+        put(root.path(), "data.json", r#"{"answer":42}"#);
+        put(root.path(), "direct.cjs", "module.exports=43;");
+        put(root.path(), "metadata-only.cjs", "require('./not-a-dependency.cjs');");
+        let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(captured.report.fully_resolved, "{:?}", captured.report);
+        assert_eq!(paths(&captured), [
+            "app.cjs", "data.json", "direct.cjs", "node_modules/dual/child.cjs",
+            "node_modules/dual/entry.cjs",
+        ]);
+        let stored: Vec<_> = captured.report.edges.iter()
+            .filter(|edge| edge.resolved_filename_binding.is_some()).collect();
+        assert_eq!(stored.len(), 4);
+        for outer in stored {
+            let declaration = outer.resolved_filename_binding.as_ref().unwrap();
+            let lookup = outer.resolved_filename_request.as_ref().unwrap();
+            assert!(declaration.start_byte < lookup.start_byte);
+            assert!(lookup.start_byte < lookup.end_byte);
+            // A direct initializer ends at the declarator's final byte.
+            assert_eq!(lookup.end_byte, declaration.end_byte);
+            assert!(declaration.end_byte <= outer.site.start_byte);
+            assert_eq!(outer.specifier, Some(format!("./{}", outer.target.as_ref().unwrap().path)));
+            assert!(!outer.dirname_request && !outer.normalized_dirname_request);
+            assert!(outer.commonjs_search.is_none() && outer.mappings.is_empty());
+            assert!(captured.report.edges.iter().any(|inner|
+                inner.kind == LoadKind::RequireResolve && inner.importer == outer.importer
+                    && inner.site == *lookup && inner.target == outer.target
+                    && inner.resolved_filename_request.is_none()
+                    && inner.resolved_filename_binding.is_none()));
+        }
+        let nested = captured.report.edges.iter().find(|edge|
+            edge.resolved_filename_request.is_some() && edge.resolved_filename_binding.is_none()).unwrap();
+        let lookup = nested.resolved_filename_request.as_ref().unwrap();
+        assert!(nested.site.start_byte < lookup.start_byte && lookup.end_byte < nested.site.end_byte);
+        assert!(captured.report.resolution_targets.iter()
+            .any(|target| target.id.path == "metadata-only.cjs"));
+        assert!(!captured.report.probes.iter().any(|probe| probe.path == "not-a-dependency.cjs"));
+        let encoded = capsule::encode(&captured).unwrap();
+        put(root.path(), "node_modules/dual/entry.cjs", "require('./uncaptured-replacement.cjs');");
+        let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
+            serde_json::to_value(captured.report()).unwrap());
+    }
+
+    #[test]
+    fn stored_require_resolve_filenames_preserve_metadata_recipes_and_const_scope() {
+        for (entry, source, target) in [
+            ("app.cjs", "{const filename=require.resolve('./dep.cjs'); require(filename);}", "dep.cjs"),
+            ("app.cjs", "const filename=require.resolve('./dep.cjs'), value=require(filename);", "dep.cjs"),
+            ("app.cjs", "const filename=require.resolve('./dep.cjs'); function load(){return require(filename);} load();", "dep.cjs"),
+            ("app.cjs", "const filename=require.resolve('./dep.cjs'); console.log(filename); const info={filename}; require(filename);", "dep.cjs"),
+            ("app.cjs", "const request='./dep.cjs'; const lookup=require.resolve; const filename=lookup(request); const load=require; load(filename);", "dep.cjs"),
+            ("nested/app.cjs", "const filename=require.resolve(__dirname + '/../dep.cjs'); require(filename);", "dep.cjs"),
+            ("nested/app.cjs", "const path=require('node:path'); const filename=require.resolve(path.join(__dirname,'..','dep.cjs')); require(filename);", "dep.cjs"),
+            ("app.cts", "const request:string='./dep.cjs'; const filename:string=(require.resolve(request) as string); require((filename as string));", "dep.cjs"),
+            ("app.mjs", "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); const filename=load.resolve('./dep.cjs'); load(filename);", "dep.cjs"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), entry, source);
+            put(root.path(), "dep.cjs", "module.exports=42;");
+            let captured = capture(root.path(), entry, GraphOptions::default()).unwrap();
+            assert!(captured.report.diagnostics.is_empty(), "{source}: {:?}", captured.report);
+            let outer = captured.report.edges.iter()
+                .find(|edge| edge.resolved_filename_binding.is_some()).unwrap();
+            assert_eq!(outer.state, EdgeState::Resolved, "{source}: {:?}", captured.report);
+            assert_eq!(outer.target.as_ref().unwrap().path, target);
+            assert_eq!(outer.specifier, Some(format!("./{target}")));
+            assert!(!outer.dirname_request && !outer.normalized_dirname_request);
+            assert!(outer.commonjs_search.is_none());
+            let lookup = outer.resolved_filename_request.as_ref().unwrap();
+            let declaration = outer.resolved_filename_binding.as_ref().unwrap();
+            assert!(lookup.end_byte <= declaration.end_byte && declaration.end_byte <= outer.site.start_byte);
+            assert!(captured.report.edges.iter().any(|edge|
+                edge.kind == LoadKind::RequireResolve && edge.site == *lookup
+                    && edge.target == outer.target && edge.conditions == outer.conditions));
+        }
+    }
+
+    #[test]
+    fn stored_require_resolve_filenames_select_first_success_and_keep_finite_alternatives() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "nested/app.cjs", "const filename=require.resolve('./value.cjs',{paths:['missing','first','second']}); require(filename); const choice=require.resolve(flag?'./one.cjs':'./two.cjs'); require(choice);");
+        put(root.path(), "first/value.cjs", "module.exports=require('./child.cjs');");
+        put(root.path(), "first/child.cjs", "module.exports=42;");
+        put(root.path(), "second/value.cjs", "require('./not-selected.cjs');");
+        put(root.path(), "nested/one.cjs", "module.exports=1;");
+        put(root.path(), "nested/two.cjs", "module.exports=2;");
+        let captured = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
+        assert!(captured.report.diagnostics.is_empty());
+        let stored: Vec<_> = captured.report.edges.iter()
+            .filter(|edge| edge.resolved_filename_binding.is_some()).collect();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored.iter().map(|edge| edge.target.as_ref().unwrap().path.as_str())
+            .collect::<Vec<_>>(), ["first/value.cjs", "nested/one.cjs", "nested/two.cjs"]);
+        let metadata: Vec<_> = captured.report.edges.iter().filter(|edge|
+            edge.kind == LoadKind::RequireResolve
+                && Some(&edge.site) == stored[0].resolved_filename_request.as_ref()).collect();
+        assert_eq!(metadata.len(), 3);
+        assert_eq!(metadata[0].state, EdgeState::Unresolved);
+        assert_eq!(metadata[1].target, stored[0].target);
+        assert_eq!(metadata[2].target.as_ref().unwrap().path, "second/value.cjs");
+        assert!(!paths(&captured).contains(&"second/value.cjs"));
+        assert!(!captured.report.probes.iter().any(|probe| probe.path.ends_with("not-selected.cjs")));
+    }
+
+    #[test]
+    fn stored_require_resolve_filenames_refuse_mutable_shadowed_or_unproved_bindings() {
+        for source in [
+            "let filename=require.resolve('./dep.cjs'); require(filename);",
+            "var filename=require.resolve('./dep.cjs'); require(filename);",
+            "const filename=require.resolve('./dep.cjs'); filename='./other.cjs'; require(filename);",
+            "const filename=require.resolve('./dep.cjs'); filename++; require(filename);",
+            "const filename=require.resolve('./dep.cjs'); const alias=filename; require(alias);",
+            "const [filename]=[require.resolve('./dep.cjs')]; require(filename);",
+            "const filename=flag?require.resolve('./dep.cjs'):require.resolve('./other.cjs'); require(filename);",
+            "const filename=(require.resolve('./dep.cjs'),'./other.cjs'); require(filename);",
+            "require(filename); const filename=require.resolve('./dep.cjs');",
+            "{const filename=require.resolve('./dep.cjs');} require(filename);",
+            "const filename=require.resolve('./dep.cjs'); {require(filename); const filename='./other.cjs';}",
+            "const filename=require.resolve('./dep.cjs'); function f(filename){return require(filename);}",
+            "const filename=require.resolve('./dep.cjs'); function f({filename}){return require(filename);}",
+            "const filename=require.resolve('./dep.cjs'); try{}catch(filename){require(filename);}",
+            "const filename=require.resolve('./dep.cjs'); const f\\u0069lename='./other.cjs'; require(filename);",
+            "const filename=require.resolve(unknown,{paths:['.']}); require(filename);",
+            "const filename=require.resolve('./dep.cjs',{paths:unknown}); require(filename);",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "app.cjs", source);
+            put(root.path(), "dep.cjs", "module.exports=42;");
+            put(root.path(), "other.cjs", "module.exports=99;");
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!captured.report.fully_resolved, "unproved binding: {source}");
+            assert!(captured.report.edges.iter().all(|edge| edge.resolved_filename_binding.is_none()), "{source}");
+            assert!(captured.report.edges.iter().any(|edge|
+                edge.kind == LoadKind::Require && edge.state == EdgeState::NonLiteral), "{source}");
+        }
+        for source in [
+            "const filename=require.resolve('./dep.cjs'); with({filename:'./other.cjs'}){require(filename);}",
+            "const filename=require.resolve('./dep.cjs'); const scope={filename:'./other.cjs'}; with(scope){require(filename);}",
+            "const filename=require.resolve('./dep.cjs'); eval('require=other'); require(filename);",
+            "const filename=require.resolve('./dep.cjs'); function f(){const require=other; return require(filename);}",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "app.cjs", source);
+            put(root.path(), "dep.cjs", "module.exports=42;");
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!captured.report.fully_resolved, "{source}");
+            assert!(!captured.report.diagnostics.is_empty(), "dynamic scope/loader lost refusal: {source}");
+        }
+        for request in ["./missing.cjs", "node:path"] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "app.cjs", &format!("const filename=require.resolve({request:?}); require(filename);"));
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let outer = captured.report.edges.iter()
+                .find(|edge| edge.resolved_filename_binding.is_some()).unwrap();
+            assert_eq!(outer.state, EdgeState::NonLiteral);
+            assert!(outer.target.is_none() && outer.specifier.is_none());
+            assert_eq!(outer.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
             let encoded = capsule::encode(&captured).unwrap();
             let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
             assert_eq!(serde_json::to_value(replayed.report()).unwrap(),

@@ -4046,6 +4046,51 @@ module.exports = answer;
     }
 
     #[test]
+    fn typescript_stored_filename_loads_preserve_frozen_routes_after_normalization() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("typed project");
+        let source = r#"
+import type { Missing } from '../unread-types.d.ts';
+const path = require('node:path');
+const filename: string = require.resolve(path.join(__dirname, '..', 'lib', 'value.cjs'));
+module.exports = require(filename as string);
+"#;
+        put(&root, "src/app.cts", source);
+        put(&root, "lib/value.cjs", "module.exports = 42;");
+        let graph = capture(&root, "src/app.cts", GraphOptions::default()).unwrap();
+        assert!(graph.report().diagnostics.is_empty());
+        assert!(!graph.report().probes.iter().any(|probe| probe.path.contains("unread-types")));
+        let module = graph.report().modules.iter().find(|module| module.id.path == "src/app.cts").unwrap();
+        for altered in [
+            source.replace("const filename", "let filename"),
+            source.replace("'value.cjs'", "'other.cjs'"),
+        ] {
+            assert!(SourcePreparer::default().prepare(module, &altered, graph.report()).is_err());
+        }
+        let pin = graph.report().input_hash.clone();
+        let encoded = capsule::encode(&graph).unwrap();
+        let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+        let policy = CapabilityPolicyHook::new(BTreeSet::from([
+            RuntimeCapability::ModuleLoad, RuntimeCapability::Builtin,
+        ]));
+        let entry = resolver.resolve(&resolver.entry_request(), &context(), &policy).unwrap();
+        assert_eq!(entry.module.record.syntax, ModuleSyntax::CommonJs);
+        assert!(!entry.module.record.source.contains("import type"));
+        assert!(!entry.module.record.source.contains(": string"));
+        assert!(!entry.module.record.source.contains("as string"));
+        assert_eq!(entry.module.record.dependencies, vec![
+            ModuleDependency::new("node:path", ImportStyle::Require),
+            ModuleDependency::new("./lib/value.cjs", ImportStyle::Require),
+        ]);
+        std::fs::rename(&root, parent.path().join("original-project")).unwrap();
+        put(&root, "src/app.cts", "throw Error('live typed entry was reopened');");
+        let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        let restored = CapturedEngineResolver::new(replayed, &pin).ok().unwrap();
+        assert_eq!(entry, restored.resolve(&restored.entry_request(), &context(), &policy).unwrap());
+        assert_eq!(resolver.preparation_reports().collect::<Vec<_>>(), restored.preparation_reports().collect::<Vec<_>>());
+    }
+
+    #[test]
     fn typescript_angle_assertions_keep_shared_preparation_and_frozen_routes() {
         use frankenengine_engine::ts_normalization::prepare_source_entry_for_public_entrypoints;
 
@@ -4876,11 +4921,11 @@ module.exports = { State, Label, offset: require('./offset.cjs') };
     }
 
     #[test]
-    fn native_nested_require_resolve_matches_node_after_complete_project_replacement() {
+    fn native_resolved_filename_loads_match_node_after_complete_project_replacement() {
         use frankenengine_engine::baseline_interpreter::LaneChoice;
 
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-            for esm in [false, true] {
+            for (esm, stored) in [(false, false), (true, false), (false, true), (true, true)] {
                 let parent = tempfile::tempdir().unwrap();
                 let root = parent.path().join("project with spaces");
                 let (entrypoint, prefix, loader) = if esm {
@@ -4888,12 +4933,26 @@ module.exports = { State, Label, offset: require('./offset.cjs') };
                 } else {
                     ("app.cjs", "", "require")
                 };
-                put(&root, entrypoint, &format!(r#"
-{prefix}
+                let loads = if stored {
+                    format!(r#"
+const filename = {loader}.resolve('pkg');
+const first = {loader}(filename);
+const second = {loader}(filename);
+const choice = {loader}.resolve('choice', {{paths:['./first','./second']}});
+console.log(first === second, first.value, first.leaf);
+console.log({loader}(choice));
+"#)
+                } else {
+                    format!(r#"
 const first = {loader}({loader}.resolve('pkg'));
 const second = {loader}({loader}.resolve('pkg'));
 console.log(first === second, first.value, first.leaf);
 console.log({loader}({loader}.resolve('choice', {{paths:['./first','./second']}})));
+"#)
+                };
+                put(&root, entrypoint, &format!(r#"
+{prefix}
+{loads}
 console.log({loader}.resolve('./metadata-only.cjs').endsWith('/metadata-only.cjs'));
 "#));
                 put(&root, "node_modules/pkg/package.json", r#"{"exports":{".":{"import":"./wrong.mjs","require":"./lib/main.cjs"}}}"#);
@@ -4920,10 +4979,10 @@ console.log({loader}.resolve('./metadata-only.cjs').endsWith('/metadata-only.cjs
                     Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
                         RuntimeCapability::ModuleLoad, RuntimeCapability::Builtin,
                     ]))), || {},
-                ).expect("nested filename loads execute only captured sources");
+                ).expect("nested and stored filename loads execute only captured sources");
                 let actual = result.console_output.iter().map(|line| line.message.as_str())
                     .collect::<Vec<_>>().join("\n") + "\n";
-                assert_eq!(actual, reference, "{lane:?}, esm={esm}");
+                assert_eq!(actual, reference, "{lane:?}, esm={esm}, stored={stored}");
             }
         }
     }
@@ -4970,7 +5029,7 @@ console.log(require.resolve(path.join(__dirname, 'metadata-only.cjs')).endsWith(
     }
 
     #[test]
-    fn native_nested_dirname_filename_loads_reauthorize_after_metadata_and_cache_hits() {
+    fn native_filename_loads_reauthorize_after_metadata_and_cache_hits() {
         use frankenengine_engine::baseline_interpreter::LaneChoice;
 
         struct RevokeFilename {
@@ -4999,14 +5058,24 @@ console.log(require.resolve(path.join(__dirname, 'metadata-only.cjs')).endsWith(
             }
         }
 
-        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for (lane, stored) in [
+            (LaneChoice::QuickJs, false), (LaneChoice::V8, false),
+            (LaneChoice::QuickJs, true), (LaneChoice::V8, true),
+        ] {
             let root = tempfile::tempdir().unwrap();
-            put(root.path(), "src/app.cjs", r#"
+            let source = if stored { r#"
+const path = require('node:path');
+const filename = require.resolve(path.join(__dirname, '..', 'lib', 'value.cjs'));
+console.log(require(filename));
+try { require(filename); }
+catch (error) { console.log('caught', error.code); }
+"# } else { r#"
 const path = require('node:path');
 console.log(require(require.resolve(path.join(__dirname, '..', 'lib', 'value.cjs'))));
 try { require(require.resolve(__dirname + '/../lib/value.cjs')); }
 catch (error) { console.log('caught', error.code); }
-"#);
+"# };
+            put(root.path(), "src/app.cjs", source);
             put(root.path(), "lib/value.cjs", "module.exports = 42;");
             let policy = Arc::new(RevokeFilename {
                 filename: root.path().join("lib/value.cjs").to_str().unwrap().to_owned(),
@@ -5016,7 +5085,7 @@ catch (error) { console.log('caught', error.code); }
             let failure = execute_captured_graph_with_policy_for_test(
                 root.path(), "src/app.cjs", lane, policy.clone(), || {},
             ).expect_err("a metadata permit and cached value cannot bypass a later load denial");
-            assert_eq!(policy.metadata.load(Ordering::Relaxed), 2, "{lane:?}");
+            assert_eq!(policy.metadata.load(Ordering::Relaxed), if stored { 1 } else { 2 }, "{lane:?}");
             assert_eq!(policy.loads.load(Ordering::Relaxed), 2, "{lane:?}");
             let detail = failure.to_string();
             assert!(detail.contains("closed-world module resolution refused"), "{lane:?}: {detail}");

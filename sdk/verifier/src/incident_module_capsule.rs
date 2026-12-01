@@ -525,6 +525,8 @@ struct GraphEdge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_filename_request: Option<GraphSite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_filename_binding: Option<GraphSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     commonjs_search: Option<GraphSearch>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     import_attributes: BTreeMap<String, String>,
@@ -684,15 +686,26 @@ fn normalized_graph_request_valid(specifier: &str) -> bool {
 type FilenameLookupTargets<'a> = BTreeSet<(&'a GraphModuleId, &'a [String])>;
 
 /// A recorded filename lookup remains metadata. Only a separate executable
-/// edge may consume its result, and that edge must bind the exact nested site
-/// and physical target. This checks the graph's authority contract, not the
+/// edge may consume its result, and that edge must bind the exact lookup site,
+/// nested-call or immutable-declaration origin, and physical target. This
+/// checks the graph's authority contract, not the
 /// JavaScript semantics that produced its signed source-site observations.
 fn resolved_filename_request_valid(
     report: &GraphReport,
     edge: &GraphEdge,
     site: &GraphSite,
+    source_bytes: usize,
     lookups: &BTreeMap<(&GraphModuleId, &GraphSite), FilenameLookupTargets<'_>>,
 ) -> bool {
+    let origin_valid = match &edge.resolved_filename_binding {
+        Some(binding) => {
+            graph_site_valid(binding, source_bytes)
+                && binding.start_byte < site.start_byte
+                && site.end_byte <= binding.end_byte
+                && binding.end_byte <= edge.site.start_byte
+        }
+        None => edge.site.start_byte < site.start_byte && site.end_byte < edge.site.end_byte,
+    };
     if report.schema_version != "franken-node/module-source-graph/v3"
         || !matches!(edge.kind, GraphLoadKind::Require)
         || !edge.deferred_or_conditional
@@ -702,9 +715,10 @@ fn resolved_filename_request_valid(
         || !edge.import_attributes.is_empty()
         || !edge.mappings.is_empty()
         || edge.resolved_url.is_some()
-        || edge.site.start_byte >= site.start_byte
+        || !graph_site_valid(site, source_bytes)
         || site.start_byte >= site.end_byte
-        || site.end_byte >= edge.site.end_byte
+        || edge.site.start_byte >= edge.site.end_byte
+        || !origin_valid
     {
         return false;
     }
@@ -886,6 +900,7 @@ pub(crate) fn inspect_graph_report(
             if matches!(edge.state, GraphEdgeState::Resolved)
                 && edge.deferred_or_conditional
                 && edge.resolved_filename_request.is_none()
+                && edge.resolved_filename_binding.is_none()
                 && edge.error.is_none()
                 && edge.resolved_url.is_none()
                 && edge.import_attributes.is_empty()
@@ -897,12 +912,21 @@ pub(crate) fn inspect_graph_report(
         }
     }
     for edge in &report.edges {
+        let source_bytes = modules
+            .get(&edge.importer)
+            .ok_or_else(|| invalid(FIELD, "source graph edge has an unrecorded importer"))?;
+        if edge.resolved_filename_binding.is_some() && edge.resolved_filename_request.is_none() {
+            return Err(invalid(
+                FIELD,
+                "source graph stored filename binding has no metadata lookup",
+            ));
+        }
         if let Some(site) = &edge.resolved_filename_request
-            && !resolved_filename_request_valid(&report, edge, site, &filename_lookups)
+            && !resolved_filename_request_valid(&report, edge, site, *source_bytes, &filename_lookups)
         {
             return Err(invalid(
                 FIELD,
-                "source graph filename load lacks its exact nested metadata lookup",
+                "source graph filename load lacks its exact metadata lookup and origin",
             ));
         }
         let conditions: &[&str] = if matches!(edge.state, GraphEdgeState::TypeOnly) {
@@ -951,9 +975,6 @@ pub(crate) fn inspect_graph_report(
                 "source graph normalized dirname request is inconsistent",
             ));
         }
-        let source_bytes = modules
-            .get(&edge.importer)
-            .ok_or_else(|| invalid(FIELD, "source graph edge has an unrecorded importer"))?;
         if !graph_site_valid(&edge.site, *source_bytes)
             || edge.target.as_ref().is_some_and(|target| {
                 !modules.contains_key(target)
@@ -1770,6 +1791,104 @@ pub(super) mod tests {
         missing.as_object_mut().unwrap().remove("resolution_targets");
         let (capsule, report) = reseal_graph_witness(&missing);
         assert!(inspect_graph_report(&capsule, &report).is_err());
+    }
+
+    fn stored_filename_graph_report() -> Value {
+        let mut report = resolved_filename_graph_report();
+        let lookup = json!({"start_byte":1,"end_byte":7,"line":1,"column":2});
+        report["edges"][0]["site"] = json!({"start_byte":9,"end_byte":19,"line":1,"column":10});
+        report["edges"][0]["resolved_filename_request"] = lookup.clone();
+        report["edges"][0]["resolved_filename_binding"] =
+            json!({"start_byte":0,"end_byte":8,"line":1,"column":1});
+        report["edges"][1]["site"] = lookup;
+        // The lookup now precedes the executable load in canonical site order.
+        report["edges"].as_array_mut().unwrap().swap(0, 1);
+        report
+    }
+
+    #[test]
+    fn graph_commitment_binds_stored_filename_declaration_without_semantic_claims() {
+        let source = stored_filename_graph_report();
+        let (capsule, report) = reseal_graph_witness(&source);
+        let facts = inspect_graph_report(&capsule, &report).unwrap();
+        assert!(facts.graph_hash_recomputed);
+        assert!(!facts.graph_semantics_reconstructed);
+        assert_eq!(facts.edge_count, 3);
+        // A structurally valid change still alters the authenticated preimage.
+        let mut changed: Value = serde_json::from_slice(&report).unwrap();
+        changed["edges"][1]["resolved_filename_binding"]["column"] = json!(2);
+        assert!(inspect_graph_report(&capsule, &serde_json::to_vec(&changed).unwrap()).is_err());
+    }
+
+    #[test]
+    fn graph_commitment_rejects_resealed_stored_filename_origin_substitution() {
+        let source = stored_filename_graph_report();
+        for (pointer, value) in [
+            ("/schema_version", json!("franken-node/module-source-graph/v2")),
+            ("/edges/1/resolved_filename_binding/start_byte", json!(1)),
+            ("/edges/1/resolved_filename_binding/end_byte", json!(6)),
+            ("/edges/1/resolved_filename_binding/end_byte", json!(10)),
+            ("/edges/1/resolved_filename_binding/end_byte", json!(20)),
+            ("/edges/1/resolved_filename_binding/line", json!(0)),
+            ("/edges/1/resolved_filename_binding/column", json!(0)),
+            ("/edges/1/resolved_filename_binding", source["edges"][1]["site"].clone()),
+            ("/edges/1/resolved_filename_request/column", json!(999)),
+            ("/edges/1/site/start_byte", json!(7)),
+            ("/edges/1/importer", source["edges"][1]["target"].clone()),
+            ("/edges/1/kind", json!("dynamic_import")),
+            ("/edges/1/deferred_or_conditional", json!(false)),
+            ("/edges/0/target", source["resolved_entrypoint"].clone()),
+            ("/edges/0/conditions", json!(["require"])),
+            ("/edges/0/resolved_filename_binding", source["edges"][1]["resolved_filename_binding"].clone()),
+        ] {
+            let mut changed = source.clone();
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            changed.pointer_mut(parent).unwrap()[field] = value;
+            let (capsule, report) = reseal_graph_witness(&changed);
+            assert!(inspect_graph_report(&capsule, &report).is_err(), "{pointer}");
+        }
+        for marker in ["resolved_filename_binding", "resolved_filename_request"] {
+            let mut changed = source.clone();
+            changed["edges"][1].as_object_mut().unwrap().remove(marker);
+            let (capsule, report) = reseal_graph_witness(&changed);
+            assert!(inspect_graph_report(&capsule, &report).is_err(), "missing {marker}");
+        }
+        let mut substituted = source.clone();
+        substituted["edges"][1]["target"] = source["resolved_entrypoint"].clone();
+        substituted["edges"][1]["specifier"] = json!("./app.mjs");
+        let (capsule, report) = reseal_graph_witness(&substituted);
+        assert!(inspect_graph_report(&capsule, &report).is_err());
+        let mut missing = source;
+        missing["edges"].as_array_mut().unwrap().remove(0);
+        missing.as_object_mut().unwrap().remove("resolution_targets");
+        let (capsule, report) = reseal_graph_witness(&missing);
+        assert!(inspect_graph_report(&capsule, &report).is_err());
+    }
+
+    #[test]
+    fn stored_filename_orphans_are_invalid_in_refused_and_legacy_reports() {
+        for schema in ["franken-node/module-source-graph/v2", "franken-node/module-source-graph/v3"] {
+            for refused in [false, true] {
+                let mut source = stored_filename_graph_report();
+                source["schema_version"] = json!(schema);
+                source["edges"][1].as_object_mut().unwrap().remove("resolved_filename_request");
+                if refused {
+                    // Keep the ordinary executable route so the refusal does
+                    // not merely fail inventory reachability before this check.
+                    let mut executable = source["edges"][1].clone();
+                    executable.as_object_mut().unwrap().remove("resolved_filename_binding");
+                    source["edges"].as_array_mut().unwrap().insert(2, executable);
+                    source["edges"][1]["state"] = json!("non_literal");
+                    source["edges"][1]["specifier"] = Value::Null;
+                    source["edges"][1]["target"] = Value::Null;
+                    source["fully_resolved"] = json!(false);
+                }
+                let (capsule, report) = reseal_graph_witness(&source);
+                let error = inspect_graph_report(&capsule, &report).err().unwrap();
+                assert!(error.to_string().contains("stored filename binding has no metadata lookup"),
+                    "schema={schema} refused={refused}: {error}");
+            }
+        }
     }
 
     fn make_lookup_only_graph(report: &mut Value) {
