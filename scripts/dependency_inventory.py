@@ -213,7 +213,7 @@ def _row(name: str, version: str | None, native: set[str], *, source: str,
     if linked:
         notes.append("Local link/workspace metadata; target contents are not authenticated")
     if unresolved:
-        notes.append("Declaration/link has no matching root lockfile record; resolution is unverified")
+        notes.append("Declaration/link has no matching lockfile record in scope; resolution is unverified")
     if alias is not None and alias != name:
         notes.append(f"Installed as npm alias {alias}")
     return {"name": name, "version": version, "has_native_addon": native_addon,
@@ -223,19 +223,30 @@ def _row(name: str, version: str | None, native: set[str], *, source: str,
             "is_link": linked, "resolution_verified": False}
 
 
-def _modern(lock: dict, source: str, native: set[str]) -> tuple[list[dict], set[str]]:
+def _modern(lock: dict, source: str, native: set[str], manifests: dict):
     packages = lock.get("packages")
     if not isinstance(packages, dict) or len(packages) > MAX_PACKAGES + 1:
         raise InventoryError("modern lockfile needs a bounded packages object")
     if "" in packages and not isinstance(packages[""], dict):
         raise InventoryError("invalid lockfile root record")
-    rows, roots = [], set()
+    rows, requests = [], []
     for location, original in sorted(packages.items()):
-        if not location:
-            continue
-        location = _path(location)
+        if location:
+            location = _path(location)
         if not isinstance(original, dict):
             raise InventoryError("invalid package descriptor")
+        manifest = f"{location}/package.json" if location else "package.json"
+        if manifest not in manifests and not _bool(original, "link"):
+            # Evaluate requests from the actual descriptor directory, including
+            # a workspace link's target. npm omits dependencies that are only
+            # needed in development and may omit optional installs by design.
+            ordinary = original.get("dependencies", {})
+            optional = original.get("optionalDependencies", {})
+            if not isinstance(ordinary, dict) or not isinstance(optional, dict):
+                raise InventoryError("invalid npm lockfile dependency mapping")
+            required = {name: version for name, version in ordinary.items() if name not in optional}
+            if required:
+                requests.append((f"{source}#packages/{location}", location, {"dependencies": required}))
         # Workspace source descriptors are reached via their link record. They
         # are not guessed to be packages from a directory basename.
         components = location.split("/")
@@ -243,8 +254,6 @@ def _modern(lock: dict, source: str, native: set[str]) -> tuple[list[dict], set[
             continue
         last = len(components) - 1 - components[::-1].index("node_modules")
         installed_as = _name("/".join(components[last + 1:]))
-        if last == 0:
-            roots.add(installed_as)
         linked = _bool(original, "link")
         record = original
         unresolved = False
@@ -266,14 +275,14 @@ def _modern(lock: dict, source: str, native: set[str]) -> tuple[list[dict], set[
         for flag in ("dev", "optional", "devOptional", "inBundle"):
             row[flag] = _bool(record, flag)
         rows.append(row)
-    return rows, roots
+    return rows, requests
 
 
-def _legacy(lock: dict, source: str, native: set[str]) -> tuple[list[dict], set[str]]:
+def _legacy(lock: dict, source: str, native: set[str]):
     dependencies = lock.get("dependencies", {})
     if not isinstance(dependencies, dict):
         raise InventoryError("legacy lockfile dependencies must be an object")
-    rows, roots = [], set()
+    rows, requests = [], []
     pending = [("", dependencies, 0)]
     while pending:
         parent, children, depth = pending.pop()
@@ -283,10 +292,11 @@ def _legacy(lock: dict, source: str, native: set[str]) -> tuple[list[dict], set[
             installed_as = _name(installed_as)
             if not isinstance(record, dict):
                 raise InventoryError("invalid legacy package descriptor")
-            if not parent:
-                roots.add(installed_as)
             location = f"{parent + '/' if parent else ''}node_modules/{installed_as}"
             _path(location)
+            if "requires" in record:
+                requests.append((f"{source}#{location}/requires", location,
+                                 {"dependencies": record["requires"]}))
             version = _string(record.get("version"), "locked version")
             name, version = _alias(installed_as, version)
             row = _row(name, version, native, source=source, location=location,
@@ -301,7 +311,7 @@ def _legacy(lock: dict, source: str, native: set[str]) -> tuple[list[dict], set[
                 raise InventoryError("nested dependencies must be an object")
             if nested:
                 pending.append((location, nested, depth + 1))
-    return rows, roots
+    return rows, requests
 
 
 def _workspace_states(pattern: tuple[str, ...], parts: tuple[str, ...]) -> set[int]:
@@ -396,7 +406,11 @@ def _locked_from_workspace(directory: str, name: str, locations: dict[str, dict]
     # Resolve only the recorded install location. This does NOT prove a
     # semver range is satisfied or that the package is present on disk.
     parts = directory.split("/") if directory else []
+    if len(parts) > (MAX_DEPTH + 1) * 3:
+        raise InventoryError("npm lookup exceeds inventory depth")
     for length in range(len(parts), -1, -1):
+        if length and parts[length - 1] == "node_modules":
+            continue
         candidate = "/".join([*parts[:length], "node_modules", name])
         if candidate in locations:
             return locations[candidate]
@@ -681,7 +695,9 @@ def scan_dependencies(project: Path, native: set[str], *,
         return scan_pnpm_dependencies(project, native, additional_manifests=additional_manifests)
     bun = bool(paths and paths[0].name == "bun.lock")
     package = _read(project / "package.json", MAX_MANIFEST_BYTES)
-    manifests = dict([("package.json", package or {}), *_workspace_manifests(project, package or {}, bun=bun)])
+    manifests = dict(_workspace_manifests(project, package or {}, bun=bun))
+    if package is not None:
+        manifests["package.json"] = package
     if additional_manifests is not None:
         if not isinstance(additional_manifests, dict) or len(additional_manifests) > MAX_WORKSPACES + 1:
             raise InventoryError("additional manifests exceed inventory limit")
@@ -694,7 +710,7 @@ def scan_dependencies(project: Path, native: set[str], *,
             manifests[source] = manifest
         if len(manifests) > MAX_WORKSPACES + 1:
             raise InventoryError("combined manifest count exceeds inventory limit")
-    rows, roots = [], set()
+    rows, requests = [], []
     if paths:
         if paths[0].name == "bun.lockb":
             raise InventoryError("binary bun.lockb is unsupported; supply a reviewed text bun.lock")
@@ -702,21 +718,27 @@ def scan_dependencies(project: Path, native: set[str], *,
         if lock is None:
             raise InventoryError("selected lockfile disappeared")
         if paths[0].name == "bun.lock":
-            root_captured = package is not None or (additional_manifests is not None
-                                                    and "package.json" in additional_manifests)
-            rows = _bun_inventory(lock, native, manifests if root_captured else {
-                source: manifest for source, manifest in manifests.items() if source != "package.json"})
+            rows = _bun_inventory(lock, native, manifests)
             return sorted(rows, key=lambda row: (row["name"], row["version"] or "",
                                                 row["package_path"] or "", row["source"]))
         else:
             version = lock.get("lockfileVersion")
             if type(version) is not int or version not in (1, 2, 3):
                 raise InventoryError("unsupported npm lockfileVersion (expected 1, 2 or 3)")
-            rows, roots = (_legacy if version == 1 else _modern)(lock, paths[0].name, native)
+            if version == 1:
+                rows, requests = _legacy(lock, paths[0].name, native)
+            else:
+                rows, requests = _modern(lock, paths[0].name, native, manifests)
     locations = {row["package_path"]: row for row in rows}
-    for source, manifest in sorted(manifests.items()):
-        directory = source.rpartition("/")[0]
-        for installed_as, (request, section) in sorted(_declarations(manifest).items()):
+    requests.extend((source, source.rpartition("/")[0], manifest)
+                    for source, manifest in sorted(manifests.items()))
+    edges = 0
+    for source, directory, manifest in requests:
+        declarations = _declarations(manifest)
+        edges += len(declarations)
+        if edges > MAX_DEPENDENCY_EDGES:
+            raise InventoryError("npm dependency edges exceed inventory limit")
+        for installed_as, (request, section) in sorted(declarations.items()):
             name, version = _alias(installed_as, request)
             locked = _locked_from_workspace(directory, installed_as, locations)
             # A previous package at the same alias/location cannot hide a

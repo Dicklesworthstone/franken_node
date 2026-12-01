@@ -45,6 +45,56 @@ class DependencyInventoryTests(unittest.TestCase):
         self.assertEqual(sharp["package_path"], "node_modules/web/node_modules/sharp")
         self.assertEqual(sharp["version"], "0.33.0")
 
+    def test_unresolved_transitive_alias_blocks_readiness_across_npm_formats(self):
+        self.write("package.json", {"dependencies": {"web": "1"}})
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                request = {"image": "npm:sharp@^0.33"}
+                if version == 1:
+                    self.write("package-lock.json", {"lockfileVersion": 1, "dependencies": {
+                        "web": {"version": "1", "requires": request}, "image": {"version": "1"}}})
+                else:
+                    self.modern({"node_modules/web": {"version": "1", "dependencies": request},
+                                 "node_modules/image": {"version": "1"}}, version)
+                report = scanner.scan_project(self.root)
+                self.assertEqual(report["summary"]["migration_readiness"], "not-ready")
+                row, = [row for row in report["dependencies"] if row["name"] == "sharp"]
+                self.assertIsNone(row["package_path"])
+                self.assertIn("node_modules/web", row["declared_in"])
+                self.assertIn("identity differs", row["notes"])
+                self.assertFalse(row["resolution_verified"])
+
+    def test_npm_transitive_requests_follow_nested_hoisted_and_workspace_locations(self):
+        self.modern({
+            "node_modules/parent": {"version": "1", "dependencies": {"alias": "npm:modern@^2"}},
+            "node_modules/parent/node_modules/alias": {"name": "modern", "version": "2"},
+            "node_modules/alias": {"name": "old", "version": "1"},
+            "node_modules/feature": {"link": True, "resolved": "packages/feature"},
+            "packages/feature": {"name": "feature", "version": "1", "dependencies": {
+                "local": "1", "hoisted": "1", "missing": "1"}},
+            "packages/feature/node_modules/local": {"version": "1"},
+            "node_modules/hoisted": {"version": "1"},
+        })
+        unresolved = [row for row in self.scan() if row["package_path"] is None]
+        self.assertEqual([(row["name"], row["declared_in"]) for row in unresolved],
+                         [("missing", "package-lock.json#packages/packages/feature")])
+        self.assertEqual(unresolved[0]["risk_level"], "high")
+
+    def test_npm_skips_absent_optional_and_published_dev_dependencies(self):
+        self.modern({"node_modules/web": {"version": "1", "dependencies": {"image": "*"},
+                     "optionalDependencies": {"image": "npm:sharp@1"},
+                     "devDependencies": {"test-addon": "npm:bcrypt@5"}}})
+        self.assertEqual([row["name"] for row in self.scan()], ["web"])
+
+    def test_npm_validates_required_edges_and_budgets_resolved_requests(self):
+        self.modern({"node_modules/web": {"version": "1", "dependencies": ["bad"]}})
+        with self.assertRaises(inventory.InventoryError):
+            self.scan()
+        self.modern({"node_modules/web": {"version": "1", "dependencies": {"a": "1", "b": "1"}},
+                     "node_modules/a": {"version": "1"}, "node_modules/b": {"version": "1"}})
+        with patch.object(inventory, "MAX_DEPENDENCY_EDGES", 1), self.assertRaises(inventory.InventoryError):
+            self.scan()
+
     def test_install_scripts_are_high_not_mislabeled_native(self):
         self.modern({"node_modules/assets": {"version": "1", "hasInstallScript": True}})
         report = scanner.scan_project(self.root)
