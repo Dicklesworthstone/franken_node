@@ -544,6 +544,43 @@ mod tests {
     }
 
     #[test]
+    fn relative_directory_requests_bind_nested_aliases_and_private_routes() {
+        use super::super::inspect_for_execution;
+        use crate::supply_chain::module_resolution_graph::{
+            dependency_topology, npm_file_dependency_target,
+        };
+        use std::os::unix::fs::symlink;
+
+        let app = json!({"name":"app","dependencies":{"aliased":"./vendor/real/"}});
+        let lib = json!({"name":"actual","version":"1.2.3","dependencies":{"leaf":"../leaf"}});
+        let leaf = json!({"name":"leaf","version":"1.0.0"});
+        let lock = modern_fixture(json!({
+            "":app, "vendor/real":lib, "vendor/leaf":{"version":"1.0.0"},
+            "node_modules/aliased":{"resolved":"vendor/real","link":true},
+            "node_modules/leaf":{"resolved":"vendor/leaf","link":true}
+        }));
+        let root = fixture(app, Some(lock));
+        write(root.path(), "vendor/real", lib);
+        write(root.path(), "vendor/leaf", leaf);
+        fs::create_dir(root.path().join("node_modules")).unwrap();
+        symlink("../vendor/real", root.path().join("node_modules/aliased")).unwrap();
+        symlink("../vendor/leaf", root.path().join("node_modules/leaf")).unwrap();
+
+        let report = inspect_for_execution(root.path(), deadline()).unwrap();
+        assert!(report.installation_checked && !report.requires_review(), "{report:?}");
+        let projection = dependency_topology::build(root.path())
+            .unwrap().trust_graph_projection().unwrap();
+        assert_eq!(projection.root_dependencies, BTreeSet::from(["actual".into()]));
+        assert_eq!(projection.dependencies["actual"], BTreeSet::from(["leaf".into()]));
+        for request in ["../outside", "./vendor/archive.tgz/", "./vendor//other", "./node_modules/pkg"] {
+            assert!(npm_file_dependency_target("", request).is_err(), "{request}");
+        }
+        for other in ["owner/repo", "npm:alias@1", "https://example.invalid/pkg", "1.2.3"] {
+            assert_eq!(npm_file_dependency_target("", other).unwrap(), None);
+        }
+    }
+
+    #[test]
     fn npm_file_links_refuse_manifest_target_and_authority_substitution() {
         use crate::supply_chain::module_resolution_graph::dependency_topology;
         for mutation in ["request", "lock-target", "version", "dependency", "name", "override", "nested-lock"] {

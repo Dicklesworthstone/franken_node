@@ -2709,9 +2709,16 @@ pub(crate) fn npm_file_dependency_target(
     consumer: &str,
     request: &str,
 ) -> ModuleResolutionGraphResult<Option<String>> {
-    let Some(path) = request.strip_prefix("file:") else {
+    let path = if let Some(path) = request.strip_prefix("file:") {
+        path
+    } else if request.starts_with("./") || request.starts_with("../") {
+        request
+    } else {
         return Ok(None);
     };
+    // npm accepts a terminal directory slash; keep interior empty components
+    // invalid and check tarball/extensions after removing that slash.
+    let path = path.strip_suffix('/').unwrap_or(path);
     if path.is_empty()
         || path.len() > 4096
         || path.starts_with(['/', '~'])

@@ -614,7 +614,6 @@ impl DependencyTopology {
                     // A file: declaration selects an installation location by
                     // key. Trust and revocation use the captured target's name.
                     if node.source == PackageSource::Manifest
-                        && edge.requested_range.starts_with("file:")
                         && let Some(directory) = &selected.link_target
                         && super::npm_file_dependency_target(
                             if edge.importer == "." { "" } else { &edge.importer },
