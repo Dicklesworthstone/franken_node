@@ -538,6 +538,77 @@ fn graph_id_valid(id: &GraphModuleId) -> bool {
         && !id.url_suffix.chars().any(char::is_control)
 }
 
+/// Check the v3 inventory against the recorded loader operations. A filename
+/// lookup may observe an opaque file and a URL lookup may name an absent file.
+/// Neither operation contributes an executable dependency to the closure.
+fn graph_authority_valid(report: &GraphReport) -> bool {
+    let modules: BTreeSet<_> = report.modules.iter().map(|module| &module.id).collect();
+    let locations: BTreeSet<_> = report
+        .resolution_targets
+        .iter()
+        .map(|item| &item.id)
+        .collect();
+    let mut lookups = BTreeSet::new();
+    let mut loads: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for edge in &report.edges {
+        if edge.commonjs_search.is_some() && !matches!(edge.kind, GraphLoadKind::RequireResolve) {
+            return false;
+        }
+        let resolved = matches!(edge.state, GraphEdgeState::Resolved);
+        if !resolved {
+            if edge.target.is_some() || edge.resolved_url.is_some() {
+                return false;
+            }
+            continue;
+        }
+        if edge.specifier.is_none() || edge.error.is_some() {
+            return false;
+        }
+        if matches!(edge.kind, GraphLoadKind::ImportMetaResolve) {
+            if edge.resolved_url.is_none() || edge.target.is_some() {
+                return false;
+            }
+            continue;
+        }
+        if edge.resolved_url.is_some() {
+            return false;
+        }
+        if matches!(edge.commonjs_search, Some(GraphSearch::LookupPaths)) {
+            if edge.target.is_some() {
+                return false;
+            }
+            continue;
+        }
+        let Some(target) = &edge.target else {
+            return false;
+        };
+        if matches!(edge.kind, GraphLoadKind::RequireResolve) {
+            if !locations.contains(target) {
+                return false;
+            }
+            lookups.insert(target);
+        } else {
+            if !modules.contains(target) {
+                return false;
+            }
+            loads.entry(&edge.importer).or_default().push(target);
+        }
+    }
+    if lookups != locations {
+        return false;
+    }
+    let mut reached = BTreeSet::new();
+    let mut pending = vec![&report.resolved_entrypoint];
+    while let Some(module) = pending.pop() {
+        if reached.insert(module)
+            && let Some(deps) = loads.get(module)
+        {
+            pending.extend(deps.iter().copied());
+        }
+    }
+    reached == modules
+}
+
 fn graph_site_valid(site: &GraphSite, source_bytes: usize) -> bool {
     site.start_byte <= site.end_byte
         && site.end_byte <= source_bytes
@@ -688,6 +759,14 @@ pub(crate) fn inspect_graph_report(
     }
     let import_conditions = graph_conditions(&report.options, "import");
     let require_conditions = graph_conditions(&report.options, "require");
+    if report.schema_version == "franken-node/module-source-graph/v3"
+        && !graph_authority_valid(&report)
+    {
+        return Err(invalid(
+            FIELD,
+            "source graph loader operations contradict the module inventory",
+        ));
+    }
     let mut manifest_paths = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     for edge in &report.edges {
@@ -1484,6 +1563,105 @@ pub(super) mod tests {
         report
     }
 
+    fn make_lookup_only_graph(report: &mut Value) {
+        let target = report["edges"][0]["target"].clone();
+        let location = report["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["id"] == target)
+            .unwrap();
+        report["resolution_targets"] = json!([{
+            "id": target, "content_sha256": location["content_sha256"],
+            "content_bytes": location["content_bytes"],
+        }]);
+        report["edges"].as_array_mut().unwrap().truncate(1);
+        let entry = report["resolved_entrypoint"].clone();
+        report["modules"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|module| module["id"] == entry);
+    }
+
+    #[test]
+    fn full_graph_requires_executable_reachability_and_separate_filename_authority() {
+        let mut lookup = normalized_dirname_graph_report();
+        lookup["edges"][0]["kind"] = json!("require_resolve");
+        make_lookup_only_graph(&mut lookup);
+        let check = |graph: &Value| {
+            let (capsule, report) = reseal_graph_witness(graph);
+            inspect_graph_report(&capsule, &report).is_ok()
+        };
+        assert!(check(&lookup));
+
+        // URL resolution and lookup-path discovery name no executable file.
+        for (kind, extra_key, extra_value) in [
+            (
+                "import_meta_resolve",
+                "resolved_url",
+                json!({"kind":"absolute","url":"node:fs"}),
+            ),
+            (
+                "require_resolve",
+                "commonjs_search",
+                json!({"kind":"lookup_paths"}),
+            ),
+        ] {
+            let mut metadata = lookup.clone();
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .remove("resolution_targets");
+            let edge = &mut metadata["edges"][0];
+            edge.as_object_mut()
+                .unwrap()
+                .remove("normalized_dirname_request");
+            edge["kind"] = json!(kind);
+            edge["specifier"] = json!(if kind == "import_meta_resolve" {
+                "node:fs"
+            } else {
+                "workspace"
+            });
+            if kind == "import_meta_resolve" {
+                edge["conditions"] = json!(["node", "import"]);
+            }
+            edge[extra_key] = extra_value;
+            edge["target"] = Value::Null;
+            assert!(check(&metadata));
+        }
+        let mut unresolved = lookup.clone();
+        unresolved
+            .as_object_mut()
+            .unwrap()
+            .remove("resolution_targets");
+        unresolved["edges"][0]["state"] = json!("unresolved");
+        unresolved["edges"][0]["target"] = Value::Null;
+        unresolved["edges"][0]["error"] = json!({"code":"MODULE_NOT_FOUND","detail":"absent"});
+        unresolved["fully_resolved"] = json!(false);
+        assert!(check(&unresolved));
+
+        let mut changed = lookup.clone();
+        changed["edges"][0]["kind"] = json!("require");
+        assert!(!check(&changed));
+        let mut changed = normalized_dirname_graph_report();
+        // All file digests and individual edges still match inventory, but
+        // the dependency subgraph is disconnected from the entry.
+        changed["edges"].as_array_mut().unwrap().remove(0);
+        assert!(!check(&changed));
+        let mut changed = normalized_dirname_graph_report();
+        changed["edges"][0]["state"] = json!("unresolved");
+        changed["fully_resolved"] = json!(false);
+        assert!(!check(&changed));
+
+        let mut cyclic = normalized_dirname_graph_report();
+        let mut edge = cyclic["edges"][1].clone();
+        edge["importer"] = cyclic["edges"][1]["target"].clone();
+        edge["target"] = cyclic["resolved_entrypoint"].clone();
+        edge["site"] = json!({"start_byte":0,"end_byte":0,"line":1,"column":1});
+        cyclic["edges"].as_array_mut().unwrap().insert(1, edge);
+        assert!(check(&cyclic));
+    }
+
     #[test]
     fn graph_commitment_authenticates_normalized_commonjs_request_spelling() {
         for (kind, specifier) in [
@@ -1495,6 +1673,11 @@ pub(super) mod tests {
             let mut source = normalized_dirname_graph_report();
             source["edges"][0]["kind"] = json!(kind);
             source["edges"][0]["specifier"] = json!(specifier);
+            if kind == "require_resolve" {
+                // Filename lookup observes only the location; the dependency's
+                // body and its own imports are outside the executable graph.
+                make_lookup_only_graph(&mut source);
+            }
             let (capsule, report) = reseal_graph_witness(&source);
             let facts = inspect_graph_report(&capsule, &report).unwrap();
             assert!(facts.graph_hash_recomputed);
