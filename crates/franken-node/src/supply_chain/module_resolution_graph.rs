@@ -2749,7 +2749,11 @@ pub(crate) fn npm_file_dependency_target(
 /// A lock's local-package descriptor cannot supply the manifest it purports
 /// to pin. Compare it with separately captured bytes, including runtime peers
 /// and optionality. Local development dependencies are not installed edges.
-pub(crate) fn npm_file_manifest_matches(manifest: &Value, recorded: &Value) -> bool {
+pub(crate) fn npm_file_manifest_matches(
+    installed_as: &str,
+    manifest: &Value,
+    recorded: &Value,
+) -> bool {
     let Some(name) = manifest.get("name").and_then(Value::as_str) else {
         return false;
     };
@@ -2761,7 +2765,9 @@ pub(crate) fn npm_file_manifest_matches(manifest: &Value, recorded: &Value) -> b
         || version.len() > 256
         || version.chars().any(|ch| ch.is_control() || ch.is_whitespace())
         || recorded.get("version").and_then(Value::as_str) != Some(version)
-        || recorded.get("name").is_some_and(|value| value.as_str() != Some(name))
+        // A different installation name requires explicit lock evidence for
+        // the actual package identity in addition to the target manifest.
+        || recorded.get("name").map_or(Some(installed_as), Value::as_str) != Some(name)
         || recorded.get("link").is_some_and(|value| value.as_bool() != Some(false))
     {
         return false;
@@ -2846,9 +2852,7 @@ fn capture_npm_file_manifests(
                 manifests.push(local);
             }
             let value = &captured.values[&target];
-            if value.get("name").and_then(Value::as_str) != Some(edge.name.as_str())
-                || !npm_file_manifest_matches(value, record)
-            {
+            if !npm_file_manifest_matches(&edge.name, value, record) {
                 return invalid_metadata("file: dependency name, version or runtime declarations differ from its captured lock descriptor");
             }
             bound.insert(pin.package_path.clone());

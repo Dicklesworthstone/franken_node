@@ -173,10 +173,9 @@ pub(super) fn capture_file_dependencies(
             }
             let value = &manifests[&target];
             ensure!(
-                value.get("name").and_then(Value::as_str) == Some(edge.installed_as)
-                    && selected.name == edge.installed_as
+                value.get("name").and_then(Value::as_str) == Some(selected.name.as_str())
                     && selected.version.as_deref() == value.get("version").and_then(Value::as_str)
-                    && npm_file_manifest_matches(value, recorded),
+                    && npm_file_manifest_matches(edge.installed_as, value, recorded),
                 "file: dependency name, version or runtime declarations differ from its captured lock descriptor"
             );
             if let Some(previous) = local.links.insert(selected.path.clone(), target.clone()) {
@@ -481,6 +480,66 @@ mod tests {
             }));
             assert!(projection.coverage.metadata_complete);
             assert_eq!(projection.coverage.unresolved_required_edges, 0);
+        }
+    }
+
+    #[test]
+    fn file_aliases_bind_the_real_identity_for_execution_and_trust() {
+        use super::super::inspect_for_execution;
+        use crate::supply_chain::module_resolution_graph::dependency_topology;
+        use std::os::unix::fs::symlink;
+
+        let app = json!({"name":"consumer","dependencies":{
+            "first-alias":"file:./vendor/real", "@local/second":"file:vendor/real"
+        }});
+        let library = json!({"name":"actual-library","version":"1.2.3"});
+        let lock = modern_fixture(json!({
+            "":app, "vendor/real":library,
+            "node_modules/first-alias":{"link":true,"resolved":"vendor/real"},
+            "node_modules/@local/second":{"link":true,"resolved":"vendor/real"}
+        }));
+        let root = fixture(app, Some(lock.clone()));
+        write(root.path(), "vendor/real", library);
+        fs::create_dir_all(root.path().join("node_modules/@local")).unwrap();
+        symlink("../vendor/real", root.path().join("node_modules/first-alias")).unwrap();
+        symlink("../../vendor/real", root.path().join("node_modules/@local/second")).unwrap();
+
+        let report = inspect_for_execution(root.path(), deadline()).unwrap();
+        assert!(report.installation_checked && !report.requires_review(), "{report:?}");
+        assert_eq!(report.installed_packages_scanned, 2);
+        let projection = dependency_topology::build(root.path())
+            .unwrap().trust_graph_projection().unwrap();
+        assert_eq!(projection.root_dependencies, BTreeSet::from(["actual-library".into()]));
+        let aliases: BTreeSet<_> = projection.placements.iter()
+            .filter(|placement| placement.source == dependency_topology::PackageSource::LocalDirectoryLink)
+            .map(|placement| (
+                placement.location.as_str(), placement.package_name.as_str(), placement.version.as_deref()
+            )).collect();
+        assert_eq!(aliases, BTreeSet::from([
+            ("node_modules/first-alias", "actual-library", Some("1.2.3")),
+            ("node_modules/@local/second", "actual-library", Some("1.2.3")),
+        ]));
+
+        // The alias must not hide a native package from review.
+        let mut native = lock.clone();
+        native["packages"]["vendor/real"]["name"] = json!("sharp");
+        write(root.path(), "vendor/real", native["packages"]["vendor/real"].clone());
+        fs::write(root.path().join("package-lock.json"), serde_json::to_vec(&native).unwrap()).unwrap();
+        let report = inspect_for_execution(root.path(), deadline()).unwrap();
+        assert!(report.findings.iter().any(|finding| finding.code == "native_addon"
+            && finding.package == "sharp" && finding.installed_as == "first-alias"));
+
+        write(root.path(), "vendor/real", lock["packages"]["vendor/real"].clone());
+        for recorded_name in [None, Some("different-library")] {
+            let mut stale = lock.clone();
+            let record = stale["packages"]["vendor/real"].as_object_mut().unwrap();
+            record.remove("name");
+            if let Some(name) = recorded_name {
+                record.insert("name".into(), json!(name));
+            }
+            fs::write(root.path().join("package-lock.json"), serde_json::to_vec(&stale).unwrap()).unwrap();
+            assert!(inspect_for_execution(root.path(), deadline()).is_err());
+            assert!(dependency_topology::build(root.path()).is_err());
         }
     }
 

@@ -604,13 +604,28 @@ impl DependencyTopology {
                     .flatten();
                 #[cfg(not(target_os = "linux"))]
                 let replacement: Option<&str> = None;
-                let package_name = requested_package_name(
+                let mut package_name = requested_package_name(
                     &edge.dependency_name,
                     replacement.unwrap_or(&edge.requested_range),
                 )?;
                 if let Some(target) = &edge.target {
                     let next = self.index(target)?;
                     let selected = &self.nodes[next];
+                    // A file: declaration selects an installation location by
+                    // key. Trust and revocation use the captured target's name.
+                    if node.source == PackageSource::Manifest
+                        && edge.requested_range.starts_with("file:")
+                        && let Some(directory) = &selected.link_target
+                        && super::npm_file_dependency_target(
+                            if edge.importer == "." { "" } else { &edge.importer },
+                            &edge.requested_range,
+                        )?.as_ref() == Some(directory)
+                    {
+                        package_name = self.nodes[self.index(directory)?].name.as_deref()
+                            .ok_or_else(|| ModuleResolutionGraphError::InvalidMetadata {
+                                detail: format!("file: link {target:?} has an unnamed target"),
+                            })?;
+                    }
                     #[cfg(target_os = "linux")]
                     if let Some(authority) = &self.override_authority {
                         // Workspace link placeholders carry no version. Use

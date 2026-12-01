@@ -717,7 +717,7 @@ fn declarations(
         let request = authority
             .overrides
             .apply_from(consumer, edge.installed_as, edge.request)?;
-        let (actual, requirement) = if request == edge.request {
+        let (declared_name, requirement) = if request == edge.request {
             (edge.package, edge.requirement)
         } else {
             alias(edge.installed_as, Some(request))?
@@ -738,6 +738,11 @@ fn declarations(
                 package.linked && authority.file_links.get(&package.path) == Some(target)
             })
         });
+        // For a file: link npm installs under the declaration key, while
+        // the independently bound target manifest owns the package identity.
+        let actual = selected
+            .filter(|_| bound_file)
+            .map_or(declared_name, |package| package.name.as_str());
         // The prefix is authority, not just a range abbreviation. It cannot
         // select a registry namesake, arbitrary link, or unselected workspace.
         // npm paths keep their existing opaque-protocol refusal semantics.
