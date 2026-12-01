@@ -14,6 +14,8 @@ ids or an invalid manifest reject the collection before any runtime starts.
 Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
+For npm workspace and local package links, include both the root node_modules
+link and the physical package directory in the selected sources.
 Pass --node-current alongside --node to compare two Node release lines in
 the same run. A disagreement between any references makes a case inconclusive.
 Select --policy all to compare balanced, strict and legacy-risky against the
@@ -39,6 +41,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import posixpath
 import re
 import shutil
 import stat
@@ -122,6 +125,17 @@ def content_bytes(value: Any, label: str) -> bytes:
     return decoded
 
 
+def package_link_text(name: str, target: str) -> str:
+    """Canonical npm link text, computed solely from project-relative names."""
+    relative_path(name)
+    relative_path(target)
+    if (not re.fullmatch(r"node_modules/(?:@[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*/)?"
+                        r"[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*", name)
+            or "node_modules" in PurePosixPath(target).parts):
+        raise ValueError(f"invalid local package link: {name!r} -> {target!r}")
+    return posixpath.relpath(target, posixpath.dirname(name))
+
+
 def validate_corpus(corpus: Any) -> dict[str, Any]:
     _keys(corpus, {"schema_version", "cases"}, {"description"}, "corpus")
     if corpus["schema_version"] != SCHEMA:
@@ -134,7 +148,7 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
     ids: set[str] = set()
     for case in cases:
         _keys(case, {"id", "category", "entry", "files", "expected"},
-              {"description", "args", "stdin", "conditions"}, "case")
+              {"description", "args", "stdin", "conditions", "package_links"}, "case")
         name = _text(case["id"], "case id", 80)
         if not ID.fullmatch(name) or name in ids:
             raise ValueError(f"invalid or duplicate case id: {name!r}")
@@ -152,13 +166,27 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
             total += len(content_bytes(content, path))
         if total > MAX_PROJECT_BYTES:
             raise ValueError(f"{name}: project exceeds {MAX_PROJECT_BYTES} bytes")
-        for path in paths:
-            if any(str(parent) in paths for parent in PurePosixPath(path).parents):
+        links = case.get("package_links", {})
+        if not isinstance(links, dict) or len(paths) + len(links) > MAX_FILES:
+            raise ValueError(f"{name}: invalid package links or project exceeds entry limit")
+        for link, target in links.items():
+            package_link_text(link, target)
+            if target + "/package.json" not in paths or link in paths:
+                raise ValueError(f"{name}: link must have a captured package target and own its path")
+        leaves = paths.union(links)
+        for path in leaves:
+            if any(str(parent) in leaves for parent in PurePosixPath(path).parents):
                 raise ValueError(f"{name}: file/directory collision at {path}")
         # Stage creates precisely the directories implied by the captured files.
         # Let each runtime resolve the original directory operand independently.
         if case["entry"] != ".":
             entry = relative_path(case["entry"])
+            # Validate the physical destination but pass the original operand
+            # to each runtime. The schema excludes nested or chained links.
+            for link, target in links.items():
+                if entry == link or entry.startswith(link + "/"):
+                    entry = target + entry[len(link):]
+                    break
             if entry in paths:
                 if PurePosixPath(entry).suffix not in (".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"):
                     raise ValueError(f"{name}: file entry must name captured JavaScript or TypeScript")
@@ -235,6 +263,7 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
     if len(paths) != len(selected) or any(selected.intersection(path.parents) for path in paths):
         raise ValueError("capture sources overlap")
     files: dict[str, str | dict[str, str]] = {}
+    links: dict[str, str] = {}
     remaining = MAX_PROJECT_BYTES
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -251,15 +280,15 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
                 if identity(os.fstat(fd)) != identity(before):
                     raise ValueError(f"project directory changed during capture: {name}")
                 with os.scandir(fd) as entries:
-                    file_count = len(files)
+                    file_count = len(files) + len(links)
                     for entry in entries:
                         capture(fd, path / entry.name)
-                    if len(files) == file_count:
+                    if len(files) + len(links) == file_count:
                         raise ValueError(f"empty directory cannot be staged: {name}")
             finally:
                 os.close(fd)
         elif stat.S_ISREG(before.st_mode):
-            if len(files) >= MAX_FILES or before.st_size > remaining:
+            if len(files) + len(links) >= MAX_FILES or before.st_size > remaining:
                 raise ValueError("captured project exceeds the file count or byte limit")
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, "rb") as source:
@@ -277,6 +306,12 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
             else:
                 files[name] = text
             remaining -= len(data)
+        elif stat.S_ISLNK(before.st_mode):
+            raw = os.readlink(path.name, dir_fd=parent)
+            target = posixpath.normpath(posixpath.join(str(path.parent), raw))
+            if len(files) + len(links) >= MAX_FILES or raw != package_link_text(name, target):
+                raise ValueError(f"capture requires a canonical relative local package link: {name}")
+            links[name] = target
         else:
             raise ValueError(f"capture requires regular files and directories: {name}")
         if identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != identity(before):
@@ -292,7 +327,10 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
                     parent = os.open(part, dir_flags, dir_fd=parent)
                     parents.callback(os.close, parent)
                 capture(parent, path)
-    return validate_corpus({"schema_version": SCHEMA, "cases": [{**contract, "files": files}]})
+    case = {**contract, "files": files}
+    if links:
+        case["package_links"] = links
+    return validate_corpus({"schema_version": SCHEMA, "cases": [case]})
 
 
 def executable(name: str) -> Path:
@@ -423,6 +461,10 @@ def stage(case: dict[str, Any], workspace: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as output:
             output.write(content_bytes(content, name))
+    for name, target in sorted(case.get("package_links", {}).items()):
+        link = workspace / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(package_link_text(name, target), target_is_directory=True)
 
 
 def observation(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -577,6 +619,11 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         target = workspace / name
         if target.is_symlink() or not target.is_file() or target.read_bytes() != content_bytes(content, name):
             result["detail"] = f"candidate initialization changed fixture input: {name}"
+            return result
+    for name, target in case.get("package_links", {}).items():
+        link = workspace / name
+        if not link.is_symlink() or os.readlink(link) != package_link_text(name, target):
+            result["detail"] = f"candidate initialization changed fixture package link: {name}"
             return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
     command.extend(f"--conditions={name}" for name in case.get("conditions", []))
