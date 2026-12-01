@@ -615,6 +615,17 @@ fn select_target(
                 // PACKAGE_RESOLVE parses the bare package name before its URL
                 // subpath. A malformed name is terminal even inside an array.
                 // Check after substitution: the capture may supply the name.
+                let mut parts = result.split('/');
+                let name = parts.next().unwrap_or_default();
+                if name.starts_with('.')
+                    || (name.starts_with('@')
+                        && (name.len() == 1 || parts.next().is_none_or(str::is_empty)))
+                {
+                    return Err(error(
+                        "ERR_INVALID_MODULE_SPECIFIER",
+                        "invalid external package name",
+                    ));
+                }
                 let segments = if result.starts_with('@') { 2 } else { 1 };
                 if result
                     .split('/')
@@ -690,22 +701,26 @@ fn select_target(
 fn external_package_request(value: &str) -> bool {
     let path = value.split(['?', '#']).next().unwrap_or_default();
     if path.is_empty()
-        || path.starts_with(['.', '/', '\\'])
+        || path.starts_with(['/', '\\'])
+        || path.starts_with("../")
         || path.contains(':')
         || value.contains('\\')
         || value.chars().any(char::is_control)
     {
         return false;
     }
-    // Keep URL escapes intact until the external request is materialized.
-    let mut parts = path.split('/');
+    // A final slash is a directory URL request. Keep it for package resolution,
+    // including its terminal error if the caller tries to load the directory.
+    // A malformed first component is diagnosed after wildcard substitution.
+    let mut parts = path.strip_suffix('/').unwrap_or(path).split('/');
     let name = parts.next().unwrap_or_default();
-    if name.starts_with('@') && (name.len() == 1 || parts.next().is_none_or(str::is_empty)) {
-        return false;
-    }
-    !path.split('/').any(|part| {
-        part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case("node_modules")
-    })
+    !name.eq_ignore_ascii_case("node_modules")
+        && !parts.any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.eq_ignore_ascii_case("node_modules")
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

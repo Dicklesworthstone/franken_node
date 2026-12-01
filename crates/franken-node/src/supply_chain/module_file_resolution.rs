@@ -2440,6 +2440,66 @@ mod tests {
     }
 
     #[test]
+    fn private_import_arrays_preserve_terminal_package_names_and_directory_urls() {
+        let root = fixture();
+        put(
+            root.path(),
+            "package.json",
+            br##"{"imports":{"#bad":["@scope","./fallback.cjs"],"#hidden":[".hidden","./fallback.cjs"],"#wild/*":["*","./fallback.cjs"],"#dir":["pkg/","./fallback.cjs"],"#relative":["../outside.cjs","./fallback.cjs"]}}"##,
+        );
+        put(root.path(), "fallback.cjs", b"module.exports = 1;");
+        put(root.path(), "node_modules/pkg/package.json", br#"{}"#);
+        put(
+            root.path(),
+            "node_modules/pkg/index.js",
+            b"module.exports = 2;",
+        );
+        for mode in [ResolutionMode::Import, ResolutionMode::Require] {
+            for request in ["#bad", "#hidden", "#wild/.hidden", "#wild/@scope"] {
+                assert_eq!(
+                    rejected(root.path(), "app.js", request, mode),
+                    "ERR_INVALID_MODULE_SPECIFIER"
+                );
+            }
+            assert_eq!(
+                run(root.path(), "app.js", "#relative", mode).report.path,
+                "fallback.cjs"
+            );
+            assert_eq!(
+                rejected(root.path(), "app.js", "#dir", mode),
+                match mode {
+                    ResolutionMode::Import => "ERR_UNSUPPORTED_DIR_IMPORT",
+                    ResolutionMode::Require => "MODULE_NOT_FOUND",
+                }
+            );
+        }
+        put(root.path(), "app.mjs", b"import.meta.resolve('#dir');");
+        let graph =
+            source_graph::capture(root.path(), "app.mjs", source_graph::GraphOptions::default())
+                .unwrap();
+        assert_eq!(
+            graph.report().edges[0].resolved_url,
+            Some(source_graph::ResolutionUrl::File {
+                id: source_graph::ModuleId {
+                    path: "node_modules/pkg/".into(),
+                    url_suffix: String::new(),
+                }
+            })
+        );
+        assert!(
+            graph
+                .report()
+                .probes
+                .iter()
+                .all(|probe| probe.path != "fallback.cjs")
+        );
+        let capsule = source_graph::capsule::encode(&graph).unwrap();
+        put(root.path(), "package.json", b"{}");
+        let replay = source_graph::capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        assert_eq!(replay.report(), graph.report());
+    }
+
+    #[test]
     fn invalid_external_names_stop_both_loaders_before_a_real_fallback() {
         let root = fixture();
         put(
