@@ -381,7 +381,8 @@ DEFAULT_MIN_CASES = 500
 
 REQUIRED_EVENT_CODES = ["CCG-001", "CCG-002", "CCG-003", "CCG-004"]
 REQUIRED_RISK_BANDS = {"critical", "high", "medium", "low"}
-REQUIRED_BANDS = {"core", "high-value", "edge"}
+MINIMUM_BAND_FLOORS = {"core": 99.0, "high-value": 95.0, "edge": 90.0}
+REQUIRED_BANDS = set(MINIMUM_BAND_FLOORS)
 REQUIRED_FAMILIES = {
     "fs",
     "http",
@@ -465,6 +466,11 @@ def load_report(report_path: Path = REPORT) -> tuple[dict | None, list[dict]]:
         return None, checks
 
     checks.append({"check": "report: valid json", "pass": True, "detail": "valid"})
+    try:
+        effective_thresholds(data)
+    except ValueError as error:
+        checks.append({"check": "report: valid threshold policy", "pass": False, "detail": str(error)})
+        return None, checks
     return data, checks
 
 
@@ -661,19 +667,40 @@ def aggregate_by_key(per_tests: list[dict], key: str) -> dict[str, dict]:
     return out
 
 
+def effective_thresholds(data: dict) -> tuple[float, float, dict[str, float]]:
+    """A report can require higher thresholds than the charter floors."""
+    if not isinstance(data, dict):
+        raise ValueError("report must be an object")
+    thresholds = data.get("thresholds", {})
+    if not isinstance(thresholds, dict):
+        raise ValueError("thresholds must be an object")
+    bands = thresholds.get("band_pass_rate_min_pct", {})
+    if not isinstance(bands, dict):
+        raise ValueError("band_pass_rate_min_pct must be an object")
+
+    def floor(fields: dict, name: str, minimum: float) -> float:
+        value = fields.get(name, minimum)
+        if type(value) not in (int, float) or not 0 <= value <= 100:
+            raise ValueError(f"{name} must be a numeric percentage in 0..100")
+        return max(minimum, float(value))
+
+    return (
+        floor(thresholds, "overall_pass_rate_min_pct", 95.0),
+        floor(thresholds, "per_family_pass_rate_min_pct", 80.0),
+        {band: floor(bands, band, MINIMUM_BAND_FLOORS.get(band, 0.0))
+         for band in sorted(MINIMUM_BAND_FLOORS.keys() | bands.keys())},
+    )
+
+
 def evaluate_gate(data: dict) -> dict:
     per_tests = data.get("per_test_results", [])
     prev = data.get("previous_release", {})
-    thresholds = data.get("thresholds", {})
+    overall_threshold, family_floor, band_thresholds = effective_thresholds(data)
 
     total = len(per_tests)
     passed = sum(1 for r in per_tests if r.get("status") == "pass")
     current_rate = pass_rate(passed, total)
     prev_rate = float(prev.get("overall_pass_rate_pct", 0.0))
-
-    overall_threshold = float(thresholds.get("overall_pass_rate_min_pct", 95.0))
-    family_floor = float(thresholds.get("per_family_pass_rate_min_pct", 80.0))
-    band_thresholds = thresholds.get("band_pass_rate_min_pct", {})
 
     family_breakdown = aggregate_by_key(per_tests, "api_family")
     band_breakdown = aggregate_by_key(per_tests, "band")
@@ -690,6 +717,8 @@ def evaluate_gate(data: dict) -> dict:
         "current_rate": current_rate,
         "previous_rate": prev_rate,
         "overall_threshold": overall_threshold,
+        "family_floor": family_floor,
+        "band_thresholds": band_thresholds,
         "threshold_met": threshold_met,
         "regression_detected": regression,
         "release_blocked": (not threshold_met) or regression,
@@ -832,7 +861,7 @@ def check_report(data: dict | None, minimum_cases: int = DEFAULT_MIN_CASES) -> l
         "detail": f"current={gate_eval['current_rate']} threshold={gate_eval['overall_threshold']}",
     })
 
-    family_floor = float(data.get("thresholds", {}).get("per_family_pass_rate_min_pct", 80.0))
+    family_floor = gate_eval["family_floor"]
     low_families = [
         fam for fam, stat in gate_eval["family_breakdown"].items()
         if stat["pass_rate_pct"] < family_floor
@@ -843,7 +872,7 @@ def check_report(data: dict | None, minimum_cases: int = DEFAULT_MIN_CASES) -> l
         "detail": "all pass" if len(low_families) == 0 else f"below-floor={low_families}",
     })
 
-    band_thresholds = data.get("thresholds", {}).get("band_pass_rate_min_pct", {})
+    band_thresholds = gate_eval["band_thresholds"]
     for band, threshold in band_thresholds.items():
         observed = gate_eval["band_breakdown"].get(band, {}).get("pass_rate_pct", -1.0)
         checks.append({
@@ -917,15 +946,18 @@ def check_report(data: dict | None, minimum_cases: int = DEFAULT_MIN_CASES) -> l
         "detail": "stable" if deterministic else "unstable",
     })
 
-    adversarial = json.loads(json.dumps(data))
-    flips = 0
-    for row in adversarial.get("per_test_results", []):
+    # Exercise the overall floor independently of case ordering and corpus size.
+    # At most 94% can pass the perturbed campaign, even in a growing corpus.
+    pass_budget = len(per_tests) * 94 // 100
+    perturbed_rows = []
+    for row in per_tests:
         if row.get("status") == "pass":
-            row["status"] = "fail"
-            flips += 1
-        if flips >= 30:
-            break
-    adv_eval = evaluate_gate(adversarial)
+            if pass_budget:
+                pass_budget -= 1
+            else:
+                row = {**row, "status": "fail"}
+        perturbed_rows.append(row)
+    adv_eval = evaluate_gate({**data, "per_test_results": perturbed_rows})
     checks.append({
         "check": "adversarial: threshold drop blocks release",
         "pass": adv_eval["release_blocked"] and (not adv_eval["threshold_met"]),

@@ -435,6 +435,41 @@ class TestSyntheticReportGate(unittest.TestCase):
         self.assertFalse(result["overall_pass"])
         self.assertFalse(named_check(result, "corpus: total test cases >= 1000")["pass"])
 
+    def test_report_cannot_lower_charter_floors_or_remove_bands(self):
+        report = passing_report()
+        report["thresholds"] = {
+            "overall_pass_rate_min_pct": 50.0,
+            "per_family_pass_rate_min_pct": 0.0,
+            "band_pass_rate_min_pct": {"high-value": 98.0, "edge": 40.0},
+        }
+        # A concentrated core regression still clears the overall 95% floor.
+        core = [row for row in report["per_test_results"] if row["band"] == "core"]
+        for row in core[:5]:
+            row["status"] = "fail"
+        result = mod.evaluate_gate(report)
+        self.assertEqual(result["overall_threshold"], 95.0)
+        self.assertEqual(result["family_floor"], 80.0)
+        self.assertEqual(result["band_thresholds"], {"core": 99.0, "high-value": 98.0, "edge": 90.0})
+        self.assertGreater(result["current_rate"], 99)
+        self.assertTrue(result["release_blocked"])
+        checks = mod.check_report(report)
+        self.assertFalse(next(c for c in checks if c["check"] == "gate: band core >= 99.0%")["pass"])
+
+    def test_invalid_policy_fails_cleanly_in_release_gate(self):
+        report = passing_report(16)
+        for policy in ([], {"overall_pass_rate_min_pct": True},
+                       {"band_pass_rate_min_pct": {"core": "99"}}):
+            with self.subTest(policy=policy):
+                report["thresholds"] = policy
+                result = self.run_report(report, minimum_cases=16)
+                self.assertFalse(result["overall_pass"])
+                self.assertFalse(named_check(result, "report: valid threshold policy")["pass"])
+
+    def test_large_perfect_corpus_passes_negative_control(self):
+        report = passing_report(4096)
+        result = self.run_report(report)
+        self.assertTrue(result["overall_pass"], [c for c in result["checks"] if not c["pass"]])
+
     def test_below_threshold_report_fails_closed(self):
         report = passing_report()
         for row in report["per_test_results"][:100]:

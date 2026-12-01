@@ -739,6 +739,7 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
     threshold/errored checks of `evaluate_l1_product_oracle` — update both
     sides together (bd-ihusm / bd-kfseq)."""
     from scripts.check_compatibility_corpus_pass_gate import (
+        effective_thresholds,
         ONLINE_PROVENANCE,
         compute_result_digest,
         compute_runtime_observations_digest,
@@ -809,12 +810,11 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
     if errored > 0:
         errors.append(f"L1 compatibility corpus has {errored} errored test cases")
 
-    thresholds = corpus.get("thresholds", {})
-    required_pct = (
-        float(thresholds.get("overall_pass_rate_min_pct", 95.0))
-        if isinstance(thresholds, dict)
-        else 95.0
-    )
+    try:
+        required_pct, _, _ = effective_thresholds(corpus)
+    except ValueError as error:
+        errors.append(f"L1 compatibility corpus has invalid thresholds: {error}")
+        return errors
     measured_pct = (
         round((recomputed_passed / len(per_tests)) * 100.0, 2) if per_tests else 0.0
     )
