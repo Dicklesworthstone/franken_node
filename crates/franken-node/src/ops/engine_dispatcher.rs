@@ -4998,6 +4998,20 @@ impl RunProjectPaths {
         &self.entrypoint
     }
 
+    /// Open the resolved entry for bounded source inspection using the
+    /// same no-follow descriptor walk used for package metadata.
+    pub(crate) fn open_entrypoint(&self) -> Result<std::fs::File> {
+        let path = self.entrypoint();
+        let directory = path.parent().context("entrypoint has no parent")?;
+        let name = path.file_name().context("entrypoint has no filename")?;
+        let file = open_run_project_file(directory, name)?.context("entrypoint disappeared")?;
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "entrypoint must be a regular file"
+        );
+        Ok(file)
+    }
+
     /// The shared root for trust state, modules, and guest filesystem effects.
     #[must_use]
     pub fn project_root(&self) -> &Path {

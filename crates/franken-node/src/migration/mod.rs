@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 mod builtin_inventory;
 mod module_specifiers;
+mod smoke_bin;
 
 pub use builtin_inventory::{BuiltinInventory, BuiltinUsage};
 
@@ -621,6 +622,7 @@ struct MigrationRuntimeSmokeReceipt {
 struct MigrationRuntimeSmokeTarget {
     working_dir: PathBuf,
     entry_path: PathBuf,
+    package_bin: Option<String>,
     guest_args: Vec<String>,
     display: String,
 }
@@ -1451,9 +1453,13 @@ fn native_migration_smoke_command(
         anyhow::bail!("smoke entrypoint must be a file beneath its working directory");
     }
     let mut command = Command::new(native_executable);
+    command.arg("run");
+    if let Some(name) = &smoke_target.package_bin {
+        command.arg(".").arg(format!("--package-bin={name}"));
+    } else {
+        command.arg(Path::new(".").join(relative));
+    }
     command
-        .arg("run")
-        .arg(Path::new(".").join(relative))
         .arg("--runtime")
         .arg("franken-engine")
         .arg("--engine-bin")
@@ -1656,16 +1662,25 @@ fn select_migration_runtime_smoke_target(
                 );
             }
         }
-        for (label, entry_path) in manifest_entry_candidates(&manifest) {
-            if let Some(target) = build_runtime_smoke_target(
-                &project_root,
-                manifest_dir,
-                &manifest_display,
-                &label,
-                &entry_path,
-            ) {
-                return Ok(target);
+        if exports.is_none() {
+            for label in ["main", "module"] {
+                if let Some(entry) = manifest.get(label).and_then(serde_json::Value::as_str)
+                    && let Some(target) = build_runtime_smoke_target(
+                        &project_root,
+                        manifest_dir,
+                        &manifest_display,
+                        label,
+                        entry,
+                    )
+                {
+                    return Ok(target);
+                }
             }
+        }
+        if let Some(target) =
+            smoke_bin::select(&manifest, &project_root, manifest_dir, &manifest_display)?
+        {
+            return Ok(target);
         }
         if scripts.and_then(|scripts| scripts.get("start")).is_some() {
             Some("start".to_owned())
@@ -1833,53 +1848,12 @@ fn select_export_smoke_target(
         return Ok(MigrationRuntimeSmokeTarget {
             entry_path,
             working_dir: manifest_dir.to_path_buf(),
+            package_bin: None,
             guest_args: Vec::new(),
             display: format!("{manifest_display}:exports[{mode}] -> {entry_display}"),
         });
     }
     anyhow::bail!("no import or require condition selects a public root export")
-}
-
-fn manifest_entry_candidates(manifest: &serde_json::Value) -> Vec<(String, String)> {
-    let mut candidates = Vec::new();
-    for field in ["main", "module"] {
-        if let Some(entry_path) = manifest.get(field).and_then(serde_json::Value::as_str)
-            && !entry_path.trim().is_empty()
-        {
-            push_bounded(
-                &mut candidates,
-                (field.to_string(), entry_path.to_string()),
-                MAX_FINDINGS_PER_CATEGORY,
-            );
-        }
-    }
-    match manifest.get("bin") {
-        Some(serde_json::Value::String(entry_path)) if !entry_path.trim().is_empty() => {
-            push_bounded(
-                &mut candidates,
-                ("bin".to_string(), entry_path.to_string()),
-                MAX_FINDINGS_PER_CATEGORY,
-            );
-        }
-        Some(serde_json::Value::Object(entries)) => {
-            for (name, value) in entries {
-                if candidates.len() == MAX_FINDINGS_PER_CATEGORY {
-                    break;
-                }
-                if let Some(entry_path) = value.as_str()
-                    && !entry_path.trim().is_empty()
-                {
-                    push_bounded(
-                        &mut candidates,
-                        (format!("bin.{name}"), entry_path.to_string()),
-                        MAX_FINDINGS_PER_CATEGORY,
-                    );
-                }
-            }
-        }
-        _ => {}
-    }
-    candidates
 }
 
 /// Extract one shell-free invocation without weakening its semantics. Source
@@ -1987,6 +1961,7 @@ fn build_runtime_smoke_target(
     Some(MigrationRuntimeSmokeTarget {
         working_dir: manifest_dir.to_path_buf(),
         entry_path,
+        package_bin: None,
         guest_args: Vec::new(),
         display: format!("{manifest_display}:{label} -> {entry_display}"),
     })
@@ -2192,6 +2167,7 @@ mod native_migration_smoke_command_tests {
                     let target = MigrationRuntimeSmokeTarget {
                         working_dir: project.path().to_path_buf(),
                         entry_path: project.path().join("-arguments.js"),
+                        package_bin: None,
                         guest_args: migrated_args,
                         display: "reference argv".into(),
                     };
@@ -2262,6 +2238,7 @@ mod native_migration_smoke_command_tests {
         let target = MigrationRuntimeSmokeTarget {
             working_dir: PathBuf::from("/workspace/project"),
             entry_path: PathBuf::from("/workspace/project/app.ts"),
+            package_bin: None,
             guest_args: ["--runtime", "bun", "--engine-bin", "foreign", "", "--"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -2475,6 +2452,7 @@ mod native_migration_smoke_command_tests {
         let target = MigrationRuntimeSmokeTarget {
             working_dir: PathBuf::from("project with spaces"),
             entry_path: PathBuf::from("project with spaces/app.js"),
+            package_bin: None,
             guest_args: Vec::new(),
             display: "fixture".to_string(),
         };
@@ -2509,6 +2487,7 @@ mod native_migration_smoke_command_tests {
         let target = MigrationRuntimeSmokeTarget {
             working_dir: PathBuf::from("/workspace/project"),
             entry_path: PathBuf::from("/workspace/project/src/app.js"),
+            package_bin: None,
             guest_args: Vec::new(),
             display: "fixture".into(),
         };
@@ -2534,6 +2513,7 @@ mod native_migration_smoke_command_tests {
             let target = MigrationRuntimeSmokeTarget {
                 working_dir: PathBuf::from("/workspace/project"),
                 entry_path: PathBuf::from(entry),
+                package_bin: None,
                 guest_args: Vec::new(),
                 display: "fixture".into(),
             };
@@ -2655,7 +2635,7 @@ mod native_migration_smoke_command_tests {
         assert!(select_migration_runtime_smoke_target(root.path()).is_err());
         std::fs::write(
             root.path().join("package.json"),
-            r#"{"exports":{"./sub":"./other.js"},"bin":"other.js"}"#,
+            r#"{"name":"tool","exports":{"./sub":"./other.js"},"bin":"other.js"}"#,
         )
         .unwrap();
         assert!(
@@ -2701,9 +2681,15 @@ mod native_migration_smoke_command_tests {
                 );
                 let command =
                     native_migration_smoke_command(Path::new("/trusted/native"), &target).unwrap();
+                let app_arg = if selector == "bin" {
+                    assert_eq!(target.package_bin.as_deref(), Some("typed-smoke"));
+                    ".".to_owned()
+                } else {
+                    format!("./{entry}")
+                };
                 assert_eq!(
                     command.get_args().nth(1),
-                    Some(std::ffi::OsStr::new(&format!("./{entry}")))
+                    Some(std::ffi::OsStr::new(&app_arg))
                 );
             }
         }
