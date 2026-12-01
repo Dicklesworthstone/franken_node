@@ -4438,12 +4438,50 @@ fn passive_method_use(mut node: Node<'_>, source: &str) -> bool {
         if loader_typeof_probe(node) {
             return true;
         }
-        if parent.kind() == "assignment_expression"
-            && keyword(parent, "=")
+        // Polyfill packages export a native method or a local implementation.
+        // Require the whole selection to be a discarded module.exports
+        // assignment. It cannot establish a local alias or a new call target.
+        let exported = if parent.kind() == "binary_expression"
+            && parent
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "||")
+            && parent
+                .child_by_field_name("left")
+                .is_some_and(|left| left.id() == node.id())
             && parent
                 .child_by_field_name("right")
-                .is_some_and(|right| right.id() == node.id())
-            && parent.child_by_field_name("left").is_some_and(|left| {
+                .is_some_and(|right| runtime_operand(right).kind() == "identifier")
+            && passive_method_source(node, source).is_some()
+        {
+            parent
+        } else {
+            node
+        };
+        return passive_terminal_export(exported, source);
+    }
+    false
+}
+
+fn passive_terminal_export(mut value: Node<'_>, source: &str) -> bool {
+    // The assignment result itself cannot be extracted or invoked.
+    let mut assigned = false;
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let Some(parent) = value.parent() else {
+            return false;
+        };
+        if wrapper_operand(parent).is_some_and(|operand| operand.id() == value.id()) {
+            value = parent;
+            continue;
+        }
+        if assigned {
+            return parent.kind() == "expression_statement";
+        }
+        if parent.kind() != "assignment_expression"
+            || !keyword(parent, "=")
+            || !parent
+                .child_by_field_name("right")
+                .is_some_and(|right| right.id() == value.id())
+            || !parent.child_by_field_name("left").is_some_and(|left| {
                 named_member(left, "exports", source)
                     && !passive_method_optional(runtime_operand(left))
                     && runtime_operand(left)
@@ -4455,22 +4493,10 @@ fn passive_method_use(mut node: Node<'_>, source: &str) -> bool {
                         })
             })
         {
-            // The export must discard its assignment result. In particular,
-            // `(module.exports = Function.prototype.call).constructor` is not
-            // a passive terminal export.
-            let mut export = parent;
-            for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
-                let Some(statement) = export.parent() else {
-                    return false;
-                };
-                if wrapper_operand(statement).is_some_and(|operand| operand.id() == export.id()) {
-                    export = statement;
-                    continue;
-                }
-                return statement.kind() == "expression_statement";
-            }
+            return false;
         }
-        return false;
+        assigned = true;
+        value = parent;
     }
     false
 }
@@ -10935,6 +10961,7 @@ else{module.exports=load('./library.cjs');}
             "module.exports = Function.prototype.call;",
             "module.exports = Function.prototype.apply;",
             "module.exports = Function.prototype.bind;",
+            "module.exports = (Function.prototype.bind || implementation);",
             "module.exports = Function.prototype.toString;",
             "module['exports'] = ((Function['prototype']['c' + 'all']));",
             "console.log(typeof Function.prototype.call);",
@@ -11004,6 +11031,11 @@ else{module.exports=load('./library.cjs');}
             "module.exports = Function.prototype?.call;",
             "Function.prototype.call?.(fn);",
             "save(Function.prototype.call);",
+            "const selected = Function.prototype.bind || fallback; module.exports = selected;",
+            "select(Function.prototype.bind || fallback);",
+            "(module.exports = Function.prototype.bind || fallback)();",
+            "module.exports = Function.prototype.bind || chooseFallback();",
+            "module.exports = (Function.prototype.bind || fallback).prototype;",
         ] {
             let (_, notices, _) = scan(
                 &mut Parser::new(),
@@ -11150,6 +11182,42 @@ console.log(call.call(add, receiver, 20, 12),
             output.stderr.is_empty(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn terminal_function_polyfill_exports_keep_fallback_dependencies_and_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            "'use strict'; var fallback=require('./implementation.cjs'); module.exports=Function.prototype.bind || fallback;",
+        );
+        put(
+            root.path(),
+            "implementation.cjs",
+            "module.exports = function fallback() {};",
+        );
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(graph.report().fully_resolved);
+        assert_eq!(graph.report().modules.len(), 2);
+        assert_eq!(
+            graph.report().edges[0].specifier.as_deref(),
+            Some("./implementation.cjs")
+        );
+        put(
+            root.path(),
+            "implementation.cjs",
+            "module.exports = require(chosenAtRuntime);",
+        );
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(!graph.report().fully_resolved);
+        assert!(
+            graph
+                .report()
+                .edges
+                .iter()
+                .any(|edge| edge.state == EdgeState::NonLiteral)
         );
     }
 
