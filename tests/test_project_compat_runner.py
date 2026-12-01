@@ -34,6 +34,38 @@ def contract(path: Path, sources: list[str]) -> Path:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_local_links_require_disjoint_install_paths_and_captured_targets(self):
+        value = case()
+        value["files"]["packages/p/package.json"] = "{}"
+        for link, target in [
+            ("node_modules/p", "packages/missing"), ("node_modules/p", "../p"),
+            ("node_modules/p", "/tmp/p"), ("lib/p", "packages/p"),
+            ("node_modules/.bin/p", "packages/p"), ("node_modules/p/nested", "packages/p"),
+            ("node_modules/p", "node_modules/other"),
+        ]:
+            value["package_links"] = {link: target}
+            with self.subTest(link=link, target=target), self.assertRaises(ValueError):
+                runner.validate_corpus(corpus(value))
+        value["package_links"] = {"node_modules/@scope/p": "packages/p"}
+        runner.validate_corpus(corpus(value))
+        value["files"]["packages/p/index.cjs"] = ""
+        for entry in ("node_modules/@scope/p", "node_modules/@scope/p/index.cjs"):
+            value["entry"] = entry
+            runner.validate_corpus(corpus(value))
+            self.assertEqual(runner.reference_command(Path("node"), value)[1], "./" + entry)
+        for entry in ("node_modules/@scope/prefix", "node_modules/@scope/p/missing.js",
+                      "node_modules/@scope/p/package.json"):
+            value["entry"] = entry
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                runner.validate_corpus(corpus(value))
+        value["entry"] = "main.js"
+        for conflict in ("node_modules", "node_modules/@scope", "node_modules/@scope/p",
+                         "node_modules/@scope/p/index.js"):
+            value["files"][conflict] = ""
+            with self.subTest(conflict=conflict), self.assertRaises(ValueError):
+                runner.validate_corpus(corpus(value))
+            del value["files"][conflict]
+
     def test_capture_preserves_bounded_package_conditions(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -226,6 +258,37 @@ class ValidationTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "requires POSIX and Node reference")
 class ExecutionTests(unittest.TestCase):
+    def test_npm_workspace_capture_replays_after_source_moves(self):
+        fixture = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("workspace-links.corpus.json"))["cases"][0]
+        source = self.root / "source"
+        # Lay out physical packages independently, then create the links an
+        # offline npm workspace install produces. Capture must never follow them.
+        for name, content in fixture["files"].items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        installed = source / "node_modules"
+        (installed / "@demo").mkdir(parents=True)
+        (installed / "counter").symlink_to("../packages/counter")
+        worker = installed / "@demo/worker"
+        worker.symlink_to("../../packages/worker")
+        request = self.root / "capture.json"
+        spec = {k: v for k, v in fixture.items() if k not in ("files", "package_links")}
+        sources = ["package.json", "main.cjs", "packages", "node_modules"]
+        request.write_bytes(runner.encoded({**spec, "schema_version": runner.CAPTURE_SCHEMA,
+                                            "sources": sources}))
+        captured = runner.capture_project(source, request)
+        self.assertEqual(captured["cases"], [fixture])
+        worker.unlink()
+        worker.symlink_to(source / "packages/worker")
+        with self.assertRaises(ValueError):
+            runner.capture_project(source, request)
+        source.rename(self.root / "archived-source")
+        destination = self.root / "fresh-project"
+        runner.stage(captured["cases"][0], destination)
+        result = subprocess.run([self.node, "main.cjs"], cwd=destination, capture_output=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"42\n", b""))
+
     def setUp(self):
         overrides = {key: "" for key in os.environ if key.startswith("FRANKEN_NODE_")}
         overrides.update({key: "" for key in ("NODE_OPTIONS", "NODE_PATH", "BUN_OPTIONS",
@@ -291,6 +354,41 @@ else:
     def run_triad(self, *cases, bun=None, **kwargs):
         return runner.run_corpus(corpus(*cases), self.native, self.node,
                                  self.root / "artifacts", bun=bun or self.bun, **kwargs)
+
+    def test_frozen_module_symlinks_opt_in_only_affects_linked_native_cases(self):
+        linked = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("workspace-links.corpus.json"))["cases"][0]
+        manifest = self.root / "cases.json"
+        manifest.write_bytes(runner.encoded(corpus(linked, case())))
+        self.native.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            "if sys.argv[1] == '--version': print('test candidate')\n"
+            "elif sys.argv[1] == 'run': print(42)\n")
+        for enabled, policy in ((False, "balanced"), (True, "all")):
+            with self.subTest(enabled=enabled, policy=policy):
+                destination = self.root / policy
+                command = ["--corpus", str(manifest), "--bin", str(self.native),
+                           "--node", str(self.node), "--artifacts-dir", str(destination),
+                           "--policy", policy]
+                if enabled:
+                    command.append("--frozen-module-symlinks")
+                with patch("sys.stdout"):
+                    self.assertEqual(runner.main(command), 0)
+                report = json.loads((destination / "report.json").read_text())
+                self.assertEqual(report["frozen_module_symlinks_requested"], enabled)
+                for row in report["results"]:
+                    expected = enabled and row["id"] == linked["id"]
+                    refs = json.loads(Path(row["reference"]["receipt_path"]).read_text())["command"]
+                    self.assertNotIn("--frozen-modules", refs)
+                    self.assertNotIn("--frozen-module-symlinks", refs)
+                    if policy == "all":
+                        self.assertEqual(set(row["profiles"]), set(runner.POLICIES))
+                    observations = row["profiles"].values() if policy == "all" else [row]
+                    for item in observations:
+                        candidate = item["candidate"]
+                        self.assertEqual(candidate["frozen_module_symlinks_override"], expected)
+                        actual = json.loads(Path(candidate["receipt_path"]).read_text())["command"]
+                        for flag in ("--frozen-modules", "--frozen-module-symlinks"):
+                            self.assertEqual(actual.count(flag), int(expected))
 
     def test_real_node_multifile_reference_and_candidate_command(self):
         report = self.run_cases(case())

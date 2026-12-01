@@ -1,0 +1,23 @@
+{
+  "schema_version": "franken-node/project-compat-corpus/v1",
+  "cases": [
+    {
+      "id": "npm-workspace-sibling-singleton",
+      "category": "npm-workspaces",
+      "entry": "main.cjs",
+      "files": {
+        "package.json": "{\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        "main.cjs": "const counter = require('counter');\nrequire('@demo/worker').increment();\nconsole.log(counter.value);\n",
+        "packages/counter/package.json": "{\"name\":\"counter\",\"version\":\"1.0.0\",\"main\":\"index.cjs\"}\n",
+        "packages/counter/index.cjs": "module.exports = {value: 41};\n",
+        "packages/worker/package.json": "{\"name\":\"@demo/worker\",\"version\":\"1.0.0\",\"main\":\"index.cjs\",\"dependencies\":{\"counter\":\"1.0.0\"}}\n",
+        "packages/worker/index.cjs": "const counter = require('counter');\nexports.increment = () => { counter.value++; };\n"
+      },
+      "package_links": {
+        "node_modules/counter": "packages/counter",
+        "node_modules/@demo/worker": "packages/worker"
+      },
+      "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0}
+    }
+  ]
+}

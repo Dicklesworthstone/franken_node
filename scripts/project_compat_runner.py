@@ -15,7 +15,9 @@ Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
 For npm workspace and local package links, include both the root node_modules
-link and the physical package directory in the selected sources.
+link and the physical package directory in the selected sources. Pass
+--frozen-module-symlinks to exercise native contained-link resolution for
+cases declaring package_links. All other cases use their usual native flags.
 Pass --node-current alongside --node to compare two Node release lines in
 the same run. A disagreement between any references makes a case inconclusive.
 Select --policy all to compare balanced, strict and legacy-risky against the
@@ -602,7 +604,8 @@ def observe_project(case: dict[str, Any], command: list[str], directory: Path,
 
 
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
-                      policy: str, limits: dict[str, Any], reference_verdict: str) -> dict[str, Any]:
+                      policy: str, limits: dict[str, Any], reference_verdict: str,
+                      frozen_module_symlinks: bool) -> dict[str, Any]:
     candidate = directory / "candidate"
     workspace = candidate / "project"
     stage(case, workspace)
@@ -626,10 +629,14 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
             result["detail"] = f"candidate initialization changed fixture package link: {name}"
             return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
+    apply_link_override = frozen_module_symlinks and bool(case.get("package_links"))
+    if apply_link_override:
+        command.extend(["--frozen-modules", "--frozen-module-symlinks"])
     command.extend(f"--conditions={name}" for name in case.get("conditions", []))
     if case.get("args"):
         command.extend(["--", *case["args"]])
     result["candidate"] = observe_project(case, command, candidate, limits, env)
+    result["candidate"]["frozen_module_symlinks_override"] = apply_link_override
     result["verdict"] = reference_verdict
     if reference_verdict == "PASS" and result["candidate"]["differences"]:
         result["verdict"] = "FAIL"
@@ -643,7 +650,8 @@ def reference_command(executable: Path, case: dict[str, Any]) -> list[str]:
 
 
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
-             directory: Path, policy: str, limits: dict[str, Any]) -> dict[str, Any]:
+             directory: Path, policy: str, limits: dict[str, Any],
+             frozen_module_symlinks: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
@@ -669,7 +677,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     # Retain the original single-policy report and artifact layout. A matrix
     # stores common observations once and isolates every native setup and run.
     if policy != "all":
-        result.update(observe_candidate(case, binary, entry, directory, policy, limits, reference_verdict))
+        result.update(observe_candidate(case, binary, entry, directory, policy, limits,
+                                        reference_verdict, frozen_module_symlinks))
     else:
         profiles = result["profiles"] = {}
         for profile in POLICIES:
@@ -677,7 +686,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
                 break
             try:
                 profiles[profile] = observe_candidate(
-                    case, binary, entry, directory / profile, profile, limits, reference_verdict)
+                    case, binary, entry, directory / profile, profile, limits,
+                    reference_verdict, frozen_module_symlinks)
             except (OSError, ValueError) as error:
                 profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         if limits["cancellation"].signum is not None:
@@ -692,6 +702,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
 def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path, *,
                bun: Path | None = None, node_current: Path | None = None,
                policy: str = "balanced", selected: Sequence[str] = (),
+               frozen_module_symlinks: bool = False,
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                expected_corpus_sha256: str | None = None,
@@ -748,6 +759,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     report: dict[str, Any] = {
         "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
         "verdict": "RUNNING", "policy": policy,
+        "frozen_module_symlinks_requested": frozen_module_symlinks,
         "oracle": oracle_name(bun is not None, node_current is not None),
         "corpus_sha256": corpus_sha256, "corpus_case_count": len(corpus["cases"]),
         "selected_case_count": len(cases), "candidate": identities["candidate"],
@@ -831,7 +843,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             break
         try:
             result = run_case(current_case, binary, references,
-                              artifacts / current_case["id"], policy, limits)
+                              artifacts / current_case["id"], policy, limits, frozen_module_symlinks)
         except (OSError, ValueError) as error:
             result = {"id": current_case["id"], "category": current_case["category"],
                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
@@ -897,6 +909,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--artifacts-dir", required=True, type=Path)
     parser.add_argument("--policy", default="balanced", choices=[*POLICIES, "all"],
                         help="one native policy, or all three with shared Node/Bun references")
+    parser.add_argument("--frozen-module-symlinks", action="store_true",
+                        help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected")
     parser.add_argument("--wall-time-ms", type=positive_ms, default=10000)
     parser.add_argument("--max-output-bytes", type=positive_bytes, default=1024 * 1024)
@@ -916,6 +930,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bun=executable(args.bun) if args.bun else None,
                 node_current=executable(args.node_current) if args.node_current else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
+                frozen_module_symlinks=args.frozen_module_symlinks,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)
