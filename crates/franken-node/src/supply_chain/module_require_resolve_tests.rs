@@ -586,6 +586,66 @@ require.resolve.paths('pkg');
 }
 
 #[test]
+fn path_function_search_roots_preserve_order_and_replay_selected_files() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = "app/plugins/entry.cjs";
+    put(root.path(), entry, r#"
+const p = require('node:path');
+const vendor = 'vendor';
+require(require.resolve('dual', {paths: [p.join(__dirname, '..', vendor), p.resolve(__dirname, 'spare')]}));
+require.resolve('./asset.cjs', {paths: [p.resolve(__dirname, 'absent'), p.join(__dirname, '..', vendor)]});
+"#);
+    let selected = "app/vendor/node_modules/dual/index.js";
+    put(root.path(), selected, "module.exports = 42;");
+    put(root.path(), "app/plugins/spare/node_modules/dual/index.js", "throw 'shadow';");
+    put(root.path(), "app/vendor/asset.cjs", "throw 'metadata only';");
+    let graph = capture(root.path(), entry, GraphOptions::default()).unwrap();
+    assert!(graph.report().diagnostics.is_empty(), "{:?}", graph.report().diagnostics);
+    let metadata: Vec<_> = graph.report().edges.iter()
+        .filter(|edge| edge.kind == LoadKind::RequireResolve)
+        .collect();
+    assert_eq!(metadata.len(), 3);
+    assert_eq!(metadata[0].commonjs_search, Some(CommonJsSearch::Paths {
+        paths: vec!["app/vendor".into(), "app/plugins/spare".into()],
+    }));
+    assert_eq!(metadata[0].target.as_ref().unwrap().path, selected);
+    assert_eq!(metadata[1].state, EdgeState::Unresolved);
+    assert_eq!(metadata[2].target.as_ref().unwrap().path, "app/vendor/asset.cjs");
+    assert!(graph.report().modules.iter().any(|module| module.id.path == selected));
+    assert!(!graph.report().modules.iter().any(|module| module.id.path.ends_with("asset.cjs")));
+
+    let encoded = capsule::encode(&graph).unwrap();
+    put(root.path(), selected, "throw 'changed after capture';");
+    assert_eq!(capsule::replay(encoded.bytes(), encoded.digest()).unwrap().report(), graph.report());
+}
+
+#[test]
+fn path_function_search_roots_refuse_unproved_or_outside_directories() {
+    for source in [
+        "const p=require('path'); p.join=other; require.resolve('pkg',{paths:[p.join(__dirname,'v')]});",
+        "const p=require('path'); __dirname='elsewhere'; require.resolve('pkg',{paths:[p.join(__dirname,'v')]});",
+        "const {join}=require('path'); require.resolve('pkg',{paths:[join(__dirname,flag?'one':'two')]});",
+        "const {resolve}=require('path'); require.resolve('pkg',{paths:['first',resolve(__dirname,'/outside')]});",
+        "require.resolve('pkg',{paths:[other.join(__dirname,'v')]});",
+    ] {
+        let (loads, notices, _) = scan_source(source, SourceLanguage::JavaScript);
+        assert!(notices.iter().any(|notice| notice.code == "REQUIRE_RESOLVE_OPTIONS"), "{source}");
+        let lookup = loads.iter().find(|load| load.kind == LoadKind::RequireResolve).unwrap();
+        assert!(lookup.specifier.is_none() && lookup.search_paths.is_none(), "{source}");
+    }
+    let root = tempfile::tempdir().unwrap();
+    for (suffix, code) in [
+        ("../../outside", "ERR_MODULE_OUTSIDE_PROJECT"),
+        ("../.franken-node", "ERR_INVALID_MODULE_SPECIFIER"),
+    ] {
+        put(root.path(), "sub/app.cjs", &format!(
+            "const p=require('path'); require.resolve('pkg',{{paths:[p.join(__dirname,{suffix:?})]}});"
+        ));
+        assert_eq!(capture(root.path(), "sub/app.cjs", GraphOptions::default()).err().unwrap().code, code);
+    }
+}
+
+#[test]
 fn commonjs_search_refuses_mutable_ambiguous_or_excessive_option_authority() {
     for source in [
         "const roots=['one']; require.resolve('pkg',{paths:roots});",
@@ -1436,6 +1496,8 @@ require.resolve(path.resolve(__dirname,'..','asset.txt'));
 console.log('one',require.resolve('pkg',{paths:[__dirname+'/one',__dirname+'/two']}));
 console.log('two',require.resolve('pkg',{paths:[__dirname+'/two',__dirname+'/one']}));
 console.log('literal',require.resolve('pkg',{paths:['two']}));
+const path = require('node:path');
+console.log('path-functions',require.resolve('pkg',{paths:[path.join(__dirname,'unused','..','two'),path.resolve(__dirname,'one')]}));
 console.log('ancestor',require.resolve('ancestor',{paths:[__dirname+'/one',__dirname+'/two']}));
 console.log('relative',require.resolve('./asset.cjs',{paths:[__dirname+'/absent',__dirname+'/two']}));
 console.log('relative-dir',require.resolve.paths('./asset.cjs')[0]===__dirname);

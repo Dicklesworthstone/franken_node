@@ -3507,12 +3507,28 @@ fn scan(
                 })
             {
                 let metadata_call = filename_resolution.map(|(call, _)| call).unwrap_or(node);
-                let mut captured = capture_search_options(metadata_call, text, &strings);
-                if captured.is_none() && !strings_discovered {
-                    strings = ConstStringBindings::discover(tree.root_node(), text, language, budget)?;
-                    strings_discovered = true;
-                    captured = capture_search_options(metadata_call, text, &strings);
-                }
+                let captured = match search_option_operands(metadata_call, text) {
+                    Some(Some(operands)) => {
+                        let mut roots = capture_search_roots(&operands, text, &strings, path_bindings.as_ref());
+                        if roots.is_none() {
+                            if !strings_discovered {
+                                strings = ConstStringBindings::discover(tree.root_node(), text, language, budget)?;
+                                strings_discovered = true;
+                            }
+                            if path_bindings.is_none() && operands.iter().any(|operand| {
+                                runtime_operand(*operand).kind() == "call_expression"
+                            }) {
+                                path_bindings = Some(PathFunctionBindings::discover(
+                                    tree.root_node(), text, budget, &bindings, &strings,
+                                )?);
+                            }
+                            roots = capture_search_roots(&operands, text, &strings, path_bindings.as_ref());
+                        }
+                        roots.map(Some)
+                    }
+                    Some(None) => Some(None),
+                    None => None,
+                };
                 if let Some(roots) = captured {
                     if (dirname_request || normalized_dirname_request) && roots.is_some() {
                         issue = Some(("REQUIRE_RESOLVE_OPTIONS",
@@ -3666,11 +3682,10 @@ fn nested_require_resolution<'tree>(
 /// Capture only literal option containers. The engine evaluates getters,
 /// spreads and arbitrary arrays at runtime; those need authority this frozen
 /// graph cannot establish. Each supported root has exactly one string value.
-fn capture_search_options(
-    call: Node<'_>,
+fn search_option_operands<'tree>(
+    call: Node<'tree>,
     source: &str,
-    strings: &ConstStringBindings<'_>,
-) -> Option<Option<Vec<SearchRoot>>> {
+) -> Option<Option<Vec<Node<'tree>>>> {
     let arguments = call.child_by_field_name("arguments")?;
     let mut cursor = arguments.walk();
     let mut arguments = arguments
@@ -3711,7 +3726,6 @@ fn capture_search_options(
     let mut roots = Vec::new();
     let mut cursor = array.walk();
     let mut expect_value = true;
-    let mut bytes = 0_usize;
     for child in array.children(&mut cursor) {
         match child.kind() {
             "[" | "]" | "comment" => {}
@@ -3722,17 +3736,40 @@ fn capture_search_options(
                 if roots.len() >= super::MAX_COMMONJS_SEARCH_PATHS {
                     return None;
                 }
-                let root = search_root(child, source, strings)?;
-                bytes = bytes.checked_add(root.text.len())?;
-                if bytes > super::MAX_COMMONJS_SEARCH_PATHS * super::MAX_PATH {
-                    return None;
-                }
-                roots.push(root);
+                roots.push(child);
                 expect_value = false;
             }
         }
     }
     Some(Some(roots))
+}
+
+fn capture_search_roots(
+    operands: &[Node<'_>],
+    source: &str,
+    strings: &ConstStringBindings<'_>,
+    paths: Option<&PathFunctionBindings<'_>>,
+) -> Option<Vec<SearchRoot>> {
+    let mut bytes = 0_usize;
+    operands.iter().map(|&operand| {
+        let root = if runtime_operand(operand).kind() == "call_expression" {
+            // Node computes the absolute directory before the resolve callback.
+            // Preserve the importer's origin and require one exact path per
+            // array slot. A failed slot must never shorten the search list.
+            let mut values = paths?.dirname_requests(operand, source, strings)?;
+            if values.len() != 1 {
+                return None;
+            }
+            SearchRoot { importer_relative: true, text: values.pop()? }
+        } else {
+            search_root(operand, source, strings)?
+        };
+        bytes = bytes.checked_add(root.text.len())?;
+        if root.text.len() > super::MAX_PATH || bytes > super::MAX_COMMONJS_SEARCH_PATHS * super::MAX_PATH {
+            return None;
+        }
+        Some(root)
+    }).collect()
 }
 
 fn module_directory_origin(node: Node<'_>, source: &str) -> bool {
