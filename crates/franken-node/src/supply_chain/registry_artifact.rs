@@ -720,8 +720,9 @@ impl PublisherSourceGraphApproval {
         }
     }
 
+    /// Return the graph reconstructed from the very bytes authenticated by the approval.
     #[cfg(unix)]
-    fn load_source_graph(
+    pub fn load_source_graph(
         manifest_path: &Path,
         trusted_publisher: &VerifyingKey,
     ) -> Result<(
@@ -779,7 +780,7 @@ impl PublisherSourceGraphApproval {
             identity,
             capsule_digest,
             graph_input_hash: report.input_hash.clone(),
-            entrypoint: report.entrypoint.clone(),
+            entrypoint: graph.admitted_entrypoint().to_owned(),
             additional_conditions: report.options.additional_conditions.clone(),
             contained_symlinks: report.options.symlink_policy == SymlinkPolicy::Contained,
         };
@@ -1406,7 +1407,8 @@ mod tests {
 
         fn with_modules(entrypoint: &str, source: &str, modules: &[(&str, &str)]) -> Self {
             let directory = tempfile::tempdir().unwrap();
-            std::fs::write(directory.path().join(entrypoint), source).unwrap();
+            let source_file = if entrypoint == "." { "index.js" } else { entrypoint };
+            std::fs::write(directory.path().join(source_file), source).unwrap();
             std::fs::write(directory.path().join("side.cjs"), "module.exports = 42;\n").unwrap();
             for (path, contents) in modules {
                 let path = directory.path().join(path);
@@ -2455,6 +2457,21 @@ mod tests {
         ] {
             assert!(error.is_err());
         }
+    }
+
+    #[test]
+    fn publisher_directory_approval_binds_the_file_selected_from_signed_inputs() {
+        let fixture = Fixture::with_entrypoint(".", "module.exports = 42;\n");
+        let approval = fixture.approval();
+        assert_eq!(approval.entrypoint(), "index.js");
+        approval.validate_run("index.js", true, false, &[], Some(&fixture.graph_hash)).unwrap();
+        assert!(approval.validate_run("other.js", true, false, &[], Some(&fixture.graph_hash)).is_err());
+        std::fs::write(fixture.directory.path().join("package.json"), r#"{"main":"other.js"}"#).unwrap();
+        std::fs::write(fixture.directory.path().join("other.js"), "module.exports = 99;").unwrap();
+        let graph = approval.revalidate_source_graph().unwrap();
+        assert_eq!(graph.report().entrypoint, ".");
+        assert_eq!(graph.admitted_entrypoint(), "index.js");
+        assert_eq!(graph.source_bytes(&graph.report().resolved_entrypoint), Some(&b"module.exports = 42;\n"[..]));
     }
 
     #[test]

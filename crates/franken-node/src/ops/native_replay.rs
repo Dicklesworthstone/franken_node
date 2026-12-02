@@ -1883,7 +1883,7 @@ mod engine {
                 .ok_or_else(|| {
                     "frozen replay requires its original absolute module origin".to_string()
                 })?;
-            if package.source_file.as_deref() != root.join(&graph.report().entrypoint).to_str() {
+            if package.source_file.as_deref() != root.join(graph.admitted_entrypoint()).to_str() {
                 return Err("frozen replay entrypoint differs from the captured package".into());
             }
             let resolver = Arc::new(

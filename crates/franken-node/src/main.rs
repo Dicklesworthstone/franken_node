@@ -7183,6 +7183,10 @@ fn deploy_publisher_key(
 /// signed source policy, the release's current authenticated trust admission
 /// (dependency cards and publisher/artifact revocations), and this build.
 fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result<()> {
+    verified_deploy_launch_operand(release).map(|_| ())
+}
+
+fn verified_deploy_launch_operand(release: &runtime::deployment::ReleaseRecord) -> Result<&str> {
     #[cfg(not(unix))]
     {
         let _ = release;
@@ -7231,7 +7235,7 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
         )
         .context("release config does not match its admission")?;
         let (_, key) = deploy_publisher_key(&release.publisher_public_key_path, &directory)?;
-        let observed = PublisherSourceGraphApproval::load(&release.registry_manifest, &key)
+        let (observed, published) = PublisherSourceGraphApproval::load_source_graph(&release.registry_manifest, &key)
             .context("publisher approval no longer verifies")?;
         anyhow::ensure!(
             observed == release.approval,
@@ -7258,7 +7262,7 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
             runtime::deployment::ReleaseSourcePolicy::Live => {
                 capture(
                     &directory,
-                    &release.entrypoint,
+                    &published.report().entrypoint,
                     GraphOptions {
                         symlink_policy: if contained_symlinks {
                             SymlinkPolicy::Contained
@@ -7271,23 +7275,34 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
                 )
                 .context("release source graph is unreadable")?
             }
-            runtime::deployment::ReleaseSourcePolicy::Capsule => release
-                .approval
-                .revalidate_source_graph()
-                .context("release source capsule no longer verifies")?,
+            runtime::deployment::ReleaseSourcePolicy::Capsule => published,
         };
+        let graph = captured.report().input_hash.clone();
+        anyhow::ensure!(
+            graph == release.approval.graph_input_hash(),
+            "release source graph changed after admission ({graph} != {})",
+            release.approval.graph_input_hash()
+        );
+        let directory_entry = captured.admitted_entrypoint() != captured.report().entrypoint;
+        let launch_from_release_root =
+            directory_entry || release.source_policy == runtime::deployment::ReleaseSourcePolicy::Capsule;
         // Source origins are safe-mode scopes even after their files retire.
         // Derive both origins only from the authenticated, replayed capsule;
         // a replacement live symlink cannot select another containment scope.
         let capsule_permit =
-            if release.source_policy == runtime::deployment::ReleaseSourcePolicy::Capsule {
-                Some(runtime::safe_mode::ContainmentGate::acquire_deploy_capsule(
+            if launch_from_release_root {
+                let permit = runtime::safe_mode::ContainmentGate::acquire_deploy_capsule(
                     &directory,
-                    Path::new(&captured.report().entrypoint),
+                    Path::new(captured.admitted_entrypoint()),
                     Path::new(&captured.report().resolved_entrypoint.path),
                     None,
-                )
-                .context("release capsule fails operator safe-mode containment")?)
+                ).context("release capsule fails operator safe-mode containment")?;
+                Some(if directory_entry {
+                    permit.with_capsule_directory(Path::new(&captured.report().entrypoint))
+                        .context("release package directory fails operator safe-mode containment")?
+                } else {
+                    permit
+                })
             } else {
                 None
             };
@@ -7299,12 +7314,6 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
         for probe in &captured.report().probes {
             operator_requirements.verify_operator_module_path(&directory, &probe.path)?;
         }
-        let graph = captured.report().input_hash.clone();
-        anyhow::ensure!(
-            graph == release.approval.graph_input_hash(),
-            "release source graph changed after admission ({graph} != {})",
-            release.approval.graph_input_hash()
-        );
         // Use the same runtime dependency capture and authenticated registry
         // as the release's own `run`, including aliases and transitive packages.
         // Healthy history cannot authorize a dependency revoked since that
@@ -7333,7 +7342,9 @@ fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord) -> Result
         if let Some(permit) = capsule_permit {
             permit.recheck()?;
         }
-        Ok(())
+        // Launch from the same release root used by the publisher. Passing a
+        // nested selected file instead could choose a different package root.
+        Ok(if launch_from_release_root { "." } else { release.entrypoint.as_str() })
     }
 }
 
@@ -7371,6 +7382,18 @@ fn handle_deploy_install(args: &cli::DeployInstallArgs) -> Result<serde_json::Va
         .context("a release is a project: its franken_node.toml is required")?;
     let (key_path, key) = deploy_publisher_key(key_path, &release_dir)?;
     let manifest = supply_chain::registry_artifact::absolute_artifact_path(manifest)?;
+    #[cfg(unix)]
+    let (approval, entrypoint) = {
+        let (approval, graph) = PublisherSourceGraphApproval::load_source_graph(&manifest, &key)?;
+        // A release records the concrete signed executable. Accept the exact
+        // directory operand whose captured selection produced it as well.
+        anyhow::ensure!(
+            entrypoint == graph.report().entrypoint || entrypoint == graph.admitted_entrypoint(),
+            "release entrypoint does not match publisher-approved source capsule"
+        );
+        (approval, graph.admitted_entrypoint().to_owned())
+    };
+    #[cfg(not(unix))]
     let approval = PublisherSourceGraphApproval::load(&manifest, &key)?;
     let release_id = args
         .release_id
@@ -7631,6 +7654,9 @@ fn spawn_deploy_release_child(
     // spawn boundary. Clearing local safe mode cannot authorize another launch
     // after a retained crash loop or an indeterminate native host effect.
     store.enforce_release_execution_health(authority, &release.release_id)?;
+    // All launch and restart paths revalidate live selection under the deployment lock.
+    let launch_operand = verified_deploy_launch_operand(release)
+        .with_context(|| format!("release `{}` failed verification before spawn", release.release_id))?;
     // Bind the complete approval, including its publisher and authority
     // envelope, rather than accepting a newly signed replacement at the same
     // manifest path. The child checks this after authenticating what it loads.
@@ -7662,10 +7688,7 @@ fn spawn_deploy_release_child(
         // A directory target admits the capsule's logical entrypoint without
         // requiring an on-disk source file. The signed approval still binds
         // the requested and resolved origins and every module's bytes.
-        .arg(match release.source_policy {
-            runtime::deployment::ReleaseSourcePolicy::Live => release.entrypoint.as_str(),
-            runtime::deployment::ReleaseSourcePolicy::Capsule => ".",
-        })
+        .arg(launch_operand)
         .args([
             "--config",
             "franken_node.toml",
@@ -8015,12 +8038,6 @@ fn handle_deploy_run(args: &cli::DeployRunArgs) -> Result<(serde_json::Value, i3
         })?;
         let release = store.release(&authority, &activation.release_id)?;
         enforce_deploy_safe_mode(&store)?;
-        verify_deploy_release(&release).with_context(|| {
-            format!(
-                "active release `{}` failed verification and was not started",
-                release.release_id
-            )
-        })?;
         let restriction = args
             .retire_on_activation
             .then(|| store.capture_activation_restriction(&lock, &authority, &activation))
@@ -8127,8 +8144,6 @@ fn handle_deploy_run(args: &cli::DeployRunArgs) -> Result<(serde_json::Value, i3
                         enforce_deploy_safe_mode(&store)?;
                         let selected = store.release(&authority, selected)?;
                         store.enforce_release_execution_health(&authority, &selected.release_id)?;
-                        verify_deploy_release(&selected)
-                            .context("recovery release no longer passes current admission")?;
                         let current = current
                             .as_ref()
                             .context("recovery restart lost its active release")?;

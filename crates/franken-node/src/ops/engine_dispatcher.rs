@@ -77,6 +77,8 @@ use frankenengine_extension_host::process_spawn::{
     ProcessSpawnError, ProcessSpawnLimits, ProcessSpawnOutcome, ProcessSpawnPolicy,
     ProcessSpawnProvider, ProcessSpawnRequest, ProcessSpawnResponse, ProcessStdioMode,
 };
+#[cfg(all(unix, any(feature = "engine", test)))]
+use crate::supply_chain::module_resolution_graph::file_resolution::source_graph;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 #[cfg(feature = "engine")]
@@ -4514,6 +4516,8 @@ fn resolve_run_target_path(app_path: &Path, anchored: &Path) -> io::Result<PathB
 struct RunPublisherSource {
     entrypoint_sha256: String,
     resolved_entrypoint: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_directory: Option<PathBuf>,
 }
 
 /// Canonical filesystem authority selected for one product run.
@@ -4908,7 +4912,7 @@ impl RunProjectPaths {
                 // Capsule replay already validates relative module paths.
                 // Keep this boundary explicit before creating logical origins;
                 // never canonicalize or read a guest source path here.
-                for relative in [&report.entrypoint, &report.resolved_entrypoint.path] {
+                for relative in [graph.admitted_entrypoint(), report.resolved_entrypoint.path.as_str()] {
                     validate_guest_source_spelling(Path::new(relative))?;
                     anyhow::ensure!(
                         !relative.is_empty()
@@ -4920,7 +4924,7 @@ impl RunProjectPaths {
                     );
                 }
                 Self {
-                    entrypoint: target.join(&report.entrypoint),
+                    entrypoint: target.join(graph.admitted_entrypoint()),
                     project_root: target.clone(),
                     target,
                     // The native resolver selects the actual format from the
@@ -4950,6 +4954,8 @@ impl RunProjectPaths {
             paths.publisher_source = Some(RunPublisherSource {
                 entrypoint_sha256: crate::supply_chain::registry_artifact::artifact_sha256(source),
                 resolved_entrypoint: paths.project_root.join(&report.resolved_entrypoint.path),
+                requested_directory: (report.entrypoint != "." && graph.admitted_entrypoint() != report.entrypoint)
+                    .then(|| paths.project_root.join(&report.entrypoint)),
             });
             Ok(paths)
         }
@@ -4988,6 +4994,9 @@ impl RunProjectPaths {
         crate::runtime::safe_mode::enforce_admitted_run_safe_mode(&self.entrypoint)?;
         if let Some(source) = &self.publisher_source {
             crate::runtime::safe_mode::enforce_admitted_run_safe_mode(&source.resolved_entrypoint)?;
+            if let Some(directory) = &source.requested_directory {
+                crate::runtime::safe_mode::enforce_admitted_directory_safe_mode(directory)?;
+            }
         }
         Ok(())
     }
@@ -5010,6 +5019,37 @@ impl RunProjectPaths {
             "entrypoint must be a regular file"
         );
         Ok(file)
+    }
+
+    #[cfg(all(unix, any(feature = "engine", test)))]
+    fn targets_package_main(&self) -> bool {
+        self.target == self.project_root && self.package_bin.is_none()
+    }
+
+    /// A directory run may be pinned either to its previously supported exact
+    /// file graph or to a capture of the package selection itself. Only the
+    /// graph matching the independently configured pin can be admitted.
+    #[cfg(all(unix, any(feature = "engine", test)))]
+    fn capture_frozen_source(
+        &self,
+        file: &str,
+        options: source_graph::GraphOptions,
+        pin: Option<&str>,
+    ) -> Result<source_graph::CapturedModuleGraph> {
+        let root = self.project_root();
+        let file_graph = source_graph::capture(root, file, options.clone())?;
+        if !self.targets_package_main() || pin.is_none_or(|pin| pin == file_graph.report().input_hash)
+        {
+            return Ok(file_graph);
+        }
+        drop(file_graph);
+        let directory_graph = source_graph::capture(root, ".", options)?;
+        anyhow::ensure!(
+            directory_graph.admitted_entrypoint() == file
+                && Some(directory_graph.report().input_hash.as_str()) == pin,
+            "package directory selection or frozen source graph disagrees with the operator pin"
+        );
+        Ok(directory_graph)
     }
 
     /// The shared root for trust state, modules, and guest filesystem effects.
@@ -10050,7 +10090,7 @@ fn prepare_native_frozen_modules(
     {
         use crate::supply_chain::module_resolution_graph::file_resolution::SymlinkPolicy;
         use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
-            GraphOptions, capture, engine_resolver::CapturedEngineResolver,
+            GraphOptions, engine_resolver::CapturedEngineResolver,
         };
         use frankenengine_engine::capability::RuntimeCapability;
         use frankenengine_engine::module_resolver::{
@@ -10088,17 +10128,19 @@ fn prepare_native_frozen_modules(
                 ..GraphOptions::default()
             };
             if let Some(verified) = admitted_source_snapshot.and_then(|snapshot| {
-                snapshot.verify_live_and_reconstruct(
-                    root,
-                    entrypoint,
-                    &options,
-                    expected_graph_hash,
-                )
+                snapshot.verify_live_and_reconstruct(root, entrypoint, &options, expected_graph_hash)
+                    .or_else(|| {
+                        if !project_paths.targets_package_main() || expected_graph_hash.is_none() {
+                            return None;
+                        }
+                        snapshot.verify_live_and_reconstruct(root, ".", &options, expected_graph_hash)
+                            .filter(|graph| graph.admitted_entrypoint() == entrypoint)
+                    })
             }) {
                 verified
             } else {
-                capture(root, entrypoint, options)
-                    .map_err(|error| format!("Frozen module graph capture failed: {error}"))?
+                project_paths.capture_frozen_source(entrypoint, options, expected_graph_hash)
+                    .map_err(|error| format!("Frozen module graph capture failed: {error:#}"))?
             }
         };
         trust_requirements
@@ -13491,9 +13533,7 @@ impl EngineDispatcher {
         #[cfg(unix)]
         let admitted_source_graph = if config.runtime.frozen_modules == Some(true) {
             use crate::supply_chain::module_resolution_graph::file_resolution::SymlinkPolicy;
-            use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
-                GraphOptions, capture,
-            };
+            use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::GraphOptions;
 
             let root = project_paths.project_root();
             let entrypoint = project_paths
@@ -13514,8 +13554,7 @@ impl EngineDispatcher {
                     .revalidate_source_graph()
                     .context("reauthenticate publisher source before native-session admission")?
             } else {
-                capture(
-                    root,
+                project_paths.capture_frozen_source(
                     entrypoint,
                     GraphOptions {
                         symlink_policy: if config.runtime.frozen_module_symlinks == Some(true) {
@@ -13526,6 +13565,7 @@ impl EngineDispatcher {
                         additional_conditions: config.runtime.module_conditions.clone(),
                         ..GraphOptions::default()
                     },
+                    config.runtime.frozen_module_graph_hash.as_deref(),
                 )
                 .context("capture frozen source before native-session admission")?
             };
@@ -25824,6 +25864,36 @@ exec "$2" pinned-worker-image"#,
             assert_eq!(selected.entrypoint(), root.join(expected), "{manifest}");
             assert_eq!(selected.project_root(), root, "{manifest}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frozen_directory_checks_the_operator_pin_and_the_selected_file() {
+        use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{GraphOptions, capture};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("package.json"), r#"{"main":"app.cjs"}"#).unwrap();
+        std::fs::write(root.join("app.cjs"), "module.exports=42;").unwrap();
+        std::fs::write(root.join("other.cjs"), "module.exports=42;").unwrap();
+        let paths = RunProjectPaths::resolve(Path::new("."), root).unwrap();
+        let pinned = |operand| capture(root, operand, GraphOptions::default()).unwrap().report().input_hash.clone();
+        let file_pin = pinned("app.cjs");
+        let package_pin = pinned(".");
+        assert_ne!(file_pin, package_pin);
+        for pin in [&file_pin, &package_pin] {
+            let selected = paths.capture_frozen_source("app.cjs", GraphOptions::default(), Some(pin)).unwrap();
+            assert_eq!(&selected.report().input_hash, pin);
+            assert_eq!(selected.admitted_entrypoint(), "app.cjs");
+        }
+        let file_paths = RunProjectPaths::resolve(Path::new("app.cjs"), root).unwrap();
+        let file = file_paths.capture_frozen_source("app.cjs", GraphOptions::default(), None).unwrap();
+        assert_eq!(file.report().input_hash, file_pin);
+
+        std::fs::write(root.join("package.json"), r#"{"main":"other.cjs"}"#).unwrap();
+        assert!(paths.capture_frozen_source("app.cjs", GraphOptions::default(), Some(&package_pin)).is_err());
+        // Even an exact pin for the replacement cannot change the supervisor's
+        // admitted file after it was selected.
+        assert!(paths.capture_frozen_source("app.cjs", GraphOptions::default(), Some(&pinned("."))).is_err());
     }
 
     #[test]

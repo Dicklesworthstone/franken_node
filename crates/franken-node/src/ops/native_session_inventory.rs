@@ -1593,7 +1593,7 @@ pub(crate) fn retain_native_session_source_capsule_with_proof(
         binding,
         encoded,
         capsule_path: path,
-        entrypoint: graph.report().entrypoint.clone(),
+        entrypoint: graph.admitted_entrypoint().to_owned(),
         file_identity,
     })
 }
@@ -1636,7 +1636,7 @@ fn read_retained_native_session_source_capsule(
             .to_str()
             .context("native-session source entrypoint is not UTF-8")?;
         if graph.report().input_hash != binding.graph_input_hash
-            || graph.report().entrypoint != entrypoint
+            || graph.admitted_entrypoint() != entrypoint
         {
             bail!("retained native-session sources disagree with the admitted graph or entrypoint");
         }

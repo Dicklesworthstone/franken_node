@@ -5368,6 +5368,22 @@ one pass.
     --frozen-module-graph-hash "$REVIEWED_SOURCE_GRAPH_HASH"
   ```
 
+  To pin a directory launch, use the package directory as the verification root.
+  The report records the requested directory, the selected source file, the
+  package manifest when present, and the earlier candidates the resolver checked.
+
+  ```sh
+  cd ./project
+  franken-node verify source-graph . . --json
+  # Retain the reviewed input_hash from this directory capture.
+  franken-node run . --frozen-modules \
+    --frozen-module-graph-hash "$REVIEWED_SOURCE_GRAPH_HASH"
+  ```
+
+  Directory capture follows package `main` and index selection. A `main`
+  that resolves back to the package directory itself requires checking files
+  outside that directory, so this form requires an explicit file entrypoint.
+
   The inspection uses the same bounded source capture as native frozen execution
   and emits its existing `franken-node/module-source-graph/v3` metadata report,
   without source bodies, dependency installation, network access or guest evaluation.
