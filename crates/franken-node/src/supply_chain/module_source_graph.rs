@@ -1712,27 +1712,9 @@ impl<'source> CreateRequireBindings<'source> {
         let mut end = 0;
         let mut cursor = root.walk();
         for statement in root.named_children(&mut cursor) {
-            let admitted = match statement.kind() {
-                "import_statement"
-                | "comment"
-                | "empty_statement"
-                | "function_declaration"
-                | "generator_function_declaration" => true,
-                "expression_statement" => statement
-                    .named_child(0)
-                    .is_some_and(|expression| expression.kind() == "string"),
-                _ if loader_declaration(statement) => {
-                    let mut declarations = statement.walk();
-                    statement
-                        .named_children(&mut declarations)
-                        .all(|declaration| {
-                            declaration.kind() == "comment"
-                                || self.declarations.contains(&declaration.id())
-                        })
-                }
-                _ => false,
-            };
-            if !admitted {
+            if !initialization_statement(statement, |declaration| {
+                self.declarations.contains(&declaration.id())
+            }) {
                 break;
             }
             end = statement.end_byte();
@@ -1928,6 +1910,35 @@ fn loader_declaration(node: Node<'_>) -> bool {
             && (keyword(node, "const") || keyword(node, "let")))
 }
 
+/// True when this top-level statement can precede a proved initializer
+/// without invoking a local function. Each binding proof specifies its own
+/// passive variable initializers.
+fn initialization_statement(
+    statement: Node<'_>,
+    mut declaration_is_passive: impl FnMut(Node<'_>) -> bool,
+) -> bool {
+    match statement.kind() {
+        "import_statement"
+        | "comment"
+        | "empty_statement"
+        | "function_declaration"
+        | "generator_function_declaration" => true,
+        "expression_statement" => statement
+            .named_child(0)
+            .is_some_and(|expression| expression.kind() == "string"),
+        _ if loader_declaration(statement) => {
+            let mut declarations = statement.walk();
+            statement
+                .named_children(&mut declarations)
+                .all(|declaration| {
+                    declaration.kind() == "comment"
+                        || declaration_is_passive(declaration)
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Immutable primitive values may flow into module requests, but a matching
 /// spelling alone is not a binding proof. Reject a name if any runtime use is
 /// a second declaration, a write, or a context we cannot classify. This is
@@ -1936,6 +1947,8 @@ fn loader_declaration(node: Node<'_>) -> bool {
 /// unique const may belong to a program or statement block, including function
 /// bodies. Its value is available only after its initializer and inside that
 /// exact lexical scope; it never supplies routes to a sibling or outer scope.
+/// A program-level var or let may also supply a value when its only write
+/// is a literal initializer. Deferred reads additionally need a passive prelude.
 /// Private top-level function parameters may also carry a bounded union of
 /// direct call arguments after the independent binding/call-site proof below.
 #[derive(Default)]
@@ -1948,6 +1961,7 @@ struct ConstStringValue {
     alternatives: StringAlternatives,
     available_after: usize,
     scope_end: usize,
+    eager_reads_only: bool,
 }
 
 /// Private object and dense array literals can hold finite module choices without becoming
@@ -2068,11 +2082,36 @@ impl<'source> ConstStringBindings<'source> {
         let mut functions = BTreeMap::new();
         let mut strict_module = strict_directive(root, source, budget)?;
         let mut parameter_count = 0_usize;
+        let mut literal_prelude_end = 0;
+        let mut in_literal_prelude = true;
+        let mut has_exports = false;
         let mut statements = root.walk();
         for statement in root.named_children(&mut statements) {
             budget.ast_nodes += 1;
             if budget.ast_nodes > MAX_AST_NODES {
                 return Err(limit());
+            }
+            // Exported hoisted functions can run during cyclic module evaluation,
+            // before even the first initializer in this file. A var then reads
+            // as undefined, which could select a different fallback request.
+            has_exports |= statement.kind() == "export_statement";
+            if in_literal_prelude {
+                // TS import assignments can execute CommonJS loading here.
+                in_literal_prelude = statement.kind() != "import_statement"
+                    && initialization_statement(statement, |declaration| {
+                        budget.ast_nodes += 1;
+                        budget.ast_nodes <= MAX_AST_NODES
+                            && declaration.child_by_field_name("name")
+                                .is_some_and(|name| name.kind() == "identifier")
+                            && declaration.child_by_field_name("value")
+                                .is_some_and(|value| matches!(value.kind(), "string" | "number" | "true" | "false" | "null"))
+                    });
+                if budget.ast_nodes > MAX_AST_NODES {
+                    return Err(limit());
+                }
+                if in_literal_prelude {
+                    literal_prelude_end = statement.end_byte();
+                }
             }
             // Only a directly owned declaration can establish a private router.
             // An exported variable, mutable binding or callback argument has
@@ -2134,12 +2173,26 @@ impl<'source> ConstStringBindings<'source> {
                 && (*type_context.last().expect("root context") || erased_region(node));
             if !erased
                 && node.kind() == "variable_declarator"
-                && let Some(scope) = const_string_scope(node)
                 && let (Some(name), Some(value)) = (
                     node.child_by_field_name("name"),
                     node.child_by_field_name("value"),
                 )
                 && name.kind() == "identifier"
+                && let Some((scope, eager_reads_only)) = const_string_scope(node)
+                    .map(|scope| (scope, false))
+                    .or_else(|| {
+                        // CommonJS wrapper parameters can change through mapped
+                        // arguments without another occurrence of their name.
+                        let statement = node.parent()?;
+                        (value.kind() == "string"
+                            && loader_declaration(statement)
+                            && statement.parent() == Some(root)
+                            && !matches!(
+                                name.utf8_text(source.as_bytes()),
+                                Ok("require" | "module" | "exports" | "__filename" | "__dirname" | "arguments")
+                            ))
+                        .then_some((root, has_exports || node.end_byte() > literal_prelude_end))
+                    })
                 && matches!(
                     runtime_operand(value).kind(),
                     "string"
@@ -2160,6 +2213,7 @@ impl<'source> ConstStringBindings<'source> {
                     node.end_byte(),
                     scope.end_byte(),
                     name.id(),
+                    eager_reads_only,
                 ));
             }
             if !erased
@@ -2221,7 +2275,7 @@ impl<'source> ConstStringBindings<'source> {
                     // Bound the total retained values and alias-copy work for
                     // all constants, not merely each initializer in isolation.
                     let mut inference_budget = FiniteStringBudget::default();
-                    for &(spelling, value, available_after, scope_end, declaration) in &candidates {
+                    for &(spelling, value, available_after, scope_end, declaration, eager_reads_only) in &candidates {
                         if non_reads.get(spelling) == Some(&Some(declaration))
                             && let Some(alternatives) = finite_strings(
                                 value,
@@ -2238,6 +2292,7 @@ impl<'source> ConstStringBindings<'source> {
                                     alternatives,
                                     available_after,
                                     scope_end,
+                                    eager_reads_only,
                                 },
                             );
                         }
@@ -2314,6 +2369,7 @@ impl<'source> ConstStringBindings<'source> {
                                         alternatives,
                                         available_after: function.body.start_byte(),
                                         scope_end: function.body.end_byte(),
+                                        eager_reads_only: false,
                                     },
                                 ));
                             }
@@ -2334,7 +2390,7 @@ impl<'source> ConstStringBindings<'source> {
                     // suffix or select an immutable table property. Retry only
                     // previously opaque declarations and
                     // retain the same aggregate inference/copy budget.
-                    for (spelling, value, available_after, scope_end, declaration) in candidates {
+                    for (spelling, value, available_after, scope_end, declaration, eager_reads_only) in candidates {
                         if !bindings.values.contains_key(spelling)
                             && non_reads.get(spelling) == Some(&Some(declaration))
                             && let Some(alternatives) = finite_strings(
@@ -2352,6 +2408,7 @@ impl<'source> ConstStringBindings<'source> {
                                     alternatives,
                                     available_after,
                                     scope_end,
+                                    eager_reads_only,
                                 },
                             );
                         }
@@ -5185,6 +5242,26 @@ fn concatenate_strings(
     Some(result)
 }
 
+/// A direct top-level expression runs after preceding declarations. A textual
+/// read inside a closure, class field or other deferred context has no such
+/// guarantee. Walk only known eager syntax and charge each ancestor.
+fn eager_program_string_read(mut node: Node<'_>, budget: &mut FiniteStringBudget) -> Option<()> {
+    loop {
+        budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
+        node = node.parent()?;
+        match node.kind() {
+            "program" => return Some(()),
+            "expression_statement" | "lexical_declaration" | "variable_declaration"
+            | "variable_declarator" | "export_statement" | "call_expression" | "arguments"
+            | "assignment_expression" | "binary_expression" | "ternary_expression"
+            | "parenthesized_expression" | "template_substitution" | "template_string"
+            | "member_expression" | "subscript_expression" | "array" | "object" | "pair"
+            | "as_expression" | "satisfies_expression" | "non_null_expression" | "type_assertion" => {}
+            _ => return None,
+        }
+    }
+}
+
 fn finite_strings(
     node: Node<'_>,
     source: &str,
@@ -5218,6 +5295,9 @@ fn finite_strings(
                 .get(node.utf8_text(source.as_bytes()).ok()?)?;
             if node.start_byte() < value.available_after || node.end_byte() > value.scope_end {
                 return None;
+            }
+            if value.eager_reads_only {
+                eager_program_string_read(node, budget)?;
             }
             let mut alternatives = BTreeSet::new();
             for units in &value.alternatives {
@@ -8336,6 +8416,80 @@ locate('./asset.cjs');
     }
 
     #[test]
+    fn single_assignment_request_strings_require_proved_initialization_and_binding() {
+        for source in [
+            "observe(); var target='./dep.cjs'; function observe(){ require(target || './other.cjs'); }",
+            "let ignored=observe(), target='./dep.cjs'; function observe(){ require(target); }",
+            "new Watch(); var target='./dep.cjs'; class Deferred { field = require(target || './other.cjs'); }",
+            "observe(); var target='./dep.cjs'; const observeLater=()=>require(target);",
+            "function before(){ require(target); } var target='./dep.cjs'; before();",
+            "var target='./dep.cjs'; function shadow(target){} require(target);",
+            "let target='./dep.cjs'; ({target}=runtime); require(target);",
+            "if (enabled) { var target='./dep.cjs'; } require(target);",
+            "var target='./dep.cjs'; export function read(){ return require(target || './other.cjs'); }",
+            "var exports='./dep.cjs'; arguments[0]=runtime; require(exports);",
+        ] {
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                vec![None],
+                "{source}",
+            );
+        }
+        for (source, language) in [
+            ("'use strict'; var prefix='./', stem='dep'; let suffix='.cjs'; require(prefix+stem+suffix);", SourceLanguage::JavaScript),
+            ("runSetup(); var target='./dep.cjs'; module.exports=require(target);", SourceLanguage::JavaScript),
+            ("export function before(){} var target='./dep.cjs'; require(target);", SourceLanguage::JavaScript),
+            ("let target: string='./dep.cjs'; function load(){return require(target);} load();", SourceLanguage::TypeScript),
+        ] {
+            assert_eq!(
+                scan_source_requests(source, language),
+                vec![Some("./dep.cjs".to_owned())],
+                "{source}",
+            );
+        }
+    }
+
+    #[test]
+    fn single_assignment_request_strings_capture_and_replay_package_dependencies() {
+        use super::registry::{PinnedModuleRegistry, RequestStyle};
+
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "app.cjs", "console.log(require('adapter-kit'));");
+        put(
+            root.path(),
+            "node_modules/adapter-kit/package.json",
+            r#"{"main":"index.cjs"}"#,
+        );
+        put(
+            root.path(),
+            "node_modules/adapter-kit/index.cjs",
+            "'use strict'; require('./setup.cjs'); var prefix='./', adapter='native'; let suffix='.cjs'; const request=prefix+adapter+suffix; module.exports=require(request);",
+        );
+        put(root.path(), "node_modules/adapter-kit/setup.cjs", "module.exports=true;");
+        put(root.path(), "node_modules/adapter-kit/native.cjs", "module.exports=42;");
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(graph.report().fully_resolved);
+        assert_eq!(graph.report().modules.len(), 4);
+        let pin = graph.report().input_hash.clone();
+        let capsule = super::capsule::encode(&graph).unwrap();
+        put(root.path(), "node_modules/adapter-kit/native.cjs", "module.exports=999;");
+        let replayed = super::capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        let registry = PinnedModuleRegistry::new(replayed, &pin).unwrap();
+        let package = registry
+            .lookup(Some(registry.entrypoint()), "adapter-kit", RequestStyle::Require)
+            .unwrap();
+        assert_eq!(
+            registry.lookup(Some(package.id()), "./native.cjs", RequestStyle::Require).unwrap().source(),
+            "module.exports=42;",
+        );
+        assert_eq!(
+            registry.lookup(Some(registry.entrypoint()), "./native.cjs", RequestStyle::Require)
+                .err().unwrap().code,
+            "ERR_MODULE_REGISTRY_ROUTE",
+        );
+    }
+
+    #[test]
     fn const_request_strings_reject_shadowing_mutation_and_unknown_bindings() {
         for interference in [
             "target='./other.cjs';",
@@ -8371,8 +8525,8 @@ locate('./asset.cjs');
             );
         }
         for source in [
-            "let target='./dep.cjs'; require(target);",
-            "var target='./dep.cjs'; require(target);",
+            "let target='./dep.cjs'; target=runtimeName; require(target);",
+            "var target='./dep.cjs'; ({target}=config); require(target);",
             "const target=runtimeName; require(target);",
             "const target=getName(); require(target);",
             "const target=names.path; require(target);",
@@ -10820,7 +10974,7 @@ const fromPackage = require('string-' + 'fixture');
             );
         }
         for source in [
-            "let target='./one.cjs'; require(target||'./two.cjs');",
+            "let target=runtimeName; require(target||'./two.cjs');",
             "const target='./one.cjs'; target=other; require(target||'./two.cjs');",
             "const target='./one.cjs'; function load(target){return require(target||'./two.cjs');}",
             "require(target||'./two.cjs'); const target='./one.cjs';",
