@@ -342,6 +342,7 @@ pub struct SourceGraphReport {
 /// The report is read-only, so a consumer cannot relabel an incomplete capture.
 pub struct CapturedModuleGraph {
     report: SourceGraphReport,
+    directory_operand: bool,
     sources: BTreeMap<ModuleId, Rc<Entry>>,
     // Retain every consulted byte and negative observation for durable replay.
     // Directory descriptors are released when capture finishes.
@@ -363,6 +364,17 @@ impl CapturedModuleGraph {
     pub fn report(&self) -> &SourceGraphReport {
         &self.report
     }
+    /// The file operand to bind in publisher and native session evidence.
+    /// Directory launches identify their selected physical file. An exact
+    /// file operand retains its original spelling, including an admitted link.
+    pub fn admitted_entrypoint(&self) -> &str {
+        if self.directory_operand {
+            &self.report.resolved_entrypoint.path
+        } else {
+            &self.report.entrypoint
+        }
+    }
+
     pub fn source_bytes(&self, module: &ModuleId) -> Option<&[u8]> {
         match self.sources.get(module)?.as_ref() {
             Entry::File { bytes, .. } => Some(bytes),
@@ -517,7 +529,7 @@ pub fn capture(
     entrypoint: &str,
     mut options: GraphOptions,
 ) -> Result<CapturedModuleGraph> {
-    validate_path(entrypoint)?;
+    validate_entrypoint(entrypoint)?;
     options.canonicalize_conditions()?;
     let resolver = Resolver::new(
         project,
@@ -530,15 +542,77 @@ pub fn capture(
     build(resolver, entrypoint, options)
 }
 
+/// Only the entry operand may use the literal root marker. Every source,
+/// dependency and capsule observation still uses the canonical path grammar.
+fn validate_entrypoint(entrypoint: &str) -> Result<()> {
+    if entrypoint == "." { Ok(()) } else { validate_path(entrypoint) }
+}
+
+fn select_entrypoint(resolver: &mut Resolver, operand: &str) -> Result<(String, Rc<Entry>, bool)> {
+    let logical = if operand == "." { "" } else { operand };
+    let (directory, entry) = resolver.locate(logical)?;
+    if entry.is_file() {
+        // Preserve the probe sequence and hashes of existing file capsules.
+        return Ok((directory, entry, false));
+    }
+    let missing = || ResolutionMode::Import.missing(operand);
+    if !entry.is_dir() {
+        return Err(missing());
+    }
+    // A named directory's .js sibling precedes package.json, matching the
+    // normal run target resolver. Literal "." always means the project root.
+    if !logical.is_empty() {
+        let (path, sibling) = resolver.locate(&format!("{logical}.js"))?;
+        if sibling.is_file() {
+            return Ok((path, sibling, true));
+        }
+    }
+    // The package's own manifest cannot redirect metadata through a link.
+    // The directory is already physical; inspect its final component without
+    // following it even when links in the rest of the graph are permitted.
+    let manifest_path = super::join(&directory, "package.json");
+    if matches!(
+        resolver.raw_probe_with_bytes(&manifest_path, false)?.as_ref(),
+        Entry::Symlink { .. }
+    ) {
+        return Err(error("ERR_INVALID_PACKAGE_CONFIG", "directory entry manifest is a symlink"));
+    }
+    if let Some(manifest) = resolver.manifest(&directory)?
+        && let Some(main) = manifest.main.as_deref().filter(|main| !main.is_empty())
+    {
+        // Ordinary package imports may traverse to another project-contained
+        // directory. A launch target is confined to the selected package.
+        // main="." can give a sibling of the package precedence over index;
+        // that sibling may be outside the project and cannot be attested.
+        if main.split('/').any(|part| part == "..")
+            || super::normalize(&directory, main)? == directory
+        {
+            return Err(error(
+                "ERR_INVALID_PACKAGE_TARGET",
+                "directory entry main must select a path inside the package",
+            ));
+        }
+    }
+    // Choose candidates by file type. A contained project link can still
+    // leave this package: check its physical destination before reading bytes.
+    let previous_lookup = std::mem::replace(&mut resolver.url_lookup, true);
+    let selected = resolver.directory(&directory, ResolutionMode::Require);
+    resolver.url_lookup = previous_lookup;
+    let selected = selected?.ok_or_else(missing)?;
+    let (physical, _) = resolver.locate_with_bytes(&selected, false)?;
+    if !directory.is_empty() && !Path::new(&physical).starts_with(&directory) {
+        return Err(error("ERR_MODULE_OUTSIDE_PROJECT", "directory entry leaves the selected package"));
+    }
+    let (_, source) = resolver.locate(&selected)?;
+    Ok((physical, source, true))
+}
+
 fn build(
     mut resolver: Resolver,
     entrypoint: &str,
     options: GraphOptions,
 ) -> Result<CapturedModuleGraph> {
-    let (path, entry) = resolver.locate(entrypoint)?;
-    if !entry.is_file() {
-        return Err(ResolutionMode::Import.missing(entrypoint));
-    }
+    let (path, entry, directory_operand) = select_entrypoint(&mut resolver, entrypoint)?;
     let first = ModuleId {
         path,
         url_suffix: String::new(),
@@ -902,6 +976,7 @@ fn build(
         .collect();
     Ok(CapturedModuleGraph {
         report,
+        directory_operand,
         sources,
         inputs,
     })
@@ -5627,6 +5702,109 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
+    #[test]
+    fn directory_entry_launch_corpus_matches_selected_sources_and_replays() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/compatibility/projects/directory-entry.corpus.json"
+        )).unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let winner = match case["id"].as_str().unwrap() {
+                "directory-root-commonjs-main" => "src/start.cjs",
+                "directory-esm-package-scope" => "packages/app/src/start.js",
+                "directory-package-main-index" => "app/lib/index.js",
+                "directory-implicit-index" => "app/index.js",
+                "directory-dotted-main" => "app/dist/worker.v2.js",
+                id => panic!("missing directory entry expectation for {id}"),
+            };
+            let root = tempfile::tempdir().unwrap();
+            for (path, source) in case["files"].as_object().unwrap() {
+                put(root.path(), path, source.as_str().unwrap());
+            }
+            let operand = case["entry"].as_str().unwrap();
+            let graph = capture(root.path(), operand, GraphOptions::default()).unwrap();
+            assert_eq!(graph.report().entrypoint, operand);
+            assert_eq!(graph.admitted_entrypoint(), winner);
+            assert_eq!(graph.report().resolved_entrypoint.path, winner);
+            assert!(graph.report().fully_resolved, "{}", case["id"]);
+            let capsule = capsule::encode(&graph).unwrap();
+            drop(root);
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), graph.report());
+            assert_eq!(replay.admitted_entrypoint(), winner);
+        }
+    }
+
+    #[test]
+    fn directory_entry_pins_main_and_negative_sibling_probes() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "app/package.json", r#"{"main":"./dist/entry"}"#);
+        put(root.path(), "app/dist/entry/index.js", "module.exports=42;");
+        put(root.path(), "app/index.js", "module.exports=0;");
+        let capture_app = || capture(root.path(), "app", GraphOptions::default()).unwrap();
+        let original = capture_app();
+        let capsule = capsule::encode(&original).unwrap();
+        assert_eq!(original.admitted_entrypoint(), "app/dist/entry/index.js");
+        assert!(original.report().probes.iter().any(|probe| probe.path == "app.js"
+            && probe.kind == super::super::ProbeKind::Missing));
+        assert!(original.report().probes.iter().any(|probe| probe.path == "app/dist/entry.js"
+            && probe.kind == super::super::ProbeKind::Missing));
+
+        put(root.path(), "app/dist/entry.js", "module.exports=1;");
+        let earlier_main = capture_app();
+        assert_eq!(earlier_main.admitted_entrypoint(), "app/dist/entry.js");
+        put(root.path(), "app/package.json", r#"{"main":"./index.js"}"#);
+        let changed_main = capture_app();
+        assert_eq!(changed_main.admitted_entrypoint(), "app/index.js");
+        put(root.path(), "app.js", "module.exports=2;");
+        let sibling = capture_app();
+        assert_eq!(sibling.admitted_entrypoint(), "app.js");
+        assert!(!sibling.report().probes.iter().any(|probe| probe.path == "app/package.json"));
+        for changed in [earlier_main, changed_main, sibling] {
+            assert_ne!(original.report().input_hash, changed.report().input_hash);
+        }
+        let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        assert_eq!(replay.report(), original.report());
+        assert_eq!(replay.admitted_entrypoint(), "app/dist/entry/index.js");
+    }
+
+    #[test]
+    fn directory_entry_rejects_unsafe_operands_main_and_manifest_links() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "outside.cjs", "module.exports=1;");
+        put(root.path(), "app/index.js", "module.exports=2;");
+        for operand in ["", "./", "app/", "./app", "../app", "app/../app", ".git", "app/.franken-node"] {
+            assert_eq!(
+                capture(root.path(), operand, GraphOptions::default()).err().unwrap().code,
+                "ERR_INVALID_MODULE_SPECIFIER",
+                "{operand:?}",
+            );
+        }
+        for main in ["../outside.cjs", ".", "./", "dist/../index.js", "/outside.cjs"] {
+            put(root.path(), "app/package.json", &serde_json::json!({"main":main}).to_string());
+            assert!(capture(root.path(), "app", GraphOptions::default()).is_err(), "{main}");
+        }
+        put(root.path(), "app/package.json", r#"{"main":"./entry.cjs"}"#);
+        symlink("../outside.cjs", root.path().join("app/entry.cjs")).unwrap();
+        let contained = || GraphOptions { symlink_policy: SymlinkPolicy::Contained, ..Default::default() };
+        // The target is too large for source capture. Its type alone lets
+        // selection reject the package escape before reading any payload.
+        let outside = std::fs::OpenOptions::new().write(true).open(root.path().join("outside.cjs")).unwrap();
+        outside.set_len(super::super::MAX_FILE as u64 + 1).unwrap();
+        assert_eq!(capture(root.path(), "app", contained()).err().unwrap().code, "ERR_MODULE_OUTSIDE_PROJECT");
+        drop(outside);
+        put(root.path(), "outside.cjs", "module.exports=1;");
+        std::fs::rename(root.path().join("app/package.json"), root.path().join("manifest.json")).unwrap();
+        symlink("../manifest.json", root.path().join("app/package.json")).unwrap();
+        assert_eq!(capture(root.path(), "app", contained()).err().unwrap().code, "ERR_INVALID_PACKAGE_CONFIG");
+
+        // Existing file aliases retain their signed logical entrypoint.
+        symlink("outside.cjs", root.path().join("file.cjs")).unwrap();
+        let file = capture(root.path(), "file.cjs", contained()).unwrap();
+        assert_eq!(file.admitted_entrypoint(), "file.cjs");
+        assert_eq!(file.report().resolved_entrypoint.path, "outside.cjs");
+    }
+
     fn graph(root: &Path) -> CapturedModuleGraph {
         capture(root, "app.mjs", GraphOptions::default()).unwrap()
     }

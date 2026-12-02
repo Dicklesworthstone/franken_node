@@ -2100,8 +2100,8 @@ pub struct VerifySourceGraphArgs {
     #[arg(default_value = "", value_parser = parse_handler_required_pathbuf)]
     pub project_path: PathBuf,
 
-    /// Project-relative entrypoint, such as app.cjs or src/main.mjs.
-    /// Absolute paths and parent traversal are rejected by the capture engine.
+    /// Project-relative entry file or package directory. Use `.` to select
+    /// the package entrypoint at the project root.
     #[arg(default_value = "")]
     pub entrypoint: String,
 

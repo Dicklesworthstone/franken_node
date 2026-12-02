@@ -23,6 +23,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{MAX_PAYLOAD_BYTES, Result, array, ct_str_eq, exact, invalid, text};
 use crate::native_session::absolute_path_parts;
 
+#[path = "incident_module_capsule_entry.rs"]
+mod capsule_entry;
+
 const FIELD: &str = ".payload.module_sources";
 const MAGIC: &[u8; 8] = b"FNSGCAP1";
 const PREFIX_BYTES: usize = 12;
@@ -1125,100 +1128,13 @@ struct VerifiedFrame<'a> {
 }
 
 impl VerifiedFrame<'_> {
-    /// Resolve only recorded physical observations, never the auditor's host.
-    /// Expand a link before interpreting '..' in its target or remaining path.
     fn entry_file(&self) -> Result<(&str, &[u8])> {
-        self.file_at(&self.header.entrypoint)
+        let selected = self.selected_entry()?;
+        Ok((selected.physical, selected.source))
     }
 
     fn file_at(&self, path: &str) -> Result<(&str, &[u8])> {
-        if !valid_path(path) {
-            return Err(invalid(FIELD, "source capsule file path is not canonical"));
-        }
-        let mut entries = BTreeMap::new();
-        let mut offset = 0_usize;
-        for input in &self.header.inputs {
-            let source = match &input.content {
-                Content::File { bytes, .. } => {
-                    let end = offset.checked_add(*bytes).ok_or_else(|| {
-                        invalid(FIELD, "source capsule entry byte length overflow")
-                    })?;
-                    let source = self.payload.get(offset..end).ok_or_else(|| {
-                        invalid(FIELD, "source capsule entry bytes are incomplete")
-                    })?;
-                    offset = end;
-                    Some(source)
-                }
-                _ => None,
-            };
-            entries.insert(input.path.as_str(), (&input.content, source));
-        }
-
-        let mut pending: VecDeque<_> = path.split('/').collect();
-        let mut resolved = Vec::new();
-        let mut links = 0_usize;
-        while let Some(component) = pending.pop_front() {
-            match component {
-                "" | "." => continue,
-                ".." => {
-                    if resolved.pop().is_none() {
-                        return Err(invalid(FIELD, "source capsule entry escapes its root"));
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            let mut path = resolved.join("/");
-            if !path.is_empty() {
-                path.push('/');
-            }
-            path.push_str(component);
-            let (recorded_path, (content, source)) = entries
-                .get_key_value(path.as_str())
-                .ok_or_else(|| invalid(FIELD, "source capsule entry observation is missing"))?;
-            match content {
-                Content::Symlink { target, .. } => {
-                    links += 1;
-                    if links > MAX_LINK_HOPS {
-                        return Err(invalid(
-                            FIELD,
-                            "source capsule entry exceeds its link bound",
-                        ));
-                    }
-                    let components = target.split('/');
-                    if resolved.len() + components.clone().count() + pending.len() > MAX_PATH_DEPTH
-                        || path.len()
-                            + target.len()
-                            + pending.iter().map(|part| part.len() + 1).sum::<usize>()
-                            > MAX_PATH_BYTES
-                    {
-                        return Err(invalid(
-                            FIELD,
-                            "source capsule entry exceeds its path bound",
-                        ));
-                    }
-                    let mut target: VecDeque<_> = components.collect();
-                    target.append(&mut pending);
-                    pending = target;
-                }
-                Content::Directory => resolved.push(component),
-                Content::File { .. } if pending.is_empty() => {
-                    return source
-                        .map(|source| (*recorded_path, source))
-                        .ok_or_else(|| invalid(FIELD, "source capsule entry bytes are missing"));
-                }
-                _ => {
-                    return Err(invalid(
-                        FIELD,
-                        "source capsule entry is not a captured file",
-                    ));
-                }
-            }
-        }
-        Err(invalid(
-            FIELD,
-            "source capsule entry is not a captured file",
-        ))
+        self.recorded_file(path)
     }
 }
 
@@ -1262,16 +1178,10 @@ fn verify_frame<'a>(
             "source capsule graph hash disagrees with captured graph identity",
         ));
     }
-    if !valid_path(&header.entrypoint) {
+    if header.entrypoint != "." && !valid_path(&header.entrypoint) {
         return Err(invalid(
             FIELD,
             "source capsule entrypoint is not canonical and project-relative",
-        ));
-    }
-    if entrypoint.is_some_and(|expected| header.entrypoint != expected) {
-        return Err(invalid(
-            FIELD,
-            "source capsule entrypoint disagrees with the signed admission",
         ));
     }
     let options = &header.options;
@@ -1415,11 +1325,13 @@ fn verify_frame<'a>(
         condition_count: options.conditions.as_ref().map(Vec::len),
         additional_condition_count: options.additional_conditions.len(),
     };
-    Ok(VerifiedFrame {
-        header,
-        payload,
-        summary,
-    })
+    let frame = VerifiedFrame { header, payload, summary };
+    if let Some(expected) = entrypoint
+        && !frame.matches_admitted_entry(expected)?
+    {
+        return Err(invalid(FIELD, "source capsule entrypoint disagrees with the signed admission"));
+    }
+    Ok(frame)
 }
 
 pub(super) fn decode_sources(value: &Value) -> Result<(Vec<u8>, &str)> {
@@ -1504,9 +1416,14 @@ pub(super) fn verify_capture_binding(
         .ok_or_else(|| invalid(FIELD, "frozen capture requires an absolute module origin"))?;
     let source_file = absolute_path_parts(text(&package["source_file"], FIELD)?)
         .ok_or_else(|| invalid(FIELD, "frozen capture requires an absolute entry identity"))?;
+    let entry = frame.selected_entry()?;
+    // Directory inputs sign the regular file selected by their retained
+    // control observations. Exact file captures keep their original spelling,
+    // including file aliases in historical signed admissions.
+    let signed_entry = if entry.directory_operand { entry.physical } else { &frame.header.entrypoint };
     if !source_file.starts_with(&root)
         || source_file.len() <= root.len()
-        || source_file[root.len()..].join("/") != frame.header.entrypoint
+        || source_file[root.len()..].join("/") != signed_entry
     {
         return Err(invalid(
             FIELD,
@@ -1548,8 +1465,8 @@ pub(super) fn verify_capture_binding(
         ));
     }
 
-    let (physical_path, source) = frame.entry_file()?;
-    let source = std::str::from_utf8(source)
+    let physical_path = entry.physical;
+    let source = std::str::from_utf8(entry.source)
         .map_err(|_| invalid(FIELD, "source capsule entry is not valid UTF-8"))?;
     let package_source = text(&package["source"], FIELD)?;
     let declaration = [".d.ts", ".d.mts", ".d.cts"]
@@ -2472,6 +2389,75 @@ pub(super) mod tests {
         let altered = sources_from_parts(&header, &payload);
         verify(&altered).unwrap();
         assert!(verify_capture_binding(&altered, &package, &json!({})).is_err());
+    }
+
+    #[test]
+    fn directory_capsules_bind_the_signed_file_and_require_precedence_observations() {
+        let program = "module.exports = 42;";
+        let root = entry_sources(".", &[("index.js", program)], &[], &[]);
+        let (mut header, data) = decode(&root);
+        header.inputs.push(Input { path: "package.json".into(), content: Content::Missing });
+        header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        let sources = sources_from_parts(&header, &data);
+        let package = json!({"module_root":"/captured", "source_file":"/captured/index.js", "source":program});
+        verify_capture_binding(&sources, &package, &json!({})).unwrap();
+        let (bytes, hash) = decode_sources(&sources).unwrap();
+        inspect_admitted(&bytes, hash, "index.js").unwrap();
+        assert!(inspect_admitted(&bytes, hash, ".").is_err());
+        assert!(verify_capture_binding(&root, &package, &json!({})).is_err());
+
+        let files = [
+            ("pkg/package.json", r#"{"main":"./lib/entry"}"#),
+            ("pkg/lib/entry.js", program),
+            ("pkg/index.js", program),
+        ];
+        let input = entry_sources("pkg", &files, &["pkg", "pkg/lib"], &[]);
+        let (mut header, data) = decode(&input);
+        for path in ["pkg.js", "pkg/lib/entry"] {
+            header.inputs.push(Input { path: path.into(), content: Content::Missing });
+        }
+        header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        let sources = sources_from_parts(&header, &data);
+        let package = json!({"module_root":"/captured", "source_file":"/captured/pkg/lib/entry.js", "source":program});
+        verify_capture_binding(&sources, &package, &json!({})).unwrap();
+        let mut wrong = package.clone();
+        wrong["source_file"] = json!("/captured/pkg/index.js");
+        assert!(verify_capture_binding(&sources, &wrong, &json!({})).is_err());
+        for missing in ["pkg.js", "pkg/lib/entry"] {
+            let mut incomplete = header.clone();
+            incomplete.inputs.retain(|item| item.path != missing);
+            assert!(verify_capture_binding(&sources_from_parts(&incomplete, &data), &package, &json!({})).is_err());
+        }
+        let sibling = entry_sources("pkg", &[("pkg.js", program)], &["pkg"], &[]);
+        let package = json!({"module_root":"/captured", "source_file":"/captured/pkg.js", "source":program});
+        verify_capture_binding(&sibling, &package, &json!({})).unwrap();
+    }
+
+    #[test]
+    fn directory_entry_never_grants_a_package_escape_or_metadata_only_authority() {
+        let program = "module.exports = 42;";
+        let package = json!({"module_root":"/captured", "source_file":"/captured/other.js", "source":program});
+        let input = entry_sources("pkg", &[("other.js", program), ("pkg/package.json", r#"{"main":"entry.js"}"#)],
+            &["pkg"], &[("pkg/entry.js", "../other.js")]);
+        let (mut header, data) = decode(&input);
+        header.inputs.push(Input { path: "pkg.js".into(), content: Content::Missing });
+        header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        assert!(verify_capture_binding(&sources_from_parts(&header, &data), &package, &json!({})).is_err());
+        for main in ["../other.js", ".", "dir/../../escape", ".franken-node/state"] {
+            let manifest = serde_json::json!({"main":main}).to_string();
+            let root = entry_sources(".", &[("package.json", &manifest), ("index.js", program)], &[], &[]);
+            let (bytes, hash) = decode_sources(&root).unwrap();
+            assert!(inspect_admitted(&bytes, hash, "index.js").is_err());
+        }
+        let root = entry_sources(".", &[("index.json", "{}")], &[], &[]);
+        let (mut header, data) = decode(&root);
+        for (path, content) in [("index.js", Content::FileMetadata), ("package.json", Content::Missing)] {
+            header.inputs.push(Input { path: path.into(), content });
+        }
+        header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        let sources = sources_from_parts(&header, &data);
+        let (bytes, hash) = decode_sources(&sources).unwrap();
+        assert!(inspect_admitted(&bytes, hash, "index.json").is_err());
     }
 
     #[test]

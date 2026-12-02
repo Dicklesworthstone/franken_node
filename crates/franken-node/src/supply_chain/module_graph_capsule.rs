@@ -8,7 +8,7 @@
 use super::super::{MAX_CAPTURE, MAX_FILE, MAX_PROBES, validate_link_target};
 #[cfg(any(feature = "engine", test))]
 use super::super::{Mapping, Probe};
-use super::{CapturedModuleGraph, Entry, GraphOptions, Resolver, Result, build, error, parent, validate_path};
+use super::{CapturedModuleGraph, Entry, GraphOptions, Resolver, Result, build, error, parent, validate_entrypoint, validate_path};
 #[cfg(any(feature = "engine", test))]
 use super::{
     CommonJsSearch, EdgeState, ImportAttributes, LoadKind, ModuleId, ResolutionError,
@@ -212,7 +212,7 @@ fn recorded_resolver(header: &Header, payload: &[u8]) -> Result<Resolver> {
     if header.inputs.is_empty() || header.inputs.len() > MAX_PROBES || payload.len() > MAX_CAPTURE {
         return Err(limit());
     }
-    validate_path(&header.entrypoint)?;
+    validate_entrypoint(&header.entrypoint)?;
     let mut canonical_options = header.options.clone();
     canonical_options.canonicalize_conditions()?;
     if canonical_options != header.options {
@@ -535,7 +535,7 @@ impl AdmittedSourceGraphWire {
         if expected_graph_hash.is_some_and(|pin| pin != self.input_hash) {
             return None;
         }
-        validate_path(entrypoint).ok()?;
+        validate_entrypoint(entrypoint).ok()?;
         let mut canonical_options = expected_options.clone();
         canonical_options.canonicalize_conditions().ok()?;
         if self.entrypoint != entrypoint || self.options != canonical_options {
@@ -563,6 +563,10 @@ impl AdmittedSourceGraphWire {
             return None;
         }
         let mut recorded = recorded_resolver(&header, payload).ok()?;
+        let (selected, _, directory_operand) = super::select_entrypoint(&mut recorded, entrypoint).ok()?;
+        if selected != self.resolved_entrypoint.path || !self.resolved_entrypoint.url_suffix.is_empty() {
+            return None;
+        }
         recorded.sealed = false;
         if recorded.probes() != self.probes {
             return None;
@@ -700,6 +704,7 @@ impl AdmittedSourceGraphWire {
 
         Some(CapturedModuleGraph {
             report,
+            directory_operand,
             sources,
             inputs: recorded.entries,
         })
@@ -736,6 +741,31 @@ mod tests {
             .expect("must reject capsule")
             .code
             .into()
+    }
+
+    #[test]
+    fn directory_entry_wire_and_capsule_require_the_sealed_selection_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "nested/package.json", r#"{"main":"./lib"}"#);
+        put(root.path(), "nested/lib/index.js", "module.exports=42;");
+        let options = GraphOptions::default();
+        let graph = capture(root.path(), "nested", options.clone()).unwrap();
+        let encoded = encode(&graph).unwrap();
+        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(&graph, &encoded).unwrap();
+        let pin = &graph.report().input_hash;
+        let restored = wire.verify_live_and_reconstruct(root.path(), "nested", &options, Some(pin)).unwrap();
+        assert_eq!(restored.admitted_entrypoint(), "nested/lib/index.js");
+        assert_eq!(restored.report(), graph.report());
+
+        for path in ["nested.js", "nested/lib.js"] {
+            let missing = modify(&encoded, |header| {
+                header.inputs.retain(|input| input.path != path);
+            });
+            assert_eq!(failure(&missing), "ERR_MODULE_CAPSULE_INPUT_MISSING", "{path}");
+        }
+        put(root.path(), "nested.js", "module.exports=7;");
+        assert!(wire.verify_live_and_reconstruct(root.path(), "nested", &options, Some(pin)).is_none());
+        assert_eq!(replay(encoded.bytes(), encoded.digest()).unwrap().admitted_entrypoint(), "nested/lib/index.js");
     }
 
     #[test]
