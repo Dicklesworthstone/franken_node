@@ -791,6 +791,7 @@ struct PackageScriptCommandMatch {
 enum SourceModuleFormat {
     CommonJs,
     Esm,
+    TypelessJs,
 }
 
 fn ensure_migration_project_path(project_path: &Path, operation: &str) -> anyhow::Result<()> {
@@ -1260,39 +1261,12 @@ fn run_rewrite_with_inventory(
             }
         };
 
-        let module_format = classify_source_module_format(project_path, &path);
-        let (rewritten_content, rewrite_count, manual_findings, rewrite_action, rewrite_detail) =
-            match module_format {
-                // Typed sources select their own grammar. Untyped CommonJS
-                // keeps require calls, exports and load sites; only builtin
-                // specifier literal bytes change.
-                SourceModuleFormat::CommonJs if !is_typescript_source_file(&path) => {
-                    let rewrite = rewrite_commonjs_requires(&raw);
-                    (
-                        rewrite.rewritten_content,
-                        rewrite.rewrite_count,
-                        rewrite.manual_findings,
-                        MigrationRewriteAction::RewriteCommonJsRequire,
-                        format!(
-                            "normalized {} CommonJS builtin specifier(s) without changing module format or load order",
-                            rewrite.rewrite_count
-                        ),
-                    )
-                }
-                _ => {
-                    let rewrite = rewrite_esm_imports(&raw, &path);
-                    (
-                        rewrite.rewritten_content,
-                        rewrite.rewrite_count,
-                        rewrite.manual_findings,
-                        MigrationRewriteAction::RewriteEsmImport,
-                        format!(
-                            "rewrote {} ESM import/export specifier(s) for runtime compatibility",
-                            rewrite.rewrite_count
-                        ),
-                    )
-                }
-            };
+        let (rewrite_action, rewrite) = plan_source_rewrite(project_path, &path, &raw);
+        let module_specifiers::Rewrite {
+            rewritten_content,
+            rewrite_count,
+            manual_findings,
+        } = rewrite;
         for detail in manual_findings {
             manual_review_items = manual_review_items.saturating_add(1);
             push_bounded(
@@ -1319,6 +1293,11 @@ fn run_rewrite_with_inventory(
                 rewrites_applied = rewrites_applied.saturating_add(1);
             }
 
+            let rewrite_detail = if rewrite_action == MigrationRewriteAction::RewriteCommonJsRequire {
+                format!("normalized {rewrite_count} CommonJS builtin specifier(s) without changing module format or load order")
+            } else {
+                format!("rewrote {rewrite_count} ESM import/export specifier(s) for runtime compatibility")
+            };
             push_bounded(
                 &mut entries,
                 MigrationRewriteEntry {
@@ -4089,66 +4068,54 @@ fn is_typescript_source_file(path: &Path) -> bool {
         })
 }
 
-fn classify_source_module_format(project_path: &Path, source_path: &Path) -> SourceModuleFormat {
-    match source_path
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("mjs" | "mts") => SourceModuleFormat::Esm,
-        Some("cjs" | "cts") => SourceModuleFormat::CommonJs,
+fn classify_source_module_format(
+    project_path: &Path,
+    source_path: &Path,
+) -> anyhow::Result<SourceModuleFormat> {
+    let extension = source_path.extension().and_then(std::ffi::OsStr::to_str);
+    match extension.map(str::to_ascii_lowercase).as_deref() {
+        Some("mjs" | "mts") => Ok(SourceModuleFormat::Esm),
+        Some("cjs" | "cts") => Ok(SourceModuleFormat::CommonJs),
         Some("js" | "jsx" | "ts" | "tsx") => {
-            if nearest_package_declares_module_type(project_path, source_path) {
-                SourceModuleFormat::Esm
-            } else {
-                SourceModuleFormat::CommonJs
-            }
+            nearest_package_format(project_path, source_path, extension == Some("js"))
         }
-        _ => SourceModuleFormat::CommonJs,
+        _ => Ok(SourceModuleFormat::CommonJs),
     }
 }
 
-fn nearest_package_declares_module_type(project_path: &Path, source_path: &Path) -> bool {
-    let project_root = std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.into());
-    let source_path = std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.into());
-    let mut current = source_path.parent();
-
-    while let Some(directory) = current {
-        if let Some(is_module) = package_manifest_declares_module_type(&project_root, directory) {
-            return is_module;
-        }
-        if directory == project_root || !directory.starts_with(&project_root) {
+fn nearest_package_format(
+    project_path: &Path,
+    source_path: &Path,
+    detect_typeless_js: bool,
+) -> anyhow::Result<SourceModuleFormat> {
+    let project_root = std::fs::canonicalize(project_path)?;
+    let source = std::fs::canonicalize(source_path)?;
+    anyhow::ensure!(source.starts_with(&project_root), "module source outside project root");
+    for directory in source.ancestors().skip(1) {
+        if !directory.starts_with(&project_root) {
             break;
         }
-        current = directory.parent();
+        let manifest = directory.join("package.json");
+        match std::fs::symlink_metadata(&manifest) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => anyhow::bail!("cannot inspect module type in {}: {err}", manifest.display()),
+            Ok(_) => {}
+        }
+        let manifest =
+            canonicalize_project_package_manifest_path(&project_root, &manifest, "module type")?;
+        let raw = read_file_bounded(&manifest)?;
+        let package: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|err| anyhow::anyhow!("invalid package manifest {}: {err}", manifest.display()))?;
+        return match package.get("type") {
+            Some(value) if value.as_str() == Some("module") => Ok(SourceModuleFormat::Esm),
+            Some(value) if value.as_str() == Some("commonjs") => Ok(SourceModuleFormat::CommonJs),
+            None if detect_typeless_js => Ok(SourceModuleFormat::TypelessJs),
+            None => Ok(SourceModuleFormat::CommonJs),
+            Some(_) => anyhow::bail!("unrecognized package type in {}", manifest.display()),
+        };
     }
-
-    false
-}
-
-fn package_manifest_declares_module_type(project_root: &Path, directory: &Path) -> Option<bool> {
-    let manifest_path = directory.join("package.json");
-    if !manifest_path.is_file() {
-        return None;
-    }
-    let Ok(manifest_path) =
-        canonicalize_project_package_manifest_path(project_root, &manifest_path, "module type")
-    else {
-        return Some(false);
-    };
-    let Ok(raw) = read_file_bounded(&manifest_path) else {
-        return Some(false);
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Some(false);
-    };
-    Some(
-        parsed
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|module_type| module_type.trim() == "module"),
-    )
+    // A controlling package outside the project is not available as evidence.
+    Ok(SourceModuleFormat::CommonJs)
 }
 
 /// SECURITY: Creates backup directory structure safely, preventing TOCTOU race conditions
@@ -4429,36 +4396,52 @@ fn write_migration_file_atomically(
     Ok(())
 }
 
-struct CommonJsRewrite {
-    rewritten_content: String,
-    rewrite_count: usize,
-    manual_findings: Vec<String>,
+fn plan_source_rewrite(
+    project_path: &Path,
+    path: &Path,
+    source: &str,
+) -> (MigrationRewriteAction, module_specifiers::Rewrite) {
+    use MigrationRewriteAction::{ManualModuleReview, RewriteCommonJsRequire, RewriteEsmImport};
+    if is_typescript_source_file(path) {
+        return (RewriteEsmImport, rewrite_esm_imports(source, path));
+    }
+    match classify_source_module_format(project_path, path) {
+        Ok(SourceModuleFormat::Esm) => (RewriteEsmImport, rewrite_esm_imports(source, path)),
+        Ok(SourceModuleFormat::CommonJs) => (RewriteCommonJsRequire, rewrite_commonjs_requires(source)),
+        Ok(SourceModuleFormat::TypelessJs) => {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            match module_specifiers::rewrite_typeless_js(source, deadline) {
+                Ok((true, rewrite)) => (RewriteEsmImport, rewrite),
+                Ok((false, rewrite)) => (RewriteCommonJsRequire, rewrite),
+                Err(reason) => (ManualModuleReview, manual_source_rewrite(source, reason)),
+            }
+        }
+        Err(err) => (ManualModuleReview, manual_source_rewrite(source, err.to_string())),
+    }
 }
 
-struct EsmImportRewrite {
-    rewritten_content: String,
-    rewrite_count: usize,
-    manual_findings: Vec<String>,
+fn manual_source_rewrite(source: &str, reason: String) -> module_specifiers::Rewrite {
+    module_specifiers::Rewrite {
+        rewritten_content: source.to_owned(),
+        rewrite_count: 0,
+        manual_findings: vec![reason],
+    }
 }
 
-fn rewrite_commonjs_requires(source: &str) -> CommonJsRewrite {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+fn rewrite_commonjs_requires(source: &str) -> module_specifiers::Rewrite {
+    let deadline = Instant::now() + Duration::from_secs(2);
     match module_specifiers::rewrite_commonjs(source, deadline) {
-        Ok((rewritten_content, rewrite_count)) => CommonJsRewrite {
+        Ok((rewritten_content, rewrite_count)) => module_specifiers::Rewrite {
             rewritten_content,
             rewrite_count,
             manual_findings: Vec::new(),
         },
-        Err(reason) => CommonJsRewrite {
-            rewritten_content: source.to_owned(),
-            rewrite_count: 0,
-            manual_findings: vec![reason],
-        },
+        Err(reason) => manual_source_rewrite(source, reason),
     }
 }
 
-fn rewrite_esm_imports(source: &str, path: &Path) -> EsmImportRewrite {
-    let rewrite = if is_typescript_source_file(path) {
+fn rewrite_esm_imports(source: &str, path: &Path) -> module_specifiers::Rewrite {
+    if is_typescript_source_file(path) {
         let tsx = path
             .extension()
             .and_then(std::ffi::OsStr::to_str)
@@ -4466,11 +4449,6 @@ fn rewrite_esm_imports(source: &str, path: &Path) -> EsmImportRewrite {
         module_specifiers::rewrite_typescript(source, tsx)
     } else {
         module_specifiers::rewrite_esm(source)
-    };
-    EsmImportRewrite {
-        rewritten_content: rewrite.rewritten_content,
-        rewrite_count: rewrite.rewrite_count,
-        manual_findings: rewrite.manual_findings,
     }
 }
 
@@ -6891,10 +6869,72 @@ mod tests {
         )
         .expect("symlink package manifest");
 
-        assert_eq!(
-            classify_source_module_format(&project, &source_path),
-            SourceModuleFormat::CommonJs
+        assert!(classify_source_module_format(&project, &source_path).is_err());
+    }
+
+    #[test]
+    fn dry_run_respects_package_boundaries_for_syntax_detected_js() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        write_project_file(
+            project,
+            "package.json",
+            r#"{"type":"commonjs","engines":{"node":">=20 <23"}}"#,
         );
+        write_project_file(
+            project,
+            "pkg/package.json",
+            r#"{"engines":{"node":">=20 <23"}}"#,
+        );
+        write_project_file(project, "broken/package.json", "[]");
+        let module = "import { sep } from 'path'; export { sep };";
+        let commonjs = "module.exports = import('fs');";
+        for (path, source) in [
+            ("explicit.js", module),
+            ("pkg/static.js", module),
+            ("pkg/dynamic.js", commonjs),
+            ("pkg/explicit.cjs", module),
+            ("broken/ambiguous.js", commonjs),
+            ("broken/explicit.mjs", module),
+        ] {
+            write_project_file(project, path, source);
+        }
+        let report = run_rewrite(project, false).unwrap();
+        for (path, action, original, expected) in [
+            (
+                "pkg/static.js",
+                MigrationRewriteAction::RewriteEsmImport,
+                module,
+                module.replace("'path'", "'node:path'"),
+            ),
+            (
+                "pkg/dynamic.js",
+                MigrationRewriteAction::RewriteCommonJsRequire,
+                commonjs,
+                commonjs.replace("'fs'", "'node:fs'"),
+            ),
+            (
+                "broken/explicit.mjs",
+                MigrationRewriteAction::RewriteEsmImport,
+                module,
+                module.replace("'path'", "'node:path'"),
+            ),
+        ] {
+            assert!(report.entries.iter().any(|row| {
+                row.path.as_deref() == Some(path) && row.action == action
+            }));
+            let entry = report.rollback_entries.iter().find(|entry| entry.path == path).unwrap();
+            assert_eq!(entry.original_content, original);
+            assert_eq!(entry.rewritten_content, expected);
+            assert_eq!(std::fs::read_to_string(project.join(path)).unwrap(), original);
+        }
+        for path in ["explicit.js", "pkg/explicit.cjs", "broken/ambiguous.js"] {
+            assert!(report.entries.iter().any(|row| {
+                row.path.as_deref() == Some(path)
+                    && row.action == MigrationRewriteAction::ManualModuleReview
+            }));
+            assert!(report.rollback_entries.iter().all(|entry| entry.path != path));
+        }
     }
 
     #[test]

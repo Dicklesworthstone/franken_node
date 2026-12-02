@@ -116,6 +116,123 @@ pub(super) fn rewrite_commonjs(source: &str, deadline: Instant) -> Result<(Strin
         );
     }
     let tree = source_syntax::parse(source, Syntax::JavaScript, deadline)?;
+    rewrite_commonjs_tree(source, &tree, deadline)
+}
+
+/// Select the planner without reparsing a typeless package's .js source.
+/// Static declarations and import.meta require ESM. Dynamic import is also
+/// legal in CommonJS. Ambiguous await expressions and wrapper bindings need
+/// a real Node parse to decide, so preserve the entire file in those cases.
+pub(super) fn rewrite_typeless_js(
+    source: &str,
+    deadline: Instant,
+) -> Result<(bool, Rewrite), String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err("JavaScript source exceeds the migration planning limit".into());
+    }
+    let tree = source_syntax::parse(source, Syntax::JavaScript, deadline)?;
+    if typeless_source_requires_esm(source, &tree, deadline)? {
+        let edits = plan_tree(source, &tree, deadline)?;
+        return Ok((true, render_edits(source, &edits)));
+    }
+    let (rewritten_content, rewrite_count) = rewrite_commonjs_tree(source, &tree, deadline)?;
+    Ok((
+        false,
+        Rewrite {
+            rewritten_content,
+            rewrite_count,
+            manual_findings: Vec::new(),
+        },
+    ))
+}
+
+fn typeless_source_requires_esm(
+    source: &str,
+    tree: &tree_sitter::Tree,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let mut cursor = tree.walk();
+    let mut visited = 0;
+    let mut function_depth = 0;
+    let mut lexical_name = 0..0;
+    let mut ambiguous = false;
+    loop {
+        visited += 1;
+        if visited > MAX_NODES || Instant::now() >= deadline {
+            return Err("JavaScript module-format detection exceeded the planning budget".into());
+        }
+        let node = cursor.node();
+        if function_body(node) {
+            function_depth += 1;
+        }
+        let parent_kind = node.parent().map(|parent| parent.kind());
+        match node.kind() {
+            "import_statement" | "export_statement" if parent_kind == Some("program") => {
+                return Ok(true);
+            }
+            "meta_property" if text(source, node).starts_with("import") => return Ok(true),
+            "await_expression" if function_depth == 0 => ambiguous = true,
+            "await" if function_depth == 0 && parent_kind == Some("for_in_statement") => {
+                ambiguous = true;
+            }
+            // Redeclaring Node's wrapper parameters lexically is another
+            // format discriminator. Limit this check to top-level bindings.
+            "class_declaration" | "variable_declarator" => {
+                let at_top = parent_kind == Some("program")
+                    || (parent_kind == Some("lexical_declaration")
+                        && node.parent().and_then(|p| p.parent()).is_some_and(|p| p.kind() == "program"));
+                if at_top && let Some(name) = node.child_by_field_name("name") {
+                    lexical_name = name.byte_range();
+                }
+            }
+            "identifier" | "shorthand_property_identifier_pattern"
+                if lexical_name.contains(&node.start_byte())
+                    && matches!(text(source, node), "require" | "module" | "exports" | "__dirname" | "__filename") =>
+            {
+                ambiguous = true;
+            }
+            _ => {}
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if function_body(cursor.node()) {
+                function_depth -= 1;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return if ambiguous {
+                    Err("top-level await or a lexical CommonJS wrapper binding requires manual module-format review".into())
+                } else {
+                    Ok(false)
+                };
+            }
+        }
+    }
+}
+
+fn function_body(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "generator_function_declaration"
+                | "generator_function"
+                | "arrow_function"
+                | "method_definition"
+        ) && parent.child_by_field_name("body").is_some_and(|body| body.id() == node.id())
+    })
+}
+
+fn rewrite_commonjs_tree(
+    source: &str,
+    tree: &tree_sitter::Tree,
+    deadline: Instant,
+) -> Result<(String, usize), String> {
     let mut cursor = tree.walk();
     let mut visited = 0;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
@@ -776,29 +893,29 @@ fn pure_type_context(node: Node<'_>) -> bool {
 
 fn rewrite(source: &str, syntax: Syntax) -> Rewrite {
     match plan(source, syntax, Instant::now() + REWRITE_TIMEOUT) {
-        Ok(edits) => {
-            // Construct forward in one pass; repeated replace_range would be
-            // quadratic for files containing many imports. All edits were
-            // validated before output construction, so refusal is all-or-none.
-            let mut output = String::with_capacity(source.len());
-            let mut previous = 0;
-            for (range, replacement) in &edits {
-                output.push_str(&source[previous..range.start]);
-                output.push_str(replacement);
-                previous = range.end;
-            }
-            output.push_str(&source[previous..]);
-            Rewrite {
-                rewritten_content: output,
-                rewrite_count: edits.len(),
-                manual_findings: Vec::new(),
-            }
-        }
+        Ok(edits) => render_edits(source, &edits),
         Err(reason) => Rewrite {
             rewritten_content: source.to_owned(),
             rewrite_count: 0,
             manual_findings: vec![reason],
         },
+    }
+}
+
+fn render_edits(source: &str, edits: &[(Range<usize>, String)]) -> Rewrite {
+    // All edits were validated before constructing the result in one pass.
+    let mut rewritten_content = String::with_capacity(source.len());
+    let mut previous = 0;
+    for (range, replacement) in edits {
+        rewritten_content.push_str(&source[previous..range.start]);
+        rewritten_content.push_str(replacement);
+        previous = range.end;
+    }
+    rewritten_content.push_str(&source[previous..]);
+    Rewrite {
+        rewritten_content,
+        rewrite_count: edits.len(),
+        manual_findings: Vec::new(),
     }
 }
 
@@ -813,6 +930,14 @@ fn plan(
         );
     }
     let tree = source_syntax::parse(source, syntax, deadline)?;
+    plan_tree(source, &tree, deadline)
+}
+
+fn plan_tree(
+    source: &str,
+    tree: &tree_sitter::Tree,
+    deadline: Instant,
+) -> Result<Vec<(Range<usize>, String)>, String> {
     let mut cursor = tree.walk();
     let mut count = 0_usize;
     let mut edits = Vec::new();
@@ -973,6 +1098,29 @@ mod tests {
     use RelativeLoad::{Import, Require};
     use std::fs;
     use std::process::{Command, Output};
+
+    #[test]
+    fn typeless_js_distinguishes_module_syntax_from_commonjs_and_ambiguous_await() {
+        let rewrite = |s| rewrite_typeless_js(s, Instant::now() + REWRITE_TIMEOUT);
+        let source = "/* import 'fs' */ const s = \"export {}\"; module.exports = import('path');";
+        let (esm, result) = rewrite(source).unwrap();
+        assert!(!esm);
+        assert_eq!(result.rewritten_content, source.replace("'path'", "'node:path'"));
+        let (esm, result) = rewrite("export { sep } from 'path';").unwrap();
+        assert!(esm);
+        assert_eq!(result.rewritten_content, "export { sep } from 'node:path';");
+        assert!(rewrite("import 'path'; module.exports = 1;").is_err());
+        assert!(rewrite("import 'path'; import(target);").is_err());
+        assert!(rewrite("function url() { return import.meta.url } import('fs');").unwrap().0);
+        assert!(rewrite("{ await job(); } import('path');").is_err());
+        assert!(rewrite("for await (const item of items) {} import('path');").is_err());
+        assert!(rewrite("const { __dirname } = paths; import('path');").is_err());
+        let (esm, result) = rewrite("async function f() { await g() } require('fs');").unwrap();
+        assert!(!esm);
+        assert_eq!(result.rewrite_count, 1);
+        let (esm, _) = rewrite("const f = async () => await g(); require('fs');").unwrap();
+        assert!(!esm);
+    }
 
     #[test]
     fn typed_graph_extracts_multiline_loads_without_type_or_text_decoys() {
