@@ -66,6 +66,16 @@ name as a separate `--conditions` option before guest arguments and preserves
 the names in the saved corpus. The `package-conditions.corpus.json` project
 exercises nested conditions through ESM imports and CommonJS require.
 
+To compare an installed pnpm project, select the application sources, its
+installed package links, and their physical packages under
+`node_modules/.pnpm` in the capture contract. For small projects, selecting
+`node_modules` captures these together. The existing file and byte limits
+apply to the selection. Use `--frozen-module-symlinks` to exercise the native
+resolver's contained-link mode. The runner preserves relative link text on
+replay, including links to scoped transitive dependencies. The
+`pnpm-scoped-transitive-version-isolation` case checks that a dependency and
+its caller can resolve different versions of the same package.
+
 Every case requires the selected references and native candidate to match the
 exact stdout/stderr bytes, declared exit code, and file expectations. No
 whitespace, float, path, or timestamp normalization can hide a difference.

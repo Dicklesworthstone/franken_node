@@ -14,8 +14,8 @@ ids or an invalid manifest reject the collection before any runtime starts.
 Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
-For npm workspace and local package links, include both the root node_modules
-link and the physical package directory in the selected sources. Pass
+For npm workspaces and pnpm installs, select each package link and the
+physical package it names, including transitive virtual-store packages. Pass
 --frozen-module-symlinks to exercise native contained-link resolution for
 cases declaring package_links. All other cases use their usual native flags.
 Pass --node-current alongside --node to compare two Node release lines in
@@ -71,6 +71,12 @@ MAX_PROJECT_BYTES = 1024 * 1024
 MAX_FILES = 256
 MAX_CASES = 256
 ID = re.compile(r"[a-z][a-z0-9_-]{0,79}\Z")
+PACKAGE_PART = r"[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*"
+INSTALLED_PACKAGE = rf"node_modules/(?:@{PACKAGE_PART}/)?{PACKAGE_PART}"
+PACKAGE_LINK = re.compile(rf"(?:.*/)?{INSTALLED_PACKAGE}\Z")
+VIRTUAL_STORE_PACKAGE = re.compile(
+    rf"(?:.*/)?node_modules/\.pnpm/[^./][^/]*/{INSTALLED_PACKAGE}\Z"
+)
 
 
 def digest(data: bytes) -> str:
@@ -128,12 +134,12 @@ def content_bytes(value: Any, label: str) -> bytes:
 
 
 def package_link_text(name: str, target: str) -> str:
-    """Canonical npm link text, computed solely from project-relative names."""
+    """Compute canonical link text for a captured workspace or pnpm package."""
     relative_path(name)
     relative_path(target)
-    if (not re.fullmatch(r"node_modules/(?:@[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*/)?"
-                        r"[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*", name)
-            or "node_modules" in PurePosixPath(target).parts):
+    if (not PACKAGE_LINK.fullmatch(name) or
+            ("node_modules" in PurePosixPath(target).parts
+             and not VIRTUAL_STORE_PACKAGE.fullmatch(target))):
         raise ValueError(f"invalid local package link: {name!r} -> {target!r}")
     return posixpath.relpath(target, posixpath.dirname(name))
 
@@ -183,16 +189,19 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
         # Let each runtime resolve the original directory operand independently.
         if case["entry"] != ".":
             entry = relative_path(case["entry"])
-            # Validate the physical destination but pass the original operand
-            # to each runtime. The schema excludes nested or chained links.
-            for link, target in links.items():
-                if entry == link or entry.startswith(link + "/"):
-                    entry = target + entry[len(link):]
-                    break
+            # Targets own a real captured package.json and the leaf checks
+            # above forbid any link ancestor of a physical file. Resolve each
+            # input component once so linked workspaces may have local deps.
+            physical = PurePosixPath()
+            for part in PurePosixPath(entry).parts:
+                physical /= part
+                if str(physical) in links:
+                    physical = PurePosixPath(links[str(physical)])
+            entry = str(physical)
             if entry in paths:
                 if PurePosixPath(entry).suffix not in (".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"):
                     raise ValueError(f"{name}: file entry must name captured JavaScript or TypeScript")
-            elif not any(path.startswith(entry + "/") for path in paths):
+            elif not any(path.startswith(entry + "/") for path in leaves):
                 raise ValueError(f"{name}: entry must name a captured file or directory")
         conditions = case.get("conditions", [])
         if not isinstance(conditions, list) or len(conditions) > 62:

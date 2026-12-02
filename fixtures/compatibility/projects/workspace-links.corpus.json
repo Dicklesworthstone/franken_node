@@ -18,6 +18,27 @@
         "node_modules/@demo/worker": "packages/worker"
       },
       "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0}
+    },
+    {
+      "id": "pnpm-scoped-transitive-version-isolation",
+      "category": "package-resolution",
+      "description": "An ESM app loads a CommonJS service and a scoped dependency from a virtual store. The service resolves a different installed version of that dependency from its own physical location.",
+      "entry": "main.mjs",
+      "files": {
+        "main.mjs": "import service from 'service';\nimport value from '@fixture/value';\nconsole.log(service(), value);\n",
+        "node_modules/.pnpm/service@1.0.0/node_modules/service/package.json": "{\"name\":\"service\",\"version\":\"1.0.0\",\"main\":\"index.cjs\",\"dependencies\":{\"@fixture/value\":\"1.0.0\"}}\n",
+        "node_modules/.pnpm/service@1.0.0/node_modules/service/index.cjs": "module.exports = () => require('@fixture/value');\n",
+        "node_modules/.pnpm/@fixture+value@1.0.0/node_modules/@fixture/value/package.json": "{\"name\":\"@fixture/value\",\"version\":\"1.0.0\",\"main\":\"index.cjs\"}\n",
+        "node_modules/.pnpm/@fixture+value@1.0.0/node_modules/@fixture/value/index.cjs": "module.exports = 'service-v1';\n",
+        "node_modules/.pnpm/@fixture+value@2.0.0/node_modules/@fixture/value/package.json": "{\"name\":\"@fixture/value\",\"version\":\"2.0.0\",\"main\":\"index.cjs\"}\n",
+        "node_modules/.pnpm/@fixture+value@2.0.0/node_modules/@fixture/value/index.cjs": "module.exports = 'app-v2';\n"
+      },
+      "package_links": {
+        "node_modules/service": "node_modules/.pnpm/service@1.0.0/node_modules/service",
+        "node_modules/@fixture/value": "node_modules/.pnpm/@fixture+value@2.0.0/node_modules/@fixture/value",
+        "node_modules/.pnpm/service@1.0.0/node_modules/@fixture/value": "node_modules/.pnpm/@fixture+value@1.0.0/node_modules/@fixture/value"
+      },
+      "expected": {"stdout": "service-v1 app-v2\n", "stderr": "", "exit_code": 0}
     }
   ]
 }

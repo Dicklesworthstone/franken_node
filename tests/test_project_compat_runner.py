@@ -34,6 +34,37 @@ def contract(path: Path, sources: list[str]) -> Path:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_entry_traverses_workspace_and_private_dependency_links(self):
+        value = case()
+        value["files"].update({"packages/app/package.json": "{}",
+                               "packages/lib/package.json": "{}",
+                               "packages/lib/main.cjs": ""})
+        value["package_links"] = {"node_modules/app": "packages/app",
+                                  "packages/app/node_modules/lib": "packages/lib"}
+        value["entry"] = "node_modules/app/node_modules/lib/main.cjs"
+        runner.validate_corpus(corpus(value))
+        self.assertEqual(runner.reference_command(Path("node"), value)[1], "./" + value["entry"])
+        value["entry"] = "node_modules/app/node_modules/lib/missing.cjs"
+        with self.assertRaisesRegex(ValueError, "entry must name"):
+            runner.validate_corpus(corpus(value))
+
+    def test_virtual_store_requires_physical_package_targets(self):
+        value = case()
+        for target in ("node_modules/ordinary", "node_modules/.pnpm",
+                       "node_modules/.pnpm/p@1", "node_modules/.pnpm/p@1/node_modules/.bin/p"):
+            with self.subTest(target=target):
+                value["files"][target + "/package.json"] = "{}"
+                value["package_links"] = {"node_modules/p": target}
+                with self.assertRaisesRegex(ValueError, "invalid local package link"):
+                    runner.validate_corpus(corpus(value))
+                del value["files"][target + "/package.json"]
+        physical = "node_modules/.pnpm/p@1/node_modules/p"
+        value["files"][physical + "/package.json"] = "{}"
+        value["package_links"] = {"node_modules/p": physical, physical: "packages/p"}
+        value["files"]["packages/p/package.json"] = "{}"
+        with self.assertRaisesRegex(ValueError, "collision"):
+            runner.validate_corpus(corpus(value))
+
     def test_local_links_require_disjoint_install_paths_and_captured_targets(self):
         value = case()
         value["files"]["packages/p/package.json"] = "{}"
@@ -258,6 +289,37 @@ class ValidationTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "requires POSIX and Node reference")
 class ExecutionTests(unittest.TestCase):
+    def test_pnpm_capture_retains_transitive_version_after_relocation(self):
+        fixture = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("workspace-links.corpus.json"))["cases"][1]
+        source = self.root / "source"
+        for name, content in fixture["files"].items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        raw_links = {
+            "node_modules/service": ".pnpm/service@1.0.0/node_modules/service",
+            "node_modules/@fixture/value": "../.pnpm/@fixture+value@2.0.0/node_modules/@fixture/value",
+            "node_modules/.pnpm/service@1.0.0/node_modules/@fixture/value":
+                "../../../@fixture+value@1.0.0/node_modules/@fixture/value",
+        }
+        for name, raw in raw_links.items():
+            link = source / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(raw)
+        spec = {k: v for k, v in fixture.items() if k not in ("files", "package_links")}
+        request = self.root / "capture.json"
+        request.write_bytes(runner.encoded({**spec, "schema_version": runner.CAPTURE_SCHEMA,
+                                            "sources": ["main.mjs", "node_modules"]}))
+        captured = runner.capture_project(source, request)
+        self.assertEqual(captured["cases"], [fixture])
+        source.rename(self.root / "archived-source")
+        destination = self.root / "replay"
+        runner.stage(captured["cases"][0], destination)
+        for name, raw in raw_links.items():
+            self.assertEqual(os.readlink(destination / name), raw)
+        result = subprocess.run([self.node, "./main.mjs"], cwd=destination, capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"service-v1 app-v2\n", b""))
+
     def test_npm_workspace_capture_replays_after_source_moves(self):
         fixture = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("workspace-links.corpus.json"))["cases"][0]
         source = self.root / "source"
