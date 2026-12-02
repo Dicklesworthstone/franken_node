@@ -851,7 +851,7 @@ fn run_audit_with_staged_installation(
                     &mut findings,
                     &mut scripts_flagged,
                     &mut engine_gaps,
-                );
+                )?;
             }
         }
 
@@ -870,7 +870,7 @@ fn run_audit_with_staged_installation(
 
     summary.risky_scripts = scripts_flagged;
     summary.lockfiles = lockfiles.into_iter().collect();
-    append_summary_findings(&summary, engine_gaps, &mut findings);
+    append_summary_findings(&summary, engine_gaps, &mut findings)?;
     #[cfg(target_os = "linux")]
     let (dependency_admission, dependency_admission_error) = if summary.package_manifests == 0 {
         (None, None)
@@ -980,12 +980,8 @@ fn audit_project_dependencies(
             Ok((Some(report), None))
         }
         Err(error) => {
-            anyhow::ensure!(
-                findings.len() < MAX_TOTAL_FINDINGS,
-                "combined migration audit exceeds its complete-report finding limit; select a smaller project"
-            );
             let error = format!("{error:#}");
-            findings.push(MigrationAuditFinding {
+            push_audit_finding(findings, MigrationAuditFinding {
                 id: String::new(),
                 category: MigrationCategory::Dependencies,
                 severity: MigrationSeverity::High,
@@ -994,7 +990,7 @@ fn audit_project_dependencies(
                 recommendation: Some(
                     "Select one project directory and repair its npm manifest/lockfile metadata. Audit remains diagnostic; incomplete capture cannot authorize migration validation.".into()
                 ),
-            });
+            })?;
             Ok((None, Some(error)))
         }
     }
@@ -3545,10 +3541,12 @@ pub fn run_one_command_report(
     project_path: &Path,
     options: MigrationValidationOptions<'_>,
 ) -> anyhow::Result<OneCommandMigrationReport> {
-    let audit = run_audit(project_path)?;
     let mut scanner = builtin_inventory::Scanner::default();
     let rewrite_suggestions = run_rewrite_with_inventory(project_path, false, Some(&mut scanner))?;
-    let validation = run_validate(project_path, options)?;
+    // Audit immediately before validation. Both sections use the same findings,
+    // and runtime execution still binds the audited metadata to captured input.
+    let audit = run_audit(project_path)?;
+    let validation = validate_with_audit(project_path, options, audit.clone())?;
     Ok(build_one_command_report(
         project_path,
         audit,
@@ -4488,52 +4486,64 @@ fn is_lockfile(name: &str) -> bool {
     )
 }
 
+/// Risk scoring and validation consume these rows. Never evict a finding to
+/// make room for a newer one, including when appending project-wide summaries.
+fn push_audit_finding(
+    findings: &mut Vec<MigrationAuditFinding>,
+    finding: MigrationAuditFinding,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        findings.len() < MAX_TOTAL_FINDINGS,
+        "combined migration audit exceeds its complete-report finding limit; select a smaller project"
+    );
+    findings.push(finding);
+    Ok(())
+}
+
 fn inspect_package_manifest(
     manifest_path: &Path,
     relative_path: &str,
     findings: &mut Vec<MigrationAuditFinding>,
     scripts_flagged: &mut usize,
     engine_gaps: &mut usize,
-) {
+) -> anyhow::Result<()> {
     let raw = match read_file_bounded(manifest_path) {
         Ok(content) => content,
         Err(err) => {
-            push_bounded(findings, MigrationAuditFinding {
+            return push_audit_finding(findings, MigrationAuditFinding {
                 id: String::new(),
                 category: MigrationCategory::Project,
-                severity: MigrationSeverity::Medium,
+                severity: MigrationSeverity::High,
                 message: format!("failed to read package manifest: {err}"),
                 path: Some(relative_path.to_string()),
                 recommendation: Some(
                     "Ensure package.json is readable so migration audit can classify dependencies."
                         .to_string(),
                 ),
-            }, MAX_TOTAL_FINDINGS);
-            return;
+            });
         }
     };
 
-    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(value) => value,
-        Err(err) => {
-            push_bounded(
-                findings,
-                MigrationAuditFinding {
-                    id: String::new(),
-                    category: MigrationCategory::Project,
-                    severity: MigrationSeverity::High,
-                    message: format!("invalid package.json JSON: {err}"),
-                    path: Some(relative_path.to_string()),
-                    recommendation: Some(
-                        "Fix package.json syntax before running migration rewrite/validate."
-                            .to_string(),
-                    ),
-                },
-                MAX_TOTAL_FINDINGS,
-            );
-            return;
-        }
-    };
+    let parsed: std::collections::BTreeMap<String, serde_json::Value> =
+        match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(err) => {
+                return push_audit_finding(
+                    findings,
+                    MigrationAuditFinding {
+                        id: String::new(),
+                        category: MigrationCategory::Project,
+                        severity: MigrationSeverity::High,
+                        message: format!("invalid package.json JSON: {err}"),
+                        path: Some(relative_path.to_string()),
+                        recommendation: Some(
+                            "Fix package.json syntax before running migration rewrite/validate."
+                                .to_string(),
+                        ),
+                    },
+                );
+            }
+        };
 
     if parsed
         .get("engines")
@@ -4547,7 +4557,7 @@ fn inspect_package_manifest(
             ScriptFindingKind::MissingNodeEngine,
             relative_path,
             *engine_gaps,
-        );
+        )?;
     }
 
     if let Some(scripts) = parsed.get("scripts").and_then(serde_json::Value::as_object) {
@@ -4562,10 +4572,11 @@ fn inspect_package_manifest(
                     ScriptFindingKind::Risky,
                     relative_path,
                     *scripts_flagged,
-                );
+                )?;
             }
         }
     }
+    Ok(())
 }
 
 fn push_capped_script_finding(
@@ -4573,9 +4584,9 @@ fn push_capped_script_finding(
     kind: ScriptFindingKind,
     relative_path: &str,
     count: usize,
-) {
+) -> anyhow::Result<()> {
     if count > MAX_FINDINGS_PER_CATEGORY {
-        return;
+        return Ok(());
     }
 
     let (category, severity, message, recommendation) = match kind {
@@ -4594,7 +4605,7 @@ fn push_capped_script_finding(
         ),
     };
 
-    push_bounded(
+    push_audit_finding(
         findings,
         MigrationAuditFinding {
             id: String::new(),
@@ -4604,8 +4615,7 @@ fn push_capped_script_finding(
             path: Some(relative_path.to_string()),
             recommendation: Some(recommendation),
         },
-        MAX_TOTAL_FINDINGS,
-    );
+    )
 }
 
 fn is_risky_script(script_name: &str, command: &str) -> bool {
@@ -5411,9 +5421,9 @@ fn append_summary_findings(
     summary: &MigrationAuditSummary,
     engine_gaps: usize,
     findings: &mut Vec<MigrationAuditFinding>,
-) {
+) -> anyhow::Result<()> {
     if summary.package_manifests == 0 {
-        push_bounded(
+        push_audit_finding(
             findings,
             MigrationAuditFinding {
                 id: String::new(),
@@ -5426,10 +5436,9 @@ fn append_summary_findings(
                         .to_string(),
                 ),
             },
-            MAX_TOTAL_FINDINGS,
-        );
+        )?;
     } else {
-        push_bounded(
+        push_audit_finding(
             findings,
             MigrationAuditFinding {
                 id: String::new(),
@@ -5439,12 +5448,11 @@ fn append_summary_findings(
                 path: None,
                 recommendation: None,
             },
-            MAX_TOTAL_FINDINGS,
-        );
+        )?;
     }
 
     if summary.lockfiles.is_empty() {
-        push_bounded(findings, MigrationAuditFinding {
+        push_audit_finding(findings, MigrationAuditFinding {
             id: String::new(),
             category: MigrationCategory::Dependencies,
             severity: MigrationSeverity::Medium,
@@ -5454,9 +5462,10 @@ fn append_summary_findings(
                 "Generate and commit a lockfile (package-lock.json, pnpm-lock.yaml, yarn.lock, or bun.lockb) before migration."
                     .to_string(),
             ),
-        }, MAX_TOTAL_FINDINGS);
+        },
+        )?;
     } else {
-        push_bounded(
+        push_audit_finding(
             findings,
             MigrationAuditFinding {
                 id: String::new(),
@@ -5466,12 +5475,11 @@ fn append_summary_findings(
                 path: None,
                 recommendation: None,
             },
-            MAX_TOTAL_FINDINGS,
-        );
+        )?;
     }
 
     if summary.js_files == 0 && summary.ts_files == 0 {
-        push_bounded(
+        push_audit_finding(
             findings,
             MigrationAuditFinding {
                 id: String::new(),
@@ -5484,10 +5492,9 @@ fn append_summary_findings(
                         .to_string(),
                 ),
             },
-            MAX_TOTAL_FINDINGS,
-        );
+        )?;
     } else if summary.js_files > 0 && summary.ts_files == 0 {
-        push_bounded(findings, MigrationAuditFinding {
+        push_audit_finding(findings, MigrationAuditFinding {
             id: String::new(),
             category: MigrationCategory::Runtime,
             severity: MigrationSeverity::Medium,
@@ -5500,9 +5507,10 @@ fn append_summary_findings(
                 "Prioritize lockstep validation coverage because runtime assumptions are untyped."
                     .to_string(),
             ),
-        }, MAX_TOTAL_FINDINGS);
+        },
+        )?;
     } else {
-        push_bounded(
+        push_audit_finding(
             findings,
             MigrationAuditFinding {
                 id: String::new(),
@@ -5515,12 +5523,11 @@ fn append_summary_findings(
                 path: None,
                 recommendation: None,
             },
-            MAX_TOTAL_FINDINGS,
-        );
+        )?;
     }
 
     if summary.risky_scripts > 0 {
-        push_bounded(
+        push_audit_finding(
             findings,
             MigrationAuditFinding {
                 id: String::new(),
@@ -5536,12 +5543,11 @@ fn append_summary_findings(
                         .to_string(),
                 ),
             },
-            MAX_TOTAL_FINDINGS,
-        );
+        )?;
     }
 
     if engine_gaps > 0 {
-        push_bounded(
+        push_audit_finding(
             findings,
             MigrationAuditFinding {
                 id: String::new(),
@@ -5554,9 +5560,9 @@ fn append_summary_findings(
                         .to_string(),
                 ),
             },
-            MAX_TOTAL_FINDINGS,
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn sort_and_assign_ids(findings: &mut [MigrationAuditFinding]) {
@@ -7516,10 +7522,86 @@ mod tests {
     }
 
     #[test]
+    fn audit_capacity_includes_summary_rows_and_preserves_every_manifest_error() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        write_hardened_manifest(project);
+        write_lockfile(project);
+        // Each invalid nested manifest contributes one finding. The three
+        // summary rows describe manifest count, lockfiles and source count.
+        for index in 0..MAX_TOTAL_FINDINGS - 3 {
+            write_project_file(project, &format!("pkg-{index}/package.json"), "{");
+        }
+        let audit = run_audit(project).unwrap();
+        assert_eq!(audit.findings.len(), MAX_TOTAL_FINDINGS);
+        assert_eq!(
+            audit
+                .findings
+                .iter()
+                .filter(|finding| finding.severity == MigrationSeverity::High)
+                .count(),
+            MAX_TOTAL_FINDINGS - 3
+        );
+
+        write_project_file(project, "overflow/package.json", "{");
+        let message = run_audit(project).unwrap_err().to_string();
+        assert!(
+            message.contains("complete-report finding limit"),
+            "{message}"
+        );
+        let error = run_validate(project, MigrationValidationOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("complete-report finding limit"));
+    }
+
+    #[test]
+    fn audit_unassessed_nested_manifests_block_the_one_command_report() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        write_hardened_manifest(project);
+        write_lockfile(project);
+        write_project_file(project, "array/package.json", "[]");
+        write_project_file(project, "scalar/package.json", "null");
+        write_project_file(project, "binary/package.json", "");
+        std::fs::write(project.join("binary/package.json"), [0xff]).unwrap();
+
+        let report = run_one_command_report(
+            project,
+            MigrationValidationOptions {
+                static_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!report.validation.is_pass());
+        let blockers: Vec<_> = report
+            .audit
+            .findings
+            .iter()
+            .filter(|finding| finding.severity == MigrationSeverity::High)
+            .cloned()
+            .collect();
+        assert_eq!(blockers, report.validation.blocking_findings);
+        let paths: BTreeSet<_> = blockers
+            .iter()
+            .filter_map(|finding| finding.path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "array/package.json",
+                "binary/package.json",
+                "scalar/package.json"
+            ])
+        );
+        assert_eq!(report.executive_summary.high_findings, 3);
+        assert_eq!(report.executive_summary.go_no_go, "no_go");
+    }
+
+    #[test]
     fn negative_findings_vector_growth_without_push_bounded() {
         // Prod now BOUNDS findings collection: per-category caps via
         // push_capped_script_finding (MAX_FINDINGS_PER_CATEGORY) plus a total cap via
-        // push_bounded (MAX_TOTAL_FINDINGS). This test stresses that bounding with many
+        // push_audit_finding (MAX_TOTAL_FINDINGS). This test stresses that bounding with many
         // problematic manifests and asserts the bounded invariants hold.
         let temp = tempfile::tempdir().expect("tempdir");
         let project = temp.path();
