@@ -452,6 +452,84 @@ else:
                         for flag in ("--frozen-modules", "--frozen-module-symlinks"):
                             self.assertEqual(actual.count(flag), int(expected))
 
+    def test_filesystem_delta_detects_undeclared_changes_with_identical_console(self):
+        fixture = case()
+        fixture["files"]["main.js"] = """
+const fs = require('node:fs');
+fs.mkdirSync('dist');
+fs.writeFileSync('dist/data', Buffer.from([0, 255]));
+fs.renameSync('answer.js', 'moved.cjs');
+fs.symlinkSync('missing-target', 'current');
+fs.chmodSync('main.js', 0o700);
+console.log(42);
+"""
+        report = self.run_cases(fixture, compare_filesystem=True)
+        self.assertEqual(report["verdict"], "FAIL")
+        row = report["results"][0]
+        self.assertEqual(row["candidate"]["differences"], ["filesystem_delta"])
+        observed = row["reference"]["filesystem_delta"]
+        data = Path(observed["artifact"]).read_bytes()
+        self.assertEqual(observed["sha256"], runner.digest(data))
+        delta = json.loads(data)
+        self.assertEqual(set(delta), {"answer.js", "moved.cjs", "dist", "dist/data", "current", "main.js"})
+        self.assertIsNone(delta["answer.js"]["after"])
+        self.assertEqual(delta["moved.cjs"]["after"], delta["answer.js"]["before"])
+        self.assertEqual(delta["dist"]["after"]["kind"], "directory")
+        self.assertEqual(delta["dist/data"]["after"]["sha256"], runner.digest(b"\x00\xff").split(":")[1])
+        self.assertEqual(delta["current"]["after"]["kind"], "symlink")
+        self.assertEqual(delta["main.js"]["after"]["mode"], 0o700)
+        self.assertEqual(row["candidate"]["filesystem_delta"]["changed_paths"], 0)
+
+    def test_filesystem_comparison_uses_post_init_baseline_for_each_policy(self):
+        self.native.write_text(f"#!{sys.executable}\n" + """
+import os, pathlib, sys
+if sys.argv[1] == '--version':
+    print('candidate adapter')
+elif sys.argv[1] == 'init':
+    pathlib.Path('init-config').write_text(sys.argv[3])
+    pathlib.Path('.franken-node').mkdir()
+else:
+    pathlib.Path('.franken-node/receipt').write_text('native bookkeeping')
+    os.execv(NODE, [NODE, sys.argv[2]])
+""".replace("NODE", repr(str(self.node))))
+        fixture = case()
+        fixture["files"]["main.js"] = "require('node:fs').writeFileSync('result', '42');console.log(42);"
+        output = self.root / "artifacts"
+        manifest = self.root / "corpus.json"
+        manifest.write_bytes(runner.encoded(corpus(fixture)))
+        with patch("sys.stdout"):
+            self.assertEqual(runner.main(["--corpus", str(manifest), "--bin", str(self.native),
+                                         "--node", str(self.node), "--policy", "all", "--compare-filesystem",
+                                         "--artifacts-dir", str(output)]), 0)
+        report = json.loads((output / "report.json").read_bytes())
+        self.assertIn(".franken-node", report["filesystem_comparison"]["excluded"])
+        row = report["results"][0]
+        reference = row["reference"]["filesystem_delta"]
+        self.assertEqual(reference["changed_paths"], 1)
+        for profile in runner.POLICIES:
+            candidate = row["profiles"][profile]["candidate"]["filesystem_delta"]
+            self.assertEqual(candidate["sha256"], reference["sha256"])
+            self.assertNotEqual(candidate["artifact"], reference["artifact"])
+
+    def test_filesystem_disagreement_between_references_is_inconclusive(self):
+        self.bun.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                            "if sys.argv[1] == '--version': print('synthetic reference')\n"
+                            "else: Path('extra').write_text('changed'); print(42)\n")
+        report = self.run_triad(case(), compare_filesystem=True)
+        self.assertEqual(report["verdict"], "INCONCLUSIVE")
+        self.assertEqual(report["results"][0]["reference_disagreements"], ["filesystem_delta"])
+
+    def test_incomplete_filesystem_evidence_is_error_and_later_cases_run(self):
+        fixture = case("too-large")
+        fixture["files"]["main.js"] = "require('node:fs').writeFileSync('output', 'x'.repeat(1025));console.log(42);"
+        with patch.object(runner.workspace_effects, "MAX_BYTES", 1024):
+            report = self.run_cases(fixture, case("later"), compare_filesystem=True)
+        self.assertEqual([row["verdict"] for row in report["results"]], ["ERROR", "PASS"])
+        observed = report["results"][0]["reference"]["filesystem_delta"]
+        self.assertEqual(observed["status"], "incomplete")
+        self.assertIn("byte limit", observed["detail"])
+        self.assertNotIn("sha256", observed)
+
     def test_real_node_multifile_reference_and_candidate_command(self):
         report = self.run_cases(case())
         self.assertEqual(report["verdict"], "PASS", report)

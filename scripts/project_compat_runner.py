@@ -51,10 +51,12 @@ import tempfile
 from typing import Any, Sequence
 
 try:
+    from scripts import project_workspace_effects as workspace_effects
     from scripts.runtime_invoke_watchdog import (
         Cancellation, cancellation_signals, positive_bytes, positive_ms, supervise,
     )
 except ModuleNotFoundError:
+    import project_workspace_effects as workspace_effects
     from runtime_invoke_watchdog import (
         Cancellation, cancellation_signals, positive_bytes, positive_ms, supervise,
     )
@@ -524,6 +526,8 @@ def reference_disagreements(node: dict[str, Any], bun: dict[str, Any]) -> list[s
         channels.append("stderr")
     if node.get("files", {}) != bun.get("files", {}):
         channels.append("files")
+    if filesystem_mismatch(node, bun):
+        channels.append("filesystem_delta")
     return channels
 
 
@@ -595,14 +599,50 @@ def reject_runtime_overrides() -> None:
         raise ValueError("unset ambient runtime overrides before comparison: " + ", ".join(present))
 
 
+def filesystem_mismatch(first: dict, second: dict) -> bool:
+    left, right = first.get("filesystem_delta"), second.get("filesystem_delta")
+    return (left is not None and right is not None and left["status"] == right["status"] == "complete"
+            and left["sha256"] != right["sha256"])
+
+
 def observe_project(case: dict[str, Any], command: list[str], directory: Path,
-                    limits: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
+                    limits: dict[str, Any], env: dict[str, str] | None = None,
+                    *, compare_filesystem: bool = False) -> dict[str, Any]:
     workspace = directory / "project"
+    before = None
+    filesystem_error = None
+
+    def snapshot() -> dict:
+        return workspace_effects.snapshot(workspace, limits["wall_time_ms"],
+                                          lambda: limits["cancellation"].signum is not None)
+
+    if compare_filesystem:
+        try:
+            before = snapshot()
+        except (OSError, ValueError) as error:
+            filesystem_error = f"before execution: {error}"
     stdin = case.get("stdin")
     receipt = supervise(command, directory / "execution", cwd=workspace, env=env,
                         stdin_data=content_bytes(stdin, "stdin") if stdin is not None else None, **limits)
     observed = observation(receipt)
     observed["differences"] = differences(receipt, case["expected"])
+    if compare_filesystem:
+        if before is not None:
+            try:
+                if "execution_incomplete" in observed["differences"]:
+                    raise ValueError("execution or stream collection was incomplete")
+                delta = workspace_effects.changes(before, snapshot())
+                data = encoded(delta)
+                artifact = directory / "filesystem-delta.json"
+                with artifact.open("xb") as output:
+                    output.write(data)
+                observed["filesystem_delta"] = {"status": "complete", "sha256": digest(data),
+                                                "changed_paths": len(delta), "artifact": str(artifact)}
+            except (OSError, ValueError) as error:
+                filesystem_error = f"after execution: {error}"
+        if filesystem_error is not None:
+            observed["filesystem_delta"] = {"status": "incomplete", "detail": filesystem_error}
+            observed["differences"].append("filesystem_observation_incomplete")
     observed["files"] = {}
     for name, expected in case["expected"].get("files", {}).items():
         file = inspect_output_file(workspace, name, expected)
@@ -614,7 +654,7 @@ def observe_project(case: dict[str, Any], command: list[str], directory: Path,
 
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
                       policy: str, limits: dict[str, Any], reference_verdict: str,
-                      frozen_module_symlinks: bool) -> dict[str, Any]:
+                      frozen_module_symlinks: bool, reference: dict) -> dict[str, Any]:
     candidate = directory / "candidate"
     workspace = candidate / "project"
     stage(case, workspace)
@@ -644,10 +684,15 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     command.extend(f"--conditions={name}" for name in case.get("conditions", []))
     if case.get("args"):
         command.extend(["--", *case["args"]])
-    result["candidate"] = observe_project(case, command, candidate, limits, env)
+    result["candidate"] = observe_project(case, command, candidate, limits, env,
+                                          compare_filesystem="filesystem_delta" in reference)
+    if filesystem_mismatch(reference, result["candidate"]):
+        result["candidate"]["differences"].append("filesystem_delta")
     result["candidate"]["frozen_module_symlinks_override"] = apply_link_override
     result["verdict"] = reference_verdict
-    if reference_verdict == "PASS" and result["candidate"]["differences"]:
+    if "filesystem_observation_incomplete" in result["candidate"]["differences"]:
+        result["verdict"] = "ERROR"
+    elif reference_verdict == "PASS" and result["candidate"]["differences"]:
         result["verdict"] = "FAIL"
     return result
 
@@ -660,7 +705,7 @@ def reference_command(executable: Path, case: dict[str, Any]) -> list[str]:
 
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              directory: Path, policy: str, limits: dict[str, Any],
-             frozen_module_symlinks: bool = False) -> dict[str, Any]:
+             frozen_module_symlinks: bool = False, compare_filesystem: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
@@ -670,7 +715,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     for role, executable in references.items():
         stage(case, directory / role / "project")
         command = reference_command(executable, case)
-        result[role] = observe_project(case, command, directory / role, limits)
+        result[role] = observe_project(case, command, directory / role, limits,
+                                       compare_filesystem=compare_filesystem)
         if result[role]["differences"]:
             reference_verdict = "REFERENCE_FAILED"
     if len(references) > 1:
@@ -683,11 +729,14 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
         if result["reference_disagreements"]:
             reference_verdict = "INCONCLUSIVE"
 
+    if any("filesystem_observation_incomplete" in result[role]["differences"] for role in references):
+        reference_verdict = "ERROR"
+
     # Retain the original single-policy report and artifact layout. A matrix
     # stores common observations once and isolates every native setup and run.
     if policy != "all":
         result.update(observe_candidate(case, binary, entry, directory, policy, limits,
-                                        reference_verdict, frozen_module_symlinks))
+                                        reference_verdict, frozen_module_symlinks, result["reference"]))
     else:
         profiles = result["profiles"] = {}
         for profile in POLICIES:
@@ -696,7 +745,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             try:
                 profiles[profile] = observe_candidate(
                     case, binary, entry, directory / profile, profile, limits,
-                    reference_verdict, frozen_module_symlinks)
+                    reference_verdict, frozen_module_symlinks, result["reference"])
             except (OSError, ValueError) as error:
                 profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         if limits["cancellation"].signum is not None:
@@ -711,7 +760,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
 def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path, *,
                bun: Path | None = None, node_current: Path | None = None,
                policy: str = "balanced", selected: Sequence[str] = (),
-               frozen_module_symlinks: bool = False,
+               frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                expected_corpus_sha256: str | None = None,
@@ -785,6 +834,17 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         "environment_scope": "inherited; loader overrides rejected; not a hermetic environment replay",
         "claim_scope": "selected project cases only; not the micro-corpus compatibility score",
     }
+    if compare_filesystem:
+        report["filesystem_comparison"] = {
+            "scope": "final project delta from immediately before each guest invocation",
+            "excluded": workspace_effects.EXCLUSIONS,
+            "observer": fingerprint(Path(workspace_effects.__file__)),
+            "max_entries_per_snapshot": workspace_effects.MAX_ENTRIES,
+            "max_bytes_per_snapshot": workspace_effects.MAX_BYTES,
+            "max_depth": workspace_effects.MAX_DEPTH,
+            "max_path_bytes": workspace_effects.MAX_PATH_BYTES,
+            "wall_time_ms_per_snapshot": wall_time_ms,
+        }
     if bun is not None:
         report["bun_reference"] = identities["bun"]
     if node_current is not None:
@@ -852,7 +912,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             break
         try:
             result = run_case(current_case, binary, references,
-                              artifacts / current_case["id"], policy, limits, frozen_module_symlinks)
+                              artifacts / current_case["id"], policy, limits, frozen_module_symlinks,
+                              compare_filesystem)
         except (OSError, ValueError) as error:
             result = {"id": current_case["id"], "category": current_case["category"],
                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
@@ -918,6 +979,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--artifacts-dir", required=True, type=Path)
     parser.add_argument("--policy", default="balanced", choices=[*POLICIES, "all"],
                         help="one native policy, or all three with shared Node/Bun references")
+    parser.add_argument("--compare-filesystem", action="store_true",
+                        help="compare final project file, directory and symlink changes across runtimes")
     parser.add_argument("--frozen-module-symlinks", action="store_true",
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected")
@@ -939,7 +1002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bun=executable(args.bun) if args.bun else None,
                 node_current=executable(args.node_current) if args.node_current else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
-                frozen_module_symlinks=args.frozen_module_symlinks,
+                frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)

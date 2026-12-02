@@ -103,6 +103,12 @@ input/preflight failure.
 
 ## Filesystem expectations and artifacts
 
+Pass `--compare-filesystem` to check persistent changes anywhere in each staged project. The runner takes a snapshot immediately before each guest starts and another after its supervised execution. On the native leg, initialization finishes before the first snapshot. Each runtime and policy receives its own pair of snapshots.
+
+The comparison covers created, modified and removed files, directories and symlinks. It compares file contents and permission bits, and hashes link text without following it. Each leg saves its complete path-by-path changes in `filesystem-delta.json`. The report records the file's hash and the number of changed paths. Differences between reference runtimes make the case `INCONCLUSIVE`. A native-only difference makes it `FAIL`. An incomplete observation makes it `ERROR`.
+
+The scope is final state inside the project. It excludes the root `.franken-node` entry and each `.git` entry. Transient changes, external effects, hard-link identity, timestamps, ownership and extended attributes are outside the comparison. Each snapshot has a 4,096-entry limit, a 16 MiB byte limit, a depth limit of 64 and its own `--wall-time-ms` budget. Special files and changes detected during a snapshot produce an incomplete observation.
+
 A case's entry may name a captured JavaScript file, a directory containing captured
 files, or `.` for the project root. The runner passes directory operands to each
 runtime unchanged by package lookup. The `directory-entry.corpus.json` cases
