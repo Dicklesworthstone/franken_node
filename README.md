@@ -4369,7 +4369,10 @@ immediately before their turn, while the complete command plan is fixed before
 execution. The original checkout remains outside that working copy.
 
 The planner accepts literal runtime invocations and declared `npm run` /
-`npm run-script` delegation joined by `&&`. Quoted operators, empty arguments
+`npm run-script` delegation joined by `&&`. It also resolves `npm test` and
+`npm start` when the corresponding script is declared in the same package.
+For example, `npm test -- 'two words' && npm start -- --port 0` forwards
+each argument list to its respective script. Quoted operators, empty arguments
 and guest argument separators retain their argument boundaries; forwarded npm
 arguments reach the final command of the delegated script. Unsupported commands,
 shell expansion, other control operators, lifecycle hooks and delegation cycles

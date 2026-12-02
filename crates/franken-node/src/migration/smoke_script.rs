@@ -137,25 +137,28 @@ impl Planner<'_> {
                 });
                 continue;
             }
-            let [_, action, target, tail @ ..] = words.as_slice() else {
-                return Err("expected npm run <declared script>".into());
+            let mut arguments = words.into_iter().skip(1);
+            let action = arguments.next().ok_or("npm delegation requires a command")?;
+            let target = match action.unquoted.as_str() {
+                "run" | "run-script" => arguments
+                    .next()
+                    .ok_or("npm run requires a declared script name")?
+                    .unquoted,
+                "test" | "start" => action.unquoted,
+                _ => return Err("expected npm run <declared script>, npm test or npm start".into()),
             };
-            if !matches!(action.unquoted.as_str(), "run" | "run-script") {
-                return Err("only explicit npm run or run-script delegation is supported".into());
-            }
-            if target.unquoted.is_empty()
-                || target.unquoted.starts_with('-')
-                || !target.unquoted.bytes().all(|byte| {
+            if target.is_empty()
+                || target.starts_with('-')
+                || !target.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_' | b'.')
                 })
             {
                 return Err("npm delegation requires a literal local script name".into());
             }
-            if tail.first().is_some_and(|word| word.unquoted != "--") {
+            if arguments.next().is_some_and(|word| word.unquoted != "--") {
                 return Err("npm script arguments require an explicit -- separator".into());
             }
-            let target = target.unquoted.clone();
-            self.expand(&target, words.into_iter().skip(4).collect())?;
+            self.expand(&target, arguments.collect())?;
         }
         self.chain.pop();
         Ok(())
@@ -188,6 +191,24 @@ mod tests {
     }
 
     #[test]
+    fn declared_npm_test_and_start_preserve_sequence_and_arguments() {
+        let scripts = json!({
+            "verify": "npm test -- 'two words' '' && npm start -- --port 0",
+            "test": "node setup.cjs && npm run suite -- unit",
+            "suite": "node suite.cjs",
+            "start": "node app.mjs"
+        });
+        let plan = resolve(Some(&scripts), "verify").unwrap();
+        assert_eq!(plan.steps.len(), 3);
+        assert_eq!(plan.steps[0].entry_path, "setup.cjs");
+        assert!(plan.steps[0].arguments.is_empty());
+        assert_eq!(plan.steps[1].entry_path, "suite.cjs");
+        assert_eq!(plan.steps[1].arguments, ["unit", "two words", ""]);
+        assert_eq!(plan.steps[2].entry_path, "app.mjs");
+        assert_eq!(plan.steps[2].arguments, ["--port", "0"]);
+    }
+
+    #[test]
     fn unsupported_delegations_do_not_fall_back_to_other_scripts() {
         for scripts in [
             json!({"test":"npm run unit", "unit":"npm run test"}),
@@ -198,6 +219,10 @@ mod tests {
             json!({"test":"npm run unit --if-present", "unit":"node app.js"}),
             json!({"test":"npm exec unit", "unit":"node app.js"}),
             json!({"test":"npm run absent", "start":"node app.js"}),
+            json!({"test":"npm start"}),
+            json!({"test":"npm start", "start":"npm test"}),
+            json!({"test":"npm start", "start":"node app.js", "prestart":"node setup.js"}),
+            json!({"test":"npm start --workspace=other", "start":"node app.js"}),
         ] {
             assert!(resolve(Some(&scripts), "test").is_err(), "{scripts}");
         }
