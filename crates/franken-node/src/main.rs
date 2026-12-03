@@ -69,8 +69,7 @@ mod observability {
 }
 #[allow(dead_code)]
 mod security {
-    #[path = "conformal.rs"]
-    pub mod conformal;
+    pub use frankenengine_node::security::conformal;
     #[path = "constant_time.rs"]
     pub mod constant_time;
     #[path = "crypto.rs"]
@@ -50850,8 +50849,8 @@ fn main() -> Result<()> {
             let mut wrote_to_stdout = false;
             let mut stdout_config_toml: Option<String> = None;
             let mut file_actions = Vec::new();
-            project_archetype =
-                detect_project_archetype(bootstrap_root, &resolved.selected_profile.to_string());
+            let resolved_profile_str = resolved.selected_profile.to_string();
+            project_archetype = detect_project_archetype(bootstrap_root, &resolved_profile_str);
             // The config lands where the state does. State bootstrap signs the
             // trust-card registry with the (possibly just synthesized) registry
             // key, so a config that is only printed leaves a workspace no later
