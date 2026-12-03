@@ -2,7 +2,7 @@
   "schema_version": "compat-corpus-fixture-v1",
   "api_family": "child_process",
   "description": "Genuine lockstep compatibility fixtures: subprocess spawn/exec lifecycle with POSIX tools.",
-  "investigation_bead_id": "bd-at11s",
+  "investigation_bead_id": "bd-hxicp",
   "lockstep": {
     "runtimes": [
       "bun",
