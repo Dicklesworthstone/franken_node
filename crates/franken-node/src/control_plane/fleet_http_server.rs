@@ -746,6 +746,10 @@ impl std::fmt::Debug for FleetControlPlaneService {
     }
 }
 
+type FleetClockFn = fn() -> DateTime<Utc>;
+type FleetMutationExecutionResult<F> =
+    Result<FleetMutationExecution<FleetClockFn, F>, FleetTransportError>;
+
 impl FleetControlPlaneService {
     /// Open (initializing if needed) the durable store under `state_dir` on
     /// the service's store thread.
@@ -900,12 +904,8 @@ impl FleetControlPlaneService {
     fn mutation_execution(
         &self,
         budget: &mut StoreRequestBudget,
-    ) -> Result<
-        FleetMutationExecution<
-            fn() -> DateTime<Utc>,
-            impl Fn() -> Result<(), FleetTransportError> + Send + 'static + use<>,
-        >,
-        FleetTransportError,
+    ) -> FleetMutationExecutionResult<
+        impl Fn() -> Result<(), FleetTransportError> + Send + 'static + use<>,
     > {
         let request_budget = budget.clone();
         let execution = FleetMutationExecution::new(
