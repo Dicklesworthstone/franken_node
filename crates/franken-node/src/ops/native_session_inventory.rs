@@ -2926,6 +2926,17 @@ fn read_verified_inventory_usage_hint_envelope(
 }
 
 #[cfg(unix)]
+fn usage_hint_payload_matches_fingerprint(
+    payload: &InventoryUsageHintPayload,
+    expected_fp: &DatabaseStateFingerprint,
+) -> bool {
+    payload.db_identity == expected_fp.db_identity
+        && payload.db_header_hex == hex::encode(&expected_fp.db_header)
+        && payload.wal_identity == expected_fp.wal.as_ref().map(|w| w.identity)
+        && payload.wal_sha256_hex == expected_fp.wal.as_ref().map(|w| hex::encode(w.sha256))
+}
+
+#[cfg(unix)]
 fn read_verified_inventory_usage_hint_for_fingerprint(
     protected_root: &Path,
     expected_key_id: &str,
@@ -2937,14 +2948,8 @@ fn read_verified_inventory_usage_hint_for_fingerprint(
         expected_key_id,
         verifying_key,
     )?;
-    if payload.db_identity != expected_fp.db_identity
-        || payload.db_header_hex != hex::encode(&expected_fp.db_header)
-        || payload.wal_identity != expected_fp.wal.as_ref().map(|w| w.identity)
-        || payload.wal_sha256_hex != expected_fp.wal.as_ref().map(|w| hex::encode(w.sha256))
-    {
-        return None;
-    }
-    Some((payload.count, payload.bytes))
+    usage_hint_payload_matches_fingerprint(&payload, expected_fp)
+        .then_some((payload.count, payload.bytes))
 }
 
 /// Reads and verifies the signed advisory usage hint against the live
@@ -2954,7 +2959,7 @@ fn read_verified_inventory_usage_hint_for_fingerprint(
 /// hints do not carry that identity and must fall back to the SQL aggregate.
 /// A fresh fsqlite open can itself rewrite the DB; that also invalidates the
 /// hint. Do not rebind cached totals to changed files without querying SQL.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn read_verified_inventory_usage_hint(
     protected_root: &Path,
     expected_key_id: &str,
@@ -2966,14 +2971,8 @@ fn read_verified_inventory_usage_hint(
         verifying_key,
     )?;
     let current_fp = database_state_fingerprint(protected_root)?;
-    if payload.db_identity != current_fp.db_identity
-        || payload.db_header_hex != hex::encode(&current_fp.db_header)
-        || payload.wal_identity != current_fp.wal.as_ref().map(|w| w.identity)
-        || payload.wal_sha256_hex != current_fp.wal.as_ref().map(|w| hex::encode(w.sha256))
-    {
-        return None;
-    }
-    Some((payload.count, payload.bytes))
+    usage_hint_payload_matches_fingerprint(&payload, &current_fp)
+        .then_some((payload.count, payload.bytes))
 }
 
 struct CachedOutcomeSigningContext {
@@ -3666,18 +3665,30 @@ impl NativeSessionInventoryGuard {
                 None => {
                     // Verify the signed v2 usage hint under `write_lock` BEFORE
                     // `open_inventory_unlocked` lets `fsqlite::Connection::open`
-                    // touch page 1 and advance `.db` mtime/ctime.
+                    // touch page 1, then require `database_state_bridge_valid`
+                    // after open so any WAL recovery, truncation, or DDL during
+                    // open fails closed to exact SQL.
                     #[cfg(unix)]
-                    let hint = read_verified_inventory_usage_hint(
+                    let pre_open_hint = read_verified_inventory_usage_hint_envelope(
                         protected_root,
                         &admission.product_root_key_id,
                         &verifying_key,
-                    );
-                    #[cfg(not(unix))]
-                    let hint: Option<(usize, usize)> = None;
+                    )
+                    .and_then(|payload| {
+                        let pre_fp = database_state_fingerprint(protected_root)?;
+                        usage_hint_payload_matches_fingerprint(&payload, &pre_fp)
+                            .then_some((pre_fp, (payload.count, payload.bytes)))
+                    });
                     let connection =
                         retry_snapshot_conflict(|| open_inventory_unlocked(protected_root, true))?
                             .context("native-session inventory was not created")?;
+                    #[cfg(unix)]
+                    let hint = pre_open_hint.and_then(|(pre_fp, usage)| {
+                        let post_fp = database_state_fingerprint(protected_root)?;
+                        database_state_bridge_valid(&pre_fp, &post_fp).then_some(usage)
+                    });
+                    #[cfg(not(unix))]
+                    let hint: Option<(usize, usize)> = None;
                     (Some(connection), hint)
                 }
             };
@@ -4782,7 +4793,7 @@ fn admission_ticket_with_connection_at_preopened(
         let reusable_identity =
             before_identity.filter(|before| after_identity.as_ref() == Some(before));
         #[cfg(unix)]
-        let usage_hint_open_bridge = reusable_identity.and_then(|_| usage_hint_open_bridge);
+        let usage_hint_open_bridge = reusable_identity.and(usage_hint_open_bridge);
         Ok(NativeSessionAdmissionTicket {
             generation,
             protected_root: reusable_identity.map(|_| protected_root.to_path_buf()),
@@ -10264,6 +10275,7 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
+        drop(tx);
         drop(connection);
         let retained = drain_compaction_rows(&root);
         assert!(compact_native_session_drains_at(&root, &drain_compaction_request(1)).is_err());
@@ -10325,6 +10337,7 @@ mod tests {
             )
             .unwrap();
             tx.commit().unwrap();
+            drop(tx);
             drop(connection);
             let before = drain_compaction_rows(&root);
             let report =
@@ -10488,6 +10501,7 @@ mod tests {
             .unwrap();
         }
         tx.commit().unwrap();
+        drop(tx);
         drop(connection);
         let next = fleet_application_checkpoint(&action_history(3), "prod").unwrap();
         let error = begin_drain_at(&root, &project, "node-a", "prod", &next).unwrap_err();
@@ -11646,6 +11660,11 @@ mod tests {
             admission_ticket_with_connection_at_preopened(&root, &project, Some(preopened))
                 .expect("ticket must carry bridged preopened handle");
         assert!(ticket.usage_hint_open_bridge.is_some());
+        assert_eq!(
+            database_state_fingerprint(&root).as_ref(),
+            Some(&post_open_fp),
+            "read-only ticket check must preserve post-open fingerprint so admit hits v2 usage hint"
+        );
         let (admission2, _) = frozen_source_fixture(&root, 161);
         let mut guard2 = NativeSessionInventoryGuard::admit_with_context(
             &root,
