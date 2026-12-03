@@ -785,7 +785,7 @@ pub fn verify_native_session_archive_proof(
         // Odd levels duplicate their final node. The signed count and index
         // determine this shape; accepting an arbitrary sibling here would
         // authenticate a position outside the original ordered population.
-        if index % 2 == 0 {
+        if index.is_multiple_of(2) {
             if index + 1 == width && sibling != &root {
                 return Err(NativeSessionColdArchiveError::MembershipInvalid);
             }
