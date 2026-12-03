@@ -38,7 +38,8 @@ const FLEET_ACTION_LOG_FILE: &str = "actions.jsonl";
 fn mutation_execution<Clock: Fn() -> DateTime<Utc>>(
     clock: Clock,
 ) -> FleetMutationExecution<Clock, fn() -> Result<(), FleetTransportError>> {
-    FleetMutationExecution::new(30_000, clock, || Ok(())).unwrap()
+    let checkpoint: fn() -> Result<(), FleetTransportError> = || Ok(());
+    FleetMutationExecution::new(30_000, clock, checkpoint).unwrap()
 }
 
 fn sample_action(action_id: &str, incident_id: &str) -> FleetActionRecord {

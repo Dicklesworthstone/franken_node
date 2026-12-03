@@ -1716,6 +1716,8 @@ mod tests {
         fs::write(root.join("case.mjs"), source).unwrap();
         Command::new("node")
             .arg("case.mjs")
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .current_dir(root)
             .output()
             .expect("real Node required")
@@ -1867,6 +1869,8 @@ later();console.log('end');
             fs::write(root.path().join("case.cjs"), text).unwrap();
             Command::new("node")
                 .arg("case.cjs")
+                .env_remove("FORCE_COLOR")
+                .env("NO_COLOR", "1")
                 .current_dir(root.path())
                 .output()
                 .expect("real Node required")
@@ -1925,6 +1929,8 @@ later();console.log('end');
                 fs::write(root.path().join("case.cjs"), program).unwrap();
                 Command::new("node")
                     .arg(entry)
+                    .env_remove("FORCE_COLOR")
+                    .env("NO_COLOR", "1")
                     .current_dir(root.path())
                     .output()
                     .expect("real Node required")
@@ -1984,6 +1990,8 @@ later();console.log('end');
             fs::write(root.path().join("case.cjs"), program).unwrap();
             Command::new("node")
                 .arg("case.cjs")
+                .env_remove("FORCE_COLOR")
+                .env("NO_COLOR", "1")
                 .current_dir(root.path())
                 .output()
                 .expect("real Node required")
@@ -2140,12 +2148,26 @@ later();console.log('end');
         assert_eq!(rewrite.rewrite_count, 2, "{rewrite:?}");
         let execute = |text: &str| {
             fs::write(root.path().join("case.mts"), text).unwrap();
-            Command::new("node")
+            let output = Command::new("node")
                 .args(["--experimental-strip-types", "case.mts"])
                 .env("NODE_NO_WARNINGS", "1")
+                .env_remove("FORCE_COLOR")
+                .env("NO_COLOR", "1")
                 .current_dir(root.path())
                 .output()
-                .unwrap()
+                .unwrap();
+            if !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("ERR_NO_TYPESCRIPT")
+            {
+                return Command::new("bun")
+                    .arg("case.mts")
+                    .env_remove("FORCE_COLOR")
+                    .env("NO_COLOR", "1")
+                    .current_dir(root.path())
+                    .output()
+                    .unwrap();
+            }
+            output
         };
         let before = execute(source);
         let after = execute(&rewrite.rewritten_content);
