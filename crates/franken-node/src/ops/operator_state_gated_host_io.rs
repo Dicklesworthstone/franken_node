@@ -94,6 +94,21 @@ fn protected_destination(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+fn path_requires_directory_target(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    {
+        bytes.ends_with(b"/")
+            || bytes.ends_with(b"\\")
+            || bytes.ends_with(b"/.")
+            || bytes.ends_with(b"\\.")
+    }
+    #[cfg(not(windows))]
+    {
+        bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+    }
+}
+
 /// Fast path for [`protected_destination`] when `path` lies lexically below an
 /// already-canonical `known_canonical_root`: inspects only relative segments
 /// below `known_canonical_root` with `fs::symlink_metadata` (avoiding `O(depth)`
@@ -142,7 +157,7 @@ fn protected_destination_under_root(
                 }
             }
         }
-        if fast_path_ok {
+        if fast_path_ok && (!path_requires_directory_target(path) || previous_is_dir) {
             return Ok(cursor);
         }
     }
@@ -1317,9 +1332,25 @@ mod tests {
         let err = protected_destination_under_root(&through_dangling, &canonical_root).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        // Non-directory ancestor under canonical root must fail closed.
+        // Non-directory ancestor or trailing slash on a regular file must fail closed.
         let under_file = cfg.join("child");
         assert!(protected_destination_under_root(&under_file, &canonical_root).is_err());
+        let file_with_slash = PathBuf::from(format!("{}/", cfg.display()));
+        assert!(protected_destination(&file_with_slash).is_err());
+        assert!(protected_destination_under_root(&file_with_slash, &canonical_root).is_err());
+        let file_with_dot = PathBuf::from(format!("{}/.", cfg.display()));
+        assert!(protected_destination(&file_with_dot).is_err());
+        assert!(protected_destination_under_root(&file_with_dot, &canonical_root).is_err());
+        let dir_with_slash = PathBuf::from(format!("{}/", canonical_root.join("sub").display()));
+        assert_eq!(
+            protected_destination_under_root(&dir_with_slash, &canonical_root).unwrap(),
+            protected_destination(&dir_with_slash).unwrap(),
+        );
+        let dir_with_dot = PathBuf::from(format!("{}/.", canonical_root.join("sub").display()));
+        assert_eq!(
+            protected_destination_under_root(&dir_with_dot, &canonical_root).unwrap(),
+            protected_destination(&dir_with_dot).unwrap(),
+        );
 
         // Path outside canonical root falls back cleanly.
         let outside_file = canonical_outside.join("future.key");

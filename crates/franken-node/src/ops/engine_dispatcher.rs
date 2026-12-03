@@ -4557,11 +4557,27 @@ fn validate_guest_source_spelling(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn path_requires_directory_target(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    {
+        bytes.ends_with(b"/")
+            || bytes.ends_with(b"\\")
+            || bytes.ends_with(b"/.")
+            || bytes.ends_with(b"\\.")
+    }
+    #[cfg(not(windows))]
+    {
+        bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+    }
+}
+
 /// Fast path for canonicalizing a path known to sit under an already-canonical
 /// root directory: verifies each relative segment below `known_root` with
 /// `symlink_metadata` (avoiding `O(depth)` `readlink` walks from `/`), and
 /// falls back to `path.canonicalize()` whenever any segment is a symlink,
-/// `.`/`..`, outside `known_root`, or fails inspection.
+/// `.`/`..`, outside `known_root`, a trailing separator on a non-directory, or
+/// fails inspection.
 fn canonicalize_under_known_canonical_root(path: &Path, known_root: &Path) -> io::Result<PathBuf> {
     if path == known_root {
         return Ok(known_root.to_path_buf());
@@ -4569,6 +4585,7 @@ fn canonicalize_under_known_canonical_root(path: &Path, known_root: &Path) -> io
     if let Ok(rel) = path.strip_prefix(known_root) {
         let mut cursor = known_root.to_path_buf();
         let mut all_plain = true;
+        let mut last_is_dir = true;
         for component in rel.components() {
             let std::path::Component::Normal(segment) = component else {
                 all_plain = false;
@@ -4576,7 +4593,9 @@ fn canonicalize_under_known_canonical_root(path: &Path, known_root: &Path) -> io
             };
             cursor.push(segment);
             match std::fs::symlink_metadata(&cursor) {
-                Ok(meta) if !meta.file_type().is_symlink() => {}
+                Ok(meta) if !meta.file_type().is_symlink() => {
+                    last_is_dir = meta.is_dir();
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -4591,7 +4610,7 @@ fn canonicalize_under_known_canonical_root(path: &Path, known_root: &Path) -> io
                 }
             }
         }
-        if all_plain {
+        if all_plain && (!path_requires_directory_target(path) || last_is_dir) {
             return Ok(cursor);
         }
     }
@@ -33366,6 +33385,25 @@ exec "$2" pinned-worker-image"#,
         assert_eq!(
             super::canonicalize_under_known_canonical_root(&file, &root).unwrap(),
             file.canonicalize().unwrap()
+        );
+        let sub_with_slash = PathBuf::from(format!("{}/", sub.display()));
+        assert_eq!(
+            super::canonicalize_under_known_canonical_root(&sub_with_slash, &root).unwrap(),
+            sub.canonicalize().unwrap()
+        );
+        let sub_with_dot = PathBuf::from(format!("{}/.", sub.display()));
+        assert_eq!(
+            super::canonicalize_under_known_canonical_root(&sub_with_dot, &root).unwrap(),
+            sub.canonicalize().unwrap()
+        );
+        let file_with_slash = PathBuf::from(format!("{}/", file.display()));
+        assert!(file_with_slash.canonicalize().is_err());
+        assert!(super::canonicalize_under_known_canonical_root(&file_with_slash, &root).is_err());
+        let file_with_dot = PathBuf::from(format!("{}/.", file.display()));
+        assert!(file_with_dot.canonicalize().is_err());
+        assert!(super::canonicalize_under_known_canonical_root(&file_with_dot, &root).is_err());
+        assert!(
+            super::canonicalize_under_known_canonical_root(&file.join("child"), &root).is_err()
         );
 
         #[cfg(unix)]
