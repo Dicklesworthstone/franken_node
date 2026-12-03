@@ -337,6 +337,7 @@ impl CapturedEngineResolver {
                     id: target_module.id().to_owned(),
                     syntax: ModuleSyntax::CommonJs,
                     source: String::new(),
+                    typed_hostcall_annotations: None,
                     dependencies: Vec::new(),
                     required_capabilities: BTreeSet::from([
                         RuntimeCapability::ModuleLoad,
@@ -622,6 +623,10 @@ impl CapturedEngineResolver {
             // The policy receives this candidate record, as required by the
             // engine contract. It is not returned to a caller before approval.
             source: self.prepared_sources.source(module).to_owned(),
+            // `module_engine_preparation` refuses any TS capability-intent
+            // annotations (`ERR_MODULE_ENGINE_CAPABILITY_METADATA`), so `None`
+            // preserves canonical legacy record hashes and fail-closed replay.
+            typed_hostcall_annotations: None,
             dependencies: module
                 .dependencies()
                 .iter()
