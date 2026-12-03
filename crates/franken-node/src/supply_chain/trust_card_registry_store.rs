@@ -485,18 +485,39 @@ impl TrustCardRegistryStore {
                 detail: format!("open durable registry store: {err}"),
             }
         })?;
-        for pragma in [
-            "PRAGMA journal_mode=WAL;",
-            "PRAGMA synchronous=FULL;",
-            format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MILLIS};").as_str(),
-        ] {
+        let busy_timeout = format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MILLIS};");
+        connection
+            .query(&busy_timeout)
+            .map_err(|err| TrustCardError::SnapshotWrite {
+                path: db_path.clone(),
+                detail: format!("pragma {busy_timeout}: {err}"),
+            })?;
+        let already_wal = connection
+            .query("PRAGMA journal_mode;")
+            .ok()
+            .is_some_and(|rows| {
+                matches!(
+                    rows.as_slice(),
+                    [row] if matches!(
+                        row.values(),
+                        [SqliteValue::Text(mode)] if mode.eq_ignore_ascii_case("wal")
+                    )
+                )
+            });
+        if !already_wal {
             connection
-                .query(pragma)
+                .query("PRAGMA journal_mode=WAL;")
                 .map_err(|err| TrustCardError::SnapshotWrite {
                     path: db_path.clone(),
-                    detail: format!("pragma {pragma}: {err}"),
+                    detail: format!("pragma PRAGMA journal_mode=WAL;: {err}"),
                 })?;
         }
+        connection
+            .query("PRAGMA synchronous=FULL;")
+            .map_err(|err| TrustCardError::SnapshotWrite {
+                path: db_path.clone(),
+                detail: format!("pragma PRAGMA synchronous=FULL;: {err}"),
+            })?;
         #[cfg(unix)]
         let db_identity = {
             use std::os::unix::fs::MetadataExt as _;

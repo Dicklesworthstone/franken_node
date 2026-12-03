@@ -168,10 +168,10 @@ struct FileFingerprint {
 
 impl FileFingerprint {
     /// True when both snapshots describe the same regular file inode and byte
-    /// length. `fsqlite`'s `PRAGMA journal_mode=WAL` rewrites page 1 in place
-    /// during open (updating `.db` `mtime` without touching `-wal` or length),
-    /// so open-time validation checks identity+length on `.db` alongside an
-    /// exact full fingerprint match on `-wal`.
+    /// length. `fsqlite::Connection::open` (and any non-WAL -> WAL transition)
+    /// may rewrite page 1 in place during open (updating `.db` `mtime` without
+    /// touching `-wal` or length), so open-time validation checks identity+length
+    /// on `.db` alongside an exact full fingerprint match on `-wal`.
     fn same_identity_and_len(&self, other: &Self) -> bool {
         #[cfg(unix)]
         let same_inode = self.dev == other.dev && self.ino == other.ino;

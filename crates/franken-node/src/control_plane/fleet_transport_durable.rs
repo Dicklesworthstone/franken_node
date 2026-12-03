@@ -418,11 +418,7 @@ impl DurableFleetTransport {
     ) -> Result<Connection, FleetTransportError> {
         let connection = Connection::open(db_path.to_string_lossy().as_ref())
             .map_err(|err| FleetTransportError::io(format!("open {}: {err}", db_path.display())))?;
-        for pragma in [
-            "PRAGMA journal_mode=WAL;",
-            "PRAGMA synchronous=FULL;",
-            "PRAGMA foreign_keys=ON;",
-        ] {
+        let set_busy_timeout = || -> Result<(), FleetTransportError> {
             let remaining = deadline
                 .map(|deadline| {
                     deadline
@@ -441,6 +437,31 @@ impl DurableFleetTransport {
             connection
                 .query(&format!("PRAGMA busy_timeout={busy_millis};"))
                 .map_err(|error| FleetTransportError::io(error.to_string()))?;
+            Ok(())
+        };
+        set_busy_timeout()?;
+        let already_wal = connection
+            .query("PRAGMA journal_mode;")
+            .ok()
+            .is_some_and(|rows| {
+                matches!(
+                    rows.as_slice(),
+                    [row] if matches!(
+                        row.values(),
+                        [SqliteValue::Text(mode)] if mode.eq_ignore_ascii_case("wal")
+                    )
+                )
+            });
+        if !already_wal {
+            set_busy_timeout()?;
+            connection
+                .query("PRAGMA journal_mode=WAL;")
+                .map_err(|err| {
+                    FleetTransportError::io(format!("pragma PRAGMA journal_mode=WAL;: {err}"))
+                })?;
+        }
+        for pragma in ["PRAGMA synchronous=FULL;", "PRAGMA foreign_keys=ON;"] {
+            set_busy_timeout()?;
             connection
                 .query(pragma)
                 .map_err(|err| FleetTransportError::io(format!("pragma {pragma}: {err}")))?;

@@ -114,17 +114,35 @@ impl DurableFrankensqliteAdapter {
                 reason: format!("open {}: {err}", db_path.display()),
             }
         })?;
-        for pragma in [
-            "PRAGMA journal_mode=WAL;",
-            "PRAGMA synchronous=FULL;",
-            "PRAGMA busy_timeout=5000;",
-        ] {
+        connection
+            .query("PRAGMA busy_timeout=5000;")
+            .map_err(|err| AdapterError::ConfigValidationFailed {
+                reason: format!("pragma PRAGMA busy_timeout=5000;: {err}"),
+            })?;
+        let already_wal = connection
+            .query("PRAGMA journal_mode;")
+            .ok()
+            .is_some_and(|rows| {
+                matches!(
+                    rows.as_slice(),
+                    [row] if matches!(
+                        row.values(),
+                        [SqliteValue::Text(mode)] if mode.eq_ignore_ascii_case("wal")
+                    )
+                )
+            });
+        if !already_wal {
             connection
-                .query(pragma)
+                .query("PRAGMA journal_mode=WAL;")
                 .map_err(|err| AdapterError::ConfigValidationFailed {
-                    reason: format!("pragma {pragma}: {err}"),
+                    reason: format!("pragma PRAGMA journal_mode=WAL;: {err}"),
                 })?;
         }
+        connection
+            .query("PRAGMA synchronous=FULL;")
+            .map_err(|err| AdapterError::ConfigValidationFailed {
+                reason: format!("pragma PRAGMA synchronous=FULL;: {err}"),
+            })?;
         Ok(connection)
     }
 
