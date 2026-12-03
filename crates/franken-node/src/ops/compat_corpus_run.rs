@@ -744,7 +744,11 @@ fn validate_family_manifest(
     if manifest.cases.len() > MAX_CORPUS_TOTAL_CASES {
         bail!("corpus exceeds the {MAX_CORPUS_TOTAL_CASES}-case bound; refusing to run");
     }
-    if manifest.cases.iter().any(|case| case.project_files.is_some()) {
+    if manifest
+        .cases
+        .iter()
+        .any(|case| case.project_files.is_some())
+    {
         if manifest.schema_version != PROJECT_CORPUS_FIXTURE_SCHEMA_VERSION {
             bail!("project_files requires {PROJECT_CORPUS_FIXTURE_SCHEMA_VERSION}");
         }
@@ -760,7 +764,10 @@ fn validate_project_layout(manifest: &CorpusFamilyManifest) -> Result<()> {
             continue;
         };
         if files.len() > MAX_PROJECT_FILES_PER_CASE {
-            bail!("project case {} exceeds the additional file count limit", case.id);
+            bail!(
+                "project case {} exceeds the additional file count limit",
+                case.id
+            );
         }
         let entry = canonical_project_path(&case.file)?;
         let root = entry
@@ -781,7 +788,11 @@ fn validate_project_layout(manifest: &CorpusFamilyManifest) -> Result<()> {
             }
         }
         for path in &paths {
-            if path.ancestors().skip(1).any(|parent| paths.contains(parent)) {
+            if path
+                .ancestors()
+                .skip(1)
+                .any(|parent| paths.contains(parent))
+            {
                 bail!("project file/directory collision at {}", path.display());
             }
         }
@@ -795,15 +806,22 @@ fn validate_project_layout(manifest: &CorpusFamilyManifest) -> Result<()> {
             .ancestors()
             .any(|p| Some(p) != own_root && roots.contains(p))
         {
-            bail!("corpus case {} overlaps another case's project root", case.id);
+            bail!(
+                "corpus case {} overlaps another case's project root",
+                case.id
+            );
         }
     }
     Ok(())
 }
 
 fn canonical_project_path(name: &str) -> Result<&Path> {
-    if name.is_empty() || name.len() > 4096 || name.trim() != name || name.starts_with('-')
-        || name.contains(['\\', ':']) || name.chars().any(char::is_control)
+    if name.is_empty()
+        || name.len() > 4096
+        || name.trim() != name
+        || name.starts_with('-')
+        || name.contains(['\\', ':'])
+        || name.chars().any(char::is_control)
         || name.split('/').count() > 64
         || name.split('/').any(|part| {
             matches!(part, "" | "." | "..")
@@ -1317,7 +1335,10 @@ fn add_bounded_bytes(total: &mut usize, added: usize, limit: usize, label: &str)
 /// exposes 128 digest bits.
 pub fn content_addressed_corpus_version(snapshot: &CorpusSnapshot) -> Result<String> {
     let mut hasher = Sha256::new();
-    let has_projects = snapshot.cases.iter().any(|case| case.project_files.is_some());
+    let has_projects = snapshot
+        .cases
+        .iter()
+        .any(|case| case.project_files.is_some());
     if has_projects {
         hasher.update(b"ccg_corpus_content_version_v3\0");
     } else {
@@ -1502,7 +1523,13 @@ fn configure_runtime_leg_environment(command: &mut Command, suppress_runtime_war
 /// This input policy does not sandbox arbitrary guest filesystem or network I/O.
 #[cfg(feature = "engine")]
 fn remove_project_loader_overrides(command: &mut Command) {
-    for key in ["NODE_OPTIONS", "NODE_PATH", "BUN_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
+    for key in [
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "BUN_OPTIONS",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
         command.env_remove(key);
     }
 }
@@ -2087,6 +2114,23 @@ fn sanitize_reason_excerpt(bytes: &[u8]) -> String {
     cleaned
 }
 
+#[cfg(feature = "engine")]
+fn create_corpus_state_home() -> Result<tempfile::TempDir> {
+    let state_home = tempfile::TempDir::new().context("create corpus state home dir")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(state_home.path(), std::fs::Permissions::from_mode(0o700))
+            .context("secure corpus state home dir")?;
+    }
+    Ok(state_home)
+}
+
+#[cfg(any(feature = "engine", test))]
+const fn should_rotate_corpus_state_home(observation: &RuntimeLegObservation) -> bool {
+    observation.timed_out || observation.exit_code.is_none()
+}
+
 /// Execute the full corpus. Returns per-case outcomes in corpus order.
 ///
 /// Fail-closed preconditions: bun must be on PATH and the current binary must
@@ -2111,15 +2155,9 @@ pub fn run_corpus(
         crate::resolve_product_cli_executable().context("resolve current executable")?;
 
     // Isolate protected native-session evidence in a run-scoped state home
-    // outside every workspace/case root so repeated 560-case corpus sweeps
-    // never exhaust the operator's global `~/.local/state/franken-node` store.
-    let state_home = tempfile::TempDir::new().context("create corpus state home dir")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(state_home.path(), std::fs::Permissions::from_mode(0o700))
-            .context("secure corpus state home dir")?;
-    }
+    // outside every workspace/case root so repeated corpus sweeps never exhaust
+    // the operator's global `~/.local/state/franken-node` store.
+    let mut state_home = create_corpus_state_home()?;
 
     // Bootstrap ONE fail-closed-valid workspace template exactly as an
     // operator would (`franken-node init`), then clone it into every leg. The
@@ -2356,6 +2394,15 @@ pub fn run_corpus(
                 (bun_leg, node_leg, franken_leg)
             }
         };
+
+        // A timed-out or signal-killed native process bypasses `Drop` and leaves
+        // an unfinalized pending reservation (`MAX_OUTCOME_BYTES`) in
+        // `native-sessions.db`. Rotate the scratch state home after such a leg
+        // so a burst of slow cases cannot exhaust `MAX_RESERVED_BYTES` and
+        // poison later API families in the same corpus sweep.
+        if should_rotate_corpus_state_home(&franken_leg.observation) {
+            state_home = create_corpus_state_home()?;
+        }
 
         // Adjudicate through the real N-version oracle. Node is the
         // compatibility spec; bun is a second reference. The native engine is
@@ -2703,7 +2750,11 @@ fn stage_snapshot_case(case: &SnapshotCase, family: &SnapshotFamily, sandbox: &P
         &case.source_bytes,
         "corpus case",
     )?;
-    for support in case.project_files.as_deref().unwrap_or(&family.support_files) {
+    for support in case
+        .project_files
+        .as_deref()
+        .unwrap_or(&family.support_files)
+    {
         write_staged_input(
             sandbox,
             &support.staged_relative_path,
@@ -4779,5 +4830,31 @@ mod lockstep_pass_policy_tests {
                 .contains("unless franken matches the node reference"),
             "got {error}"
         );
+    }
+
+    #[test]
+    fn corpus_state_home_rotates_after_timed_out_or_signaled_franken_leg() {
+        let mut exited = observation('a', 10);
+        assert!(!should_rotate_corpus_state_home(&exited));
+
+        exited.exit_code = Some(1);
+        assert!(!should_rotate_corpus_state_home(&exited));
+
+        let mut timed_out = observation('a', 10_005);
+        timed_out.timed_out = true;
+        timed_out.exit_code = None;
+        timed_out.termination_kind = "timed_out".to_string();
+        assert!(should_rotate_corpus_state_home(&timed_out));
+
+        let mut timed_out_with_code = observation('a', 10_005);
+        timed_out_with_code.timed_out = true;
+        timed_out_with_code.exit_code = Some(0);
+        timed_out_with_code.termination_kind = "timed_out".to_string();
+        assert!(should_rotate_corpus_state_home(&timed_out_with_code));
+
+        let mut signaled = observation('a', 42);
+        signaled.exit_code = None;
+        signaled.termination_kind = "signaled".to_string();
+        assert!(should_rotate_corpus_state_home(&signaled));
     }
 }
