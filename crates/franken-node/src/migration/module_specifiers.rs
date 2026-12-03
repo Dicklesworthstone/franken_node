@@ -10,10 +10,8 @@ use std::time::{Duration, Instant};
 use tree_sitter::Node;
 
 // Reuse the native capture decoder without depending on its Unix filesystem
-// host. This same pure source also serves the focused migration build hosts.
-#[path = "../supply_chain/module_string_literals.rs"]
-mod string_literals;
-use string_literals::append_cooked_segment;
+// host. This same pure module also serves the focused migration build hosts.
+use crate::supply_chain::module_resolution_graph::string_literals::append_cooked_segment;
 
 #[path = "source_syntax.rs"]
 mod source_syntax;

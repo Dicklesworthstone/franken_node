@@ -28,9 +28,8 @@ pub mod package_targets;
 #[path = "module_dependency_topology.rs"]
 pub mod dependency_topology;
 
-// Native capture and the portable migration parser include this same pure
-// cooked-string codec, with their own source and output budgets.
-#[cfg(unix)]
+// Native capture and the portable migration parser share this single pure
+// cooked-string codec, each enforcing its own source and output budgets.
 #[path = "module_string_literals.rs"]
 pub(crate) mod string_literals;
 
