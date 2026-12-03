@@ -111,14 +111,21 @@ fn protected_destination_under_root(
         let mut cursor = known_canonical_root.to_path_buf();
         let mut components = rel.components();
         let mut fast_path_ok = true;
+        let mut previous_is_dir = true;
         while let Some(component) = components.next() {
+            if !previous_is_dir {
+                fast_path_ok = false;
+                break;
+            }
             let Component::Normal(segment) = component else {
                 fast_path_ok = false;
                 break;
             };
             cursor.push(segment);
             match fs::symlink_metadata(&cursor) {
-                Ok(meta) if !meta.file_type().is_symlink() => {}
+                Ok(meta) if !meta.file_type().is_symlink() => {
+                    previous_is_dir = meta.is_dir();
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     for rest in components {
                         let Component::Normal(tail_segment) = rest else {
