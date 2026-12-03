@@ -22172,6 +22172,58 @@ mod init_tests {
     }
 
     #[test]
+    fn try_parse_cli_from_run_fast_path_matches_full_cli_parser() {
+        let valid_cases: &[&[&str]] = &[
+            &["franken-node", "run", "hello.js"],
+            &[
+                "franken-node",
+                "run",
+                "--console-only",
+                "--policy",
+                "balanced",
+                "hello.js",
+            ],
+            &[
+                "franken-node",
+                "run",
+                "--frozen-modules",
+                "--frozen-module-symlinks=false",
+                "-C",
+                "custom-cond",
+                "--policy",
+                "strict",
+                "app.mjs",
+                "--",
+                "--flag",
+                "value",
+            ],
+            &["franken-node", "run"],
+            &["franken-node", "init", "--profile", "balanced"],
+        ];
+        for argv in valid_cases {
+            let fast = try_parse_cli_from(*argv).expect("fast path should succeed");
+            let full = <cli::Cli as clap::Parser>::try_parse_from(*argv)
+                .expect("full parser should succeed");
+            assert_eq!(format!("{fast:?}"), format!("{full:?}"), "argv={argv:?}");
+        }
+
+        let fallback_error_cases: &[&[&str]] = &[
+            &["franken-node", "run", "--help"],
+            &["franken-node", "run", "--version"],
+            &["franken-node", "run", "--json", "--console-only", "app.js"],
+            &["franken-node", "run", "--unknown-flag", "app.js"],
+            &["franken-node", "--version"],
+        ];
+        for argv in fallback_error_cases {
+            let fast = try_parse_cli_from(*argv).expect_err("fast path should fall back to error");
+            let full = <cli::Cli as clap::Parser>::try_parse_from(*argv)
+                .expect_err("full parser should error");
+            assert_eq!(fast.kind(), full.kind(), "argv={argv:?}");
+            assert_eq!(fast.to_string(), full.to_string(), "argv={argv:?}");
+        }
+    }
+
+    #[test]
     fn init_flags_are_mutually_exclusive() {
         assert!(validate_init_flags(false, false).is_ok());
         assert!(validate_init_flags(true, false).is_ok());
@@ -50730,8 +50782,50 @@ fn clap_json_error_surface() -> (&'static str, &'static str) {
     }
 }
 
+/// Fast-path CLI wrapper for `franken-node run ...` that avoids constructing
+/// the full ~9.7k-line multi-subcommand `clap::Command` tree on every script
+/// execution. Any parse failure (including `--help`, `-h`, `--version`, `-V`,
+/// flag conflicts, or unknown flags) falls back unconditionally to `Cli`,
+/// guaranteeing byte-for-byte identical help, version, and error behavior.
+#[derive(Debug, clap::Parser)]
+#[command(
+    name = "franken-node",
+    version,
+    about,
+    long_about = None,
+    propagate_version = true
+)]
+struct RunOnlyCli {
+    #[command(subcommand)]
+    command: RunOnlyCommand,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum RunOnlyCommand {
+    /// Run app under policy-governed runtime controls.
+    Run(cli::RunArgs),
+}
+
+fn try_parse_cli_from<I, T>(args: I) -> std::result::Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    if args.get(1).is_some_and(|arg| arg == "run")
+        && let Ok(RunOnlyCli {
+            command: RunOnlyCommand::Run(run_args),
+        }) = RunOnlyCli::try_parse_from(args.iter())
+    {
+        return Ok(Cli {
+            command: Command::Run(run_args),
+        });
+    }
+    Cli::try_parse_from(args)
+}
+
 fn parse_cli() -> Cli {
-    match Cli::try_parse() {
+    match try_parse_cli_from(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {
             if clap_error_should_emit_json(&err) {
