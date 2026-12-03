@@ -69,7 +69,6 @@ mod observability {
 }
 #[allow(dead_code)]
 mod security {
-    pub use frankenengine_node::security::conformal;
     #[path = "constant_time.rs"]
     pub mod constant_time;
     #[path = "crypto.rs"]
