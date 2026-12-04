@@ -1906,6 +1906,7 @@ mod tests {
             ("schema_version", json!("franken-node/incident-native-counterfactual/v1")),
             ("schema_version", json!("franken-node/incident-native-counterfactual/v2")),
             ("schema_version", json!("franken-node/incident-native-counterfactual/v3")),
+            ("schema_version", json!("franken-node/incident-native-counterfactual/v4")),
         ] {
             let mut changed = original.clone();
             changed[field] = replacement;

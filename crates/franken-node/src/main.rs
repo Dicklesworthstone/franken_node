@@ -31721,6 +31721,30 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 "incident-native-counterfactual/v3",
                 "baseline engine-stop prefix verified; original-policy equivalence unavailable",
             ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v4",
+                "incident-native-counterfactual/v4",
+                "baseline guest execution, original policy decisions and ordered process inputs verified",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v4",
+                "incident-native-counterfactual/v4",
+                "baseline ordered uncaught-exception prefix verified; original-policy equivalence unavailable",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_ENGINE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v4",
+                "incident-native-counterfactual/v4",
+                "baseline ordered engine-stop prefix verified; original-policy equivalence unavailable",
+            ),
             _ => anyhow::bail!("native counterfactual returned an unsupported verification scope"),
         };
         let mut report = serde_json::json!({
@@ -31752,15 +31776,31 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
         if args.json {
             println!("{}", counterfactual_to_json(&report)?);
         } else {
+            let (consumed_inputs, captured_inputs) = outcome
+                .ordered_effects
+                .as_ref()
+                .map(|effects| (effects.consumed_effects, effects.captured_effects))
+                .unwrap_or((outcome.consumed_host_effects, outcome.captured_host_effects));
             println!(
                 "native counterfactual: incident={} denied={} terminal={:?} captured_inputs_consumed={}/{}",
                 bundle.incident_id,
                 outcome.denied_capabilities.join(","),
                 outcome.terminal_state,
-                outcome.consumed_host_effects,
-                outcome.captured_host_effects,
+                consumed_inputs,
+                captured_inputs,
             );
             println!("  {baseline_description}");
+            if let Some(effects) = &outcome.ordered_effects {
+                println!(
+                    "  ordered inputs: host_io={}/{} process={}/{} unused={} prefix={}",
+                    outcome.consumed_host_effects,
+                    outcome.captured_host_effects,
+                    effects.consumed_process_effects,
+                    effects.captured_process_effects,
+                    effects.unused_original_effects,
+                    effects.consumed_prefix_sha256,
+                );
+            }
             println!(
                 "  capability restriction observed; policy rollout and replay certification unavailable"
             );

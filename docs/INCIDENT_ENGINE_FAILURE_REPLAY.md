@@ -140,16 +140,19 @@ the attempt, even if the guest catches the error. No live filesystem,
 network, environment, entropy or process operation supplies missing data.
 Changed branches that require unrecorded results are therefore refused.
 
-Both executions share one supervised Linux worker and one total deadline,
+Baseline verification and restricted executions share one supervised Linux worker
+and one total deadline,
 including startup and protocol draining. The worker must terminate and its
 response must match the exact request before the parent accepts observations.
-Process-authorized captures and removing `module_load` are currently refused;
-the latter would remove the authority needed to enter the frozen program.
+Process-authorized captures use the ordered-input path described below.
+Removing `module_load` remains refused because it would remove the authority
+needed to enter the frozen program.
 The engine's intrinsic `vm_dispatch`, `heap_allocate`, and `console`
 capabilities cannot be removed through package declarations and are also
 refused as restrictions. Captured ambient process-shape authority is preserved.
 
-Completed originals produce `franken-node/incident-native-counterfactual/v1`.
+Without process authority, completed originals produce
+`franken-node/incident-native-counterfactual/v1`.
 Certified uncaught-exception originals produce
 `franken-node/incident-native-counterfactual/v2`, with execution scope
 `certified_failure_prefix_capability_attenuation`. Certified engine-stop
@@ -178,6 +181,56 @@ The unused original inputs remain visible in the report. Both executions may
 have terminal class `engine_failure` while stopping for different reasons;
 inspect the branch diagnostic and consumed inputs as well as
 `terminal_state_matches_original`.
+
+### Process-authorized captures
+
+A completed, frozen capture with recorded process preparation and an exact
+global host-effect journal can also seed a native counterfactual. For example,
+`--deny-capability process_spawn` tests where the captured program stops when
+process creation is removed. Denying an unrelated grant can continue consuming
+the recorded process result and later filesystem inputs. The counterfactual
+never launches the original executable, consults a live process policy, or
+acquires new process authority. Process request preparation and results come
+only from the authenticated capture; dispatch and cleanup remain inert under
+an expired process authority.
+
+The global journal preserves the order of filesystem/network inputs and process
+outcomes. A branch may consume an exact prefix; it cannot skip a process result
+to reach a later filesystem result, reorder requests, or obtain a missing
+result from the host. Caught preparation mismatches remain fatal to verification.
+The captured process exception-provenance floor is retained.
+
+The engine's exact replay journal still requires complete consumption. When a
+restriction stops before the original journal ends, the first restricted run's
+typed unused-suffix result is used only to identify a candidate prefix. One fresh
+restricted run must then consume that exact original prefix, close the execution
+cell successfully, and produce a certified terminal observation. The discovery
+run is never reported as a successful branch. There is at most one such rerun;
+baseline verification and both restricted runs share the same total timeout.
+
+Process-authorized reports use `franken-node/incident-native-counterfactual/v4`
+and the `incident-native-counterfactual/v4` digest domain. Their execution scope
+distinguishes a completed original from a certified guest-exception or engine-stop
+prefix:
+
+- `ordered_captured_inputs_capability_attenuation`
+- `ordered_certified_failure_prefix_capability_attenuation`
+- `ordered_certified_engine_failure_prefix_capability_attenuation`
+
+The optional `execution.ordered_effects` object reports captured, consumed, and
+unused counts for the complete journal and its process entries, plus
+`consumed_prefix_sha256`. The parent independently binds these observations to
+the authenticated journal's exact ordered prefix. Existing `captured_host_effects`,
+`consumed_host_effects`, and `unused_original_host_effects` continue to count only
+host-I/O entries; they do not silently acquire a different meaning. Older report
+versions omit `ordered_effects`.
+
+The original-failure requirements still apply. A process outcome alone does not
+certify an original exception, engine stop, interruption, or unresolved cleanup.
+Original failures without a complete sealed failure context remain ineligible.
+Unsupported effect origins and incomplete preparation are refused. These reports
+remain observations of capability restriction, with no promotion, replay, or
+alternative-policy certification.
 
 ## Required finalization
 
