@@ -147,6 +147,17 @@ signing authorities. Existing signed transcripts remain authenticatable;
 new policies pinning the strengthened commitments will not match older
 workflow commitments. Obtain new workflow results when migrating such policies.
 
+For `long_term_validation`, new results use the
+`frankenengine-verifier-sdk:ltv-verification-request:v2:` domain and commit the
+complete retained evidence and independently approved witness/suite policy.
+Prepare the expected digest with `long_term_verification_request_hash` from the
+trusted request. This distinguishes different as-of times, witness keys,
+quorums, compromise policies and proofs even when their artifact markers and
+passing verdicts are identical. Older marker-only commitments remain
+authenticatable but cannot match this stronger policy. See
+[Long-term verification](LONG_TERM_VERIFICATION.md) for the encoding and Rust
+example.
+
 ## Evidence boundary
 
 Matching a policy authenticates the selected signer's recorded workflow and

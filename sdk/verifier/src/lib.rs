@@ -113,6 +113,8 @@ const MIGRATION_EQUIVALENCE_BINDING_HASH_DOMAIN: &[u8] =
     b"frankenengine-verifier-sdk:migration-equivalence-binding:v1:";
 const LONG_TERM_ARTIFACT_MARKER_HASH_DOMAIN: &[u8] =
     b"frankenengine-verifier-sdk:ltv-artifact-marker:v1:";
+const LONG_TERM_VERIFICATION_REQUEST_HASH_DOMAIN: &[u8] =
+    b"frankenengine-verifier-sdk:ltv-verification-request:v2:";
 const MMR_ROOT_REATTESTATION_HASH_DOMAIN: &[u8] = b"mmr_root_reattestation_v1:";
 const MMR_ROOT_WITNESS_HASH_DOMAIN: &[u8] = b"mmr_root_witness_v1:";
 const MMR_LEAF_HASH_DOMAIN: &[u8] = b"mmr_proofs_leaf_v1:";
@@ -1311,6 +1313,11 @@ impl VerifierSdk {
     /// REQUIRED (bd-7fubt): without it the witness receipt would be checked
     /// against the signer set it carries itself, which any forger can choose.
     /// There is no built-in witness root, by design.
+    ///
+    /// The result's `artifact_binding_hash` commits to the complete request,
+    /// including the as-of time, retained proof and independently selected
+    /// witness/suite policy. Use [`long_term_verification_request_hash`] to pin
+    /// this request in a [`SignedSessionPolicy`] before receiving its result.
     pub fn verify_as_of_ltv(
         &self,
         evidence: &LongTermVerificationEvidence,
@@ -1329,7 +1336,7 @@ impl VerifierSdk {
             VerificationOperation::LongTermValidation,
             verdict,
             verification.checked_assertions,
-            verification.artifact_binding_hash,
+            long_term_verification_request_hash(evidence, witness_anchor)?,
         )
     }
 
@@ -3025,7 +3032,6 @@ fn validate_session_provenance(session: &VerificationSession) -> Result<(), Veri
 #[derive(Debug)]
 struct LongTermEvidenceVerification {
     checked_assertions: Vec<AssertionResult>,
-    artifact_binding_hash: String,
 }
 
 impl LongTermEvidenceVerification {
@@ -3044,12 +3050,53 @@ struct LongTermWitnessVerification {
     threshold: u32,
 }
 
+/// Commit to an exact LTV verification request for an independently prepared
+/// [`SignedSessionStepPolicy`]. This is a request digest, not verification of
+/// the evidence, its signatures or the supplied authority.
+///
+/// The v2 domain is followed by compact serde JSON for the two-element array
+/// `[evidence, witness_anchor]`. All fields and ordered collections retain their
+/// typed serialization, including the requested as-of time, complete witness
+/// proof, quorum keys, suite validity intervals and compromise records. Raw
+/// input JSON whitespace is not part of this typed commitment. Serialization is
+/// streamed into SHA-256 without allocating another copy of the evidence.
+///
+/// Derive this value from the caller's expected evidence and independently
+/// approved anchor, never from the candidate session. An artifact marker alone
+/// cannot distinguish a different evaluation time or trust policy. Historical
+/// transcripts retain their original signatures; this stronger commitment is
+/// required only by new results and policies that explicitly pin it.
+pub fn long_term_verification_request_hash(
+    evidence: &LongTermVerificationEvidence,
+    witness_anchor: &LongTermWitnessTrustAnchor,
+) -> VerifierSdkResult<String> {
+    struct HashWriter(Sha256);
+
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = HashWriter(Sha256::new());
+    writer.0.update(LONG_TERM_VERIFICATION_REQUEST_HASH_DOMAIN);
+    serde_json::to_writer(&mut writer, &(evidence, witness_anchor)).map_err(|_| {
+        VerifierSdkError::Json("long-term verification request serialization failed".into())
+    })?;
+    Ok(hex::encode(writer.0.finalize()))
+}
+
 fn verify_long_term_evidence(
     evidence: &LongTermVerificationEvidence,
     witness_anchor: &LongTermWitnessTrustAnchor,
 ) -> LongTermEvidenceVerification {
     let mut assertions = Vec::new();
-    let artifact_binding_hash = long_term_artifact_marker_hash(&evidence.artifact);
+    let artifact_marker_hash = long_term_artifact_marker_hash(&evidence.artifact);
 
     push_long_term_assertion(
         &mut assertions,
@@ -3076,7 +3123,7 @@ fn verify_long_term_evidence(
         || "as_of_unix_seconds must be nonzero".to_string(),
     );
     let marker_ok = validate_long_term_artifact(&evidence.artifact)
-        .map(|()| constant_time_eq(&artifact_binding_hash, &evidence.artifact.marker_hash))
+        .map(|()| constant_time_eq(&artifact_marker_hash, &evidence.artifact.marker_hash))
         .unwrap_or(false);
     push_long_term_assertion(
         &mut assertions,
@@ -3091,7 +3138,7 @@ fn verify_long_term_evidence(
         || {
             format!(
                 "artifact marker mismatch: expected={} actual={}",
-                artifact_binding_hash, evidence.artifact.marker_hash
+                artifact_marker_hash, evidence.artifact.marker_hash
             )
         },
     );
@@ -3232,7 +3279,6 @@ fn verify_long_term_evidence(
 
     LongTermEvidenceVerification {
         checked_assertions: assertions,
-        artifact_binding_hash,
     }
 }
 
@@ -6282,7 +6328,11 @@ mod tests {
 
         assert_eq!(result.operation, VerificationOperation::LongTermValidation);
         assert_eq!(result.verdict, VerificationVerdict::Pass);
-        assert_eq!(result.artifact_binding_hash, evidence.artifact.marker_hash);
+        assert_eq!(
+            result.artifact_binding_hash,
+            long_term_verification_request_hash(&evidence, &witness_anchor_for(&evidence)).unwrap()
+        );
+        assert_ne!(result.artifact_binding_hash, evidence.artifact.marker_hash);
         assert!(result.checked_assertions.iter().any(|assertion| {
             matches!(
                 assertion.assertion.as_str(),
@@ -6467,7 +6517,10 @@ mod tests {
             "builder-produced LTV evidence should verify",
         );
         assert_eq!(result.verdict, VerificationVerdict::Pass);
-        assert_eq!(result.artifact_binding_hash, evidence.artifact.marker_hash);
+        assert_eq!(
+            result.artifact_binding_hash,
+            long_term_verification_request_hash(&evidence, &witness_anchor_for(&evidence)).unwrap()
+        );
         assert_eq!(evidence.suite_records, request.suite_records);
     }
 
