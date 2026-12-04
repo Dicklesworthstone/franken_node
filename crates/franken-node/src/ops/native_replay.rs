@@ -2475,12 +2475,150 @@ mod denied_capability {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
+mod memory_budget {
+    /// A memory stop is a failed execution prefix, including when interpreter
+    /// initialization itself exceeds the configured ceiling. Its two limits
+    /// belong to one execution profile; matching each against a different lane
+    /// would authenticate a budget which the original run never received.
+    pub(super) fn validate_memory_budget(
+        requested_bytes: u64,
+        max_bytes: u64,
+        requested_heap_objects: u32,
+        max_heap_objects: u32,
+        profiles: &[(u64, u32)],
+        diagnostic: &str,
+        has_failure_context: bool,
+    ) -> Result<(), String> {
+        if max_bytes == 0 || max_heap_objects == 0 {
+            return Err("captured memory limits must be positive".to_string());
+        }
+        if !has_failure_context {
+            return Err("captured memory stop requires a sealed failure context".to_string());
+        }
+        if !profiles.contains(&(max_bytes, max_heap_objects)) {
+            return Err(
+                "captured memory limits do not belong to a single captured execution profile"
+                    .to_string(),
+            );
+        }
+        // The engine uses MAX as an accounting-overflow sentinel and refuses
+        // it even with a configured MAX ceiling. Treating equality as an
+        // ordinary in-budget allocation would erase that fail-closed stop.
+        if requested_bytes != u64::MAX
+            && requested_bytes <= max_bytes
+            && requested_heap_objects <= max_heap_objects
+        {
+            return Err(
+                "captured memory stop does not exceed a limit or identify accounting overflow"
+                    .to_string(),
+            );
+        }
+        if diagnostic
+            != format!(
+                "memory budget exceeded: requested {requested_heap_objects} heap objects / {requested_bytes} bytes, limits {max_heap_objects} heap objects / {max_bytes} bytes"
+            )
+        {
+            return Err(
+                "captured memory stop does not match its exact native diagnostic".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn diagnostic(bytes: u64, max_bytes: u64, objects: u32, max_objects: u32) -> String {
+            format!(
+                "memory budget exceeded: requested {objects} heap objects / {bytes} bytes, limits {max_objects} heap objects / {max_bytes} bytes"
+            )
+        }
+
+        #[test]
+        fn memory_stop_contract_accepts_independent_limits_and_accounting_overflow() {
+            for (bytes, max_bytes, objects, max_objects) in [
+                (65, 64, 100, 100),
+                (64, 64, 101, 100),
+                (65, 64, 101, 100),
+                (u64::MAX, u64::MAX, u32::MAX, u32::MAX),
+                (u64::MAX, 64, 0, 100),
+            ] {
+                validate_memory_budget(
+                    bytes,
+                    max_bytes,
+                    objects,
+                    max_objects,
+                    &[(max_bytes, max_objects)],
+                    &diagnostic(bytes, max_bytes, objects, max_objects),
+                    true,
+                )
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn memory_stop_contract_rejects_mixed_profiles_unexceeded_limits_and_missing_context() {
+            let profiles = [(64, 100), (512, 1000)];
+            for (bytes, max_bytes, objects, max_objects, has_context, expected) in [
+                (65, 64, 100, 100, false, "sealed failure context"),
+                (
+                    513,
+                    512,
+                    100,
+                    100,
+                    true,
+                    "single captured execution profile",
+                ),
+                (
+                    65,
+                    64,
+                    1001,
+                    1000,
+                    true,
+                    "single captured execution profile",
+                ),
+                (65, 63, 100, 100, true, "single captured execution profile"),
+                (64, 64, 100, 100, true, "does not exceed a limit"),
+                (63, 64, 99, 100, true, "does not exceed a limit"),
+                (1, 0, 100, 100, true, "must be positive"),
+                (65, 64, 1, 0, true, "must be positive"),
+            ] {
+                let error = validate_memory_budget(
+                    bytes,
+                    max_bytes,
+                    objects,
+                    max_objects,
+                    &profiles,
+                    &diagnostic(bytes, max_bytes, objects, max_objects),
+                    has_context,
+                )
+                .unwrap_err();
+                assert!(error.contains(expected), "{error}");
+            }
+            for text in [
+                "uncaught exception: memory budget exceeded",
+                "memory budget exceeded: requested 100 heap objects / 65 bytes, limits 100 heap objects / 63 bytes",
+                "memory budget exceeded: requested 100 heap objects / 65 bytes, limits 100 heap objects / 64 bytes\n",
+            ] {
+                assert!(
+                    validate_memory_budget(65, 64, 100, 100, &profiles, text, true)
+                        .unwrap_err()
+                        .contains("exact native diagnostic"),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(feature = "engine")]
 pub use engine::{CapturedModuleSources, CapturingProcessSpawnProvider};
 
 #[cfg(feature = "engine")]
 mod engine {
     use super::denied_capability::validate_denied_capability;
+    use super::memory_budget::validate_memory_budget;
     use base64::Engine as _;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
@@ -3337,6 +3475,12 @@ mod engine {
         InstructionBudgetExhausted {
             budget: u64,
         },
+        MemoryBudgetExceeded {
+            requested_bytes: u64,
+            max_bytes: u64,
+            requested_heap_objects: u32,
+            max_heap_objects: u32,
+        },
         ConsoleBudgetExceeded {
             entries: usize,
             max_entries: usize,
@@ -3355,6 +3499,17 @@ mod engine {
             InterpreterError::BudgetExhausted { budget, .. } => {
                 Some(EngineFailureReason::InstructionBudgetExhausted { budget: *budget })
             }
+            InterpreterError::MemoryBudgetExceeded {
+                requested_bytes,
+                max_bytes,
+                requested_heap_objects,
+                max_heap_objects,
+            } => Some(EngineFailureReason::MemoryBudgetExceeded {
+                requested_bytes: *requested_bytes,
+                max_bytes: *max_bytes,
+                requested_heap_objects: *requested_heap_objects,
+                max_heap_objects: *max_heap_objects,
+            }),
             InterpreterError::ConsoleBudgetExceeded {
                 entries,
                 max_entries,
@@ -3422,6 +3577,27 @@ mod engine {
                     {
                         return Err("captured instruction limit does not belong to either captured execution profile".to_string());
                     }
+                }
+                EngineFailureReason::MemoryBudgetExceeded {
+                    requested_bytes,
+                    max_bytes,
+                    requested_heap_objects,
+                    max_heap_objects,
+                } => {
+                    let profiles = [
+                        InterpreterConfig::deterministic_from_config(&payload.runtime.execution),
+                        InterpreterConfig::throughput_from_config(&payload.runtime.execution),
+                    ]
+                    .map(|profile| (profile.max_total_memory_bytes, profile.max_heap_objects));
+                    validate_memory_budget(
+                        *requested_bytes,
+                        *max_bytes,
+                        *requested_heap_objects,
+                        *max_heap_objects,
+                        &profiles,
+                        &self.diagnostic,
+                        self.failure_context.is_some(),
+                    )?;
                 }
                 EngineFailureReason::ConsoleBudgetExceeded {
                     entries,
@@ -4524,11 +4700,12 @@ mod engine {
                 InterpreterError::UncaughtException { .. }
                     | InterpreterError::CapabilityDenied { .. }
                     | InterpreterError::BudgetExhausted { .. }
+                    | InterpreterError::MemoryBudgetExceeded { .. }
                     | InterpreterError::ConsoleBudgetExceeded { .. }
             )
         ) {
             return Err(
-                "native failure replay requires a certified guest exception, capability denial, instruction-budget stop, or console-budget stop"
+                "native failure replay requires a certified guest exception, capability denial, instruction-budget stop, memory-budget stop, or console-budget stop"
                     .to_string(),
             );
         }
@@ -4582,6 +4759,13 @@ mod engine {
                 let diagnostic = error.to_string();
                 if let EngineFailureReason::CapabilityDenied { capability } = &reason {
                     validate_denied_capability(capability, &diagnostic, failure_context.is_some())?;
+                }
+                if matches!(&reason, EngineFailureReason::MemoryBudgetExceeded { .. })
+                    && failure_context.is_none()
+                {
+                    return Err(
+                        "captured memory stop requires a sealed failure context".to_string()
+                    );
                 }
                 CapturedAttempt::EngineFailure(CapturedEngineFailure {
                     trace_id: trace_id.to_string(),
@@ -4770,7 +4954,7 @@ mod engine {
         }
 
         /// Capture a finalized guest exception, native capability denial,
-        /// instruction-budget stop, or console-budget stop. This entrypoint never
+        /// instruction-budget, memory-budget, or console-budget stop. This entrypoint never
         /// infers a failure's cause from a log line, guest value, watchdog exit,
         /// or wall-clock time.
         /// Authenticate the containing record before replaying these inputs.
@@ -9147,6 +9331,148 @@ mod engine {
             .expect("capture the same finalized native stop explicitly");
             assert_eq!(capture, explicit);
             capture
+        }
+
+        #[test]
+        fn memory_failure_classification_binds_the_typed_engine_error_and_one_profile() {
+            let runtime = RuntimeConfig::default();
+            let profiles = [
+                InterpreterConfig::deterministic_from_config(&runtime.execution),
+                InterpreterConfig::throughput_from_config(&runtime.execution),
+            ]
+            .map(|profile| (profile.max_total_memory_bytes, profile.max_heap_objects));
+            for (max_bytes, max_heap_objects) in profiles {
+                for (requested_bytes, requested_heap_objects) in [
+                    (max_bytes + 1, max_heap_objects),
+                    (max_bytes, max_heap_objects + 1),
+                ] {
+                    let error = InterpreterError::MemoryBudgetExceeded {
+                        requested_bytes,
+                        max_bytes,
+                        requested_heap_objects,
+                        max_heap_objects,
+                    };
+                    assert_eq!(
+                        engine_failure_reason(&error),
+                        Some(EngineFailureReason::MemoryBudgetExceeded {
+                            requested_bytes,
+                            max_bytes,
+                            requested_heap_objects,
+                            max_heap_objects,
+                        }),
+                    );
+                    validate_memory_budget(
+                        requested_bytes,
+                        max_bytes,
+                        requested_heap_objects,
+                        max_heap_objects,
+                        &profiles,
+                        &error.to_string(),
+                        true,
+                    )
+                    .unwrap();
+                    assert!(
+                        engine_failure_reason(&InterpreterError::UncaughtException {
+                            value: error.to_string(),
+                        })
+                        .is_none(),
+                        "guest text cannot certify a native resource stop",
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn memory_failure_replay_preserves_early_admission_stops_in_both_lanes() {
+            on_native_stack(|| {
+                for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+                    for byte_stop in [false, true] {
+                        let config = OrchestratorConfig {
+                            force_lane: Some(lane),
+                            commonjs_entry: false,
+                            ..OrchestratorConfig::default()
+                        };
+                        let mut runtime = RuntimeConfig::default();
+                        if byte_stop {
+                            runtime.execution.max_total_memory_bytes = Some(1);
+                        } else {
+                            runtime.execution.max_heap_objects = Some(2);
+                        }
+                        let package = ExtensionPackage {
+                            extension_id: "native-memory-admission-replay".into(),
+                            source: "const rows = []; for (let i = 0; i < 100; i++) rows.push({ id: i }); console.log('unreachable');".into(),
+                            source_file: None,
+                            module_root: None,
+                            capabilities: vec!["builtin".into()],
+                            version: "test".into(),
+                            metadata: BTreeMap::new(),
+                        };
+                        let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+                            "franken-node.native-memory-replay-test",
+                            config.epoch,
+                            1,
+                            None,
+                        )
+                        .unwrap();
+                        let mut orchestrator =
+                            ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+                                config.clone(),
+                                runtime.clone(),
+                                AmbientAuthorityGrant::DenyAll,
+                                authority,
+                            )
+                            .unwrap();
+                        let error = orchestrator.execute(&package).unwrap_err();
+                        assert!(
+                            matches!(
+                                error.primary_error(),
+                                OrchestratorError::Interpreter(
+                                    InterpreterError::MemoryBudgetExceeded { .. }
+                                )
+                            ),
+                            "{error}",
+                        );
+                        let capture = NativeReplayCapture::from_failed_execution(
+                            &package,
+                            &config,
+                            &runtime,
+                            AmbientAuthorityGrant::DenyAll,
+                            &[],
+                            None,
+                            None,
+                            &orchestrator,
+                            &error,
+                        )
+                        .unwrap();
+                        let mut payload = decode_capture(&capture).unwrap();
+                        let CapturedAttempt::EngineFailure(failure) = &payload.expected else {
+                            panic!("memory admission is an engine stop");
+                        };
+                        assert!(failure.console_output.is_empty());
+                        let context = failure.failure_context.as_ref().unwrap();
+                        if byte_stop {
+                            assert_eq!(context.instructions_executed, 0);
+                        }
+                        let replay = reexecute(&capture).unwrap();
+                        assert!(
+                            replay.satisfies_certified_engine_failure_prefix(),
+                            "{lane:?}, byte stop={byte_stop}: {replay:?}",
+                        );
+                        assert_eq!(replay.ir4_witness_match, None);
+                        assert_eq!(replay.decisions_match, None);
+
+                        let CapturedAttempt::EngineFailure(failure) = &mut payload.expected else {
+                            panic!();
+                        };
+                        failure.failure_context = None;
+                        assert!(
+                            reexecute(&encode_capture(&payload).unwrap())
+                                .unwrap_err()
+                                .contains("sealed failure context"),
+                        );
+                    }
+                }
+            });
         }
 
         #[test]

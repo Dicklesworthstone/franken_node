@@ -33,6 +33,10 @@ const MAX_PROCESS_PREPARATION_BYTES: usize = MAX_PAYLOAD_BYTES / 2;
 const MAX_NATIVE_CONSOLE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_NATIVE_CONSOLE_ENTRIES: [u64; 2] = [100_000, 1_000_000];
 const MAX_DENIED_CAPABILITY_BYTES: usize = 256;
+// (heap objects, estimated live bytes), paired by execution profile. Mixing
+// the deterministic object ceiling with the throughput byte ceiling is invalid.
+const DEFAULT_NATIVE_MEMORY_LIMITS: [(u32, u64); 2] =
+    [(100_000, 67_108_864), (1_000_000, 536_870_912)];
 const ENVELOPE_FIELDS: &[&str] = &["schema_version", "payload_json", "payload_sha256"];
 const PAYLOAD_FIELDS: &[&str] = &[
     "package",
@@ -315,6 +319,104 @@ fn console_budget_reason(payload: &Value, reason: &Value) -> Result<()> {
     }
     // Timer/count labels also consume console budgets without emitting entries.
     // Do not invent a relationship between attempted counts and retained output.
+    Ok(())
+}
+
+fn memory_budget_reason(payload: &Value, reason: &Value, diagnostic: &str) -> Result<()> {
+    const FIELD: &str = ".payload.expected.reason";
+    exact(
+        reason,
+        FIELD,
+        &[
+            "kind",
+            "requested_bytes",
+            "max_bytes",
+            "requested_heap_objects",
+            "max_heap_objects",
+        ],
+        &[],
+    )?;
+    let counter = |field: &str| {
+        reason[field]
+            .as_u64()
+            .ok_or_else(|| invalid(FIELD, "memory counters must be unsigned integers"))
+    };
+    let requested_bytes = counter("requested_bytes")?;
+    let max_bytes = counter("max_bytes")?;
+    let requested_heap_objects = u32::try_from(counter("requested_heap_objects")?)
+        .map_err(|_| invalid(FIELD, "heap object counters must fit u32"))?;
+    let max_heap_objects = u32::try_from(counter("max_heap_objects")?)
+        .map_err(|_| invalid(FIELD, "heap object counters must fit u32"))?;
+    if max_bytes == 0 || max_heap_objects == 0 {
+        return Err(invalid(FIELD, "memory limits must be nonzero"));
+    }
+    if payload["expected"].get("failure_context").is_none() {
+        return Err(invalid(
+            ".payload.expected.failure_context",
+            "memory budget stops require a sealed failure context",
+        ));
+    }
+    let runtime = object(&payload["runtime"], ".payload.runtime")?;
+    let execution = runtime
+        .get("execution")
+        .map(|value| object(value, ".payload.runtime.execution"))
+        .transpose()?;
+    let configured = |field: &str| match execution.and_then(|value| value.get(field)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(
+                    ".payload.runtime.execution",
+                    "configured memory limits must be positive unsigned integers",
+                )
+            }),
+    };
+    let configured_objects = configured("max_heap_objects")?
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| {
+            invalid(
+                ".payload.runtime.execution.max_heap_objects",
+                "configured heap object limit must fit u32",
+            )
+        })?;
+    let configured_bytes = configured("max_total_memory_bytes")?;
+    if !DEFAULT_NATIVE_MEMORY_LIMITS
+        .iter()
+        .any(|&(objects, bytes)| {
+            max_heap_objects == configured_objects.unwrap_or(objects)
+                && max_bytes == configured_bytes.unwrap_or(bytes)
+        })
+    {
+        return Err(invalid(
+            FIELD,
+            "memory limits are not bound to one captured execution profile",
+        ));
+    }
+    // The engine reserves u64::MAX requested bytes as an accounting-overflow
+    // sentinel. It refuses that request even when the configured limit is MAX.
+    if requested_bytes != u64::MAX
+        && requested_bytes <= max_bytes
+        && requested_heap_objects <= max_heap_objects
+    {
+        return Err(invalid(
+            FIELD,
+            "memory counters do not exceed either captured limit",
+        ));
+    }
+    if diagnostic
+        != format!(
+            "memory budget exceeded: requested {requested_heap_objects} heap objects / {requested_bytes} bytes, limits {max_heap_objects} heap objects / {max_bytes} bytes"
+        )
+    {
+        return Err(invalid(
+            ".payload.expected.diagnostic",
+            "diagnostic must match the exact typed memory budget stop",
+        ));
+    }
     Ok(())
 }
 
@@ -768,6 +870,7 @@ fn terminal(payload: &Value) -> Result<CapturedNativeTerminalState> {
                     }
                 }
                 "console_budget_exceeded" => console_budget_reason(payload, reason)?,
+                "memory_budget_exceeded" => memory_budget_reason(payload, reason, diagnostic)?,
                 _ => {
                     return Err(invalid(
                         ".payload.expected.reason.kind",
@@ -2032,6 +2135,213 @@ pub(in crate::incident_bundle) mod tests {
             assert!(matches!(&error, IncidentBundleError::Structure { path, .. }
                 if path == "$.initial_state_snapshot.native_replay.payload.expected.reason.capability"));
             assert!(!format!("{error:?}").contains("PRIVATE"));
+        }
+    }
+
+    fn memory_stop_payload(
+        requested_objects: u32,
+        requested_bytes: u64,
+        max_objects: u32,
+        max_bytes: u64,
+    ) -> Value {
+        let mut value = payload_with_trace("engine_failure", empty_nondeterminism_trace());
+        value["runtime"]["execution"]["max_heap_objects"] = json!(max_objects);
+        value["runtime"]["execution"]["max_total_memory_bytes"] = json!(max_bytes);
+        value["expected"]["reason"] = json!({
+            "kind":"memory_budget_exceeded",
+            "requested_bytes":requested_bytes,
+            "max_bytes":max_bytes,
+            "requested_heap_objects":requested_objects,
+            "max_heap_objects":max_objects,
+        });
+        value["expected"]["diagnostic"] = json!(format!(
+            "memory budget exceeded: requested {requested_objects} heap objects / {requested_bytes} bytes, limits {max_objects} heap objects / {max_bytes} bytes"
+        ));
+        value
+    }
+
+    #[test]
+    fn signed_memory_stops_preserve_heap_byte_and_overflow_boundaries_without_execution_claims() {
+        use super::super::verify_incident_bundle;
+
+        for mut value in [
+            memory_stop_payload(129, 512, 128, 1_048_576),
+            memory_stop_payload(1, 1025, 128, 1024),
+            memory_stop_payload(129, 1025, 128, 1024),
+            memory_stop_payload(0, u64::MAX, u32::MAX, u64::MAX),
+        ] {
+            // Initialization can fail before the first guest instruction.
+            value["expected"]["failure_context"]["instructions_executed"] = json!(0);
+            let mut initial = with_run_context("engine_failure");
+            initial["native_replay"] = captured(&value)["native_replay"].clone();
+            let raw = signed_bundle(initial);
+            let verified = verify_incident_bundle(&raw, &signing_key().verifying_key()).unwrap();
+            assert_eq!(
+                verified.native_capture.unwrap().captured_terminal_state,
+                CapturedNativeTerminalState::EngineFailure
+            );
+            let stranger = ed25519_dalek::SigningKey::from_bytes(&[0x12; 32]);
+            assert!(matches!(
+                verify_incident_bundle(&raw, &stranger.verifying_key()),
+                Err(IncidentBundleError::SignerNotTrusted)
+            ));
+            let mut guest = payload("uncaught_exception");
+            guest["expected"]["exception_value"] = value["expected"]["diagnostic"].clone();
+            assert_eq!(
+                verify(&captured(&guest))
+                    .unwrap()
+                    .unwrap()
+                    .captured_terminal_state,
+                CapturedNativeTerminalState::UncaughtException
+            );
+        }
+    }
+
+    #[test]
+    fn memory_stops_bind_a_single_profile_including_partial_and_default_settings() {
+        for (objects, bytes) in [(100_000, 67_108_864), (1_000_000, 536_870_912)] {
+            for (override_objects, override_bytes) in
+                [(None, None), (Some(128), None), (None, Some(1024))]
+            {
+                let objects = override_objects.unwrap_or(objects);
+                let bytes = override_bytes.unwrap_or(bytes);
+                let mut value = memory_stop_payload(objects + 1, 0, objects, bytes);
+                let execution = value["runtime"]["execution"].as_object_mut().unwrap();
+                if override_objects.is_none() {
+                    execution.remove("max_heap_objects");
+                }
+                if override_bytes.is_none() {
+                    execution.remove("max_total_memory_bytes");
+                }
+                assert!(verify(&captured(&value)).is_ok());
+                if override_objects.is_none() {
+                    value["runtime"]["execution"]["max_heap_objects"] = Value::Null;
+                }
+                if override_bytes.is_none() {
+                    value["runtime"]["execution"]["max_total_memory_bytes"] = Value::Null;
+                }
+                assert!(verify(&captured(&value)).is_ok());
+                if override_objects.is_none() && override_bytes.is_none() {
+                    value["runtime"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("execution");
+                    assert!(verify(&captured(&value)).is_ok());
+                }
+            }
+        }
+        // Each ceiling exists, but the pair never belongs to a single lane.
+        for (objects, bytes) in [(100_000, 536_870_912), (1_000_000, 67_108_864)] {
+            let mut value = memory_stop_payload(objects + 1, 0, objects, bytes);
+            value["runtime"]
+                .as_object_mut()
+                .unwrap()
+                .remove("execution");
+            assert!(verify(&captured(&value)).is_err());
+        }
+        let valid = memory_stop_payload(129, 512, 128, 1024);
+        for (field, replacement) in [
+            ("max_heap_objects", json!(127)),
+            ("max_total_memory_bytes", json!(2048)),
+        ] {
+            let mut value = valid.clone();
+            value["runtime"]["execution"][field] = replacement;
+            assert!(verify(&captured(&value)).is_err());
+        }
+    }
+
+    #[test]
+    fn memory_stops_reject_false_counters_contexts_and_diagnostics() {
+        for value in [
+            memory_stop_payload(128, 1024, 128, 1024),
+            memory_stop_payload(0, 0, 128, 1024),
+            memory_stop_payload(u32::MAX, u64::MAX - 1, u32::MAX, u64::MAX),
+            memory_stop_payload(1, 0, 0, 1024),
+            memory_stop_payload(1, 1, 128, 0),
+        ] {
+            assert!(verify(&captured(&value)).is_err());
+        }
+        let original = memory_stop_payload(129, 512, 128, 1024);
+        let mut missing = original.clone();
+        missing["expected"]
+            .as_object_mut()
+            .unwrap()
+            .remove("failure_context");
+        assert!(verify(&captured(&missing)).is_err());
+        for context in [Value::Null, json!({}), json!("PRIVATE-CONTEXT")] {
+            let mut changed = original.clone();
+            changed["expected"]["failure_context"] = context;
+            assert!(verify(&captured(&changed)).is_err());
+        }
+        for diagnostic in [
+            "memory budget exceeded",
+            "PRIVATE-INVENTED-DIAGNOSTIC",
+            "memory budget exceeded: requested 130 heap objects / 512 bytes, limits 128 heap objects / 1024 bytes",
+        ] {
+            let mut changed = original.clone();
+            changed["expected"]["diagnostic"] = json!(diagnostic);
+            let error = verify(&captured(&changed)).unwrap_err();
+            assert!(matches!(&error, IncidentBundleError::Structure { path, .. }
+                if path == "$.initial_state_snapshot.native_replay.payload.expected.diagnostic"));
+            assert!(!format!("{error:?}").contains("PRIVATE"));
+        }
+        let mut invented = original;
+        invented["expected"]["reason"]["allocator_witness"] = json!({});
+        assert!(verify(&captured(&invented)).is_err());
+    }
+
+    #[test]
+    fn memory_stop_wire_fields_preserve_integer_widths_and_runtime_option_types() {
+        let original = memory_stop_payload(129, 512, 128, 1024);
+        for field in [
+            "requested_bytes",
+            "max_bytes",
+            "requested_heap_objects",
+            "max_heap_objects",
+        ] {
+            for bad in [
+                Value::Null,
+                json!(-1),
+                json!(1.5),
+                json!("128"),
+                json!(true),
+            ] {
+                let mut value = original.clone();
+                value["expected"]["reason"][field] = bad;
+                assert!(verify(&captured(&value)).is_err(), "{field}");
+            }
+            let mut value = original.clone();
+            value["expected"]["reason"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(verify(&captured(&value)).is_err(), "missing {field}");
+        }
+        for field in ["requested_heap_objects", "max_heap_objects"] {
+            let mut value = original.clone();
+            value["expected"]["reason"][field] = json!(u64::from(u32::MAX) + 1);
+            assert!(verify(&captured(&value)).is_err(), "{field}");
+        }
+        for field in ["max_heap_objects", "max_total_memory_bytes"] {
+            for bad in [json!(0), json!(-1), json!(1.5), json!("128"), json!(true)] {
+                let mut value = original.clone();
+                value["runtime"]["execution"][field] = bad;
+                assert!(verify(&captured(&value)).is_err(), "{field}");
+            }
+        }
+        let mut value = original.clone();
+        value["runtime"]["execution"]["max_heap_objects"] = json!(u64::from(u32::MAX) + 1);
+        assert!(verify(&captured(&value)).is_err());
+        for bad in [
+            Value::Null,
+            json!(true),
+            json!([]),
+            json!("settings"),
+            json!(1),
+        ] {
+            let mut value = original.clone();
+            value["runtime"]["execution"] = bad;
+            assert!(verify(&captured(&value)).is_err());
         }
     }
 

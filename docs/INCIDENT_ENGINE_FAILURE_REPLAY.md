@@ -1,9 +1,9 @@
 # Native replay of finalized engine stops
 
 The public `NativeReplayCapture::from_finalized_failure` entrypoint captures
-four independently typed outcomes: an uncaught guest exception, an interpreter
-capability denial, exhaustion of the interpreter's instruction budget, or a
-console entry/byte budget stop. The existing `reexecute` entrypoint consumes
+five independently typed outcomes: an uncaught guest exception, an interpreter
+capability denial, instruction-budget exhaustion, a console entry/byte budget
+stop, or a heap/memory budget stop. The existing `reexecute` entrypoint consumes
 these captures using the native engine.
 It never repeats live filesystem, network, environment or process effects.
 
@@ -18,8 +18,8 @@ code or watchdog receipt cannot manufacture an engine failure.
 The run-facing `from_failed_execution` entrypoint now delegates every certified
 post-cell failure to `from_finalized_failure`. Existing `run --capture-replay`
 callers can therefore retain uncaught guest exceptions, capability denials,
-instruction-budget exhaustion, and console-budget stops without inferring a stop
-from stderr, an exit code, or a watchdog. The capture and verifier schemas carry
+instruction-budget exhaustion, console-budget stops, and memory-budget stops
+without inferring a stop from stderr, an exit code, or a watchdog. The capture and verifier schemas carry
 the terminal state
 explicitly as `uncaught_exception` or `engine_failure`.
 
@@ -57,6 +57,38 @@ clearance, declassification decisions, or a new confidentiality outcome from
 a suffix. Static lowering rejections remain outside this interpreter-prefix
 format. The standalone verifier checks these wire constraints as signed
 metadata, while execution equivalence still requires native replay.
+
+### Heap and memory exhaustion
+
+`run --capture-replay` also retains a finalized
+`InterpreterError::MemoryBudgetExceeded` as the `memory_budget_exceeded` reason.
+The capture binds all four engine counters: requested estimated bytes, the byte
+limit, requested heap objects, and the object limit. The two limits must belong
+to the **same** captured deterministic or throughput profile, including explicit
+`runtime.max_heap_objects` and `runtime.max_total_memory_bytes` overrides.
+Combining limits from different profiles is refused.
+
+At least one requested count must exceed its corresponding limit. The engine's
+`u64::MAX` requested-byte sentinel also represents a refused accounting
+overflow, even when the configured byte ceiling is `u64::MAX`; replay preserves
+that distinction. Zero limits, malformed counters, altered diagnostics, and
+missing failure contexts cannot certify this stop. A valid initialization
+failure may have zero executed guest instructions, provided the engine sealed
+its context and finalized the execution cell normally.
+
+These resource stops can seed the existing engine-failure counterfactual mode.
+The baseline must reproduce the exact allocation counts, limits, diagnostic,
+IR3, nondeterminism, console, and host-input prefix. Removing a capability can
+then reveal an earlier restricted stop without running live effects or raising
+the captured memory budget. The result remains an `engine_failure_prefix`;
+it supplies no completed-run IR4 witness or original-policy equivalence.
+
+An operating-system kill, allocator abort, watchdog timeout, or diagnostic
+containing the words “memory budget exceeded” is not this typed, finalized
+failure. Limits narrowed by an uncaptured containment policy are also refused,
+and a failure after process effects still requires the engine to expose a
+sealed context before it can qualify. Session-forensic evidence remains the
+separate inspection path for attempts that never finalized.
 
 ## Inspecting attempts that never finalized
 
@@ -153,8 +185,8 @@ baseline or one without the required sealed failure context refuses the entire
 counterfactual. A finalized engine stop is also eligible when replay reproduces
 its typed stopping reason, exact diagnostic, IR3, instruction count,
 nondeterminism context, console and finalized host-effect prefix. This includes
-capability denials and instruction/console-budget stops. Its baseline remains
-`engine_failure_prefix`, with no completed-run or original-policy witnesses.
+capability denials and instruction, console, and memory-budget stops. Its baseline
+remains `engine_failure_prefix`, with no completed-run or original-policy witnesses.
 Historical engine-stop captures without sealed failure context, interrupted
 sessions and incomplete captures remain unsupported.
 

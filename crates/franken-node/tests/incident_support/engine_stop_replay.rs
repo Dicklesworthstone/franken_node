@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const INSTRUCTION_BUDGET: u64 = 10_000;
+const MEMORY_INSTRUCTION_BUDGET: u64 = 20_000_000;
 const CONSOLE_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 const EFFECT_PREFIX: &str = "const fs = require('fs'); console.log(fs.readFileSync('input.txt', 'utf8')); console.warn('captured-warning'); ";
 // `balanced` grants `fs_read` and denies `fs_write` at runtime without raising
@@ -53,6 +54,15 @@ impl Project {
         fs::write(path, config.to_toml().unwrap()).unwrap();
     }
 
+    fn set_memory_limits(&self, heap_objects: u32, bytes: u64) {
+        let path = self.root().join("franken_node.toml");
+        let mut config: frankenengine_node::config::Config =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        config.runtime.max_heap_objects = Some(heap_objects);
+        config.runtime.max_total_memory_bytes = Some(bytes);
+        fs::write(path, config.to_toml().unwrap()).unwrap();
+    }
+
     fn invoke(&self, arguments: &[&str]) -> Output {
         self.invoke_with_budget(arguments, INSTRUCTION_BUDGET)
     }
@@ -82,11 +92,15 @@ impl Project {
     }
 
     fn failed_run(&self, capture: bool) -> Value {
+        self.failed_run_with_budget(capture, INSTRUCTION_BUDGET)
+    }
+
+    fn failed_run_with_budget(&self, capture: bool, budget: u64) -> Value {
         let mut arguments = vec!["run", "app.js", "--runtime", "franken-engine", "--json"];
         if capture {
             arguments.push("--capture-replay");
         }
-        let output = self.invoke(&arguments);
+        let output = self.invoke_with_budget(&arguments, budget);
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -121,6 +135,35 @@ impl Project {
         (name, bundle)
     }
 
+    fn authenticate_engine_failure_bundle(&self, name: &str) {
+        // Anchor both authorities in the key created by init, outside the bundle.
+        // The independent SDK authenticates actual product output before replay.
+        let mut public_key = [0_u8; 32];
+        hex::decode_to_slice(
+            fs::read_to_string(self.root().join(".franken-node/keys/receipt-signing.pub"))
+                .unwrap()
+                .trim(),
+            &mut public_key,
+        )
+        .unwrap();
+        let trusted = ed25519_dalek::VerifyingKey::from_bytes(&public_key).unwrap();
+        let verified =
+            frankenengine_verifier_sdk::incident_bundle::verify_incident_bundle_with_run_key(
+                &fs::read(self.root().join(name)).unwrap(),
+                &trusted,
+                &trusted,
+            )
+            .expect("authenticate the exported bundle and original failed run independently");
+        assert_eq!(
+            verified
+                .bundle
+                .native_capture
+                .unwrap()
+                .captured_terminal_state,
+            frankenengine_verifier_sdk::incident_bundle::CapturedNativeTerminalState::EngineFailure
+        );
+    }
+
     fn move_originals(&self) {
         for name in ["app.js", "input.txt"] {
             fs::rename(
@@ -136,6 +179,11 @@ impl Project {
     }
 
     fn prepare_offline_counterfactual(&self) {
+        self.retire_runtime_authority_for_counterfactual();
+        self.move_originals();
+    }
+
+    fn retire_runtime_authority_for_counterfactual(&self) {
         // Obtain the authority from the independently retained operator key,
         // never from the bundle's asserted identity. Keep only its public key
         // at the path the subsequent verifier is explicitly given.
@@ -153,7 +201,6 @@ impl Project {
             hex::encode(public.as_bytes()),
         )
         .unwrap();
-        self.move_originals();
         fs::rename(
             self.state.path().join("franken-node"),
             self.state.path().join("saved-franken-node"),
@@ -279,36 +326,7 @@ fn exercise_stop_with_console_limit(
     );
     assert!(payload["expected"].get("ir4_witness").is_none());
     let (name, _) = project.bundle(&run);
-    // Anchor both authorities in the key created by init, outside the bundle.
-    // The independent SDK authenticates actual product output before replay.
-    let mut public_key = [0_u8; 32];
-    hex::decode_to_slice(
-        fs::read_to_string(
-            project
-                .root()
-                .join(".franken-node/keys/receipt-signing.pub"),
-        )
-        .unwrap()
-        .trim(),
-        &mut public_key,
-    )
-    .unwrap();
-    let trusted = ed25519_dalek::VerifyingKey::from_bytes(&public_key).unwrap();
-    let verified =
-        frankenengine_verifier_sdk::incident_bundle::verify_incident_bundle_with_run_key(
-            &fs::read(project.root().join(&name)).unwrap(),
-            &trusted,
-            &trusted,
-        )
-        .expect("authenticate the exported bundle and original failed run independently");
-    assert_eq!(
-        verified
-            .bundle
-            .native_capture
-            .unwrap()
-            .captured_terminal_state,
-        frankenengine_verifier_sdk::incident_bundle::CapturedNativeTerminalState::EngineFailure
-    );
+    project.authenticate_engine_failure_bundle(&name);
     project.move_originals();
     assert_engine_prefix(&project.replay(&name));
     assert!(!project.root().join("app.js").exists());
@@ -365,6 +383,185 @@ fn native_engine_stop_cli_captures_and_replays_instruction_exhaustion_after_real
         EXHAUSTION,
         serde_json::json!({"kind":"instruction_budget_exhausted","budget":INSTRUCTION_BUDGET}),
     );
+}
+
+fn exercise_memory_stop(heap_objects: u32, bytes: u64, byte_stop: bool) {
+    // Retain every allocation. The byte fixture uses bounded strings so it
+    // reaches its memory ceiling well before instruction or string limits.
+    let allocation = if byte_stop {
+        "{ id: i, text: 'x'.repeat(16384) }"
+    } else {
+        "{ id: i }"
+    };
+    let project = Project::new(&format!(
+        "{EFFECT_PREFIX}const rows = []; try {{ \
+         for (let i = 0; i < 10000; i++) {{ rows.push({allocation}); }} \
+         }} catch (error) {{ console.log('MEMORY_MUST_NOT_BE_CAUGHT'); }} \
+         console.log('MEMORY_MUST_NOT_COMPLETE');"
+    ));
+    project.set_memory_limits(heap_objects, bytes);
+    let run = project.failed_run_with_budget(true, MEMORY_INSTRUCTION_BUDGET);
+    assert_eq!(
+        run["dispatch"]["captured_output"]["stdout"],
+        "captured-input\n"
+    );
+    assert_eq!(
+        run["dispatch"]["captured_output"]["stderr"],
+        "captured-warning\n"
+    );
+    let ledger = &run["dispatch"]["host_effect_ledger"];
+    assert_eq!(ledger["effect_count"], 1);
+    assert_eq!(ledger["allowed_count"], 1);
+    assert_eq!(ledger["denied_count"], 0);
+
+    let payload = captured_payload(&run);
+    let expected = &payload["expected"];
+    assert_eq!(expected["terminal_state"], "engine_failure");
+    assert_eq!(expected["trace_id"], ledger["trace_id"]);
+    let reason = &expected["reason"];
+    assert_eq!(reason["kind"], "memory_budget_exceeded", "{payload}");
+    assert_eq!(reason["max_heap_objects"], heap_objects);
+    assert_eq!(reason["max_bytes"], bytes);
+    let requested_objects = reason["requested_heap_objects"]
+        .as_u64()
+        .expect("actual engine object request");
+    let requested_bytes = reason["requested_bytes"]
+        .as_u64()
+        .expect("actual engine byte request");
+    assert!(u32::try_from(requested_objects).is_ok());
+    if byte_stop {
+        assert!(requested_bytes > bytes, "{reason}");
+        assert!(requested_objects <= u64::from(heap_objects), "{reason}");
+    } else {
+        assert!(requested_objects > u64::from(heap_objects), "{reason}");
+        assert!(requested_bytes <= bytes, "{reason}");
+    }
+    assert_eq!(
+        expected["diagnostic"],
+        format!(
+            "memory budget exceeded: requested {requested_objects} heap objects / {requested_bytes} bytes, limits {heap_objects} heap objects / {bytes} bytes"
+        )
+    );
+    let context = &expected["failure_context"];
+    assert!(context.is_object(), "memory replay needs the sealed prefix");
+    assert!(context["instructions_executed"].as_u64().unwrap() > 0);
+    assert_eq!(context["dropped_console_entries"], 0);
+    assert_eq!(expected["console_output"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        payload["host_effect_transcript"].as_array().unwrap().len(),
+        1
+    );
+    assert!(expected.get("ir4_witness").is_none());
+    let execution_config = &payload["runtime"]["execution"];
+    assert_eq!(execution_config["max_heap_objects"], heap_objects);
+    assert_eq!(execution_config["max_total_memory_bytes"], bytes);
+    for profile in ["deterministic_budget", "throughput_budget"] {
+        assert_eq!(execution_config[profile], MEMORY_INSTRUCTION_BUDGET);
+    }
+
+    let (bundle, _) = project.bundle(&run);
+    project.authenticate_engine_failure_bundle(&bundle);
+    project.move_originals();
+    assert_engine_prefix(&project.replay(&bundle));
+    assert!(!project.root().join("app.js").exists());
+    assert!(!project.root().join("input.txt").exists());
+
+    // Raising today's limits and replacing today's files cannot change the
+    // captured engine refusal, its source, or its already observed input.
+    project.set_memory_limits(1_000_000, 128 * 1024 * 1024);
+    fs::write(
+        project.root().join("app.js"),
+        "throw 'LIVE_SOURCE_MUST_NOT_RUN';",
+    )
+    .unwrap();
+    fs::write(
+        project.root().join("input.txt"),
+        "LIVE_INPUT_MUST_NOT_BE_READ",
+    )
+    .unwrap();
+    assert_engine_prefix(&project.replay(&bundle));
+
+    #[cfg(target_os = "linux")]
+    {
+        project.retire_runtime_authority_for_counterfactual();
+        for (denied, consumed) in [("network_egress", 1), ("fs_read", 0)] {
+            let output = project.counterfactual(&bundle, denied);
+            assert!(
+                output.status.success(),
+                "memory / {denied}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                report["schema_version"],
+                "franken-node/incident-native-counterfactual/v3"
+            );
+            assert_eq!(report["run_origin_verified"], true);
+            assert_eq!(report["runtime_origin_verified"], true);
+            assert_eq!(report["promotion_available"], false);
+            let execution = &report["execution"];
+            assert_eq!(
+                execution["verification_scope"],
+                "certified_engine_failure_prefix_capability_attenuation"
+            );
+            let baseline = &execution["baseline"];
+            assert_eq!(baseline["verification_scope"], "engine_failure_prefix");
+            for field in [
+                "matched",
+                "terminal_state_match",
+                "console_match",
+                "host_effects_match",
+                "ir3_hash_match",
+                "instruction_count_match",
+                "nondeterminism_trace_match",
+            ] {
+                assert_eq!(baseline[field], true, "{denied}: {field}: {report}");
+            }
+            assert!(baseline["ir4_witness_match"].is_null());
+            assert!(baseline["decisions_match"].is_null());
+            assert_eq!(execution["terminal_state"], "engine_failure");
+            assert_eq!(execution["captured_host_effects"], 1);
+            assert_eq!(execution["consumed_host_effects"], consumed);
+            assert_eq!(execution["unused_original_host_effects"], 1 - consumed);
+            assert_eq!(
+                execution["denied_capabilities"],
+                serde_json::json!([denied])
+            );
+            assert_eq!(execution["console_matches_original"], consumed == 1);
+            assert_eq!(execution["replay_certified"], false);
+            assert_eq!(execution["policy_equivalence_certified"], false);
+            if consumed == 1 {
+                assert_eq!(execution["engine_failure"], expected["diagnostic"]);
+            } else {
+                assert_eq!(execution["engine_failure"], "capability denied: fs:read");
+                assert_eq!(execution["console_output"], serde_json::json!([]));
+            }
+            assert!(!project.state.path().join("franken-node").exists());
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(project.root().join("app.js")).unwrap(),
+        "throw 'LIVE_SOURCE_MUST_NOT_RUN';"
+    );
+    assert_eq!(
+        fs::read_to_string(project.root().join("input.txt")).unwrap(),
+        "LIVE_INPUT_MUST_NOT_BE_READ"
+    );
+    assert_eq!(
+        fs::read_to_string(project.root().join("saved-input.txt")).unwrap(),
+        "captured-input"
+    );
+}
+
+#[test]
+fn native_engine_stop_cli_captures_heap_object_limit_with_replay_and_attenuation() {
+    exercise_memory_stop(1024, 64 * 1024 * 1024, false);
+}
+
+#[test]
+fn native_engine_stop_cli_captures_memory_byte_limit_with_replay_and_attenuation() {
+    exercise_memory_stop(100_000, 1024 * 1024, true);
 }
 
 #[test]
