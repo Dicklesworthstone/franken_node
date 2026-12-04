@@ -1,0 +1,69 @@
+{
+  "summary_id": "project-directory-comparison-scope",
+  "contract_version": "1.0",
+  "change_summary": {
+    "intent": "Compare captured directory-entry outputs without treating native project-state namespaces as guest output, while retaining every observed delta.",
+    "scope": {
+      "subsystems": [
+        "franken_node.compatibility.project_runner"
+      ],
+      "modules": [
+        "scripts/project_compat_runner.py",
+        "tests/test_project_compat_runner.py"
+      ]
+    },
+    "surface_area_delta": {
+      "new_apis": [],
+      "removed_apis": [],
+      "changed_signatures": [
+        "Complete filesystem observations add comparison_scope, comparison_delta and, for nested directory operands, excluded_namespace_delta; existing raw delta fields retain their meanings."
+      ]
+    },
+    "affected_contracts": {
+      "beads": [
+        "bd-reality-20260923-26n9r.12"
+      ],
+      "documents": [
+        "docs/plans/PLAN_TO_CREATE_FRANKEN_NODE.md",
+        "docs/progress/REALITY_CHECK_AND_BRIDGE_PLAN.md"
+      ]
+    },
+    "operational_impact": {
+      "operator_notes": "A declared captured directory operand selects an exact .franken-node namespace after the existing captured package-link mapping. The raw observed delta remains in filesystem-delta.json with its original hash/count fields. A separate comparison projection and excluded namespace artifact have independent hashes. Excluded changes are unattributed: reference guests can write the same namespace.",
+      "required_actions": [
+        "Inspect the comparison_scope and both raw and excluded namespace evidence when interpreting scoped filesystem parity."
+      ],
+      "rollout_notes": "The accounting correction admits comparisons whose only measured differences lie inside the exact selected directory namespace with absent-or-directory boundaries. Ordinary directories, sibling namespaces, name prefixes and file/symlink namespace boundaries remain compared. File-entry project-root inference is deliberately not added. The observers, limits, corpus denominator, reference expectations and source-binding requirements are unchanged."
+    },
+    "risk_delta": {
+      "previous_tier": "medium",
+      "new_tier": "medium",
+      "rationale": "Removes a specific directory-entry accounting false positive without deleting raw evidence or broadly excluding nested state directories. Full native corpus qualification remains required."
+    },
+    "compatibility": {
+      "backward_compatibility": "compatible",
+      "forward_compatibility": "enables",
+      "details": "Existing filesystem_delta.sha256, changed_paths and artifact continue to describe the raw measured delta. Additional projection metadata discloses the narrower comparison scope, which must match across runtimes before equal projected hashes can establish parity. No fixture or corpus expectations are regenerated."
+    },
+    "dependency_changes": {
+      "added": [],
+      "removed": [],
+      "updated": []
+    }
+  },
+  "validation": {
+    "status": "passed focused Python verification",
+    "passed": [
+      "python3 -m unittest discover -s tests -p test_project_compat_runner.py -v: final source passes all 88 tests in 48.242 seconds, zero failed or ignored, using real Node v24.22.3 and explicitly synthetic candidate/Bun adapters.",
+      "All five unchanged directory-entry fixtures pass the comparison accounting regression across balanced, strict and legacy-risky adapters; the four nested cases retain different raw delta hashes while their explicit comparison projections agree.",
+      "Eight new regression methods cover raw/excluded artifact hashes, ordinary directory and sibling namespace differences, reference-created namespace evidence without attribution, file/symlink boundaries, captured package links, file-entry non-inference, directory names ending in .js, and missing, malformed or incompatible comparison scopes on either or both observations.",
+      "The captured project collection remains 179 cases, including five directory-entry cases; corpus fixtures and the open bead are unchanged.",
+      "The change-summary contract validator passes for the exact three-file change list with zero errors or warnings; git diff --check passes."
+    ],
+    "scope": "Runner accounting tests use real Node and real temporary filesystem observations. Candidate and Bun adapters are explicitly synthetic; their results are not native or Bun compatibility evidence.",
+    "limitations": [
+      "The full source-bound Node LTS/Node Current/Bun/native campaign has not been run. The bd-reality-20260923-26n9r.12 bead remains open.",
+      "The raw observer retains its existing globally disclosed .git and workspace-root .franken-node exclusions. No new observer exclusion or generic file-entry project-root inference is introduced."
+    ]
+  }
+}

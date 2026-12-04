@@ -12,6 +12,11 @@ mod supply_chain {
     pub(crate) use crate::module_resolution_graph;
 }
 
+// Exercise the inventory's cache against this same real capture/replay engine.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../crates/franken-node/src/ops/native_session_source_cache.rs"]
+mod native_session_source_cache;
+
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../../crates/franken-node/src/migration/dependency_admission.rs"]

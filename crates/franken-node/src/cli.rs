@@ -4582,8 +4582,8 @@ pub struct IncidentCounterfactualArgs {
     /// runtime profile named by `--policy`, using the run path's own capability
     /// table. The chosen model is labeled in the report and bound into the
     /// counterfactual digest. `native` executes the captured program with
-    /// --deny-capability restrictions, preserving the original runtime settings
-    /// and using only authenticated captured inputs and host results.
+    /// --deny-capability and --deny-module restrictions, preserving the original
+    /// runtime settings and using only authenticated captured inputs and host results.
     #[arg(long, default_value = "synthetic")]
     pub model: String,
 
@@ -4592,6 +4592,14 @@ pub struct IncidentCounterfactualArgs {
     /// or select a different runtime profile; requires --model native.
     #[arg(long = "deny-capability", value_delimiter = ',')]
     pub denied_capabilities: Vec<String>,
+
+    /// Deny one exact project-relative source file in the authenticated capture,
+    /// including every captured import and metadata identity for that file.
+    /// Repeat for multiple files; commas remain part of a filename. Paths are
+    /// resolved against the capture, never the live filesystem. Requires --model
+    /// native; the entry file, builtins and process-authorized captures are refused.
+    #[arg(long = "deny-module", value_name = "CAPTURED_SOURCE_PATH")]
+    pub denied_module_paths: Vec<String>,
 
     /// Total native baseline and restricted-execution budget in milliseconds,
     /// including worker startup and protocol draining (1..=300000).
@@ -6300,6 +6308,10 @@ mod parser_contract_extra_tests {
             "fs_write,network_egress",
             "--deny-capability",
             "env_read",
+            "--deny-module",
+            "src/dependency.cjs",
+            "--deny-module",
+            "src/with,comma.mjs",
             "--trusted-public-key",
             "export.pub",
             "--trusted-run-public-key",
@@ -6320,6 +6332,10 @@ mod parser_contract_extra_tests {
             args.denied_capabilities,
             ["fs_write", "network_egress", "env_read"]
         );
+        assert_eq!(
+            args.denied_module_paths,
+            ["src/dependency.cjs", "src/with,comma.mjs"]
+        );
         assert_eq!(args.trusted_public_key, Some(PathBuf::from("export.pub")));
         assert_eq!(args.trusted_run_public_key, Some(PathBuf::from("run.pub")));
         assert_eq!(
@@ -6328,6 +6344,28 @@ mod parser_contract_extra_tests {
         );
         assert_eq!(args.timeout_ms, 2000);
         assert!(args.json);
+        Ok(())
+    }
+
+    #[test]
+    fn native_counterfactual_accepts_a_module_only_restriction() -> Result<(), String> {
+        let cli = parse(&[
+            "franken-node",
+            "incident",
+            "counterfactual",
+            "--model",
+            "native",
+            "--deny-module",
+            "src/dependency.cjs",
+            "--json",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Command::Incident(IncidentCommand::Counterfactual(args)) = cli.command else {
+            return Err("expected native module counterfactual command".into());
+        };
+        assert!(args.denied_capabilities.is_empty());
+        assert_eq!(args.denied_module_paths, ["src/dependency.cjs"]);
+        assert!(args.policy.is_empty());
         Ok(())
     }
 

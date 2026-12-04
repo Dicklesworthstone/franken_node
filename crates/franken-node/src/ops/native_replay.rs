@@ -40,26 +40,93 @@ pub const NATIVE_COUNTERFACTUAL_FAILURE_OUTCOME_SCHEMA: &str =
     "franken-node/native-counterfactual-outcome/v2";
 pub const NATIVE_COUNTERFACTUAL_FAILURE_SCOPE: &str =
     "certified_failure_prefix_capability_attenuation";
+/// Branches whose original execution has a certified typed interpreter stop.
+/// Supervisor timeouts, cancellation, panic and incomplete cleanup are excluded;
+/// the prefix cannot establish completed execution or original-policy equivalence.
+pub const NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_OUTCOME_SCHEMA: &str =
+    "franken-node/native-counterfactual-outcome/v3";
+pub const NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_SCOPE: &str =
+    "certified_engine_failure_prefix_capability_attenuation";
+/// Process-authorized originals preserve the exact interleaving of host I/O
+/// and process outcomes. A branch may consume only a finalized original prefix.
+pub const NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA: &str =
+    "franken-node/native-counterfactual-outcome/v4";
+pub const NATIVE_COUNTERFACTUAL_ORDERED_SCOPE: &str =
+    "ordered_captured_inputs_capability_attenuation";
+pub const NATIVE_COUNTERFACTUAL_ORDERED_FAILURE_SCOPE: &str =
+    "ordered_certified_failure_prefix_capability_attenuation";
+pub const NATIVE_COUNTERFACTUAL_ORDERED_ENGINE_FAILURE_SCOPE: &str =
+    "ordered_certified_engine_failure_prefix_capability_attenuation";
+/// Source-file restrictions retain the original closed world and deny every
+/// captured executable and metadata identity belonging to each selected file.
+pub const NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA: &str =
+    "franken-node/native-counterfactual-module-restrictions/v1";
+pub const NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA: &str =
+    "franken-node/native-counterfactual-outcome/v5";
+pub const NATIVE_COUNTERFACTUAL_MODULE_SCOPE: &str = "captured_inputs_source_file_attenuation";
+pub const NATIVE_COUNTERFACTUAL_MODULE_FAILURE_SCOPE: &str =
+    "certified_failure_prefix_source_file_attenuation";
+pub const NATIVE_COUNTERFACTUAL_MODULE_ENGINE_FAILURE_SCOPE: &str =
+    "certified_engine_failure_prefix_source_file_attenuation";
 pub const MAX_NATIVE_COUNTERFACTUAL_DENIALS: usize = 32;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCounterfactualModuleRestrictions {
+    pub schema_version: String,
+    /// Exact normalized physical paths in the authenticated source graph.
+    /// These are neither request spellings nor live filesystem operands.
+    pub denied_source_paths: Vec<String>,
+}
+
+impl NativeCounterfactualModuleRestrictions {
+    fn validate(&self) -> Result<(), String> {
+        if self.schema_version != NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA
+            || self.denied_source_paths.is_empty()
+            || self.denied_source_paths.len() > MAX_NATIVE_COUNTERFACTUAL_DENIALS
+        {
+            return Err(
+                "native counterfactual has invalid versioned source-file restrictions".into(),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for path in &self.denied_source_paths {
+            if path.len() > 4096
+                || path.split('/').count() > 64
+                || path.contains('\\')
+                || path.chars().any(char::is_control)
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || !seen.insert(path)
+            {
+                return Err(
+                    "native counterfactual requires unique, bounded captured source paths".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Restrictions applied to an independently authenticated capture. A branch
-/// can remove existing capabilities; it cannot add authority or replace the
-/// original source, settings, scheduler inputs or recorded host outcomes.
+/// can remove existing capabilities or source-file authority; it cannot add
+/// authority or replace source, settings, scheduler inputs or host outcomes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeCounterfactualRequest {
     pub denied_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_restrictions: Option<NativeCounterfactualModuleRestrictions>,
 }
 
 impl NativeCounterfactualRequest {
     /// Check the bounded request before starting a child. The engine additionally
     /// requires each tag to name a capability granted by the captured package.
     pub fn validate(&self) -> Result<(), String> {
-        if self.denied_capabilities.is_empty()
+        if (self.denied_capabilities.is_empty() && self.module_restrictions.is_none())
             || self.denied_capabilities.len() > MAX_NATIVE_COUNTERFACTUAL_DENIALS
         {
             return Err(format!(
-                "native counterfactual requires 1..={MAX_NATIVE_COUNTERFACTUAL_DENIALS} denied capabilities"
+                "native counterfactual requires bounded capability or source-file restrictions (at most {MAX_NATIVE_COUNTERFACTUAL_DENIALS} of each)"
             ));
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -77,6 +144,9 @@ impl NativeCounterfactualRequest {
                 );
             }
         }
+        if let Some(modules) = &self.module_restrictions {
+            modules.validate()?;
+        }
         Ok(())
     }
 }
@@ -93,10 +163,13 @@ fn attenuated_declared_capabilities(
     use frankenengine_engine::capability::RuntimeCapability;
     use std::collections::BTreeSet;
 
-    NativeCounterfactualRequest {
-        denied_capabilities: denied_capabilities.to_vec(),
+    if !denied_capabilities.is_empty() {
+        NativeCounterfactualRequest {
+            denied_capabilities: denied_capabilities.to_vec(),
+            module_restrictions: None,
+        }
+        .validate()?;
     }
-    .validate()?;
     let granted: BTreeSet<_> = original
         .iter()
         .map(|tag| {
@@ -167,6 +240,323 @@ impl std::fmt::Debug for NativeCounterfactualConsoleEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCounterfactualModuleBinding {
+    pub source_path: String,
+    pub source_sha256: String,
+    /// All matching source, filename and file-URL identities, sorted uniquely.
+    pub denied_module_ids: Vec<String>,
+}
+
+/// The actual terminal resolver decision, observed under the sealed policy.
+/// A matching diagnostic without the typed authorization is insufficient.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCounterfactualModuleDenial {
+    pub module_id: String,
+    pub request_specifier: String,
+    pub referrer: Option<String>,
+    pub resolution_kind: String,
+}
+
+impl std::fmt::Debug for NativeCounterfactualModuleDenial {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeCounterfactualModuleDenial")
+            .field("resolution_kind", &self.resolution_kind)
+            .field("request", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCounterfactualModuleOutcome {
+    pub graph_input_hash: String,
+    pub denied_sources: Vec<NativeCounterfactualModuleBinding>,
+    /// SHA-256 of the complete immutable branch policy, with domain separation.
+    pub policy_sha256: String,
+    pub observed_denial: Option<NativeCounterfactualModuleDenial>,
+}
+
+#[cfg(any(test, feature = "engine"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeCounterfactualModuleExpectation {
+    installed: NativeCounterfactualModuleOutcome,
+    known_referrers: std::collections::BTreeSet<String>,
+    policy_id: String,
+}
+
+#[cfg(any(test, feature = "engine"))]
+fn native_module_policy_sha256(policy: &impl Serialize) -> Result<String, String> {
+    let value = serde_json::to_value(policy)
+        .map_err(|_| "native counterfactual cannot serialize its module policy".to_string())?;
+    let mut writer = OrderedEffectDigestWriter {
+        digest: Sha256::new(),
+        encoded_bytes: 0,
+    };
+    writer
+        .digest
+        .update(b"franken-node/native-counterfactual-module-policy/v1\0");
+    serde_json::to_writer(&mut writer, &OrderedCanonicalValue(&value))
+        .map_err(|_| "native counterfactual module policy exceeds its byte bound".to_string())?;
+    Ok(hex::encode(writer.digest.finalize()))
+}
+
+#[cfg(any(test, feature = "engine"))]
+impl NativeCounterfactualModuleExpectation {
+    fn validate_observation(
+        &self,
+        request: &NativeCounterfactualModuleRestrictions,
+        observed: &NativeCounterfactualModuleOutcome,
+        terminal_state: NativeReplayTerminalState,
+    ) -> Result<(), String> {
+        let mut paths = request.denied_source_paths.clone();
+        paths.sort();
+        if self.installed.observed_denial.is_some()
+            || self
+                .installed
+                .denied_sources
+                .iter()
+                .map(|source| &source.source_path)
+                .collect::<Vec<_>>()
+                != paths.iter().collect::<Vec<_>>()
+            || observed.graph_input_hash != self.installed.graph_input_hash
+            || observed.denied_sources != self.installed.denied_sources
+            || observed.policy_sha256 != self.installed.policy_sha256
+        {
+            return Err(
+                "native counterfactual worker changed the authenticated module restriction".into(),
+            );
+        }
+        if let Some(denial) = &observed.observed_denial {
+            if terminal_state != NativeReplayTerminalState::EngineFailure
+                || !matches!(denial.resolution_kind.as_str(), "load" | "metadata")
+                || denial.request_specifier.is_empty()
+                || denial.request_specifier.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES
+                || !denial
+                    .referrer
+                    .as_ref()
+                    .is_some_and(|id| self.known_referrers.contains(id))
+                || !self.installed.denied_sources.iter().any(|source| {
+                    source
+                        .denied_module_ids
+                        .binary_search(&denial.module_id)
+                        .is_ok()
+                })
+            {
+                return Err(
+                    "native counterfactual worker returned an unbound module denial".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exact original global-effect prefix consumed by an ordered native branch.
+/// Host-I/O counts remain in the enclosing outcome; process counts count
+/// journaled operations, including recorded refusals and child lifecycle work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCounterfactualOrderedEffects {
+    pub captured_effects: usize,
+    pub consumed_effects: usize,
+    pub unused_original_effects: usize,
+    pub captured_process_effects: usize,
+    pub consumed_process_effects: usize,
+    pub unused_original_process_effects: usize,
+    pub consumed_prefix_sha256: String,
+}
+
+#[cfg(any(test, feature = "engine"))]
+#[derive(Debug, Clone)]
+struct OrderedEffectPrefix {
+    digest: [u8; 32],
+    host_effects: usize,
+    process_effects: usize,
+}
+
+/// Parent and executor derive the same bounded chain from exact journal
+/// entries. Only one entry's private value tree is materialized at a time;
+/// retained expectations contain counts and digests, never input payloads.
+#[cfg(any(test, feature = "engine"))]
+#[derive(Debug, Clone)]
+struct OrderedEffectExpectation {
+    prefixes: Vec<OrderedEffectPrefix>,
+}
+
+#[cfg(any(test, feature = "engine"))]
+impl OrderedEffectExpectation {
+    fn new() -> Self {
+        Self {
+            prefixes: vec![OrderedEffectPrefix {
+                digest: Sha256::digest(b"franken-node/native-counterfactual-ordered-prefix/v1\0")
+                    .into(),
+                host_effects: 0,
+                process_effects: 0,
+            }],
+        }
+    }
+
+    fn append(&mut self, entry: &serde_json::Value) -> Result<(), String> {
+        let object = entry.as_object().filter(|object| {
+            object.len() == 3 && object.contains_key("request") && object.contains_key("outcome")
+        });
+        let family = object
+            .and_then(|object| object.get("effect_family"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "native counterfactual journal entry has invalid shape".to_string())?;
+        if !matches!(family, "host_io" | "process_spawn")
+            || self.prefixes.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES
+        {
+            return Err("native counterfactual journal has invalid effect population".to_string());
+        }
+        let previous = self
+            .prefixes
+            .last()
+            .expect("ordered prefix includes its origin");
+        let mut writer = OrderedEffectDigestWriter {
+            digest: Sha256::new(),
+            encoded_bytes: 0,
+        };
+        writer
+            .digest
+            .update(b"franken-node/native-counterfactual-ordered-entry/v1\0");
+        writer.digest.update(previous.digest);
+        writer
+            .digest
+            .update((self.prefixes.len() as u64).to_be_bytes());
+        serde_json::to_writer(&mut writer, &OrderedCanonicalValue(entry)).map_err(|_| {
+            "native counterfactual journal entry exceeds its byte bound".to_string()
+        })?;
+        self.prefixes.push(OrderedEffectPrefix {
+            digest: writer.digest.finalize().into(),
+            host_effects: previous.host_effects + usize::from(family == "host_io"),
+            process_effects: previous.process_effects + usize::from(family == "process_spawn"),
+        });
+        Ok(())
+    }
+
+    fn summary(
+        &self,
+        consumed_effects: usize,
+    ) -> Result<NativeCounterfactualOrderedEffects, String> {
+        let prefix = self.prefixes.get(consumed_effects).ok_or_else(|| {
+            "native counterfactual claimed an uncaptured global-effect prefix".to_string()
+        })?;
+        let total = self
+            .prefixes
+            .last()
+            .expect("ordered prefix includes its origin");
+        let captured_effects = self.prefixes.len() - 1;
+        Ok(NativeCounterfactualOrderedEffects {
+            captured_effects,
+            consumed_effects,
+            unused_original_effects: captured_effects - consumed_effects,
+            captured_process_effects: total.process_effects,
+            consumed_process_effects: prefix.process_effects,
+            unused_original_process_effects: total.process_effects - prefix.process_effects,
+            consumed_prefix_sha256: hex::encode(prefix.digest),
+        })
+    }
+
+    fn host_effects(&self, consumed_effects: usize) -> Option<usize> {
+        self.prefixes
+            .get(consumed_effects)
+            .map(|prefix| prefix.host_effects)
+    }
+
+    fn total_host_effects(&self) -> usize {
+        self.prefixes
+            .last()
+            .expect("ordered prefix includes its origin")
+            .host_effects
+    }
+}
+
+#[cfg(any(test, feature = "engine"))]
+impl<'de> Deserialize<'de> for OrderedEffectExpectation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PrefixVisitor;
+        impl<'de> serde::de::Visitor<'de> for PrefixVisitor {
+            type Value = OrderedEffectExpectation;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded ordered native effect journal")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut expected = OrderedEffectExpectation::new();
+                while let Some(entry) = sequence.next_element::<serde_json::Value>()? {
+                    expected.append(&entry).map_err(serde::de::Error::custom)?;
+                }
+                Ok(expected)
+            }
+        }
+        deserializer.deserialize_seq(PrefixVisitor)
+    }
+}
+
+#[cfg(any(test, feature = "engine"))]
+struct OrderedEffectDigestWriter {
+    digest: Sha256,
+    encoded_bytes: usize,
+}
+
+#[cfg(any(test, feature = "engine"))]
+impl std::io::Write for OrderedEffectDigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES.saturating_sub(self.encoded_bytes) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ordered native effect exceeds its byte bound",
+            ));
+        }
+        self.encoded_bytes += bytes.len();
+        self.digest.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Sort every object explicitly, independent of serde_json's map feature set.
+#[cfg(any(test, feature = "engine"))]
+struct OrderedCanonicalValue<'a>(&'a serde_json::Value);
+
+#[cfg(any(test, feature = "engine"))]
+impl Serialize for OrderedCanonicalValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+
+        match self.0 {
+            serde_json::Value::Object(object) => {
+                let ordered: std::collections::BTreeMap<_, _> = object.iter().collect();
+                let mut output = serializer.serialize_map(Some(ordered.len()))?;
+                for (key, value) in ordered {
+                    output.serialize_entry(key, &OrderedCanonicalValue(value))?;
+                }
+                output.end()
+            }
+            serde_json::Value::Array(array) => {
+                let mut output = serializer.serialize_seq(Some(array.len()))?;
+                for value in array {
+                    output.serialize_element(&OrderedCanonicalValue(value))?;
+                }
+                output.end()
+            }
+            value => value.serialize(serializer),
+        }
+    }
+}
+
 /// A fresh native branch after successful verification of the original run.
 /// Its result describes capability attenuation over captured inputs, not parity
 /// with the original program or an independently certified alternative policy.
@@ -192,6 +582,12 @@ pub struct NativeCounterfactualOutcome {
     pub captured_host_effects: usize,
     pub consumed_host_effects: usize,
     pub unused_original_host_effects: usize,
+    /// Present only for v4's globally ordered host-I/O/process prefix scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_effects: Option<NativeCounterfactualOrderedEffects>,
+    /// Present only for v5's authenticated source-file restriction scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules: Option<NativeCounterfactualModuleOutcome>,
     pub console_matches_original: bool,
     /// Defined only when both the original and the branch completed.
     pub execution_value_matches_original: Option<bool>,
@@ -225,9 +621,11 @@ impl NativeCounterfactualOutcome {
         request: &NativeCounterfactualRequest,
         retained_declared_capabilities: &[String],
         captured_host_effects: usize,
+        ordered_effects: Option<&OrderedEffectExpectation>,
+        modules: Option<&NativeCounterfactualModuleExpectation>,
     ) -> Result<(), String> {
         request.validate()?;
-        let (schema, scope, baseline_valid) = match self.baseline.captured_terminal_state {
+        let (mut schema, mut scope, baseline_valid) = match self.baseline.captured_terminal_state {
             NativeReplayTerminalState::Completed => (
                 NATIVE_COUNTERFACTUAL_OUTCOME_SCHEMA,
                 NATIVE_COUNTERFACTUAL_SCOPE,
@@ -239,13 +637,41 @@ impl NativeCounterfactualOutcome {
                 NATIVE_COUNTERFACTUAL_FAILURE_SCOPE,
                 self.baseline.satisfies_certified_guest_exception_prefix(),
             ),
-            NativeReplayTerminalState::EngineFailure => {
+            NativeReplayTerminalState::EngineFailure => (
+                NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_OUTCOME_SCHEMA,
+                NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_SCOPE,
+                self.baseline.satisfies_certified_engine_failure_prefix(),
+            ),
+        };
+        if ordered_effects.is_some() {
+            schema = NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA;
+            scope = match self.baseline.captured_terminal_state {
+                NativeReplayTerminalState::Completed => NATIVE_COUNTERFACTUAL_ORDERED_SCOPE,
+                NativeReplayTerminalState::UncaughtException => {
+                    NATIVE_COUNTERFACTUAL_ORDERED_FAILURE_SCOPE
+                }
+                NativeReplayTerminalState::EngineFailure => {
+                    NATIVE_COUNTERFACTUAL_ORDERED_ENGINE_FAILURE_SCOPE
+                }
+            };
+        }
+        if modules.is_some() {
+            if ordered_effects.is_some() {
                 return Err(
-                    "native counterfactual worker returned an ineligible original terminal state"
-                        .to_string(),
+                    "native module restrictions do not support process-authorized captures".into(),
                 );
             }
-        };
+            schema = NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA;
+            scope = match self.baseline.captured_terminal_state {
+                NativeReplayTerminalState::Completed => NATIVE_COUNTERFACTUAL_MODULE_SCOPE,
+                NativeReplayTerminalState::UncaughtException => {
+                    NATIVE_COUNTERFACTUAL_MODULE_FAILURE_SCOPE
+                }
+                NativeReplayTerminalState::EngineFailure => {
+                    NATIVE_COUNTERFACTUAL_MODULE_ENGINE_FAILURE_SCOPE
+                }
+            };
+        }
         if self.schema_version != schema
             || self.execution_kind != "native_counterfactual"
             || self.verification_scope != scope
@@ -271,6 +697,31 @@ impl NativeCounterfactualOutcome {
                 .any(|entry| !matches!(entry.level.as_str(), "log" | "error" | "warn" | "info"))
         {
             return Err("native counterfactual worker returned an invalid observation".to_string());
+        }
+        match (ordered_effects, &self.ordered_effects) {
+            (Some(expected), Some(observed))
+                if expected.summary(observed.consumed_effects)? == *observed
+                    && expected.total_host_effects() == self.captured_host_effects
+                    && expected.host_effects(observed.consumed_effects)
+                        == Some(self.consumed_host_effects) => {}
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "native counterfactual worker returned an invalid ordered-effect prefix"
+                        .to_string(),
+                );
+            }
+        }
+        match (modules, &request.module_restrictions, &self.modules) {
+            (Some(expected), Some(restrictions), Some(observed)) => {
+                expected.validate_observation(restrictions, observed, self.terminal_state)?;
+            }
+            (None, None, None) => {}
+            _ => {
+                return Err(
+                    "native counterfactual worker returned unbound module restrictions".into(),
+                );
+            }
         }
         let completed = self.terminal_state == NativeReplayTerminalState::Completed;
         let original_completed =
@@ -301,7 +752,9 @@ impl NativeCounterfactualOutcome {
 pub enum NativeReplayTerminalState {
     Completed,
     UncaughtException,
-    /// A typed interpreter capability denial or instruction-budget stop.
+    /// A typed interpreter capability denial, instruction-budget or console-budget stop.
+    /// Restricted v5 branches also use this class for a sealed module-policy
+    /// denial; that branch observation does not expand original capture eligibility.
     /// This never denotes a supervisor deadline, cancellation, or panic.
     EngineFailure,
 }
@@ -431,7 +884,7 @@ pub const POLICY_GUEST_EXECUTION_DIVERGENCE: &str =
 
 /// The parent derives these expectations from the authenticated request, never
 /// from the child's claimed result. This projection skips private source and
-/// host outcomes without linking the engine or constructing their value trees.
+/// retains only counts and hashes of ordered effects, without linking the engine.
 #[cfg(any(test, all(feature = "engine", target_os = "linux")))]
 struct NativeReplayWorkerExpectation {
     capture_payload_sha256: String,
@@ -442,6 +895,8 @@ struct NativeReplayWorkerExpectation {
     declared_capabilities: Vec<String>,
     captured_host_effects: usize,
     process_capture: bool,
+    ordered_effects: Option<OrderedEffectExpectation>,
+    modules: Option<NativeCounterfactualModuleExpectation>,
 }
 
 #[cfg(any(test, all(feature = "engine", target_os = "linux")))]
@@ -459,6 +914,10 @@ impl NativeReplayWorkerExpectation {
             capabilities: Vec<String>,
         }
         #[derive(Deserialize)]
+        struct Process {
+            journal: OrderedEffectExpectation,
+        }
+        #[derive(Deserialize)]
         struct Payload {
             package: Package,
             // IgnoredAny is zero-sized: count the authenticated tape without
@@ -468,7 +927,7 @@ impl NativeReplayWorkerExpectation {
             #[serde(default)]
             module_sources: Option<serde::de::IgnoredAny>,
             #[serde(default)]
-            process: Option<serde::de::IgnoredAny>,
+            process: Option<Process>,
         }
 
         capture.validate()?;
@@ -480,6 +939,12 @@ impl NativeReplayWorkerExpectation {
         {
             return Err("native replay request has invalid verification context".to_string());
         }
+        if payload.process.as_ref().is_some_and(|process| {
+            process.journal.total_host_effects() != payload.host_effect_transcript.len()
+        }) {
+            return Err("native replay journal has a different host-I/O population".to_string());
+        }
+        let process_capture = payload.process.is_some();
         Ok(Self {
             capture_payload_sha256: capture.payload_sha256.clone(),
             trace_id: payload.expected.trace_id,
@@ -488,7 +953,9 @@ impl NativeReplayWorkerExpectation {
             failure_context: payload.expected.failure_context.is_some(),
             declared_capabilities: payload.package.capabilities,
             captured_host_effects: payload.host_effect_transcript.len(),
-            process_capture: payload.process.is_some(),
+            process_capture,
+            ordered_effects: payload.process.map(|process| process.journal),
+            modules: None,
         })
     }
 
@@ -499,22 +966,32 @@ impl NativeReplayWorkerExpectation {
     ) -> Result<Vec<String>, String> {
         use frankenengine_engine::capability::RuntimeCapability;
 
-        let eligible_original = self.terminal_state == NativeReplayTerminalState::Completed
-            || (self.terminal_state == NativeReplayTerminalState::UncaughtException
-                && self.failure_context);
+        request.validate()?;
+        let eligible_original = match self.terminal_state {
+            NativeReplayTerminalState::Completed => true,
+            NativeReplayTerminalState::UncaughtException
+            | NativeReplayTerminalState::EngineFailure => self.failure_context,
+        };
         if !eligible_original || self.module_load_disabled {
             return Err(
-                "native counterfactual requires a completed original or certified guest exception with frozen module sources"
+                "native counterfactual requires a completed original, certified guest exception or certified engine-stop prefix with frozen module sources"
                     .to_string(),
             );
         }
-        if self.process_capture
-            || self.declared_capabilities.iter().any(|tag| {
-                RuntimeCapability::from_tag_str(tag) == Some(RuntimeCapability::ProcessSpawn)
-            })
+        let process_granted = self.declared_capabilities.iter().any(|tag| {
+            RuntimeCapability::from_tag_str(tag) == Some(RuntimeCapability::ProcessSpawn)
+        });
+        if self.process_capture != process_granted
+            || self.process_capture != self.ordered_effects.is_some()
         {
             return Err(
-                "native counterfactual does not support process-authorized captures".to_string(),
+                "native counterfactual process-authorized captures require their exact ordered journal"
+                    .to_string(),
+            );
+        }
+        if request.module_restrictions.is_some() && self.process_capture {
+            return Err(
+                "native module restrictions do not support process-authorized captures".into(),
             );
         }
         attenuated_declared_capabilities(&self.declared_capabilities, &request.denied_capabilities)
@@ -644,26 +1121,27 @@ impl NativeReplayOutcome {
             && self.exception_value_match.is_none()
     }
 
-    /// A modern frozen-source guest exception whose complete captured failure
-    /// prefix was reproduced. This certifies neither a completed execution nor
-    /// original-policy equivalence, and excludes historical contextless failures.
-    #[must_use]
-    pub fn satisfies_certified_guest_exception_prefix(&self) -> bool {
+    fn certified_failure_prefix_matches(&self, state: NativeReplayTerminalState) -> bool {
+        let (scope, exception_comparison) = match state {
+            NativeReplayTerminalState::UncaughtException => ("guest_failure_prefix", Some(true)),
+            NativeReplayTerminalState::EngineFailure => ("engine_failure_prefix", None),
+            NativeReplayTerminalState::Completed => return false,
+        };
         self.schema_version == NATIVE_REPLAY_OUTCOME_SCHEMA
             && self.replay_kind == "native_reexecution"
-            && self.verification_scope == "guest_failure_prefix"
+            && self.verification_scope == scope
             && !self.module_load_disabled
             && self.matched
             && self.divergences.is_empty()
             && !self.captured_trace_id.trim().is_empty()
             && self.captured_trace_id == self.replay_trace_id
-            && self.captured_terminal_state == NativeReplayTerminalState::UncaughtException
-            && self.replay_terminal_state == NativeReplayTerminalState::UncaughtException
+            && self.captured_terminal_state == state
+            && self.replay_terminal_state == state
             && self.terminal_state_match
             && self.ir3_hash_match == Some(true)
             && self.instruction_count_match == Some(true)
             && self.nondeterminism_trace_match == Some(true)
-            && self.exception_value_match == Some(true)
+            && self.exception_value_match == exception_comparison
             && self.console_match
             && self.host_effects_match
             && self.ir4_witness_match.is_none()
@@ -671,6 +1149,23 @@ impl NativeReplayOutcome {
             && self.lane_match.is_none()
             && self.exit_code_match.is_none()
             && self.decisions_match.is_none()
+    }
+
+    /// A modern frozen-source guest exception whose complete captured failure
+    /// prefix was reproduced. This certifies neither a completed execution nor
+    /// original-policy equivalence, and excludes historical contextless failures.
+    #[must_use]
+    pub fn satisfies_certified_guest_exception_prefix(&self) -> bool {
+        self.certified_failure_prefix_matches(NativeReplayTerminalState::UncaughtException)
+    }
+
+    /// A modern frozen-source interpreter stop whose typed reason, diagnostic,
+    /// execution context and finalized effect prefix were reproduced. A worker
+    /// interruption or incomplete observation has no such verdict; a matching
+    /// prefix never acquires completed-run or original-policy witnesses.
+    #[must_use]
+    pub fn satisfies_certified_engine_failure_prefix(&self) -> bool {
+        self.certified_failure_prefix_matches(NativeReplayTerminalState::EngineFailure)
     }
 
     /// Returns `true` iff guest execution matched AND original policy decisions
@@ -768,11 +1263,22 @@ pub fn counterfactual(
     {
         return Err("native counterfactual denial request exceeds its bounds".to_string());
     }
-    NativeCounterfactualRequest {
+    let request = NativeCounterfactualRequest {
         denied_capabilities: denied_capabilities.to_vec(),
-    }
-    .validate()?;
-    engine::counterfactual(capture, denied_capabilities)
+        module_restrictions: None,
+    };
+    counterfactual_request(capture, &request)
+}
+
+/// Execute a versioned restriction request after authenticating its capture.
+/// Prefer [`counterfactual_request_supervised`] for an owned-process deadline.
+#[cfg(feature = "engine")]
+pub fn counterfactual_request(
+    capture: &NativeReplayCapture,
+    request: &NativeCounterfactualRequest,
+) -> Result<NativeCounterfactualOutcome, String> {
+    request.validate()?;
+    engine::counterfactual_request(capture, request)
 }
 
 /// Re-execute under [`POLICY_EQUIVALENCE_SCOPE`], failing closed when policy
@@ -838,11 +1344,24 @@ pub fn counterfactual_supervised(
     }
     let request = NativeCounterfactualRequest {
         denied_capabilities: denied_capabilities.to_vec(),
+        module_restrictions: None,
     };
+    counterfactual_request_supervised(capture, &request, timeout)
+}
+
+/// Execute capability and/or exact captured source-file restrictions. Parent
+/// and child independently bind source selectors to the authenticated graph;
+/// a restriction never opens a live path or creates a new resolution route.
+#[cfg(feature = "engine")]
+pub fn counterfactual_request_supervised(
+    capture: &NativeReplayCapture,
+    request: &NativeCounterfactualRequest,
+    timeout: std::time::Duration,
+) -> Result<NativeCounterfactualOutcome, String> {
     request.validate()?;
     #[cfg(target_os = "linux")]
     {
-        supervised::counterfactual(capture, &request, timeout)
+        supervised::counterfactual(capture, request, timeout)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -887,7 +1406,9 @@ mod supervised {
     const FRAME_MAGIC: &[u8; 8] = b"FNRPLY2\0";
     const HEADER_BYTES: usize = 8 + 8 + 32;
     // The outer JSON escapes the already serialized capture once more.
-    const BODY_LIMIT: usize = 2 * MAX_NATIVE_REPLAY_PAYLOAD_BYTES + 4096;
+    const BODY_LIMIT: usize = 2 * MAX_NATIVE_REPLAY_PAYLOAD_BYTES
+        + 2 * super::MAX_NATIVE_COUNTERFACTUAL_DENIALS * 4096
+        + 4096;
     const DIAGNOSTIC_LIMIT: usize = 64 * 1024;
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -1078,7 +1599,14 @@ mod supervised {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| "native replay deadline overflow".to_string())?;
-        let expectation = NativeReplayWorkerExpectation::from_capture(capture)?;
+        let mut expectation = NativeReplayWorkerExpectation::from_capture(capture)?;
+        if let Operation::Counterfactual(request) = &operation {
+            // Source expansion is derived in the parent before launching the
+            // worker. The returned target list can never define its own scope.
+            expectation.counterfactual_capabilities(request)?;
+            expectation.modules =
+                super::engine::counterfactual_module_expectation(capture, request)?;
+        }
         let request_id = uuid::Uuid::now_v7().to_string();
         let request = Request {
             schema_version: REQUEST_SCHEMA.to_string(),
@@ -1130,6 +1658,13 @@ mod supervised {
                 Some(expectation.counterfactual_capabilities(request)?)
             }
         };
+        if let Operation::Counterfactual(request) = operation
+            && request.module_restrictions.is_some() != expectation.modules.is_some()
+        {
+            return Err(
+                "native counterfactual request has no authenticated module projection".into(),
+            );
+        }
         let mut stdout = Vec::new();
         let mut diagnostics = 0_usize;
         let completion = supervise_with_redirected_input(
@@ -1207,6 +1742,8 @@ mod supervised {
                     request,
                     retained,
                     expectation.captured_host_effects,
+                    expectation.ordered_effects.as_ref(),
+                    expectation.modules.as_ref(),
                 )?;
             }
             _ => {
@@ -1258,7 +1795,7 @@ mod supervised {
                 .map(|outcome| WorkerOutcome::Replay(Box::new(outcome))),
             Operation::Counterfactual(restrictions) => {
                 restrictions.validate()?;
-                super::counterfactual(&request.capture, &restrictions.denied_capabilities)
+                super::counterfactual_request(&request.capture, &restrictions)
                     .map(|outcome| WorkerOutcome::Counterfactual(Box::new(outcome)))
             }
         };
@@ -1351,6 +1888,8 @@ mod supervised {
                     ],
                     captured_host_effects: 2,
                     process_capture: false,
+                    ordered_effects: None,
+                    modules: None,
                 },
                 Instant::now() + timeout,
             );
@@ -1423,6 +1962,8 @@ mod supervised {
                 captured_host_effects: 2,
                 consumed_host_effects: 1,
                 unused_original_host_effects: 1,
+                ordered_effects: None,
+                modules: None,
                 console_matches_original: false,
                 execution_value_matches_original: Some(false),
                 terminal_state_matches_original: true,
@@ -1582,7 +2123,8 @@ mod supervised {
             ] {
                 assert!(
                     NativeCounterfactualRequest {
-                        denied_capabilities
+                        denied_capabilities,
+                        module_restrictions: None,
                     }
                     .validate()
                     .is_err()
@@ -1590,6 +2132,7 @@ mod supervised {
             }
             NativeCounterfactualRequest {
                 denied_capabilities: vec!["fs_write".to_string(), "network_egress".to_string()],
+                module_restrictions: None,
             }
             .validate()
             .unwrap();
@@ -1610,6 +2153,7 @@ mod supervised {
             let expected = counterfactual_protocol_outcome();
             let operation = Operation::Counterfactual(NativeCounterfactualRequest {
                 denied_capabilities: expected.denied_capabilities.clone(),
+                module_restrictions: None,
             });
             let script = "printf '%s' \"$$\" > \"$2\"; /bin/cat \"$1\"";
             for mutation in 0..21 {
@@ -1675,6 +2219,7 @@ mod supervised {
             let observation = counterfactual_protocol_outcome();
             let operation = Operation::Counterfactual(NativeCounterfactualRequest {
                 denied_capabilities: observation.denied_capabilities.clone(),
+                module_restrictions: None,
             });
             let mut response = refusal_response();
             response.outcome = Ok(WorkerOutcome::Counterfactual(Box::new(observation)));
@@ -1781,20 +2326,22 @@ mod engine {
     use frankenengine_engine::deterministic_replay::NondeterminismTrace;
     use frankenengine_engine::evidence_ledger::RuntimeEvidenceAuthority;
     use frankenengine_engine::execution_orchestrator::{
-        ExecutionOrchestrator, ExtensionPackage, LossMatrixPreset, OrchestratorConfig,
-        OrchestratorError, OrchestratorResult, ProcessSpawnAttemptAuthority,
+        ExecutionOrchestrator, ExtensionPackage, FailedExecutionReplayContext, LossMatrixPreset,
+        OrchestratorConfig, OrchestratorError, OrchestratorResult, ProcessSpawnAttemptAuthority,
     };
     use frankenengine_engine::ir_contract::{ExecutionOutcome, Ir4Module};
     use frankenengine_engine::lowering_pipeline::AmbientAuthorityGrant;
     use frankenengine_engine::module_resolver::{
-        CapabilityPolicyHook, ExecutionModuleResolver, ModuleResolver, ModuleSyntax,
-        ResolutionContext, ResolutionOutcome,
+        CapabilityPolicyHook, ExecutionModuleResolver, ModuleReplayAuthorization,
+        ModuleReplayEvent, ModuleReplayLimits, ModuleResolver, ModuleSyntax, ResolutionContext,
+        ResolutionErrorCode, ResolutionOutcome,
     };
     use frankenengine_engine::parser::ParserOptions;
     use frankenengine_engine::runtime_config::RuntimeConfig;
     use frankenengine_engine::security_epoch::SecurityEpoch;
     use frankenengine_extension_host::host_effect_journal::{
-        HostEffectJournalAttemptRecord, HostEffectJournalEntry, InMemoryHostEffectJournal,
+        HostEffectJournalAttemptRecord, HostEffectJournalEntry, HostEffectJournalError,
+        InMemoryHostEffectJournal,
     };
     use frankenengine_extension_host::host_io::{
         HostIoCapability, HostIoControl, HostIoError, HostIoExceptionProvenance, HostIoOutcome,
@@ -1829,6 +2376,38 @@ mod engine {
         }
     }
 
+    fn check_frozen_module_context<'a>(
+        graph: &CapturedModuleGraph,
+        module_root: Option<&'a str>,
+        source_file: Option<&str>,
+        module_conditions: &[String],
+    ) -> Result<&'a std::path::Path, String> {
+        let configured_conditions: BTreeSet<_> = module_conditions.iter().collect();
+        let captured_conditions: BTreeSet<_> = graph
+            .report()
+            .options
+            .additional_conditions
+            .iter()
+            .collect();
+        if graph.report().options.conditions.is_some()
+            || configured_conditions != captured_conditions
+        {
+            return Err(
+                "frozen replay package conditions differ from the captured settings".into(),
+            );
+        }
+        let root = module_root
+            .map(std::path::Path::new)
+            .filter(|root| root.is_absolute())
+            .ok_or_else(|| {
+                "frozen replay requires its original absolute module origin".to_string()
+            })?;
+        if source_file != root.join(graph.admitted_entrypoint()).to_str() {
+            return Err("frozen replay entrypoint differs from the captured package".into());
+        }
+        Ok(root)
+    }
+
     impl CapturedModuleSources {
         pub(crate) fn capture(graph: &CapturedModuleGraph) -> Result<Self, String> {
             let encoded = capsule::encode(graph)
@@ -1850,42 +2429,31 @@ mod engine {
             package: &ExtensionPackage,
             settings: &CapturedOrchestratorSettings,
         ) -> Result<(ResolutionOutcome, ExecutionModuleResolver, bool), String> {
-            if self.capsule_base64.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES {
-                return Err("frozen replay module sources exceed the capture byte budget".into());
-            }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&self.capsule_base64)
-                .map_err(|_| "invalid frozen replay module encoding".to_string())?;
-            if base64::engine::general_purpose::STANDARD.encode(&bytes) != self.capsule_base64 {
-                return Err("noncanonical frozen replay module encoding".into());
-            }
-            let graph = capsule::replay(&bytes, &self.capsule_digest)
-                .map_err(|_| "invalid frozen replay module capsule".to_string())?;
-            let configured_conditions: BTreeSet<_> = settings.module_conditions.iter().collect();
-            let captured_conditions: BTreeSet<_> = graph
-                .report()
-                .options
-                .additional_conditions
-                .iter()
-                .collect();
-            if graph.report().options.conditions.is_some()
-                || configured_conditions != captured_conditions
-            {
-                return Err(
-                    "frozen replay package conditions differ from the captured settings".into(),
-                );
-            }
-            let root = package
-                .module_root
-                .as_deref()
-                .map(std::path::Path::new)
-                .filter(|root| root.is_absolute())
-                .ok_or_else(|| {
-                    "frozen replay requires its original absolute module origin".to_string()
-                })?;
-            if package.source_file.as_deref() != root.join(graph.admitted_entrypoint()).to_str() {
-                return Err("frozen replay entrypoint differs from the captured package".into());
-            }
+            self.restore_restricted(package, settings, None)
+                .map(|(entry, resolver, lowering_only, _)| (entry, resolver, lowering_only))
+        }
+
+        fn restore_restricted(
+            &self,
+            package: &ExtensionPackage,
+            settings: &CapturedOrchestratorSettings,
+            restrictions: Option<&NativeCounterfactualModuleRestrictions>,
+        ) -> Result<
+            (
+                ResolutionOutcome,
+                ExecutionModuleResolver,
+                bool,
+                Option<NativeCounterfactualModuleExpectation>,
+            ),
+            String,
+        > {
+            let graph = self.replay_graph()?;
+            let root = check_frozen_module_context(
+                &graph,
+                package.module_root.as_deref(),
+                package.source_file.as_deref(),
+                &settings.module_conditions,
+            )?;
             let resolver = Arc::new(
                 CapturedEngineResolver::new_with_parser_options(
                     graph,
@@ -1894,13 +2462,51 @@ mod engine {
                 )
                 .map_err(|_| "invalid frozen replay source graph".to_string())?,
             );
-            let policy = Arc::new(CapabilityPolicyHook::new(
+            let mut policy = CapabilityPolicyHook::new(
                 package
                     .capabilities
                     .iter()
                     .filter_map(|capability| RuntimeCapability::from_tag_str(capability))
                     .collect(),
-            ));
+            );
+            let modules = if let Some(restrictions) = restrictions {
+                restrictions.validate()?;
+                let bindings = resolver
+                    .counterfactual_source_restrictions(&restrictions.denied_source_paths)
+                    .map_err(|error| {
+                        format!("native counterfactual source-file restriction refused: {error}")
+                    })?;
+                let denied_sources: Vec<_> = bindings
+                    .into_iter()
+                    .map(|binding| {
+                        policy
+                            .denied_specifiers
+                            .extend(binding.denied_module_ids.iter().cloned());
+                        NativeCounterfactualModuleBinding {
+                            source_path: binding.source_path,
+                            source_sha256: binding.source_sha256,
+                            denied_module_ids: binding.denied_module_ids,
+                        }
+                    })
+                    .collect();
+                Some(NativeCounterfactualModuleExpectation {
+                    installed: NativeCounterfactualModuleOutcome {
+                        graph_input_hash: self.graph_input_hash.clone(),
+                        denied_sources,
+                        policy_sha256: native_module_policy_sha256(&policy)?,
+                        observed_denial: None,
+                    },
+                    known_referrers: resolver
+                        .module_attribution_specs()
+                        .into_iter()
+                        .map(|source| source.id)
+                        .collect(),
+                    policy_id: settings.policy_id.clone(),
+                })
+            } else {
+                None
+            };
+            let policy = Arc::new(policy);
             let admission_context = ResolutionContext::new(
                 "native-module-admission",
                 "native-module-admission",
@@ -1916,6 +2522,9 @@ mod engine {
             let uses_closed_world_lowering_only_builtins = resolver
                 .authorize_closed_world_lowering_only_entry(&admission_context, policy.as_ref())
                 .map_err(|_| "frozen replay lowering-only builtin admission failed".to_string())?;
+            if modules.is_some() && uses_closed_world_lowering_only_builtins {
+                return Err("native module restrictions require runtime resolver execution".into());
+            }
             let commonjs = entry.module.record.syntax == ModuleSyntax::CommonJs;
             let goal = if commonjs {
                 ParseGoal::Script
@@ -1932,9 +2541,83 @@ mod engine {
                 );
             }
             let runtime = resolver
-                .execution_resolver(root, policy)
+                .execution_replayable_resolver(root, policy.as_ref().clone(), None)
                 .map_err(|_| "cannot restore frozen replay module resolver".to_string())?;
-            Ok((entry, runtime, uses_closed_world_lowering_only_builtins))
+            Ok((
+                entry,
+                runtime,
+                uses_closed_world_lowering_only_builtins,
+                modules,
+            ))
+        }
+
+        fn replay_graph(&self) -> Result<CapturedModuleGraph, String> {
+            if self.capsule_base64.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES {
+                return Err("frozen replay module sources exceed the capture byte budget".into());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&self.capsule_base64)
+                .map_err(|_| "invalid frozen replay module encoding".to_string())?;
+            if base64::engine::general_purpose::STANDARD.encode(&bytes) != self.capsule_base64 {
+                return Err("noncanonical frozen replay module encoding".into());
+            }
+            capsule::replay(&bytes, &self.capsule_digest)
+                .map_err(|_| "invalid frozen replay module capsule".to_string())
+        }
+
+        /// Rebuild only node's bounded static graph and canonical identities.
+        /// This intentionally avoids engine source preparation, including TS
+        /// normalization, so the parent never invokes the engine parser.
+        fn project_restrictions(
+            &self,
+            capabilities: &[String],
+            module_root: Option<&str>,
+            source_file: Option<&str>,
+            module_conditions: &[String],
+            policy_id: &str,
+            restrictions: &NativeCounterfactualModuleRestrictions,
+        ) -> Result<NativeCounterfactualModuleExpectation, String> {
+            restrictions.validate()?;
+            let graph = self.replay_graph()?;
+            check_frozen_module_context(&graph, module_root, source_file, module_conditions)?;
+            let projected = CapturedEngineResolver::project_counterfactual_source_restrictions(
+                graph,
+                &self.graph_input_hash,
+                &restrictions.denied_source_paths,
+            )
+            .map_err(|error| {
+                format!("native counterfactual source-file restriction refused: {error}")
+            })?;
+            let mut policy = CapabilityPolicyHook::new(
+                capabilities
+                    .iter()
+                    .filter_map(|tag| RuntimeCapability::from_tag_str(tag))
+                    .collect(),
+            );
+            let denied_sources = projected
+                .restrictions
+                .into_iter()
+                .map(|binding| {
+                    policy
+                        .denied_specifiers
+                        .extend(binding.denied_module_ids.iter().cloned());
+                    NativeCounterfactualModuleBinding {
+                        source_path: binding.source_path,
+                        source_sha256: binding.source_sha256,
+                        denied_module_ids: binding.denied_module_ids,
+                    }
+                })
+                .collect();
+            Ok(NativeCounterfactualModuleExpectation {
+                installed: NativeCounterfactualModuleOutcome {
+                    graph_input_hash: projected.graph_input_hash,
+                    denied_sources,
+                    policy_sha256: native_module_policy_sha256(&policy)?,
+                    observed_denial: None,
+                },
+                known_referrers: projected.known_referrers,
+                policy_id: policy_id.to_owned(),
+            })
         }
     }
 
@@ -3557,28 +4240,19 @@ mod engine {
         host_effect_journal: Vec<HostEffectJournalEntry>,
     }
 
-    /// Both guest exceptions and typed engine stops require the same finalized
-    /// recorder and cell. Retained console output alone is never evidence that
-    /// an interrupted, cancelled, or externally killed attempt is replayable.
-    fn observe_failure(
+    struct FinalizedFailureBoundary {
+        trace_id: String,
+        console_output: Vec<ConsoleEntry>,
+        host_effect_transcript: Vec<(HostIoRequest, HostIoOutcome)>,
+        host_effect_journal: Vec<HostEffectJournalEntry>,
+    }
+
+    /// Finalization is necessary for every observation, but never classifies
+    /// the terminal error or establishes eligibility for original replay.
+    fn finalized_failure_boundary(
         orchestrator: &ExecutionOrchestrator,
         error: &OrchestratorError,
-    ) -> Result<ObservedFailure, String> {
-        let primary = error.primary_error();
-        if !matches!(
-            primary,
-            OrchestratorError::Interpreter(
-                InterpreterError::UncaughtException { .. }
-                    | InterpreterError::CapabilityDenied { .. }
-                    | InterpreterError::BudgetExhausted { .. }
-                    | InterpreterError::ConsoleBudgetExceeded { .. }
-            )
-        ) {
-            return Err(
-                "native failure replay requires a certified guest exception, capability denial, instruction-budget stop, or console-budget stop"
-                    .to_string(),
-            );
-        }
+    ) -> Result<FinalizedFailureBoundary, String> {
         let failure = error.post_cell_failure().ok_or_else(|| {
             "native failure replay requires execution-cell cleanup evidence".to_string()
         })?;
@@ -3650,6 +4324,42 @@ mod engine {
             })
             .collect();
         let console_output = orchestrator.last_failed_console_output();
+        Ok(FinalizedFailureBoundary {
+            trace_id: trace_id.to_owned(),
+            console_output,
+            host_effect_transcript,
+            host_effect_journal: entries.to_vec(),
+        })
+    }
+
+    /// Both guest exceptions and typed engine stops require the same finalized
+    /// recorder and cell. Retained console output alone is never evidence that
+    /// an interrupted, cancelled, or externally killed attempt is replayable.
+    fn observe_failure(
+        orchestrator: &ExecutionOrchestrator,
+        error: &OrchestratorError,
+    ) -> Result<ObservedFailure, String> {
+        let primary = error.primary_error();
+        if !matches!(
+            primary,
+            OrchestratorError::Interpreter(
+                InterpreterError::UncaughtException { .. }
+                    | InterpreterError::CapabilityDenied { .. }
+                    | InterpreterError::BudgetExhausted { .. }
+                    | InterpreterError::ConsoleBudgetExceeded { .. }
+            )
+        ) {
+            return Err(
+                "native failure replay requires a certified guest exception, capability denial, instruction-budget stop, or console-budget stop"
+                    .to_string(),
+            );
+        }
+        let FinalizedFailureBoundary {
+            trace_id,
+            console_output,
+            host_effect_transcript,
+            host_effect_journal,
+        } = finalized_failure_boundary(orchestrator, error)?;
         let failure_context = match orchestrator.last_failed_execution_replay_context() {
             Some(ctx) => {
                 if ctx.console_output != console_output
@@ -3696,7 +4406,7 @@ mod engine {
         Ok(ObservedFailure {
             attempt,
             host_effect_transcript,
-            host_effect_journal: entries.to_vec(),
+            host_effect_journal,
         })
     }
 
@@ -4446,6 +5156,7 @@ mod engine {
         instructions_executed: Option<u64>,
         console_output: Vec<ConsoleEntry>,
         host_effect_transcript: Vec<(HostIoRequest, HostIoOutcome)>,
+        host_effect_journal: Vec<HostEffectJournalEntry>,
     }
 
     impl CounterfactualObservation {
@@ -4466,6 +5177,7 @@ mod engine {
                 instructions_executed: Some(result.instructions_executed),
                 console_output: result.console_output,
                 host_effect_transcript: result.host_effect_transcript,
+                host_effect_journal: result.host_effect_journal,
             })
         }
 
@@ -4480,43 +5192,669 @@ mod engine {
                 instructions_executed: None,
                 console_output: observed.console_output,
                 host_effect_transcript: observed.host_effect_transcript,
+                host_effect_journal: observed.host_effect_journal,
             })
         }
     }
 
-    pub(super) fn counterfactual(
-        capture: &NativeReplayCapture,
-        denied_capabilities: &[String],
-    ) -> Result<NativeCounterfactualOutcome, String> {
-        let payload = decode_capture(capture)?;
-        let original_completed = matches!(&payload.expected, CapturedAttempt::Completed(_));
-        let certified_exception = matches!(
-            &payload.expected,
-            CapturedAttempt::UncaughtException(expected) if expected.failure_context.is_some()
-        );
-        if payload.module_sources.is_none() || !(original_completed || certified_exception) {
+    /// A ModuleLoweringFailed diagnostic alone is not a policy observation.
+    /// Require the exact finalized engine context and its terminal typed
+    /// resolver denial, including the immutable policy and selected identity.
+    fn validate_counterfactual_module_denial(
+        captured: &FailedExecutionReplayContext,
+        primary: &InterpreterError,
+        trace_id: &str,
+        expected: &NativeCounterfactualModuleExpectation,
+        limits: ModuleReplayLimits,
+    ) -> Result<NativeCounterfactualModuleDenial, String> {
+        let InterpreterError::ModuleLoweringFailed {
+            specifier,
+            error: diagnostic,
+        } = primary
+        else {
+            return Err("native module restriction has no terminal resolver refusal".into());
+        };
+        if &captured.error != primary || !captured.imported_module_hashes.is_empty() {
             return Err(
-                "native counterfactual requires a completed original or certified guest exception with frozen module sources"
+                "native module restriction has a different or live-source failure context".into(),
+            );
+        }
+        let inputs = captured.delivered_modules.as_ref().ok_or_else(|| {
+            "native module restriction lacks sealed resolver decisions".to_string()
+        })?;
+        inputs.validate(limits).map_err(|error| {
+            format!("native module restriction has invalid resolver evidence: {error}")
+        })?;
+        let policy = inputs
+            .policy
+            .as_ref()
+            .ok_or_else(|| "native module restriction lacks its immutable policy".to_string())?;
+        if native_module_policy_sha256(policy)? != expected.installed.policy_sha256 {
+            return Err("native module restriction observed another policy".into());
+        }
+        let (resolution_kind, request, context, authorizations, terminal_error) =
+            match inputs.events.last() {
+                Some(ModuleReplayEvent::Load {
+                    request,
+                    context,
+                    authorizations,
+                    result: Err(error),
+                }) => ("load", request, context, authorizations, error.as_ref()),
+                Some(ModuleReplayEvent::Metadata {
+                    request,
+                    context,
+                    authorizations,
+                    result: Err(error),
+                    ..
+                }) => ("metadata", request, context, authorizations, error.as_ref()),
+                _ => {
+                    return Err(
+                        "native module restriction has no terminal typed resolution denial".into(),
+                    );
+                }
+            };
+        // Denied source queries are deliberately represented as metadata by
+        // the engine recorder, so this proof never exports refused source.
+        let Some(ModuleReplayAuthorization::Metadata {
+            request: authorized_request,
+            context: authorized_context,
+            metadata,
+            result: Err(authorization_error),
+        }) = authorizations.last()
+        else {
+            return Err(
+                "native module restriction lacks its terminal identity authorization".into(),
+            );
+        };
+        if terminal_error.code != ResolutionErrorCode::PolicyDenied
+            || authorization_error.code != ResolutionErrorCode::PolicyDenied
+            || authorized_request != request
+            || authorized_context != context
+            || context.trace_id != trace_id
+            || context.policy_id != expected.policy_id
+            || terminal_error.trace_id != context.trace_id
+            || terminal_error.decision_id != context.decision_id
+            || terminal_error.policy_id != context.policy_id
+            || authorization_error.trace_id != context.trace_id
+            || authorization_error.decision_id != context.decision_id
+            || authorization_error.policy_id != context.policy_id
+            || terminal_error.request_specifier != request.specifier
+            || terminal_error.canonical_specifier.as_deref() != Some(metadata.id.as_str())
+            || !policy.denied_specifiers.contains(&metadata.id)
+            || specifier != &request.specifier
+            || diagnostic != &format!("closed-world module resolution refused: {terminal_error}")
+        {
+            return Err(
+                "native module restriction denial does not explain the terminal error".into(),
+            );
+        }
+        let denial = NativeCounterfactualModuleDenial {
+            module_id: metadata.id.clone(),
+            request_specifier: request.specifier.clone(),
+            referrer: request.referrer.clone(),
+            resolution_kind: resolution_kind.to_string(),
+        };
+        let mut observed = expected.installed.clone();
+        observed.observed_denial = Some(denial.clone());
+        expected.validate_observation(
+            &NativeCounterfactualModuleRestrictions {
+                schema_version: NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA.into(),
+                denied_source_paths: observed
+                    .denied_sources
+                    .iter()
+                    .map(|source| source.source_path.clone())
+                    .collect(),
+            },
+            &observed,
+            NativeReplayTerminalState::EngineFailure,
+        )?;
+        Ok(denial)
+    }
+
+    fn observe_counterfactual_module_denial(
+        orchestrator: &ExecutionOrchestrator,
+        error: &OrchestratorError,
+        expected: &NativeCounterfactualModuleExpectation,
+    ) -> Result<(CounterfactualObservation, NativeCounterfactualModuleDenial), String> {
+        let OrchestratorError::Interpreter(primary) = error.primary_error() else {
+            return Err("native module restriction has no interpreter terminal error".into());
+        };
+        let boundary = finalized_failure_boundary(orchestrator, error)?;
+        let captured = orchestrator
+            .last_failed_execution_replay_context()
+            .ok_or_else(|| {
+                "native module restriction requires finalized sealed failure context".to_string()
+            })?;
+        if captured.console_output != boundary.console_output
+            || captured.host_effect_transcript != boundary.host_effect_transcript
+            || boundary.host_effect_journal.len() != boundary.host_effect_transcript.len()
+        {
+            return Err(
+                "native module restriction context disagrees with its finalized effects".into(),
+            );
+        }
+        CapturedFailureContext {
+            ir3_hash: captured.ir3_hash.to_hex(),
+            instructions_executed: captured.instructions_executed,
+            dropped_console_entries: captured.dropped_console_entries,
+            randomness_transcript: captured.randomness_transcript.clone(),
+            imported_module_hashes: captured.imported_module_hashes.clone(),
+        }
+        .validate()?;
+        let denial = validate_counterfactual_module_denial(
+            captured,
+            primary,
+            &boundary.trace_id,
+            expected,
+            orchestrator.module_replay_limits(),
+        )?;
+        Ok((
+            CounterfactualObservation {
+                terminal_state: NativeReplayTerminalState::EngineFailure,
+                execution_value: None,
+                exception_value: None,
+                engine_failure: Some(primary.to_string()),
+                exit_code: None,
+                instructions_executed: None,
+                console_output: boundary.console_output,
+                host_effect_transcript: boundary.host_effect_transcript,
+                host_effect_journal: boundary.host_effect_journal,
+            },
+            denial,
+        ))
+    }
+
+    /// The concrete engine journal requires exhaustion, including on failure.
+    /// An unfinished first attempt therefore supplies only a prefix-length
+    /// hint. Only a new, normally finalized execution can become an observation.
+    enum OrderedCounterfactualAttempt {
+        Finalized(CounterfactualObservation),
+        PrefixHint(usize),
+    }
+
+    fn counterfactual_orchestrator(
+        payload: &NativeReplayPayload,
+        package: &ExtensionPackage,
+        restrictions: Option<&NativeCounterfactualModuleRestrictions>,
+    ) -> Result<
+        (
+            ExecutionOrchestrator,
+            ResolutionOutcome,
+            ExecutionModuleResolver,
+            bool,
+            Option<NativeCounterfactualModuleExpectation>,
+        ),
+        String,
+    > {
+        let sources = payload
+            .module_sources
+            .as_ref()
+            .ok_or_else(|| "native counterfactual requires frozen module sources".to_string())?;
+        let (entry, resolver, lowering_only, modules) =
+            sources.restore_restricted(package, &payload.orchestrator, restrictions)?;
+        let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+            "franken-node.incident-counterfactual",
+            payload.orchestrator.epoch,
+            1,
+            None,
+        )
+        .map_err(|error| format!("initialize native counterfactual authority: {error}"))?;
+        let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+            payload.orchestrator.restore(),
+            payload.runtime.clone(),
+            payload.ambient_authority,
+            authority,
+        )
+        .map_err(|error| format!("initialize native counterfactual engine: {error}"))?;
+        orchestrator.set_process_argv(payload.process_argv.clone());
+        orchestrator.set_clock_epoch_ms(payload.clock_epoch_ms);
+        Ok((orchestrator, entry, resolver, lowering_only, modules))
+    }
+
+    fn execute_counterfactual_entry(
+        orchestrator: &mut ExecutionOrchestrator,
+        package: &ExtensionPackage,
+        entry: &ResolutionOutcome,
+        resolver: ExecutionModuleResolver,
+        lowering_only: bool,
+    ) -> Result<OrchestratorResult, OrchestratorError> {
+        if lowering_only {
+            let mut delivered = package.clone();
+            delivered.source = entry.module.record.source.clone();
+            delivered.module_root = None;
+            orchestrator.execute(&delivered)
+        } else {
+            orchestrator.execute_resolved_entry_with_resolver(package, entry, resolver)
+        }
+    }
+
+    fn ordered_counterfactual_prefix_hint(
+        orchestrator: &ExecutionOrchestrator,
+        error: &OrchestratorError,
+        journal: &InMemoryHostEffectJournal,
+        expected: &[HostEffectJournalEntry],
+    ) -> Result<usize, String> {
+        let journal_error = journal.finish_execution().err().ok_or_else(|| {
+            "ordered native counterfactual has no incomplete-prefix hint".to_string()
+        })?;
+        let (index, remaining) = match &journal_error {
+            HostEffectJournalError::UnusedReplaySuffix { index, remaining } => (*index, *remaining),
+            _ => {
+                return Err(
+                    "ordered native counterfactual refuses divergent or indeterminate discovery"
+                        .to_string(),
+                );
+            }
+        };
+        if remaining == 0 || index.checked_add(remaining) != Some(expected.len()) {
+            return Err("ordered native counterfactual discovery has an invalid suffix".into());
+        }
+        let failure = error.post_cell_failure().ok_or_else(|| {
+            "ordered native counterfactual discovery lacks execution-cell cleanup".to_string()
+        })?;
+        let finalization_detail =
+            format!("host-effect journal finalization failed: {journal_error}");
+        let is_expected_finalization = |candidate: &OrchestratorError| {
+            matches!(candidate, OrchestratorError::Interpreter(InterpreterError::InternalError { details })
+                if details == &finalization_detail)
+        };
+        let supported_stop = matches!(
+            error.primary_error(),
+            OrchestratorError::Interpreter(
+                InterpreterError::UncaughtException { .. }
+                    | InterpreterError::CapabilityDenied { .. }
+                    | InterpreterError::BudgetExhausted { .. }
+                    | InterpreterError::ConsoleBudgetExceeded { .. }
+            )
+        );
+        let expected_failure = if supported_stop {
+            failure.additional_errors.len() == 1
+                && is_expected_finalization(&failure.additional_errors[0])
+        } else {
+            is_expected_finalization(error.primary_error()) && failure.additional_errors.is_empty()
+        };
+        if !expected_failure
+            || !failure.cleanup.close_succeeded()
+            || failure.uncommitted_evidence_chain.is_some()
+            || failure.containment_saga_failure.is_some()
+        {
+            return Err(
+                "ordered native counterfactual refuses interrupted or indeterminate discovery"
                     .to_string(),
             );
         }
+        let trace_id = orchestrator.last_failed_trace_id().ok_or_else(|| {
+            "ordered native counterfactual discovery lacks its original trace".to_string()
+        })?;
+        let transcript = failure
+            .cleanup
+            .cell_execution_transcript
+            .as_ref()
+            .ok_or_else(|| {
+                "ordered native counterfactual discovery lacks its finalized cell transcript"
+                    .to_string()
+            })?;
+        if trace_id.trim().is_empty()
+            || failure.cleanup.trace_id != trace_id
+            || transcript.authority.trace_id != trace_id
+            || transcript.authority.cell_id != failure.cleanup.cell_id
+        {
+            return Err(
+                "ordered native counterfactual discovery has another cell authority".into(),
+            );
+        }
+        transcript.verify().map_err(|error| {
+            format!("ordered native counterfactual discovery has invalid cell evidence: {error}")
+        })?;
+        let prefix = journal.attempt_entries();
+        let records = journal.attempt_records();
+        if prefix.as_slice() != &expected[..index]
+            || prefix.len() != records.len()
+            || orchestrator.last_failed_host_effect_journal() != prefix.as_slice()
+            || orchestrator.last_failed_host_effect_journal_records() != records.as_slice()
+            || records.iter().zip(&prefix).enumerate().any(|(position, (record, entry))| {
+                !matches!(record, HostEffectJournalAttemptRecord::Completed { sequence, entry: recorded }
+                    if usize::try_from(*sequence) == Ok(position) && recorded == entry)
+            })
+        {
+            return Err("ordered native counterfactual discovery is not an exact completed prefix".into());
+        }
+        Ok(index)
+    }
+
+    fn ordered_counterfactual_attempt(
+        payload: &NativeReplayPayload,
+        package: &ExtensionPackage,
+        entries: &[HostEffectJournalEntry],
+        allow_prefix_hint: bool,
+    ) -> Result<OrderedCounterfactualAttempt, String> {
+        let process = payload.process.as_ref().ok_or_else(|| {
+            "ordered native counterfactual requires original process preparation".to_string()
+        })?;
+        let (mut orchestrator, entry, resolver, lowering_only, _) =
+            counterfactual_orchestrator(payload, package, None)?;
+        let host_io = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                HostEffectJournalEntry::HostIo { request, outcome } => {
+                    Some((request.clone(), outcome.clone()))
+                }
+                HostEffectJournalEntry::ProcessSpawn { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        let recorder = Arc::new(CapturedReplayRecorder::new(host_io.clone()));
+        let journal = Arc::new(
+            InMemoryHostEffectJournal::replaying_from_host_io_source(
+                entries.to_vec(),
+                Default::default(),
+                recorder.as_ref(),
+            )
+            .map_err(|error| format!("bind ordered native counterfactual input source: {error}"))?,
+        );
+        let provider = Arc::new(CapturedReplayProcessProvider::new(
+            process.preparation.clone(),
+        ));
+        orchestrator.set_host_io(Arc::new(CapturedReplayHostIo), Some(recorder));
+        // Both discovery and confirmation are strict engine replay. Even if a
+        // caller reaches a dispatch path, the expired authority and inert
+        // providers cannot create, signal or clean up any live child process.
+        // Retain the existing process provider's Unknown exception floor.
+        orchestrator.set_process_spawn(
+            provider.clone(),
+            journal.clone(),
+            ProcessSpawnAttemptAuthority::expiring_at_unix_ms(0),
+        );
+        let result = execute_counterfactual_entry(
+            &mut orchestrator,
+            package,
+            &entry,
+            resolver,
+            lowering_only,
+        );
+        provider.verify()?;
+        let observed = match result {
+            Ok(result) => CounterfactualObservation::completed(result)?,
+            Err(error) => match observe_failure(&orchestrator, &error) {
+                Ok(failure) => CounterfactualObservation::failed(failure)?,
+                Err(reason) if allow_prefix_hint => {
+                    let prefix = ordered_counterfactual_prefix_hint(
+                        &orchestrator,
+                        &error,
+                        journal.as_ref(),
+                        entries,
+                    )
+                    .map_err(|hint_error| format!("{reason}; {hint_error}"))?;
+                    return Ok(OrderedCounterfactualAttempt::PrefixHint(prefix));
+                }
+                Err(reason) => {
+                    return Err(format!(
+                        "ordered native counterfactual prefix did not finalize: {reason}"
+                    ));
+                }
+            },
+        };
+        if observed.host_effect_journal != entries
+            || observed.host_effect_transcript != host_io
+            || journal.attempt_entries() != entries
+        {
+            return Err(
+                "ordered native counterfactual did not consume its exact input prefix".into(),
+            );
+        }
+        Ok(OrderedCounterfactualAttempt::Finalized(observed))
+    }
+
+    fn validate_ordered_counterfactual_origins(
+        process: &CapturedProcessReplay,
+        prefix: &[HostEffectJournalEntry],
+    ) -> Result<(), String> {
+        let mut prepared = BTreeSet::new();
+        for entry in &process.preparation {
+            if let CapturedProcessPreparation::Prepare { request, outcome } = entry {
+                prepared.insert(serde_json::to_vec(request).map_err(|_| {
+                    "ordered native counterfactual cannot bind process preparation".to_string()
+                })?);
+                if let Ok(request) = outcome {
+                    prepared.insert(serde_json::to_vec(request).map_err(|_| {
+                        "ordered native counterfactual cannot bind prepared process input"
+                            .to_string()
+                    })?);
+                }
+            }
+        }
+        for entry in prefix {
+            match entry {
+                HostEffectJournalEntry::HostIo { request, outcome }
+                    if is_engine_network_refusal(request, outcome) =>
+                {
+                    // The global journal materializes host outcomes before
+                    // execution; it cannot separately attest that this branch
+                    // regenerated the engine-only network refusal. Host-only
+                    // counterfactuals retain their existing origin observer.
+                    return Err("ordered native counterfactual cannot establish the origin of a captured engine network refusal".into());
+                }
+                HostEffectJournalEntry::ProcessSpawn {
+                    request,
+                    outcome: Err(ProcessSpawnError::FlowPolicyBlocked),
+                } => {
+                    let key = serde_json::to_vec(request).map_err(|_| {
+                        "ordered native counterfactual cannot bind process refusal".to_string()
+                    })?;
+                    if prepared.contains(&key) {
+                        return Err("ordered native counterfactual process request ambiguously aliases an IFC refusal and provider attempt".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn ordered_counterfactual(
+        payload: &NativeReplayPayload,
+        package: &ExtensionPackage,
+    ) -> Result<
+        (
+            CounterfactualObservation,
+            NativeCounterfactualOrderedEffects,
+        ),
+        String,
+    > {
+        let process = payload.process.as_ref().ok_or_else(|| {
+            "ordered native counterfactual requires its captured journal".to_string()
+        })?;
+        let mut expectation = OrderedEffectExpectation::new();
+        for entry in &process.journal {
+            let entry = serde_json::to_value(entry).map_err(|_| {
+                "ordered native counterfactual cannot commit its journal".to_string()
+            })?;
+            expectation.append(&entry)?;
+        }
+        let observed =
+            match ordered_counterfactual_attempt(payload, package, &process.journal, true)? {
+                OrderedCounterfactualAttempt::Finalized(observed) => observed,
+                OrderedCounterfactualAttempt::PrefixHint(count) => {
+                    let prefix = &process.journal[..count];
+                    validate_ordered_counterfactual_origins(process, prefix)?;
+                    match ordered_counterfactual_attempt(payload, package, prefix, false)? {
+                        OrderedCounterfactualAttempt::Finalized(observed) => observed,
+                        OrderedCounterfactualAttempt::PrefixHint(_) => {
+                            return Err(
+                            "ordered native counterfactual cannot retry an incomplete confirmation"
+                                .into(),
+                        );
+                        }
+                    }
+                }
+            };
+        let consumed = observed.host_effect_journal.len();
+        if process.journal.get(..consumed) != Some(observed.host_effect_journal.as_slice()) {
+            return Err(
+                "ordered native counterfactual changed the original global-effect prefix".into(),
+            );
+        }
+        validate_ordered_counterfactual_origins(process, &observed.host_effect_journal)?;
+        let effects = expectation.summary(consumed)?;
+        if expectation.host_effects(consumed) != Some(observed.host_effect_transcript.len()) {
+            return Err("ordered native counterfactual lost a host-I/O observation".into());
+        }
+        Ok((observed, effects))
+    }
+
+    fn module_expectation_for_payload(
+        payload: &NativeReplayPayload,
+        package: &ExtensionPackage,
+        restrictions: &NativeCounterfactualModuleRestrictions,
+    ) -> Result<NativeCounterfactualModuleExpectation, String> {
         if payload.process.is_some()
             || payload.package.capabilities.iter().any(|tag| {
                 RuntimeCapability::from_tag_str(tag) == Some(RuntimeCapability::ProcessSpawn)
             })
         {
             return Err(
-                "native counterfactual does not support process-authorized captures".to_string(),
+                "native module restrictions do not support process-authorized captures".into(),
             );
         }
-        let package = attenuated_package(&payload.package, denied_capabilities)?;
+        let sources = payload
+            .module_sources
+            .as_ref()
+            .ok_or_else(|| "native module restrictions require frozen sources".to_string())?;
+        sources.project_restrictions(
+            &package.capabilities,
+            package.module_root.as_deref(),
+            package.source_file.as_deref(),
+            &payload.orchestrator.module_conditions,
+            &payload.orchestrator.policy_id,
+            restrictions,
+        )
+    }
+
+    /// Parent-side expansion parses only required envelope fields and node's
+    /// bounded captured graph. Host/process values and source settings are not
+    /// decoded a second time. Engine parsing, preparation and lowering remain
+    /// in the supervised worker, on its enlarged native stack.
+    pub(super) fn counterfactual_module_expectation(
+        capture: &NativeReplayCapture,
+        request: &NativeCounterfactualRequest,
+    ) -> Result<Option<NativeCounterfactualModuleExpectation>, String> {
+        let Some(restrictions) = &request.module_restrictions else {
+            return Ok(None);
+        };
+        request.validate()?;
+        capture.validate()?;
+        #[derive(Deserialize)]
+        struct Package {
+            capabilities: Vec<String>,
+            module_root: Option<String>,
+            source_file: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Settings {
+            policy_id: String,
+            #[serde(default)]
+            module_conditions: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Projection {
+            package: Package,
+            orchestrator: Settings,
+            module_sources: Option<CapturedModuleSources>,
+            #[serde(default)]
+            process: Option<serde::de::IgnoredAny>,
+        }
+        let payload: Projection = serde_json::from_str(&capture.payload_json)
+            .map_err(|_| "native module restrictions have invalid captured context".to_string())?;
+        if payload.process.is_some()
+            || payload.package.capabilities.iter().any(|tag| {
+                RuntimeCapability::from_tag_str(tag) == Some(RuntimeCapability::ProcessSpawn)
+            })
+        {
+            return Err(
+                "native module restrictions do not support process-authorized captures".into(),
+            );
+        }
+        let capabilities = attenuated_declared_capabilities(
+            &payload.package.capabilities,
+            &request.denied_capabilities,
+        )?;
+        let sources = payload
+            .module_sources
+            .as_ref()
+            .ok_or_else(|| "native module restrictions require frozen sources".to_string())?;
+        sources
+            .project_restrictions(
+                &capabilities,
+                payload.package.module_root.as_deref(),
+                payload.package.source_file.as_deref(),
+                &payload.orchestrator.module_conditions,
+                &payload.orchestrator.policy_id,
+                restrictions,
+            )
+            .map(Some)
+    }
+
+    pub(super) fn counterfactual_request(
+        capture: &NativeReplayCapture,
+        request: &NativeCounterfactualRequest,
+    ) -> Result<NativeCounterfactualOutcome, String> {
+        request.validate()?;
+        if request.module_restrictions.is_none() {
+            return execute_counterfactual_request(capture, request);
+        }
+        capture.validate()?;
+        let capture = capture.clone();
+        let request = request.clone();
+        // Full typed payload validation can prepare engine sources. Module
+        // requests enter this native stack before that validation or baseline.
+        std::thread::Builder::new()
+            .name("native-module-counterfactual-validation".into())
+            .stack_size(REPLAY_STACK_BYTES)
+            .spawn(move || execute_counterfactual_request(&capture, &request))
+            .map_err(|error| format!("start native module counterfactual validation: {error}"))?
+            .join()
+            .map_err(|_| "native module counterfactual validation panicked".to_string())?
+    }
+
+    fn execute_counterfactual_request(
+        capture: &NativeReplayCapture,
+        request: &NativeCounterfactualRequest,
+    ) -> Result<NativeCounterfactualOutcome, String> {
+        request.validate()?;
+        let payload = decode_capture(capture)?;
+        let original_completed = matches!(&payload.expected, CapturedAttempt::Completed(_));
+        let certified_failure = match &payload.expected {
+            CapturedAttempt::UncaughtException(expected) => expected.failure_context.is_some(),
+            CapturedAttempt::EngineFailure(expected) => expected.failure_context.is_some(),
+            CapturedAttempt::Completed(_) => false,
+        };
+        if payload.module_sources.is_none() || !(original_completed || certified_failure) {
+            return Err(
+                "native counterfactual requires a completed original, certified guest exception or certified engine-stop prefix with frozen module sources"
+                    .to_string(),
+            );
+        }
+        let process_granted = payload.package.capabilities.iter().any(|tag| {
+            RuntimeCapability::from_tag_str(tag) == Some(RuntimeCapability::ProcessSpawn)
+        });
+        if payload.process.is_some() != process_granted {
+            return Err(
+                "native counterfactual process-authorized captures require their exact ordered journal"
+                    .to_string(),
+            );
+        }
+        let package = attenuated_package(&payload.package, &request.denied_capabilities)?;
+        let module_expectation = request
+            .module_restrictions
+            .as_ref()
+            .map(|restrictions| module_expectation_for_payload(&payload, &package, restrictions))
+            .transpose()?;
         // A changed expected result, exception, input or certified failure
         // prefix cannot become evidence for an alternative. Only completed
         // originals can establish original-policy equivalence.
         // The public supervisor owns one timeout for both this baseline and the
         // branch; neither phase can outlive its owned worker process.
         let mut baseline = reexecute(capture)?;
-        let (schema, scope) = if original_completed {
+        let (mut schema, mut scope) = if original_completed {
             baseline = baseline.into_policy_equivalence_outcome();
             if !baseline.satisfies_policy_equivalence() {
                 return Err(
@@ -4528,7 +5866,7 @@ mod engine {
                 NATIVE_COUNTERFACTUAL_OUTCOME_SCHEMA,
                 NATIVE_COUNTERFACTUAL_SCOPE,
             )
-        } else {
+        } else if matches!(&payload.expected, CapturedAttempt::UncaughtException(_)) {
             if !baseline.satisfies_certified_guest_exception_prefix() {
                 return Err(
                     "native counterfactual requires successful certified guest-exception prefix verification"
@@ -4539,63 +5877,93 @@ mod engine {
                 NATIVE_COUNTERFACTUAL_FAILURE_OUTCOME_SCHEMA,
                 NATIVE_COUNTERFACTUAL_FAILURE_SCOPE,
             )
+        } else {
+            if !baseline.satisfies_certified_engine_failure_prefix() {
+                return Err(
+                    "native counterfactual requires successful certified engine-stop prefix verification"
+                        .to_string(),
+                );
+            }
+            (
+                NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_OUTCOME_SCHEMA,
+                NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_SCOPE,
+            )
         };
+        if payload.process.is_some() {
+            schema = NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA;
+            scope = match baseline.captured_terminal_state {
+                NativeReplayTerminalState::Completed => NATIVE_COUNTERFACTUAL_ORDERED_SCOPE,
+                NativeReplayTerminalState::UncaughtException => {
+                    NATIVE_COUNTERFACTUAL_ORDERED_FAILURE_SCOPE
+                }
+                NativeReplayTerminalState::EngineFailure => {
+                    NATIVE_COUNTERFACTUAL_ORDERED_ENGINE_FAILURE_SCOPE
+                }
+            };
+        }
+        if module_expectation.is_some() {
+            schema = NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA;
+            scope = match baseline.captured_terminal_state {
+                NativeReplayTerminalState::Completed => NATIVE_COUNTERFACTUAL_MODULE_SCOPE,
+                NativeReplayTerminalState::UncaughtException => {
+                    NATIVE_COUNTERFACTUAL_MODULE_FAILURE_SCOPE
+                }
+                NativeReplayTerminalState::EngineFailure => {
+                    NATIVE_COUNTERFACTUAL_MODULE_ENGINE_FAILURE_SCOPE
+                }
+            };
+        }
         let capture_payload_sha256 = capture.payload_sha256.clone();
-        let denied_capabilities = denied_capabilities.to_vec();
+        let denied_capabilities = request.denied_capabilities.clone();
+        let module_restrictions = request.module_restrictions.clone();
         std::thread::Builder::new()
             .name("native-incident-counterfactual".to_string())
             .stack_size(REPLAY_STACK_BYTES)
             .spawn(move || {
-                let sources = payload.module_sources.as_ref().ok_or_else(|| {
-                    "native counterfactual requires frozen module sources".to_string()
-                })?;
-                // The original resolver and parser are retained, but every
-                // resolution is authorized under the smaller capability set.
-                let (entry, resolver, uses_closed_world_lowering_only_builtins) =
-                    sources.restore(&package, &payload.orchestrator)?;
-                let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
-                    "franken-node.incident-counterfactual",
-                    payload.orchestrator.epoch,
-                    1,
-                    None,
-                )
-                .map_err(|error| format!("initialize native counterfactual authority: {error}"))?;
-                let mut orchestrator =
-                    ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
-                        payload.orchestrator.restore(),
-                        payload.runtime.clone(),
-                        payload.ambient_authority,
-                        authority,
-                    )
-                    .map_err(|error| format!("initialize native counterfactual engine: {error}"))?;
-                orchestrator.set_process_argv(payload.process_argv.clone());
-                orchestrator.set_clock_epoch_ms(payload.clock_epoch_ms);
-                let inputs = Arc::new(CounterfactualHostIo::new(
-                    payload.host_effect_transcript.clone(),
-                ));
-                orchestrator.set_host_io(inputs.clone(), Some(inputs.clone()));
-                let exec_result = if uses_closed_world_lowering_only_builtins {
-                    let mut delivered = package.clone();
-                    delivered.source = entry.module.record.source.clone();
-                    delivered.module_root = None;
-                    orchestrator.execute(&delivered)
+                let (observed, consumed_host_effects, ordered_effects, modules) = if payload.process.is_some() {
+                    let (observed, effects) = ordered_counterfactual(&payload, &package)?;
+                    let consumed = observed.host_effect_transcript.len();
+                    (observed, consumed, Some(effects), None)
                 } else {
-                    orchestrator.execute_resolved_entry_with_resolver(&package, &entry, resolver)
+                    // Every frozen source resolution retains the original
+                    // parser and is authorized under the smaller grant set.
+                    let (mut orchestrator, entry, resolver, lowering_only, installed_modules) =
+                        counterfactual_orchestrator(&payload, &package, module_restrictions.as_ref())?;
+                    if installed_modules != module_expectation {
+                        return Err("native module restrictions changed during frozen resolver installation".into());
+                    }
+                    let inputs = Arc::new(CounterfactualHostIo::new(
+                        payload.host_effect_transcript.clone(),
+                    ));
+                    orchestrator.set_host_io(inputs.clone(), Some(inputs.clone()));
+                    let exec_result = execute_counterfactual_entry(
+                        &mut orchestrator, &package, &entry, resolver, lowering_only,
+                    );
+                    let (observed, observed_denial) = match exec_result {
+                        Ok(result) => (CounterfactualObservation::completed(result)?, None),
+                        Err(error) if matches!(error.primary_error(),
+                            OrchestratorError::Interpreter(InterpreterError::ModuleLoweringFailed { .. }))
+                            && installed_modules.is_some() => {
+                            let expected = installed_modules.as_ref().expect("checked module scope");
+                            let (observed, denial) = observe_counterfactual_module_denial(
+                                &orchestrator, &error, expected,
+                            )?;
+                            (observed, Some(denial))
+                        }
+                        Err(error) => (CounterfactualObservation::failed(
+                            observe_failure(&orchestrator, &error).map_err(|reason| {
+                                format!("native counterfactual has no certified terminal observation: {reason}")
+                            })?,
+                        )?, None),
+                    };
+                    // A caught mismatch cannot repair the original prefix.
+                    let consumed = inputs.verify(&observed.host_effect_transcript)?;
+                    let modules = installed_modules.map(|mut expected| {
+                        expected.installed.observed_denial = observed_denial;
+                        expected.installed
+                    });
+                    (observed, consumed, None, modules)
                 };
-                let observed = match exec_result {
-                    Ok(result) => CounterfactualObservation::completed(result)?,
-                    Err(error) => CounterfactualObservation::failed(
-                        observe_failure(&orchestrator, &error).map_err(|reason| {
-                            format!(
-                                "native counterfactual has no certified terminal observation: {reason}"
-                            )
-                        })?,
-                    )?,
-                };
-                // Check the sticky input refusal after engine finalization.
-                // Catching an exception, returning successfully, or requesting
-                // the original next input later cannot erase a prior mismatch.
-                let consumed_host_effects = inputs.verify(&observed.host_effect_transcript)?;
                 let (console_matches_original, execution_value_matches_original) =
                     match &payload.expected {
                         CapturedAttempt::Completed(expected) => (
@@ -4608,11 +5976,8 @@ mod engine {
                         CapturedAttempt::UncaughtException(expected) => {
                             (observed.console_output == expected.console_output, None)
                         }
-                        CapturedAttempt::EngineFailure(_) => {
-                            return Err(
-                                "native counterfactual original terminal state is ineligible"
-                                    .to_string(),
-                            );
+                        CapturedAttempt::EngineFailure(expected) => {
+                            (observed.console_output == expected.console_output, None)
                         }
                     };
                 let terminal_state_matches_original =
@@ -4650,6 +6015,8 @@ mod engine {
                     captured_host_effects,
                     consumed_host_effects,
                     unused_original_host_effects: captured_host_effects - consumed_host_effects,
+                    ordered_effects,
+                    modules,
                     console_matches_original,
                     execution_value_matches_original,
                     terminal_state_matches_original,
@@ -5570,8 +6937,12 @@ mod engine {
                 4,
                 "the original capture is immutable"
             );
+            assert_eq!(
+                attenuated_package(&package, &[]).unwrap().capabilities,
+                package.capabilities,
+                "a source-file-only restriction retains every declared grant"
+            );
             for denied in [
-                vec![],
                 vec!["fs_write".into(), "fs_write".into()],
                 vec!["fs:write".into()],
                 vec!["fs".into()],
@@ -5641,6 +7012,46 @@ mod engine {
             provider: Arc<dyn HostIoProvider>,
             expected_terminal_state: NativeReplayTerminalState,
         ) -> NativeReplayCapture {
+            record_frozen_attempt_with_runtime(
+                root,
+                source,
+                capabilities,
+                provider,
+                expected_terminal_state,
+                RuntimeConfig::default(),
+            )
+        }
+
+        #[cfg(unix)]
+        fn record_frozen_attempt_with_runtime(
+            root: &Path,
+            source: &str,
+            capabilities: Vec<String>,
+            provider: Arc<dyn HostIoProvider>,
+            expected_terminal_state: NativeReplayTerminalState,
+            runtime: RuntimeConfig,
+        ) -> NativeReplayCapture {
+            record_frozen_attempt_with_process(
+                root,
+                source,
+                capabilities,
+                provider,
+                expected_terminal_state,
+                runtime,
+                None,
+            )
+        }
+
+        #[cfg(unix)]
+        fn record_frozen_attempt_with_process(
+            root: &Path,
+            source: &str,
+            capabilities: Vec<String>,
+            provider: Arc<dyn HostIoProvider>,
+            expected_terminal_state: NativeReplayTerminalState,
+            runtime: RuntimeConfig,
+            process_provider: Option<Arc<CapturingProcessSpawnProvider>>,
+        ) -> NativeReplayCapture {
             use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
                 GraphOptions, capture,
             };
@@ -5649,7 +7060,6 @@ mod engine {
                 commonjs_entry: true,
                 ..OrchestratorConfig::default()
             };
-            let runtime = RuntimeConfig::default();
             let path = root.join("app.cjs");
             std::fs::write(&path, source).expect("write original frozen source");
             let graph = capture(root, "app.cjs", GraphOptions::default())
@@ -5670,17 +7080,17 @@ mod engine {
                     .filter_map(|tag| RuntimeCapability::from_tag_str(tag))
                     .collect(),
             ));
+            let context = ResolutionContext::new(
+                "native-module-admission",
+                "native-module-admission",
+                &config.policy_id,
+            );
             let entry = resolver
-                .resolve(
-                    &resolver.entry_request(),
-                    &ResolutionContext::new(
-                        "native-module-admission",
-                        "native-module-admission",
-                        &config.policy_id,
-                    ),
-                    policy.as_ref(),
-                )
+                .resolve(&resolver.entry_request(), &context, policy.as_ref())
                 .expect("admit frozen entry source");
+            let lowering_only = resolver
+                .authorize_closed_world_lowering_only_entry(&context, policy.as_ref())
+                .expect("admit the same builtin path as production capture");
             let package = ExtensionPackage {
                 extension_id: "native-counterfactual-regression".into(),
                 source: entry.module.record.source.clone(),
@@ -5709,10 +7119,29 @@ mod engine {
                 provider,
                 Some(Arc::new(InMemoryHostIoTranscript::recording())),
             );
-            let result = orchestrator.execute_resolved_entry_with_resolver(
+            if let Some(provider) = &process_provider {
+                let expires_at = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis(),
+                )
+                .unwrap()
+                .saturating_add(60_000);
+                orchestrator.set_process_spawn(
+                    provider.clone(),
+                    Arc::new(InMemoryHostEffectJournal::recording()),
+                    ProcessSpawnAttemptAuthority::expiring_at_unix_ms(expires_at),
+                );
+            }
+            let result = execute_counterfactual_entry(
+                &mut orchestrator,
                 &package,
                 &entry,
-                resolver.execution_resolver(root, policy).unwrap(),
+                resolver
+                    .execution_replayable_resolver(root, policy.as_ref().clone(), None)
+                    .unwrap(),
+                lowering_only,
             );
             let capture = match result {
                 Ok(result) => NativeReplayCapture::from_execution(
@@ -5721,7 +7150,7 @@ mod engine {
                     &runtime,
                     AmbientAuthorityGrant::DenyAll,
                     &[],
-                    None,
+                    process_provider.as_deref(),
                     Some(&sources),
                     &result,
                 ),
@@ -5731,7 +7160,7 @@ mod engine {
                     &runtime,
                     AmbientAuthorityGrant::DenyAll,
                     &[],
-                    None,
+                    process_provider.as_deref(),
                     Some(&sources),
                     &orchestrator,
                     &error,
@@ -5744,6 +7173,513 @@ mod engine {
                 "the fixture must produce the intended genuine engine terminal state",
             );
             capture
+        }
+
+        #[cfg(unix)]
+        fn record_frozen_process_attempt(
+            root: &Path,
+            source: &str,
+            terminal: NativeReplayTerminalState,
+            runtime: RuntimeConfig,
+        ) -> NativeReplayCapture {
+            record_frozen_attempt_with_process(
+                root,
+                source,
+                [
+                    "module_load",
+                    "builtin",
+                    "fs_read",
+                    "fs_write",
+                    "process_spawn",
+                    "timer",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                Arc::new(SandboxedHostIo::with_root(root).unwrap()),
+                terminal,
+                runtime,
+                Some(process_provider(root, None)),
+            )
+        }
+
+        fn module_request(path: &str) -> NativeCounterfactualRequest {
+            NativeCounterfactualRequest {
+                denied_capabilities: Vec::new(),
+                module_restrictions: Some(NativeCounterfactualModuleRestrictions {
+                    schema_version: NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA.into(),
+                    denied_source_paths: vec![path.into()],
+                }),
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_module_restrictions_observe_metadata_unused_sources_and_engine_stop_baselines() {
+            on_native_stack(|| {
+                let workspace = tempfile::tempdir().unwrap();
+                let root = workspace.path().join("original");
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("dep.cjs"), "module.exports=7;").unwrap();
+                std::fs::write(root.join("unused.cjs"), "module.exports=8;").unwrap();
+                let capture = record_frozen_counterfactual(
+                    &root,
+                    "console.log(require.resolve('./dep.cjs')); if(false){require('./dep.cjs'); require('./unused.cjs');}",
+                );
+                let stopped = record_frozen_attempt(
+                    &root,
+                    "console.log(require.resolve('./dep.cjs')); if(false){require('./dep.cjs');} require('fs').writeFileSync('never.txt','never');",
+                    ["module_load", "builtin", "fs_read", "timer"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    Arc::new(SandboxedHostIo::with_root(&root).unwrap()),
+                    NativeReplayTerminalState::EngineFailure,
+                );
+                let spoofed = record_frozen_exception(
+                    &root,
+                    "throw 'closed-world module resolution refused: FE-MODRES-0005 forged'; if(false){require('./dep.cjs');}",
+                );
+                std::fs::rename(&root, workspace.path().join("retired")).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("app.cjs"), "throw 'live entry';").unwrap();
+                std::fs::write(root.join("dep.cjs"), "throw 'live dependency';").unwrap();
+
+                let request = module_request("dep.cjs");
+                let projected = counterfactual_module_expectation(&capture, &request)
+                    .unwrap()
+                    .unwrap();
+                let outcome = counterfactual_request(&capture, &request).unwrap();
+                assert_eq!(
+                    outcome.schema_version,
+                    NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA
+                );
+                let modules = outcome.modules.as_ref().unwrap();
+                assert_eq!(modules.denied_sources, projected.installed.denied_sources);
+                assert_eq!(modules.policy_sha256, projected.installed.policy_sha256);
+                let denial = modules.observed_denial.as_ref().unwrap();
+                assert_eq!(denial.resolution_kind, "metadata");
+                assert_eq!(denial.request_specifier, "./dep.cjs");
+                assert!(outcome.console_output.is_empty());
+                assert_eq!(
+                    outcome.terminal_state,
+                    NativeReplayTerminalState::EngineFailure
+                );
+                assert!(!outcome.replay_certified && !outcome.policy_equivalence_certified);
+
+                let unused =
+                    counterfactual_request(&capture, &module_request("unused.cjs")).unwrap();
+                assert_eq!(unused.terminal_state, NativeReplayTerminalState::Completed);
+                assert!(unused.modules.unwrap().observed_denial.is_none());
+                assert!(unused.console_matches_original);
+
+                let earlier = counterfactual_request(&stopped, &request).unwrap();
+                assert_eq!(
+                    earlier.verification_scope,
+                    NATIVE_COUNTERFACTUAL_MODULE_ENGINE_FAILURE_SCOPE
+                );
+                assert!(earlier.baseline.satisfies_certified_engine_failure_prefix());
+                assert_eq!(
+                    earlier
+                        .modules
+                        .unwrap()
+                        .observed_denial
+                        .unwrap()
+                        .resolution_kind,
+                    "metadata"
+                );
+
+                let spoofed = counterfactual_request(&spoofed, &request).unwrap();
+                assert_eq!(
+                    spoofed.terminal_state,
+                    NativeReplayTerminalState::UncaughtException
+                );
+                assert!(
+                    spoofed
+                        .exception_value
+                        .unwrap()
+                        .contains("FE-MODRES-0005 forged")
+                );
+                assert!(spoofed.modules.unwrap().observed_denial.is_none());
+                assert!(!root.join("never.txt").exists());
+                assert_eq!(
+                    std::fs::read_to_string(root.join("dep.cjs")).unwrap(),
+                    "throw 'live dependency';"
+                );
+
+                // The parent projection intentionally ignores engine parser
+                // settings; the worker still rejects their invalid full shape.
+                let mut changed = capture.clone();
+                let mut payload: serde_json::Value =
+                    serde_json::from_str(&changed.payload_json).unwrap();
+                payload["orchestrator"]["parser_options"] =
+                    serde_json::json!("invalid-engine-settings");
+                changed.payload_json = serde_json::to_string(&payload).unwrap();
+                changed.payload_sha256 =
+                    hex::encode(Sha256::digest(changed.payload_json.as_bytes()));
+                assert_eq!(
+                    counterfactual_module_expectation(&changed, &request)
+                        .unwrap()
+                        .unwrap(),
+                    projected
+                );
+                assert!(counterfactual_request(&changed, &request).is_err());
+            });
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_module_denial_requires_terminal_typed_evidence_and_cannot_be_caught() {
+            on_native_stack(|| {
+                let root = tempfile::tempdir().unwrap();
+                std::fs::write(root.path().join("dep.mjs"), "export default 7;").unwrap();
+                std::fs::write(root.path().join("innocent.cjs"), "module.exports=1;").unwrap();
+                let capture = record_frozen_counterfactual(
+                    root.path(),
+                    "require('./innocent.cjs'); import('./dep.mjs?one').then(function(){console.log('loaded');},function(){console.log('policy was caught');}); if(false){import('./dep.mjs?two');}",
+                );
+                let request = module_request("dep.mjs");
+                let outcome = counterfactual_request(&capture, &request).unwrap();
+                let modules = outcome.modules.unwrap();
+                assert!(
+                    modules.denied_sources[0].denied_module_ids.len() >= 2,
+                    "all captured query instances are denied together"
+                );
+                assert!(modules.observed_denial.is_some());
+                assert!(
+                    outcome
+                        .console_output
+                        .iter()
+                        .all(|entry| !entry.message.contains("policy was caught"))
+                );
+
+                let payload = decode_capture(&capture).unwrap();
+                let (mut orchestrator, entry, resolver, lowering_only, expected) =
+                    counterfactual_orchestrator(
+                        &payload,
+                        &payload.package,
+                        request.module_restrictions.as_ref(),
+                    )
+                    .unwrap();
+                let expected = expected.unwrap();
+                let inputs = Arc::new(CounterfactualHostIo::new(
+                    payload.host_effect_transcript.clone(),
+                ));
+                orchestrator.set_host_io(inputs.clone(), Some(inputs.clone()));
+                let error = execute_counterfactual_entry(
+                    &mut orchestrator,
+                    &payload.package,
+                    &entry,
+                    resolver,
+                    lowering_only,
+                )
+                .expect_err("the real engine must stop on the resolver policy");
+                let (observed, _) =
+                    observe_counterfactual_module_denial(&orchestrator, &error, &expected).unwrap();
+                inputs.verify(&observed.host_effect_transcript).unwrap();
+                assert!(
+                    observe_failure(&orchestrator, &error).is_err(),
+                    "branch support must not expand original failure eligibility"
+                );
+                assert!(
+                    NativeReplayCapture::from_failed_execution(
+                        &payload.package,
+                        &payload.orchestrator.restore(),
+                        &payload.runtime,
+                        payload.ambient_authority,
+                        &payload.process_argv,
+                        None,
+                        payload.module_sources.as_ref(),
+                        &orchestrator,
+                        &error
+                    )
+                    .is_err()
+                );
+                let OrchestratorError::Interpreter(primary) = error.primary_error() else {
+                    panic!("interpreter refusal")
+                };
+                let sealed = orchestrator.last_failed_execution_replay_context().unwrap();
+                let trace = orchestrator.last_failed_trace_id().unwrap();
+                let limits = orchestrator.module_replay_limits();
+                for mutation in [
+                    "missing-inputs",
+                    "policy",
+                    "missing-authorization",
+                    "wrong-target",
+                    "wrong-error-origin",
+                    "later-error",
+                    "nonterminal-denial",
+                    "live-source",
+                ] {
+                    let mut changed = sealed.clone();
+                    if mutation == "missing-inputs" {
+                        changed.delivered_modules = None;
+                    } else if mutation == "live-source" {
+                        changed
+                            .imported_module_hashes
+                            .insert("live.cjs".into(), "0".repeat(64));
+                    } else {
+                        let inputs = changed.delivered_modules.as_mut().unwrap();
+                        if mutation == "policy" {
+                            inputs.policy.as_mut().unwrap().denied_specifiers.clear();
+                        } else if mutation == "nonterminal-denial" {
+                            inputs.events.push(inputs.events[0].clone());
+                        } else {
+                            let ModuleReplayEvent::Load {
+                                authorizations,
+                                result: Err(denied),
+                                ..
+                            } = inputs.events.last_mut().unwrap()
+                            else {
+                                panic!("real terminal load denial")
+                            };
+                            match mutation {
+                                "missing-authorization" => authorizations.clear(),
+                                "wrong-target" => {
+                                    denied.canonical_specifier = Some("another-target".into())
+                                }
+                                "wrong-error-origin" => {
+                                    denied.code = ResolutionErrorCode::ModuleNotFound
+                                }
+                                "later-error" => {
+                                    denied.message.push_str(" unrelated later failure")
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                    assert!(
+                        validate_counterfactual_module_denial(
+                            &changed, primary, trace, &expected, limits
+                        )
+                        .is_err(),
+                        "{mutation}"
+                    );
+                }
+                assert!(
+                    validate_counterfactual_module_denial(
+                        sealed,
+                        primary,
+                        "another-trace",
+                        &expected,
+                        limits
+                    )
+                    .is_err()
+                );
+            });
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_counterfactual_replays_ordered_process_prefixes_without_live_dispatch() {
+            on_native_stack(|| {
+                let workspace = tempfile::tempdir().unwrap();
+                let original = workspace.path().join("original");
+                std::fs::create_dir(&original).unwrap();
+                std::fs::write(original.join("input.txt"), "captured-input").unwrap();
+                let capture = record_frozen_process_attempt(
+                    &original,
+                    "const fs = require('fs'); const cp = require('child_process'); const value = fs.readFileSync('input.txt', 'utf8'); console.log(value); cp.execFileSync('mark', ['child-marker']); fs.writeFileSync('after.txt', 'captured-output'); console.log('after-write');",
+                    NativeReplayTerminalState::Completed,
+                    RuntimeConfig::default(),
+                );
+                let payload = decode_capture(&capture).unwrap();
+                let original_journal = &payload.process.as_ref().unwrap().journal;
+                let module_restriction = module_request("dep.cjs");
+                assert!(
+                    counterfactual_module_expectation(&capture, &module_restriction)
+                        .unwrap_err()
+                        .contains("process-authorized")
+                );
+                assert!(
+                    counterfactual_request(&capture, &module_restriction)
+                        .unwrap_err()
+                        .contains("process-authorized")
+                );
+                assert_eq!(original_journal.len(), 3);
+                assert!(matches!(
+                    original_journal[0],
+                    HostEffectJournalEntry::HostIo { .. }
+                ));
+                assert!(matches!(
+                    original_journal[1],
+                    HostEffectJournalEntry::ProcessSpawn { .. }
+                ));
+                assert!(matches!(
+                    original_journal[2],
+                    HostEffectJournalEntry::HostIo { .. }
+                ));
+                let expected: OrderedEffectExpectation =
+                    serde_json::from_value(serde_json::to_value(original_journal).unwrap())
+                        .unwrap();
+                let archived = workspace.path().join("archived");
+                std::fs::rename(&original, &archived).unwrap();
+                std::fs::create_dir(&original).unwrap();
+                std::fs::write(original.join("app.cjs"), "throw 'LIVE_SOURCE';").unwrap();
+                std::fs::write(original.join("input.txt"), "LIVE_INPUT").unwrap();
+                std::fs::write(original.join("after.txt"), "LIVE_OUTPUT").unwrap();
+
+                for (denied, consumed, host, process, terminal) in [
+                    ("timer", 3, 2, 1, NativeReplayTerminalState::Completed),
+                    (
+                        "fs_write",
+                        2,
+                        1,
+                        1,
+                        NativeReplayTerminalState::EngineFailure,
+                    ),
+                    (
+                        "process_spawn",
+                        1,
+                        1,
+                        0,
+                        NativeReplayTerminalState::EngineFailure,
+                    ),
+                    ("fs_read", 0, 0, 0, NativeReplayTerminalState::EngineFailure),
+                ] {
+                    let outcome = counterfactual(&capture, &[denied.into()]).unwrap();
+                    assert_eq!(
+                        outcome.schema_version,
+                        NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA
+                    );
+                    assert_eq!(
+                        outcome.verification_scope,
+                        NATIVE_COUNTERFACTUAL_ORDERED_SCOPE
+                    );
+                    assert!(outcome.baseline.satisfies_policy_equivalence());
+                    assert_eq!(outcome.terminal_state, terminal);
+                    assert_eq!(outcome.consumed_host_effects, host);
+                    assert_eq!(outcome.unused_original_host_effects, 2 - host);
+                    let ordered = outcome.ordered_effects.as_ref().unwrap();
+                    assert_eq!(ordered, &expected.summary(consumed).unwrap());
+                    assert_eq!(ordered.consumed_process_effects, process);
+                    assert!(!outcome.replay_certified && !outcome.policy_equivalence_certified);
+                    if denied == "timer" {
+                        assert!(outcome.console_matches_original);
+                        assert_eq!(outcome.execution_value_matches_original, Some(true));
+                    } else {
+                        let native_tag = match denied {
+                            "fs_read" => "fs:read",
+                            "fs_write" => "fs:write",
+                            tag => tag,
+                        };
+                        let diagnostic = outcome.engine_failure.as_ref().unwrap();
+                        assert!(diagnostic.contains(native_tag) || diagnostic.contains(denied));
+                        assert!(outcome.instructions_executed.is_none());
+                        assert!(outcome.execution_value_matches_original.is_none());
+                    }
+                    assert!(!original.join("child-marker").exists());
+                    assert_eq!(
+                        std::fs::read_to_string(original.join("input.txt")).unwrap(),
+                        "LIVE_INPUT"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(original.join("after.txt")).unwrap(),
+                        "LIVE_OUTPUT"
+                    );
+                }
+                assert!(archived.join("child-marker").exists());
+                assert_eq!(
+                    std::fs::read_to_string(archived.join("after.txt")).unwrap(),
+                    "captured-output"
+                );
+
+                // The first strict attempt is not a verdict. A shortened
+                // prefix retaining an actual process result needs confirmation.
+                let package = attenuated_package(&payload.package, &["fs_write".into()]).unwrap();
+                assert!(matches!(
+                    ordered_counterfactual_attempt(&payload, &package, original_journal, true)
+                        .unwrap(),
+                    OrderedCounterfactualAttempt::PrefixHint(2),
+                ));
+                let mut reordered = original_journal.clone();
+                reordered.swap(0, 1);
+                assert!(
+                    ordered_counterfactual_attempt(&payload, &package, &reordered, true).is_err()
+                );
+                assert!(
+                    ordered_counterfactual_attempt(&payload, &package, original_journal, false)
+                        .is_err()
+                );
+            });
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_counterfactual_does_not_invent_failure_context_after_process_effects() {
+            on_native_stack(|| {
+                for (ending, terminal) in [
+                    (
+                        "throw 'original-failure';",
+                        NativeReplayTerminalState::UncaughtException,
+                    ),
+                    ("while (true) {}", NativeReplayTerminalState::EngineFailure),
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    let mut runtime = RuntimeConfig::default();
+                    runtime.execution.deterministic_budget = 10_000;
+                    runtime.execution.throughput_budget = 10_000;
+                    let capture = record_frozen_process_attempt(
+                        root.path(),
+                        &format!(
+                            "const cp = require('child_process'); cp.execFileSync('mark', ['original-marker']); {ending}"
+                        ),
+                        terminal,
+                        runtime,
+                    );
+                    let payload = decode_capture(&capture).unwrap();
+                    assert!(
+                        payload
+                            .process
+                            .as_ref()
+                            .unwrap()
+                            .journal
+                            .iter()
+                            .any(|entry| {
+                                matches!(entry, HostEffectJournalEntry::ProcessSpawn { .. })
+                            })
+                    );
+                    match &payload.expected {
+                        CapturedAttempt::UncaughtException(expected) => {
+                            assert!(expected.failure_context.is_none())
+                        }
+                        CapturedAttempt::EngineFailure(expected) => {
+                            assert!(expected.failure_context.is_none())
+                        }
+                        CapturedAttempt::Completed(_) => panic!("the genuine original must fail"),
+                    }
+                    assert!(
+                        counterfactual(&capture, &["process_spawn".into()])
+                            .unwrap_err()
+                            .contains("certified")
+                    );
+                    assert!(root.path().join("original-marker").exists());
+                }
+            });
+        }
+
+        #[test]
+        fn ordered_counterfactual_refuses_ambiguous_native_refusal_origins() {
+            let request = ProcessSpawnRequest::CloseStdin {
+                handle: "captured-handle".into(),
+            };
+            let refusal = HostEffectJournalEntry::ProcessSpawn {
+                request: request.clone(),
+                outcome: Err(ProcessSpawnError::FlowPolicyBlocked),
+            };
+            let mut process = CapturedProcessReplay {
+                preparation: Vec::new(),
+                journal: vec![refusal.clone()],
+            };
+            validate_ordered_counterfactual_origins(&process, &process.journal).unwrap();
+            process.preparation = prepared_process_request(&request);
+            assert!(validate_ordered_counterfactual_origins(&process, &process.journal).is_err());
+            let network = HostEffectJournalEntry::HostIo {
+                request: deferred_network_request("blocked.example.test:443"),
+                outcome: engine_network_refusal(),
+            };
+            assert!(validate_ordered_counterfactual_origins(&process, &[network]).is_err());
+            validate_ordered_counterfactual_origins(&process, &[]).unwrap();
         }
 
         #[cfg(unix)]
@@ -6114,6 +8050,156 @@ mod engine {
 
         #[cfg(unix)]
         #[test]
+        fn native_counterfactual_branches_from_certified_engine_stops_offline() {
+            on_native_stack(|| {
+                for stopping_reason in ["capability", "instruction", "console"] {
+                    let workspace = tempfile::tempdir().unwrap();
+                    let original = workspace.path().join("original");
+                    std::fs::create_dir(&original).unwrap();
+                    std::fs::write(original.join("input.txt"), "captured-before-stop").unwrap();
+                    std::fs::write(original.join("value.cjs"), "module.exports = 'frozen';")
+                        .unwrap();
+                    let mut runtime = RuntimeConfig::default();
+                    let ending = match stopping_reason {
+                        "capability" => "process.env.MISSING;",
+                        "instruction" => {
+                            runtime.execution.deterministic_budget = 10_000;
+                            runtime.execution.throughput_budget = 10_000;
+                            "while (true) {}"
+                        }
+                        "console" => {
+                            runtime.execution.max_console_entries = Some(2);
+                            "console.error('over-budget');"
+                        }
+                        _ => unreachable!(),
+                    };
+                    let source = format!(
+                        "const fs = require('fs'); const label = require('./value.cjs'); const value = fs.readFileSync('input.txt', 'utf8'); console.log(label, value); fs.writeFileSync('output.txt', value); console.log('after-write'); {ending}"
+                    );
+                    let capture = record_frozen_attempt_with_runtime(
+                        &original,
+                        &source,
+                        ["module_load", "fs_read", "fs_write", "builtin", "timer"]
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                        Arc::new(SandboxedHostIo::with_root(&original).unwrap()),
+                        NativeReplayTerminalState::EngineFailure,
+                        runtime,
+                    );
+                    let payload = decode_capture(&capture).unwrap();
+                    let CapturedAttempt::EngineFailure(expected) = &payload.expected else {
+                        panic!("the original must contain a typed engine stop");
+                    };
+                    assert!(expected.failure_context.is_some());
+                    assert!(match (&expected.reason, stopping_reason) {
+                        (EngineFailureReason::CapabilityDenied { capability }, "capability") => {
+                            capability == "env_read"
+                        }
+                        (
+                            EngineFailureReason::InstructionBudgetExhausted { budget },
+                            "instruction",
+                        ) => {
+                            *budget == 10_000
+                        }
+                        (
+                            EngineFailureReason::ConsoleBudgetExceeded { max_entries, .. },
+                            "console",
+                        ) => {
+                            *max_entries == 2
+                        }
+                        _ => false,
+                    });
+                    let archived = workspace.path().join("archived");
+                    std::fs::rename(&original, &archived).unwrap();
+                    std::fs::create_dir(&original).unwrap();
+                    for name in ["app.cjs", "value.cjs"] {
+                        std::fs::write(original.join(name), "throw 'LIVE_SOURCE_MUST_NOT_RUN';")
+                            .unwrap();
+                    }
+                    std::fs::write(original.join("input.txt"), "LIVE_INPUT_MUST_NOT_BE_READ")
+                        .unwrap();
+                    std::fs::write(original.join("output.txt"), "LIVE_OUTPUT_MUST_NOT_CHANGE")
+                        .unwrap();
+
+                    let restricted = counterfactual(&capture, &["fs_write".into()])
+                        .expect("branch from the verified stop using only frozen inputs");
+                    assert_eq!(
+                        restricted.schema_version,
+                        NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_OUTCOME_SCHEMA
+                    );
+                    assert_eq!(
+                        restricted.verification_scope,
+                        NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_SCOPE
+                    );
+                    assert!(
+                        restricted
+                            .baseline
+                            .satisfies_certified_engine_failure_prefix()
+                    );
+                    assert!(!restricted.baseline.satisfies_policy_equivalence());
+                    assert_eq!(
+                        restricted.terminal_state,
+                        NativeReplayTerminalState::EngineFailure
+                    );
+                    let failure = restricted.engine_failure.as_ref().unwrap();
+                    assert!(
+                        failure.contains("fs_write")
+                            || failure.contains("fs.write")
+                            || failure.contains("fs:write")
+                    );
+                    assert_eq!(restricted.captured_host_effects, 2);
+                    assert_eq!(restricted.consumed_host_effects, 1);
+                    assert_eq!(restricted.unused_original_host_effects, 1);
+                    assert_eq!(restricted.console_output.len(), 1);
+                    assert!(restricted.console_output[0].message.contains("frozen"));
+                    assert!(
+                        restricted.console_output[0]
+                            .message
+                            .contains("captured-before-stop")
+                    );
+                    assert!(!restricted.console_matches_original);
+                    assert!(restricted.terminal_state_matches_original);
+                    assert!(restricted.execution_value_matches_original.is_none());
+                    assert!(
+                        !restricted.replay_certified && !restricted.policy_equivalence_certified
+                    );
+
+                    let unchanged = counterfactual(&capture, &["timer".into()])
+                        .expect("removing an unused grant preserves the original typed stop");
+                    assert!(
+                        unchanged
+                            .baseline
+                            .satisfies_certified_engine_failure_prefix()
+                    );
+                    assert!(unchanged.engine_failure.is_some());
+                    assert!(
+                        unchanged.console_matches_original
+                            && unchanged.terminal_state_matches_original
+                    );
+                    assert_eq!(unchanged.consumed_host_effects, 2);
+                    assert_eq!(unchanged.unused_original_host_effects, 0);
+                    assert!(unchanged.execution_value.is_none());
+                    assert!(unchanged.execution_value_matches_original.is_none());
+                    assert!(!unchanged.replay_certified && !unchanged.policy_equivalence_certified);
+                    assert_eq!(
+                        std::fs::read_to_string(original.join("input.txt")).unwrap(),
+                        "LIVE_INPUT_MUST_NOT_BE_READ"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(original.join("output.txt")).unwrap(),
+                        "LIVE_OUTPUT_MUST_NOT_CHANGE"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(archived.join("output.txt")).unwrap(),
+                        "captured-before-stop"
+                    );
+                }
+            });
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn native_counterfactual_refuses_changed_or_uncertified_failure_prefixes() {
             on_native_stack(|| {
                 let root = tempfile::tempdir().unwrap();
@@ -6236,7 +8322,19 @@ mod engine {
                     Arc::new(SandboxedHostIo::with_root(stopped_root.path()).unwrap()),
                     NativeReplayTerminalState::EngineFailure,
                 );
-                assert!(counterfactual(&stopped, &["timer".into()]).is_err());
+                let mut historical_stop = decode_capture(&stopped).unwrap();
+                let CapturedAttempt::EngineFailure(expected) = &mut historical_stop.expected else {
+                    panic!("fixture must retain its engine-stop class");
+                };
+                expected.failure_context = None;
+                assert!(
+                    counterfactual(
+                        &encode_capture(&historical_stop).unwrap(),
+                        &["timer".into()]
+                    )
+                    .is_err(),
+                    "a contextless engine stop cannot authorize a counterfactual branch",
+                );
                 assert!(!stopped_root.path().join("must-not-exist.txt").exists());
                 assert_eq!(
                     std::fs::read_to_string(root.path().join("output.txt")).unwrap(),
@@ -8622,6 +10720,584 @@ mod tests {
         expected
     }
 
+    #[test]
+    fn module_restriction_requests_are_versioned_bounded_and_preserve_legacy_encoding() {
+        let legacy = r#"{"denied_capabilities":["fs_write"]}"#;
+        let request: NativeCounterfactualRequest = serde_json::from_str(legacy).unwrap();
+        request.validate().unwrap();
+        assert!(request.module_restrictions.is_none());
+        assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
+
+        let mut request = NativeCounterfactualRequest {
+            denied_capabilities: Vec::new(),
+            module_restrictions: Some(NativeCounterfactualModuleRestrictions {
+                schema_version: NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA.into(),
+                denied_source_paths: vec![
+                    "nested space/literal?#.mjs".into(),
+                    "literal%3F.mjs".into(),
+                ],
+            }),
+        };
+        request.validate().unwrap();
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<NativeCounterfactualRequest>(&encoded).unwrap(),
+            request
+        );
+        request.denied_capabilities.push("fs_write".into());
+        request.validate().unwrap();
+        request
+            .module_restrictions
+            .as_mut()
+            .unwrap()
+            .schema_version
+            .push_str("-other");
+        assert!(request.validate().is_err());
+        request.module_restrictions.as_mut().unwrap().schema_version =
+            NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA.into();
+        for invalid in [
+            String::new(),
+            "/absolute.cjs".into(),
+            "./dep.cjs".into(),
+            "a/../dep.cjs".into(),
+            "a//dep.cjs".into(),
+            "a\\dep.cjs".into(),
+            "a\n.cjs".into(),
+            "x".repeat(4097),
+            std::iter::repeat_n("a", 65).collect::<Vec<_>>().join("/"),
+        ] {
+            request
+                .module_restrictions
+                .as_mut()
+                .unwrap()
+                .denied_source_paths = vec![invalid.clone()];
+            assert!(request.validate().is_err(), "{invalid:?}");
+        }
+        for paths in [
+            Vec::new(),
+            vec!["a.cjs".into(), "a.cjs".into()],
+            (0..33).map(|index| format!("{index}.cjs")).collect(),
+        ] {
+            request
+                .module_restrictions
+                .as_mut()
+                .unwrap()
+                .denied_source_paths = paths;
+            assert!(request.validate().is_err());
+        }
+        assert!(serde_json::from_str::<NativeCounterfactualRequest>(
+            r#"{"denied_capabilities":[],"module_restrictions":{"schema_version":"franken-node/native-counterfactual-module-restrictions/v1","denied_source_paths":["a.cjs"],"package":"invented"}}"#,
+        ).is_err());
+    }
+
+    #[test]
+    fn module_policy_commitment_binds_authority_and_target_identity() {
+        let policy = serde_json::json!({
+            "granted_capabilities": ["module_load", "fs_read"],
+            "denied_specifiers": ["id-a", "id-b"],
+            "denied_host_api_descriptors": [],
+        });
+        let reordered: serde_json::Value = serde_json::from_str(
+            r#"{"denied_host_api_descriptors":[],"denied_specifiers":["id-a","id-b"],"granted_capabilities":["module_load","fs_read"]}"#,
+        ).unwrap();
+        let digest = native_module_policy_sha256(&policy).unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, native_module_policy_sha256(&reordered).unwrap());
+        for (field, value) in [
+            ("granted_capabilities", serde_json::json!(["module_load"])),
+            ("denied_specifiers", serde_json::json!(["id-a"])),
+            ("denied_specifiers", serde_json::json!(["id-a", "id-c"])),
+            (
+                "denied_host_api_descriptors",
+                serde_json::json!(["extra-policy"]),
+            ),
+        ] {
+            let mut changed = policy.clone();
+            changed[field] = value;
+            assert_ne!(
+                digest,
+                native_module_policy_sha256(&changed).unwrap(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_counterfactual_worker_binds_expansion_policy_and_typed_denial_scope() {
+        let request = NativeCounterfactualRequest {
+            denied_capabilities: Vec::new(),
+            module_restrictions: Some(NativeCounterfactualModuleRestrictions {
+                schema_version: NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA.into(),
+                denied_source_paths: vec!["dep.mjs".into()],
+            }),
+        };
+        let expected_modules = NativeCounterfactualModuleExpectation {
+            installed: NativeCounterfactualModuleOutcome {
+                graph_input_hash: "authenticated-graph".into(),
+                denied_sources: vec![NativeCounterfactualModuleBinding {
+                    source_path: "dep.mjs".into(),
+                    source_sha256: "a".repeat(64),
+                    denied_module_ids: vec![
+                        "id-filename".into(),
+                        "id-query-one".into(),
+                        "id-query-two".into(),
+                    ],
+                }],
+                policy_sha256: "b".repeat(64),
+                observed_denial: None,
+            },
+            known_referrers: std::collections::BTreeSet::from(["id-entry".into()]),
+            policy_id: "captured-policy".into(),
+        };
+        let mut observed_modules = expected_modules.installed.clone();
+        observed_modules.observed_denial = Some(NativeCounterfactualModuleDenial {
+            module_id: "id-query-one".into(),
+            request_specifier: "./PRIVATE_MODULE.mjs?one".into(),
+            referrer: Some("id-entry".into()),
+            resolution_kind: "load".into(),
+        });
+        assert!(!format!("{:?}", observed_modules.observed_denial).contains("PRIVATE_MODULE"));
+        for (state, scope) in [
+            (
+                NativeReplayTerminalState::Completed,
+                NATIVE_COUNTERFACTUAL_MODULE_SCOPE,
+            ),
+            (
+                NativeReplayTerminalState::UncaughtException,
+                NATIVE_COUNTERFACTUAL_MODULE_FAILURE_SCOPE,
+            ),
+            (
+                NativeReplayTerminalState::EngineFailure,
+                NATIVE_COUNTERFACTUAL_MODULE_ENGINE_FAILURE_SCOPE,
+            ),
+        ] {
+            let mut parent =
+                worker_expectation(state, true, state != NativeReplayTerminalState::Completed);
+            parent.modules = Some(expected_modules.clone());
+            let retained = parent.declared_capabilities.clone();
+            let outcome = NativeCounterfactualOutcome {
+                schema_version: NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA.into(),
+                execution_kind: "native_counterfactual".into(),
+                verification_scope: scope.into(),
+                capture_payload_sha256: parent.capture_payload_sha256.clone(),
+                baseline: if state == NativeReplayTerminalState::Completed {
+                    completed_policy_candidate().into_policy_equivalence_outcome()
+                } else {
+                    failed_worker_outcome(state, true)
+                },
+                denied_capabilities: Vec::new(),
+                retained_declared_capabilities: retained.clone(),
+                terminal_state: NativeReplayTerminalState::EngineFailure,
+                execution_value: None,
+                exception_value: None,
+                engine_failure: Some("typed module policy refusal".into()),
+                exit_code: None,
+                instructions_executed: None,
+                console_output: Vec::new(),
+                captured_host_effects: 1,
+                consumed_host_effects: 0,
+                unused_original_host_effects: 1,
+                ordered_effects: None,
+                modules: Some(observed_modules.clone()),
+                console_matches_original: false,
+                execution_value_matches_original: None,
+                terminal_state_matches_original: state == NativeReplayTerminalState::EngineFailure,
+                replay_certified: false,
+                policy_equivalence_certified: false,
+            };
+            let validate = |candidate: &NativeCounterfactualOutcome| {
+                parent.validate_outcome(&candidate.baseline, POLICY_EQUIVALENCE_SCOPE)?;
+                candidate.validate_for_request(
+                    &parent.capture_payload_sha256,
+                    &request,
+                    &retained,
+                    1,
+                    None,
+                    parent.modules.as_ref(),
+                )
+            };
+            validate(&outcome).unwrap();
+            for mutation in [
+                "graph",
+                "source",
+                "source-hash",
+                "missing-id",
+                "added-id",
+                "reordered-ids",
+                "policy",
+                "unknown-target",
+                "unknown-referrer",
+                "absent-referrer",
+                "kind",
+                "empty-request",
+                "missing-modules",
+                "schema",
+                "scope",
+                "certificate",
+            ] {
+                let mut changed = outcome.clone();
+                let modules = changed.modules.as_mut().unwrap();
+                match mutation {
+                    "graph" => modules.graph_input_hash.push('x'),
+                    "source" => modules.denied_sources[0].source_path.push('x'),
+                    "source-hash" => modules.denied_sources[0].source_sha256 = "c".repeat(64),
+                    "missing-id" => {
+                        modules.denied_sources[0].denied_module_ids.pop();
+                    }
+                    "added-id" => modules.denied_sources[0]
+                        .denied_module_ids
+                        .push("another-id".into()),
+                    "reordered-ids" => modules.denied_sources[0].denied_module_ids.swap(0, 1),
+                    "policy" => modules.policy_sha256 = "d".repeat(64),
+                    "unknown-target" => {
+                        modules.observed_denial.as_mut().unwrap().module_id = "unknown".into()
+                    }
+                    "unknown-referrer" => {
+                        modules.observed_denial.as_mut().unwrap().referrer = Some("unknown".into())
+                    }
+                    "absent-referrer" => modules.observed_denial.as_mut().unwrap().referrer = None,
+                    "kind" => {
+                        modules.observed_denial.as_mut().unwrap().resolution_kind =
+                            "lookup_paths".into()
+                    }
+                    "empty-request" => modules
+                        .observed_denial
+                        .as_mut()
+                        .unwrap()
+                        .request_specifier
+                        .clear(),
+                    "missing-modules" => changed.modules = None,
+                    "schema" => {
+                        changed.schema_version = NATIVE_COUNTERFACTUAL_OUTCOME_SCHEMA.into()
+                    }
+                    "scope" => changed.verification_scope = NATIVE_COUNTERFACTUAL_SCOPE.into(),
+                    "certificate" => changed.policy_equivalence_certified = true,
+                    _ => unreachable!(),
+                }
+                assert!(validate(&changed).is_err(), "{state:?}/{mutation}");
+            }
+            let mut completed = outcome.clone();
+            completed.terminal_state = NativeReplayTerminalState::Completed;
+            completed.terminal_state_matches_original =
+                state == NativeReplayTerminalState::Completed;
+            completed.execution_value = Some("done".into());
+            completed.instructions_executed = Some(1);
+            completed.engine_failure = None;
+            completed.execution_value_matches_original =
+                (state == NativeReplayTerminalState::Completed).then_some(true);
+            assert!(
+                validate(&completed).is_err(),
+                "a reported denial cannot be a completed branch"
+            );
+            completed.modules.as_mut().unwrap().observed_denial = None;
+            validate(&completed).unwrap();
+            assert!(
+                outcome
+                    .validate_for_request(
+                        &parent.capture_payload_sha256,
+                        &request,
+                        &retained,
+                        1,
+                        None,
+                        None
+                    )
+                    .is_err(),
+                "worker targets cannot define their own scope"
+            );
+            let ordered = OrderedEffectExpectation::new();
+            assert!(
+                outcome
+                    .validate_for_request(
+                        &parent.capture_payload_sha256,
+                        &request,
+                        &retained,
+                        1,
+                        Some(&ordered),
+                        parent.modules.as_ref()
+                    )
+                    .is_err()
+            );
+            if state != NativeReplayTerminalState::Completed {
+                let historical = worker_expectation(state, true, false);
+                assert!(
+                    historical
+                        .validate_outcome(&outcome.baseline, POLICY_EQUIVALENCE_SCOPE)
+                        .is_err(),
+                    "a module restriction cannot supply missing original failure context"
+                );
+            }
+        }
+    }
+
+    fn ordered_journal_fixture() -> serde_json::Value {
+        serde_json::json!([
+            {"effect_family": "host_io", "request": {"path": "PRIVATE_FIRST", "operation": "read"}, "outcome": {"Ok": {"bytes": [11, 12]}}},
+            {"effect_family": "process_spawn", "request": {"executable": "PRIVATE_PROCESS", "arguments": ["first"]}, "outcome": {"Ok": {"status": 0}}},
+            {"effect_family": "host_io", "request": {"path": "PRIVATE_SECOND", "operation": "write"}, "outcome": {"Ok": {"written": 2}}},
+            {"effect_family": "process_spawn", "request": {"executable": "PRIVATE_PROCESS", "arguments": ["second"]}, "outcome": {"Err": {"code": "PRIVATE_DENIAL"}}},
+        ])
+    }
+
+    #[test]
+    fn ordered_effect_commitments_bind_exact_prefix_contents_and_order() {
+        let journal = ordered_journal_fixture();
+        let expected: OrderedEffectExpectation = serde_json::from_value(journal.clone()).unwrap();
+        assert_eq!(expected.summary(0).unwrap().consumed_effects, 0);
+        assert_eq!(expected.summary(3).unwrap().captured_effects, 4);
+        assert_eq!(expected.summary(3).unwrap().consumed_process_effects, 1);
+        assert_eq!(expected.host_effects(3), Some(2));
+        assert!(expected.summary(5).is_err());
+        assert!(!format!("{expected:?}").contains("PRIVATE_"));
+
+        let mut appended = OrderedEffectExpectation::new();
+        for entry in journal.as_array().unwrap() {
+            appended.append(entry).unwrap();
+        }
+        for count in 0..=4 {
+            assert_eq!(
+                appended.summary(count).unwrap(),
+                expected.summary(count).unwrap()
+            );
+        }
+        let differently_ordered_keys = serde_json::from_str::<OrderedEffectExpectation>(
+            r#"[{"outcome":{"Ok":{"bytes":[11,12]}},"request":{"operation":"read","path":"PRIVATE_FIRST"},"effect_family":"host_io"}]"#,
+        ).unwrap();
+        assert_eq!(
+            differently_ordered_keys
+                .summary(1)
+                .unwrap()
+                .consumed_prefix_sha256,
+            expected.summary(1).unwrap().consumed_prefix_sha256,
+        );
+        for mutation in [
+            "same-family-order",
+            "cross-family-order",
+            "request",
+            "outcome",
+        ] {
+            let mut changed = journal.clone();
+            match mutation {
+                "same-family-order" => changed.as_array_mut().unwrap().swap(0, 2),
+                "cross-family-order" => changed.as_array_mut().unwrap().swap(0, 1),
+                "request" => changed[0]["request"]["path"] = serde_json::json!("ANOTHER_INPUT"),
+                "outcome" => changed[0]["outcome"] = serde_json::json!({"Ok": {"bytes": [13]}}),
+                _ => unreachable!(),
+            }
+            let changed: OrderedEffectExpectation = serde_json::from_value(changed).unwrap();
+            assert_eq!(changed.total_host_effects(), expected.total_host_effects());
+            assert_ne!(
+                changed.summary(4).unwrap().consumed_prefix_sha256,
+                expected.summary(4).unwrap().consumed_prefix_sha256,
+                "{mutation}",
+            );
+        }
+        let mut changed_tail = journal;
+        changed_tail[3]["outcome"] = serde_json::json!({"Ok": {"status": 1}});
+        let changed_tail: OrderedEffectExpectation = serde_json::from_value(changed_tail).unwrap();
+        assert_eq!(
+            changed_tail.summary(3).unwrap(),
+            expected.summary(3).unwrap()
+        );
+        assert_ne!(
+            changed_tail.summary(4).unwrap(),
+            expected.summary(4).unwrap()
+        );
+    }
+
+    #[test]
+    fn ordered_counterfactual_worker_requires_the_exact_original_global_prefix() {
+        let journal = ordered_journal_fixture();
+        let ordered: OrderedEffectExpectation = serde_json::from_value(journal.clone()).unwrap();
+        let request = NativeCounterfactualRequest {
+            denied_capabilities: vec!["fs_write".into()],
+            module_restrictions: None,
+        };
+        let retained = vec![
+            "fs_read".into(),
+            "module_load".into(),
+            "process_spawn".into(),
+        ];
+        for (state, scope) in [
+            (
+                NativeReplayTerminalState::Completed,
+                NATIVE_COUNTERFACTUAL_ORDERED_SCOPE,
+            ),
+            (
+                NativeReplayTerminalState::UncaughtException,
+                NATIVE_COUNTERFACTUAL_ORDERED_FAILURE_SCOPE,
+            ),
+            (
+                NativeReplayTerminalState::EngineFailure,
+                NATIVE_COUNTERFACTUAL_ORDERED_ENGINE_FAILURE_SCOPE,
+            ),
+        ] {
+            let mut expectation =
+                worker_expectation(state, true, state != NativeReplayTerminalState::Completed);
+            expectation.captured_host_effects = 2;
+            expectation.process_capture = true;
+            expectation.ordered_effects = Some(ordered.clone());
+            expectation
+                .declared_capabilities
+                .push("process_spawn".into());
+            let baseline = if state == NativeReplayTerminalState::Completed {
+                completed_policy_candidate().into_policy_equivalence_outcome()
+            } else {
+                failed_worker_outcome(state, true)
+            };
+            let outcome = NativeCounterfactualOutcome {
+                schema_version: NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA.into(),
+                execution_kind: "native_counterfactual".into(),
+                verification_scope: scope.into(),
+                capture_payload_sha256: expectation.capture_payload_sha256.clone(),
+                baseline,
+                denied_capabilities: request.denied_capabilities.clone(),
+                retained_declared_capabilities: retained.clone(),
+                terminal_state: NativeReplayTerminalState::EngineFailure,
+                execution_value: None,
+                exception_value: None,
+                engine_failure: Some("capability denied: fs_write".into()),
+                exit_code: None,
+                instructions_executed: None,
+                console_output: Vec::new(),
+                captured_host_effects: 2,
+                consumed_host_effects: 1,
+                unused_original_host_effects: 1,
+                ordered_effects: Some(ordered.summary(2).unwrap()),
+                modules: None,
+                console_matches_original: false,
+                execution_value_matches_original: None,
+                terminal_state_matches_original: state == NativeReplayTerminalState::EngineFailure,
+                replay_certified: false,
+                policy_equivalence_certified: false,
+            };
+            let validate = |candidate: &NativeCounterfactualOutcome| {
+                expectation.validate_outcome(&candidate.baseline, POLICY_EQUIVALENCE_SCOPE)?;
+                candidate.validate_for_request(
+                    &expectation.capture_payload_sha256,
+                    &request,
+                    &retained,
+                    expectation.captured_host_effects,
+                    expectation.ordered_effects.as_ref(),
+                    expectation.modules.as_ref(),
+                )
+            };
+            validate(&outcome).unwrap();
+            let encoded = serde_json::to_value(&outcome).unwrap();
+            for (field, value) in [
+                ("captured_effects", serde_json::json!(5)),
+                ("consumed_effects", serde_json::json!(1)),
+                ("consumed_effects", serde_json::json!(5)),
+                ("unused_original_effects", serde_json::json!(1)),
+                ("captured_process_effects", serde_json::json!(3)),
+                ("consumed_process_effects", serde_json::json!(0)),
+                ("unused_original_process_effects", serde_json::json!(0)),
+                ("consumed_prefix_sha256", serde_json::json!("0".repeat(64))),
+            ] {
+                let mut changed = encoded.clone();
+                changed["ordered_effects"][field] = value;
+                assert!(
+                    validate(&serde_json::from_value(changed).unwrap()).is_err(),
+                    "{state:?}/{field}"
+                );
+            }
+            for (field, value) in [
+                (
+                    "schema_version",
+                    serde_json::json!(NATIVE_COUNTERFACTUAL_OUTCOME_SCHEMA),
+                ),
+                (
+                    "verification_scope",
+                    serde_json::json!(NATIVE_COUNTERFACTUAL_SCOPE),
+                ),
+                ("ordered_effects", serde_json::Value::Null),
+                ("replay_certified", serde_json::json!(true)),
+                ("policy_equivalence_certified", serde_json::json!(true)),
+            ] {
+                let mut changed = encoded.clone();
+                changed[field] = value;
+                assert!(
+                    validate(&serde_json::from_value(changed).unwrap()).is_err(),
+                    "{state:?}/{field}"
+                );
+            }
+            let mut reordered = journal.clone();
+            reordered.as_array_mut().unwrap().swap(0, 2);
+            let reordered: OrderedEffectExpectation = serde_json::from_value(reordered).unwrap();
+            let mut changed = outcome.clone();
+            changed.ordered_effects = Some(reordered.summary(2).unwrap());
+            assert!(
+                validate(&changed).is_err(),
+                "same counts cannot hide changed input order"
+            );
+            let mut changed = outcome.clone();
+            changed.consumed_host_effects = 2;
+            changed.unused_original_host_effects = 0;
+            assert!(
+                validate(&changed).is_err(),
+                "global prefix fixes host-family position"
+            );
+            assert!(
+                outcome
+                    .validate_for_request(
+                        &expectation.capture_payload_sha256,
+                        &request,
+                        &retained,
+                        2,
+                        None,
+                        None,
+                    )
+                    .is_err(),
+                "an unbound journal cannot gain the ordered scope"
+            );
+            if state != NativeReplayTerminalState::Completed {
+                expectation.failure_context = false;
+                assert!(
+                    expectation
+                        .validate_outcome(&outcome.baseline, POLICY_EQUIVALENCE_SCOPE)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_worker_projection_rejects_missing_or_inconsistent_journals() {
+        let payload = serde_json::json!({
+            "package": {"capabilities": ["module_load", "fs_read", "fs_write", "process_spawn"]},
+            "host_effect_transcript": [null, null],
+            "process": {"journal": ordered_journal_fixture()},
+            "expected": {"trace_id": "ordered-projection", "terminal_state": "completed"},
+            "module_sources": {},
+        });
+        let expected =
+            NativeReplayWorkerExpectation::from_capture(&envelope(&payload.to_string())).unwrap();
+        assert_eq!(
+            expected
+                .ordered_effects
+                .as_ref()
+                .unwrap()
+                .summary(4)
+                .unwrap()
+                .captured_process_effects,
+            2
+        );
+        for changed_process in [
+            serde_json::json!({}),
+            serde_json::json!({"journal": null}),
+            serde_json::json!({"journal": {"count": 4}}),
+            serde_json::json!({"journal": []}),
+            serde_json::json!({"journal": [{"effect_family": "invented", "request": {}, "outcome": {}}]}),
+            serde_json::json!({"journal": [{"effect_family": "process_spawn", "request": {}}]}),
+        ] {
+            let mut changed = payload.clone();
+            changed["process"] = changed_process;
+            assert!(
+                NativeReplayWorkerExpectation::from_capture(&envelope(&changed.to_string()))
+                    .is_err()
+            );
+        }
+    }
+
     fn failed_worker_outcome(
         state: NativeReplayTerminalState,
         failure_context: bool,
@@ -8736,11 +11412,191 @@ mod tests {
     }
 
     #[test]
+    fn certified_engine_failure_prefix_requires_exact_scope_and_complete_failure_witnesses() {
+        let original = failed_worker_outcome(NativeReplayTerminalState::EngineFailure, true);
+        assert!(original.satisfies_certified_engine_failure_prefix());
+        worker_expectation(NativeReplayTerminalState::EngineFailure, true, true)
+            .validate_outcome(&original, POLICY_EQUIVALENCE_SCOPE)
+            .unwrap();
+        assert_policy_refusal(
+            original.clone(),
+            "certified engine stop is not a completed policy proof",
+        );
+        let encoded = serde_json::to_value(&original).unwrap();
+        for field in [
+            "ir3_hash_match",
+            "instruction_count_match",
+            "nondeterminism_trace_match",
+        ] {
+            for value in [serde_json::Value::Null, serde_json::json!(false)] {
+                let mut changed = encoded.clone();
+                changed[field] = value;
+                let candidate: NativeReplayOutcome = serde_json::from_value(changed).unwrap();
+                assert!(
+                    !candidate.satisfies_certified_engine_failure_prefix(),
+                    "{field}"
+                );
+            }
+        }
+        for field in [
+            "ir4_witness_match",
+            "execution_value_match",
+            "lane_match",
+            "exit_code_match",
+            "decisions_match",
+            "exception_value_match",
+        ] {
+            let mut changed = encoded.clone();
+            changed[field] = serde_json::json!(true);
+            let candidate: NativeReplayOutcome = serde_json::from_value(changed).unwrap();
+            assert!(
+                !candidate.satisfies_certified_engine_failure_prefix(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            (
+                "verification_scope",
+                serde_json::json!("guest_failure_prefix"),
+            ),
+            ("module_load_disabled", serde_json::json!(true)),
+            ("matched", serde_json::json!(false)),
+            (
+                "divergences",
+                serde_json::json!(["engine failure reason differs"]),
+            ),
+            ("replay_trace_id", serde_json::json!("another-run")),
+            (
+                "replay_terminal_state",
+                serde_json::json!("uncaught_exception"),
+            ),
+            ("terminal_state_match", serde_json::json!(false)),
+            ("console_match", serde_json::json!(false)),
+            ("host_effects_match", serde_json::json!(false)),
+        ] {
+            let mut changed = encoded.clone();
+            changed[field] = value;
+            let candidate: NativeReplayOutcome = serde_json::from_value(changed).unwrap();
+            assert!(
+                !candidate.satisfies_certified_engine_failure_prefix(),
+                "{field}"
+            );
+        }
+        assert!(
+            !failed_worker_outcome(NativeReplayTerminalState::EngineFailure, false)
+                .satisfies_certified_engine_failure_prefix()
+        );
+        assert!(
+            !failed_worker_outcome(NativeReplayTerminalState::UncaughtException, true)
+                .satisfies_certified_engine_failure_prefix()
+        );
+        assert!(!completed_policy_candidate().satisfies_certified_engine_failure_prefix());
+    }
+
+    #[test]
+    fn engine_failure_counterfactual_worker_binds_scope_original_and_effect_population() {
+        let expectation = worker_expectation(NativeReplayTerminalState::EngineFailure, true, true);
+        let request = NativeCounterfactualRequest {
+            denied_capabilities: vec!["fs_write".into()],
+            module_restrictions: None,
+        };
+        let retained = vec!["fs_read".into(), "module_load".into()];
+        let original = NativeCounterfactualOutcome {
+            schema_version: NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_OUTCOME_SCHEMA.into(),
+            execution_kind: "native_counterfactual".into(),
+            verification_scope: NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_SCOPE.into(),
+            capture_payload_sha256: expectation.capture_payload_sha256.clone(),
+            baseline: failed_worker_outcome(NativeReplayTerminalState::EngineFailure, true),
+            denied_capabilities: request.denied_capabilities.clone(),
+            retained_declared_capabilities: retained.clone(),
+            terminal_state: NativeReplayTerminalState::EngineFailure,
+            execution_value: None,
+            exception_value: None,
+            engine_failure: Some("capability denied".into()),
+            exit_code: None,
+            instructions_executed: None,
+            console_output: Vec::new(),
+            captured_host_effects: expectation.captured_host_effects,
+            consumed_host_effects: 0,
+            unused_original_host_effects: expectation.captured_host_effects,
+            ordered_effects: None,
+            modules: None,
+            console_matches_original: false,
+            execution_value_matches_original: None,
+            terminal_state_matches_original: true,
+            replay_certified: false,
+            policy_equivalence_certified: false,
+        };
+        let validate = |outcome: &NativeCounterfactualOutcome| {
+            expectation.validate_outcome(&outcome.baseline, POLICY_EQUIVALENCE_SCOPE)?;
+            outcome.validate_for_request(
+                &expectation.capture_payload_sha256,
+                &request,
+                &retained,
+                expectation.captured_host_effects,
+                expectation.ordered_effects.as_ref(),
+                expectation.modules.as_ref(),
+            )
+        };
+        validate(&original).unwrap();
+        let encoded = serde_json::to_value(&original).unwrap();
+        for (field, value) in [
+            (
+                "schema_version",
+                serde_json::json!(NATIVE_COUNTERFACTUAL_FAILURE_OUTCOME_SCHEMA),
+            ),
+            (
+                "verification_scope",
+                serde_json::json!(NATIVE_COUNTERFACTUAL_FAILURE_SCOPE),
+            ),
+            (
+                "capture_payload_sha256",
+                serde_json::json!("another-capture"),
+            ),
+            (
+                "retained_declared_capabilities",
+                serde_json::json!(["fs_read", "fs_write", "module_load"]),
+            ),
+            ("captured_host_effects", serde_json::json!(0)),
+            ("consumed_host_effects", serde_json::json!(1)),
+            ("replay_certified", serde_json::json!(true)),
+            ("policy_equivalence_certified", serde_json::json!(true)),
+            ("execution_value_matches_original", serde_json::json!(true)),
+            ("engine_failure", serde_json::Value::Null),
+            ("exception_value", serde_json::json!("claimed exception")),
+        ] {
+            let mut changed = encoded.clone();
+            changed[field] = value;
+            let candidate: NativeCounterfactualOutcome = serde_json::from_value(changed).unwrap();
+            assert!(validate(&candidate).is_err(), "{field}");
+        }
+        for baseline in [
+            failed_worker_outcome(NativeReplayTerminalState::EngineFailure, false),
+            failed_worker_outcome(NativeReplayTerminalState::UncaughtException, true),
+            completed_policy_candidate().into_policy_equivalence_outcome(),
+        ] {
+            let mut replaced = original.clone();
+            replaced.baseline = baseline;
+            assert!(
+                validate(&replaced).is_err(),
+                "a worker cannot replace or inflate the captured failure"
+            );
+        }
+        assert!(
+            worker_expectation(NativeReplayTerminalState::EngineFailure, true, false)
+                .validate_outcome(&original.baseline, POLICY_EQUIVALENCE_SCOPE)
+                .is_err(),
+            "a worker cannot manufacture context missing from the authenticated original"
+        );
+    }
+
+    #[test]
     fn failure_counterfactual_worker_binds_version_prefix_and_terminal_comparison_semantics() {
         let expectation =
             worker_expectation(NativeReplayTerminalState::UncaughtException, true, true);
         let request = NativeCounterfactualRequest {
             denied_capabilities: vec!["fs_write".to_string()],
+            module_restrictions: None,
         };
         let retained = vec!["fs_read".to_string(), "module_load".to_string()];
         let original = NativeCounterfactualOutcome {
@@ -8763,6 +11619,8 @@ mod tests {
             captured_host_effects: expectation.captured_host_effects,
             consumed_host_effects: 0,
             unused_original_host_effects: expectation.captured_host_effects,
+            ordered_effects: None,
+            modules: None,
             console_matches_original: false,
             execution_value_matches_original: None,
             terminal_state_matches_original: true,
@@ -8776,6 +11634,8 @@ mod tests {
                 &request,
                 &retained,
                 expectation.captured_host_effects,
+                expectation.ordered_effects.as_ref(),
+                expectation.modules.as_ref(),
             )
         };
         validate(&original).unwrap();
@@ -8858,6 +11718,8 @@ mod tests {
                     &request,
                     &retained,
                     expectation.captured_host_effects,
+                    expectation.ordered_effects.as_ref(),
+                    expectation.modules.as_ref(),
                 )
                 .is_err(),
             "v2 cannot disguise a completed v1 baseline",
@@ -8871,6 +11733,8 @@ mod tests {
                 &request,
                 &retained,
                 expectation.captured_host_effects,
+                expectation.ordered_effects.as_ref(),
+                expectation.modules.as_ref(),
             )
             .unwrap();
         assert!(
@@ -8890,6 +11754,7 @@ mod tests {
         let expectation = worker_expectation(NativeReplayTerminalState::Completed, true, false);
         let request = NativeCounterfactualRequest {
             denied_capabilities: vec!["fs_write".to_string()],
+            module_restrictions: None,
         };
         // The pure validator consumes the parent's derived projection. Alias
         // resolution is separately exercised against the engine's capability
@@ -8913,6 +11778,8 @@ mod tests {
             captured_host_effects: expectation.captured_host_effects,
             consumed_host_effects: 0,
             unused_original_host_effects: expectation.captured_host_effects,
+            ordered_effects: None,
+            modules: None,
             console_matches_original: true,
             execution_value_matches_original: Some(false),
             terminal_state_matches_original: true,
@@ -8925,6 +11792,8 @@ mod tests {
                 &request,
                 &retained,
                 expectation.captured_host_effects,
+                expectation.ordered_effects.as_ref(),
+                expectation.modules.as_ref(),
             )
         };
         validate(&original).unwrap();
@@ -9004,7 +11873,14 @@ mod tests {
                 [{"private_path": "PRIVATE_PATH"}, {"private_value": "PRIVATE_VALUE"}],
                 [{"another_private_path": "PRIVATE_PATH"}, {"value": [1, 2, 3]}],
             ],
-            "process": {"private_process_outcome": "PRIVATE_VALUE"},
+            "process": {
+                "preparation": {"private_process_outcome": "PRIVATE_VALUE"},
+                "journal": [
+                    {"effect_family": "host_io", "request": {"private_path": "PRIVATE_PATH"}, "outcome": {"private_value": "PRIVATE_VALUE"}},
+                    {"effect_family": "process_spawn", "request": {"private_command": "PRIVATE_COMMAND"}, "outcome": {"private_process_outcome": "PRIVATE_VALUE"}},
+                    {"effect_family": "host_io", "request": {"another_private_path": "PRIVATE_PATH"}, "outcome": {"value": [1, 2, 3]}},
+                ],
+            },
             "expected": {"trace_id": "projection-test", "terminal_state": "completed"},
         });
         let expectation =
@@ -9016,6 +11892,10 @@ mod tests {
         );
         assert_eq!(expectation.captured_host_effects, 2);
         assert!(expectation.process_capture);
+        let ordered = expectation.ordered_effects.as_ref().unwrap();
+        assert_eq!(ordered.summary(2).unwrap().consumed_process_effects, 1);
+        assert_eq!(ordered.host_effects(2), Some(1));
+        assert!(!format!("{ordered:?}").contains("PRIVATE_"));
         for (field, value) in [
             ("capabilities", serde_json::Value::Null),
             ("capabilities", serde_json::json!("fs_read")),
@@ -9058,11 +11938,11 @@ mod tests {
         });
         let request = NativeCounterfactualRequest {
             denied_capabilities: vec!["fs_write".to_string()],
+            module_restrictions: None,
         };
         let project = |payload: &serde_json::Value| {
             NativeReplayWorkerExpectation::from_capture(&envelope(&payload.to_string()))
-                .unwrap()
-                .counterfactual_capabilities(&request)
+                .and_then(|expected| expected.counterfactual_capabilities(&request))
         };
         assert_eq!(
             project(&original).unwrap(),
@@ -9082,22 +11962,15 @@ mod tests {
             changed["expected"]["terminal_state"] = serde_json::json!(state);
             assert!(project(&changed).is_err(), "contextless {state}");
             changed["expected"]["failure_context"] = serde_json::json!({"ir3_hash": "captured"});
-            if state == "uncaught_exception" {
-                assert_eq!(
-                    project(&changed).unwrap(),
-                    ["fs:read", "module_load", "timer", "fs:read"],
-                );
-                changed["module_sources"] = serde_json::Value::Null;
-                assert!(
-                    project(&changed).is_err(),
-                    "certified exceptions still require frozen sources"
-                );
-            } else {
-                assert!(
-                    project(&changed).is_err(),
-                    "engine failures remain ineligible"
-                );
-            }
+            assert_eq!(
+                project(&changed).unwrap(),
+                ["fs:read", "module_load", "timer", "fs:read"],
+            );
+            changed["module_sources"] = serde_json::Value::Null;
+            assert!(
+                project(&changed).is_err(),
+                "certified {state} still requires frozen sources"
+            );
         }
         for capability in ["process_spawn", "unknown_captured_authority"] {
             let mut changed = original.clone();
@@ -9114,6 +11987,7 @@ mod tests {
                 expected
                     .counterfactual_capabilities(&NativeCounterfactualRequest {
                         denied_capabilities: vec![denied.to_string()],
+                        module_restrictions: None,
                     })
                     .is_err(),
                 "{denied}",

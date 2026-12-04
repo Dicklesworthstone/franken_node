@@ -47,6 +47,10 @@ use super::engine_dispatcher::{
 #[path = "native_session_lease.rs"]
 mod supervisor_lease;
 
+#[cfg(unix)]
+#[path = "native_session_source_cache.rs"]
+mod source_capsule_cache;
+
 const INVENTORY_SCHEMA: &str = "franken-node/native-session-inventory/v1";
 const FORENSIC_INVENTORY_SCHEMA: &str = "franken-node/native-session-forensic-inventory/v1";
 const MAX_FORENSIC_DIAGNOSTIC_BYTES: usize = 4096;
@@ -1605,6 +1609,19 @@ fn read_retained_native_session_source_capsule(
     protected_root: &Path,
     admission: &NativeSessionAdmission,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    read_retained_native_session_source_capsule_with_cache(
+        protected_root,
+        admission,
+        #[cfg(unix)]
+        &mut source_capsule_cache::SourceCapsuleVerificationCache::new(0),
+    )
+}
+
+fn read_retained_native_session_source_capsule_with_cache(
+    protected_root: &Path,
+    admission: &NativeSessionAdmission,
+    #[cfg(unix)] source_cache: &mut source_capsule_cache::SourceCapsuleVerificationCache,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
     let Some(binding) = &admission.source_capsule else {
         return Ok(None);
     };
@@ -1623,23 +1640,23 @@ fn read_retained_native_session_source_capsule(
         if !validate_private_path_if_present(&path)? {
             bail!("native-session admission source capsule is missing");
         }
-        let bytes = read_runtime_evidence_private_file(&path, capsule::MAX_CAPSULE_BYTES)?;
-        if bytes.len() != binding.capsule_bytes {
-            bail!("retained native-session source capsule length disagrees with admission");
-        }
-        let graph = capsule::replay(&bytes, &binding.capsule_digest)
-            .context("authenticate retained native-session source capsule")?;
+        let bytes = read_runtime_evidence_private_file(
+            &path,
+            binding.capsule_bytes.min(capsule::MAX_CAPSULE_BYTES),
+        )?;
         let entrypoint = admission
             .entrypoint
             .strip_prefix(&admission.project_root)
             .context("native-session source entrypoint escapes its admitted project")?
             .to_str()
             .context("native-session source entrypoint is not UTF-8")?;
-        if graph.report().input_hash != binding.graph_input_hash
-            || graph.admitted_entrypoint() != entrypoint
-        {
-            bail!("retained native-session sources disagree with the admitted graph or entrypoint");
-        }
+        source_cache.verify(
+            &bytes,
+            &binding.capsule_digest,
+            &binding.graph_input_hash,
+            binding.capsule_bytes,
+            entrypoint,
+        )?;
         Ok(Some(bytes))
     }
 }
@@ -2088,6 +2105,45 @@ fn retain_admission_record_with_root(
     Ok(())
 }
 
+/// Flush child publications before their parent namespace. Directory existence
+/// is not evidence of durability: an earlier failed staging attempt may have
+/// created a directory without ever synchronizing its name in `protected_root`.
+/// A successful retry must establish its own parent barrier, even when it has
+/// no newly created directories. Keep that barrier after all parallel child
+/// flushes and propagate every error before admission can commit.
+#[cfg(unix)]
+fn sync_native_session_evidence_directories(
+    protected_root: &Path,
+    directories: &[&Path],
+) -> std::io::Result<()> {
+    match directories {
+        [] => {}
+        [only] => std::fs::File::open(only)?.sync_all()?,
+        [first, rest @ ..] => {
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = rest
+                    .iter()
+                    .copied()
+                    .map(|dir| scope.spawn(move || std::fs::File::open(dir)?.sync_all()))
+                    .collect();
+                let first_result = std::fs::File::open(first).and_then(|dir| dir.sync_all());
+                let mut all = Vec::with_capacity(handles.len() + 1);
+                all.push(first_result);
+                for handle in handles {
+                    all.push(handle.join().unwrap_or_else(|_| {
+                        Err(std::io::Error::other("evidence directory sync panicked"))
+                    }));
+                }
+                all
+            });
+            for result in results {
+                result?;
+            }
+        }
+    }
+    std::fs::File::open(protected_root)?.sync_all()
+}
+
 /// Stage and durably flush pre-spawn admission artifacts (optionally including
 /// the freshly minted identity capture and pre-staged effect-journal header,
 /// plus the unpublished supervisor ownership lease) in parallel before
@@ -2241,10 +2297,10 @@ fn retain_pre_spawn_artifacts_with_root(
         });
 
     let capture_staged = capture_stage.transpose()?;
-    let (receipt_staged, created_receipt_dir) = receipt_stage?;
+    let (receipt_staged, _) = receipt_stage?;
     let journal_staged = journal_stage.transpose()?;
     let lease_staged = lease_stage?;
-    let (record_staged, created_record_dir) = record_stage?;
+    let (record_staged, _) = record_stage?;
 
     // Phase 2: Publish in strict causal order:
     //   1. identity capture (when deferred)
@@ -2310,8 +2366,6 @@ fn retain_pre_spawn_artifacts_with_root(
     // insertion.
     #[cfg(unix)]
     {
-        let sync_protected_root =
-            (published_receipt && created_receipt_dir) || (published_record && created_record_dir);
         let mut dirs_to_sync: Vec<&Path> = Vec::with_capacity(3);
         if published_capture {
             dirs_to_sync.push(capture_dir.as_path());
@@ -2322,43 +2376,11 @@ fn retain_pre_spawn_artifacts_with_root(
         if published_record {
             dirs_to_sync.push(record_dir.as_path());
         }
-        match dirs_to_sync.as_slice() {
-            [] => {}
-            [only] => {
-                std::fs::File::open(only)?.sync_all()?;
-            }
-            [first, rest @ ..] => {
-                let results =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = rest
-                            .iter()
-                            .copied()
-                            .map(|dir| scope.spawn(move || std::fs::File::open(dir)?.sync_all()))
-                            .collect();
-                        let first_res = std::fs::File::open(first).and_then(|dir| dir.sync_all());
-                        let mut all = Vec::with_capacity(handles.len() + 1);
-                        all.push(first_res);
-                        for handle in handles {
-                            all.push(handle.join().unwrap_or_else(|_| {
-                                Err(std::io::Error::other("dir sync panicked"))
-                            }));
-                        }
-                        all
-                    });
-                for res in results {
-                    res?;
-                }
-            }
-        }
-        if sync_protected_root {
-            std::fs::File::open(protected_root)?.sync_all()?;
-        }
+        sync_native_session_evidence_directories(protected_root, &dirs_to_sync)?;
     }
     #[cfg(not(unix))]
     let _ = (
         capture_dir,
-        created_receipt_dir,
-        created_record_dir,
         published_capture,
         published_receipt,
         published_record,
@@ -5920,6 +5942,12 @@ fn read_retained_forensic_selectors(
     Ok(selectors)
 }
 
+struct NativeSessionForensicScanState {
+    retained_bytes: usize,
+    #[cfg(unix)]
+    source_capsules: source_capsule_cache::SourceCapsuleVerificationCache,
+}
+
 /// Preserve the same outcome/source/journal verification for database-backed
 /// admissions and immutable admissions recovered from a missing projection.
 fn append_native_session_forensic_observation(
@@ -5928,9 +5956,10 @@ fn append_native_session_forensic_observation(
     admission: NativeSessionAdmission,
     admission_receipt: NativeSessionAdmissionReceipt,
     projection: (SqliteValue, bool),
-    retained_bytes: &mut usize,
+    scan: &mut NativeSessionForensicScanState,
     report: &mut NativeSessionForensicReport,
 ) -> Result<()> {
+    let retained_bytes = &mut scan.retained_bytes;
     let (projected_outcome, outcome_within_bound) = projection;
     let nonce = admission.session_nonce.clone();
     let mut record = NativeSessionForensicRecord {
@@ -6017,20 +6046,24 @@ fn append_native_session_forensic_observation(
             return Ok(());
         }
     }
-    let source_capsule =
-        match read_retained_native_session_source_capsule(protected_root, &record.admission) {
-            Ok(source) => source,
-            Err(error) => {
-                report.source_errors.push(forensic_source_error(
-                    Some(&nonce),
-                    protected_root.join(SOURCE_CAPSULE_DIRECTORY),
-                    NativeSessionForensicErrorKind::SourceCapsuleInvalid,
-                    format!("{error:#}"),
-                ));
-                report.records.push(record);
-                return Ok(());
-            }
-        };
+    let source_capsule = match read_retained_native_session_source_capsule_with_cache(
+        protected_root,
+        &record.admission,
+        #[cfg(unix)]
+        &mut scan.source_capsules,
+    ) {
+        Ok(source) => source,
+        Err(error) => {
+            report.source_errors.push(forensic_source_error(
+                Some(&nonce),
+                protected_root.join(SOURCE_CAPSULE_DIRECTORY),
+                NativeSessionForensicErrorKind::SourceCapsuleInvalid,
+                format!("{error:#}"),
+            ));
+            report.records.push(record);
+            return Ok(());
+        }
+    };
     let journal =
         read_retained_native_session_effect_journal(protected_root, &nonce).and_then(|journal| {
             journal
@@ -6137,10 +6170,10 @@ fn append_archived_forensic_observations(
     key: &ed25519_dalek::VerifyingKey,
     archived: RetainedColdArchiveEvidence,
     admissions: &mut BTreeMap<String, NativeSessionAdmission>,
-    retained_bytes: &mut usize,
+    scan: &mut NativeSessionForensicScanState,
     report: &mut NativeSessionForensicReport,
 ) -> Result<()> {
-    let mut checked_sources = BTreeSet::new();
+    let retained_bytes = &mut scan.retained_bytes;
     for (nonce, (path, entry)) in archived.entries {
         if *retained_bytes > MAX_RESERVED_BYTES {
             bail!("native-session forensic evidence exceeds the aggregate byte bound");
@@ -6190,14 +6223,20 @@ fn append_archived_forensic_observations(
                     None
                 }
             };
-        if let Some(source) = &entry.admission.source_capsule
-            && checked_sources.insert(source.capsule_digest.clone())
-        {
+        if let Some(source) = &entry.admission.source_capsule {
+            // Each admission must authenticate the current object and its own
+            // binding, even when graph analysis was verified earlier. Charge
+            // each read so memoization does not weaken the scan's work bound.
             *retained_bytes = retained_bytes.saturating_add(source.capsule_bytes);
             if *retained_bytes > MAX_RESERVED_BYTES {
                 bail!("native-session forensic sources exceed the aggregate byte bound");
             }
-            read_retained_native_session_source_capsule(protected_root, &entry.admission)?;
+            read_retained_native_session_source_capsule_with_cache(
+                protected_root,
+                &entry.admission,
+                #[cfg(unix)]
+                &mut scan.source_capsules,
+            )?;
         }
         report.records.push(NativeSessionForensicRecord {
             admission: entry.admission,
@@ -6394,7 +6433,13 @@ fn read_native_session_forensics_at(
             "combined native-session forensic inventory exceeds its session bound; coverage is incomplete",
         ));
     }
-    let mut retained_bytes = 0usize;
+    let mut scan = NativeSessionForensicScanState {
+        retained_bytes: 0,
+        #[cfg(unix)]
+        source_capsules: source_capsule_cache::SourceCapsuleVerificationCache::new(
+            MAX_STORED_SESSIONS,
+        ),
+    };
     for nonce in selectors.iter().take(MAX_STORED_SESSIONS) {
         let projection = if let Some(connection) = inventory.as_ref() {
             match read_optional_forensic_projection(connection, nonce) {
@@ -6466,10 +6511,11 @@ fn read_native_session_forensics_at(
                     SqliteValue::Text(text) => text.len(),
                     _ => 0,
                 };
-                retained_bytes = retained_bytes
+                scan.retained_bytes = scan
+                    .retained_bytes
                     .saturating_add(json_bytes(&admission_value))
                     .saturating_add(json_bytes(&projected_outcome));
-                if retained_bytes > MAX_RESERVED_BYTES {
+                if scan.retained_bytes > MAX_RESERVED_BYTES {
                     report.source_errors.push(forensic_source_error(
                         Some(nonce),
                         report.database_path.clone(),
@@ -6511,9 +6557,10 @@ fn read_native_session_forensics_at(
                         continue;
                     }
                 };
-                retained_bytes = retained_bytes
+                scan.retained_bytes = scan
+                    .retained_bytes
                     .saturating_add(bounded_json(&admission, MAX_ADMISSION_BYTES)?.len());
-                if retained_bytes > MAX_RESERVED_BYTES {
+                if scan.retained_bytes > MAX_RESERVED_BYTES {
                     report.source_errors.push(forensic_source_error(
                         Some(nonce),
                         admission_record_path(protected_root, nonce),
@@ -6541,10 +6588,10 @@ fn read_native_session_forensics_at(
             admission,
             receipt,
             (projected_outcome, outcome_within_bound),
-            &mut retained_bytes,
+            &mut scan,
             &mut report,
         )?;
-        if retained_bytes > MAX_RESERVED_BYTES {
+        if scan.retained_bytes > MAX_RESERVED_BYTES {
             break;
         }
     }
@@ -6553,7 +6600,7 @@ fn read_native_session_forensics_at(
         &key,
         archived,
         &mut admissions,
-        &mut retained_bytes,
+        &mut scan,
         &mut report,
     ) {
         report.source_errors.push(forensic_source_error(
@@ -10001,6 +10048,56 @@ pub fn compact_local_native_session_drains(
     compact_native_session_drains_at(&inventory_root()?, request)
 }
 
+#[cfg(all(test, unix))]
+mod evidence_publication_sync_tests {
+    use super::sync_native_session_evidence_directories;
+
+    #[test]
+    fn publication_requires_parent_barrier_for_existing_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let directories: Vec<_> = ["captures", "receipts", "records"]
+            .into_iter()
+            .map(|name| temp.path().join(name))
+            .collect();
+        // Model directories left by a failed staging attempt. No directory
+        // creation flag from that attempt is available to the successful retry.
+        for directory in &directories {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let paths: Vec<_> = directories
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect();
+        let unavailable_parent = temp.path().join("unavailable-parent");
+        for count in [0, 1, paths.len()] {
+            sync_native_session_evidence_directories(temp.path(), &paths[..count]).unwrap();
+            // Use a real filesystem open failure at the parent barrier. Every
+            // child can still be synchronized; accepting this result would
+            // allow admission without proving its parent namespace durable.
+            let error =
+                sync_native_session_evidence_directories(&unavailable_parent, &paths[..count])
+                    .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn publication_propagates_a_failed_parallel_child_barrier() {
+        let temp = tempfile::tempdir().unwrap();
+        let published = temp.path().join("published");
+        let unavailable = temp.path().join("unavailable");
+        std::fs::create_dir(&published).unwrap();
+        for directories in [
+            [published.as_path(), unavailable.as_path()],
+            [unavailable.as_path(), published.as_path()],
+        ] {
+            let error =
+                sync_native_session_evidence_directories(temp.path(), &directories).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11218,6 +11315,54 @@ mod tests {
                 "mutation {mutation}"
             );
             assert!(!admission_receipt_path(&root, &admission.session_nonce).exists());
+            assert_eq!(forensic_state_snapshot(&root), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_source_reads_recheck_retained_files_and_each_admission() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for mutation in 0..6 {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("evidence");
+            let (mut admission, original) = frozen_source_fixture(&root, 157);
+            let path =
+                source_capsule_path(&root, admission.source_capsule.as_ref().unwrap()).unwrap();
+            let mut cache = source_capsule_cache::SourceCapsuleVerificationCache::new(2);
+            let first = read_retained_native_session_source_capsule_with_cache(
+                &root, &admission, &mut cache,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(first.as_slice(), original.as_slice());
+            match mutation {
+                0 => std::fs::rename(&path, path.with_extension("retired")).unwrap(),
+                1 => {
+                    let mut changed = original;
+                    *changed.last_mut().unwrap() ^= 1;
+                    std::fs::write(&path, changed).unwrap();
+                }
+                2 => admission.entrypoint = admission.project_root.join("dep.js"),
+                3 => {
+                    admission.source_capsule.as_mut().unwrap().graph_input_hash =
+                        format!("sha256:{}", "ba".repeat(32));
+                }
+                4 => admission.source_capsule.as_mut().unwrap().capsule_bytes += 1,
+                5 => {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap()
+                }
+                _ => unreachable!(),
+            }
+            let before = forensic_state_snapshot(&root);
+            assert!(
+                read_retained_native_session_source_capsule_with_cache(
+                    &root, &admission, &mut cache,
+                )
+                .is_err(),
+                "mutation {mutation}"
+            );
             assert_eq!(forensic_state_snapshot(&root), before);
         }
     }
@@ -17905,6 +18050,86 @@ mod tests {
                 .sign(&cold_archive_signature_preimage(bundle).unwrap())
                 .to_bytes(),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_forensics_recheck_every_binding_to_a_shared_source_capsule() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let (first, _) = frozen_source_fixture(&root, 158);
+        let (second, _) = frozen_source_fixture(&root, 159);
+        assert_eq!(first.source_capsule, second.source_capsule);
+        for admission in [&first, &second] {
+            let mut guard =
+                NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
+            guard.worker_reaped();
+            guard.containment_empty();
+            guard.finish(
+                NativeSessionOutcomeKind::Completed,
+                clean_compaction_ledger_observation(),
+            );
+        }
+        let compact = compact_native_session_inventory_at(
+            &root,
+            &compaction_request(Some(temp.path().join("operator-archive")), false),
+        )
+        .unwrap();
+        assert_eq!(compact.archived_clean_sessions, 2);
+        assert_eq!(compact.after.retained_sessions, 0);
+        let original = read_native_session_forensics_at(&root, None).unwrap();
+        assert!(
+            original.source_errors.is_empty(),
+            "{:?}",
+            original.source_errors
+        );
+        assert_eq!(original.records.len(), 2);
+
+        let mut bundle: NativeSessionColdArchiveBundle =
+            serde_json::from_slice(&std::fs::read(compact.archive_path.unwrap()).unwrap()).unwrap();
+        bundle
+            .entries
+            .sort_by(|left, right| left.session_nonce.cmp(&right.session_nonce));
+        let conflicting = bundle.entries.last_mut().unwrap();
+        let conflicting_nonce = conflicting.session_nonce.clone();
+        conflicting
+            .admission
+            .source_capsule
+            .as_mut()
+            .unwrap()
+            .graph_input_hash = format!("sha256:{}", "ba".repeat(32));
+        reseal_test_cold_archive(&root, &mut bundle);
+        let key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap()
+                .verifying_key();
+        verify_native_session_cold_archive(&bundle, &key).unwrap();
+        let retained = read_retained_cold_archives(&root, &key).unwrap();
+        let retained_path = &retained.entries.values().next().unwrap().0;
+        std::fs::rename(retained_path, temp.path().join("original-cold-copy.json")).unwrap();
+        let changed = serde_json::to_vec_pretty(&bundle).unwrap();
+        create_new_runtime_evidence_private_file(
+            &retained_cold_archive_path(&root, &changed),
+            &changed,
+        )
+        .unwrap();
+
+        let before = forensic_state_snapshot(&root);
+        let observed = read_native_session_forensics_at(&root, None).unwrap();
+        assert!(
+            observed
+                .source_errors
+                .iter()
+                .any(|error| error.kind == NativeSessionForensicErrorKind::ColdArchiveInvalid)
+        );
+        assert!(
+            observed
+                .records
+                .iter()
+                .all(|record| record.admission.session_nonce != conflicting_nonce)
+        );
+        assert_eq!(observed.records.len(), 1);
+        assert_eq!(forensic_state_snapshot(&root), before);
     }
 
     fn clean_test_cold_archive(

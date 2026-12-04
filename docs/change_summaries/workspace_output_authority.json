@@ -1,0 +1,48 @@
+{
+  "summary_id": "workspace-output-authority",
+  "contract_version": "1.0",
+  "change_summary": {
+    "intent": "Keep migration filesystem observations inside their admitted workspace when a directory or workspace ancestor is replaced during collection.",
+    "scope": {
+      "subsystems": ["franken_node.migration.validation_suite", "franken_node.migration.product_oracle"],
+      "modules": ["crates/franken-node/src/migration/workspace_effects.rs"]
+    },
+    "surface_area_delta": {"new_apis": [], "removed_apis": [], "changed_signatures": []},
+    "affected_contracts": {
+      "beads": ["bd-reality-20260923-26n9r.12", "bd-reality-20260923-26n9r.35", "bd-reality-20260923-26n9r.37"],
+      "documents": ["docs/plans/PLAN_TO_CREATE_FRANKEN_NODE.md", "docs/progress/REALITY_CHECK_AND_BRIDGE_PLAN.md"]
+    },
+    "operational_impact": {
+      "operator_notes": "The filesystem observer retains its root directory descriptor and opens each descendant directory without following symlinks. It reads files and link text relative to the held parent and checks both directory identity and final workspace topology before returning evidence.",
+      "required_actions": ["Rebuild the product and any standalone migration operator that includes the production observer."],
+      "rollout_notes": "Replaced directories, including replacements by ordinary directories, produce an observation error. Static dangling and external symlinks remain comparable link-text data. The existing path, byte, entry and deadline limits and the explicit .git/root .franken-node exclusions remain unchanged. This does not turn trusted-code migration validation into an OS sandbox or an atomic filesystem snapshot."
+    },
+    "risk_delta": {
+      "previous_tier": "high",
+      "new_tier": "high",
+      "rationale": "Repairs an ancestor-symlink authority escape in shared migration evidence collection. Independent end-to-end and release qualification remain outside this change's focused verification scope."
+    },
+    "compatibility": {
+      "backward_compatibility": "compatible",
+      "forward_compatibility": "neutral",
+      "details": "Public signatures, report schemas, hashes for unchanged admitted trees and comparison exclusions are unchanged. Collection through a replaced or symlinked root/ancestor now fails closed instead of returning evidence about substituted paths."
+    },
+    "dependency_changes": {"added": [], "removed": [], "updated": []}
+  },
+  "validation": {
+    "base_commit": "898747560655eb494ea0f95d379ac6e9b0110603",
+    "toolchain": "nightly-2026-09-21",
+    "passed": [
+      "The original observer from base commit 898747560655eb494ea0f95d379ac6e9b0110603, with test hooks only, passes all eight existing tests and fails all four new deterministic directory-replacement regressions.",
+      "All 12 production observer unit tests pass with the repair: zero failed or ignored. The focused harness includes the actual production module by path and exact unmodified helper definitions, limits and direct dependency versions from the root Cargo.lock.",
+      "Focused Clippy --all-targets -- -D warnings passes with the pinned compiler and repaired production module. This is not full-workspace Clippy.",
+      "Pinned rustfmt --check on the changed Rust source and git diff --check.",
+      "The change-summary contract validator passes for the exact two-file change list with zero errors or warnings."
+    ],
+    "scope": "The focused harness includes the complete production observer by path and exact existing capture helpers and limits from validation_suite.rs. Tests use real temporary directories, file descriptors, renames and symlinks. This is module-level authority and evidence-integrity verification, not full CLI or native compatibility qualification.",
+    "limitations": [
+      "The full standalone migration test host was killed during compilation under shared-host memory/storage pressure; subsequent execution-environment resets required recovery before focused verification. Full-workspace Cargo check, Clippy and end-to-end migration qualification did not complete in this environment.",
+      "No broad filesystem-comparison exclusion, release-certification claim or verification-bead closure is introduced."
+    ]
+  }
+}

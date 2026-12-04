@@ -9,9 +9,11 @@ use std::process::{Command, Output, Stdio};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use frankenengine_verifier_sdk::{
-    MAX_SIGNED_SESSION_POLICY_BYTES, MAX_VERIFICATION_SESSION_STEPS,
-    SIGNED_SESSION_POLICY_SCHEMA_VERSION, SignedSessionPolicy, SignedSessionStepPolicy,
-    SignedSessionTranscript, VerificationOperation, VerificationVerdict, VerifierSdk,
+    LongTermCryptoSuiteRecord, LongTermEvidenceRequest, LongTermSignerKey, LongTermThresholdConfig,
+    LongTermWitnessSigner, LongTermWitnessTrustAnchor, MAX_SIGNED_SESSION_POLICY_BYTES,
+    MAX_VERIFICATION_SESSION_STEPS, SIGNED_SESSION_POLICY_SCHEMA_VERSION, SignedSessionPolicy,
+    SignedSessionStepPolicy, SignedSessionTranscript, VerificationOperation, VerificationVerdict,
+    VerifierSdk, build_long_term_verification_evidence, long_term_verification_request_hash,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -434,6 +436,168 @@ fn signed_session_cli_refuses_signed_request_substitution_without_disclosing_pol
     assert_eq!(output.status.code(), Some(1), "{response}");
     assert_eq!(response["error"]["code"], "SIGNATURE_INVALID");
     assert!(!String::from_utf8_lossy(&output.stdout).contains(PRIVATE));
+}
+
+#[test]
+fn signed_ltv_sessions_cannot_substitute_time_authority_policy_or_retained_proof() {
+    let requested = LongTermEvidenceRequest {
+        artifact_id: "retained-release".into(),
+        artifact_hash: hex::encode(Sha256::digest(b"the requested release bytes")),
+        crypto_suite: "ed25519-v1".into(),
+        claimed_at_unix_seconds: 1_000,
+        co_marker_hashes: Vec::new(),
+        reattestation_appended_marker_hashes: Vec::new(),
+        reattested_at_unix_seconds: 1_500,
+        observed_at_unix_seconds: 1_700,
+        as_of_unix_seconds: 1_900,
+        suite_records: vec![LongTermCryptoSuiteRecord {
+            crypto_suite: "ed25519-v1".into(),
+            valid_from_unix_seconds: 900,
+            valid_until_unix_seconds: None,
+            compromised_at_unix_seconds: Some(2_100),
+        }],
+        witness_group_id: "release-witnesses".into(),
+        witness_policy_id: "release-policy-v1".into(),
+        witness_threshold: 2,
+        trace_id: "requested-release-audit".into(),
+        timestamp: "2026-11-25T00:00:00Z".into(),
+    };
+    // These independently selected requests each have the same artifact marker
+    // and a real passing LTV proof. The old marker-only session binding admitted
+    // every one of them as the original audit, despite their different context.
+    let mut variants = vec![("requested", requested.clone(), 20_u8)];
+    let mut changed = requested.clone();
+    changed.as_of_unix_seconds = u64::MAX;
+    variants.push(("as-of", changed, 20));
+    let mut changed = requested.clone();
+    changed.witness_group_id = "other-witness-group".into();
+    variants.push(("witness-group", changed, 20));
+    let mut changed = requested.clone();
+    changed.witness_policy_id = "other-witness-policy".into();
+    variants.push(("witness-policy", changed, 20));
+    let mut changed = requested.clone();
+    changed.witness_threshold = 1;
+    variants.push(("quorum", changed, 20));
+    variants.push(("witness-keys", requested.clone(), 40));
+    let mut changed = requested.clone();
+    changed.suite_records[0].compromised_at_unix_seconds = Some(2_200);
+    variants.push(("suite-policy", changed, 20));
+    let mut changed = requested.clone();
+    changed
+        .co_marker_hashes
+        .push(hex::encode(Sha256::digest(b"another log leaf")));
+    variants.push(("retained-proof", changed, 20));
+
+    let sdk = VerifierSdk::with_signing_key(
+        "verifier://ltv-session-auditor",
+        SigningKey::from_bytes(&[91; 32]),
+    );
+    let mut expected_marker = None;
+    let mut policy = None;
+    let mut bindings = std::collections::BTreeSet::new();
+    for (label, request, seed) in variants {
+        let signers: Vec<_> = (0..3_u8)
+            .map(|index| LongTermWitnessSigner {
+                key_id: format!("witness-{index}"),
+                signing_key: SigningKey::from_bytes(&[seed + index; 32]),
+            })
+            .collect();
+        // Build the anchor from the independently selected authorities and
+        // request, before receiving any candidate evidence or session.
+        let trusted = LongTermWitnessTrustAnchor {
+            witness_group_id: request.witness_group_id.clone(),
+            witness_policy_id: request.witness_policy_id.clone(),
+            threshold_config: LongTermThresholdConfig {
+                threshold: request.witness_threshold,
+                total_signers: 3,
+                signer_keys: signers
+                    .iter()
+                    .map(|signer| LongTermSignerKey {
+                        key_id: signer.key_id.clone(),
+                        public_key_hex: hex::encode(signer.signing_key.verifying_key().as_bytes()),
+                    })
+                    .collect(),
+            },
+            suite_records: request.suite_records.clone(),
+        };
+        let evidence = build_long_term_verification_evidence(&request, &signers).unwrap();
+        if label == "requested" {
+            expected_marker = Some(evidence.artifact.marker_hash.clone());
+            policy = Some(SignedSessionPolicy {
+                schema_version: SIGNED_SESSION_POLICY_SCHEMA_VERSION.into(),
+                session_id: "requested-ltv-session".into(),
+                verifier_identity: "verifier://ltv-session-auditor".into(),
+                steps: vec![SignedSessionStepPolicy {
+                    operation: VerificationOperation::LongTermValidation,
+                    artifact_binding_hash: long_term_verification_request_hash(&evidence, &trusted)
+                        .unwrap(),
+                    verdict: VerificationVerdict::Pass,
+                }],
+            });
+        }
+        assert_eq!(
+            Some(&evidence.artifact.marker_hash),
+            expected_marker.as_ref()
+        );
+        let result = sdk.verify_as_of_ltv(&evidence, &trusted).unwrap();
+        assert_eq!(result.verdict, VerificationVerdict::Pass, "{label}");
+        assert!(
+            bindings.insert(result.artifact_binding_hash.clone()),
+            "{label}"
+        );
+        let mut session = sdk.create_session("requested-ltv-session").unwrap();
+        sdk.record_session_step(&mut session, &result).unwrap();
+        sdk.seal_session(&mut session).unwrap();
+        let transcript = sdk.export_signed_session(&session).unwrap();
+        VerifierSdk::verify_signed_session(&sdk.verifying_key(), &transcript).unwrap();
+
+        let bytes = serde_json::to_vec(&transcript).unwrap();
+        let policy_bytes = serde_json::to_vec(policy.as_ref().unwrap()).unwrap();
+        let file = SessionPolicyFile::new(&policy_bytes);
+        let expected_code = if label == "requested" { 0 } else { 1 };
+        let (output, response) = invoke(
+            &bytes,
+            &sdk.verifying_key(),
+            &["--trusted-session-policy", file.argument()],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "{label}: {response}"
+        );
+        if label == "requested" {
+            assert_eq!(response["facts"]["final_verdict"], "pass");
+        } else {
+            assert_eq!(
+                response["error"]["code"], "SESSION_POLICY_MISMATCH",
+                "{label}"
+            );
+            assert!(response.get("facts").is_none());
+        }
+        #[cfg(target_os = "linux")]
+        for language in ["python", "javascript"] {
+            let (output, response) = invoke_session_client(
+                language,
+                &bytes,
+                &sdk.verifying_key(),
+                &file,
+                env!("CARGO_BIN_EXE_franken-verifier"),
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(expected_code),
+                "{language}/{label}: {response}"
+            );
+            if label == "requested" {
+                assert_eq!(response["facts"]["final_verdict"], "pass");
+            } else {
+                assert_eq!(
+                    response["code"], "SESSION_POLICY_MISMATCH",
+                    "{language}/{label}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

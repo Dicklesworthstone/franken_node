@@ -76,6 +76,54 @@ well, so different witness keys, thresholds, groups, or policies cannot be
 published as approved evidence. `franken-node ltv attest --witness-anchor`
 performs that producer-side check.
 
+## Bind a signed audit session to the complete request
+
+`VerifierSdk::verify_as_of_ltv` records a complete request commitment in the
+result's `artifact_binding_hash`. An artifact marker alone identifies the
+artifact's claim; it does not identify the requested as-of time, the witness
+authority or quorum, the suite policy, or the retained proof used to reach a
+verdict. A passing result for a different request must not satisfy the same
+signed audit session policy.
+
+Prepare an expected session step from the independently selected evidence and
+approved anchor before receiving the candidate transcript:
+
+```rust
+use frankenengine_verifier_sdk::{
+    LongTermVerificationEvidence, LongTermWitnessTrustAnchor, SignedSessionStepPolicy,
+    VerificationOperation, VerificationVerdict, VerifierSdkError,
+    long_term_verification_request_hash,
+};
+
+fn expected_ltv_step(
+    expected: &LongTermVerificationEvidence,
+    approved: &LongTermWitnessTrustAnchor,
+) -> Result<SignedSessionStepPolicy, VerifierSdkError> {
+    Ok(SignedSessionStepPolicy {
+        operation: VerificationOperation::LongTermValidation,
+        artifact_binding_hash: long_term_verification_request_hash(expected, approved)?,
+        verdict: VerificationVerdict::Pass,
+    })
+}
+```
+
+The request hash uses SHA-256 over the ASCII domain
+`frankenengine-verifier-sdk:ltv-verification-request:v2:` followed by compact
+typed serde JSON for `[evidence, witness_anchor]`. Struct fields use their Rust
+declaration order, arrays retain their order, and optional suite fields retain
+their declared omit-when-absent encoding. Every evidence and anchor field is
+included. JSON input whitespace is not included. The helper hashes the
+serialization incrementally and does not verify the evidence or confer trust
+on the supplied anchor.
+
+Historical signed results and transcripts keep their original signatures. A new
+session policy pinning the v2 request commitment refuses a historical
+marker-only result; request a new verification result to satisfy that policy.
+The retained artifact marker, inclusion proof, witness signatures and LTV
+acceptance rules are unchanged. CLI, Python and JavaScript signed-session
+verification enforce the stronger commitment through their existing independent
+session-policy option.
+
 ## Portable signed policy transport
 
 The offline CLI accepts the existing

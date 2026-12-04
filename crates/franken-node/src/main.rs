@@ -947,6 +947,11 @@ struct RunExecutionReceiptCore {
     /// Missing historical or unreported settings do not imply a denied grant.
     #[serde(skip_serializing_if = "Option::is_none")]
     process_shape_read_allowed: Option<bool>,
+    /// Actual filesystem write capability and the operator's declared roots.
+    /// Missing historical or incomplete decisions do not imply unrestricted
+    /// authority; reported roots and grant participate in receipt identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filesystem_write_policy: Option<ops::engine_dispatcher::FilesystemWritePolicyReport>,
     /// Effective native limits. A selected lane is present only when reported
     /// by a completed engine decision.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -13073,6 +13078,10 @@ fn build_run_execution_receipt(
                     .invocation_settings
                     .map(|settings| settings.execution_limits)
             }),
+        filesystem_write_policy: dispatch
+            .engine_decision
+            .as_ref()
+            .and_then(|decision| decision.filesystem_write_policy.clone()),
         native_replay_payload_sha256: dispatch
             .native_replay
             .as_ref()
@@ -31614,7 +31623,7 @@ fn incident_counterfactual_sha256(bytes: &[u8]) -> String {
 fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs) -> Result<()> {
     anyhow::ensure!(
         args.policy.trim().is_empty(),
-        "--model native uses --deny-capability to restrict the captured grants; --policy applies to the synthetic and production models"
+        "--model native uses --deny-capability or --deny-module to restrict the captured program; --policy applies to the synthetic and production models"
     );
     anyhow::ensure!(
         !args.promote && args.promotion_signing_key.is_none() && args.operator_id.is_none(),
@@ -31622,6 +31631,13 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
     );
     let request = ops::native_replay::NativeCounterfactualRequest {
         denied_capabilities: args.denied_capabilities.clone(),
+        module_restrictions: (!args.denied_module_paths.is_empty()).then(|| {
+            ops::native_replay::NativeCounterfactualModuleRestrictions {
+                schema_version: ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA
+                    .to_string(),
+                denied_source_paths: args.denied_module_paths.clone(),
+            }
+        }),
     };
     request.validate().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
@@ -31678,9 +31694,9 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 .clone(),
         )
         .context("invalid authenticated native replay capsule")?;
-        let outcome = ops::native_replay::counterfactual_supervised(
+        let outcome = ops::native_replay::counterfactual_request_supervised(
             &capture,
-            &request.denied_capabilities,
+            &request,
             std::time::Duration::from_millis(args.timeout_ms),
         )
         .map_err(|error| anyhow::anyhow!("native counterfactual execution refused: {error}"))?;
@@ -31704,7 +31720,72 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 "incident-native-counterfactual/v2",
                 "baseline uncaught-exception prefix verified; original-policy equivalence unavailable",
             ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v3",
+                "incident-native-counterfactual/v3",
+                "baseline engine-stop prefix verified; original-policy equivalence unavailable",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v4",
+                "incident-native-counterfactual/v4",
+                "baseline guest execution, original policy decisions and ordered process inputs verified",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v4",
+                "incident-native-counterfactual/v4",
+                "baseline ordered uncaught-exception prefix verified; original-policy equivalence unavailable",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ORDERED_ENGINE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v4",
+                "incident-native-counterfactual/v4",
+                "baseline ordered engine-stop prefix verified; original-policy equivalence unavailable",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v5",
+                "incident-native-counterfactual/v5",
+                "baseline guest execution, original policy decisions and captured module sources verified",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v5",
+                "incident-native-counterfactual/v5",
+                "baseline uncaught-exception prefix and captured module sources verified; original-policy equivalence unavailable",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_ENGINE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v5",
+                "incident-native-counterfactual/v5",
+                "baseline engine-stop prefix and captured module sources verified; original-policy equivalence unavailable",
+            ),
             _ => anyhow::bail!("native counterfactual returned an unsupported verification scope"),
+        };
+        let policy_change_kind = if request.module_restrictions.is_some() {
+            if outcome.denied_capabilities.is_empty() {
+                "captured_module_restriction"
+            } else {
+                "capability_and_module_restriction"
+            }
+        } else {
+            "capability_attenuation"
         };
         let mut report = serde_json::json!({
             "schema_version": report_schema,
@@ -31719,13 +31800,16 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
             "runtime_origin_verified": runtime_origin.is_some(),
             "runtime_origin": runtime_origin,
             "policy_change": {
-                "kind": "capability_attenuation",
+                "kind": policy_change_kind,
                 "denied_capabilities": &outcome.denied_capabilities,
                 "runtime_settings": "captured_unchanged",
             },
             "execution": &outcome,
             "promotion_available": false,
         });
+        if let Some(restrictions) = &request.module_restrictions {
+            report["policy_change"]["module_restrictions"] = serde_json::to_value(restrictions)?;
+        }
         // Bind the exact independently authenticated source, restrictions and
         // observed branch. This digest is not a signature or rollout approval.
         let canonical = counterfactual_to_json(&report)?;
@@ -31735,17 +31819,51 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
         if args.json {
             println!("{}", counterfactual_to_json(&report)?);
         } else {
+            let (consumed_inputs, captured_inputs) = outcome
+                .ordered_effects
+                .as_ref()
+                .map(|effects| (effects.consumed_effects, effects.captured_effects))
+                .unwrap_or((outcome.consumed_host_effects, outcome.captured_host_effects));
             println!(
-                "native counterfactual: incident={} denied={} terminal={:?} captured_inputs_consumed={}/{}",
+                "native counterfactual: incident={} denied_capabilities={} terminal={:?} captured_inputs_consumed={}/{}",
                 bundle.incident_id,
                 outcome.denied_capabilities.join(","),
                 outcome.terminal_state,
-                outcome.consumed_host_effects,
-                outcome.captured_host_effects,
+                consumed_inputs,
+                captured_inputs,
             );
             println!("  {baseline_description}");
+            if let Some(modules) = &outcome.modules {
+                for source in &modules.denied_sources {
+                    println!(
+                        "  restricted captured source: {} ({})",
+                        serde_json::to_string(&source.source_path)?,
+                        source.source_sha256,
+                    );
+                }
+                if let Some(denial) = &modules.observed_denial {
+                    println!(
+                        "  module denial observed: request={} kind={}",
+                        serde_json::to_string(&denial.request_specifier)?,
+                        denial.resolution_kind,
+                    );
+                } else {
+                    println!("  module restriction installed; no module denial observed");
+                }
+            }
+            if let Some(effects) = &outcome.ordered_effects {
+                println!(
+                    "  ordered inputs: host_io={}/{} process={}/{} unused={} prefix={}",
+                    outcome.consumed_host_effects,
+                    outcome.captured_host_effects,
+                    effects.consumed_process_effects,
+                    effects.captured_process_effects,
+                    effects.unused_original_effects,
+                    effects.consumed_prefix_sha256,
+                );
+            }
             println!(
-                "  capability restriction observed; policy rollout and replay certification unavailable"
+                "  restricted execution observed; policy rollout and replay certification unavailable"
             );
             for entry in &outcome.console_output {
                 println!(
@@ -31774,10 +31892,11 @@ fn handle_incident_counterfactual_command(args: &cli::IncidentCounterfactualArgs
     }
     anyhow::ensure!(
         args.denied_capabilities.is_empty()
+            && args.denied_module_paths.is_empty()
             && args.trusted_run_public_key.is_none()
             && args.trusted_runtime_public_key.is_none()
             && args.timeout_ms == ops::native_replay::DEFAULT_NATIVE_REPLAY_TIMEOUT_MS,
-        "--deny-capability, original-run/runtime trust anchors and --timeout-ms require --model native"
+        "--deny-capability, --deny-module, original-run/runtime trust anchors and --timeout-ms require --model native"
     );
     if args.policy.trim().is_empty() {
         anyhow::bail!("`incident counterfactual` requires --policy");
@@ -35048,11 +35167,8 @@ fn open_fleet_transport_with_deadline(
     let mut transport = fleet_transport_durable::DurableFleetTransport::new_with_deadline(
         state_dir.clone(),
         deadline,
-    )
-    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-    transport
-        .initialize()
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    )?;
+    transport.initialize()?;
     Ok((
         resolved.config.fleet.convergence_timeout_seconds,
         state_dir,
@@ -35088,12 +35204,9 @@ fn open_http_fleet_transport(
         url,
         &token,
         control_plane::fleet_transport_http::FLEET_HTTP_DEFAULT_TIMEOUT,
-    )
-    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    )?;
     transport.set_operation_deadline(deadline)?;
-    transport
-        .initialize()
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    transport.initialize()?;
     Ok(FleetTransportHandle::Http(transport))
 }
 
@@ -37340,6 +37453,7 @@ struct ResolvedFleetAgentArgs {
     node_id: String,
     zone_id: String,
     poll_interval_secs: u64,
+    reconnect_timeout_secs: u64,
     max_cycles: Option<u64>,
     json: bool,
 }
@@ -37380,6 +37494,7 @@ fn resolve_fleet_agent_args(args: &FleetAgentArgs) -> Result<ResolvedFleetAgentA
         node_id,
         zone_id: args.zone.clone(),
         poll_interval_secs,
+        reconnect_timeout_secs: resolved.config.fleet.convergence_timeout_seconds,
         max_cycles,
         json: args.json,
     })
@@ -37907,6 +38022,205 @@ fn run_fleet_serve(_args: &cli::FleetServeArgs) -> Result<()> {
     )
 }
 
+/// One reconnect budget covers the complete unacknowledged poll, including
+/// requests, reconciliation and backoff. Reading actions successfully cannot
+/// renew a repeatedly failing heartbeat's budget. No mutation is retried here:
+/// the agent starts reconciliation again from a fresh coordinator snapshot.
+struct FleetAgentReconnect {
+    timeout: Duration,
+    deadline: Option<Instant>,
+    failures: u32,
+}
+
+impl FleetAgentReconnect {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            deadline: None,
+            failures: 0,
+        }
+    }
+
+    fn operation_deadline(&mut self) -> Result<Instant> {
+        if let Some(deadline) = self.deadline {
+            return Ok(deadline);
+        }
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .context("fleet agent reconnect timeout exceeds the monotonic clock range")?;
+        self.deadline = Some(deadline);
+        Ok(deadline)
+    }
+
+    fn recovered(&mut self, args: &ResolvedFleetAgentArgs, operation: &str) -> Result<()> {
+        if self.failures > 0 {
+            eprintln!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "event_code": "FLEET_AGENT_RECONNECTED",
+                    "node_id": args.node_id,
+                    "zone_id": args.zone_id,
+                    "operation": operation,
+                    "failed_attempts": self.failures,
+                }))?
+            );
+        }
+        self.deadline = None;
+        self.failures = 0;
+        Ok(())
+    }
+
+    fn wait_after_failure(
+        &mut self,
+        error: anyhow::Error,
+        operation: &str,
+        args: &ResolvedFleetAgentArgs,
+        shutdown_requested: &std::sync::atomic::AtomicBool,
+        #[cfg(feature = "asupersync-transport")] asupersync_cx: Option<&asupersync::Cx>,
+    ) -> Result<bool> {
+        if !error
+            .downcast_ref::<FleetTransportError>()
+            .is_some_and(FleetTransportError::permits_reconnect)
+        {
+            return Err(error.context(format!("fleet agent failed {operation}")));
+        }
+        if shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let deadline = self.operation_deadline()?;
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return Err(error.context(format!(
+                "fleet agent reconnect budget of {}s exhausted during {operation}; retained fences and obligations remain in force",
+                args.reconnect_timeout_secs,
+            )));
+        };
+        self.failures = self.failures.saturating_add(1);
+        let backoff = Duration::from_millis(250)
+            .saturating_mul(1 << self.failures.saturating_sub(1).min(3))
+            .min(remaining);
+        eprintln!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "event_code": "FLEET_AGENT_RECONNECT_WAIT",
+                "node_id": args.node_id,
+                "zone_id": args.zone_id,
+                "operation": operation,
+                "failed_attempts": self.failures,
+                "retry_after_ms": backoff.as_millis(),
+                "budget_remaining_ms": remaining.as_millis(),
+                "error": error.to_string(),
+            }))?
+        );
+        if sleep_until_next_fleet_poll(
+            backoff,
+            shutdown_requested,
+            #[cfg(feature = "asupersync-transport")]
+            asupersync_cx,
+        ) {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Err(error.context(format!(
+                "fleet agent reconnect budget of {}s exhausted during {operation}; retained fences and obligations remain in force",
+                args.reconnect_timeout_secs,
+            )));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod fleet_agent_reconnect_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn args() -> ResolvedFleetAgentArgs {
+        ResolvedFleetAgentArgs {
+            node_id: "reconnect-node".to_owned(),
+            zone_id: "east".to_owned(),
+            poll_interval_secs: 1,
+            reconnect_timeout_secs: 1,
+            max_cycles: Some(1),
+            json: true,
+        }
+    }
+
+    #[test]
+    fn fleet_reconnect_preserves_the_original_deadline_until_acknowledged() {
+        let mut reconnect = FleetAgentReconnect::new(Duration::from_secs(1));
+        let deadline = reconnect.operation_deadline().unwrap();
+        reconnect.failures = 3;
+        assert_eq!(reconnect.operation_deadline().unwrap(), deadline);
+        reconnect.recovered(&args(), "poll reconciliation").unwrap();
+        assert!(reconnect.deadline.is_none());
+        assert_eq!(reconnect.failures, 0);
+    }
+
+    #[test]
+    fn fleet_reconnect_refuses_authentication_invalid_evidence_and_conflicting_history() {
+        for error in [
+            FleetTransportError::not_initialized("wrong bearer token"),
+            FleetTransportError::serialization("malformed signed checkpoint"),
+            FleetTransportError::action_conflict("inconsistent action history"),
+            FleetTransportError::stale_state("invalid heartbeat acknowledgement"),
+            FleetTransportError::io("TLS identity validation failed"),
+        ] {
+            let mut reconnect = FleetAgentReconnect::new(Duration::from_secs(1));
+            let refused = reconnect
+                .wait_after_failure(
+                    error.clone().into(),
+                    "initialization",
+                    &args(),
+                    &AtomicBool::new(false),
+                    #[cfg(feature = "asupersync-transport")]
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(refused.downcast_ref::<FleetTransportError>(), Some(&error));
+            assert_eq!(reconnect.failures, 0);
+            assert!(reconnect.deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn fleet_reconnect_deadline_and_shutdown_end_retries_without_releasing_state() {
+        let mut reconnect = FleetAgentReconnect::new(Duration::from_secs(1));
+        let deadline = Instant::now();
+        reconnect.deadline = Some(deadline);
+        let error = reconnect
+            .wait_after_failure(
+                FleetTransportError::unavailable("coordinator disconnected").into(),
+                "publishing node heartbeat",
+                &args(),
+                &AtomicBool::new(false),
+                #[cfg(feature = "asupersync-transport")]
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("reconnect budget"), "{error}");
+        assert_eq!(reconnect.deadline, Some(deadline));
+        assert_eq!(reconnect.failures, 0);
+        reconnect.deadline = None;
+        assert!(
+            !reconnect
+                .wait_after_failure(
+                    FleetTransportError::unavailable("coordinator disconnected").into(),
+                    "listing fleet actions",
+                    &args(),
+                    &AtomicBool::new(true),
+                    #[cfg(feature = "asupersync-transport")]
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(reconnect.deadline.is_none());
+        assert_eq!(reconnect.failures, 0);
+    }
+}
+
 /// Run the fleet agent polling loop.
 fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
     use control_plane::fleet_transport::{
@@ -37921,7 +38235,32 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
     let _native_agent_guard =
         ops::native_session_inventory::acquire_local_native_session_agent(Path::new("."))
             .context("another fleet agent owns this project's native reconciliation")?;
-    let (_, _state_dir, mut transport) = open_fleet_transport(Path::new("."))?;
+    let mut reconnect =
+        FleetAgentReconnect::new(Duration::from_secs(resolved.reconnect_timeout_secs));
+    let (_, _state_dir, mut transport) = loop {
+        if shutdown_requested.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let deadline = reconnect.operation_deadline()?;
+        match open_fleet_transport_with_deadline(Path::new("."), Some(deadline)) {
+            Ok(opened) => {
+                reconnect.recovered(&resolved, "initialization")?;
+                break opened;
+            }
+            Err(error) => {
+                if !reconnect.wait_after_failure(
+                    error,
+                    "initialization",
+                    &resolved,
+                    shutdown_requested.as_ref(),
+                    #[cfg(feature = "asupersync-transport")]
+                    None,
+                )? {
+                    return Ok(());
+                }
+            }
+        }
+    };
     let transport_kind = transport.kind();
 
     // A configured coordinator makes this a live multi-node agent: actions are
@@ -38071,7 +38410,7 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
             break;
         }
 
-        cycle = cycle.saturating_add(1);
+        transport.set_operation_deadline(Some(reconnect.operation_deadline()?))?;
         let poll_timestamp = Utc::now();
         let now_secs = u64::try_from(poll_timestamp.timestamp()).unwrap_or_default();
         let mut node_health = NodeHealth::Healthy;
@@ -38079,9 +38418,22 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
         // Apply the coordinator's committed sequence. Issuer timestamps and
         // action IDs cannot retire a newly delivered quarantine under an older
         // release or prevent a backdated release from clearing its own incident.
-        let actions = transport
-            .list_actions()
-            .map_err(|err| anyhow::anyhow!("failed listing fleet actions: {err}"))?;
+        let actions = match transport.list_actions() {
+            Ok(actions) => actions,
+            Err(error) => {
+                if !reconnect.wait_after_failure(
+                    error.into(),
+                    "listing fleet actions",
+                    &resolved,
+                    shutdown_requested.as_ref(),
+                    #[cfg(feature = "asupersync-transport")]
+                    asupersync_control_lane.as_ref().map(|(_, cx, _)| cx),
+                )? {
+                    break;
+                }
+                continue;
+            }
+        };
         let latest_actions = actions.clone();
 
         let expected_checkpoint = fleet_application_checkpoint(&actions, &resolved.zone_id)
@@ -38511,9 +38863,24 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
                 anyhow::anyhow!("failed upserting status on asupersync control lane: {err}")
             })?;
         }
-        transport
-            .upsert_node_status(&node_status)
-            .map_err(|err| anyhow::anyhow!("failed upserting node status: {err}"))?;
+        if let Err(error) = transport.upsert_node_status(&node_status) {
+            // The coordinator may already have accepted this heartbeat. Never
+            // replay it with a new timestamp or call it acknowledged: fetch
+            // current actions and recheck the retained local drain instead.
+            if !reconnect.wait_after_failure(
+                error.into(),
+                "publishing node heartbeat",
+                &resolved,
+                shutdown_requested.as_ref(),
+                #[cfg(feature = "asupersync-transport")]
+                asupersync_control_lane.as_ref().map(|(_, cx, _)| cx),
+            )? {
+                break;
+            }
+            continue;
+        }
+        reconnect.recovered(&resolved, "poll reconciliation")?;
+        cycle = cycle.saturating_add(1);
 
         // Emit poll result
         let result = FleetAgentPollResult {
@@ -55841,6 +56208,7 @@ mod run_trust_gate_tests {
             runtime_version: None,
             parser_budget: None,
             process_shape_read_allowed: None,
+            filesystem_write_policy: None,
             execution_limits: None,
             native_replay_payload_sha256: None,
             native_module_graph: None,
@@ -55953,6 +56321,59 @@ mod run_trust_gate_tests {
         }
         assert_eq!(hashes.len(), 3, "unknown, denied, and allowed are distinct");
         assert_eq!(ids.len(), 3, "grant changes cannot reuse a run identity");
+    }
+
+    #[test]
+    fn filesystem_write_scope_is_bound_to_run_receipt_hash_and_identity() {
+        use ops::engine_dispatcher::FilesystemWritePolicyReport;
+        let mut core = sample_failed_run_receipt_core();
+        assert!(
+            serde_json::to_value(&core)
+                .unwrap()
+                .get("filesystem_write_policy")
+                .is_none()
+        );
+        let mut hashes = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for policy in [
+            None,
+            Some(FilesystemWritePolicyReport {
+                granted: false,
+                roots: BTreeSet::new(),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::new(),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::from(["out".to_owned()]),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::from(["cache".to_owned()]),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: false,
+                roots: BTreeSet::from(["out".to_owned()]),
+            }),
+        ] {
+            core.filesystem_write_policy = policy;
+            hashes.insert(compute_run_execution_receipt_hash(&core).unwrap());
+            ids.insert(deterministic_run_execution_receipt_id(
+                &compute_run_execution_receipt_seed_hash(&core).unwrap(),
+            ));
+        }
+        assert_eq!(
+            hashes.len(),
+            6,
+            "scope removal, replacement and grant changes must alter the signed content"
+        );
+        assert_eq!(
+            ids.len(),
+            6,
+            "different effective filesystem authority must not reuse a run identity"
+        );
     }
 
     #[test]

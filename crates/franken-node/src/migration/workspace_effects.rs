@@ -6,15 +6,16 @@
 //! of scope. The caller must finish process cleanup before observing a tree.
 
 use super::{
-    MAX_ENTRIES, MAX_PATH_BYTES, MAX_PROJECT_BYTES, budget, open_regular, same_file_version,
+    MAX_ENTRIES, MAX_PATH_BYTES, MAX_PROJECT_BYTES, budget, capture_directory, capture_root,
+    same_capture_stat,
 };
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, openat, readlinkat, statat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -64,6 +65,12 @@ pub struct DeltaSummary {
 
 pub type State = BTreeMap<String, NodeState>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservationPhase {
+    BeforeOpen,
+    Opened,
+}
+
 fn excluded(relative: &Path) -> bool {
     relative.components().any(|part| part.as_os_str() == ".git")
         || relative.components().next() == Some(Component::Normal(".franken-node".as_ref()))
@@ -72,136 +79,215 @@ fn excluded(relative: &Path) -> bool {
 /// Stream file hashes under a shared byte/deadline budget. Refuse unsupported
 /// outputs instead of silently omitting them from a passing comparison.
 pub fn observe(root: &Path, deadline: Instant) -> Result<State> {
+    observe_with_entry_observer(root, deadline, |_, _| {})
+}
+
+// Exercise replacement races at the actual descriptor boundary in tests.
+// Production always supplies a no-op and uses the same observation protocol.
+fn observe_with_entry_observer(
+    root: &Path,
+    deadline: Instant,
+    mut observe_entry: impl FnMut(&Path, ObservationPhase),
+) -> Result<State> {
     // A trailing separator (including one introduced by join("")) makes
     // lstat follow a final symlink as a directory. Normalize separators/dot
     // components lexically, without canonicalizing through a replaced root.
-    let root: PathBuf = root.components().collect();
+    let root: PathBuf = if root.is_absolute() {
+        root.components().collect()
+    } else {
+        std::env::current_dir()?.join(root).components().collect()
+    };
+    budget(deadline)?;
+    let anchor = capture_root(&root).context("workspace root must be an ordinary directory")?;
+    let root_stat = fstat(&anchor)?;
     let mut state = State::new();
-    let mut pending = vec![PathBuf::new()];
+    let mut pending = vec![(PathBuf::new(), root_stat)];
+    let mut directories = BTreeMap::new();
     let mut total_bytes = 0_usize;
-    while let Some(relative) = pending.pop() {
+    while let Some((relative_directory, expected)) = pending.pop() {
         budget(deadline)?;
-        if excluded(&relative) {
-            continue;
-        }
         ensure!(
             state.len() < MAX_ENTRIES,
             "workspace observation entry limit exceeded"
         );
-        let text = if relative.as_os_str().is_empty() {
+        observe_entry(&relative_directory, ObservationPhase::BeforeOpen);
+        // Open each directory component beneath the retained root descriptor.
+        // NOFOLLOW on a file alone cannot stop a replaced ancestor from
+        // redirecting that file read outside the observed workspace.
+        let directory = capture_directory(&anchor, &relative_directory)
+            .context("open workspace output directory without following links")?;
+        let before_directory = fstat(&directory)?;
+        ensure!(
+            same_capture_stat(&expected, &before_directory),
+            "workspace output directory changed after discovery"
+        );
+        observe_entry(&relative_directory, ObservationPhase::Opened);
+        for child in Dir::read_from(&directory)? {
+            budget(deadline)?;
+            let child = child?;
+            let name = child.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let leaf = name
+                .to_str()
+                .context("non-UTF-8 workspace output path refused")?;
+            let relative = relative_directory.join(leaf);
+            if excluded(&relative) {
+                continue;
+            }
+            ensure!(
+                state.len() + pending.len() + 1 < MAX_ENTRIES,
+                "workspace observation entry limit exceeded"
+            );
+            let text = relative
+                .to_str()
+                .context("non-UTF-8 workspace output path refused")?;
+            ensure!(
+                text.len() <= MAX_PATH_BYTES,
+                "workspace output path too long"
+            );
+            let metadata = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let file_type = FileType::from_raw_mode(metadata.st_mode);
+            if file_type == FileType::Directory {
+                pending.push((relative, metadata));
+                continue;
+            }
+            observe_entry(&relative, ObservationPhase::BeforeOpen);
+            let (kind, length, sha256) = if file_type == FileType::Symlink {
+                let target = readlinkat(&directory, name, Vec::new())?;
+                let bytes = target.to_bytes();
+                ensure!(
+                    bytes.len() <= MAX_PATH_BYTES,
+                    "workspace link target too long"
+                );
+                observe_entry(&relative, ObservationPhase::Opened);
+                (
+                    NodeKind::Symlink,
+                    bytes.len() as u64,
+                    Some(hex::encode(Sha256::digest(bytes))),
+                )
+            } else if file_type == FileType::RegularFile {
+                ensure!(
+                    metadata.st_nlink == 1,
+                    "hard-linked workspace outputs are not supported"
+                );
+                let mut file = File::from(openat(
+                    &directory,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?);
+                let before = fstat(&file)?;
+                ensure!(
+                    same_capture_stat(&metadata, &before),
+                    "workspace output changed before observation"
+                );
+                observe_entry(&relative, ObservationPhase::Opened);
+                let remaining = MAX_PROJECT_BYTES - total_bytes;
+                ensure!(
+                    u64::try_from(before.st_size).is_ok_and(|bytes| bytes <= remaining as u64),
+                    "workspace output byte limit exceeded"
+                );
+                let mut size = 0_usize;
+                let mut hash = Sha256::new();
+                let mut chunk = [0_u8; 65536];
+                loop {
+                    budget(deadline)?;
+                    let request = chunk
+                        .len()
+                        .min(remaining.saturating_sub(size).saturating_add(1));
+                    let count = file.read(&mut chunk[..request])?;
+                    if count == 0 {
+                        break;
+                    }
+                    ensure!(
+                        size + count <= remaining,
+                        "workspace output byte limit exceeded"
+                    );
+                    size += count;
+                    hash.update(&chunk[..count]);
+                }
+                ensure!(
+                    same_capture_stat(&before, &fstat(&file)?),
+                    "workspace output changed during observation"
+                );
+                total_bytes += size;
+                (
+                    NodeKind::File,
+                    size as u64,
+                    Some(hex::encode(hash.finalize())),
+                )
+            } else {
+                bail!("nonregular workspace output refused: {text}");
+            };
+            ensure!(
+                same_capture_stat(
+                    &metadata,
+                    &statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?
+                ),
+                "workspace output changed during observation"
+            );
+            ensure!(
+                state
+                    .insert(
+                        text.to_owned(),
+                        NodeState {
+                            kind,
+                            mode: metadata.st_mode & 0o7777,
+                            length,
+                            sha256,
+                        },
+                    )
+                    .is_none(),
+                "workspace output changed during enumeration"
+            );
+        }
+        ensure!(
+            same_capture_stat(&before_directory, &fstat(&directory)?),
+            "workspace output directory changed during observation"
+        );
+        let text = if relative_directory.as_os_str().is_empty() {
             "."
         } else {
-            relative
+            relative_directory
                 .to_str()
                 .context("non-UTF-8 workspace output path refused")?
         };
         ensure!(
-            text.len() <= MAX_PATH_BYTES,
-            "workspace output path too long"
+            state
+                .insert(
+                    text.to_owned(),
+                    NodeState {
+                        kind: NodeKind::Directory,
+                        mode: before_directory.st_mode & 0o7777,
+                        length: 0,
+                        sha256: None,
+                    },
+                )
+                .is_none(),
+            "workspace output changed during enumeration"
         );
-        let path = if relative.as_os_str().is_empty() {
-            root.clone()
-        } else {
-            root.join(&relative)
-        };
-        let metadata = fs::symlink_metadata(&path)?;
-        let (kind, length, sha256) = if metadata.is_symlink() {
-            ensure!(
-                !relative.as_os_str().is_empty(),
-                "workspace root was replaced by a symlink"
-            );
-            let target = fs::read_link(&path)?;
-            let bytes = target.as_os_str().as_encoded_bytes();
-            ensure!(
-                bytes.len() <= MAX_PATH_BYTES,
-                "workspace link target too long"
-            );
-            (
-                NodeKind::Symlink,
-                bytes.len() as u64,
-                Some(hex::encode(Sha256::digest(bytes))),
-            )
-        } else if metadata.is_dir() {
-            for child in fs::read_dir(&path)? {
-                budget(deadline)?;
-                let child = child?;
-                let child_relative = relative.join(child.file_name());
-                if excluded(&child_relative) {
-                    continue;
-                }
-                ensure!(
-                    state.len() + pending.len() + 1 < MAX_ENTRIES,
-                    "workspace observation entry limit exceeded"
-                );
-                pending.push(child_relative);
-            }
-            (NodeKind::Directory, 0, None)
-        } else if metadata.is_file() {
-            ensure!(
-                !relative.as_os_str().is_empty(),
-                "workspace root is no longer a directory"
-            );
-            ensure!(
-                metadata.nlink() == 1,
-                "hard-linked workspace outputs are not supported"
-            );
-            let mut file = open_regular(&path)?;
-            let before = file.metadata()?;
-            ensure!(
-                same_file_version(&metadata, &before),
-                "workspace output changed before observation"
-            );
-            let remaining = MAX_PROJECT_BYTES - total_bytes;
-            ensure!(
-                before.len() <= remaining as u64,
-                "workspace output byte limit exceeded"
-            );
-            let mut size = 0_usize;
-            let mut hash = Sha256::new();
-            let mut chunk = [0_u8; 65536];
-            loop {
-                budget(deadline)?;
-                let request = chunk
-                    .len()
-                    .min(remaining.saturating_sub(size).saturating_add(1));
-                let count = file.read(&mut chunk[..request])?;
-                if count == 0 {
-                    break;
-                }
-                ensure!(
-                    size + count <= remaining,
-                    "workspace output byte limit exceeded"
-                );
-                size += count;
-                hash.update(&chunk[..count]);
-            }
-            ensure!(
-                same_file_version(&before, &file.metadata()?),
-                "workspace output changed during observation"
-            );
-            total_bytes += size;
-            (
-                NodeKind::File,
-                size as u64,
-                Some(hex::encode(hash.finalize())),
-            )
-        } else {
-            bail!("nonregular workspace output refused: {text}");
-        };
+        directories.insert(relative_directory, before_directory);
+    }
+    // A held descriptor cannot follow a replacement, but moved directories
+    // also cannot authorize evidence about the live workspace. Revalidate the
+    // topology through no-follow descriptor walks before returning a state.
+    for (relative, expected) in directories {
+        budget(deadline)?;
+        let directory = capture_directory(&anchor, &relative)
+            .context("workspace output directory changed before observation completed")?;
         ensure!(
-            same_file_version(&metadata, &fs::symlink_metadata(&path)?),
-            "workspace output changed during observation"
-        );
-        state.insert(
-            text.to_owned(),
-            NodeState {
-                kind,
-                mode: metadata.mode() & 0o7777,
-                length,
-                sha256,
-            },
+            same_capture_stat(&expected, &fstat(&directory)?),
+            "workspace output directory changed before observation completed"
         );
     }
+    budget(deadline)?;
+    let current_root = capture_root(&root).context("workspace root changed during observation")?;
+    ensure!(
+        same_capture_stat(&root_stat, &fstat(&current_root)?),
+        "workspace root changed during observation"
+    );
     Ok(state)
 }
 
@@ -247,6 +333,7 @@ pub fn summarize(changes: &[Change]) -> Result<DeltaSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::Duration;
 
@@ -372,6 +459,112 @@ mod tests {
         assert_eq!(
             expected,
             observe(&root.path().join("."), deadline()).unwrap()
+        );
+    }
+
+    #[test]
+    fn parent_replaced_by_external_symlink_during_output_observation_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("pkg/result"), "guest output").unwrap();
+        fs::write(outside.join("result"), "outside private bytes").unwrap();
+        let mut swapped = false;
+        let result = observe_with_entry_observer(&root, deadline(), |relative, phase| {
+            if relative == Path::new("pkg/result") && phase == ObservationPhase::BeforeOpen {
+                fs::rename(root.join("pkg"), temp.path().join("original-pkg")).unwrap();
+                symlink(&outside, root.join("pkg")).unwrap();
+                swapped = true;
+            }
+        });
+        assert!(
+            swapped,
+            "the race must execute before the child is observed"
+        );
+        assert!(
+            result.is_err(),
+            "replaced ancestry must not produce evidence"
+        );
+    }
+
+    #[test]
+    fn queued_directory_replaced_by_an_ordinary_directory_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/result"), "guest output").unwrap();
+        let mut swapped = false;
+        let result = observe_with_entry_observer(&root, deadline(), |relative, phase| {
+            if relative == Path::new("pkg") && phase == ObservationPhase::BeforeOpen {
+                fs::rename(root.join("pkg"), temp.path().join("original-pkg")).unwrap();
+                fs::create_dir(root.join("pkg")).unwrap();
+                fs::write(root.join("pkg/result"), "substituted output").unwrap();
+                swapped = true;
+            }
+        });
+        assert!(swapped, "the queued directory must be replaced");
+        assert!(
+            result.is_err(),
+            "mixed directory versions must not be observed"
+        );
+    }
+
+    #[test]
+    fn root_replaced_during_child_observation_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("result"), "guest output").unwrap();
+        fs::write(outside.join("result"), "outside private bytes").unwrap();
+        let mut swapped = false;
+        let result = observe_with_entry_observer(&root, deadline(), |relative, phase| {
+            if relative == Path::new("result") && phase == ObservationPhase::BeforeOpen {
+                fs::rename(&root, temp.path().join("original-workspace")).unwrap();
+                symlink(&outside, &root).unwrap();
+                swapped = true;
+            }
+        });
+        assert!(
+            swapped,
+            "the root must be replaced before the child is read"
+        );
+        assert!(result.is_err(), "a replaced root must not produce evidence");
+    }
+
+    #[test]
+    fn opened_directory_does_not_enumerate_a_symlink_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("pkg/result"), "guest output").unwrap();
+        fs::write(outside.join("private-file"), "outside private bytes").unwrap();
+        let mut swapped = false;
+        let mut visited = Vec::new();
+        let result = observe_with_entry_observer(&root, deadline(), |relative, phase| {
+            visited.push(relative.to_path_buf());
+            if relative == Path::new("pkg") && phase == ObservationPhase::Opened {
+                fs::rename(root.join("pkg"), temp.path().join("original-pkg")).unwrap();
+                symlink(&outside, root.join("pkg")).unwrap();
+                swapped = true;
+            }
+        });
+        assert!(swapped);
+        assert!(result.is_err());
+        assert!(visited.contains(&PathBuf::from("pkg/result")));
+        assert!(!visited.contains(&PathBuf::from("pkg/private-file")));
+        assert_eq!(
+            fs::read(temp.path().join("original-pkg/result")).unwrap(),
+            b"guest output"
+        );
+        assert_eq!(
+            fs::read(outside.join("private-file")).unwrap(),
+            b"outside private bytes"
         );
     }
 

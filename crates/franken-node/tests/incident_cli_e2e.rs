@@ -2966,6 +2966,10 @@ mod signed_process_capture {
         // binds the complete effective policy, so choose its source mode before
         // signing rather than relying on a later execution-time default.
         config.runtime.frozen_modules = Some(true);
+        config
+            .runtime
+            .filesystem_write_roots
+            .insert("process-output".to_string());
         let executable = Path::new("/usr/bin/touch")
             .canonicalize()
             .expect("canonical marker-writing executable");
@@ -3019,7 +3023,7 @@ mod signed_process_capture {
     }
 
     #[test]
-    fn signed_process_capture_crosses_the_worker_and_replays_without_live_authority() {
+    fn signed_process_capture_replays_and_runs_counterfactuals_without_live_authority() {
         if !Path::new(BWRAP).is_file() {
             eprintln!("SKIP signed process capture: canonical /usr/bin/bwrap is unavailable");
             return;
@@ -3077,6 +3081,7 @@ mod signed_process_capture {
         }
 
         for throws in [false, true] {
+            let state_home = tempfile::tempdir().expect("independent captured runtime authority");
             let workspace = tempfile::tempdir().expect("process capture project");
             let root = workspace.path().canonicalize().unwrap();
             let initialized = run_cli_in_workspace(
@@ -3084,10 +3089,12 @@ mod signed_process_capture {
                 &["init", "--profile", "balanced", "--out-dir", ".", "--json"],
             );
             assert!(initialized.status.success(), "{initialized:?}");
+            fs::write(root.join("process-before.txt"), "before-process").unwrap();
+            fs::create_dir(root.join("process-output")).unwrap();
             fs::write(
                 root.join("app.js"),
                 format!(
-                    "const cp = require('child_process'); cp.execFileSync('mark', ['process-marker']); console.log('captured-process'); {}",
+                    "const fs = require('fs'); const cp = require('child_process'); console.log(fs.readFileSync('process-before.txt', 'utf8')); cp.execFileSync('mark', ['process-marker']); fs.writeFileSync('process-output/after.txt', 'after-process'); console.log('captured-process'); {}",
                     if throws { "throw 'captured-failure';" } else { "" },
                 ),
             )
@@ -3119,7 +3126,7 @@ mod signed_process_capture {
             let legacy = isolated_run(&root, authority.path(), state_home.path(), "legacy-risky");
             assert!(
                 !legacy.status.success(),
-                "uncaptured environment authority was admitted"
+                "a changed effective runtime policy was admitted under the balanced token"
             );
             let legacy_error = format!(
                 "{} {}",
@@ -3127,7 +3134,7 @@ mod signed_process_capture {
                 String::from_utf8_lossy(&legacy.stderr)
             );
             assert!(
-                legacy_error.contains("environment values are not replay inputs"),
+                legacy_error.contains("ERR_IBD_SUBJECT_MISMATCH"),
                 "{legacy_error}"
             );
             assert!(!root.join("process-marker").exists());
@@ -3151,11 +3158,15 @@ mod signed_process_capture {
             );
             assert_eq!(
                 run["dispatch"]["captured_output"]["stdout"],
-                "captured-process\n"
+                "before-process\ncaptured-process\n"
             );
             assert!(
                 root.join("process-marker").is_file(),
                 "the admitted OS process must actually execute"
+            );
+            assert_eq!(
+                fs::read(root.join("process-output/after.txt")).unwrap(),
+                b"after-process"
             );
             let payload: serde_json::Value =
                 serde_json::from_str(capture["payload_json"].as_str().unwrap()).unwrap();
@@ -3170,6 +3181,16 @@ mod signed_process_capture {
                     .unwrap()
                     .iter()
                     .any(|entry| entry["effect_family"] == "process_spawn")
+            );
+            assert_eq!(
+                payload["process"]["journal"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["effect_family"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["host_io", "process_spawn", "host_io"],
+                "the real run must retain interleaved filesystem/process order"
             );
             let terminal = if throws {
                 "uncaught_exception"
@@ -3188,7 +3209,12 @@ mod signed_process_capture {
             });
             assert_eq!(bundle["initial_state_snapshot"]["native_replay"], *capture);
 
-            for name in ["app.js", "process-marker"] {
+            for name in [
+                "app.js",
+                "process-marker",
+                "process-before.txt",
+                "process-output",
+            ] {
                 fs::rename(root.join(name), root.join(format!("saved-{name}"))).unwrap();
             }
             let mut replay_config = config;
@@ -3224,6 +3250,145 @@ mod signed_process_capture {
                 "replay recreated original source"
             );
             assert!(root.join("saved-process-marker").is_file());
+
+            // Obtain the runtime anchor from the original operator authority,
+            // then move that authority away. The bundle cannot nominate its own
+            // trusted key, and counterfactual execution cannot recover live
+            // process authorization or filesystem inputs from this workspace.
+            let seed: [u8; 32] = fs::read(
+                state_home
+                    .path()
+                    .join("franken-node/runtime-evidence/keys/product-root.key"),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+            fs::write(
+                root.join("counterfactual-runtime.pub"),
+                hex::encode(SigningKey::from_bytes(&seed).verifying_key().as_bytes()),
+            )
+            .unwrap();
+            fs::rename(
+                state_home.path().join("franken-node"),
+                state_home.path().join("saved-franken-node"),
+            )
+            .unwrap();
+            let counterfactual = |denied: &str| {
+                Command::new(resolve_binary_path())
+                    .current_dir(&root)
+                    .env("XDG_STATE_HOME", state_home.path())
+                    .args([
+                        "incident",
+                        "counterfactual",
+                        "--bundle",
+                        &bundle_name,
+                        "--model",
+                        "native",
+                        "--deny-capability",
+                        denied,
+                        "--trusted-public-key",
+                        ".franken-node/keys/receipt-signing.pub",
+                        "--trusted-run-public-key",
+                        ".franken-node/keys/receipt-signing.pub",
+                        "--trusted-runtime-public-key",
+                        "counterfactual-runtime.pub",
+                        "--timeout-ms",
+                        "90000",
+                        "--json",
+                    ])
+                    .output()
+                    .expect("counterfactual outside the original process-authority namespace")
+            };
+            if throws {
+                assert!(payload["expected"]["failure_context"].is_null());
+                let refused = counterfactual("process_spawn");
+                assert!(
+                    !refused.status.success(),
+                    "an uncertified original process failure cannot seed a branch: {refused:?}"
+                );
+            } else {
+                for (denied, host_inputs, process_inputs, terminal) in [
+                    ("network_egress", 2, 1, "completed"),
+                    ("process_spawn", 1, 0, "engine_failure"),
+                    ("fs_read", 0, 0, "engine_failure"),
+                    ("fs_write", 1, 1, "engine_failure"),
+                ] {
+                    let output = counterfactual(denied);
+                    assert!(output.status.success(), "{denied}: {output:?}");
+                    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert_eq!(
+                        report["schema_version"],
+                        "franken-node/incident-native-counterfactual/v4"
+                    );
+                    assert_eq!(report["run_origin_verified"], true);
+                    assert_eq!(report["runtime_origin_verified"], true);
+                    assert_eq!(report["promotion_available"], false);
+                    let execution = &report["execution"];
+                    assert_eq!(execution["baseline"]["matched"], true);
+                    assert_eq!(execution["baseline"]["decisions_match"], true);
+                    assert_eq!(execution["baseline"]["host_effects_match"], true);
+                    assert_eq!(execution["terminal_state"], terminal);
+                    assert_eq!(execution["captured_host_effects"], 2);
+                    assert_eq!(execution["consumed_host_effects"], host_inputs);
+                    assert_eq!(execution["unused_original_host_effects"], 2 - host_inputs);
+                    assert_eq!(execution["replay_certified"], false);
+                    assert_eq!(execution["policy_equivalence_certified"], false);
+                    assert_eq!(
+                        execution["denied_capabilities"],
+                        serde_json::json!([denied])
+                    );
+                    let ordered = &execution["ordered_effects"];
+                    assert_eq!(ordered["captured_effects"], 3);
+                    assert_eq!(ordered["consumed_effects"], host_inputs + process_inputs);
+                    assert_eq!(
+                        ordered["unused_original_effects"],
+                        3 - host_inputs - process_inputs
+                    );
+                    assert_eq!(ordered["captured_process_effects"], 1);
+                    assert_eq!(ordered["consumed_process_effects"], process_inputs);
+                    assert_eq!(
+                        ordered["unused_original_process_effects"],
+                        1 - process_inputs
+                    );
+                    let mut unsigned = report.clone();
+                    let digest = unsigned
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("counterfactual_digest")
+                        .unwrap();
+                    let canonical =
+                        frankenengine_node::tools::counterfactual_replay::to_canonical_json(
+                            &unsigned,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        digest,
+                        format!(
+                            "sha256:{}",
+                            hex::encode(Sha256::digest(
+                                format!("incident-native-counterfactual/v4\n{canonical}")
+                                    .as_bytes()
+                            ))
+                        )
+                    );
+                }
+            }
+            for name in ["app.js", "process-marker", "process-before.txt"] {
+                assert!(
+                    !root.join(name).exists(),
+                    "counterfactual reopened or recreated {name}"
+                );
+                assert!(root.join(format!("saved-{name}")).is_file());
+            }
+            assert!(!root.join("process-output").exists());
+            assert_eq!(
+                fs::read(root.join("saved-process-output/after.txt")).unwrap(),
+                b"after-process"
+            );
+            assert!(
+                !state_home.path().join("franken-node").exists(),
+                "counterfactual recovered live supervisor authority"
+            );
         }
     }
 }

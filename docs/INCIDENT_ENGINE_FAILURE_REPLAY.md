@@ -93,8 +93,9 @@ public key.
 ## Executing a native counterfactual
 
 The native counterfactual mode executes the captured program with explicitly
-removed capabilities. It can reveal the actual console output and terminal
-state of that restricted execution, including changed guest control flow:
+removed capabilities or access to selected captured source files. It can reveal
+the actual console output and terminal state of that restricted execution,
+including changed guest control flow:
 
 ```bash
 franken-node incident counterfactual \
@@ -118,15 +119,20 @@ console, host effects, IR3, instruction count and nondeterminism context. Its
 baseline remains `guest_failure_prefix`: failed runs do not retain the sealed
 policy decisions needed to establish original-policy equivalence. A divergent
 baseline or one without the required sealed failure context refuses the entire
-counterfactual. Engine-failure originals, interrupted sessions and incomplete
-captures remain unsupported.
+counterfactual. A finalized engine stop is also eligible when replay reproduces
+its typed stopping reason, exact diagnostic, IR3, instruction count,
+nondeterminism context, console and finalized host-effect prefix. This includes
+capability denials and instruction/console-budget stops. Its baseline remains
+`engine_failure_prefix`, with no completed-run or original-policy witnesses.
+Historical engine-stop captures without sealed failure context, interrupted
+sessions and incomplete captures remain unsupported.
 
 The second execution preserves the captured source, arguments, ambient
 authority, runtime settings and nondeterminism inputs while subtracting the
-requested capability tags. It never adds authority or changes an entire
-runtime profile. Use repeated `--deny-capability` flags or a comma-separated
-list; `--policy` remains the input for the synthetic and production decision
-models.
+requested capability tags or installing the source-file restrictions described
+below. It never adds authority or changes an entire runtime profile. Use repeated
+`--deny-capability` flags or a comma-separated list; `--policy` remains the input
+for the synthetic and production decision models.
 
 The restricted execution's provider only serves the next exact request from
 the authenticated original host-input transcript. An unused suffix is
@@ -135,19 +141,24 @@ the attempt, even if the guest catches the error. No live filesystem,
 network, environment, entropy or process operation supplies missing data.
 Changed branches that require unrecorded results are therefore refused.
 
-Both executions share one supervised Linux worker and one total deadline,
+Baseline verification and restricted executions share one supervised Linux worker
+and one total deadline,
 including startup and protocol draining. The worker must terminate and its
 response must match the exact request before the parent accepts observations.
-Process-authorized captures and removing `module_load` are currently refused;
-the latter would remove the authority needed to enter the frozen program.
+Process-authorized captures use the ordered-input path described below.
+Removing `module_load` remains refused because it would remove the authority
+needed to enter the frozen program.
 The engine's intrinsic `vm_dispatch`, `heap_allocate`, and `console`
 capabilities cannot be removed through package declarations and are also
 refused as restrictions. Captured ambient process-shape authority is preserved.
 
-Completed originals produce `franken-node/incident-native-counterfactual/v1`.
+Without process authority or source-file restrictions, completed originals produce
+`franken-node/incident-native-counterfactual/v1`.
 Certified uncaught-exception originals produce
 `franken-node/incident-native-counterfactual/v2`, with execution scope
-`certified_failure_prefix_capability_attenuation`. Each version binds the
+`certified_failure_prefix_capability_attenuation`. Certified engine-stop
+originals produce `franken-node/incident-native-counterfactual/v3`, with scope
+`certified_engine_failure_prefix_capability_attenuation`. Each version binds the
 original incident, verified origins, restriction and observed outcome into its
 own versioned digest domain.
 It includes the verified baseline, remaining declared capabilities, actual terminal
@@ -164,6 +175,134 @@ classes only. For example, removing an unused grant can preserve the original
 uncaught exception, while removing `fs_write` can stop the branch before its
 recorded write. Neither result by itself establishes that an alternative policy
 preserves intended application behavior.
+
+For an engine-stop original, denying `fs_read` can stop the restricted branch
+before a recorded read that preceded the original denial or budget exhaustion.
+The unused original inputs remain visible in the report. Both executions may
+have terminal class `engine_failure` while stopping for different reasons;
+inspect the branch diagnostic and consumed inputs as well as
+`terminal_state_matches_original`.
+
+### Process-authorized captures
+
+A completed, frozen capture with recorded process preparation and an exact
+global host-effect journal can also seed a native counterfactual. For example,
+`--deny-capability process_spawn` tests where the captured program stops when
+process creation is removed. Denying an unrelated grant can continue consuming
+the recorded process result and later filesystem inputs. The counterfactual
+never launches the original executable, consults a live process policy, or
+acquires new process authority. Process request preparation and results come
+only from the authenticated capture; dispatch and cleanup remain inert under
+an expired process authority.
+
+The global journal preserves the order of filesystem/network inputs and process
+outcomes. A branch may consume an exact prefix; it cannot skip a process result
+to reach a later filesystem result, reorder requests, or obtain a missing
+result from the host. Caught preparation mismatches remain fatal to verification.
+The captured process exception-provenance floor is retained.
+
+The engine's exact replay journal still requires complete consumption. When a
+restriction stops before the original journal ends, the first restricted run's
+typed unused-suffix result is used only to identify a candidate prefix. One fresh
+restricted run must then consume that exact original prefix, close the execution
+cell successfully, and produce a certified terminal observation. The discovery
+run is never reported as a successful branch. There is at most one such rerun;
+baseline verification and both restricted runs share the same total timeout.
+
+Process-authorized reports use `franken-node/incident-native-counterfactual/v4`
+and the `incident-native-counterfactual/v4` digest domain. Their execution scope
+distinguishes a completed original from a certified guest-exception or engine-stop
+prefix:
+
+- `ordered_captured_inputs_capability_attenuation`
+- `ordered_certified_failure_prefix_capability_attenuation`
+- `ordered_certified_engine_failure_prefix_capability_attenuation`
+
+The optional `execution.ordered_effects` object reports captured, consumed, and
+unused counts for the complete journal and its process entries, plus
+`consumed_prefix_sha256`. The parent independently binds these observations to
+the authenticated journal's exact ordered prefix. Existing `captured_host_effects`,
+`consumed_host_effects`, and `unused_original_host_effects` continue to count only
+host-I/O entries; they do not silently acquire a different meaning. Older report
+versions omit `ordered_effects`.
+
+The original-failure requirements still apply. A process outcome alone does not
+certify an original exception, engine stop, interruption, or unresolved cleanup.
+Original failures without a complete sealed failure context remain ineligible.
+Unsupported effect origins and incomplete preparation are refused. These reports
+remain observations of capability restriction, with no promotion, replay, or
+alternative-policy certification.
+
+### Restricting captured source files
+
+Use `--deny-module` to test how a frozen program behaves when one of its captured
+source files is unavailable under the module policy:
+
+```bash
+franken-node incident counterfactual \
+  --bundle incident.fnbundle \
+  --model native \
+  --deny-module node_modules/example/index.js \
+  --deny-module src/optional-integration.cjs \
+  --trusted-public-key exporter.pub \
+  --trusted-run-public-key original-run.pub \
+  --trusted-runtime-public-key product-root.pub \
+  --json
+```
+
+Each argument names one exact, normalized project-relative source path already
+present in the independently authenticated capture. The command does not resolve
+that path on the operator's filesystem. Repeat the flag for multiple files;
+commas are literal filename characters. Module restrictions may be used alone
+or combined with `--deny-capability`. At most 32 distinct source paths may be
+selected. Entry-file restrictions, directory or package-name selectors,
+unknown files, builtins, and targets captured only as metadata are refused.
+For example, `node_modules/example/index.js` can select that captured file;
+`example`, `node_modules/example`, and `./node_modules/example/index.js` do not
+select it. The entry file's alternate identities cannot bypass its exclusion.
+
+The resolver expands each selected physical file to all of its captured
+executable, filename-metadata and file-URL identities. This includes admitted
+CommonJS aliases and ESM query/fragment instances. The immutable branch policy
+denies those resolved identities while retaining `module_load` and the other
+unchanged grants. A different file with identical bytes remains a different
+target. Source bytes, the frozen dependency graph, arguments and runtime settings
+are preserved. Restrictions do not rewrite or substitute a module's source.
+
+The original baseline must still replay successfully under the existing
+completed-run or certified-failure requirements. A branch reports an observed
+module denial only when the engine retains a sealed failure context with the
+exact restricted policy, a typed denied resolver event, its matching denied
+authorization, and the matching primary interpreter error. A guest exception or
+an arbitrary lowering error with similar text is insufficient. Module-policy
+denials are terminal engine failures. A selected source that the branch never
+requests can remain restricted without an observed denial; the report explicitly
+separates the installed policy from the observed outcome.
+
+Source-file reports use `franken-node/incident-native-counterfactual/v5` and the
+`incident-native-counterfactual/v5` digest domain. Their execution scope records
+the original baseline class:
+
+- `captured_inputs_source_file_attenuation`
+- `certified_failure_prefix_source_file_attenuation`
+- `certified_engine_failure_prefix_source_file_attenuation`
+
+`policy_change.module_restrictions` binds the versioned requested paths.
+`execution.modules` records the authenticated `graph_input_hash`, each selected
+source's path, original byte hash and complete denied identity set, and a digest
+of the installed immutable policy. Its `observed_denial` is either `null` or the
+actual denied module identity, request, referrer and resolution kind. The parent
+independently derives the graph and policy bindings before accepting worker
+output. Existing capability-only report versions retain their prior shape.
+
+This mode currently refuses process-authorized captures and module graphs that
+need the lowering-only builtin admission path. It uses the same inert captured
+host-input provider and supervised total timeout as other native counterfactuals.
+Unused original inputs are reported; missing or reordered inputs cannot be
+replaced by live operations. The result remains an observation with
+`replay_certified = false`, `policy_equivalence_certified = false`, and no
+promotion authority. It does not certify a new original-run failure class,
+package-wide quarantine, or a deployable policy.
 
 ## Required finalization
 
@@ -221,12 +360,15 @@ console and finalized ordered effects. Another stop of the same broad class is
 not enough. Missing, reordered or unused transcript entries fail certification,
 including when execution stops at the same later instruction budget.
 
-Budget diagnostics preserve the engine's own observed work-count text. They
-are not a completed IR4 witness, independently finalized instruction count or
-complete nondeterminism trace. Those unavailable comparison fields remain
-`null`, as do the guest-exception and completed-policy comparisons for an
-engine stop. No probability of maliciousness or general runtime equivalence
-follows from reproducing this prefix.
+Budget diagnostics preserve the engine's own observed work-count text. Modern
+finalized stops also retain sealed failure context: replay compares its IR3,
+observed instruction count and nondeterminism prefix. Historical captures
+without that context retain `null` for those comparisons and cannot authorize
+a native counterfactual. Neither kind carries a completed IR4 witness, a
+completed execution value or original-policy decisions; those comparisons,
+along with the guest-exception comparison, remain `null`. No probability of
+maliciousness or general runtime equivalence follows from reproducing this
+prefix.
 
 The enclosing signed record or bundle must be authenticated against an
 independent trust anchor before re-execution. Rehashing a modified payload is

@@ -134,6 +134,52 @@ impl Project {
     fn replay(&self, bundle: &str) -> Output {
         execute_native_replay_with(bundle, |args| self.invoke(args))
     }
+
+    fn prepare_offline_counterfactual(&self) {
+        // Obtain the authority from the independently retained operator key,
+        // never from the bundle's asserted identity. Keep only its public key
+        // at the path the subsequent verifier is explicitly given.
+        let seed: [u8; 32] = fs::read(
+            self.state
+                .path()
+                .join("franken-node/runtime-evidence/keys/product-root.key"),
+        )
+        .expect("original product authority")
+        .try_into()
+        .expect("Ed25519 seed length");
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+        fs::write(
+            self.root().join("counterfactual-runtime.pub"),
+            hex::encode(public.as_bytes()),
+        )
+        .unwrap();
+        self.move_originals();
+        fs::rename(
+            self.state.path().join("franken-node"),
+            self.state.path().join("saved-franken-node"),
+        )
+        .expect("preserve original supervisor state outside its lookup path");
+    }
+
+    fn counterfactual(&self, bundle: &str, denied: &str) -> Output {
+        self.invoke(&[
+            "incident",
+            "counterfactual",
+            "--bundle",
+            bundle,
+            "--model",
+            "native",
+            "--deny-capability",
+            denied,
+            "--trusted-public-key",
+            ".franken-node/keys/receipt-signing.pub",
+            "--trusted-run-public-key",
+            ".franken-node/keys/receipt-signing.pub",
+            "--trusted-runtime-public-key",
+            "counterfactual-runtime.pub",
+            "--json",
+        ])
+    }
 }
 
 fn captured_payload(run: &Value) -> Value {
@@ -170,17 +216,17 @@ fn assert_engine_prefix(output: &Output) -> Value {
         "terminal_state_match",
         "console_match",
         "host_effects_match",
+        "ir3_hash_match",
+        "instruction_count_match",
+        "nondeterminism_trace_match",
     ] {
         assert_eq!(execution[field], true, "{field}: {replay}");
     }
     assert_eq!(execution["module_load_disabled"], false);
     assert_eq!(execution["captured_trace_id"], execution["replay_trace_id"]);
     for unavailable in [
-        "ir3_hash_match",
         "ir4_witness_match",
         "execution_value_match",
-        "instruction_count_match",
-        "nondeterminism_trace_match",
         "lane_match",
         "exit_code_match",
         "exception_value_match",
@@ -591,4 +637,140 @@ fn native_engine_stop_cli_restores_captured_budget_not_current_operator_setting(
         // cannot pass merely by exhausting whichever limit is configured now.
         assert_engine_prefix(&replay);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_counterfactual_engine_stops_restrict_authenticated_prefixes_offline() {
+    use sha2::{Digest as _, Sha256};
+
+    for (stop, console_entries) in [
+        (DENIAL, None),
+        (EXHAUSTION, None),
+        ("console.log('refused-output');", Some(2)),
+    ] {
+        let project = Project::new(&format!("{EFFECT_PREFIX}{stop}"));
+        if let Some(entries) = console_entries {
+            project.set_console_entries(entries);
+        }
+        let run = project.failed_run(true);
+        assert!(captured_payload(&run)["expected"]["failure_context"].is_object());
+        let (bundle, _) = project.bundle(&run);
+        project.prepare_offline_counterfactual();
+
+        // An unused restriction preserves the original stop. Denying fs_read
+        // stops before its recorded read. Both are real executions; neither
+        // obtains source, host input or runtime authority from the old paths.
+        for (denied, consumed, console_matches) in
+            [("network_egress", 1, true), ("fs_read", 0, false)]
+        {
+            let output = project.counterfactual(&bundle, denied);
+            assert!(
+                output.status.success(),
+                "{stop} / {denied}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                report["schema_version"],
+                "franken-node/incident-native-counterfactual/v3"
+            );
+            assert_eq!(report["run_origin_verified"], true);
+            assert_eq!(report["runtime_origin_verified"], true);
+            assert_eq!(report["promotion_available"], false);
+            let execution = &report["execution"];
+            assert_eq!(
+                execution["verification_scope"],
+                "certified_engine_failure_prefix_capability_attenuation"
+            );
+            let baseline = &execution["baseline"];
+            assert_eq!(baseline["verification_scope"], "engine_failure_prefix");
+            for field in [
+                "matched",
+                "terminal_state_match",
+                "console_match",
+                "host_effects_match",
+                "ir3_hash_match",
+                "instruction_count_match",
+                "nondeterminism_trace_match",
+            ] {
+                assert_eq!(baseline[field], true, "{denied}: {field}");
+            }
+            assert_eq!(baseline["divergences"], serde_json::json!([]));
+            assert!(baseline["decisions_match"].is_null());
+            assert!(baseline["ir4_witness_match"].is_null());
+            assert_eq!(execution["terminal_state"], "engine_failure");
+            assert_eq!(execution["terminal_state_matches_original"], true);
+            assert_eq!(execution["console_matches_original"], console_matches);
+            assert!(execution["engine_failure"].is_string());
+            assert!(execution["exception_value"].is_null());
+            assert!(execution["execution_value_matches_original"].is_null());
+            assert_eq!(execution["captured_host_effects"], 1);
+            assert_eq!(execution["consumed_host_effects"], consumed);
+            assert_eq!(execution["unused_original_host_effects"], 1 - consumed);
+            assert_eq!(
+                execution["denied_capabilities"],
+                serde_json::json!([denied])
+            );
+            assert_eq!(execution["replay_certified"], false);
+            assert_eq!(execution["policy_equivalence_certified"], false);
+            if consumed == 0 {
+                assert_eq!(execution["console_output"], serde_json::json!([]));
+            }
+
+            let mut unsigned = report.clone();
+            let digest = unsigned
+                .as_object_mut()
+                .unwrap()
+                .remove("counterfactual_digest")
+                .unwrap();
+            let canonical =
+                frankenengine_node::tools::counterfactual_replay::to_canonical_json(&unsigned)
+                    .unwrap();
+            assert_eq!(
+                digest,
+                format!(
+                    "sha256:{}",
+                    hex::encode(Sha256::digest(
+                        format!("incident-native-counterfactual/v3\n{canonical}").as_bytes()
+                    ))
+                )
+            );
+            assert!(!project.root().join("app.js").exists());
+            assert!(!project.root().join("input.txt").exists());
+            assert!(!project.root().join("denied-output.txt").exists());
+            assert!(!project.state.path().join("franken-node").exists());
+            assert_eq!(
+                fs::read_to_string(project.root().join("saved-input.txt")).unwrap(),
+                "captured-input"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_counterfactual_engine_stop_rejects_a_foreign_runtime_authority() {
+    let project = Project::new(&format!("{EFFECT_PREFIX}{DENIAL}"));
+    let run = project.failed_run(true);
+    let (bundle, _) = project.bundle(&run);
+    project.prepare_offline_counterfactual();
+    fs::write(
+        project.root().join("counterfactual-runtime.pub"),
+        hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[0x91; 32])
+                .verifying_key()
+                .as_bytes(),
+        ),
+    )
+    .unwrap();
+    let output = project.counterfactual(&bundle, "fs_read");
+    assert!(!output.status.success(), "{output:?}");
+    let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refusal["ok"], false);
+    assert!(refusal.get("execution").is_none());
+    assert!(!project.root().join("input.txt").exists());
+    assert!(!project.root().join("denied-output.txt").exists());
+    assert!(!project.state.path().join("franken-node").exists());
 }

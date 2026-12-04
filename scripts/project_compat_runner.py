@@ -146,6 +146,31 @@ def package_link_text(name: str, target: str) -> str:
     return posixpath.relpath(target, posixpath.dirname(name))
 
 
+def captured_entry_path(entry: str, links: dict[str, str]) -> str:
+    """Resolve only the component mappings declared by validated captured links."""
+    physical = PurePosixPath()
+    for part in PurePosixPath(entry).parts:
+        physical /= part
+        if str(physical) in links:
+            physical = PurePosixPath(links[str(physical)])
+    return str(physical)
+
+
+def directory_entry_namespace_paths(case: dict[str, Any]) -> list[str]:
+    """Name the exact state namespace of a captured directory operand.
+
+    This does not infer a project root for file entries or follow the live
+    filesystem. File-entry package-root selection remains outside this bounded
+    projection. Root state is already excluded by the disclosed observer scope.
+    """
+    entry = captured_entry_path(case["entry"], case.get("package_links", {}))
+    if entry == "." or entry in case["files"]:
+        return []
+    if not any(path.startswith(entry + "/") for path in case["files"]):
+        return []
+    return [entry + "/.franken-node"]
+
+
 def validate_corpus(corpus: Any) -> dict[str, Any]:
     _keys(corpus, {"schema_version", "cases"}, {"description"}, "corpus")
     if corpus["schema_version"] != SCHEMA:
@@ -194,12 +219,7 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
             # Targets own a real captured package.json and the leaf checks
             # above forbid any link ancestor of a physical file. Resolve each
             # input component once so linked workspaces may have local deps.
-            physical = PurePosixPath()
-            for part in PurePosixPath(entry).parts:
-                physical /= part
-                if str(physical) in links:
-                    physical = PurePosixPath(links[str(physical)])
-            entry = str(physical)
+            entry = captured_entry_path(entry, links)
             if entry in paths:
                 if PurePosixPath(entry).suffix not in (".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"):
                     raise ValueError(f"{name}: file entry must name captured JavaScript or TypeScript")
@@ -599,10 +619,46 @@ def reject_runtime_overrides() -> None:
         raise ValueError("unset ambient runtime overrides before comparison: " + ", ".join(present))
 
 
+def valid_comparison_scope(scope: Any) -> bool:
+    if not isinstance(scope, dict) or set(scope) != {
+        "basis", "observer_exclusions", "excluded_paths", "excluded_boundary_types",
+        "excluded_change_authorship",
+    }:
+        return False
+    paths = scope["excluded_paths"]
+    if (scope["basis"] != "captured_directory_operand"
+            or scope["observer_exclusions"] != list(workspace_effects.EXCLUSIONS)
+            or scope["excluded_boundary_types"] != ["absent", "directory"]
+            or scope["excluded_change_authorship"] != "not_established"
+            or not isinstance(paths, list) or len(paths) > 1):
+        return False
+    for path in paths:
+        if not isinstance(path, str) or not path.endswith("/.franken-node"):
+            return False
+        try:
+            relative_path(path[:-len("/.franken-node")])
+        except ValueError:
+            return False
+    return True
+
+
 def filesystem_mismatch(first: dict, second: dict) -> bool:
     left, right = first.get("filesystem_delta"), second.get("filesystem_delta")
-    return (left is not None and right is not None and left["status"] == right["status"] == "complete"
-            and left["sha256"] != right["sha256"])
+    if left is None or right is None or left["status"] != "complete" or right["status"] != "complete":
+        return False
+    # Retain the historical raw fields. New observations additionally publish
+    # the exact comparison projection; unlike scopes cannot establish parity.
+    projected = any(key in side for side in (left, right)
+                    for key in ("comparison_delta", "comparison_scope"))
+    if not projected:
+        return left["sha256"] != right["sha256"]
+    for side in (left, right):
+        compared = side.get("comparison_delta")
+        if (not valid_comparison_scope(side.get("comparison_scope"))
+                or not isinstance(compared, dict) or not isinstance(compared.get("sha256"), str)):
+            return True
+    return (left["comparison_delta"]["sha256"] != right["comparison_delta"]["sha256"]
+            or left["comparison_scope"] != right["comparison_scope"])
 
 
 def observe_project(case: dict[str, Any], command: list[str], directory: Path,
@@ -615,6 +671,13 @@ def observe_project(case: dict[str, Any], command: list[str], directory: Path,
     def snapshot() -> dict:
         return workspace_effects.snapshot(workspace, limits["wall_time_ms"],
                                           lambda: limits["cancellation"].signum is not None)
+
+    def retain_delta(name: str, delta: dict) -> dict:
+        data = encoded(delta)
+        artifact = directory / name
+        with artifact.open("xb") as output:
+            output.write(data)
+        return {"sha256": digest(data), "changed_paths": len(delta), "artifact": str(artifact)}
 
     if compare_filesystem:
         try:
@@ -631,13 +694,35 @@ def observe_project(case: dict[str, Any], command: list[str], directory: Path,
             try:
                 if "execution_incomplete" in observed["differences"]:
                     raise ValueError("execution or stream collection was incomplete")
-                delta = workspace_effects.changes(before, snapshot())
-                data = encoded(delta)
-                artifact = directory / "filesystem-delta.json"
-                with artifact.open("xb") as output:
-                    output.write(data)
-                observed["filesystem_delta"] = {"status": "complete", "sha256": digest(data),
-                                                "changed_paths": len(delta), "artifact": str(artifact)}
+                after = snapshot()
+                delta = workspace_effects.changes(before, after)
+                raw_delta = retain_delta("filesystem-delta.json", delta)
+                namespace_paths = directory_entry_namespace_paths(case)
+                scope = {
+                    "basis": "captured_directory_operand",
+                    "observer_exclusions": list(workspace_effects.EXCLUSIONS),
+                    "excluded_paths": namespace_paths,
+                    "excluded_boundary_types": ["absent", "directory"],
+                    "excluded_change_authorship": "not_established",
+                }
+                observed["filesystem_delta"] = {
+                    "status": "complete", **raw_delta, "comparison_scope": scope,
+                    "comparison_delta": raw_delta,
+                }
+                if namespace_paths:
+                    # A file or symlink replacing the namespace boundary stays
+                    # in the comparison. Never follow it or call it bookkeeping.
+                    directory_namespaces = [path for path in namespace_paths if all(
+                        state.get(path) is None or state[path]["kind"] == "directory"
+                        for state in (before, after))]
+                    excluded = {path: change for path, change in delta.items() if any(
+                        path == namespace or path.startswith(namespace + "/")
+                        for namespace in directory_namespaces)}
+                    compared = {path: change for path, change in delta.items() if path not in excluded}
+                    observed["filesystem_delta"]["comparison_delta"] = retain_delta(
+                        "filesystem-comparison-delta.json", compared)
+                    observed["filesystem_delta"]["excluded_namespace_delta"] = retain_delta(
+                        "filesystem-excluded-namespace-delta.json", excluded)
             except (OSError, ValueError) as error:
                 filesystem_error = f"after execution: {error}"
         if filesystem_error is not None:
@@ -838,6 +923,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         report["filesystem_comparison"] = {
             "scope": "final project delta from immediately before each guest invocation",
             "excluded": workspace_effects.EXCLUSIONS,
+            "comparison_projection": "exact captured directory-operand .franken-node namespaces; file and symlink boundaries stay compared",
+            "projection_evidence": "raw delta fields remain unchanged; comparison and excluded namespace artifacts are separately hashed; excluded change authorship is not established",
+            "file_entry_project_root_inference": False,
             "observer": fingerprint(Path(workspace_effects.__file__)),
             "max_entries_per_snapshot": workspace_effects.MAX_ENTRIES,
             "max_bytes_per_snapshot": workspace_effects.MAX_BYTES,
@@ -845,6 +933,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             "max_path_bytes": workspace_effects.MAX_PATH_BYTES,
             "wall_time_ms_per_snapshot": wall_time_ms,
         }
+        report["claim_scope"] += "; filesystem parity uses the explicitly reported comparison projection"
     if bun is not None:
         report["bun_reference"] = identities["bun"]
     if node_current is not None:

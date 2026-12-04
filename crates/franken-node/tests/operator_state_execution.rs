@@ -306,3 +306,251 @@ fn receipt_key_uses_invocation_relative_protection_before_replay_export() {
         "{text}"
     );
 }
+
+#[cfg(feature = "engine")]
+#[test]
+fn explicit_output_roots_enable_native_writes_in_every_profile_and_retain_receipt_policy() {
+    for profile in [Profile::Strict, Profile::Balanced, Profile::LegacyRisky] {
+        let mut project = Project::new();
+        project.config = Config::for_profile(profile);
+        project.config.synthesize_init_security_defaults();
+        project
+            .config
+            .runtime
+            .filesystem_write_roots
+            .insert("output".to_string());
+        fs::create_dir(project.root.join("output")).unwrap();
+        project.write_config();
+        fs::write(
+            project.root.join("app.cjs"),
+            r#"const fs = require('fs');
+fs.mkdirSync('output/nested');
+fs.writeFileSync('output/nested/source.txt', 'SCOPED_WRITE_OK');
+fs.renameSync('output/nested/source.txt', 'output/nested/result.txt');
+console.log(fs.readFileSync('output/nested/result.txt', 'utf8'));
+"#,
+        )
+        .unwrap();
+        let output = project.run(&["--json"]);
+        let text = combined(&output);
+        assert!(output.status.success(), "{profile}: {text}");
+        assert_eq!(
+            fs::read_to_string(project.root.join("output/nested/result.txt")).unwrap(),
+            "SCOPED_WRITE_OK"
+        );
+        assert!(!project.root.join("output/nested/source.txt").exists());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["dispatch"]["runtime"], "franken_engine", "{report}");
+        assert_eq!(
+            report["dispatch"]["captured_output"]["stdout"], "SCOPED_WRITE_OK\n",
+            "{report}"
+        );
+        let policy = serde_json::json!({ "granted": true, "roots": ["output"] });
+        assert_eq!(
+            report["receipt"]["filesystem_write_policy"], policy,
+            "{report}"
+        );
+        assert_eq!(
+            report["dispatch"]["engine_decision"]["filesystem_write_policy"], policy,
+            "{report}"
+        );
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn strict_and_balanced_defaults_still_refuse_ordinary_guest_writes() {
+    for profile in [Profile::Strict, Profile::Balanced] {
+        let mut project = Project::new();
+        project.config = Config::for_profile(profile);
+        project.config.synthesize_init_security_defaults();
+        fs::create_dir(project.root.join("output")).unwrap();
+        project.write_config();
+        fs::write(
+            project.root.join("app.cjs"),
+            "require('fs').writeFileSync('output/result.txt', 'UNAUTHORIZED');\n",
+        )
+        .unwrap();
+        let output = project.run(&["--json"]);
+        let text = combined(&output);
+        assert!(!output.status.success(), "{profile}: {text}");
+        assert!(
+            !project.root.join("output/result.txt").exists(),
+            "{profile}: {text}"
+        );
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn explicit_output_roots_deny_outside_mutations_and_control_files_in_every_profile() {
+    for profile in [Profile::Strict, Profile::Balanced, Profile::LegacyRisky] {
+        for denied_path in ["outside.txt", "output/package.json"] {
+            let mut project = Project::new();
+            project.config = Config::for_profile(profile);
+            project.config.synthesize_init_security_defaults();
+            project
+                .config
+                .runtime
+                .filesystem_write_roots
+                .insert("output".to_string());
+            fs::create_dir(project.root.join("output")).unwrap();
+            fs::write(project.root.join(denied_path), "UNCHANGED").unwrap();
+            project.write_config();
+            fs::write(
+                project.root.join("app.cjs"),
+                format!(
+                    "require('fs').writeFileSync({denied_path:?}, 'UNAUTHORIZED');\nconsole.log('AFTER_DENIED_WRITE');\n"
+                ),
+            )
+            .unwrap();
+            let output = project.run(&["--json"]);
+            let text = combined(&output);
+            assert!(!output.status.success(), "{profile} {denied_path}: {text}");
+            assert!(
+                text.contains("operator_state"),
+                "{profile} {denied_path}: {text}"
+            );
+            assert!(!text.contains("AFTER_DENIED_WRITE"), "{text}");
+            assert_eq!(
+                fs::read_to_string(project.root.join(denied_path)).unwrap(),
+                "UNCHANGED"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn scoped_native_mutations_cannot_escape_by_alias_rename_or_open() {
+    use std::os::unix::fs::symlink;
+
+    for mutation in [
+        "fs.writeFileSync('output/alias/existing.txt', 'UNAUTHORIZED');",
+        "fs.renameSync('output/original.txt', 'elsewhere/existing.txt');",
+        "fs.openSync('elsewhere/existing.txt', 'w');",
+    ] {
+        let mut project = Project::new();
+        // Legacy already grants FsWrite; explicit roots must narrow it as well.
+        project
+            .config
+            .runtime
+            .filesystem_write_roots
+            .insert("output".to_string());
+        fs::create_dir(project.root.join("output")).unwrap();
+        fs::create_dir(project.root.join("elsewhere")).unwrap();
+        fs::write(project.root.join("output/original.txt"), "ORIGINAL").unwrap();
+        fs::write(project.root.join("elsewhere/existing.txt"), "UNCHANGED").unwrap();
+        symlink("../elsewhere", project.root.join("output/alias")).unwrap();
+        project.write_config();
+        fs::write(
+            project.root.join("app.cjs"),
+            format!("const fs = require('fs');\n{mutation}\nconsole.log('AFTER_DENIED_WRITE');\n"),
+        )
+        .unwrap();
+        let output = project.run(&["--json"]);
+        let text = combined(&output);
+        assert!(!output.status.success(), "{mutation}: {text}");
+        assert!(text.contains("operator_state"), "{mutation}: {text}");
+        assert!(!text.contains("AFTER_DENIED_WRITE"), "{text}");
+        assert_eq!(
+            fs::read_to_string(project.root.join("elsewhere/existing.txt")).unwrap(),
+            "UNCHANGED"
+        );
+        assert_eq!(
+            fs::read_to_string(project.root.join("output/original.txt")).unwrap(),
+            "ORIGINAL"
+        );
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn native_write_root_admission_requires_existing_nonsymlink_directories() {
+    use std::os::unix::fs::symlink;
+
+    for symlink_root in [false, true] {
+        let mut project = Project::new();
+        project.config = Config::for_profile(Profile::Balanced);
+        project.config.synthesize_init_security_defaults();
+        project
+            .config
+            .runtime
+            .filesystem_write_roots
+            .insert("output".to_string());
+        if symlink_root {
+            fs::create_dir(project.root.join("elsewhere")).unwrap();
+            symlink("elsewhere", project.root.join("output")).unwrap();
+        }
+        project.write_config();
+        fs::write(
+            project.root.join("app.cjs"),
+            "console.log('GUEST_EXECUTED');\nrequire('fs').writeFileSync('output/result.txt', 'UNAUTHORIZED');\n",
+        )
+        .unwrap();
+        let output = project.run(&["--json"]);
+        let text = combined(&output);
+        assert!(!output.status.success(), "symlink={symlink_root}: {text}");
+        assert!(!text.contains("GUEST_EXECUTED"), "{text}");
+        assert!(!project.root.join("output/result.txt").exists(), "{text}");
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn scoped_write_capture_replays_outcomes_without_mutating_the_original_output() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let mut project = Project::new();
+    project.config = Config::for_profile(Profile::Balanced);
+    project.config.synthesize_init_security_defaults();
+    project
+        .config
+        .runtime
+        .filesystem_write_roots
+        .insert("output".to_string());
+    fs::create_dir(project.root.join("output")).unwrap();
+    project.write_config();
+    fs::write(
+        project.root.join("app.cjs"),
+        "const fs = require('fs');\nfs.writeFileSync('output/result.txt', 'CAPTURED_WRITE');\nconsole.log(fs.readFileSync('output/result.txt', 'utf8'));\n",
+    )
+    .unwrap();
+    let output = project.run(&["--capture-replay", "--json"]);
+    let text = combined(&output);
+    assert!(output.status.success(), "{text}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The capture comes directly from this test's trusted native CLI producer.
+    // Public incident commands additionally authenticate its signed run record.
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    assert_eq!(
+        report["receipt"]["native_replay_payload_sha256"],
+        capture.payload_sha256
+    );
+    capture.validate().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&capture.payload_json).unwrap();
+    assert!(
+        payload["package"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == "fs_write"),
+        "scoped authority must survive execution capture"
+    );
+    fs::write(project.root.join("output/result.txt"), "AFTER_CAPTURE").unwrap();
+    fs::write(
+        project.root.join("app.cjs"),
+        "throw new Error('SOURCE_CHANGED');\n",
+    )
+    .unwrap();
+    let replay = reexecute(&capture).expect("replay captured scoped output effects");
+    assert!(replay.matched, "{replay:?}");
+    assert!(replay.host_effects_match, "{replay:?}");
+    assert!(replay.console_match, "{replay:?}");
+    assert_eq!(replay.verification_scope, "guest_execution");
+    assert_eq!(
+        fs::read_to_string(project.root.join("output/result.txt")).unwrap(),
+        "AFTER_CAPTURE"
+    );
+}

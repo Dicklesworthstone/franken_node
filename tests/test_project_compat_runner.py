@@ -97,6 +97,64 @@ class ValidationTests(unittest.TestCase):
                 runner.validate_corpus(corpus(value))
             del value["files"][conflict]
 
+    def test_directory_namespace_scope_uses_captured_paths_not_filename_suffixes(self):
+        fixture = {
+            "id": "directory-scope", "category": "directory-entry", "entry": "app.js",
+            "files": {"app.js/index.cjs": "console.log(42);", "packages/tool/package.json": "{}",
+                      "packages/tool/index.cjs": "console.log(42);"},
+            "package_links": {"node_modules/@scope/tool": "packages/tool"},
+            "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0},
+        }
+        for entry, expected in [
+            ("app.js", ["app.js/.franken-node"]),
+            ("node_modules/@scope/tool", ["packages/tool/.franken-node"]),
+            ("node_modules/@scope/tool/index.cjs", []),
+            ("packages/tool/index.cjs", []),
+            (".", []),
+        ]:
+            with self.subTest(entry=entry):
+                fixture["entry"] = entry
+                runner.validate_corpus(corpus(fixture))
+                self.assertEqual(runner.directory_entry_namespace_paths(fixture), expected)
+
+    def test_equal_delta_hashes_do_not_establish_equivalence_under_different_scopes(self):
+        observation = {"filesystem_delta": {"status": "complete", "sha256": "raw",
+                        "comparison_delta": {"sha256": "same"},
+                        "comparison_scope": {
+                            "basis": "captured_directory_operand",
+                            "observer_exclusions": list(runner.workspace_effects.EXCLUSIONS),
+                            "excluded_paths": ["app/.franken-node"],
+                            "excluded_boundary_types": ["absent", "directory"],
+                            "excluded_change_authorship": "not_established",
+                        }}}
+        other = json.loads(json.dumps(observation))
+        other["filesystem_delta"]["sha256"] = "different raw observations"
+        self.assertFalse(runner.filesystem_mismatch(observation, other))
+        other["filesystem_delta"]["comparison_scope"]["excluded_paths"] = ["other/.franken-node"]
+        self.assertTrue(runner.filesystem_mismatch(observation, other))
+        other["filesystem_delta"].pop("comparison_scope")
+        self.assertTrue(runner.filesystem_mismatch(observation, other))
+        observation["filesystem_delta"].pop("comparison_scope")
+        self.assertTrue(runner.filesystem_mismatch(observation, other))
+        for scope in [
+            None, {}, {"excluded_paths": []},
+            {"basis": "captured_directory_operand",
+             "observer_exclusions": list(runner.workspace_effects.EXCLUSIONS),
+             "excluded_paths": ["../app/.franken-node"],
+             "excluded_boundary_types": ["absent", "directory"],
+             "excluded_change_authorship": "not_established"},
+        ]:
+            with self.subTest(scope=scope):
+                observation["filesystem_delta"]["comparison_scope"] = scope
+                other["filesystem_delta"]["comparison_scope"] = scope
+                self.assertTrue(runner.filesystem_mismatch(observation, other))
+        for side in (observation, other):
+            side["filesystem_delta"].pop("comparison_scope")
+            side["filesystem_delta"].pop("comparison_delta")
+        self.assertTrue(runner.filesystem_mismatch(observation, other))
+        other["filesystem_delta"]["sha256"] = "raw"
+        self.assertFalse(runner.filesystem_mismatch(observation, other))
+
     def test_capture_preserves_bounded_package_conditions(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -417,6 +475,27 @@ else:
         return runner.run_corpus(corpus(*cases), self.native, self.node,
                                  self.root / "artifacts", bun=bun or self.bun, **kwargs)
 
+    def write_directory_candidate_adapter(self, *, execute_guest=True):
+        # This synthetic adapter creates namespace artifacts and optionally
+        # launches real Node. It tests runner accounting, never native behavior.
+        self.native.write_text(f"#!{sys.executable}\n" + """
+import os, pathlib, sys
+if sys.argv[1] == '--version':
+    print('directory candidate test double')
+elif sys.argv[1] == 'init':
+    pathlib.Path('.franken-node').mkdir()
+else:
+    entry = pathlib.Path(sys.argv[2])
+    if entry.is_dir():
+        state = entry.resolve() / '.franken-node' / 'state'
+        state.mkdir(parents=True, exist_ok=True)
+        (state / 'receipt.json').write_text('synthetic namespace artifact')
+    if EXECUTE_GUEST:
+        os.execv(NODE, [NODE, sys.argv[2]])
+    else:
+        print(42)
+""".replace("EXECUTE_GUEST", repr(execute_guest)).replace("NODE", repr(str(self.node))))
+
     def test_frozen_module_symlinks_opt_in_only_affects_linked_native_cases(self):
         linked = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("workspace-links.corpus.json"))["cases"][0]
         manifest = self.root / "cases.json"
@@ -510,6 +589,158 @@ else:
             candidate = row["profiles"][profile]["candidate"]["filesystem_delta"]
             self.assertEqual(candidate["sha256"], reference["sha256"])
             self.assertNotEqual(candidate["artifact"], reference["artifact"])
+
+    def test_directory_entry_projection_retains_raw_namespace_changes_in_every_profile(self):
+        self.write_directory_candidate_adapter()
+        fixtures = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("directory-entry.corpus.json"))["cases"]
+        report = runner.run_corpus(corpus(*fixtures), self.native, self.node,
+                                   self.root / "artifacts", policy="all", compare_filesystem=True)
+        self.assertEqual(report["verdict"], "PASS", report)
+        self.assertEqual(report["corpus_case_count"], 5)
+        self.assertFalse(report["filesystem_comparison"]["file_entry_project_root_inference"])
+        self.assertIn("explicitly reported comparison projection", report["claim_scope"])
+        by_id = {fixture["id"]: fixture for fixture in fixtures}
+        for row in report["results"]:
+            entry = by_id[row["id"]]["entry"]
+            reference = row["reference"]["filesystem_delta"]
+            self.assertEqual(reference["changed_paths"], 0)
+            for profile in runner.POLICIES:
+                with self.subTest(case=row["id"], profile=profile):
+                    measured = row["profiles"][profile]["candidate"]["filesystem_delta"]
+                    self.assertEqual(measured["comparison_scope"], reference["comparison_scope"])
+                    self.assertEqual(measured["comparison_delta"]["sha256"], reference["comparison_delta"]["sha256"])
+                    self.assertEqual(measured["comparison_delta"]["changed_paths"], 0)
+                    raw_bytes = Path(measured["artifact"]).read_bytes()
+                    self.assertEqual(measured["sha256"], runner.digest(raw_bytes))
+                    if entry == ".":
+                        self.assertEqual(measured["changed_paths"], 0)
+                        self.assertEqual(measured["comparison_scope"]["excluded_paths"], [])
+                    else:
+                        namespace = entry + "/.franken-node"
+                        self.assertEqual(measured["comparison_scope"]["excluded_paths"], [namespace])
+                        self.assertNotEqual(measured["sha256"], reference["sha256"])
+                        raw = json.loads(raw_bytes)
+                        self.assertEqual(set(raw), {namespace, namespace + "/state", namespace + "/state/receipt.json"})
+                        self.assertEqual(measured["changed_paths"], 3)
+                        excluded = measured["excluded_namespace_delta"]
+                        excluded_bytes = Path(excluded["artifact"]).read_bytes()
+                        self.assertEqual(excluded["sha256"], runner.digest(excluded_bytes))
+                        self.assertEqual(json.loads(excluded_bytes), raw)
+
+    def test_directory_projection_preserves_real_mutations_and_sibling_namespaces(self):
+        self.write_directory_candidate_adapter(execute_guest=False)
+        fixture = {
+            "id": "directory-output", "category": "directory-entry", "entry": "app",
+            "files": {"app/index.js": """
+const fs = require('node:fs');
+fs.mkdirSync('app/generated');
+fs.writeFileSync('app/generated/data', 'output');
+fs.mkdirSync('other/.franken-node');
+fs.writeFileSync('other/.franken-node/data', 'observable');
+fs.writeFileSync('app/.franken-node-output', 'observable prefix');
+console.log(42);
+""", "other/keep.txt": "input"},
+            "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0},
+        }
+        report = self.run_cases(fixture, compare_filesystem=True)
+        self.assertEqual(report["verdict"], "FAIL", report)
+        row = report["results"][0]
+        self.assertEqual(row["candidate"]["differences"], ["filesystem_delta"])
+        reference = row["reference"]["filesystem_delta"]
+        compared = json.loads(Path(reference["comparison_delta"]["artifact"]).read_bytes())
+        self.assertEqual(set(compared), {"app/generated", "app/generated/data", "other/.franken-node",
+                                        "other/.franken-node/data", "app/.franken-node-output"})
+        self.assertEqual(compared["app/generated"]["after"]["kind"], "directory")
+        self.assertEqual(reference["excluded_namespace_delta"]["changed_paths"], 0)
+
+    def test_reference_namespace_changes_are_retained_without_authorship_claims(self):
+        self.write_directory_candidate_adapter(execute_guest=False)
+        fixture = {
+            "id": "reference-namespace", "category": "directory-entry", "entry": "app",
+            "files": {"app/index.js": """
+const fs = require('node:fs');
+fs.mkdirSync('app/.franken-node');
+fs.writeFileSync('app/.franken-node/guest-created', 'reference guest');
+console.log(42);
+"""},
+            "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0},
+        }
+        report = self.run_cases(fixture, compare_filesystem=True)
+        self.assertEqual(report["verdict"], "PASS", report)
+        row = report["results"][0]
+        reference = row["reference"]["filesystem_delta"]
+        candidate = row["candidate"]["filesystem_delta"]
+        self.assertNotEqual(reference["sha256"], candidate["sha256"])
+        for role in (reference, candidate):
+            self.assertGreater(role["changed_paths"], 0)
+            self.assertEqual(role["comparison_delta"]["changed_paths"], 0)
+            self.assertEqual(role["comparison_scope"]["excluded_change_authorship"], "not_established")
+        excluded = json.loads(Path(reference["excluded_namespace_delta"]["artifact"]).read_bytes())
+        self.assertIn("app/.franken-node/guest-created", excluded)
+
+    def test_directory_namespace_file_and_symlink_boundaries_remain_divergences(self):
+        self.write_directory_candidate_adapter(execute_guest=False)
+        for kind, action in [
+            ("file", "fs.writeFileSync('app/.franken-node', 'guest file');"),
+            ("symlink", "fs.symlinkSync('../other', 'app/.franken-node');"),
+        ]:
+            with self.subTest(kind=kind):
+                fixture = {
+                    "id": "namespace-" + kind, "category": "directory-entry", "entry": "app",
+                    "files": {"app/index.js": "const fs = require('node:fs');" + action + "console.log(42);",
+                              "other/input": "retained"},
+                    "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0},
+                }
+                report = runner.run_corpus(corpus(fixture), self.native, self.node,
+                                           self.root / kind, compare_filesystem=True)
+                self.assertEqual(report["verdict"], "FAIL", report)
+                row = report["results"][0]
+                self.assertEqual(row["candidate"]["differences"], ["filesystem_delta"])
+                measured = row["reference"]["filesystem_delta"]
+                compared = json.loads(Path(measured["comparison_delta"]["artifact"]).read_bytes())
+                self.assertEqual(compared["app/.franken-node"]["after"]["kind"], kind)
+                self.assertEqual(measured["excluded_namespace_delta"]["changed_paths"], 0)
+
+    def test_linked_directory_projection_uses_the_captured_physical_target(self):
+        self.write_directory_candidate_adapter()
+        fixture = {
+            "id": "linked-directory-scope", "category": "directory-entry", "entry": "node_modules/@scope/app",
+            "files": {"packages/app/package.json": '{"main":"index.cjs"}',
+                      "packages/app/index.cjs": "console.log(42);"},
+            "package_links": {"node_modules/@scope/app": "packages/app"},
+            "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0},
+        }
+        report = self.run_cases(fixture, compare_filesystem=True, frozen_module_symlinks=True)
+        self.assertEqual(report["verdict"], "PASS", report)
+        row = report["results"][0]
+        for role in ("reference", "candidate"):
+            measured = row[role]["filesystem_delta"]
+            self.assertEqual(measured["comparison_scope"]["excluded_paths"], ["packages/app/.franken-node"])
+            self.assertEqual(measured["comparison_delta"]["changed_paths"], 0)
+        candidate = row["candidate"]["filesystem_delta"]
+        raw = json.loads(Path(candidate["artifact"]).read_bytes())
+        self.assertIn("packages/app/.franken-node/state/receipt.json", raw)
+        self.assertNotIn("node_modules/@scope/app/.franken-node", raw)
+
+    def test_file_entry_does_not_infer_a_nested_namespace_exclusion(self):
+        self.write_directory_candidate_adapter(execute_guest=False)
+        fixture = {
+            "id": "file-entry-namespace", "category": "commonjs", "entry": "app/index.js",
+            "files": {"app/package.json": "{}", "app/index.js": """
+const fs = require('node:fs');
+fs.mkdirSync('app/.franken-node');
+fs.writeFileSync('app/.franken-node/guest-created', 'observable');
+console.log(42);
+"""},
+            "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0},
+        }
+        report = self.run_cases(fixture, compare_filesystem=True)
+        self.assertEqual(report["verdict"], "FAIL", report)
+        row = report["results"][0]
+        self.assertEqual(row["candidate"]["differences"], ["filesystem_delta"])
+        reference = row["reference"]["filesystem_delta"]
+        self.assertEqual(reference["comparison_scope"]["excluded_paths"], [])
+        self.assertEqual(reference["comparison_delta"]["sha256"], reference["sha256"])
 
     def test_filesystem_disagreement_between_references_is_inconclusive(self):
         self.bun.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
