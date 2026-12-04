@@ -44,6 +44,27 @@ const MAX_CHAIN_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SHARED_RECORD_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 1024;
 
+/// Bound the operator-selected source paths before expanding captured identities.
+pub const MAX_COUNTERFACTUAL_SOURCE_RESTRICTIONS: usize = 32;
+
+/// Source-free binding of one captured file to all its admitted identities.
+/// The hash describes the captured file bytes, not a caller-selected substitute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedModuleRestriction {
+    pub source_path: String,
+    pub source_sha256: String,
+    pub denied_module_ids: Vec<String>,
+}
+
+/// Identity-only parent projection. It contains no executable source or
+/// resolver, and does not claim that source preparation would succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedModuleRestrictionProjection {
+    pub graph_input_hash: String,
+    pub restrictions: Vec<CapturedModuleRestriction>,
+    pub known_referrers: BTreeSet<String>,
+}
+
 /// Observe a successful source authorization without changing its policy.
 /// Metadata-only requests and denied loads do not notify this observer.
 pub type ModuleAuthorizationObserver =
@@ -244,6 +265,147 @@ impl CapturedEngineResolver {
                     uses_process_env: prepared.contains("process.env"),
                     uses_global_crypto: prepared.contains("crypto."),
                 }
+            })
+            .collect()
+    }
+
+    /// Bind source-file restrictions without invoking engine parsing or
+    /// lowering in a supervisor process. Registry identities depend only on
+    /// the validated graph pin and captured path/suffix, not prepared syntax.
+    /// Format hints are used only while building this private inventory; no
+    /// executable resolver or format classification escapes the projection.
+    /// The supervised executor must still prepare and validate its sources.
+    pub fn project_counterfactual_source_restrictions(
+        graph: CapturedModuleGraph,
+        independent_graph_pin: &str,
+        source_paths: &[String],
+    ) -> Result<CapturedModuleRestrictionProjection, CaptureError> {
+        let registry = PinnedModuleRegistry::new_with_kind_resolver(
+            graph,
+            independent_graph_pin,
+            |module, _, _| {
+                Ok(match module.source_language {
+                    SourceLanguage::Json => ModuleKind::Json,
+                    _ if module.format_hint == "module" => ModuleKind::EsModule,
+                    _ => ModuleKind::CommonJs,
+                })
+            },
+            native_builtin_provider,
+        )?;
+        let restrictions = Self::source_restrictions_from_registry(&registry, source_paths)?;
+        Ok(CapturedModuleRestrictionProjection {
+            graph_input_hash: registry.summary().graph_input_hash.clone(),
+            restrictions,
+            known_referrers: registry
+                .modules()
+                .filter(|module| module.kind() != ModuleKind::NativeBuiltin)
+                .map(|module| module.id().to_owned())
+                .collect(),
+        })
+    }
+
+    /// Expand exact, canonical captured source paths to a sorted identity set
+    /// suitable for an immutable engine deny-list. Query/fragment instances,
+    /// filename metadata and captured file URLs selecting the same source path
+    /// are included; literal request spellings never become policy entries.
+    ///
+    /// Selection requires executable source in this registry. Metadata-only
+    /// observations, builtins and every instance of the entry file are refused.
+    /// Paths identify captured files, not package names or content-equivalent
+    /// files at another path. This method opens no paths and prepares no source.
+    pub fn counterfactual_source_restrictions(
+        &self,
+        source_paths: &[String],
+    ) -> Result<Vec<CapturedModuleRestriction>, CaptureError> {
+        Self::source_restrictions_from_registry(&self.registry, source_paths)
+    }
+
+    fn source_restrictions_from_registry(
+        registry: &PinnedModuleRegistry,
+        source_paths: &[String],
+    ) -> Result<Vec<CapturedModuleRestriction>, CaptureError> {
+        if source_paths.is_empty() || source_paths.len() > MAX_COUNTERFACTUAL_SOURCE_RESTRICTIONS {
+            return Err(super::error(
+                "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                "source restrictions require 1..=32 unique captured source paths",
+            ));
+        }
+        let entry_path = registry
+            .modules()
+            .find(|module| module.id() == registry.entrypoint())
+            .map(|module| module.origin().path.as_str())
+            .ok_or_else(|| {
+                super::error(
+                    "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                    "source restriction has no captured entry identity",
+                )
+            })?;
+        let mut targets: BTreeMap<&str, (Option<&str>, BTreeSet<String>)> = BTreeMap::new();
+        for path in source_paths {
+            // Reuse the capture's project-relative byte/depth/path contract;
+            // silently normalizing a selector would change what was requested.
+            super::super::validate_path(path).map_err(|_| {
+                super::error(
+                    "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                    "source restrictions require canonical project-relative file paths",
+                )
+            })?;
+            if path == entry_path {
+                return Err(super::error(
+                    "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                    "source restrictions cannot deny the captured entry file or its aliases",
+                ));
+            }
+            if targets.insert(path, (None, BTreeSet::new())).is_some() {
+                return Err(super::error(
+                    "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                    "source restrictions must not repeat a captured source path",
+                ));
+            }
+        }
+        for module in registry.modules() {
+            if module.kind() == ModuleKind::NativeBuiltin {
+                continue;
+            }
+            if let Some((source_sha256, ids)) = targets.get_mut(module.origin().path.as_str()) {
+                if source_sha256.is_some_and(|hash| hash != module.source_sha256()) {
+                    return Err(super::error(
+                        "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                        "captured source instances disagree on their file identity",
+                    ));
+                }
+                *source_sha256 = Some(module.source_sha256());
+                ids.insert(module.id().to_owned());
+            }
+        }
+        for target in registry.resolutions() {
+            if target.kind() == ResolutionKind::File
+                && let Some((_, ids)) = targets.get_mut(target.origin().path.as_str())
+            {
+                ids.insert(target.id().to_owned());
+            }
+        }
+        for target in registry.url_resolutions() {
+            if let ResolutionUrl::File { id } = target.target()
+                && let Some((_, ids)) = targets.get_mut(id.path.as_str())
+            {
+                ids.insert(target.id().to_owned());
+            }
+        }
+        targets
+            .into_iter()
+            .map(|(path, (source_sha256, ids))| {
+                let source_sha256 = source_sha256.ok_or_else(|| {
+                    super::error(
+                        "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                        "source restrictions require captured executable source; unknown, builtin and metadata-only targets are not eligible",
+                    )
+                })?;
+                Ok(CapturedModuleRestriction {
+                    source_path: path.to_owned(),
+                    source_sha256: source_sha256.to_owned(),
+                    denied_module_ids: ids.into_iter().collect(),
+                })
             })
             .collect()
     }
@@ -1508,6 +1670,416 @@ mod tests {
     }
     fn granted() -> CapabilityPolicyHook {
         CapabilityPolicyHook::new(BTreeSet::from([RuntimeCapability::ModuleLoad]))
+    }
+
+    #[test]
+    fn source_restrictions_cover_query_instances_filename_metadata_and_file_urls_offline() {
+        use sha2::Digest;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("original");
+        put(
+            &root,
+            "app.mjs",
+            r#"
+import first from './dep.mjs?first#one';
+import second from './dep.mjs?second#two';
+import same from './same.mjs';
+import literal from './literal%3F%23.mjs';
+import './metadata.cjs';
+import.meta.resolve('./dep.mjs?location#metadata');
+export default [first, second, same, literal];
+"#,
+        );
+        let source = "export default 'captured-private-source';";
+        for path in ["dep.mjs", "same.mjs", "literal?#.mjs"] {
+            put(&root, path, source);
+        }
+        put(&root, "metadata.cjs", "require.resolve('./dep.mjs');");
+        let graph = capture(&root, "app.mjs", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let capsule = capsule::encode(&graph).unwrap();
+        let r = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+        let hash_computations = r.hash_computations.load(Ordering::Relaxed);
+        std::fs::rename(&root, parent.path().join("archived")).unwrap();
+
+        let restrictions = r
+            .counterfactual_source_restrictions(&["dep.mjs".into()])
+            .unwrap();
+        assert_eq!(
+            r.hash_computations.load(Ordering::Relaxed),
+            hash_computations
+        );
+        assert_eq!(restrictions.len(), 1);
+        let projected = CapturedEngineResolver::project_counterfactual_source_restrictions(
+            capsule::replay(capsule.bytes(), capsule.digest()).unwrap(),
+            &pin,
+            &["dep.mjs".into()],
+        )
+        .unwrap();
+        assert_eq!(projected.graph_input_hash, pin);
+        assert_eq!(projected.restrictions, restrictions);
+        assert_eq!(
+            projected.known_referrers,
+            r.module_attribution_specs()
+                .into_iter()
+                .map(|module| module.id)
+                .collect()
+        );
+        let restriction = &restrictions[0];
+        assert_eq!(restriction.source_path, "dep.mjs");
+        assert_eq!(
+            restriction.source_sha256,
+            hex::encode(sha2::Sha256::digest(source.as_bytes()))
+        );
+        assert_eq!(restriction.denied_module_ids.len(), 4);
+        assert!(
+            restriction
+                .denied_module_ids
+                .windows(2)
+                .all(|ids| ids[0] < ids[1])
+        );
+        assert!(!format!("{restriction:?}").contains("captured-private-source"));
+        let allowed = granted();
+        let entry = r.resolve(&r.entry_request(), &context(), &allowed).unwrap();
+        let request = |specifier: &str| {
+            ModuleRequest::new(specifier, ImportStyle::Import)
+                .with_referrer(entry.module.record.id.clone())
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
+        let mut policy = allowed.clone();
+        policy.denied_specifiers = restriction.denied_module_ids.iter().cloned().collect();
+        for specifier in ["./dep.mjs?first#one", "./dep.mjs?second#two"] {
+            let request = request(specifier);
+            let original = r.resolve_shared(&request, &context(), &allowed).unwrap();
+            assert!(
+                restriction
+                    .denied_module_ids
+                    .contains(&original.module.record.id)
+            );
+            assert!(!policy.denied_specifiers.contains(specifier));
+            assert_eq!(
+                r.resolve_shared(&request, &context(), &policy)
+                    .unwrap_err()
+                    .code,
+                ResolutionErrorCode::PolicyDenied,
+                "a warmed source record must still consult the identity restriction",
+            );
+        }
+        let metadata_owner = r
+            .resolve(&request("./metadata.cjs"), &context(), &allowed)
+            .unwrap();
+        let filename = ModuleRequest::new("./dep.mjs", ImportStyle::Require)
+            .with_referrer(metadata_owner.module.record.id)
+            .with_compatibility_mode(CompatibilityMode::NodeCompat);
+        let url = request("./dep.mjs?location#metadata");
+        for request in [&filename, &url] {
+            let original = r.resolve_metadata(request, &context(), &allowed).unwrap();
+            assert!(
+                restriction
+                    .denied_module_ids
+                    .contains(&original.module.metadata.id)
+            );
+            assert!(!policy.denied_specifiers.contains(&request.specifier));
+            assert_eq!(
+                r.resolve_metadata(request, &context(), &policy)
+                    .unwrap_err()
+                    .code,
+                ResolutionErrorCode::PolicyDenied,
+            );
+        }
+        let same = r
+            .resolve(&request("./same.mjs"), &context(), &policy)
+            .unwrap();
+        assert_eq!(same.module.record.source, source);
+        assert!(
+            !restriction
+                .denied_module_ids
+                .contains(&same.module.record.id)
+        );
+        let selected = r
+            .counterfactual_source_restrictions(&["same.mjs".into(), "dep.mjs".into()])
+            .unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|target| target.source_path.as_str())
+                .collect::<Vec<_>>(),
+            ["dep.mjs", "same.mjs"]
+        );
+        assert_eq!(selected[0].source_sha256, selected[1].source_sha256);
+        assert!(
+            selected[0]
+                .denied_module_ids
+                .iter()
+                .all(|id| !selected[1].denied_module_ids.contains(id))
+        );
+        let literal = r
+            .counterfactual_source_restrictions(&["literal?#.mjs".into()])
+            .unwrap();
+        let original = r
+            .resolve(&request("./literal%3F%23.mjs"), &context(), &allowed)
+            .unwrap();
+        assert!(
+            literal[0]
+                .denied_module_ids
+                .contains(&original.module.record.id)
+        );
+        assert!(
+            r.counterfactual_source_restrictions(&["literal%3F%23.mjs".into()])
+                .is_err()
+        );
+        assert!(
+            !root.exists(),
+            "identity expansion must not reopen the original tree"
+        );
+    }
+
+    #[test]
+    fn source_restrictions_deny_every_admitted_commonjs_alias_without_denying_equal_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            "require('./lib/dep.cjs'); require('./lib/../lib/dep.cjs'); require(require.resolve('./lib/dep.cjs')); require('./lib/same.cjs'); require('./bridge.cjs');",
+        );
+        put(root.path(), "bridge.cjs", "require('./lib/dep.cjs');");
+        put(root.path(), "lib/dep.cjs", "module.exports = 42;");
+        put(root.path(), "lib/same.cjs", "module.exports = 42;");
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let r = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
+        let targets = r
+            .counterfactual_source_restrictions(&["lib/dep.cjs".into()])
+            .unwrap();
+        let allowed = granted();
+        let entry = r.resolve(&r.entry_request(), &context(), &allowed).unwrap();
+        let request = |specifier: &str, referrer: &str| {
+            ModuleRequest::new(specifier, ImportStyle::Require)
+                .with_referrer(referrer)
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
+        let bridge = r
+            .resolve(
+                &request("./bridge.cjs", &entry.module.record.id),
+                &context(),
+                &allowed,
+            )
+            .unwrap();
+        let mut policy = allowed;
+        policy.denied_specifiers = targets[0].denied_module_ids.iter().cloned().collect();
+        let installed = r
+            .execution_replayable_resolver(root.path(), policy.clone(), None)
+            .unwrap();
+        assert_eq!(installed.capture_policy(), Some(&policy));
+        let absolute = root.path().join("lib/dep.cjs").display().to_string();
+        for request in [
+            request("./lib/dep.cjs", &entry.module.record.id),
+            request("./lib/../lib/dep.cjs", &entry.module.record.id),
+            request(&absolute, &entry.module.record.id),
+            request("./lib/dep.cjs", &bridge.module.record.id),
+        ] {
+            assert!(!policy.denied_specifiers.contains(&request.specifier));
+            assert_eq!(
+                installed
+                    .resolve_shared(&request, &context())
+                    .unwrap_err()
+                    .code,
+                ResolutionErrorCode::PolicyDenied,
+            );
+        }
+        assert_eq!(
+            installed
+                .resolve(
+                    &request("./lib/same.cjs", &entry.module.record.id),
+                    &context()
+                )
+                .unwrap()
+                .module
+                .record
+                .source,
+            "module.exports = 42;",
+        );
+    }
+
+    #[test]
+    fn source_restrictions_refuse_entry_instances_metadata_only_and_noncanonical_selectors() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.mjs",
+            "import './app.mjs?copy#entry'; import './dep.mjs'; import './metadata.cjs'; import.meta.resolve('./absent.mjs'); import.meta.resolve('node:fs');",
+        );
+        put(root.path(), "dep.mjs", "export default 42;");
+        put(
+            root.path(),
+            "metadata.cjs",
+            "require.resolve('./metadata-only.mjs');",
+        );
+        put(
+            root.path(),
+            "metadata-only.mjs",
+            "throw 'not an executable capture';",
+        );
+        let r = resolver(root.path());
+        assert!(
+            r.module_attribution_specs()
+                .iter()
+                .filter(|module| module.origin_path == "app.mjs")
+                .count()
+                > 1
+        );
+        for path in [
+            "",
+            "app.mjs",
+            "./app.mjs",
+            "app.mjs?copy#entry",
+            "./dep.mjs",
+            "../dep.mjs",
+            "folder/../dep.mjs",
+            "folder/./dep.mjs",
+            "folder//dep.mjs",
+            "/dep.mjs",
+            "dep.mjs/",
+            "dep.mjs?copy",
+            "dep.mjs#fragment",
+            "dep\\mjs",
+            "file:///dep.mjs",
+            "node:fs",
+            "fs",
+            ".git/dep.mjs",
+            ".franken-node/dep.mjs",
+            "metadata-only.mjs",
+            "absent.mjs",
+            "not-captured.mjs",
+            "dep\0.mjs",
+            "dep\n.mjs",
+        ] {
+            assert_eq!(
+                r.counterfactual_source_restrictions(&[path.into()])
+                    .unwrap_err()
+                    .code,
+                "ERR_MODULE_COUNTERFACTUAL_TARGET",
+                "{path:?}"
+            );
+        }
+        assert!(r.counterfactual_source_restrictions(&[]).is_err());
+        assert!(
+            r.counterfactual_source_restrictions(&["dep.mjs".into(), "dep.mjs".into()])
+                .is_err()
+        );
+        assert!(
+            r.counterfactual_source_restrictions(&["x".repeat(4097)])
+                .is_err()
+        );
+        assert!(
+            r.counterfactual_source_restrictions(&[format!("{}dep.mjs", "a/".repeat(64))])
+                .is_err()
+        );
+        let over_limit = (0..=MAX_COUNTERFACTUAL_SOURCE_RESTRICTIONS)
+            .map(|index| format!("dep{index}.mjs"))
+            .collect::<Vec<_>>();
+        assert!(r.counterfactual_source_restrictions(&over_limit).is_err());
+    }
+
+    #[test]
+    fn source_restrictions_accept_the_bounded_population_in_canonical_order() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = (0..MAX_COUNTERFACTUAL_SOURCE_RESTRICTIONS)
+            .map(|index| format!("dep{index:02}.mjs"))
+            .collect::<Vec<_>>();
+        put(
+            root.path(),
+            "app.mjs",
+            &paths
+                .iter()
+                .map(|path| format!("import './{path}';\n"))
+                .collect::<String>(),
+        );
+        for path in &paths {
+            put(root.path(), path, "export default 42;");
+        }
+        let r = resolver(root.path());
+        let mut reverse = paths.clone();
+        reverse.reverse();
+        let selected = r.counterfactual_source_restrictions(&reverse).unwrap();
+        assert_eq!(selected.len(), MAX_COUNTERFACTUAL_SOURCE_RESTRICTIONS);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|target| &target.source_path)
+                .collect::<Vec<_>>(),
+            paths.iter().collect::<Vec<_>>()
+        );
+        assert!(
+            selected
+                .iter()
+                .all(|target| target.denied_module_ids.len() == 1)
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .flat_map(|target| &target.denied_module_ids)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            MAX_COUNTERFACTUAL_SOURCE_RESTRICTIONS,
+        );
+    }
+
+    #[test]
+    fn source_projection_matches_prepared_typescript_without_preparing_in_parent() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.mts",
+            "import { value } from './dep.mts?one'; import './dep.mts?two'; export default value;",
+        );
+        let source = "export const value: number = 42;";
+        put(root.path(), "dep.mts", source);
+        let graph = capture(root.path(), "app.mts", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let capsule = capsule::encode(&graph).unwrap();
+        let projected = CapturedEngineResolver::project_counterfactual_source_restrictions(
+            graph,
+            &pin,
+            &["dep.mts".into()],
+        )
+        .unwrap();
+        assert_eq!(projected.restrictions[0].denied_module_ids.len(), 2);
+
+        let mut too_small = ParserOptions::default();
+        too_small.budget.max_source_bytes = 1;
+        assert!(
+            CapturedEngineResolver::new_with_parser_options(
+                capsule::replay(capsule.bytes(), capsule.digest()).unwrap(),
+                &pin,
+                too_small,
+            )
+            .is_err(),
+            "identity projection must not establish execution admission"
+        );
+        let prepared = CapturedEngineResolver::new(
+            capsule::replay(capsule.bytes(), capsule.digest()).unwrap(),
+            &pin,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            projected.restrictions,
+            prepared
+                .counterfactual_source_restrictions(&["dep.mts".into()])
+                .unwrap()
+        );
+        assert_eq!(
+            projected.known_referrers,
+            prepared
+                .module_attribution_specs()
+                .into_iter()
+                .map(|module| module.id)
+                .collect()
+        );
+        assert!(prepared.preparation_reports().count() >= 2);
+        assert!(!format!("{projected:?}").contains(source));
     }
 
     #[test]
