@@ -31623,7 +31623,7 @@ fn incident_counterfactual_sha256(bytes: &[u8]) -> String {
 fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs) -> Result<()> {
     anyhow::ensure!(
         args.policy.trim().is_empty(),
-        "--model native uses --deny-capability to restrict the captured grants; --policy applies to the synthetic and production models"
+        "--model native uses --deny-capability or --deny-module to restrict the captured program; --policy applies to the synthetic and production models"
     );
     anyhow::ensure!(
         !args.promote && args.promotion_signing_key.is_none() && args.operator_id.is_none(),
@@ -31631,6 +31631,13 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
     );
     let request = ops::native_replay::NativeCounterfactualRequest {
         denied_capabilities: args.denied_capabilities.clone(),
+        module_restrictions: (!args.denied_module_paths.is_empty()).then(|| {
+            ops::native_replay::NativeCounterfactualModuleRestrictions {
+                schema_version: ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_RESTRICTION_SCHEMA
+                    .to_string(),
+                denied_source_paths: args.denied_module_paths.clone(),
+            }
+        }),
     };
     request.validate().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
@@ -31687,9 +31694,9 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 .clone(),
         )
         .context("invalid authenticated native replay capsule")?;
-        let outcome = ops::native_replay::counterfactual_supervised(
+        let outcome = ops::native_replay::counterfactual_request_supervised(
             &capture,
-            &request.denied_capabilities,
+            &request,
             std::time::Duration::from_millis(args.timeout_ms),
         )
         .map_err(|error| anyhow::anyhow!("native counterfactual execution refused: {error}"))?;
@@ -31745,7 +31752,40 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 "incident-native-counterfactual/v4",
                 "baseline ordered engine-stop prefix verified; original-policy equivalence unavailable",
             ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v5",
+                "incident-native-counterfactual/v5",
+                "baseline guest execution, original policy decisions and captured module sources verified",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v5",
+                "incident-native-counterfactual/v5",
+                "baseline uncaught-exception prefix and captured module sources verified; original-policy equivalence unavailable",
+            ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_MODULE_ENGINE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v5",
+                "incident-native-counterfactual/v5",
+                "baseline engine-stop prefix and captured module sources verified; original-policy equivalence unavailable",
+            ),
             _ => anyhow::bail!("native counterfactual returned an unsupported verification scope"),
+        };
+        let policy_change_kind = if request.module_restrictions.is_some() {
+            if outcome.denied_capabilities.is_empty() {
+                "captured_module_restriction"
+            } else {
+                "capability_and_module_restriction"
+            }
+        } else {
+            "capability_attenuation"
         };
         let mut report = serde_json::json!({
             "schema_version": report_schema,
@@ -31760,13 +31800,16 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
             "runtime_origin_verified": runtime_origin.is_some(),
             "runtime_origin": runtime_origin,
             "policy_change": {
-                "kind": "capability_attenuation",
+                "kind": policy_change_kind,
                 "denied_capabilities": &outcome.denied_capabilities,
                 "runtime_settings": "captured_unchanged",
             },
             "execution": &outcome,
             "promotion_available": false,
         });
+        if let Some(restrictions) = &request.module_restrictions {
+            report["policy_change"]["module_restrictions"] = serde_json::to_value(restrictions)?;
+        }
         // Bind the exact independently authenticated source, restrictions and
         // observed branch. This digest is not a signature or rollout approval.
         let canonical = counterfactual_to_json(&report)?;
@@ -31782,7 +31825,7 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 .map(|effects| (effects.consumed_effects, effects.captured_effects))
                 .unwrap_or((outcome.consumed_host_effects, outcome.captured_host_effects));
             println!(
-                "native counterfactual: incident={} denied={} terminal={:?} captured_inputs_consumed={}/{}",
+                "native counterfactual: incident={} denied_capabilities={} terminal={:?} captured_inputs_consumed={}/{}",
                 bundle.incident_id,
                 outcome.denied_capabilities.join(","),
                 outcome.terminal_state,
@@ -31790,6 +31833,24 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 captured_inputs,
             );
             println!("  {baseline_description}");
+            if let Some(modules) = &outcome.modules {
+                for source in &modules.denied_sources {
+                    println!(
+                        "  restricted captured source: {} ({})",
+                        serde_json::to_string(&source.source_path)?,
+                        source.source_sha256,
+                    );
+                }
+                if let Some(denial) = &modules.observed_denial {
+                    println!(
+                        "  module denial observed: request={} kind={}",
+                        serde_json::to_string(&denial.request_specifier)?,
+                        denial.resolution_kind,
+                    );
+                } else {
+                    println!("  module restriction installed; no module denial observed");
+                }
+            }
             if let Some(effects) = &outcome.ordered_effects {
                 println!(
                     "  ordered inputs: host_io={}/{} process={}/{} unused={} prefix={}",
@@ -31802,7 +31863,7 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 );
             }
             println!(
-                "  capability restriction observed; policy rollout and replay certification unavailable"
+                "  restricted execution observed; policy rollout and replay certification unavailable"
             );
             for entry in &outcome.console_output {
                 println!(
@@ -31831,10 +31892,11 @@ fn handle_incident_counterfactual_command(args: &cli::IncidentCounterfactualArgs
     }
     anyhow::ensure!(
         args.denied_capabilities.is_empty()
+            && args.denied_module_paths.is_empty()
             && args.trusted_run_public_key.is_none()
             && args.trusted_runtime_public_key.is_none()
             && args.timeout_ms == ops::native_replay::DEFAULT_NATIVE_REPLAY_TIMEOUT_MS,
-        "--deny-capability, original-run/runtime trust anchors and --timeout-ms require --model native"
+        "--deny-capability, --deny-module, original-run/runtime trust anchors and --timeout-ms require --model native"
     );
     if args.policy.trim().is_empty() {
         anyhow::bail!("`incident counterfactual` requires --policy");

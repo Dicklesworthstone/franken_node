@@ -93,8 +93,9 @@ public key.
 ## Executing a native counterfactual
 
 The native counterfactual mode executes the captured program with explicitly
-removed capabilities. It can reveal the actual console output and terminal
-state of that restricted execution, including changed guest control flow:
+removed capabilities or access to selected captured source files. It can reveal
+the actual console output and terminal state of that restricted execution,
+including changed guest control flow:
 
 ```bash
 franken-node incident counterfactual \
@@ -128,10 +129,10 @@ sessions and incomplete captures remain unsupported.
 
 The second execution preserves the captured source, arguments, ambient
 authority, runtime settings and nondeterminism inputs while subtracting the
-requested capability tags. It never adds authority or changes an entire
-runtime profile. Use repeated `--deny-capability` flags or a comma-separated
-list; `--policy` remains the input for the synthetic and production decision
-models.
+requested capability tags or installing the source-file restrictions described
+below. It never adds authority or changes an entire runtime profile. Use repeated
+`--deny-capability` flags or a comma-separated list; `--policy` remains the input
+for the synthetic and production decision models.
 
 The restricted execution's provider only serves the next exact request from
 the authenticated original host-input transcript. An unused suffix is
@@ -151,7 +152,7 @@ The engine's intrinsic `vm_dispatch`, `heap_allocate`, and `console`
 capabilities cannot be removed through package declarations and are also
 refused as restrictions. Captured ambient process-shape authority is preserved.
 
-Without process authority, completed originals produce
+Without process authority or source-file restrictions, completed originals produce
 `franken-node/incident-native-counterfactual/v1`.
 Certified uncaught-exception originals produce
 `franken-node/incident-native-counterfactual/v2`, with execution scope
@@ -231,6 +232,77 @@ Original failures without a complete sealed failure context remain ineligible.
 Unsupported effect origins and incomplete preparation are refused. These reports
 remain observations of capability restriction, with no promotion, replay, or
 alternative-policy certification.
+
+### Restricting captured source files
+
+Use `--deny-module` to test how a frozen program behaves when one of its captured
+source files is unavailable under the module policy:
+
+```bash
+franken-node incident counterfactual \
+  --bundle incident.fnbundle \
+  --model native \
+  --deny-module node_modules/example/index.js \
+  --deny-module src/optional-integration.cjs \
+  --trusted-public-key exporter.pub \
+  --trusted-run-public-key original-run.pub \
+  --trusted-runtime-public-key product-root.pub \
+  --json
+```
+
+Each argument names one exact, normalized project-relative source path already
+present in the independently authenticated capture. The command does not resolve
+that path on the operator's filesystem. Repeat the flag for multiple files;
+commas are literal filename characters. Module restrictions may be used alone
+or combined with `--deny-capability`. At most 32 distinct source paths may be
+selected. Entry-file restrictions, directory or package-name selectors,
+unknown files, builtins, and targets captured only as metadata are refused.
+For example, `node_modules/example/index.js` can select that captured file;
+`example`, `node_modules/example`, and `./node_modules/example/index.js` do not
+select it. The entry file's alternate identities cannot bypass its exclusion.
+
+The resolver expands each selected physical file to all of its captured
+executable, filename-metadata and file-URL identities. This includes admitted
+CommonJS aliases and ESM query/fragment instances. The immutable branch policy
+denies those resolved identities while retaining `module_load` and the other
+unchanged grants. A different file with identical bytes remains a different
+target. Source bytes, the frozen dependency graph, arguments and runtime settings
+are preserved. Restrictions do not rewrite or substitute a module's source.
+
+The original baseline must still replay successfully under the existing
+completed-run or certified-failure requirements. A branch reports an observed
+module denial only when the engine retains a sealed failure context with the
+exact restricted policy, a typed denied resolver event, its matching denied
+authorization, and the matching primary interpreter error. A guest exception or
+an arbitrary lowering error with similar text is insufficient. Module-policy
+denials are terminal engine failures. A selected source that the branch never
+requests can remain restricted without an observed denial; the report explicitly
+separates the installed policy from the observed outcome.
+
+Source-file reports use `franken-node/incident-native-counterfactual/v5` and the
+`incident-native-counterfactual/v5` digest domain. Their execution scope records
+the original baseline class:
+
+- `captured_inputs_source_file_attenuation`
+- `certified_failure_prefix_source_file_attenuation`
+- `certified_engine_failure_prefix_source_file_attenuation`
+
+`policy_change.module_restrictions` binds the versioned requested paths.
+`execution.modules` records the authenticated `graph_input_hash`, each selected
+source's path, original byte hash and complete denied identity set, and a digest
+of the installed immutable policy. Its `observed_denial` is either `null` or the
+actual denied module identity, request, referrer and resolution kind. The parent
+independently derives the graph and policy bindings before accepting worker
+output. Existing capability-only report versions retain their prior shape.
+
+This mode currently refuses process-authorized captures and module graphs that
+need the lowering-only builtin admission path. It uses the same inert captured
+host-input provider and supervised total timeout as other native counterfactuals.
+Unused original inputs are reported; missing or reordered inputs cannot be
+replaced by live operations. The result remains an observation with
+`replay_certified = false`, `policy_equivalence_certified = false`, and no
+promotion authority. It does not certify a new original-run failure class,
+package-wide quarantine, or a deployable policy.
 
 ## Required finalization
 

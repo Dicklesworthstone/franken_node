@@ -93,6 +93,9 @@ fn native_counterfactual_requires_explicit_restrictions_and_origins_before_readi
         &["--deny-capability", "fs_write", "--policy", "strict"][..],
         &["--deny-capability", "fs_write", "--promote"][..],
         &["--deny-capability", "fs_write", "--timeout-ms", "0"][..],
+        &["--deny-module", "replay-dependency.cjs"][..],
+        &["--deny-module", "../outside.cjs"][..],
+        &["--deny-module", "replay-dependency.cjs", "--promote"][..],
     ] {
         let mut args = vec![
             "incident",
@@ -118,6 +121,39 @@ fn native_counterfactual_requires_explicit_restrictions_and_origins_before_readi
                 .contains("failed reading replay bundle"),
             "invalid execution requests must be rejected before opening captured input: {report}",
         );
+    }
+}
+
+#[test]
+fn module_counterfactual_requires_the_native_model_before_reading_inputs() {
+    let workspace = config_only_workspace();
+    for model in ["synthetic", "production"] {
+        let output = run_cli_in_workspace(
+            workspace.path(),
+            &[
+                "incident",
+                "counterfactual",
+                "--bundle",
+                "absent.fnbundle",
+                "--model",
+                model,
+                "--policy",
+                "strict",
+                "--deny-module",
+                "dependency.cjs",
+                "--json",
+            ],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("require --model native")
+        );
+        assert!(report.get("execution").is_none());
     }
 }
 
@@ -598,6 +634,35 @@ mod native {
                 Some(self.operator_state.path()),
             )
         }
+
+        fn module_counterfactual(&self, sources: &[&str], capability: Option<&str>) -> Output {
+            let mut args = vec![
+                "incident",
+                "counterfactual",
+                "--bundle",
+                &self.bundle_name,
+                "--model",
+                "native",
+                "--trusted-public-key",
+                "exporter.pub",
+                "--trusted-run-public-key",
+                "run.pub",
+                "--trusted-runtime-public-key",
+                "runtime.pub",
+                "--json",
+            ];
+            for source in sources {
+                args.extend(["--deny-module", *source]);
+            }
+            if let Some(capability) = capability {
+                args.extend(["--deny-capability", capability]);
+            }
+            run_cli_in_workspace_with_state_home(
+                self.operator.path(),
+                &args,
+                Some(self.operator_state.path()),
+            )
+        }
     }
 
     fn assert_native_counterfactual_digest(report: &Value, domain: &str) {
@@ -617,6 +682,153 @@ mod native {
                 hex::encode(Sha256::digest(format!("{domain}\n{canonical}").as_bytes()))
             )
         );
+    }
+
+    #[test]
+    fn native_module_counterfactual_denies_captured_commonjs_and_esm_sources_offline() {
+        use sha2::{Digest as _, Sha256};
+
+        for (guest_exception, mode) in [
+            (false, SourceMode::AutomaticCommonJs),
+            (false, SourceMode::AutomaticEsm),
+            (true, SourceMode::AutomaticCommonJs),
+        ] {
+            let fixture = Fixture::new_with_sources(guest_exception, mode);
+            let payload: Value = serde_json::from_str(
+                fixture.source.initial_state_snapshot["native_replay"]["payload_json"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            fixture.archive_original_authority_and_inputs();
+            let path = "replay-modules/nested/value.cjs";
+            // A module restriction is sufficient by itself. It may also be
+            // combined with removal of an unused original capability.
+            for capability in [None, Some("env_read")] {
+                let output = fixture.module_counterfactual(&[path], capability);
+                assert!(
+                    output.status.success(),
+                    "{mode:?}/{capability:?}: {output:?}"
+                );
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(
+                    report["schema_version"],
+                    "franken-node/incident-native-counterfactual/v5"
+                );
+                assert_eq!(report["executor"], "native");
+                assert_eq!(report["run_origin_verified"], true);
+                assert_eq!(report["runtime_origin_verified"], true);
+                assert_eq!(report["run_origin"]["receipt_id"], fixture.receipt_id);
+                assert_eq!(report["promotion_available"], false);
+                assert_eq!(
+                    report["policy_change"]["kind"],
+                    if capability.is_some() {
+                        "capability_and_module_restriction"
+                    } else {
+                        "captured_module_restriction"
+                    }
+                );
+                assert_eq!(
+                    report["policy_change"]["module_restrictions"]["schema_version"],
+                    "franken-node/native-counterfactual-module-restrictions/v1"
+                );
+                assert_eq!(
+                    report["policy_change"]["module_restrictions"]["denied_source_paths"],
+                    json!([path])
+                );
+                let execution = &report["execution"];
+                assert_eq!(
+                    execution["schema_version"],
+                    "franken-node/native-counterfactual-outcome/v5"
+                );
+                assert_eq!(
+                    execution["verification_scope"],
+                    if guest_exception {
+                        "certified_failure_prefix_source_file_attenuation"
+                    } else {
+                        "captured_inputs_source_file_attenuation"
+                    }
+                );
+                assert_eq!(execution["baseline"]["matched"], true);
+                assert_eq!(execution["baseline"]["module_load_disabled"], false);
+                assert_eq!(
+                    execution["baseline"]["decisions_match"],
+                    if guest_exception {
+                        Value::Null
+                    } else {
+                        json!(true)
+                    }
+                );
+                assert_eq!(
+                    execution["denied_capabilities"],
+                    json!(capability.into_iter().collect::<Vec<_>>())
+                );
+                assert!(
+                    execution["retained_declared_capabilities"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tag| tag == "module_load")
+                );
+                assert_eq!(execution["terminal_state"], "engine_failure");
+                assert_eq!(execution["terminal_state_matches_original"], false);
+                assert_eq!(execution["captured_host_effects"], 2);
+                assert_eq!(execution["consumed_host_effects"], 0);
+                assert_eq!(execution["unused_original_host_effects"], 2);
+                assert_eq!(execution["console_output"], json!([]));
+                assert_eq!(execution["replay_certified"], false);
+                assert_eq!(execution["policy_equivalence_certified"], false);
+                assert!(execution["engine_failure"].is_string());
+                assert!(execution["exception_value"].is_null());
+                assert!(execution.get("ordered_effects").is_none());
+                let modules = &execution["modules"];
+                assert_eq!(
+                    modules["graph_input_hash"],
+                    payload["module_sources"]["graph_input_hash"]
+                );
+                let policy_hash = modules["policy_sha256"].as_str().unwrap();
+                assert_eq!(policy_hash.len(), 64);
+                assert!(policy_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                let bindings = modules["denied_sources"].as_array().unwrap();
+                assert_eq!(bindings.len(), 1);
+                assert_eq!(bindings[0]["source_path"], path);
+                assert_eq!(
+                    bindings[0]["source_sha256"],
+                    hex::encode(Sha256::digest(b"module.exports = 'captured-';"))
+                );
+                let identities = bindings[0]["denied_module_ids"].as_array().unwrap();
+                assert!(!identities.is_empty());
+                let denial = &modules["observed_denial"];
+                assert!(identities.contains(&denial["module_id"]));
+                assert_eq!(denial["resolution_kind"], "load");
+                assert!(denial["request_specifier"].is_string());
+                assert!(denial["referrer"].is_string());
+                assert_native_counterfactual_digest(&report, "incident-native-counterfactual/v5");
+                fixture.assert_no_repeated_effects();
+            }
+        }
+    }
+
+    #[test]
+    fn native_module_counterfactual_refuses_entry_unknown_and_request_spelling_selectors() {
+        let fixture = Fixture::new_with_sources(false, SourceMode::AutomaticCommonJs);
+        fixture.archive_original_authority_and_inputs();
+        for path in [
+            "app.js",
+            "missing.cjs",
+            "./replay-dependency.cjs",
+            "fs",
+            "replay-modules",
+        ] {
+            let output = fixture.module_counterfactual(&[path], None);
+            assert!(!output.status.success(), "{path}: {output:?}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["ok"], false);
+            assert!(report["error"].is_string());
+            assert!(report.get("execution").is_none());
+            assert!(report.get("counterfactual_digest").is_none());
+            fixture.assert_no_repeated_effects();
+        }
     }
 
     #[test]
