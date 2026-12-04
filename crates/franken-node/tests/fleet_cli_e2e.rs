@@ -8633,9 +8633,9 @@ fn fleet_http_epoch_barrier_certifies_quiescence_across_enrolled_supervisors_and
         FleetHttpServerControl, FleetNodeCredentials, serve_fleet_control_plane,
     };
     use frankenengine_node::control_plane::fleet_transport::{
-        FLEET_EPOCH_BARRIER_CERTIFIED_DRAIN_SCOPE, NATIVE_SESSION_DRAIN_ATTESTATION_SCHEMA,
-        FleetEpochCommitSigner, NativeSessionDrainAttestation, NativeSessionDrainCheckpoint,
-        SeqlockControlPage, fleet_application_checkpoint,
+        FLEET_EPOCH_BARRIER_CERTIFIED_DRAIN_SCOPE, FleetEpochCommitSigner,
+        NATIVE_SESSION_DRAIN_ATTESTATION_SCHEMA, NativeSessionDrainAttestation,
+        NativeSessionDrainCheckpoint, SeqlockControlPage, fleet_application_checkpoint,
     };
     use frankenengine_node::control_plane::fleet_transport_http::{
         FleetHttpEpochBarrierRequest, HttpFleetTransport,
@@ -8675,11 +8675,8 @@ fn fleet_http_epoch_barrier_certifies_quiescence_across_enrolled_supervisors_and
             .with_node_credentials(creds)
             .expect("attach enrolled node credentials")
             .with_epoch_commit_signer(
-                FleetEpochCommitSigner::new(
-                    "coordinator-cli",
-                    SigningKey::from_bytes(&[0x53; 32]),
-                )
-                .expect("coordinator signing identity"),
+                FleetEpochCommitSigner::new("coordinator-cli", SigningKey::from_bytes(&[0x53; 32]))
+                    .expect("coordinator signing identity"),
             )
             .expect("attach independent coordinator signer"),
     );
@@ -9069,9 +9066,10 @@ fn fleet_http_epoch_barrier_survives_coordinator_restart_and_refuses_stale_or_in
         FleetHttpServerControl, FleetNodeCredentials, serve_fleet_control_plane,
     };
     use frankenengine_node::control_plane::fleet_transport::{
-        FLEET_EPOCH_BARRIER_CERTIFIED_DRAIN_SCOPE, NATIVE_SESSION_DRAIN_ATTESTATION_SCHEMA,
-        FleetEpochCommitSigner, NativeSessionDrainAttestation, NativeSessionDrainCheckpoint,
-        SeqlockControlPage, fleet_action_log_checkpoint, fleet_application_checkpoint,
+        FLEET_EPOCH_BARRIER_CERTIFIED_DRAIN_SCOPE, FleetEpochCommitSigner,
+        NATIVE_SESSION_DRAIN_ATTESTATION_SCHEMA, NativeSessionDrainAttestation,
+        NativeSessionDrainCheckpoint, SeqlockControlPage, fleet_action_log_checkpoint,
+        fleet_application_checkpoint,
     };
     use frankenengine_node::control_plane::fleet_transport_durable::count_active_quarantine_actions;
     use frankenengine_node::control_plane::fleet_transport_http::{
@@ -9276,7 +9274,9 @@ fn fleet_http_epoch_barrier_survives_coordinator_restart_and_refuses_stale_or_in
     // only the coordinator's commit cache; no response is read from this socket.
     let body = serde_json::to_vec(&request_1).expect("first request body");
     let mut lost_response = TcpStream::connect(
-        base_url_1.strip_prefix("http://").expect("loopback coordinator"),
+        base_url_1
+            .strip_prefix("http://")
+            .expect("loopback coordinator"),
     )
     .expect("connect lost-response request");
     lost_response
@@ -9288,7 +9288,9 @@ fn fleet_http_epoch_barrier_survives_coordinator_restart_and_refuses_stale_or_in
         body.len(),
     )
     .expect("send lost-response request headers");
-    lost_response.write_all(&body).expect("send lost-response body");
+    lost_response
+        .write_all(&body)
+        .expect("send lost-response body");
     let commit_deadline = Instant::now() + Duration::from_secs(5);
     while service_1.seqlock_page().read_safepoint().control_epoch != 1 {
         assert!(
@@ -9301,7 +9303,9 @@ fn fleet_http_epoch_barrier_survives_coordinator_restart_and_refuses_stale_or_in
 
     // Export is read-only and supplies the independent comparison oracle. It
     // does not renew the original observations or execute another barrier.
-    let cert_1 = operator_1.export_epoch_commit(1).expect("export original commit");
+    let cert_1 = operator_1
+        .export_epoch_commit(1)
+        .expect("export original commit");
     assert_eq!(cert_1.certificate.pre_epoch, 0);
     assert_eq!(cert_1.certificate.committed_epoch, 1);
     assert_eq!(
@@ -9379,7 +9383,11 @@ fn fleet_http_epoch_barrier_survives_coordinator_restart_and_refuses_stale_or_in
             3 => conflict.stale_after = Duration::from_secs(302),
             4 => conflict.expected_action_log = None,
             5 => {
-                conflict.expected_action_log.as_mut().unwrap().actions_sha256 = "ff".repeat(32);
+                conflict
+                    .expected_action_log
+                    .as_mut()
+                    .unwrap()
+                    .actions_sha256 = "ff".repeat(32);
             }
             6 => {
                 conflict.expected_action_log.as_mut().unwrap().action_count += 1;

@@ -911,8 +911,11 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
         "const fs = require('fs'); const path = require('path'); fs.readFileSync(path.join('.', 'a')); eval('1+1');\n",
     )
     .expect("write index.js");
-    std::fs::write(scan_proj.join("package.json"), r#"{"dependencies":{"sharp":"^0.33"}}"#)
-        .expect("write package.json");
+    std::fs::write(
+        scan_proj.join("package.json"),
+        r#"{"dependencies":{"sharp":"^0.33"}}"#,
+    )
+    .expect("write package.json");
     let kit_with_proj = json_ok(
         dir.path(),
         &[

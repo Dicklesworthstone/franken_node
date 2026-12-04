@@ -421,14 +421,19 @@ impl AdmittedSafeModeProject {
     /// this relative scope adds restrictions and never grants file access.
     /// Do not canonicalize live paths here: a guest may rename an ancestor,
     /// but that must not detach execution from the retained operator scope.
-    pub fn enforce_relative_execution_scope(&self, directory: &std::path::Path) -> anyhow::Result<()> {
+    pub fn enforce_relative_execution_scope(
+        &self,
+        directory: &std::path::Path,
+    ) -> anyhow::Result<()> {
         use std::path::Component;
         anyhow::ensure!(
             !directory.is_absolute()
                 && directory.as_os_str().as_encoded_bytes().len() <= 4096
                 && !directory.as_os_str().as_encoded_bytes().contains(&0)
                 && directory.components().count() <= 128
-                && directory.components().all(|component| matches!(component, Component::Normal(_))),
+                && directory
+                    .components()
+                    .all(|component| matches!(component, Component::Normal(_))),
             "planned execution scope must be a bounded normalized project-relative directory"
         );
         let scope = self.root.join(directory);
@@ -626,10 +631,15 @@ impl GuestExecutionPermit {
 
     /// Keep the original package-directory scope alongside the selected file.
     /// The project scope already includes the root directory.
-    pub fn with_capsule_directory(mut self, relative: &std::path::Path) -> Result<Self, ContainmentDenial> {
+    pub fn with_capsule_directory(
+        mut self,
+        relative: &std::path::Path,
+    ) -> Result<Self, ContainmentDenial> {
         if relative != std::path::Path::new(".") {
             let valid = relative.to_str().is_some_and(|name| {
-                !name.is_empty() && name.len() <= 4096 && !name.contains(['\\', '\0'])
+                !name.is_empty()
+                    && name.len() <= 4096
+                    && !name.contains(['\\', '\0'])
                     && name.split('/').count() <= 128
                     && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
             });
@@ -656,7 +666,11 @@ impl GuestExecutionPermit {
                 target_path: self.project_scope.root().display().to_string(),
                 reason: format!("{err:#}"),
             })?;
-        for entrypoint in self.entrypoint.iter().chain(self.resolved_entrypoint.iter()) {
+        for entrypoint in self
+            .entrypoint
+            .iter()
+            .chain(self.resolved_entrypoint.iter())
+        {
             enforce_admitted_run_safe_mode(entrypoint).map_err(|err| ContainmentDenial {
                 scope_kind,
                 target_path: entrypoint.display().to_string(),
@@ -778,9 +792,9 @@ impl ContainmentGate {
                     && !text.contains('\0')
                     && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
                     && relative.components().count() <= 128
-                    && relative.components().all(|part| {
-                        matches!(part, std::path::Component::Normal(_))
-                    })
+                    && relative
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
             });
             if !valid {
                 return Err(deny(
@@ -858,11 +872,15 @@ pub(crate) fn enforce_admitted_run_safe_mode(entrypoint: &std::path::Path) -> an
 
 /// Recheck an authenticated directory operand and every enclosing safe-mode
 /// scope, including when its selected source has a different physical origin.
-pub(crate) fn enforce_admitted_directory_safe_mode(directory: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn enforce_admitted_directory_safe_mode(
+    directory: &std::path::Path,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        directory.is_absolute() && directory.components().all(|component| !matches!(
-            component, std::path::Component::CurDir | std::path::Component::ParentDir
-        )),
+        directory.is_absolute()
+            && directory.components().all(|component| !matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )),
         "admitted safe-mode directory must be an absolute resolved path"
     );
     enforce_safe_mode_ancestors(directory)
@@ -2723,13 +2741,9 @@ mod tests {
             std::fs::create_dir(&project).unwrap();
             let requested = std::path::Path::new("selected/app.cjs");
             let resolved = std::path::Path::new("captured/app.cjs");
-            let permit = ContainmentGate::acquire_deploy_capsule(
-                &project,
-                requested,
-                resolved,
-                None,
-            )
-            .unwrap();
+            let permit =
+                ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None)
+                    .unwrap();
             assert_eq!(permit.scope_kind(), ContainmentScopeKind::DeployRelease);
             assert_eq!(permit.project_root(), project.as_path());
             assert_eq!(permit.entrypoint(), Some(project.join(requested).as_path()));
@@ -2762,7 +2776,9 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let file = std::path::Path::new("physical/app.cjs");
         let permit = ContainmentGate::acquire_deploy_capsule(&root, file, file, None).unwrap();
-        let retained = permit.with_capsule_directory(std::path::Path::new("requested/pkg")).unwrap();
+        let retained = permit
+            .with_capsule_directory(std::path::Path::new("requested/pkg"))
+            .unwrap();
         let _controller = block_deploy_capsule_scope(&root.join("requested/pkg"));
         assert!(retained.recheck().is_err());
     }
@@ -2779,13 +2795,9 @@ mod tests {
         std::fs::write(&anchor, "").unwrap();
         let requested = std::path::Path::new("retired/app.cjs");
         let resolved = std::path::Path::new("original/app.cjs");
-        let permit = ContainmentGate::acquire_deploy_capsule(
-            &project,
-            requested,
-            resolved,
-            Some(&anchor),
-        )
-        .unwrap();
+        let permit =
+            ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, Some(&anchor))
+                .unwrap();
         std::fs::rename(&anchor, operator.join("retained.lock")).unwrap();
         permit.recheck().unwrap();
         let state = block_deploy_capsule_scope(&operator);
@@ -2808,14 +2820,12 @@ mod tests {
             let project = directory.path().canonicalize().unwrap();
             let requested = std::path::Path::new("selected/app.cjs");
             let resolved = std::path::Path::new("captured/app.cjs");
-            let permit = ContainmentGate::acquire_deploy_capsule(
-                &project,
-                requested,
-                resolved,
-                None,
-            )
-            .unwrap();
-            let state = project.join(parent).join(".franken-node/safe-mode/state.json");
+            let permit =
+                ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None)
+                    .unwrap();
+            let state = project
+                .join(parent)
+                .join(".franken-node/safe-mode/state.json");
             std::fs::create_dir_all(state.parent().unwrap()).unwrap();
             std::fs::write(&state, "{\"truncated\":").unwrap();
             let denial = permit.recheck().unwrap_err();
@@ -2837,19 +2847,13 @@ mod tests {
         std::os::unix::fs::symlink("elsewhere", project.join("selected")).unwrap();
         let requested = std::path::Path::new("selected/app.cjs");
         let resolved = std::path::Path::new("captured/app.cjs");
-        let permit = ContainmentGate::acquire_deploy_capsule(
-            &project,
-            requested,
-            resolved,
-            None,
-        )
-        .unwrap();
+        let permit =
+            ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None).unwrap();
         let state = block_deploy_capsule_scope(&project.join("captured"));
         let denial = permit.recheck().unwrap_err();
         assert!(denial.reason.contains(state.to_str().unwrap()), "{denial}");
         assert!(
-            ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None)
-                .is_err()
+            ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None).is_err()
         );
         assert!(!project.join(requested).exists());
         assert!(!project.join(resolved).exists());
@@ -2878,13 +2882,8 @@ mod tests {
             let invalid = std::path::Path::new(&invalid);
             for (requested, resolved) in [(invalid, valid), (valid, invalid)] {
                 assert!(
-                    ContainmentGate::acquire_deploy_capsule(
-                        &project,
-                        requested,
-                        resolved,
-                        None,
-                    )
-                    .is_err(),
+                    ContainmentGate::acquire_deploy_capsule(&project, requested, resolved, None,)
+                        .is_err(),
                     "requested={requested:?} resolved={resolved:?}"
                 );
             }

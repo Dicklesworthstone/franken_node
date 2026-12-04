@@ -118,7 +118,9 @@ fn main() -> Result<(), String> {
             "{SOURCE_GIT_SHA} {declared} does not match FrankenNode repository HEAD {observed}"
         ));
     }
-    let git_sha = declared.or(observed).unwrap_or_else(|| "unknown".to_owned());
+    let git_sha = declared
+        .or(observed)
+        .unwrap_or_else(|| "unknown".to_owned());
 
     println!("cargo:rustc-env=FRANKEN_NODE_GIT_SHA={git_sha}");
     Ok(())

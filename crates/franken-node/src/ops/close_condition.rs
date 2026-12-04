@@ -1040,10 +1040,8 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
     if total_test_cases == 0 {
         blocking_findings.push("compatibility corpus has zero test cases".to_string());
     }
-    let measured_rate = super::compat_corpus_run::unrounded_pass_rate_pct(
-        passed_test_cases,
-        total_test_cases,
-    );
+    let measured_rate =
+        super::compat_corpus_run::unrounded_pass_rate_pct(passed_test_cases, total_test_cases);
     if measured_rate < required_pass_rate_pct {
         blocking_findings.push(format!(
             "compatibility corpus pass rate {pass_rate_pct:.2}% is below required {required_pass_rate_pct:.2}% ({passed_test_cases}/{total_test_cases} passed)"

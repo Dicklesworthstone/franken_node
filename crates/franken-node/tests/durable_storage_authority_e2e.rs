@@ -554,9 +554,8 @@ fn write_legacy_registry(path: &std::path::Path, registry: &TrustCardRegistry) {
 /// damage or an old installation. Every fault is committed in the real store.
 fn damage_registry_rows(path: &std::path::Path, sql: &str) {
     use fsqlite::compat::TransactionExt as _;
-    let connection =
-        fsqlite::Connection::open(durable_store_path(path).to_string_lossy().as_ref())
-            .expect("open fault injection connection");
+    let connection = fsqlite::Connection::open(durable_store_path(path).to_string_lossy().as_ref())
+        .expect("open fault injection connection");
     connection.query("PRAGMA journal_mode=WAL;").expect("WAL");
     connection.query("PRAGMA synchronous=FULL;").expect("FULL");
     let mut tx = connection.transaction().expect("fault transaction");
@@ -647,7 +646,10 @@ fn takeover_rejects_missing_rows_or_schema_before_legacy_import_or_stale_write()
         damage_registry_rows(&path, damage);
         let error = load(&path).expect_err("incomplete authority must refuse");
         assert!(error.contains("authority"), "{damage}: {error}");
-        assert!(stale.persist_authoritative_state(&path).is_err(), "{damage}");
+        assert!(
+            stale.persist_authoritative_state(&path).is_err(),
+            "{damage}"
+        );
         assert!(durable_store_authority_path(&path).is_file());
     }
 }
@@ -737,8 +739,7 @@ fn interrupted_or_invalid_takeover_never_reinitializes_from_retained_legacy() {
     persisted_registry(1_000)
         .persist_authoritative_state(&donor_path)
         .expect("donor");
-    let valid_marker =
-        fs::read(durable_store_authority_path(&donor_path)).expect("actual marker");
+    let valid_marker = fs::read(durable_store_authority_path(&donor_path)).expect("actual marker");
     for marker_bytes in [
         valid_marker,
         Vec::new(),
@@ -779,7 +780,10 @@ fn open_authority_handle_refuses_removed_or_replaced_database_before_mutation() 
             })
             .is_err()
     );
-    assert!(!ran.get(), "missing authority refuses before invoking the writer");
+    assert!(
+        !ran.get(),
+        "missing authority refuses before invoking the writer"
+    );
     fs::write(&db, []).expect("replace with empty database");
     assert!(
         store.load_state().is_err(),

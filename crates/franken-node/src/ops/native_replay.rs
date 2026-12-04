@@ -6036,7 +6036,11 @@ mod engine {
                     stopped.verification_scope,
                     NATIVE_COUNTERFACTUAL_FAILURE_SCOPE,
                 );
-                assert!(stopped.baseline.satisfies_certified_guest_exception_prefix());
+                assert!(
+                    stopped
+                        .baseline
+                        .satisfies_certified_guest_exception_prefix()
+                );
                 assert!(!stopped.baseline.satisfies_policy_equivalence());
                 assert_eq!(stopped.baseline.verification_scope, "guest_failure_prefix");
                 assert_eq!(
@@ -6047,8 +6051,16 @@ mod engine {
                 assert_eq!(stopped.consumed_host_effects, 1);
                 assert_eq!(stopped.unused_original_host_effects, 1);
                 assert_eq!(stopped.console_output.len(), 1);
-                assert!(stopped.console_output[0].message.contains("frozen-dependency"));
-                assert!(stopped.console_output[0].message.contains("captured-before-throw"));
+                assert!(
+                    stopped.console_output[0]
+                        .message
+                        .contains("frozen-dependency")
+                );
+                assert!(
+                    stopped.console_output[0]
+                        .message
+                        .contains("captured-before-throw")
+                );
                 assert!(stopped.execution_value.is_none());
                 assert!(stopped.execution_value_matches_original.is_none());
                 assert!(!stopped.console_matches_original);
@@ -6116,7 +6128,8 @@ mod engine {
                 let quiet = record_frozen_exception(quiet_root.path(), "throw 'quiet';");
                 let quiet_payload: NativeReplayPayload =
                     serde_json::from_str(&quiet.payload_json).unwrap();
-                let CapturedAttempt::UncaughtException(quiet_failure) = &quiet_payload.expected else {
+                let CapturedAttempt::UncaughtException(quiet_failure) = &quiet_payload.expected
+                else {
                     panic!("quiet fixture must fail");
                 };
                 let quiet_randomness = &quiet_failure
@@ -6128,7 +6141,11 @@ mod engine {
                     panic!("original fixture must fail");
                 };
                 assert_ne!(
-                    &failure.failure_context.as_ref().unwrap().randomness_transcript,
+                    &failure
+                        .failure_context
+                        .as_ref()
+                        .unwrap()
+                        .randomness_transcript,
                     quiet_randomness,
                     "the original must have a genuinely different randomness prefix",
                 );

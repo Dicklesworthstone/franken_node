@@ -21,6 +21,8 @@ use crate::security::impossible_default::{
     configured_child_process_spawn_admission_in_active_containment_from_authenticated_run_key,
 };
 use crate::storage::frankensqlite_adapter::FrankensqliteAdapter;
+#[cfg(all(unix, any(feature = "engine", test)))]
+use crate::supply_chain::module_resolution_graph::file_resolution::source_graph;
 #[cfg(feature = "engine")]
 use crate::supply_chain::registry_artifact::ArtifactRuntimeAuthority;
 use crate::supply_chain::registry_artifact::{
@@ -77,8 +79,6 @@ use frankenengine_extension_host::process_spawn::{
     ProcessSpawnError, ProcessSpawnLimits, ProcessSpawnOutcome, ProcessSpawnPolicy,
     ProcessSpawnProvider, ProcessSpawnRequest, ProcessSpawnResponse, ProcessStdioMode,
 };
-#[cfg(all(unix, any(feature = "engine", test)))]
-use crate::supply_chain::module_resolution_graph::file_resolution::source_graph;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 #[cfg(feature = "engine")]
@@ -4931,7 +4931,10 @@ impl RunProjectPaths {
                 // Capsule replay already validates relative module paths.
                 // Keep this boundary explicit before creating logical origins;
                 // never canonicalize or read a guest source path here.
-                for relative in [graph.admitted_entrypoint(), report.resolved_entrypoint.path.as_str()] {
+                for relative in [
+                    graph.admitted_entrypoint(),
+                    report.resolved_entrypoint.path.as_str(),
+                ] {
                     validate_guest_source_spelling(Path::new(relative))?;
                     anyhow::ensure!(
                         !relative.is_empty()
@@ -4973,7 +4976,8 @@ impl RunProjectPaths {
             paths.publisher_source = Some(RunPublisherSource {
                 entrypoint_sha256: crate::supply_chain::registry_artifact::artifact_sha256(source),
                 resolved_entrypoint: paths.project_root.join(&report.resolved_entrypoint.path),
-                requested_directory: (report.entrypoint != "." && graph.admitted_entrypoint() != report.entrypoint)
+                requested_directory: (report.entrypoint != "."
+                    && graph.admitted_entrypoint() != report.entrypoint)
                     .then(|| paths.project_root.join(&report.entrypoint)),
             });
             Ok(paths)
@@ -5057,7 +5061,8 @@ impl RunProjectPaths {
     ) -> Result<source_graph::CapturedModuleGraph> {
         let root = self.project_root();
         let file_graph = source_graph::capture(root, file, options.clone())?;
-        if !self.targets_package_main() || pin.is_none_or(|pin| pin == file_graph.report().input_hash)
+        if !self.targets_package_main()
+            || pin.is_none_or(|pin| pin == file_graph.report().input_hash)
         {
             return Ok(file_graph);
         }
@@ -10147,18 +10152,21 @@ fn prepare_native_frozen_modules(
                 ..GraphOptions::default()
             };
             if let Some(verified) = admitted_source_snapshot.and_then(|snapshot| {
-                snapshot.verify_live_and_reconstruct(root, entrypoint, &options, expected_graph_hash)
+                snapshot
+                    .verify_live_and_reconstruct(root, entrypoint, &options, expected_graph_hash)
                     .or_else(|| {
                         if !project_paths.targets_package_main() || expected_graph_hash.is_none() {
                             return None;
                         }
-                        snapshot.verify_live_and_reconstruct(root, ".", &options, expected_graph_hash)
+                        snapshot
+                            .verify_live_and_reconstruct(root, ".", &options, expected_graph_hash)
                             .filter(|graph| graph.admitted_entrypoint() == entrypoint)
                     })
             }) {
                 verified
             } else {
-                project_paths.capture_frozen_source(entrypoint, options, expected_graph_hash)
+                project_paths
+                    .capture_frozen_source(entrypoint, options, expected_graph_hash)
                     .map_err(|error| format!("Frozen module graph capture failed: {error:#}"))?
             }
         };
@@ -13573,20 +13581,21 @@ impl EngineDispatcher {
                     .revalidate_source_graph()
                     .context("reauthenticate publisher source before native-session admission")?
             } else {
-                project_paths.capture_frozen_source(
-                    entrypoint,
-                    GraphOptions {
-                        symlink_policy: if config.runtime.frozen_module_symlinks == Some(true) {
-                            SymlinkPolicy::Contained
-                        } else {
-                            SymlinkPolicy::Reject
+                project_paths
+                    .capture_frozen_source(
+                        entrypoint,
+                        GraphOptions {
+                            symlink_policy: if config.runtime.frozen_module_symlinks == Some(true) {
+                                SymlinkPolicy::Contained
+                            } else {
+                                SymlinkPolicy::Reject
+                            },
+                            additional_conditions: config.runtime.module_conditions.clone(),
+                            ..GraphOptions::default()
                         },
-                        additional_conditions: config.runtime.module_conditions.clone(),
-                        ..GraphOptions::default()
-                    },
-                    config.runtime.frozen_module_graph_hash.as_deref(),
-                )
-                .context("capture frozen source before native-session admission")?
+                        config.runtime.frozen_module_graph_hash.as_deref(),
+                    )
+                    .context("capture frozen source before native-session admission")?
             };
             trust_requirements.verify_operator_module_paths_under_canonical_root(
                 root,
@@ -16499,9 +16508,8 @@ impl EngineDispatcher {
                     if host_effect_ledger.is_some()
                         && process_spawn_admission.is_some()
                         && let Some(emitter) = effect_wal.as_ref()
-                        && let Err(reason) = emitter.seal_process_outcomes(
-                            orchestrator.last_failed_host_effect_journal(),
-                        )
+                        && let Err(reason) = emitter
+                            .seal_process_outcomes(orchestrator.last_failed_host_effect_journal())
                     {
                         tracing::warn!(
                             execution_mode = "native",
@@ -17032,7 +17040,8 @@ impl EngineDispatcher {
                         .unwrap_or_else(|_| b"process-request-serialization-error".to_vec());
                     let args_hash = content_hash(&request_bytes);
                     let Some(admission) = process_spawn_admission else {
-                        if !matches!(outcome, Err(error) if !process_spawn_error_may_have_effect(error)) {
+                        if !matches!(outcome, Err(error) if !process_spawn_error_may_have_effect(error))
+                        {
                             anyhow::bail!(
                                 "native process receipt {seq} could not be appended: authenticated admission is missing for a possibly effectful outcome"
                             );
@@ -17811,9 +17820,7 @@ mod tests {
             .unwrap();
             std::fs::write(
                 dependency.join("package.json"),
-                format!(
-                    r#"{{"name":"fixture","version":"2.0.0","main":"index.{extension}"}}"#
-                ),
+                format!(r#"{{"name":"fixture","version":"2.0.0","main":"index.{extension}"}}"#),
             )
             .unwrap();
             let entrypoint = format!("app.{extension}");
@@ -17827,14 +17834,12 @@ mod tests {
             let pin = graph.report().input_hash.clone();
             let identities = CapturedPackageIdentities::from_graph(&graph);
             let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
-            let tracker = Arc::new(
-                RuntimePackageAttributionTracker::from_captured_resolver(
-                    root.path(),
-                    &pin,
-                    &resolver.module_attribution_specs(),
-                    &identities,
-                ),
-            );
+            let tracker = Arc::new(RuntimePackageAttributionTracker::from_captured_resolver(
+                root.path(),
+                &pin,
+                &resolver.module_attribution_specs(),
+                &identities,
+            ));
             let policy = AttributingModulePolicyHook {
                 inner: Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
                     RuntimeCapability::ModuleLoad,
@@ -20609,10 +20614,8 @@ mod tests {
                 runtime_millis: 1_000,
             }),
         ] {
-            let refused_before_dispatch = matches!(
-                &outcome,
-                Err(ProcessSpawnError::CapabilityMissing { .. })
-            );
+            let refused_before_dispatch =
+                matches!(&outcome, Err(ProcessSpawnError::CapabilityMissing { .. }));
             let ledger = EngineDispatcher::build_host_effect_journal_ledger(
                 "process-grant-used",
                 &[HostEffectJournalEntry::ProcessSpawn {
@@ -25888,31 +25891,51 @@ exec "$2" pinned-worker-image"#,
     #[cfg(unix)]
     #[test]
     fn frozen_directory_checks_the_operator_pin_and_the_selected_file() {
-        use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{GraphOptions, capture};
+        use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
+            GraphOptions, capture,
+        };
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         std::fs::write(root.join("package.json"), r#"{"main":"app.cjs"}"#).unwrap();
         std::fs::write(root.join("app.cjs"), "module.exports=42;").unwrap();
         std::fs::write(root.join("other.cjs"), "module.exports=42;").unwrap();
         let paths = RunProjectPaths::resolve(Path::new("."), root).unwrap();
-        let pinned = |operand| capture(root, operand, GraphOptions::default()).unwrap().report().input_hash.clone();
+        let pinned = |operand| {
+            capture(root, operand, GraphOptions::default())
+                .unwrap()
+                .report()
+                .input_hash
+                .clone()
+        };
         let file_pin = pinned("app.cjs");
         let package_pin = pinned(".");
         assert_ne!(file_pin, package_pin);
         for pin in [&file_pin, &package_pin] {
-            let selected = paths.capture_frozen_source("app.cjs", GraphOptions::default(), Some(pin)).unwrap();
+            let selected = paths
+                .capture_frozen_source("app.cjs", GraphOptions::default(), Some(pin))
+                .unwrap();
             assert_eq!(&selected.report().input_hash, pin);
             assert_eq!(selected.admitted_entrypoint(), "app.cjs");
         }
         let file_paths = RunProjectPaths::resolve(Path::new("app.cjs"), root).unwrap();
-        let file = file_paths.capture_frozen_source("app.cjs", GraphOptions::default(), None).unwrap();
+        let file = file_paths
+            .capture_frozen_source("app.cjs", GraphOptions::default(), None)
+            .unwrap();
         assert_eq!(file.report().input_hash, file_pin);
 
         std::fs::write(root.join("package.json"), r#"{"main":"other.cjs"}"#).unwrap();
-        assert!(paths.capture_frozen_source("app.cjs", GraphOptions::default(), Some(&package_pin)).is_err());
+        assert!(
+            paths
+                .capture_frozen_source("app.cjs", GraphOptions::default(), Some(&package_pin))
+                .is_err()
+        );
         // Even an exact pin for the replacement cannot change the supervisor's
         // admitted file after it was selected.
-        assert!(paths.capture_frozen_source("app.cjs", GraphOptions::default(), Some(&pinned("."))).is_err());
+        assert!(
+            paths
+                .capture_frozen_source("app.cjs", GraphOptions::default(), Some(&pinned(".")))
+                .is_err()
+        );
     }
 
     #[test]

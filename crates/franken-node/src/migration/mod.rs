@@ -30,8 +30,8 @@ mod smoke_sequence;
 mod smoke_words;
 
 use smoke_words::{
-    PackageScriptRuntime, PackageScriptShellToken, PackageScriptShellTokenKind,
-    is_script_operand, package_script_runtime_from_word, parse_migration_smoke_invocation,
+    PackageScriptRuntime, PackageScriptShellToken, PackageScriptShellTokenKind, is_script_operand,
+    package_script_runtime_from_word, parse_migration_smoke_invocation,
     tokenize_package_script_command,
 };
 
@@ -681,15 +681,21 @@ impl MigrationRuntimeSmokePlan {
 
     fn resolve_step(&self, step: &PlannedSmokeStep) -> anyhow::Result<MigrationRuntimeSmokeTarget> {
         let PlannedSmokeStep::Script(script) = step else {
-            let PlannedSmokeStep::Resolved(target) = step else { unreachable!() };
+            let PlannedSmokeStep::Resolved(target) = step else {
+                unreachable!()
+            };
             return Ok(target.clone());
         };
         let mut target = if smoke_directory::explicit(&script.entry_path) {
             let selected = smoke_directory::resolve(&self.working_dir, &script.entry_path)?;
             MigrationRuntimeSmokeTarget {
                 working_dir: self.working_dir.clone(),
-                display: format!("{}:{} -> {}", self.manifest_display, script.label,
-                    relative_display(&self.project_root, &selected)),
+                display: format!(
+                    "{}:{} -> {}",
+                    self.manifest_display,
+                    script.label,
+                    relative_display(&self.project_root, &selected)
+                ),
                 entry_path: selected,
                 invocation: SmokeInvocation::Directory(script.entry_path.clone()),
                 guest_args: Vec::new(),
@@ -708,11 +714,15 @@ impl MigrationRuntimeSmokePlan {
 
     fn check_script_guard(&self) -> anyhow::Result<()> {
         if let (Some(path), Some(expected)) = (&self.manifest_path, &self.script_guard) {
-            anyhow::ensure!(std::fs::canonicalize(path)? == *path && path.is_file(),
-                "selected smoke manifest moved or became an alias during execution");
+            anyhow::ensure!(
+                std::fs::canonicalize(path)? == *path && path.is_file(),
+                "selected smoke manifest moved or became an alias during execution"
+            );
             let manifest = smoke_sequence::read_regular_json(path, "selected smoke manifest")?;
-            anyhow::ensure!(manifest.get("scripts") == Some(expected),
-                "package scripts or lifecycle hooks changed after smoke planning; later commands were not executed");
+            anyhow::ensure!(
+                manifest.get("scripts") == Some(expected),
+                "package scripts or lifecycle hooks changed after smoke planning; later commands were not executed"
+            );
         }
         Ok(())
     }
@@ -726,15 +736,21 @@ impl MigrationRuntimeSmokePlan {
             let (path, directory_operand) = match step {
                 PlannedSmokeStep::Resolved(target) => (target.entry_path.clone(), false),
                 PlannedSmokeStep::Script(script) => (
-                    self.working_dir.join(&script.entry_path), smoke_directory::explicit(&script.entry_path),
+                    self.working_dir.join(&script.entry_path),
+                    smoke_directory::explicit(&script.entry_path),
                 ),
             };
             let normalized: PathBuf = path.components().collect();
-            let directory = if directory_operand { normalized.as_path() } else {
-                normalized.parent().ok_or_else(|| anyhow::anyhow!("smoke entry has no parent"))?
+            let directory = if directory_operand {
+                normalized.as_path()
+            } else {
+                normalized
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("smoke entry has no parent"))?
             };
             directories.insert(directory.strip_prefix(&self.project_root)?.to_owned());
-            if !directory_operand && let Ok(resolved) = path.canonicalize()
+            if !directory_operand
+                && let Ok(resolved) = path.canonicalize()
                 && resolved.starts_with(&self.project_root)
                 && let Some(parent) = resolved.parent()
             {
@@ -745,8 +761,10 @@ impl MigrationRuntimeSmokePlan {
             for ancestor in directory.ancestors() {
                 match ancestor.canonicalize() {
                     Ok(resolved) => {
-                        anyhow::ensure!(resolved.starts_with(&self.project_root) && resolved.is_dir(),
-                            "planned smoke scope escapes its project or has a non-directory ancestor");
+                        anyhow::ensure!(
+                            resolved.starts_with(&self.project_root) && resolved.is_dir(),
+                            "planned smoke scope escapes its project or has a non-directory ancestor"
+                        );
                         let future = resolved.join(directory.strip_prefix(ancestor)?);
                         directories.insert(future.strip_prefix(&self.project_root)?.to_owned());
                         break;
@@ -1128,9 +1146,8 @@ fn run_rewrite_with_inventory(
                 );
             }
 
-            let (mut script_rewrites, script_reviews) = collect_package_script_rewrites(
-                &manifest, path.parent().unwrap_or(project_path),
-            );
+            let (mut script_rewrites, script_reviews) =
+                collect_package_script_rewrites(&manifest, path.parent().unwrap_or(project_path));
             for detail in script_reviews {
                 manual_review_items = manual_review_items.saturating_add(1);
                 push_bounded(
@@ -1293,10 +1310,15 @@ fn run_rewrite_with_inventory(
                 rewrites_applied = rewrites_applied.saturating_add(1);
             }
 
-            let rewrite_detail = if rewrite_action == MigrationRewriteAction::RewriteCommonJsRequire {
-                format!("normalized {rewrite_count} CommonJS builtin specifier(s) without changing module format or load order")
+            let rewrite_detail = if rewrite_action == MigrationRewriteAction::RewriteCommonJsRequire
+            {
+                format!(
+                    "normalized {rewrite_count} CommonJS builtin specifier(s) without changing module format or load order"
+                )
             } else {
-                format!("rewrote {rewrite_count} ESM import/export specifier(s) for runtime compatibility")
+                format!(
+                    "rewrote {rewrite_count} ESM import/export specifier(s) for runtime compatibility"
+                )
             };
             push_bounded(
                 &mut entries,
@@ -1497,16 +1519,23 @@ fn execute_migration_runtime_smoke_guarded(
     })?;
     #[cfg(target_os = "linux")]
     return execute_migration_runtime_smoke_plan_guarded(
-        &native_executable, &plan, original_control, None,
+        &native_executable,
+        &plan,
+        original_control,
+        None,
         Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT,
     );
     #[cfg(not(target_os = "linux"))]
     {
-        anyhow::ensure!(plan.steps.len() == 1,
-            "sequential native smoke currently requires Linux process supervision");
+        anyhow::ensure!(
+            plan.steps.len() == 1,
+            "sequential native smoke currently requires Linux process supervision"
+        );
         plan.check_script_guard()?;
         execute_migration_runtime_smoke_with_target_guarded(
-            &native_executable, &plan.resolve_step(&plan.steps[0])?, original_control,
+            &native_executable,
+            &plan.resolve_step(&plan.steps[0])?,
+            original_control,
         )
     }
 }
@@ -1524,8 +1553,12 @@ fn execute_migration_runtime_smoke_plan_guarded(
     let directories = plan.scope_directories()?;
     let resolved_original = std::cell::RefCell::new(BTreeSet::<PathBuf>::new());
     let control = || -> anyhow::Result<()> {
-        if let Some(original_control) = original_control { original_control()?; }
-        for directory in &directories { stage.enforce_relative_execution_scope(directory)?; }
+        if let Some(original_control) = original_control {
+            original_control()?;
+        }
+        for directory in &directories {
+            stage.enforce_relative_execution_scope(directory)?;
+        }
         if let Some(original) = original_project {
             original.enforce_reference_execution()?;
             for directory in resolved_original.borrow().iter() {
@@ -1534,28 +1567,42 @@ fn execute_migration_runtime_smoke_plan_guarded(
         }
         Ok(())
     };
-    let steps = smoke_sequence::run(&plan.steps, deadline, MIGRATION_RUNTIME_PIPE_DRAIN_TIMEOUT, &control, |_, step| {
-        plan.check_script_guard()?;
-        let target = plan.resolve_step(step)?;
-        // The generated target's physical scope may differ from its planned
-        // lexical path. Retain that corresponding original scope as well.
-        if original_project.is_some() {
-            let parent = target.entry_path.parent().ok_or_else(|| anyhow::anyhow!("smoke entry has no parent"))?;
-            resolved_original.borrow_mut().insert(parent.strip_prefix(&plan.project_root)?.to_owned());
-        }
-        Ok(smoke_sequence::PreparedStep {
-            command: native_migration_smoke_command(native_executable, &target)?,
-            entry_path: target.entry_path,
-            display: target.display,
-            arguments: target.guest_args,
-        })
-    })?;
+    let steps = smoke_sequence::run(
+        &plan.steps,
+        deadline,
+        MIGRATION_RUNTIME_PIPE_DRAIN_TIMEOUT,
+        &control,
+        |_, step| {
+            plan.check_script_guard()?;
+            let target = plan.resolve_step(step)?;
+            // The generated target's physical scope may differ from its planned
+            // lexical path. Retain that corresponding original scope as well.
+            if original_project.is_some() {
+                let parent = target
+                    .entry_path
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("smoke entry has no parent"))?;
+                resolved_original
+                    .borrow_mut()
+                    .insert(parent.strip_prefix(&plan.project_root)?.to_owned());
+            }
+            Ok(smoke_sequence::PreparedStep {
+                command: native_migration_smoke_command(native_executable, &target)?,
+                entry_path: target.entry_path,
+                display: target.display,
+                arguments: target.guest_args,
+            })
+        },
+    )?;
     let first = &steps[0];
     let receipt = if steps.len() == 1 {
         MigrationRuntimeSmokeReceipt {
             schema_version: "franken-node/migrate-validate-runtime-smoke/v1".into(),
-            runtime: "franken-node".into(), target: first.target.clone(), exit_code: first.exit_code,
-            stdout_sha256: first.stdout_sha256.clone(), stderr_sha256: first.stderr_sha256.clone(),
+            runtime: "franken-node".into(),
+            target: first.target.clone(),
+            exit_code: first.exit_code,
+            stdout_sha256: first.stdout_sha256.clone(),
+            stderr_sha256: first.stderr_sha256.clone(),
             steps: Vec::new(),
         }
     } else {
@@ -1564,22 +1611,43 @@ fn execute_migration_runtime_smoke_plan_guarded(
             hash.update(b"franken-node/migrate-validate-runtime-smoke/sequence-output-sha256/v2\0");
             update_sha256_len_prefixed(&mut hash, field);
             hash.update((hashes.len() as u64).to_le_bytes());
-            for digest in hashes { update_sha256_len_prefixed(&mut hash, digest.as_bytes()); }
+            for digest in hashes {
+                update_sha256_len_prefixed(&mut hash, digest.as_bytes());
+            }
             hex::encode(hash.finalize())
         };
         MigrationRuntimeSmokeReceipt {
             schema_version: "franken-node/migrate-validate-runtime-smoke/v2".into(),
-            runtime: "franken-node".into(), target: format!("{} ({} sequential commands)", first.target, steps.len()),
+            runtime: "franken-node".into(),
+            target: format!("{} ({} sequential commands)", first.target, steps.len()),
             exit_code: 0,
-            stdout_sha256: summary_hash(b"stdout", steps.iter().map(|step| step.stdout_sha256.as_str()).collect()),
-            stderr_sha256: summary_hash(b"stderr", steps.iter().map(|step| step.stderr_sha256.as_str()).collect()),
+            stdout_sha256: summary_hash(
+                b"stdout",
+                steps
+                    .iter()
+                    .map(|step| step.stdout_sha256.as_str())
+                    .collect(),
+            ),
+            stderr_sha256: summary_hash(
+                b"stderr",
+                steps
+                    .iter()
+                    .map(|step| step.stderr_sha256.as_str())
+                    .collect(),
+            ),
             steps,
         }
     };
     verify_runtime_smoke_receipt_round_trip(&receipt)?;
-    anyhow::ensure!(Instant::now() < deadline, "native smoke receipt exhausted sequence deadline");
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "native smoke receipt exhausted sequence deadline"
+    );
     control()?;
-    anyhow::ensure!(Instant::now() < deadline, "native smoke final control exhausted sequence deadline");
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "native smoke final control exhausted sequence deadline"
+    );
     Ok(receipt)
 }
 
@@ -1643,9 +1711,13 @@ fn execute_migration_runtime_smoke_with_target_guarded(
     smoke_target: &MigrationRuntimeSmokeTarget,
     original_control: Option<&dyn Fn() -> anyhow::Result<()>>,
 ) -> anyhow::Result<MigrationRuntimeSmokeReceipt> {
-    execute_migration_runtime_smoke_plan_guarded(native_executable,
-        &MigrationRuntimeSmokePlan::single(smoke_target.clone()), original_control, None,
-        Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT)
+    execute_migration_runtime_smoke_plan_guarded(
+        native_executable,
+        &MigrationRuntimeSmokePlan::single(smoke_target.clone()),
+        original_control,
+        None,
+        Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1761,8 +1833,12 @@ mod smoke_safe_mode_tests {
 
     fn block_scope(directory: &Path) {
         let mut controller = SafeModeController::with_default_config();
-        controller.enter_safe_mode(SafeModeEntryReason::ExplicitFlag,
-            "2026-12-01T00:00:00Z", "trusted", Vec::new());
+        controller.enter_safe_mode(
+            SafeModeEntryReason::ExplicitFlag,
+            "2026-12-01T00:00:00Z",
+            "trusted",
+            Vec::new(),
+        );
         let state = directory.join(".franken-node/safe-mode/state.json");
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(state, serde_json::to_vec(&controller).unwrap()).unwrap();
@@ -1772,20 +1848,49 @@ mod smoke_safe_mode_tests {
     fn compound_smoke_plan_defers_generated_files_and_refuses_recipe_drift() {
         let root = tempfile::tempdir().unwrap();
         let manifest = root.path().join("package.json");
-        std::fs::write(&manifest, r#"{"scripts":{"smoke":"node setup.cjs && node generated/check.cjs --json ''"}}"#).unwrap();
+        std::fs::write(
+            &manifest,
+            r#"{"scripts":{"smoke":"node setup.cjs && node generated/check.cjs --json ''"}}"#,
+        )
+        .unwrap();
         std::fs::write(root.path().join("setup.cjs"), "console.log('setup');").unwrap();
         let plan = select_migration_runtime_smoke_plan(root.path()).unwrap();
         assert_eq!(plan.steps.len(), 2);
         assert!(plan.resolve_step(&plan.steps[0]).is_ok());
         assert!(plan.resolve_step(&plan.steps[1]).is_err());
         std::fs::create_dir(root.path().join("generated")).unwrap();
-        std::fs::write(root.path().join("generated/check.cjs"), "console.log('generated');").unwrap();
-        assert_eq!(plan.resolve_step(&plan.steps[1]).unwrap().guest_args, ["--json", ""]);
+        std::fs::write(
+            root.path().join("generated/check.cjs"),
+            "console.log('generated');",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.resolve_step(&plan.steps[1]).unwrap().guest_args,
+            ["--json", ""]
+        );
         plan.check_script_guard().unwrap();
-        std::fs::write(&manifest, r#"{"scripts":{"smoke":"node setup.cjs && node other.cjs"}}"#).unwrap();
-        assert!(plan.check_script_guard().unwrap_err().to_string().contains("changed after smoke planning"));
-        std::fs::write(&manifest, r#"{"scripts":{"smoke":"node absent.cjs && echo unsupported"}}"#).unwrap();
-        assert!(select_migration_runtime_smoke_plan(root.path()).unwrap_err().to_string().contains("cannot preserve"));
+        std::fs::write(
+            &manifest,
+            r#"{"scripts":{"smoke":"node setup.cjs && node other.cjs"}}"#,
+        )
+        .unwrap();
+        assert!(
+            plan.check_script_guard()
+                .unwrap_err()
+                .to_string()
+                .contains("changed after smoke planning")
+        );
+        std::fs::write(
+            &manifest,
+            r#"{"scripts":{"smoke":"node absent.cjs && echo unsupported"}}"#,
+        )
+        .unwrap();
+        assert!(
+            select_migration_runtime_smoke_plan(root.path())
+                .unwrap_err()
+                .to_string()
+                .contains("cannot preserve")
+        );
     }
 
     #[test]
@@ -1794,14 +1899,24 @@ mod smoke_safe_mode_tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("restricted/child")).unwrap();
         symlink("restricted/child", root.path().join("alias")).unwrap();
-        std::fs::write(root.path().join("package.json"), r#"{"scripts":{"smoke":"node setup.cjs && node alias/generated.cjs"}}"#).unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"scripts":{"smoke":"node setup.cjs && node alias/generated.cjs"}}"#,
+        )
+        .unwrap();
         std::fs::write(root.path().join("setup.cjs"), "console.log('setup');").unwrap();
         let plan = select_migration_runtime_smoke_plan(root.path()).unwrap();
         let directories = plan.scope_directories().unwrap();
         assert!(directories.contains(&PathBuf::from("restricted/child")));
-        let original = crate::runtime::safe_mode::AdmittedSafeModeProject::capture(&plan.project_root).unwrap();
+        let original =
+            crate::runtime::safe_mode::AdmittedSafeModeProject::capture(&plan.project_root)
+                .unwrap();
         block_scope(&root.path().join("restricted"));
-        assert!(directories.iter().any(|directory| original.enforce_relative_execution_scope(directory).is_err()));
+        assert!(directories.iter().any(|directory| {
+            original
+                .enforce_relative_execution_scope(directory)
+                .is_err()
+        }));
         assert!(!root.path().join("alias/generated.cjs").exists());
     }
 
@@ -1810,18 +1925,40 @@ mod smoke_safe_mode_tests {
         use std::os::unix::fs::symlink;
         let original_root = tempfile::tempdir().unwrap();
         let stage = tempfile::tempdir().unwrap();
-        let original = crate::runtime::safe_mode::AdmittedSafeModeProject::capture(original_root.path()).unwrap();
+        let original =
+            crate::runtime::safe_mode::AdmittedSafeModeProject::capture(original_root.path())
+                .unwrap();
         std::fs::create_dir_all(stage.path().join("restricted/child")).unwrap();
-        std::fs::write(stage.path().join("restricted/child/app.cjs"), "console.log('guarded');").unwrap();
-        std::fs::write(stage.path().join("package.json"), r#"{"scripts":{"smoke":"node generated.cjs"}}"#).unwrap();
+        std::fs::write(
+            stage.path().join("restricted/child/app.cjs"),
+            "console.log('guarded');",
+        )
+        .unwrap();
+        std::fs::write(
+            stage.path().join("package.json"),
+            r#"{"scripts":{"smoke":"node generated.cjs"}}"#,
+        )
+        .unwrap();
         let plan = select_migration_runtime_smoke_plan(stage.path()).unwrap();
         assert!(plan.resolve_step(&plan.steps[0]).is_err());
-        symlink("restricted/child/app.cjs", stage.path().join("generated.cjs")).unwrap();
+        symlink(
+            "restricted/child/app.cjs",
+            stage.path().join("generated.cjs"),
+        )
+        .unwrap();
         block_scope(&original_root.path().join("restricted"));
-        let error = execute_migration_runtime_smoke_plan_guarded(Path::new("/must-not-be-launched"),
-            &plan, Some(&|| original.enforce_reference_execution()), Some(&original),
-            Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT).unwrap_err();
-        assert!(format!("{error:#}").contains("active safe mode"), "{error:#}");
+        let error = execute_migration_runtime_smoke_plan_guarded(
+            Path::new("/must-not-be-launched"),
+            &plan,
+            Some(&|| original.enforce_reference_execution()),
+            Some(&original),
+            Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("active safe mode"),
+            "{error:#}"
+        );
     }
 }
 
@@ -1830,8 +1967,10 @@ fn select_migration_runtime_smoke_target(
     project_path: &Path,
 ) -> anyhow::Result<MigrationRuntimeSmokeTarget> {
     let plan = select_migration_runtime_smoke_plan(project_path)?;
-    anyhow::ensure!(plan.steps.len() == 1,
-        "selected npm script requires sequential smoke execution");
+    anyhow::ensure!(
+        plan.steps.len() == 1,
+        "selected npm script requires sequential smoke execution"
+    );
     plan.resolve_step(&plan.steps[0])
 }
 
@@ -1885,7 +2024,8 @@ fn select_migration_runtime_smoke_plan(
                     manifest_dir,
                     &manifest_display,
                     &manifest_raw,
-                ).map(MigrationRuntimeSmokePlan::single);
+                )
+                .map(MigrationRuntimeSmokePlan::single);
             }
         }
         if exports.is_none() {
@@ -1933,7 +2073,11 @@ fn select_migration_runtime_smoke_plan(
             manifest_path: Some(manifest_path.clone()),
             manifest_display,
             script_guard: scripts.cloned(),
-            steps: parsed.steps.into_iter().map(PlannedSmokeStep::Script).collect(),
+            steps: parsed
+                .steps
+                .into_iter()
+                .map(PlannedSmokeStep::Script)
+                .collect(),
         });
     }
 
@@ -2333,7 +2477,10 @@ mod native_migration_smoke_command_tests {
                 parse_migration_smoke_invocation(&format!("{runtime} -- -arguments.js")).is_err()
             );
         }
-        assert!(classify_package_script_command("smoke", "bun app.ts $FIRST remaining", Path::new(".")).is_err());
+        assert!(
+            classify_package_script_command("smoke", "bun app.ts $FIRST remaining", Path::new("."))
+                .is_err()
+        );
     }
 
     #[test]
@@ -2824,7 +2971,10 @@ mod native_migration_smoke_command_tests {
                 let command =
                     native_migration_smoke_command(Path::new("/trusted/native"), &target).unwrap();
                 let app_arg = if selector == "bin" {
-                    assert_eq!(target.invocation, SmokeInvocation::PackageBin("typed-smoke".into()));
+                    assert_eq!(
+                        target.invocation,
+                        SmokeInvocation::PackageBin("typed-smoke".into())
+                    );
                     ".".to_owned()
                 } else {
                     format!("./{entry}")
@@ -2876,7 +3026,10 @@ mod native_migration_smoke_command_tests {
                 select_migration_runtime_smoke_target(root.path()).is_err(),
                 "{name}"
             );
-            assert!(classify_package_script_command("smoke", &format!("bun {name}"), Path::new(".")).is_err());
+            assert!(
+                classify_package_script_command("smoke", &format!("bun {name}"), Path::new("."))
+                    .is_err()
+            );
             assert!(!is_graph_source_file(Path::new(&name)));
         }
     }
@@ -2894,7 +3047,9 @@ mod native_migration_smoke_command_tests {
         .unwrap();
         std::fs::write(root.path().join("package.json"), r#"{"main":"index.ts"}"#).unwrap();
         assert!(select_migration_runtime_smoke_target(root.path()).is_err());
-        assert!(collect_module_graph_files(root.path(), vec![root.path().join("index.ts")]).is_err());
+        assert!(
+            collect_module_graph_files(root.path(), vec![root.path().join("index.ts")]).is_err()
+        );
     }
 }
 
@@ -4090,7 +4245,10 @@ fn nearest_package_format(
 ) -> anyhow::Result<SourceModuleFormat> {
     let project_root = std::fs::canonicalize(project_path)?;
     let source = std::fs::canonicalize(source_path)?;
-    anyhow::ensure!(source.starts_with(&project_root), "module source outside project root");
+    anyhow::ensure!(
+        source.starts_with(&project_root),
+        "module source outside project root"
+    );
     for directory in source.ancestors().skip(1) {
         if !directory.starts_with(&project_root) {
             break;
@@ -4098,14 +4256,19 @@ fn nearest_package_format(
         let manifest = directory.join("package.json");
         match std::fs::symlink_metadata(&manifest) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => anyhow::bail!("cannot inspect module type in {}: {err}", manifest.display()),
+            Err(err) => anyhow::bail!(
+                "cannot inspect module type in {}: {err}",
+                manifest.display()
+            ),
             Ok(_) => {}
         }
         let manifest =
             canonicalize_project_package_manifest_path(&project_root, &manifest, "module type")?;
         let raw = read_file_bounded(&manifest)?;
         let package: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
-            .map_err(|err| anyhow::anyhow!("invalid package manifest {}: {err}", manifest.display()))?;
+            .map_err(|err| {
+                anyhow::anyhow!("invalid package manifest {}: {err}", manifest.display())
+            })?;
         return match package.get("type") {
             Some(value) if value.as_str() == Some("module") => Ok(SourceModuleFormat::Esm),
             Some(value) if value.as_str() == Some("commonjs") => Ok(SourceModuleFormat::CommonJs),
@@ -4407,7 +4570,9 @@ fn plan_source_rewrite(
     }
     match classify_source_module_format(project_path, path) {
         Ok(SourceModuleFormat::Esm) => (RewriteEsmImport, rewrite_esm_imports(source, path)),
-        Ok(SourceModuleFormat::CommonJs) => (RewriteCommonJsRequire, rewrite_commonjs_requires(source)),
+        Ok(SourceModuleFormat::CommonJs) => {
+            (RewriteCommonJsRequire, rewrite_commonjs_requires(source))
+        }
         Ok(SourceModuleFormat::TypelessJs) => {
             let deadline = Instant::now() + Duration::from_secs(2);
             match module_specifiers::rewrite_typeless_js(source, deadline) {
@@ -4416,7 +4581,10 @@ fn plan_source_rewrite(
                 Err(reason) => (ManualModuleReview, manual_source_rewrite(source, reason)),
             }
         }
-        Err(err) => (ManualModuleReview, manual_source_rewrite(source, err.to_string())),
+        Err(err) => (
+            ManualModuleReview,
+            manual_source_rewrite(source, err.to_string()),
+        ),
     }
 }
 
@@ -4688,10 +4856,8 @@ fn classify_package_script_command(
             .position(|token| token.kind != PackageScriptShellTokenKind::Word)
             .map_or(tokens.len(), |offset| segment_start.saturating_add(offset));
         let segment = &tokens[segment_start..segment_end];
-        if let Some(command_match) = classify_package_script_segment(
-            segment,
-            segment_end == tokens.len(),
-        )?
+        if let Some(command_match) =
+            classify_package_script_segment(segment, segment_end == tokens.len())?
         {
             if changed_directory {
                 return Err(
@@ -4726,7 +4892,10 @@ fn classify_package_script_command(
         if segment
             .get(skip_shell_env_assignments(segment, 0))
             .is_some_and(|token| {
-                matches!(token.unquoted.as_str(), "cd" | "pushd" | "popd" | "." | "source")
+                matches!(
+                    token.unquoted.as_str(),
+                    "cd" | "pushd" | "popd" | "." | "source"
+                )
             })
         {
             changed_directory = true;
@@ -5159,9 +5328,10 @@ fn build_module_graph_entry(
             .map_err(|error| error.to_string())?;
         let mut roots = Vec::new();
         for (_, operand) in &script_rewrite.entrypoints {
-            let path = resolve_script_entry_path(&root, manifest_dir, operand).ok_or_else(|| {
-                format!("entry `{operand}` is missing or is not a contained runnable source")
-            })?;
+            let path =
+                resolve_script_entry_path(&root, manifest_dir, operand).ok_or_else(|| {
+                    format!("entry `{operand}` is missing or is not a contained runnable source")
+                })?;
             roots.push(path);
         }
         collect_module_graph_files(&root, roots)
@@ -5231,7 +5401,9 @@ fn resolve_script_entry_path(
     }
     if smoke_directory::explicit(entry_path) {
         let path = smoke_directory::resolve(manifest_dir, entry_path).ok()?;
-        return path.starts_with(project_path.canonicalize().ok()?).then_some(path);
+        return path
+            .starts_with(project_path.canonicalize().ok()?)
+            .then_some(path);
     }
     let candidate = manifest_dir.join(entry);
     resolve_existing_graph_file(project_path, &candidate)
@@ -5303,7 +5475,9 @@ fn collect_module_graph_files(
 /// ESM resolves a relative request as a URL. The migration inventory counts
 /// physical sources once even when multiple URL identities address one file.
 fn relative_import_file(importer: &url::Url, specifier: &str) -> Result<PathBuf, String> {
-    let url = importer.join(specifier).map_err(|error| error.to_string())?;
+    let url = importer
+        .join(specifier)
+        .map_err(|error| error.to_string())?;
     // to_file_path accepts malformed percent escapes on Unix. Node requires a
     // decodable path and rejects encoded separators before filesystem lookup.
     let mut bytes = url.path().bytes();
@@ -6462,12 +6636,23 @@ mod tests {
     fn compound_script_graph_covers_all_lanes_and_refuses_partial_discovery() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        write_project_file(root, "first.mjs", "import './shared.mjs'; import './bundle.css';");
-        write_project_file(root, "second.mjs", "import './shared.mjs'; import './last.mjs';");
+        write_project_file(
+            root,
+            "first.mjs",
+            "import './shared.mjs'; import './bundle.css';",
+        );
+        write_project_file(
+            root,
+            "second.mjs",
+            "import './shared.mjs'; import './last.mjs';",
+        );
         write_project_file(root, "broken.mjs", "import './absent.mjs';");
         write_project_file(root, "shared.mjs", "export {};");
         write_project_file(root, "last.mjs", "export {};");
-        write_project_file(root, "package.json", r#"{
+        write_project_file(
+            root,
+            "package.json",
+            r#"{
             "engines":{"node":"22"},
             "scripts":{
                 "both":"node first.mjs && bun second.mjs || node first.mjs",
@@ -6475,23 +6660,40 @@ mod tests {
                 "broken":"node first.mjs && bun broken.mjs",
                 "moving":"cd elsewhere && node first.mjs"
             }
-        }"#);
+        }"#,
+        );
         let report = run_rewrite(root, true).unwrap();
         assert_eq!(report.rewrites_planned, 1);
         assert_eq!(report.rewrites_applied, 1);
         assert_eq!(report.manual_review_items, 3);
-        assert_eq!(report.entries.iter().filter(|entry| {
-            entry.action == MigrationRewriteAction::RewritePackageScript && entry.applied
-        }).count(), 1);
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.action == MigrationRewriteAction::RewritePackageScript && entry.applied
+                })
+                .count(),
+            1
+        );
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("package.json")).unwrap()).unwrap();
         assert_eq!(
             manifest["scripts"]["both"],
             "franken-node run --console-only first.mjs && franken-node run --console-only second.mjs || franken-node run --console-only first.mjs --"
         );
-        assert_eq!(manifest["scripts"]["incomplete"], "node first.mjs && node absent.mjs");
-        assert_eq!(manifest["scripts"]["broken"], "node first.mjs && bun broken.mjs");
-        assert_eq!(manifest["scripts"]["moving"], "cd elsewhere && node first.mjs");
+        assert_eq!(
+            manifest["scripts"]["incomplete"],
+            "node first.mjs && node absent.mjs"
+        );
+        assert_eq!(
+            manifest["scripts"]["broken"],
+            "node first.mjs && bun broken.mjs"
+        );
+        assert_eq!(
+            manifest["scripts"]["moving"],
+            "cd elsewhere && node first.mjs"
+        );
         let repeated = run_rewrite(root, true).unwrap();
         assert_eq!(repeated.rewrites_planned, 0);
         assert_eq!(repeated.rewrites_applied, 0);
@@ -6503,8 +6705,13 @@ mod tests {
             .collect();
         assert_eq!(discovery.len(), 1);
         let detail = &discovery[0].detail;
-        assert!(detail.contains("script `both` uses `node` entry `first.mjs`, `bun` entry `second.mjs`"));
-        assert!(detail.contains("4 JS/MJS/CJS file(s): first.mjs, last.mjs, second.mjs, shared.mjs"));
+        assert!(
+            detail
+                .contains("script `both` uses `node` entry `first.mjs`, `bun` entry `second.mjs`")
+        );
+        assert!(
+            detail.contains("4 JS/MJS/CJS file(s): first.mjs, last.mjs, second.mjs, shared.mjs")
+        );
         assert!(report.entries.iter().any(|entry| {
             entry.action == MigrationRewriteAction::ManualModuleReview
                 && entry.detail.contains("script `incomplete`")
@@ -6573,7 +6780,10 @@ mod tests {
             "./bad%00.js",
             "./bad%ff.js",
         ] {
-            assert!(relative_import_file(&importer, specifier).is_err(), "{specifier}");
+            assert!(
+                relative_import_file(&importer, specifier).is_err(),
+                "{specifier}"
+            );
         }
         assert_eq!(
             relative_import_file(&importer, "./valid.js?value=%2f#%00").unwrap(),
@@ -6920,20 +7130,35 @@ mod tests {
                 module.replace("'path'", "'node:path'"),
             ),
         ] {
-            assert!(report.entries.iter().any(|row| {
-                row.path.as_deref() == Some(path) && row.action == action
-            }));
-            let entry = report.rollback_entries.iter().find(|entry| entry.path == path).unwrap();
+            assert!(
+                report
+                    .entries
+                    .iter()
+                    .any(|row| { row.path.as_deref() == Some(path) && row.action == action })
+            );
+            let entry = report
+                .rollback_entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap();
             assert_eq!(entry.original_content, original);
             assert_eq!(entry.rewritten_content, expected);
-            assert_eq!(std::fs::read_to_string(project.join(path)).unwrap(), original);
+            assert_eq!(
+                std::fs::read_to_string(project.join(path)).unwrap(),
+                original
+            );
         }
         for path in ["explicit.js", "pkg/explicit.cjs", "broken/ambiguous.js"] {
             assert!(report.entries.iter().any(|row| {
                 row.path.as_deref() == Some(path)
                     && row.action == MigrationRewriteAction::ManualModuleReview
             }));
-            assert!(report.rollback_entries.iter().all(|entry| entry.path != path));
+            assert!(
+                report
+                    .rollback_entries
+                    .iter()
+                    .all(|entry| entry.path != path)
+            );
         }
     }
 

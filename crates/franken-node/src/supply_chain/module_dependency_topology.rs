@@ -319,7 +319,9 @@ fn from_parts(
             },
         );
     }
-    let workspace_locations: BTreeSet<_> = graph.packages.iter()
+    let workspace_locations: BTreeSet<_> = graph
+        .packages
+        .iter()
         .filter(|package| package.workspace)
         .map(|package| location(&package.relative_manifest_path))
         .collect();
@@ -327,7 +329,9 @@ fn from_parts(
         let link_target = details.links.get(&pin.package_path).cloned();
         if let Some(target) = &link_target {
             if !nodes.contains_key(target) {
-                return invalid_metadata("topology link target is not a captured workspace or file dependency");
+                return invalid_metadata(
+                    "topology link target is not a captured workspace or file dependency",
+                );
             }
             if details
                 .requirements
@@ -616,11 +620,19 @@ impl DependencyTopology {
                     if node.source == PackageSource::Manifest
                         && let Some(directory) = &selected.link_target
                         && super::npm_file_dependency_target(
-                            if edge.importer == "." { "" } else { &edge.importer },
+                            if edge.importer == "." {
+                                ""
+                            } else {
+                                &edge.importer
+                            },
                             &edge.requested_range,
-                        )?.as_ref() == Some(directory)
+                        )?
+                        .as_ref()
+                            == Some(directory)
                     {
-                        package_name = self.nodes[self.index(directory)?].name.as_deref()
+                        package_name = self.nodes[self.index(directory)?]
+                            .name
+                            .as_deref()
                             .ok_or_else(|| ModuleResolutionGraphError::InvalidMetadata {
                                 detail: format!("file: link {target:?} has an unnamed target"),
                             })?;
@@ -838,9 +850,9 @@ impl DependencyTopology {
                 PackageSource::Lockfile => {
                     identity.version.as_deref().and_then(normalized_pin_version)
                 }
-                PackageSource::Manifest | PackageSource::WorkspaceLink | PackageSource::LocalDirectoryLink => {
-                    identity.version.as_deref()
-                }
+                PackageSource::Manifest
+                | PackageSource::WorkspaceLink
+                | PackageSource::LocalDirectoryLink => identity.version.as_deref(),
             };
             let integrity = self
                 .trust_pins

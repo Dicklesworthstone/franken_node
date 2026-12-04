@@ -559,7 +559,6 @@ fn metadata_and_loaded_targets_share_the_existing_module_bound() {
     }
 }
 
-
 #[test]
 fn commonjs_search_capture_keeps_order_singleton_probes_and_lookup_purpose() {
     let source = r#"
@@ -573,50 +572,101 @@ require.resolve.paths('pkg');
     let (loads, notices, analyzed) = scan_source(source, SourceLanguage::JavaScript);
     assert!(analyzed && notices.is_empty(), "{notices:?}");
     assert_eq!(loads.len(), 6);
-    let roots = |load: &Load| load.search_paths.as_ref().map(|roots| {
-        roots.iter().map(|root| root.text.clone()).collect::<Vec<_>>()
-    });
+    let roots = |load: &Load| {
+        load.search_paths.as_ref().map(|roots| {
+            roots
+                .iter()
+                .map(|root| root.text.clone())
+                .collect::<Vec<_>>()
+        })
+    };
     assert_eq!(roots(&loads[0]), Some(vec!["one".into(), "two".into()]));
     assert_eq!(roots(&loads[1]), Some(vec!["one".into()]));
     assert_eq!(roots(&loads[2]), Some(vec!["two".into()]));
     assert_eq!(roots(&loads[3]), Some(Vec::new()));
     assert_eq!(roots(&loads[4]), None);
     assert!(loads[5].lookup_paths);
-    assert!(loads.iter().all(|load| load.kind == LoadKind::RequireResolve));
+    assert!(
+        loads
+            .iter()
+            .all(|load| load.kind == LoadKind::RequireResolve)
+    );
 }
 
 #[test]
 fn path_function_search_roots_preserve_order_and_replay_selected_files() {
     let root = tempfile::tempdir().unwrap();
     let entry = "app/plugins/entry.cjs";
-    put(root.path(), entry, r#"
+    put(
+        root.path(),
+        entry,
+        r#"
 const p = require('node:path');
 const vendor = 'vendor';
 require(require.resolve('dual', {paths: [p.join(__dirname, '..', vendor), p.resolve(__dirname, 'spare')]}));
 require.resolve('./asset.cjs', {paths: [p.resolve(__dirname, 'absent'), p.join(__dirname, '..', vendor)]});
-"#);
+"#,
+    );
     let selected = "app/vendor/node_modules/dual/index.js";
     put(root.path(), selected, "module.exports = 42;");
-    put(root.path(), "app/plugins/spare/node_modules/dual/index.js", "throw 'shadow';");
-    put(root.path(), "app/vendor/asset.cjs", "throw 'metadata only';");
+    put(
+        root.path(),
+        "app/plugins/spare/node_modules/dual/index.js",
+        "throw 'shadow';",
+    );
+    put(
+        root.path(),
+        "app/vendor/asset.cjs",
+        "throw 'metadata only';",
+    );
     let graph = capture(root.path(), entry, GraphOptions::default()).unwrap();
-    assert!(graph.report().diagnostics.is_empty(), "{:?}", graph.report().diagnostics);
-    let metadata: Vec<_> = graph.report().edges.iter()
+    assert!(
+        graph.report().diagnostics.is_empty(),
+        "{:?}",
+        graph.report().diagnostics
+    );
+    let metadata: Vec<_> = graph
+        .report()
+        .edges
+        .iter()
         .filter(|edge| edge.kind == LoadKind::RequireResolve)
         .collect();
     assert_eq!(metadata.len(), 3);
-    assert_eq!(metadata[0].commonjs_search, Some(CommonJsSearch::Paths {
-        paths: vec!["app/vendor".into(), "app/plugins/spare".into()],
-    }));
+    assert_eq!(
+        metadata[0].commonjs_search,
+        Some(CommonJsSearch::Paths {
+            paths: vec!["app/vendor".into(), "app/plugins/spare".into()],
+        })
+    );
     assert_eq!(metadata[0].target.as_ref().unwrap().path, selected);
     assert_eq!(metadata[1].state, EdgeState::Unresolved);
-    assert_eq!(metadata[2].target.as_ref().unwrap().path, "app/vendor/asset.cjs");
-    assert!(graph.report().modules.iter().any(|module| module.id.path == selected));
-    assert!(!graph.report().modules.iter().any(|module| module.id.path.ends_with("asset.cjs")));
+    assert_eq!(
+        metadata[2].target.as_ref().unwrap().path,
+        "app/vendor/asset.cjs"
+    );
+    assert!(
+        graph
+            .report()
+            .modules
+            .iter()
+            .any(|module| module.id.path == selected)
+    );
+    assert!(
+        !graph
+            .report()
+            .modules
+            .iter()
+            .any(|module| module.id.path.ends_with("asset.cjs"))
+    );
 
     let encoded = capsule::encode(&graph).unwrap();
     put(root.path(), selected, "throw 'changed after capture';");
-    assert_eq!(capsule::replay(encoded.bytes(), encoded.digest()).unwrap().report(), graph.report());
+    assert_eq!(
+        capsule::replay(encoded.bytes(), encoded.digest())
+            .unwrap()
+            .report(),
+        graph.report()
+    );
 }
 
 #[test]
@@ -629,19 +679,40 @@ fn path_function_search_roots_refuse_unproved_or_outside_directories() {
         "require.resolve('pkg',{paths:[other.join(__dirname,'v')]});",
     ] {
         let (loads, notices, _) = scan_source(source, SourceLanguage::JavaScript);
-        assert!(notices.iter().any(|notice| notice.code == "REQUIRE_RESOLVE_OPTIONS"), "{source}");
-        let lookup = loads.iter().find(|load| load.kind == LoadKind::RequireResolve).unwrap();
-        assert!(lookup.specifier.is_none() && lookup.search_paths.is_none(), "{source}");
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.code == "REQUIRE_RESOLVE_OPTIONS"),
+            "{source}"
+        );
+        let lookup = loads
+            .iter()
+            .find(|load| load.kind == LoadKind::RequireResolve)
+            .unwrap();
+        assert!(
+            lookup.specifier.is_none() && lookup.search_paths.is_none(),
+            "{source}"
+        );
     }
     let root = tempfile::tempdir().unwrap();
     for (suffix, code) in [
         ("../../outside", "ERR_MODULE_OUTSIDE_PROJECT"),
         ("../.franken-node", "ERR_INVALID_MODULE_SPECIFIER"),
     ] {
-        put(root.path(), "sub/app.cjs", &format!(
-            "const p=require('path'); require.resolve('pkg',{{paths:[p.join(__dirname,{suffix:?})]}});"
-        ));
-        assert_eq!(capture(root.path(), "sub/app.cjs", GraphOptions::default()).err().unwrap().code, code);
+        put(
+            root.path(),
+            "sub/app.cjs",
+            &format!(
+                "const p=require('path'); require.resolve('pkg',{{paths:[p.join(__dirname,{suffix:?})]}});"
+            ),
+        );
+        assert_eq!(
+            capture(root.path(), "sub/app.cjs", GraphOptions::default())
+                .err()
+                .unwrap()
+                .code,
+            code
+        );
     }
 }
 
@@ -661,20 +732,30 @@ fn commonjs_search_refuses_mutable_ambiguous_or_excessive_option_authority() {
         "import.meta.dirname='elsewhere'; require.resolve('pkg',{paths:[import.meta.dirname]});",
     ] {
         let (_, notices, analyzed) = scan_source(source, SourceLanguage::JavaScript);
-        assert!(analyzed && !notices.is_empty(), "unproved paths admitted: {source}");
+        assert!(
+            analyzed && !notices.is_empty(),
+            "unproved paths admitted: {source}"
+        );
     }
     let source = format!(
         "require.resolve('pkg',{{paths:[{}]}});",
         vec!["'root'"; super::super::MAX_COMMONJS_SEARCH_PATHS + 1].join(","),
     );
-    assert!(scan_source(&source, SourceLanguage::JavaScript).1
-        .iter().any(|notice| notice.code == "REQUIRE_RESOLVE_OPTIONS"));
+    assert!(
+        scan_source(&source, SourceLanguage::JavaScript)
+            .1
+            .iter()
+            .any(|notice| notice.code == "REQUIRE_RESOLVE_OPTIONS")
+    );
 }
 
 #[test]
 fn commonjs_search_routes_are_pinned_relocatable_and_never_load_authority() {
     let root = tempfile::tempdir().unwrap();
-    put(root.path(), "app.cjs", r#"
+    put(
+        root.path(),
+        "app.cjs",
+        r#"
 require.resolve('pkg',{paths:['one','two']});
 require.resolve('pkg',{paths:['two','one']});
 require.resolve('ancestor',{paths:['one','two']});
@@ -683,18 +764,45 @@ require.resolve('pkg',{paths:[]});
 require.resolve('./asset.cjs',{paths:[]});
 require.resolve.paths('pkg');
 require.resolve.paths('./asset.cjs');
-"#);
+"#,
+    );
     for directory in ["one", "two", ""] {
-        let prefix = if directory.is_empty() { String::new() } else { format!("{directory}/") };
-        put(root.path(), &format!("{prefix}node_modules/pkg/package.json"),
-            r#"{"exports":"./index.cjs"}"#);
-        put(root.path(), &format!("{prefix}node_modules/pkg/index.cjs"),
-            "throw new Error('metadata must not evaluate');");
+        let prefix = if directory.is_empty() {
+            String::new()
+        } else {
+            format!("{directory}/")
+        };
+        put(
+            root.path(),
+            &format!("{prefix}node_modules/pkg/package.json"),
+            r#"{"exports":"./index.cjs"}"#,
+        );
+        put(
+            root.path(),
+            &format!("{prefix}node_modules/pkg/index.cjs"),
+            "throw new Error('metadata must not evaluate');",
+        );
     }
-    put(root.path(), "node_modules/ancestor/index.js", "first-root ancestor wins");
-    put(root.path(), "two/node_modules/ancestor/index.js", "later-root candidate must not win");
-    put(root.path(), "two/asset.cjs", "throw new Error('asset must not evaluate');");
-    put(root.path(), "asset.cjs", "throw new Error('empty roots must not use default');");
+    put(
+        root.path(),
+        "node_modules/ancestor/index.js",
+        "first-root ancestor wins",
+    );
+    put(
+        root.path(),
+        "two/node_modules/ancestor/index.js",
+        "later-root candidate must not win",
+    );
+    put(
+        root.path(),
+        "two/asset.cjs",
+        "throw new Error('asset must not evaluate');",
+    );
+    put(
+        root.path(),
+        "asset.cjs",
+        "throw new Error('empty roots must not use default');",
+    );
     let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
     assert!(graph.report().diagnostics.is_empty());
     assert_eq!(graph.report().modules.len(), 1);
@@ -707,32 +815,83 @@ require.resolve.paths('./asset.cjs');
     let registry = PinnedModuleRegistry::new(replayed, &pin).ok().unwrap();
     let caller = Some(registry.entrypoint());
     for (paths, expected) in [
-        (vec!["one".into(), "two".into()], "one/node_modules/pkg/index.cjs"),
-        (vec!["two".into(), "one".into()], "two/node_modules/pkg/index.cjs"),
+        (
+            vec!["one".into(), "two".into()],
+            "one/node_modules/pkg/index.cjs",
+        ),
+        (
+            vec!["two".into(), "one".into()],
+            "two/node_modules/pkg/index.cjs",
+        ),
     ] {
-        assert_eq!(registry.lookup_resolution_from_paths(caller, "pkg", &paths)
-            .unwrap().origin().path, expected);
+        assert_eq!(
+            registry
+                .lookup_resolution_from_paths(caller, "pkg", &paths)
+                .unwrap()
+                .origin()
+                .path,
+            expected
+        );
     }
-    assert_eq!(registry.lookup_resolution_from_paths(caller, "./asset.cjs", &["two".into()])
-        .unwrap().origin().path, "two/asset.cjs");
-    assert_eq!(registry.lookup_resolution_from_paths(caller, "ancestor", &["one".into(), "two".into()])
-        .unwrap().origin().path, "node_modules/ancestor/index.js");
+    assert_eq!(
+        registry
+            .lookup_resolution_from_paths(caller, "./asset.cjs", &["two".into()])
+            .unwrap()
+            .origin()
+            .path,
+        "two/asset.cjs"
+    );
+    assert_eq!(
+        registry
+            .lookup_resolution_from_paths(caller, "ancestor", &["one".into(), "two".into()])
+            .unwrap()
+            .origin()
+            .path,
+        "node_modules/ancestor/index.js"
+    );
     for (request, paths) in [
         ("pkg", Vec::new()),
         ("./asset.cjs", Vec::new()),
         ("./asset.cjs", vec!["missing".into()]),
     ] {
-        assert_eq!(registry.lookup_resolution_from_paths(caller, request, &paths)
-            .err().unwrap().code, "MODULE_NOT_FOUND");
+        assert_eq!(
+            registry
+                .lookup_resolution_from_paths(caller, request, &paths)
+                .err()
+                .unwrap()
+                .code,
+            "MODULE_NOT_FOUND"
+        );
     }
-    for paths in [vec!["one".into()], vec!["two".into(), "one".into(), "two".into()]] {
-        assert_eq!(registry.lookup_resolution_from_paths(caller, "pkg", &paths)
-            .err().unwrap().code, "ERR_MODULE_REGISTRY_ROUTE");
+    for paths in [
+        vec!["one".into()],
+        vec!["two".into(), "one".into(), "two".into()],
+    ] {
+        assert_eq!(
+            registry
+                .lookup_resolution_from_paths(caller, "pkg", &paths)
+                .err()
+                .unwrap()
+                .code,
+            "ERR_MODULE_REGISTRY_ROUTE"
+        );
     }
-    assert_eq!(registry.lookup_resolution(caller, "pkg").err().unwrap().code,
-        "ERR_MODULE_REGISTRY_ROUTE");
-    assert_eq!(registry.lookup(caller, "pkg", RequestStyle::Require).err().unwrap().code,
-        "ERR_MODULE_REGISTRY_ROUTE");
+    assert_eq!(
+        registry
+            .lookup_resolution(caller, "pkg")
+            .err()
+            .unwrap()
+            .code,
+        "ERR_MODULE_REGISTRY_ROUTE"
+    );
+    assert_eq!(
+        registry
+            .lookup(caller, "pkg", RequestStyle::Require)
+            .err()
+            .unwrap()
+            .code,
+        "ERR_MODULE_REGISTRY_ROUTE"
+    );
     match registry.lookup_paths(caller, "pkg").unwrap() {
         registry::RegisteredLookupPaths::Directories(paths) => assert_eq!(paths, ["node_modules"]),
         _ => panic!("package lookup directories are not builtin null"),
@@ -742,30 +901,55 @@ require.resolve.paths('./asset.cjs');
         _ => panic!("relative lookup requires the caller directory"),
     }
     assert!(registry.lookup_paths(caller, "uncaptured").is_err());
-    assert!(registry.lookup_paths(Some("foreign-referrer"), "pkg").is_err());
+    assert!(
+        registry
+            .lookup_paths(Some("foreign-referrer"), "pkg")
+            .is_err()
+    );
 }
 
 #[test]
 fn commonjs_search_keeps_original_package_imports_and_self_scope_with_empty_roots() {
     let root = tempfile::tempdir().unwrap();
-    put(root.path(), "owner/app.cjs", r#"
+    put(
+        root.path(),
+        "owner/app.cjs",
+        r#"
 require.resolve('#local',{paths:['other']});
 require.resolve('owner',{paths:['other']});
 require.resolve('#local',{paths:[]});
 require.resolve('owner',{paths:[]});
-"#);
-    put(root.path(), "owner/package.json",
-        r##"{"name":"owner","imports":{"#local":"./private.cjs"},"exports":"./self.cjs"}"##);
+"#,
+    );
+    put(
+        root.path(),
+        "owner/package.json",
+        r##"{"name":"owner","imports":{"#local":"./private.cjs"},"exports":"./self.cjs"}"##,
+    );
     put(root.path(), "owner/private.cjs", "private asset");
     put(root.path(), "owner/self.cjs", "self asset");
-    put(root.path(), "other/package.json",
-        r##"{"name":"owner","imports":{"#local":"./wrong.cjs"},"exports":"./wrong.cjs"}"##);
+    put(
+        root.path(),
+        "other/package.json",
+        r##"{"name":"owner","imports":{"#local":"./wrong.cjs"},"exports":"./wrong.cjs"}"##,
+    );
     put(root.path(), "other/wrong.cjs", "must never select");
     let graph = capture(root.path(), "owner/app.cjs", GraphOptions::default()).unwrap();
     assert!(graph.report().fully_resolved);
-    assert_eq!(graph.report().edges.iter().map(|edge| edge.target.as_ref().unwrap().path.as_str())
-        .collect::<Vec<_>>(),
-        ["owner/private.cjs", "owner/self.cjs", "owner/private.cjs", "owner/self.cjs"]);
+    assert_eq!(
+        graph
+            .report()
+            .edges
+            .iter()
+            .map(|edge| edge.target.as_ref().unwrap().path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "owner/private.cjs",
+            "owner/self.cjs",
+            "owner/private.cjs",
+            "owner/self.cjs"
+        ]
+    );
 }
 
 #[test]
@@ -776,42 +960,90 @@ fn commonjs_search_selected_export_or_main_failure_cannot_fall_through() {
         r#"{"exports":{"./other":"./index.cjs"}}"#,
     ] {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "require.resolve('broken',{paths:['one','two']});");
-        put(root.path(), "one/node_modules/broken/package.json", manifest);
-        put(root.path(), "two/node_modules/broken/index.js", "alternate must not win");
+        put(
+            root.path(),
+            "app.cjs",
+            "require.resolve('broken',{paths:['one','two']});",
+        );
+        put(
+            root.path(),
+            "one/node_modules/broken/package.json",
+            manifest,
+        );
+        put(
+            root.path(),
+            "two/node_modules/broken/index.js",
+            "alternate must not win",
+        );
         let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         assert_eq!(graph.report().edges[0].state, EdgeState::Unresolved);
-        assert!(matches!(graph.report().edges[0].error.as_ref().unwrap().code,
-            "MODULE_NOT_FOUND" | "ERR_PACKAGE_PATH_NOT_EXPORTED"));
-        assert!(!graph.report().probes.iter()
-            .any(|probe| probe.path.starts_with("two/node_modules")));
+        assert!(matches!(
+            graph.report().edges[0].error.as_ref().unwrap().code,
+            "MODULE_NOT_FOUND" | "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        ));
+        assert!(
+            !graph
+                .report()
+                .probes
+                .iter()
+                .any(|probe| probe.path.starts_with("two/node_modules"))
+        );
         let pin = graph.report().input_hash.clone();
         let registry = PinnedModuleRegistry::new(graph, &pin).ok().unwrap();
-        assert!(registry.lookup_resolution_from_paths(Some(registry.entrypoint()),
-            "broken", &["one".into(), "two".into()]).is_err());
+        assert!(
+            registry
+                .lookup_resolution_from_paths(
+                    Some(registry.entrypoint()),
+                    "broken",
+                    &["one".into(), "two".into()]
+                )
+                .is_err()
+        );
     }
     let root = tempfile::tempdir().unwrap();
-    put(root.path(), "app.cjs", "require.resolve('./broken',{paths:['one','two']});");
-    put(root.path(), "one/broken/package.json", r#"{"main":"./missing.cjs"}"#);
+    put(
+        root.path(),
+        "app.cjs",
+        "require.resolve('./broken',{paths:['one','two']});",
+    );
+    put(
+        root.path(),
+        "one/broken/package.json",
+        r#"{"main":"./missing.cjs"}"#,
+    );
     put(root.path(), "two/broken/index.js", "alternate must not win");
     let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
-    assert!(graph.report().edges.iter().any(|edge| edge.error.as_ref()
-        .is_some_and(|error| error.code == "ERR_REQUIRE_RESOLVE_SEARCH_TERMINAL")));
+    assert!(graph.report().edges.iter().any(|edge| {
+        edge.error
+            .as_ref()
+            .is_some_and(|error| error.code == "ERR_REQUIRE_RESOLVE_SEARCH_TERMINAL")
+    }));
     let pin = graph.report().input_hash.clone();
-    assert_eq!(PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
-        "ERR_MODULE_REGISTRY_INCOMPLETE");
+    assert_eq!(
+        PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
+        "ERR_MODULE_REGISTRY_INCOMPLETE"
+    );
 }
 
 #[test]
 fn commonjs_search_roots_cannot_escape_or_enter_operator_state() {
     let root = tempfile::tempdir().unwrap();
     for path in ["../outside", "/outside", ".franken-node", ".git", ".beads"] {
-        put(root.path(), "app.cjs", &format!(
-            "require.resolve('pkg',{{paths:[{path:?}]}});"
-        ));
-        let failure = capture(root.path(), "app.cjs", GraphOptions::default()).err().unwrap();
-        assert!(matches!(failure.code,
-            "ERR_MODULE_OUTSIDE_PROJECT" | "ERR_INVALID_MODULE_SPECIFIER"), "{path}: {failure:?}");
+        put(
+            root.path(),
+            "app.cjs",
+            &format!("require.resolve('pkg',{{paths:[{path:?}]}});"),
+        );
+        let failure = capture(root.path(), "app.cjs", GraphOptions::default())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                failure.code,
+                "ERR_MODULE_OUTSIDE_PROJECT" | "ERR_INVALID_MODULE_SPECIFIER"
+            ),
+            "{path}: {failure:?}"
+        );
     }
 }
 
@@ -819,35 +1051,61 @@ fn commonjs_search_roots_cannot_escape_or_enter_operator_state() {
 fn commonjs_lookup_builtin_classification_requires_the_engine_inventory() {
     let root = tempfile::tempdir().unwrap();
     for request in ["fs", "node:fs", "node:franken_missing"] {
-        put(root.path(), "app.cjs", &format!("require.resolve.paths({request:?});"));
+        put(
+            root.path(),
+            "app.cjs",
+            &format!("require.resolve.paths({request:?});"),
+        );
         let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         let pin = graph.report().input_hash.clone();
-        assert_eq!(PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
-            "ERR_MODULE_REGISTRY_INCOMPLETE");
+        assert_eq!(
+            PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
+            "ERR_MODULE_REGISTRY_INCOMPLETE"
+        );
     }
 }
 
 #[test]
 fn commonjs_lookup_directories_stop_at_project_root_and_skip_node_modules_parent() {
     let root = tempfile::tempdir().unwrap();
-    put(root.path(), "node_modules/pkg/lib/app.cjs",
-        "require.resolve.paths('absent'); require.resolve.paths('.hidden-package'); require.resolve.paths('..');");
-    let graph = capture(root.path(), "node_modules/pkg/lib/app.cjs", GraphOptions::default()).unwrap();
+    put(
+        root.path(),
+        "node_modules/pkg/lib/app.cjs",
+        "require.resolve.paths('absent'); require.resolve.paths('.hidden-package'); require.resolve.paths('..');",
+    );
+    let graph = capture(
+        root.path(),
+        "node_modules/pkg/lib/app.cjs",
+        GraphOptions::default(),
+    )
+    .unwrap();
     assert!(graph.report().fully_resolved);
     assert!(graph.report().resolution_targets.is_empty());
     let pin = graph.report().input_hash.clone();
     let registry = PinnedModuleRegistry::new(graph, &pin).ok().unwrap();
     for request in ["absent", ".hidden-package"] {
-        match registry.lookup_paths(Some(registry.entrypoint()), request).unwrap() {
-            registry::RegisteredLookupPaths::Directories(paths) => assert_eq!(paths, [
-                "node_modules/pkg/lib/node_modules", "node_modules/pkg/node_modules", "node_modules",
-            ]),
+        match registry
+            .lookup_paths(Some(registry.entrypoint()), request)
+            .unwrap()
+        {
+            registry::RegisteredLookupPaths::Directories(paths) => assert_eq!(
+                paths,
+                [
+                    "node_modules/pkg/lib/node_modules",
+                    "node_modules/pkg/node_modules",
+                    "node_modules",
+                ]
+            ),
             _ => panic!("ordinary package lookup cannot be null"),
         }
     }
-    match registry.lookup_paths(Some(registry.entrypoint()), "..").unwrap() {
-        registry::RegisteredLookupPaths::Directories(paths) =>
-            assert_eq!(paths, ["node_modules/pkg/lib"]),
+    match registry
+        .lookup_paths(Some(registry.entrypoint()), "..")
+        .unwrap()
+    {
+        registry::RegisteredLookupPaths::Directories(paths) => {
+            assert_eq!(paths, ["node_modules/pkg/lib"])
+        }
         _ => panic!("relative lookup cannot be null"),
     }
 }
@@ -855,13 +1113,17 @@ fn commonjs_lookup_directories_stop_at_project_root_and_skip_node_modules_parent
 #[test]
 fn dirname_requests_capture_exact_purpose_and_importer_without_relative_aliases() {
     let root = tempfile::tempdir().unwrap();
-    put(root.path(), "nested/app.cjs", r#"
+    put(
+        root.path(),
+        "nested/app.cjs",
+        r#"
 const suffix='/dep.cjs';
 const load=require;
 load(__dirname + suffix);
 load.resolve(__dirname + '/asset.txt');
 try { require(__dirname + '/missing.cjs'); } catch (error) {}
-"#);
+"#,
+    );
     put(root.path(), "nested/dep.cjs", "module.exports=42;");
     put(root.path(), "nested/asset.txt", "this is not JavaScript");
     let graph = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
@@ -875,43 +1137,108 @@ try { require(__dirname + '/missing.cjs'); } catch (error) {}
     let entry = registry.entrypoint();
     let dep = registry.lookup_dirname(Some(entry), "./dep.cjs").unwrap();
     assert_eq!(dep.origin().path, "nested/dep.cjs");
-    assert_eq!(registry.lookup_dirname_resolution(Some(entry), "./asset.txt").unwrap().origin().path,
-        "nested/asset.txt");
+    assert_eq!(
+        registry
+            .lookup_dirname_resolution(Some(entry), "./asset.txt")
+            .unwrap()
+            .origin()
+            .path,
+        "nested/asset.txt"
+    );
     for request in ["./dep.cjs", "./asset.txt", "./missing.cjs"] {
-        assert_eq!(registry.lookup(Some(entry), request, RequestStyle::Require).err().unwrap().code,
-            "ERR_MODULE_REGISTRY_ROUTE");
-        assert_eq!(registry.lookup_resolution(Some(entry), request).err().unwrap().code,
-            "ERR_MODULE_REGISTRY_ROUTE");
+        assert_eq!(
+            registry
+                .lookup(Some(entry), request, RequestStyle::Require)
+                .err()
+                .unwrap()
+                .code,
+            "ERR_MODULE_REGISTRY_ROUTE"
+        );
+        assert_eq!(
+            registry
+                .lookup_resolution(Some(entry), request)
+                .err()
+                .unwrap()
+                .code,
+            "ERR_MODULE_REGISTRY_ROUTE"
+        );
     }
-    assert_eq!(registry.lookup_dirname(Some(entry), "./asset.txt").err().unwrap().code,
-        "ERR_MODULE_REGISTRY_ROUTE");
-    assert_eq!(registry.lookup_dirname_resolution(Some(entry), "./dep.cjs").err().unwrap().code,
-        "ERR_MODULE_REGISTRY_ROUTE");
-    assert_eq!(registry.lookup_dirname(Some(dep.id()), "./dep.cjs").err().unwrap().code,
-        "ERR_MODULE_REGISTRY_ROUTE");
-    assert_eq!(registry.lookup_dirname(Some(entry), "./missing.cjs").err().unwrap().code,
-        "MODULE_NOT_FOUND");
+    assert_eq!(
+        registry
+            .lookup_dirname(Some(entry), "./asset.txt")
+            .err()
+            .unwrap()
+            .code,
+        "ERR_MODULE_REGISTRY_ROUTE"
+    );
+    assert_eq!(
+        registry
+            .lookup_dirname_resolution(Some(entry), "./dep.cjs")
+            .err()
+            .unwrap()
+            .code,
+        "ERR_MODULE_REGISTRY_ROUTE"
+    );
+    assert_eq!(
+        registry
+            .lookup_dirname(Some(dep.id()), "./dep.cjs")
+            .err()
+            .unwrap()
+            .code,
+        "ERR_MODULE_REGISTRY_ROUTE"
+    );
+    assert_eq!(
+        registry
+            .lookup_dirname(Some(entry), "./missing.cjs")
+            .err()
+            .unwrap()
+            .code,
+        "MODULE_NOT_FOUND"
+    );
 }
 
 #[test]
 fn dirname_request_capsules_replay_sources_and_absence_after_source_retirement() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("original");
-    put(&root, "nested/app.cjs", "require(__dirname+'/dep.cjs'); try { require.resolve(__dirname+'/missing'); } catch(e) {}");
+    put(
+        &root,
+        "nested/app.cjs",
+        "require(__dirname+'/dep.cjs'); try { require.resolve(__dirname+'/missing'); } catch(e) {}",
+    );
     put(&root, "nested/dep.cjs", "module.exports=42;");
     let graph = capture(&root, "nested/app.cjs", GraphOptions::default()).unwrap();
     let pin = graph.report().input_hash.clone();
     let capsule = capsule::encode(&graph).unwrap();
     std::fs::rename(&root, parent.path().join("retired")).unwrap();
-    put(&root, "nested/dep.cjs", "throw new Error('live replacement');");
-    put(&root, "nested/missing", "module.exports='must stay missing';");
+    put(
+        &root,
+        "nested/dep.cjs",
+        "throw new Error('live replacement');",
+    );
+    put(
+        &root,
+        "nested/missing",
+        "module.exports='must stay missing';",
+    );
     let replayed = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
     assert_eq!(graph.report(), replayed.report());
     let registry = PinnedModuleRegistry::new(replayed, &pin).ok().unwrap();
-    assert_eq!(registry.lookup_dirname(Some(registry.entrypoint()), "./dep.cjs").unwrap().source(),
-        "module.exports=42;");
-    assert_eq!(registry.lookup_dirname_resolution(Some(registry.entrypoint()), "./missing").err().unwrap().code,
-        "MODULE_NOT_FOUND");
+    assert_eq!(
+        registry
+            .lookup_dirname(Some(registry.entrypoint()), "./dep.cjs")
+            .unwrap()
+            .source(),
+        "module.exports=42;"
+    );
+    assert_eq!(
+        registry
+            .lookup_dirname_resolution(Some(registry.entrypoint()), "./missing")
+            .err()
+            .unwrap()
+            .code,
+        "MODULE_NOT_FOUND"
+    );
 }
 
 #[test]
@@ -950,8 +1277,10 @@ fn dirname_requests_reject_mutation_shadowing_escaped_bindings_and_unknown_suffi
         // An immutable shadow can still yield an exact ordinary string. That
         // observation is not dirname authority: the absolute-path refusal must
         // survive the complete source-closure admission, not merely scanning.
-        assert!(PinnedModuleRegistry::new(graph, &pin).is_err(),
-            "unproved dirname request acquired executable authority: {source}");
+        assert!(
+            PinnedModuleRegistry::new(graph, &pin).is_err(),
+            "unproved dirname request acquired executable authority: {source}"
+        );
     }
     for source in [
         "const suffix='/dep.cjs'; require(__dirname+suffix);",
@@ -963,19 +1292,39 @@ fn dirname_requests_reject_mutation_shadowing_escaped_bindings_and_unknown_suffi
     ] {
         let (loads, notices, analyzed) = scan_source(source, SourceLanguage::TypeScript);
         assert!(analyzed && notices.is_empty(), "{source}: {notices:?}");
-        assert!(loads.iter().all(|load| load.dirname_request && load.specifier.as_deref()==Some("./dep.cjs")));
+        assert!(
+            loads
+                .iter()
+                .all(|load| load.dirname_request && load.specifier.as_deref() == Some("./dep.cjs"))
+        );
     }
     // A block-local variable with this name can still prove an ordinary
     // relative string. Preserve that pre-existing const-expression support
     // without granting the native dirname route for the same target.
-    put(root.path(), "app.cjs", "{ const __dirname='./'; require(__dirname+'dep.cjs'); }");
+    put(
+        root.path(),
+        "app.cjs",
+        "{ const __dirname='./'; require(__dirname+'dep.cjs'); }",
+    );
     let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
     assert!(graph.report().fully_resolved);
     assert!(!graph.report().edges[0].dirname_request);
     let pin = graph.report().input_hash.clone();
     let registry = PinnedModuleRegistry::new(graph, &pin).ok().unwrap();
-    assert!(registry.lookup(Some(registry.entrypoint()), "./dep.cjs", RequestStyle::Require).is_ok());
-    assert!(registry.lookup_dirname(Some(registry.entrypoint()), "./dep.cjs").is_err());
+    assert!(
+        registry
+            .lookup(
+                Some(registry.entrypoint()),
+                "./dep.cjs",
+                RequestStyle::Require
+            )
+            .is_ok()
+    );
+    assert!(
+        registry
+            .lookup_dirname(Some(registry.entrypoint()), "./dep.cjs")
+            .is_err()
+    );
 }
 
 #[test]
@@ -989,7 +1338,10 @@ fn dirname_string_choices_capture_every_target_or_refuse_the_entire_expression()
         assert!(analyzed && notices.is_empty(), "{source}: {notices:?}");
         assert!(loads.iter().all(|load| load.dirname_request));
         assert_eq!(
-            loads.iter().map(|load| load.specifier.as_deref()).collect::<Vec<_>>(),
+            loads
+                .iter()
+                .map(|load| load.specifier.as_deref())
+                .collect::<Vec<_>>(),
             [Some("./a.cjs"), Some("./b.cjs")],
             "{source}"
         );
@@ -1013,10 +1365,12 @@ fn esm_created_require_accepts_templates_from_an_unchanged_import_meta_dirname()
                 "module" => Ok(registry::ModuleKind::EsModule),
                 _ => Err(error("ERR_TEST_MODULE_KIND", "unexpected fixture format")),
             },
-            |specifier, style| Ok(
-                (specifier == "node:module" && style == RequestStyle::Import)
-                    .then_some("node:module"),
-            ),
+            |specifier, style| {
+                Ok(
+                    (specifier == "node:module" && style == RequestStyle::Import)
+                        .then_some("node:module"),
+                )
+            },
         )
     };
     let root = tempfile::tempdir().unwrap();
@@ -1037,15 +1391,29 @@ console.log(load(`${import.meta.dirname}/${stem}.cjs`));
     assert_eq!(report.edges[0].state, EdgeState::RuntimeRequired);
     assert_eq!(report.edges[1].state, EdgeState::Resolved);
     assert!(report.edges[1].dirname_request);
-    assert_eq!(report.edges[1].target.as_ref().unwrap().path, "nested/dep.cjs");
+    assert_eq!(
+        report.edges[1].target.as_ref().unwrap().path,
+        "nested/dep.cjs"
+    );
     let registry = admit(graph).unwrap();
-    let dependency = registry.lookup_dirname(Some(registry.entrypoint()), "./dep.cjs").unwrap();
+    let dependency = registry
+        .lookup_dirname(Some(registry.entrypoint()), "./dep.cjs")
+        .unwrap();
     assert_eq!(dependency.source(), "module.exports='captured';");
     let changed = source.replace("const stem=", "import.meta.dirname='/other'; const stem=");
     put(root.path(), "nested/app.mjs", &changed);
     let graph = capture(root.path(), "nested/app.mjs", GraphOptions::default()).unwrap();
-    assert!(graph.report().diagnostics.iter().any(|notice| notice.code == "MUTABLE_CREATE_REQUIRE_ORIGIN"));
-    assert_eq!(admit(graph).err().unwrap().code, "ERR_MODULE_REGISTRY_INCOMPLETE");
+    assert!(
+        graph
+            .report()
+            .diagnostics
+            .iter()
+            .any(|notice| notice.code == "MUTABLE_CREATE_REQUIRE_ORIGIN")
+    );
+    assert_eq!(
+        admit(graph).err().unwrap().code,
+        "ERR_MODULE_REGISTRY_INCOMPLETE"
+    );
 }
 
 #[test]
@@ -1053,22 +1421,49 @@ fn dirname_request_paths_cannot_leave_project_or_traverse_operator_state() {
     let root = tempfile::tempdir().unwrap();
     put(root.path(), "dep.cjs", "module.exports=42;");
     for suffix in ["/../../outside.cjs", "/../../root/dep.cjs"] {
-        put(root.path(), "nested/app.cjs", &format!("require(__dirname+'{suffix}');"));
-        assert_eq!(capture(root.path(), "nested/app.cjs", GraphOptions::default()).err().unwrap().code,
-            "ERR_MODULE_OUTSIDE_PROJECT");
+        put(
+            root.path(),
+            "nested/app.cjs",
+            &format!("require(__dirname+'{suffix}');"),
+        );
+        assert_eq!(
+            capture(root.path(), "nested/app.cjs", GraphOptions::default())
+                .err()
+                .unwrap()
+                .code,
+            "ERR_MODULE_OUTSIDE_PROJECT"
+        );
     }
-    for suffix in ["/../.franken-node/../dep.cjs", "/../.git/../dep.cjs", "/../bad\\\\dep.cjs"] {
-        put(root.path(), "nested/app.cjs", &format!("require(__dirname+'{suffix}');"));
+    for suffix in [
+        "/../.franken-node/../dep.cjs",
+        "/../.git/../dep.cjs",
+        "/../bad\\\\dep.cjs",
+    ] {
+        put(
+            root.path(),
+            "nested/app.cjs",
+            &format!("require(__dirname+'{suffix}');"),
+        );
         let graph = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
         let pin = graph.report().input_hash.clone();
         assert!(PinnedModuleRegistry::new(graph, &pin).is_err(), "{suffix}");
     }
-    put(root.path(), "nested/app.cjs", "require(__dirname+'/../dep.cjs');");
+    put(
+        root.path(),
+        "nested/app.cjs",
+        "require(__dirname+'/../dep.cjs');",
+    );
     let graph = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
     assert!(graph.report().fully_resolved);
-    assert_eq!(graph.report().edges[0].target.as_ref().unwrap().path, "dep.cjs");
+    assert_eq!(
+        graph.report().edges[0].target.as_ref().unwrap().path,
+        "dep.cjs"
+    );
     // The suffix byte bound is checked before publishing any inferred route.
-    let source = format!("require(__dirname+'/{}');", "a".repeat(super::super::MAX_PATH));
+    let source = format!(
+        "require(__dirname+'/{}');",
+        "a".repeat(super::super::MAX_PATH)
+    );
     let (loads, _, _) = scan_source(&source, SourceLanguage::JavaScript);
     assert!(loads[0].specifier.is_none());
 }
@@ -1076,26 +1471,45 @@ fn dirname_request_paths_cannot_leave_project_or_traverse_operator_state() {
 #[test]
 fn immutable_path_bindings_capture_commonjs_esm_and_typed_spellings() {
     for (language, source) in [
-        (SourceLanguage::JavaScript,
-            "const path=require('path'); require(path.join(__dirname,'dep.cjs'));"),
-        (SourceLanguage::JavaScript,
-            "const {join:target}=require('node:path/posix'); require(target(__dirname,'dep.cjs'));"),
-        (SourceLanguage::JavaScript,
-            "require(require('node:path').resolve(__dirname,'dep.cjs'));"),
-        (SourceLanguage::JavaScript,
-            "import path from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(path.join(import.meta.dirname,'dep.cjs'));"),
-        (SourceLanguage::JavaScript,
-            "import * as path from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(path.resolve(import.meta.dirname,'dep.cjs'));"),
-        (SourceLanguage::JavaScript,
-            "import {join as target} from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(target(import.meta.dirname,'dep.cjs'));"),
-        (SourceLanguage::JavaScript,
-            "import {default as path} from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(path.join(import.meta.dirname,'dep.cjs'));"),
-        (SourceLanguage::TypeScript,
-            "const path=require('path') as PathModule; require((path.join as JoinFn)((__dirname as string), ('dep.cjs' satisfies string)));"),
+        (
+            SourceLanguage::JavaScript,
+            "const path=require('path'); require(path.join(__dirname,'dep.cjs'));",
+        ),
+        (
+            SourceLanguage::JavaScript,
+            "const {join:target}=require('node:path/posix'); require(target(__dirname,'dep.cjs'));",
+        ),
+        (
+            SourceLanguage::JavaScript,
+            "require(require('node:path').resolve(__dirname,'dep.cjs'));",
+        ),
+        (
+            SourceLanguage::JavaScript,
+            "import path from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(path.join(import.meta.dirname,'dep.cjs'));",
+        ),
+        (
+            SourceLanguage::JavaScript,
+            "import * as path from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(path.resolve(import.meta.dirname,'dep.cjs'));",
+        ),
+        (
+            SourceLanguage::JavaScript,
+            "import {join as target} from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(target(import.meta.dirname,'dep.cjs'));",
+        ),
+        (
+            SourceLanguage::JavaScript,
+            "import {default as path} from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(path.join(import.meta.dirname,'dep.cjs'));",
+        ),
+        (
+            SourceLanguage::TypeScript,
+            "const path=require('path') as PathModule; require((path.join as JoinFn)((__dirname as string), ('dep.cjs' satisfies string)));",
+        ),
     ] {
         let (loads, notices, analyzed) = scan_source(source, language);
         assert!(analyzed && notices.is_empty(), "{source}: {notices:?}");
-        let paths = loads.iter().filter(|load| load.normalized_dirname_request).collect::<Vec<_>>();
+        let paths = loads
+            .iter()
+            .filter(|load| load.normalized_dirname_request)
+            .collect::<Vec<_>>();
         assert_eq!(paths.len(), 1, "{source}");
         assert_eq!(paths[0].specifier.as_deref(), Some("./dep.cjs"), "{source}");
         assert!(!paths[0].dirname_request);
@@ -1122,17 +1536,32 @@ fn path_request_inference_has_bounded_choices_and_no_options_or_alias_escape() {
         "import path, {'posix' as hidden} from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); hidden.join=other; load(path.join(import.meta.dirname,'dep.cjs'));".to_owned(),
         "import path, {'default' as hidden} from 'node:path'; import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); hidden.join=other; load(path.join(import.meta.dirname,'dep.cjs'));".to_owned(),
     ];
-    let choices = (0..6).map(|n| format!("flag ? 'a{n}' : 'b{n}'")).collect::<Vec<_>>().join(",");
-    sources.push(format!("const path=require('path'); require(path.join(__dirname,{choices}));"));
-    sources.push(format!("const path=require('path'); require(path.join(__dirname,{}));",
-        vec!["'a'"; MAX_STRING_ALTERNATIVES + 1].join(",")));
-    sources.push(format!("const path=require('path'); require(path.join(__dirname,'{}'));",
-        "x".repeat(super::super::MAX_PATH)));
+    let choices = (0..6)
+        .map(|n| format!("flag ? 'a{n}' : 'b{n}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    sources.push(format!(
+        "const path=require('path'); require(path.join(__dirname,{choices}));"
+    ));
+    sources.push(format!(
+        "const path=require('path'); require(path.join(__dirname,{}));",
+        vec!["'a'"; MAX_STRING_ALTERNATIVES + 1].join(",")
+    ));
+    sources.push(format!(
+        "const path=require('path'); require(path.join(__dirname,'{}'));",
+        "x".repeat(super::super::MAX_PATH)
+    ));
     for source in sources {
         let (loads, _, analyzed) = scan_source(&source, SourceLanguage::JavaScript);
         assert!(analyzed, "{source}");
-        assert!(loads.iter().any(|load| load.specifier.is_none()), "{source}");
-        assert!(loads.iter().all(|load| !load.normalized_dirname_request), "{source}");
+        assert!(
+            loads.iter().any(|load| load.specifier.is_none()),
+            "{source}"
+        );
+        assert!(
+            loads.iter().all(|load| !load.normalized_dirname_request),
+            "{source}"
+        );
     }
 }
 
@@ -1140,25 +1569,45 @@ fn path_request_inference_has_bounded_choices_and_no_options_or_alias_escape() {
 #[cfg(unix)]
 fn path_join_normalizes_before_symlinks_and_retains_directory_intent() {
     let root = tempfile::tempdir().unwrap();
-    put(root.path(), "nested/app.cjs", r#"
+    put(
+        root.path(),
+        "nested/app.cjs",
+        r#"
 const path=require('node:path');
 console.log(require(path.join(__dirname,'link','..','dep.cjs')));
 try { require.resolve(path.join(__dirname,'dep.cjs','/')); }
 catch (error) { console.log(error.code); }
 console.log(require.resolve(path.resolve(__dirname,'dep.cjs','./')).endsWith('/nested/dep.cjs'));
-"#);
+"#,
+    );
     put(root.path(), "nested/dep.cjs", "module.exports=17;");
     put(root.path(), "elsewhere/value.cjs", "module.exports=99;");
-    put(root.path(), "dep.cjs", "throw new Error('filesystem traversed a normalized-away link');");
+    put(
+        root.path(),
+        "dep.cjs",
+        "throw new Error('filesystem traversed a normalized-away link');",
+    );
     std::os::unix::fs::symlink("../elsewhere", root.path().join("nested/link")).unwrap();
-    let reference = std::process::Command::new("node").arg("nested/app.cjs")
-        .current_dir(root.path()).env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
-        .output().expect("Node reference for lexical path normalization");
-    assert!(reference.status.success(), "{}", String::from_utf8_lossy(&reference.stderr));
+    let reference = std::process::Command::new("node")
+        .arg("nested/app.cjs")
+        .current_dir(root.path())
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .output()
+        .expect("Node reference for lexical path normalization");
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
     assert_eq!(reference.stdout, b"17\nMODULE_NOT_FOUND\ntrue\n");
     let graph = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
     assert!(graph.report().diagnostics.is_empty());
-    let paths = graph.report().edges.iter().filter(|edge| edge.normalized_dirname_request)
+    let paths = graph
+        .report()
+        .edges
+        .iter()
+        .filter(|edge| edge.normalized_dirname_request)
         .collect::<Vec<_>>();
     assert_eq!(paths.len(), 3);
     assert_eq!(paths[0].specifier.as_deref(), Some("./nested/dep.cjs"));
@@ -1167,7 +1616,13 @@ console.log(require.resolve(path.resolve(__dirname,'dep.cjs','./')).endsWith('/n
     assert_eq!(paths[1].error.as_ref().unwrap().code, "MODULE_NOT_FOUND");
     assert_eq!(paths[2].specifier.as_deref(), Some("./nested/dep.cjs"));
     assert_eq!(paths[2].target.as_ref().unwrap().path, "nested/dep.cjs");
-    assert!(!graph.report().modules.iter().any(|module| module.id.path == "dep.cjs"));
+    assert!(
+        !graph
+            .report()
+            .modules
+            .iter()
+            .any(|module| module.id.path == "dep.cjs")
+    );
 }
 
 #[cfg(feature = "engine")]
@@ -1229,7 +1684,10 @@ mod native {
     fn native_dirname_requests_match_node_and_replay_under_independent_roots() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("original project");
-        put(&root, "app.cjs", r#"
+        put(
+            &root,
+            "app.cjs",
+            r#"
 const suffix='/pkg';
 const first=require(__dirname+suffix);
 const name='index';
@@ -1238,16 +1696,30 @@ console.log('same',first===second);
 console.log('value',first.value);
 console.log('asset',require.resolve(`${__dirname}${suffix}/data.txt`));
 try { require(__dirname+'/optional.cjs'); } catch(error) { console.log('absent',error.code); }
-"#);
+"#,
+        );
         put(&root, "pkg/package.json", r#"{"main":"index.cjs"}"#);
-        put(&root, "pkg/index.cjs", "module.exports={value:require(`${__dirname}/../leaf.cjs`)};");
+        put(
+            &root,
+            "pkg/index.cjs",
+            "module.exports={value:require(`${__dirname}/../leaf.cjs`)};",
+        );
         put(&root, "leaf.cjs", "module.exports=42;");
         put(&root, "pkg/data.txt", "this must never be executed");
-        let reference = std::process::Command::new("node").arg("app.cjs")
-            .current_dir(&root).output().expect("Node reference for dirname requests");
-        assert!(reference.status.success(), "{}", String::from_utf8_lossy(&reference.stderr));
-        let expected = format!("same true\nvalue 42\nasset {}\nabsent MODULE_NOT_FOUND\n",
-            root.join("pkg/data.txt").display());
+        let reference = std::process::Command::new("node")
+            .arg("app.cjs")
+            .current_dir(&root)
+            .output()
+            .expect("Node reference for dirname requests");
+        assert!(
+            reference.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        let expected = format!(
+            "same true\nvalue 42\nasset {}\nabsent MODULE_NOT_FOUND\n",
+            root.join("pkg/data.txt").display()
+        );
         assert_eq!(String::from_utf8(reference.stdout).unwrap(), expected);
         let graph = capture(&root, "app.cjs", GraphOptions::default()).unwrap();
         let pin = graph.report().input_hash.clone();
@@ -1262,12 +1734,20 @@ try { require(__dirname+'/optional.cjs'); } catch(error) { console.log('absent',
             let expected = expected.replace(root.to_str().unwrap(), destination.to_str().unwrap());
             for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
                 let policy = Arc::new(policy());
-                let entry = resolver.resolve(&resolver.entry_request(), &context(), policy.as_ref()).unwrap();
+                let entry = resolver
+                    .resolve(&resolver.entry_request(), &context(), policy.as_ref())
+                    .unwrap();
                 let installed = resolver.execution_resolver(&destination, policy).unwrap();
-                let output = engine(lane).execute_resolved_entry_with_resolver(&package(), &entry, installed)
+                let output = engine(lane)
+                    .execute_resolved_entry_with_resolver(&package(), &entry, installed)
                     .expect("captured dirname requests execute through the native resolver");
-                let actual = output.console_output.iter().map(|line| line.message.as_str())
-                    .collect::<Vec<_>>().join("\n") + "\n";
+                let actual = output
+                    .console_output
+                    .iter()
+                    .map(|line| line.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
                 assert_eq!(actual, expected, "{lane:?}");
             }
         }
@@ -1296,28 +1776,60 @@ catch (error) { console.log('absent', error.code); }
         for entry in ["nested/app.cjs", "nested/app.cts"] {
             let parent = tempfile::tempdir().unwrap();
             let root = parent.path().join("original path project");
-            put(&root, "nested/app.cjs", &format!("const flag=true;\n{source}"));
+            put(
+                &root,
+                "nested/app.cjs",
+                &format!("const flag=true;\n{source}"),
+            );
             if entry.ends_with(".cts") {
-                put(&root, entry, &format!("const flag: boolean=true;\n{source}"));
+                put(
+                    &root,
+                    entry,
+                    &format!("const flag: boolean=true;\n{source}"),
+                );
             }
             put(&root, "pkg/package.json", r#"{"main":"index.cjs"}"#);
-            put(&root, "pkg/index.cjs",
-                "module.exports={value:require(require('node:path').resolve(__dirname,'..','leaf.cjs'))};");
+            put(
+                &root,
+                "pkg/index.cjs",
+                "module.exports={value:require(require('node:path').resolve(__dirname,'..','leaf.cjs'))};",
+            );
             put(&root, "leaf.cjs", "module.exports=42;");
             put(&root, "nested/one.cjs", "module.exports=31;");
             put(&root, "nested/two.cjs", "module.exports=47;");
             put(&root, "pkg/data.txt", "this must never be executed");
-            let reference = std::process::Command::new("node").arg("nested/app.cjs")
-                .current_dir(&root).env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
-                .output().expect("Node reference for path-derived requests");
-            assert!(reference.status.success(), "{}", String::from_utf8_lossy(&reference.stderr));
-            let expected = format!("same true\nvalue 42\nchoice 31\nasset {}\nabsent MODULE_NOT_FOUND\n",
-                root.join("pkg/data.txt").display());
+            let reference = std::process::Command::new("node")
+                .arg("nested/app.cjs")
+                .current_dir(&root)
+                .env_remove("NODE_OPTIONS")
+                .env_remove("NODE_PATH")
+                .output()
+                .expect("Node reference for path-derived requests");
+            assert!(
+                reference.status.success(),
+                "{}",
+                String::from_utf8_lossy(&reference.stderr)
+            );
+            let expected = format!(
+                "same true\nvalue 42\nchoice 31\nasset {}\nabsent MODULE_NOT_FOUND\n",
+                root.join("pkg/data.txt").display()
+            );
             assert_eq!(String::from_utf8(reference.stdout).unwrap(), expected);
             let graph = capture(&root, entry, GraphOptions::default()).unwrap();
-            assert!(graph.report().diagnostics.is_empty(), "{:?}", graph.report().diagnostics);
-            assert_eq!(graph.report().edges.iter()
-                .filter(|edge| edge.normalized_dirname_request).count(), 7);
+            assert!(
+                graph.report().diagnostics.is_empty(),
+                "{:?}",
+                graph.report().diagnostics
+            );
+            assert_eq!(
+                graph
+                    .report()
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.normalized_dirname_request)
+                    .count(),
+                7
+            );
             let pin = graph.report().input_hash.clone();
             let encoded = capsule::encode(&graph).unwrap();
             std::fs::rename(&root, parent.path().join("retired source")).unwrap();
@@ -1327,15 +1839,24 @@ catch (error) { console.log('absent', error.code); }
             for destination in ["relocated first", "relocated second"] {
                 let destination = parent.path().join(destination);
                 assert!(!destination.exists());
-                let expected = expected.replace(root.to_str().unwrap(), destination.to_str().unwrap());
+                let expected =
+                    expected.replace(root.to_str().unwrap(), destination.to_str().unwrap());
                 for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
                     let policy = Arc::new(policy());
-                    let entry = resolver.resolve(&resolver.entry_request(), &context(), policy.as_ref()).unwrap();
+                    let entry = resolver
+                        .resolve(&resolver.entry_request(), &context(), policy.as_ref())
+                        .unwrap();
                     let installed = resolver.execution_resolver(&destination, policy).unwrap();
-                    let output = engine(lane).execute_resolved_entry_with_resolver(&package(), &entry, installed)
+                    let output = engine(lane)
+                        .execute_resolved_entry_with_resolver(&package(), &entry, installed)
                         .expect("captured native path requests execute with no source tree");
-                    let actual = output.console_output.iter().map(|line| line.message.as_str())
-                        .collect::<Vec<_>>().join("\n") + "\n";
+                    let actual = output
+                        .console_output
+                        .iter()
+                        .map(|line| line.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        + "\n";
                     assert_eq!(actual, expected, "{lane:?}");
                 }
             }
@@ -1348,66 +1869,123 @@ catch (error) { console.log('absent', error.code); }
         use frankenengine_engine::module_resolver::{ImportStyle, ResolutionErrorCode};
 
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "nested/app.cjs", r#"
+        put(
+            root.path(),
+            "nested/app.cjs",
+            r#"
 const path=require('node:path');
 require(path.join(__dirname,'..','dep.cjs'));
 require.resolve(path.resolve(__dirname,'..','asset.txt'));
-"#);
+"#,
+        );
         put(root.path(), "dep.cjs", "module.exports=42;");
         put(root.path(), "asset.txt", "metadata only");
         let graph = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
         let pin = graph.report().input_hash.clone();
         let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
         let policy = Arc::new(DirnamePolicy::default());
-        let installed = resolver.execution_resolver(root.path(), policy.clone()).unwrap();
-        let request = |path: String| ModuleRequest::new(path, ImportStyle::Require)
-            .with_referrer(resolver.entry_request().specifier)
-            .with_compatibility_mode(CompatibilityMode::NodeCompat);
+        let installed = resolver
+            .execution_resolver(root.path(), policy.clone())
+            .unwrap();
+        let request = |path: String| {
+            ModuleRequest::new(path, ImportStyle::Require)
+                .with_referrer(resolver.entry_request().specifier)
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
         let load = request(root.path().join("dep.cjs").display().to_string());
         let metadata = request(root.path().join("asset.txt").display().to_string());
         let first = installed.resolve_shared(&load, &context()).unwrap();
         let cached = installed.resolve_shared(&load, &context()).unwrap();
         assert!(Arc::ptr_eq(&first.module.record, &cached.module.record));
         assert_eq!(first.module.request_specifier, load.specifier);
-        assert_eq!(installed.resolve_metadata(&metadata, &context()).unwrap()
-            .module.request_specifier, metadata.specifier);
-        assert_eq!(*policy.seen.lock().unwrap(),
-            vec![load.specifier.clone(), load.specifier.clone(), metadata.specifier.clone()]);
+        assert_eq!(
+            installed
+                .resolve_metadata(&metadata, &context())
+                .unwrap()
+                .module
+                .request_specifier,
+            metadata.specifier
+        );
+        assert_eq!(
+            *policy.seen.lock().unwrap(),
+            vec![
+                load.specifier.clone(),
+                load.specifier.clone(),
+                metadata.specifier.clone()
+            ]
+        );
         for other in [
-            "../dep.cjs".into(), "./dep.cjs".into(),
+            "../dep.cjs".into(),
+            "./dep.cjs".into(),
             format!("{}/./dep.cjs", root.path().display()),
             format!("{}/nested/../dep.cjs", root.path().display()),
             format!("{}/dep.cjs/", root.path().display()),
             format!("{}-foreign/dep.cjs", root.path().display()),
         ] {
-            assert!(installed.resolve_shared(&request(other), &context()).is_err());
+            assert!(
+                installed
+                    .resolve_shared(&request(other), &context())
+                    .is_err()
+            );
         }
         assert!(installed.resolve_shared(&metadata, &context()).is_err());
         assert!(installed.resolve_metadata(&load, &context()).is_err());
-        assert!(installed.resolve_require_metadata_from_paths(&metadata, &["nested".into()], &context()).is_err());
+        assert!(
+            installed
+                .resolve_require_metadata_from_paths(&metadata, &["nested".into()], &context())
+                .is_err()
+        );
         let mut foreign = load.clone();
         foreign.referrer = Some(first.module.record.id.clone());
         assert!(installed.resolve_shared(&foreign, &context()).is_err());
         foreign = load.clone();
         foreign.style = ImportStyle::Import;
         assert!(installed.resolve_shared(&foreign, &context()).is_err());
-        assert!(resolver.resolve(&load, &context(), &self::policy()).is_err());
+        assert!(
+            resolver
+                .resolve(&load, &context(), &self::policy())
+                .is_err()
+        );
         policy.deny.store(true, Ordering::SeqCst);
-        assert_eq!(installed.resolve_shared(&load, &context()).unwrap_err().code, ResolutionErrorCode::PolicyDenied);
-        assert_eq!(installed.resolve_metadata(&metadata, &context()).unwrap_err().code, ResolutionErrorCode::PolicyDenied);
+        assert_eq!(
+            installed
+                .resolve_shared(&load, &context())
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            installed
+                .resolve_metadata(&metadata, &context())
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::PolicyDenied
+        );
         let relocated = root.path().join("other-root");
-        let second = resolver.execution_resolver(&relocated, Arc::new(DirnamePolicy::default())).unwrap();
+        let second = resolver
+            .execution_resolver(&relocated, Arc::new(DirnamePolicy::default()))
+            .unwrap();
         assert!(second.resolve_shared(&load, &context()).is_err());
         let relocated_load = request(relocated.join("dep.cjs").display().to_string());
-        assert_eq!(second.resolve_shared(&relocated_load, &context()).unwrap()
-            .module.record.id, first.module.record.id);
+        assert_eq!(
+            second
+                .resolve_shared(&relocated_load, &context())
+                .unwrap()
+                .module
+                .record
+                .id,
+            first.module.record.id
+        );
         assert!(!relocated.exists());
     }
 
     impl ModulePolicyHook for DirnamePolicy {
-        fn authorize(&self, request: &ModuleRequest, record: &ModuleRecord, context: &ResolutionContext)
-            -> ResolutionResult<()>
-        {
+        fn authorize(
+            &self,
+            request: &ModuleRequest,
+            record: &ModuleRecord,
+            context: &ResolutionContext,
+        ) -> ResolutionResult<()> {
             self.seen.lock().unwrap().push(request.specifier.clone());
             let mut policy = policy();
             if self.deny.load(Ordering::SeqCst) {
@@ -1416,9 +1994,12 @@ require.resolve(path.resolve(__dirname,'..','asset.txt'));
             policy.authorize(request, record, context)
         }
 
-        fn authorize_metadata(&self, request: &ModuleRequest, metadata: &ModuleMetadata, context: &ResolutionContext)
-            -> ResolutionResult<()>
-        {
+        fn authorize_metadata(
+            &self,
+            request: &ModuleRequest,
+            metadata: &ModuleMetadata,
+            context: &ResolutionContext,
+        ) -> ResolutionResult<()> {
             self.seen.lock().unwrap().push(request.specifier.clone());
             let mut policy = policy();
             if self.deny.load(Ordering::SeqCst) {
@@ -1434,65 +2015,122 @@ require.resolve(path.resolve(__dirname,'..','asset.txt'));
         use frankenengine_engine::module_resolver::{ImportStyle, ResolutionErrorCode};
 
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "nested/app.cjs", "require(__dirname+'/dep.cjs'); require.resolve(__dirname+'/asset.txt');");
+        put(
+            root.path(),
+            "nested/app.cjs",
+            "require(__dirname+'/dep.cjs'); require.resolve(__dirname+'/asset.txt');",
+        );
         put(root.path(), "nested/dep.cjs", "module.exports=42;");
         put(root.path(), "nested/asset.txt", "metadata only");
         let graph = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
         let pin = graph.report().input_hash.clone();
         let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
         let policy = Arc::new(DirnamePolicy::default());
-        let installed = resolver.execution_resolver(root.path(), policy.clone()).unwrap();
-        let request = |path: String| ModuleRequest::new(path, ImportStyle::Require)
-            .with_referrer(resolver.entry_request().specifier)
-            .with_compatibility_mode(CompatibilityMode::NodeCompat);
+        let installed = resolver
+            .execution_resolver(root.path(), policy.clone())
+            .unwrap();
+        let request = |path: String| {
+            ModuleRequest::new(path, ImportStyle::Require)
+                .with_referrer(resolver.entry_request().specifier)
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
         let load = request(root.path().join("nested/dep.cjs").display().to_string());
         let metadata = request(root.path().join("nested/asset.txt").display().to_string());
         let first = installed.resolve_shared(&load, &context()).unwrap();
         let cached = installed.resolve_shared(&load, &context()).unwrap();
         assert!(Arc::ptr_eq(&first.module.record, &cached.module.record));
         assert_eq!(first.module.request_specifier, load.specifier);
-        assert_eq!(installed.resolve_metadata(&metadata, &context()).unwrap().module.request_specifier,
-            metadata.specifier);
-        assert_eq!(*policy.seen.lock().unwrap(),
-            vec![load.specifier.clone(), load.specifier.clone(), metadata.specifier.clone()]);
+        assert_eq!(
+            installed
+                .resolve_metadata(&metadata, &context())
+                .unwrap()
+                .module
+                .request_specifier,
+            metadata.specifier
+        );
+        assert_eq!(
+            *policy.seen.lock().unwrap(),
+            vec![
+                load.specifier.clone(),
+                load.specifier.clone(),
+                metadata.specifier.clone()
+            ]
+        );
         for other in [
             "./dep.cjs".into(),
             root.path().join("nested/./dep.cjs").display().to_string(),
-            root.path().join("nested/../nested/dep.cjs").display().to_string(),
-            root.path().join("nested/.franken-node/../dep.cjs").display().to_string(),
+            root.path()
+                .join("nested/../nested/dep.cjs")
+                .display()
+                .to_string(),
+            root.path()
+                .join("nested/.franken-node/../dep.cjs")
+                .display()
+                .to_string(),
             format!("{}-foreign/nested/dep.cjs", root.path().display()),
         ] {
-            assert!(installed.resolve_shared(&request(other), &context()).is_err());
+            assert!(
+                installed
+                    .resolve_shared(&request(other), &context())
+                    .is_err()
+            );
         }
         assert!(installed.resolve_shared(&metadata, &context()).is_err());
         assert!(installed.resolve_metadata(&load, &context()).is_err());
-        assert!(installed.resolve_require_metadata_from_paths(&metadata, &["nested".into()], &context()).is_err());
+        assert!(
+            installed
+                .resolve_require_metadata_from_paths(&metadata, &["nested".into()], &context())
+                .is_err()
+        );
         let mut foreign = load.clone();
         foreign.referrer = Some(first.module.record.id.clone());
         assert!(installed.resolve_shared(&foreign, &context()).is_err());
         foreign = load.clone();
         foreign.style = ImportStyle::Import;
         assert!(installed.resolve_shared(&foreign, &context()).is_err());
-        assert!(resolver.resolve(&load, &context(), &self::policy()).is_err());
+        assert!(
+            resolver
+                .resolve(&load, &context(), &self::policy())
+                .is_err()
+        );
         policy.deny.store(true, Ordering::SeqCst);
-        assert_eq!(installed.resolve_shared(&load, &context()).unwrap_err().code, ResolutionErrorCode::PolicyDenied);
-        assert_eq!(installed.resolve_metadata(&metadata, &context()).unwrap_err().code, ResolutionErrorCode::PolicyDenied);
+        assert_eq!(
+            installed
+                .resolve_shared(&load, &context())
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            installed
+                .resolve_metadata(&metadata, &context())
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::PolicyDenied
+        );
         let relocated = root.path().join("other-root");
         let second_policy = Arc::new(DirnamePolicy::default());
-        let second = resolver.execution_resolver(&relocated, second_policy.clone()).unwrap();
+        let second = resolver
+            .execution_resolver(&relocated, second_policy.clone())
+            .unwrap();
         assert!(second.resolve_shared(&load, &context()).is_err());
         let moved = request(relocated.join("nested/dep.cjs").display().to_string());
         let moved_result = second.resolve_shared(&moved, &context()).unwrap();
-        assert!(Arc::ptr_eq(&first.module.record, &moved_result.module.record));
+        assert!(Arc::ptr_eq(
+            &first.module.record,
+            &moved_result.module.record
+        ));
         assert_eq!(*second_policy.seen.lock().unwrap(), vec![moved.specifier]);
     }
-
 
     #[test]
     fn native_commonjs_search_matches_node_and_replays_under_independent_roots() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("captured project");
-        put(&root, "app.cjs", r#"
+        put(
+            &root,
+            "app.cjs",
+            r#"
 console.log('one',require.resolve('pkg',{paths:[__dirname+'/one',__dirname+'/two']}));
 console.log('two',require.resolve('pkg',{paths:[__dirname+'/two',__dirname+'/one']}));
 console.log('literal',require.resolve('pkg',{paths:['two']}));
@@ -1513,28 +2151,68 @@ const local=createRequire(__filename);
 const lookup=local.resolve;
 console.log('alias',lookup('pkg',{paths:[__dirname+'/two']}));
 console.log('alias-dir',lookup.paths('./asset.cjs')[0]===__dirname);
-"#);
+"#,
+        );
         for directory in ["one", "two"] {
-            put(&root, &format!("{directory}/node_modules/pkg/package.json"),
-                r#"{"exports":"./index.cjs"}"#);
-            put(&root, &format!("{directory}/node_modules/pkg/index.cjs"),
-                "throw new Error('resolved asset evaluated');");
+            put(
+                &root,
+                &format!("{directory}/node_modules/pkg/package.json"),
+                r#"{"exports":"./index.cjs"}"#,
+            );
+            put(
+                &root,
+                &format!("{directory}/node_modules/pkg/index.cjs"),
+                "throw new Error('resolved asset evaluated');",
+            );
         }
-        put(&root, "node_modules/ancestor/index.js", "first-root ancestor wins");
-        put(&root, "two/node_modules/ancestor/index.js", "later-root candidate must not win");
-        put(&root, "two/asset.cjs", "throw new Error('resolved asset evaluated');");
-        put(&root, "one/node_modules/broken/package.json", r#"{"main":"./missing.cjs"}"#);
-        put(&root, "two/node_modules/broken/index.js", "throw new Error('terminal bypass');");
+        put(
+            &root,
+            "node_modules/ancestor/index.js",
+            "first-root ancestor wins",
+        );
+        put(
+            &root,
+            "two/node_modules/ancestor/index.js",
+            "later-root candidate must not win",
+        );
+        put(
+            &root,
+            "two/asset.cjs",
+            "throw new Error('resolved asset evaluated');",
+        );
+        put(
+            &root,
+            "one/node_modules/broken/package.json",
+            r#"{"main":"./missing.cjs"}"#,
+        );
+        put(
+            &root,
+            "two/node_modules/broken/index.js",
+            "throw new Error('terminal bypass');",
+        );
         let reference = std::process::Command::new("node")
-            .arg("app.cjs").current_dir(&root).output().expect("Node reference executable");
-        assert!(reference.status.success(), "{}", String::from_utf8_lossy(&reference.stderr));
+            .arg("app.cjs")
+            .current_dir(&root)
+            .output()
+            .expect("Node reference executable");
+        assert!(
+            reference.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
         let expected = String::from_utf8(reference.stdout).unwrap();
         assert!(expected.contains("relative-dir true\nbuiltins true true\n"));
-        assert!(expected.contains("empty-package MODULE_NOT_FOUND\nempty-relative MODULE_NOT_FOUND\n"));
+        assert!(
+            expected.contains("empty-package MODULE_NOT_FOUND\nempty-relative MODULE_NOT_FOUND\n")
+        );
         assert!(expected.contains("reserved MODULE_NOT_FOUND\n"));
         assert!(expected.contains("terminal-main MODULE_NOT_FOUND\n"));
         let graph = capture(&root, "app.cjs", GraphOptions::default()).unwrap();
-        assert!(graph.report().diagnostics.is_empty(), "{:?}", graph.report().diagnostics);
+        assert!(
+            graph.report().diagnostics.is_empty(),
+            "{:?}",
+            graph.report().diagnostics
+        );
         let pin = graph.report().input_hash.clone();
         let encoded = capsule::encode(&graph).unwrap();
         std::fs::rename(&root, parent.path().join("retired input")).unwrap();
@@ -1549,14 +2227,20 @@ console.log('alias-dir',lookup.paths('./asset.cjs')[0]===__dirname);
             let expected = expected.replace(root.to_str().unwrap(), destination.to_str().unwrap());
             for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
                 let policy = Arc::new(policy());
-                let entry = resolver.resolve(&resolver.entry_request(), &context(), policy.as_ref())
+                let entry = resolver
+                    .resolve(&resolver.entry_request(), &context(), policy.as_ref())
                     .unwrap();
                 let installed = resolver.execution_resolver(&destination, policy).unwrap();
                 let output = engine(lane)
                     .execute_resolved_entry_with_resolver(&package(), &entry, installed)
                     .expect("captured CommonJS search executes through the real engine hooks");
-                let output = output.console_output.iter().map(|line| line.message.as_str())
-                    .collect::<Vec<_>>().join("\n") + "\n";
+                let output = output
+                    .console_output
+                    .iter()
+                    .map(|line| line.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
                 assert_eq!(output, expected, "{lane:?}");
             }
         }
@@ -1566,16 +2250,28 @@ console.log('alias-dir',lookup.paths('./asset.cjs')[0]===__dirname);
     fn native_create_require_search_uses_read_only_esm_dirname_origin() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("esm");
-        put(&root, "app.mjs", r#"
+        put(
+            &root,
+            "app.mjs",
+            r#"
 import {createRequire} from 'node:module';
 const load=createRequire(import.meta.url);
 const lookup=load.resolve;
 console.log('resolved',lookup('pkg',{paths:[import.meta.dirname+'/plugins']}));
 console.log('directory',lookup.paths('./asset')[0]===import.meta.dirname);
-"#);
-        put(&root, "plugins/node_modules/pkg/index.js", "throw new Error('metadata evaluated');");
+"#,
+        );
+        put(
+            &root,
+            "plugins/node_modules/pkg/index.js",
+            "throw new Error('metadata evaluated');",
+        );
         let graph = capture(&root, "app.mjs", GraphOptions::default()).unwrap();
-        assert!(graph.report().diagnostics.is_empty(), "{:?}", graph.report().diagnostics);
+        assert!(
+            graph.report().diagnostics.is_empty(),
+            "{:?}",
+            graph.report().diagnostics
+        );
         let pin = graph.report().input_hash.clone();
         let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
         let destination = parent.path().join("unopened relocation");
@@ -1588,15 +2284,32 @@ console.log('directory',lookup.paths('./asset')[0]===import.meta.dirname);
                     ..OrchestratorConfig::default()
                 },
                 RuntimeConfig::default(),
-            ).unwrap();
+            )
+            .unwrap();
             let policy = Arc::new(policy());
-            let entry = resolver.resolve(&resolver.entry_request(), &context(), policy.as_ref()).unwrap();
+            let entry = resolver
+                .resolve(&resolver.entry_request(), &context(), policy.as_ref())
+                .unwrap();
             let installed = resolver.execution_resolver(&destination, policy).unwrap();
             let result = engine.execute_resolved_entry_with_resolver(&package(), &entry, installed)
                 .expect("current-module createRequire and lexical import.meta.dirname retain their origins");
-            assert_eq!(result.console_output.iter().map(|line| line.message.clone()).collect::<Vec<_>>(),
-                [format!("resolved {}", destination.join("plugins/node_modules/pkg/index.js").display()),
-                 "directory true".into()], "{lane:?}");
+            assert_eq!(
+                result
+                    .console_output
+                    .iter()
+                    .map(|line| line.message.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    format!(
+                        "resolved {}",
+                        destination
+                            .join("plugins/node_modules/pkg/index.js")
+                            .display()
+                    ),
+                    "directory true".into()
+                ],
+                "{lane:?}"
+            );
         }
     }
 
@@ -1608,22 +2321,40 @@ console.log('directory',lookup.paths('./asset')[0]===import.meta.dirname);
         ] {
             let root = tempfile::tempdir().unwrap();
             put(root.path(), "app.cjs", source);
-            put(root.path(), "dep.cjs", "throw new Error('metadata must not evaluate');");
+            put(
+                root.path(),
+                "dep.cjs",
+                "throw new Error('metadata must not evaluate');",
+            );
             let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             let pin = graph.report().input_hash.clone();
             let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
             for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
                 let changing = Arc::new(RevokeSecondResolve(AtomicUsize::new(0)));
-                let entry = resolver.resolve(&resolver.entry_request(), &context(), &policy()).unwrap();
-                let installed = resolver.execution_resolver(root.path(), changing.clone()).unwrap();
+                let entry = resolver
+                    .resolve(&resolver.entry_request(), &context(), &policy())
+                    .unwrap();
+                let installed = resolver
+                    .execution_resolver(root.path(), changing.clone())
+                    .unwrap();
                 let mut engine = engine(lane);
-                let failure = engine.execute_resolved_entry_with_resolver(&package(), &entry, installed)
+                let failure = engine
+                    .execute_resolved_entry_with_resolver(&package(), &entry, installed)
                     .expect_err("metadata policy denial cannot select another root or be caught");
-                assert!(failure.to_string().contains("closed-world module resolution refused"),
-                    "{lane:?}: {failure}");
+                assert!(
+                    failure
+                        .to_string()
+                        .contains("closed-world module resolution refused"),
+                    "{lane:?}: {failure}"
+                );
                 assert_eq!(changing.0.load(Ordering::SeqCst), 2);
                 assert_eq!(engine.last_failed_console_output().len(), 1);
-                assert!(!engine.last_failed_console_output().iter().any(|line| line.message == "bypass"));
+                assert!(
+                    !engine
+                        .last_failed_console_output()
+                        .iter()
+                        .any(|line| line.message == "bypass")
+                );
             }
         }
     }
@@ -1634,13 +2365,21 @@ console.log('directory',lookup.paths('./asset')[0]===import.meta.dirname);
         use frankenengine_engine::module_resolver::{ImportStyle, ResolutionErrorCode};
 
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", r#"
+        put(
+            root.path(),
+            "app.cjs",
+            r#"
 require.resolve('pkg',{paths:['one','two']});
 require.resolve.paths('pkg');
 require.resolve.paths('node:fs');
 require.resolve('node:buffer');
-"#);
-        put(root.path(), "one/node_modules/pkg/index.js", "metadata only");
+"#,
+        );
+        put(
+            root.path(),
+            "one/node_modules/pkg/index.js",
+            "metadata only",
+        );
         let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         let pin = graph.report().input_hash.clone();
         let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
@@ -1648,29 +2387,76 @@ require.resolve('node:buffer');
             .with_referrer(resolver.entry_request().specifier)
             .with_compatibility_mode(CompatibilityMode::NodeCompat);
         let roots = vec!["one".into(), "two".into()];
-        resolver.resolve_require_metadata_from_paths(&request, &roots, &context(), &policy()).unwrap();
-        assert!(resolver.resolve_metadata(&request, &context(), &policy()).is_err());
+        resolver
+            .resolve_require_metadata_from_paths(&request, &roots, &context(), &policy())
+            .unwrap();
+        assert!(
+            resolver
+                .resolve_metadata(&request, &context(), &policy())
+                .is_err()
+        );
         assert!(resolver.resolve(&request, &context(), &policy()).is_err());
-        for paths in [vec![], vec!["two".into(), "one".into()], vec!["../outside".into()]] {
-            assert!(resolver.resolve_require_metadata_from_paths(&request, &paths, &context(), &policy()).is_err());
+        for paths in [
+            vec![],
+            vec!["two".into(), "one".into()],
+            vec!["../outside".into()],
+        ] {
+            assert!(
+                resolver
+                    .resolve_require_metadata_from_paths(&request, &paths, &context(), &policy())
+                    .is_err()
+            );
         }
         let mut foreign = request.clone();
         foreign.referrer = Some("foreign".into());
-        assert!(resolver.resolve_require_metadata_from_paths(&foreign, &roots, &context(), &policy()).is_err());
-        assert!(resolver.require_lookup_paths(&foreign, &context(), &policy()).is_err());
+        assert!(
+            resolver
+                .resolve_require_metadata_from_paths(&foreign, &roots, &context(), &policy())
+                .is_err()
+        );
+        assert!(
+            resolver
+                .require_lookup_paths(&foreign, &context(), &policy())
+                .is_err()
+        );
         let mut denied = policy();
         denied.denied_specifiers.insert("pkg".into());
-        assert_eq!(resolver.resolve_require_metadata_from_paths(&request, &roots, &context(), &denied)
-            .unwrap_err().code, ResolutionErrorCode::PolicyDenied);
-        assert_eq!(resolver.require_lookup_paths(&request, &context(), &denied)
-            .unwrap_err().code, ResolutionErrorCode::PolicyDenied);
+        assert_eq!(
+            resolver
+                .resolve_require_metadata_from_paths(&request, &roots, &context(), &denied)
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            resolver
+                .require_lookup_paths(&request, &context(), &denied)
+                .unwrap_err()
+                .code,
+            ResolutionErrorCode::PolicyDenied
+        );
         let mut builtin = request.clone();
         builtin.specifier = "node:fs".into();
-        assert_eq!(resolver.require_lookup_paths(&builtin, &context(), &policy()).unwrap(), None);
-        assert!(resolver.resolve_metadata(&builtin, &context(), &policy()).is_err());
+        assert_eq!(
+            resolver
+                .require_lookup_paths(&builtin, &context(), &policy())
+                .unwrap(),
+            None
+        );
+        assert!(
+            resolver
+                .resolve_metadata(&builtin, &context(), &policy())
+                .is_err()
+        );
         builtin.specifier = "node:buffer".into();
-        resolver.resolve_metadata(&builtin, &context(), &policy()).unwrap();
-        assert!(resolver.require_lookup_paths(&builtin, &context(), &policy()).is_err());
+        resolver
+            .resolve_metadata(&builtin, &context(), &policy())
+            .unwrap();
+        assert!(
+            resolver
+                .require_lookup_paths(&builtin, &context(), &policy())
+                .is_err()
+        );
     }
 
     const ENTRY: &str = r#"

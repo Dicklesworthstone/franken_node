@@ -1386,7 +1386,10 @@ fn execution_trust_admission_rechecks_a_legacy_skipped_registry_when_it_appears(
     let error = validate_execution_trust(workspace.path(), &config, &requirements, now + 1)
         .expect_err("existing unreadable authority cannot erase possible revocations")
         .to_string();
-    assert!(error.contains("Trust registry validation failed"), "{error}");
+    assert!(
+        error.contains("Trust registry validation failed"),
+        "{error}"
+    );
     fixture_registry(now)
         .expect("replacement signed registry")
         .persist_authoritative_state(&registry_path)
@@ -1499,7 +1502,6 @@ fn execution_trust_unreadable_authority_never_retains_legacy_skip() {
         }
     }
 }
-
 
 #[test]
 fn execution_trust_admission_rechecks_risk_escalation_with_current_profile() {
@@ -5507,7 +5509,11 @@ fn trust_scan_audit_obeys_project_revocation_from_another_working_directory() {
     let revoked = run_cli_in_workspace_with_env(
         project.path(),
         &[
-            "remotecap", "revoke", "--token-file", token.to_str().unwrap(), "--json",
+            "remotecap",
+            "revoke",
+            "--token-file",
+            token.to_str().unwrap(),
+            "--json",
         ],
         &[("FRANKEN_NODE_REMOTECAP_KEY", FIXTURE_REMOTECAP_KEY)],
     );
@@ -5515,12 +5521,19 @@ fn trust_scan_audit_obeys_project_revocation_from_another_working_directory() {
     let output = run_cli_in_workspace_with_env(
         caller.path(),
         &[
-            "trust", "scan", project.path().to_str().unwrap(), "--audit", "--json",
+            "trust",
+            "scan",
+            project.path().to_str().unwrap(),
+            "--audit",
+            "--json",
         ],
         &[
             ("FRANKEN_NODE_OSV_QUERY_URL", &url),
             ("FRANKEN_NODE_REMOTECAP_KEY", FIXTURE_REMOTECAP_KEY),
-            ("FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN", token.to_str().unwrap()),
+            (
+                "FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN",
+                token.to_str().unwrap(),
+            ),
             ("FRANKEN_NODE_TRUST_SCAN_HTTP_TIMEOUT_MS", "100"),
         ],
     );
@@ -5549,7 +5562,9 @@ fn trust_scan_audit_rechecks_revocation_before_the_next_osv_page() {
     let (stop, stopped) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let mut stream = accept_osv_fixture_connection(&listener, "live revocation first page");
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let first_request = read_http_request(&mut stream);
         assert!(!first_request.contains("page_token"), "{first_request}");
 
@@ -5559,13 +5574,20 @@ fn trust_scan_audit_rechecks_revocation_before_the_next_osv_page() {
         let revoked = run_cli_in_workspace_with_env(
             &server_project,
             &[
-                "remotecap", "revoke", "--token-file", server_token.to_str().unwrap(), "--json",
+                "remotecap",
+                "revoke",
+                "--token-file",
+                server_token.to_str().unwrap(),
+                "--json",
             ],
             &[("FRANKEN_NODE_REMOTECAP_KEY", FIXTURE_REMOTECAP_KEY)],
         );
         assert!(revoked.status.success(), "{revoked:?}");
         write_osv_response(
-            &mut stream, 200, "OK", r#"{"next_page_token":"after-revocation"}"#,
+            &mut stream,
+            200,
+            "OK",
+            r#"{"next_page_token":"after-revocation"}"#,
         );
 
         let mut request_count = 1;
@@ -5573,7 +5595,9 @@ fn trust_scan_audit_rechecks_revocation_before_the_next_osv_page() {
         while stopped.try_recv().is_err() && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
                     let _ = read_http_request(&mut stream);
                     request_count += 1;
                     // Service an erroneous continuation so a regression fails
@@ -5594,7 +5618,10 @@ fn trust_scan_audit_rechecks_revocation_before_the_next_osv_page() {
         &[
             ("FRANKEN_NODE_OSV_QUERY_URL", &url),
             ("FRANKEN_NODE_REMOTECAP_KEY", FIXTURE_REMOTECAP_KEY),
-            ("FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN", token.to_str().unwrap()),
+            (
+                "FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN",
+                token.to_str().unwrap(),
+            ),
         ],
     );
     let _ = stop.send(());
@@ -5607,7 +5634,8 @@ fn trust_scan_audit_rechecks_revocation_before_the_next_osv_page() {
     );
     assert!(diagnostic.contains("REMOTECAP_REVOKED"), "{diagnostic}");
     assert_eq!(
-        request_count, 1, "a revoked capability must not send a continuation request",
+        request_count, 1,
+        "a revoked capability must not send a continuation request",
     );
 }
 
@@ -5620,11 +5648,16 @@ fn trust_scan_audit_refuses_redirects_without_contacting_the_destination() {
         let destination = TcpListener::bind("127.0.0.1:0").unwrap();
         destination.set_nonblocking(true).unwrap();
         let url = format!("http://{}/query", source.local_addr().unwrap());
-        let location = format!("http://{}/outside-authority", destination.local_addr().unwrap());
+        let location = format!(
+            "http://{}/outside-authority",
+            destination.local_addr().unwrap()
+        );
         let token = issue_osv_fixture_remotecap(project.path(), &url);
         let server = thread::spawn(move || {
             let mut stream = accept_osv_fixture_connection(&source, "OSV redirect fixture");
-            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             let request = read_http_request(&mut stream);
             assert!(request.starts_with("POST /query "), "{request}");
             // A valid-looking payload must not turn a refused redirect into
@@ -5643,7 +5676,10 @@ fn trust_scan_audit_refuses_redirects_without_contacting_the_destination() {
             &[
                 ("FRANKEN_NODE_OSV_QUERY_URL", &url),
                 ("FRANKEN_NODE_REMOTECAP_KEY", FIXTURE_REMOTECAP_KEY),
-                ("FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN", token.to_str().unwrap()),
+                (
+                    "FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN",
+                    token.to_str().unwrap(),
+                ),
                 ("FRANKEN_NODE_TRUST_SCAN_HTTP_TIMEOUT_MS", "1000"),
             ],
         );

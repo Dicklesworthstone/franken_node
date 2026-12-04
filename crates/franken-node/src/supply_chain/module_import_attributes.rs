@@ -101,8 +101,16 @@ pub(super) fn capture_dynamic(
         return Err(invalid());
     }
     let empty = DynamicAttributeBindings::default();
-    let captured = capture_options(options, source, budget, bindings.as_ref().unwrap_or(&empty), false);
-    if captured.as_ref().is_err_and(|failure| failure.code == "ERR_MODULE_GRAPH_IMPORT_ATTRIBUTES")
+    let captured = capture_options(
+        options,
+        source,
+        budget,
+        bindings.as_ref().unwrap_or(&empty),
+        false,
+    );
+    if captured
+        .as_ref()
+        .is_err_and(|failure| failure.code == "ERR_MODULE_GRAPH_IMPORT_ATTRIBUTES")
         && bindings.is_none()
         && aliased_origin(options, budget)?
     {
@@ -111,8 +119,16 @@ pub(super) fn capture_dynamic(
             charge(budget)?;
             root = parent;
         }
-        *bindings = Some(DynamicAttributeBindings::discover(root, source, language, budget)?);
-        return capture_options(options, source, budget, bindings.as_ref().expect("discovered"), false);
+        *bindings = Some(DynamicAttributeBindings::discover(
+            root, source, language, budget,
+        )?);
+        return capture_options(
+            options,
+            source,
+            budget,
+            bindings.as_ref().expect("discovered"),
+            false,
+        );
     }
     captured
 }
@@ -136,9 +152,9 @@ fn aliased_origin(node: Node<'_>, budget: &mut Budget) -> Result<bool> {
     }
     Ok(property.is_some_and(|property| {
         property.kind() == "pair"
-            && property.child_by_field_name("value").is_some_and(|value| {
-                super::runtime_operand(value).kind() == "identifier"
-            })
+            && property
+                .child_by_field_name("value")
+                .is_some_and(|value| super::runtime_operand(value).kind() == "identifier")
     }))
 }
 
@@ -229,7 +245,9 @@ impl DynamicAttributeBindings {
                 let parsed = bindings.capture_binding(value, source, budget);
                 let (kind, attributes) = match parsed {
                     Ok(value) => value,
-                    Err(failure) if failure.code == "ERR_MODULE_GRAPH_IMPORT_ATTRIBUTES" => continue,
+                    Err(failure) if failure.code == "ERR_MODULE_GRAPH_IMPORT_ATTRIBUTES" => {
+                        continue;
+                    }
                     Err(failure) => return Err(failure),
                 };
                 if candidates.len() >= super::MAX_SITES {
@@ -256,11 +274,14 @@ impl DynamicAttributeBindings {
                     name: spelling.to_owned(),
                     declaration_name: name.id(),
                 });
-                bindings.values.insert(spelling.to_owned(), BoundObject {
-                    kind,
-                    attributes,
-                    available_after: declaration.end_byte(),
-                });
+                bindings.values.insert(
+                    spelling.to_owned(),
+                    BoundObject {
+                        kind,
+                        attributes,
+                        available_after: declaration.end_byte(),
+                    },
+                );
             }
         }
         if candidates.is_empty() {
@@ -275,11 +296,15 @@ impl DynamicAttributeBindings {
             let node = cursor.node();
             let erased = language.is_typescript()
                 && (*type_context.last().expect("root context") || super::erased_region(node));
-            if !erased && matches!(
-                node.kind(),
-                "identifier" | "type_identifier"
-                    | "shorthand_property_identifier" | "shorthand_property_identifier_pattern"
-            ) {
+            if !erased
+                && matches!(
+                    node.kind(),
+                    "identifier"
+                        | "type_identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                )
+            {
                 let spelling = node.utf8_text(source.as_bytes()).unwrap_or("");
                 // Escaped runtime bindings can shadow an unescaped spelling.
                 if spelling.contains('\\') {
@@ -302,17 +327,18 @@ impl DynamicAttributeBindings {
                         required_kind = ObjectKind::Options;
                         sink = object_sink(container, &receivers, budget)?;
                     }
-                    let valid = node.start_byte() >= value.available_after && match sink {
-                        Some(ObjectSink::Import) => required_kind == ObjectKind::Options,
-                        Some(ObjectSink::Binding(other)) => {
-                            // Both directions matter: exposing an options
-                            // alias can mutate its separately named attributes.
-                            links[index].push(other);
-                            links[other].push(index);
-                            bindings.values[&candidates[other].name].kind == required_kind
-                        }
-                        None => false,
-                    };
+                    let valid = node.start_byte() >= value.available_after
+                        && match sink {
+                            Some(ObjectSink::Import) => required_kind == ObjectKind::Options,
+                            Some(ObjectSink::Binding(other)) => {
+                                // Both directions matter: exposing an options
+                                // alias can mutate its separately named attributes.
+                                links[index].push(other);
+                                links[other].push(index);
+                                bindings.values[&candidates[other].name].kind == required_kind
+                            }
+                            None => false,
+                        };
                     if !valid {
                         invalid_bindings.insert(index);
                     }
@@ -336,7 +362,9 @@ impl DynamicAttributeBindings {
                             }
                         }
                     }
-                    bindings.values.retain(|name, _| !invalid_bindings.contains(&by_name[name]));
+                    bindings
+                        .values
+                        .retain(|name, _| !invalid_bindings.contains(&by_name[name]));
                     return Ok(bindings);
                 }
                 type_context.pop();
@@ -391,7 +419,11 @@ fn capture_options(
         // An aliased empty object may invoke an inherited with getter. Such a
         // getter receives the object and could retain or mutate it. Fresh
         // literal empty options preserve their existing capture contract.
-        return if named { Err(invalid()) } else { Ok(ImportAttributes::new()) };
+        return if named {
+            Err(invalid())
+        } else {
+            Ok(ImportAttributes::new())
+        };
     };
     charge(budget)?;
     if properties.next().is_some() || property.kind() != "pair" {
@@ -412,10 +444,7 @@ fn capture_options(
     capture_object(super::runtime_operand(value), source, budget, true)
 }
 
-fn outer_operand<'tree>(
-    mut node: Node<'tree>,
-    budget: &mut Budget,
-) -> Result<Option<Node<'tree>>> {
+fn outer_operand<'tree>(mut node: Node<'tree>, budget: &mut Budget) -> Result<Option<Node<'tree>>> {
     for _ in 0..super::MAX_STRING_EXPRESSION_DEPTH {
         charge(budget)?;
         let Some(parent) = node.parent() else {
@@ -441,14 +470,21 @@ fn object_sink(
         return Ok(None);
     };
     if parent.kind() == "variable_declarator"
-        && parent.child_by_field_name("value").is_some_and(|value| value.id() == node.id())
+        && parent
+            .child_by_field_name("value")
+            .is_some_and(|value| value.id() == node.id())
     {
-        return Ok(receivers.get(&parent.id()).copied().map(ObjectSink::Binding));
+        return Ok(receivers
+            .get(&parent.id())
+            .copied()
+            .map(ObjectSink::Binding));
     }
     if parent.kind() != "arguments"
         || !parent.parent().is_some_and(|call| {
             call.kind() == "call_expression"
-                && call.child_by_field_name("function").is_some_and(|callee| callee.kind() == "import")
+                && call
+                    .child_by_field_name("function")
+                    .is_some_and(|callee| callee.kind() == "import")
         })
     {
         return Ok(None);
@@ -460,7 +496,8 @@ fn object_sink(
     let third = next_non_comment(&mut arguments, budget)?;
     Ok((first.is_some()
         && second.is_some_and(|argument| argument.id() == node.id())
-        && third.is_none()).then_some(ObjectSink::Import))
+        && third.is_none())
+    .then_some(ObjectSink::Import))
 }
 
 fn next_non_comment<'tree>(
@@ -488,10 +525,12 @@ fn with_container<'tree>(
         return Ok(None);
     };
     if pair.kind() != "pair"
-        || !pair.child_by_field_name("value").is_some_and(|value| value.id() == node.id())
-        || !pair.child_by_field_name("key").is_some_and(|key| {
-            property_key(key, source).is_ok_and(|name| name == "with")
-        })
+        || !pair
+            .child_by_field_name("value")
+            .is_some_and(|value| value.id() == node.id())
+        || !pair
+            .child_by_field_name("key")
+            .is_some_and(|key| property_key(key, source).is_ok_and(|name| name == "with"))
     {
         return Ok(None);
     }
@@ -502,10 +541,11 @@ fn with_container<'tree>(
     let mut properties = object.named_children(&mut cursor);
     let first = next_non_comment(&mut properties, budget)?;
     let second = next_non_comment(&mut properties, budget)?;
-    Ok((first.is_some_and(|property| property.id() == pair.id())
-        && second.is_none()).then_some(object))
+    Ok(
+        (first.is_some_and(|property| property.id() == pair.id()) && second.is_none())
+            .then_some(object),
+    )
 }
-
 
 fn property_key(key: Node<'_>, source: &str) -> Result<String> {
     match key.kind() {
@@ -1010,9 +1050,15 @@ mod tests {
             let (loads, notices, analyzed) = scanned(&source);
             assert!(analyzed, "{source}: {notices:?}");
             assert_eq!(loads.len(), 2, "{source}");
-            assert!(loads.iter().all(|load| load.import_attributes.is_empty()), "{source}");
+            assert!(
+                loads.iter().all(|load| load.import_attributes.is_empty()),
+                "{source}"
+            );
             assert_eq!(
-                notices.iter().filter(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED").count(),
+                notices
+                    .iter()
+                    .filter(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED")
+                    .count(),
                 2,
                 "accepted {source}: {notices:?}"
             );
@@ -1021,9 +1067,18 @@ mod tests {
         // object still supplies its own authenticated attribute route.
         let source = "const attributes = {type:'json'}; const bad = {with:attributes}; effect(bad); const good = {with:{type:'json'}}; import('./bad.json', bad); import('./good.json', good);";
         let (loads, notices, _) = scanned(source);
-        assert_eq!(notices.iter().filter(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED").count(), 1);
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED")
+                .count(),
+            1
+        );
         assert!(loads[0].import_attributes.is_empty());
-        assert_eq!(loads[1].import_attributes.get("type").map(String::as_str), Some("json"));
+        assert_eq!(
+            loads[1].import_attributes.get("type").map(String::as_str),
+            Some("json")
+        );
     }
 
     #[test]
@@ -1049,7 +1104,9 @@ mod tests {
             assert_eq!(loads.len(), 1, "{source}");
             assert!(loads[0].import_attributes.is_empty(), "{source}");
             assert!(
-                notices.iter().any(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED"),
+                notices
+                    .iter()
+                    .any(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED"),
                 "accepted {source}"
             );
         }
@@ -1061,7 +1118,10 @@ mod tests {
         assert_eq!(loads.len(), 2);
         assert!(loads.iter().all(|load| load.import_attributes.is_empty()));
         assert_eq!(
-            notices.iter().filter(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED").count(),
+            notices
+                .iter()
+                .filter(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED")
+                .count(),
             2
         );
     }
@@ -1074,10 +1134,14 @@ mod tests {
             source.as_bytes(),
             SourceLanguage::TypeScript,
             &mut Budget::default(),
-        ).unwrap();
+        )
+        .unwrap();
         assert!(analyzed && notices.is_empty(), "{notices:?}");
         assert_eq!(loads.len(), 1);
-        assert_eq!(loads[0].import_attributes.get("type").map(String::as_str), Some("json"));
+        assert_eq!(
+            loads[0].import_attributes.get("type").map(String::as_str),
+            Some("json")
+        );
         for source in [
             "declare const options: {with:{type:'json'}}; import('./data.json', options);",
             "type options = {with:{type:'json'}}; import('./data.json', options);",
@@ -1088,11 +1152,17 @@ mod tests {
                 source.as_bytes(),
                 SourceLanguage::TypeScript,
                 &mut Budget::default(),
-            ).unwrap();
+            )
+            .unwrap();
             assert!(analyzed, "{source}: {notices:?}");
-            assert!(loads.last().unwrap().import_attributes.is_empty(), "{source}");
             assert!(
-                notices.iter().any(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED"),
+                loads.last().unwrap().import_attributes.is_empty(),
+                "{source}"
+            );
+            assert!(
+                notices
+                    .iter()
+                    .any(|notice| notice.code == "DYNAMIC_IMPORT_ATTRIBUTES_UNSUPPORTED"),
                 "accepted {source}"
             );
         }
@@ -1102,7 +1172,9 @@ mod tests {
     fn dynamic_attribute_alias_copies_share_a_retained_data_budget() {
         let mut source = format!(
             "const attributes = {{one:'{}',two:'{}',three:'{}'}};",
-            "a".repeat(1000), "b".repeat(1000), "c".repeat(1000),
+            "a".repeat(1000),
+            "b".repeat(1000),
+            "c".repeat(1000),
         );
         let mut previous = "attributes".to_owned();
         for index in 0..24 {
@@ -1117,11 +1189,12 @@ mod tests {
                 source.as_bytes(),
                 SourceLanguage::JavaScript,
                 &mut Budget::default(),
-            ).unwrap_err().code,
+            )
+            .unwrap_err()
+            .code,
             "ERR_MODULE_GRAPH_LIMIT"
         );
     }
-
 
     #[test]
     fn dynamic_attribute_capture_preserves_unknown_keys_and_enforces_shared_limits() {

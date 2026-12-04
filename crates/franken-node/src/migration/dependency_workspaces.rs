@@ -8,15 +8,15 @@
 
 use super::{
     Capture, DependencyAdmission, DependencyFinding, LockedPackage, MAX_DEPTH, MAX_LOCK_BYTES,
-    MAX_MANIFEST_BYTES, MAX_PACKAGES, SECTIONS, bounded_text, declaration_selection, flag,
-    name, nearest_package, time_remaining,
+    MAX_MANIFEST_BYTES, MAX_PACKAGES, SECTIONS, bounded_text, declaration_selection, flag, name,
+    nearest_package, time_remaining,
+};
+use crate::supply_chain::module_resolution_graph::workspace_selection::{
+    self, open_directory as directory,
 };
 use crate::supply_chain::module_resolution_graph::{
     WorkspaceSelectionMode, npm_file_dependency_target, npm_file_manifest_matches,
     workspace_selector_values,
-};
-use crate::supply_chain::module_resolution_graph::workspace_selection::{
-    self, open_directory as directory,
 };
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{AtFlags, statat};
@@ -147,26 +147,43 @@ pub(super) fn capture_file_dependencies(
             if selected.is_none() && edge.optional {
                 continue;
             }
-            let selected = selected.context("file: dependency has no nearest locked installation")?;
+            let selected =
+                selected.context("file: dependency has no nearest locked installation")?;
             let records = lock
-                .filter(|lock| matches!(lock.get("lockfileVersion").and_then(Value::as_u64), Some(2 | 3)))
+                .filter(|lock| {
+                    matches!(
+                        lock.get("lockfileVersion").and_then(Value::as_u64),
+                        Some(2 | 3)
+                    )
+                })
                 .and_then(|lock| lock.get("packages"))
                 .and_then(Value::as_object)
                 .context("file: directory links require an npm v2/v3 packages lock")?;
             ensure!(
                 selected.linked
                     && !selected.unresolved
-                    && records.get(&selected.path)
+                    && records
+                        .get(&selected.path)
                         .and_then(|record| record.get("resolved"))
-                        .and_then(Value::as_str) == Some(target.as_str()),
+                        .and_then(Value::as_str)
+                        == Some(target.as_str()),
                 "file: request differs from its nearest locked link target"
             );
-            let recorded = records.get(&target).context("file: link target descriptor is missing")?;
+            let recorded = records
+                .get(&target)
+                .context("file: link target descriptor is missing")?;
             if !manifests.contains_key(&target) {
-                ensure!(manifests.len() < MAX_MANIFESTS, "file dependency manifest count exceeds limit");
-                let value = capture.read(&manifest_path(&target), MAX_MANIFEST_BYTES)?
+                ensure!(
+                    manifests.len() < MAX_MANIFESTS,
+                    "file dependency manifest count exceeds limit"
+                );
+                let value = capture
+                    .read(&manifest_path(&target), MAX_MANIFEST_BYTES)?
                     .context("file: dependency target manifest is missing")?;
-                ensure!(value.get("workspaces").is_none(), "file: dependency cannot introduce another workspace authority");
+                ensure!(
+                    value.get("workspaces").is_none(),
+                    "file: dependency cannot introduce another workspace authority"
+                );
                 manifests.insert(target.clone(), value);
                 local.directories.insert(target.clone());
                 pending.push(target.clone());
@@ -179,7 +196,10 @@ pub(super) fn capture_file_dependencies(
                 "file: dependency name, version or runtime declarations differ from its captured lock descriptor"
             );
             if let Some(previous) = local.links.insert(selected.path.clone(), target.clone()) {
-                ensure!(previous == target, "conflicting file: dependency link targets");
+                ensure!(
+                    previous == target,
+                    "conflicting file: dependency link targets"
+                );
             }
         }
     }
@@ -426,18 +446,33 @@ mod tests {
             "devDependencies":{"never-installed":"99"}});
         let leaf = json!({"name":"leaf","version":"1.0.0",
             "dependencies":{"shared":"file:../shared"}});
-        let root = fixture(app.clone(), Some(json!({"lockfileVersion":3,"packages":{
-            "":app, "packages/shared":shared, "packages/leaf":leaf,
-            "node_modules/shared":{"resolved":"packages/shared","link":true},
-            "node_modules/leaf":{"resolved":"packages/leaf","link":true},
-            "node_modules/dep":{"name":"dep","version":"1.4.0"},
-            "packages/shared/node_modules/dep":{"name":"dep","version":"2.1.0"}
-        }})));
+        let root = fixture(
+            app.clone(),
+            Some(json!({"lockfileVersion":3,"packages":{
+                "":app, "packages/shared":shared, "packages/leaf":leaf,
+                "node_modules/shared":{"resolved":"packages/shared","link":true},
+                "node_modules/leaf":{"resolved":"packages/leaf","link":true},
+                "node_modules/dep":{"name":"dep","version":"1.4.0"},
+                "packages/shared/node_modules/dep":{"name":"dep","version":"2.1.0"}
+            }})),
+        );
         write(root.path(), "packages/shared", shared);
         write(root.path(), "packages/leaf", leaf);
-        write(root.path(), "node_modules/dep", json!({"name":"dep","version":"1.4.0"}));
-        write(root.path(), "packages/shared/node_modules/dep", json!({"name":"dep","version":"2.1.0"}));
-        symlink("../packages/shared", root.path().join("node_modules/shared")).unwrap();
+        write(
+            root.path(),
+            "node_modules/dep",
+            json!({"name":"dep","version":"1.4.0"}),
+        );
+        write(
+            root.path(),
+            "packages/shared/node_modules/dep",
+            json!({"name":"dep","version":"2.1.0"}),
+        );
+        symlink(
+            "../packages/shared",
+            root.path().join("node_modules/shared"),
+        )
+        .unwrap();
         symlink("../packages/leaf", root.path().join("node_modules/leaf")).unwrap();
         root
     }
@@ -455,24 +490,51 @@ mod tests {
             lock["lockfileVersion"] = json!(version);
             fs::write(&path, serde_json::to_vec(&lock).unwrap()).unwrap();
             let report = inspect_for_execution(root.path(), deadline()).unwrap();
-            assert!(report.installation_checked && !report.requires_review(), "{report:?}");
+            assert!(
+                report.installation_checked && !report.requires_review(),
+                "{report:?}"
+            );
             assert_eq!(report.packages_scanned, 4);
             assert_eq!(report.installed_packages_scanned, 4);
             assert_eq!(report.manifests_scanned, 5);
-            assert!(report.inputs.iter().any(|input| input.path == "packages/shared/package.json"));
+            assert!(
+                report
+                    .inputs
+                    .iter()
+                    .any(|input| input.path == "packages/shared/package.json")
+            );
             assert!(report.scope.contains("project-contained npm file:"));
             let graph = build_canonical_module_resolution_graph(root.path()).unwrap();
             assert_eq!(graph.packages.len(), 3);
             assert!(graph.packages.iter().all(|package| !package.workspace));
-            assert_eq!(graph.root_package_id, graph.packages.iter()
-                .find(|package| package.relative_manifest_path == "package.json").unwrap().package_id);
-            assert!(!graph.dependency_edges.iter().any(|edge| edge.dependency_name == "never-installed"));
+            assert_eq!(
+                graph.root_package_id,
+                graph
+                    .packages
+                    .iter()
+                    .find(|package| package.relative_manifest_path == "package.json")
+                    .unwrap()
+                    .package_id
+            );
+            assert!(
+                !graph
+                    .dependency_edges
+                    .iter()
+                    .any(|edge| edge.dependency_name == "never-installed")
+            );
             let topology = dependency_topology::build(root.path()).unwrap();
             let projection = topology.trust_graph_projection().unwrap();
-            assert_eq!(projection.dependencies["shared"], BTreeSet::from(["dep".into(), "leaf".into()]));
-            assert_eq!(projection.dependencies["leaf"], BTreeSet::from(["shared".into()]));
+            assert_eq!(
+                projection.dependencies["shared"],
+                BTreeSet::from(["dep".into(), "leaf".into()])
+            );
+            assert_eq!(
+                projection.dependencies["leaf"],
+                BTreeSet::from(["shared".into()])
+            );
             assert!(projection.placements.iter().any(|pin| {
-                pin.location == "packages/shared/node_modules/dep" && pin.version.as_deref() == Some("2.1.0")
+                pin.location == "packages/shared/node_modules/dep"
+                    && pin.version.as_deref() == Some("2.1.0")
             }));
             assert!(projection.placements.iter().any(|pin| {
                 pin.location == "node_modules/shared"
@@ -501,35 +563,85 @@ mod tests {
         let root = fixture(app, Some(lock.clone()));
         write(root.path(), "vendor/real", library);
         fs::create_dir_all(root.path().join("node_modules/@local")).unwrap();
-        symlink("../vendor/real", root.path().join("node_modules/first-alias")).unwrap();
-        symlink("../../vendor/real", root.path().join("node_modules/@local/second")).unwrap();
+        symlink(
+            "../vendor/real",
+            root.path().join("node_modules/first-alias"),
+        )
+        .unwrap();
+        symlink(
+            "../../vendor/real",
+            root.path().join("node_modules/@local/second"),
+        )
+        .unwrap();
 
         let report = inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(report.installation_checked && !report.requires_review(), "{report:?}");
+        assert!(
+            report.installation_checked && !report.requires_review(),
+            "{report:?}"
+        );
         assert_eq!(report.installed_packages_scanned, 2);
         let projection = dependency_topology::build(root.path())
-            .unwrap().trust_graph_projection().unwrap();
-        assert_eq!(projection.root_dependencies, BTreeSet::from(["actual-library".into()]));
-        let aliases: BTreeSet<_> = projection.placements.iter()
-            .filter(|placement| placement.source == dependency_topology::PackageSource::LocalDirectoryLink)
-            .map(|placement| (
-                placement.location.as_str(), placement.package_name.as_str(), placement.version.as_deref()
-            )).collect();
-        assert_eq!(aliases, BTreeSet::from([
-            ("node_modules/first-alias", "actual-library", Some("1.2.3")),
-            ("node_modules/@local/second", "actual-library", Some("1.2.3")),
-        ]));
+            .unwrap()
+            .trust_graph_projection()
+            .unwrap();
+        assert_eq!(
+            projection.root_dependencies,
+            BTreeSet::from(["actual-library".into()])
+        );
+        let aliases: BTreeSet<_> = projection
+            .placements
+            .iter()
+            .filter(|placement| {
+                placement.source == dependency_topology::PackageSource::LocalDirectoryLink
+            })
+            .map(|placement| {
+                (
+                    placement.location.as_str(),
+                    placement.package_name.as_str(),
+                    placement.version.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            aliases,
+            BTreeSet::from([
+                ("node_modules/first-alias", "actual-library", Some("1.2.3")),
+                (
+                    "node_modules/@local/second",
+                    "actual-library",
+                    Some("1.2.3")
+                ),
+            ])
+        );
 
         // The alias must not hide a native package from review.
         let mut native = lock.clone();
         native["packages"]["vendor/real"]["name"] = json!("sharp");
-        write(root.path(), "vendor/real", native["packages"]["vendor/real"].clone());
-        fs::write(root.path().join("package-lock.json"), serde_json::to_vec(&native).unwrap()).unwrap();
+        write(
+            root.path(),
+            "vendor/real",
+            native["packages"]["vendor/real"].clone(),
+        );
+        fs::write(
+            root.path().join("package-lock.json"),
+            serde_json::to_vec(&native).unwrap(),
+        )
+        .unwrap();
         let report = inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(report.findings.iter().any(|finding| finding.code == "native_addon"
-            && finding.package == "sharp" && finding.installed_as == "first-alias"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "native_addon"
+                    && finding.package == "sharp"
+                    && finding.installed_as == "first-alias")
+        );
 
-        write(root.path(), "vendor/real", lock["packages"]["vendor/real"].clone());
+        write(
+            root.path(),
+            "vendor/real",
+            lock["packages"]["vendor/real"].clone(),
+        );
         for recorded_name in [None, Some("different-library")] {
             let mut stale = lock.clone();
             let record = stale["packages"]["vendor/real"].as_object_mut().unwrap();
@@ -537,7 +649,11 @@ mod tests {
             if let Some(name) = recorded_name {
                 record.insert("name".into(), json!(name));
             }
-            fs::write(root.path().join("package-lock.json"), serde_json::to_vec(&stale).unwrap()).unwrap();
+            fs::write(
+                root.path().join("package-lock.json"),
+                serde_json::to_vec(&stale).unwrap(),
+            )
+            .unwrap();
             assert!(inspect_for_execution(root.path(), deadline()).is_err());
             assert!(dependency_topology::build(root.path()).is_err());
         }
@@ -567,15 +683,39 @@ mod tests {
         symlink("../vendor/leaf", root.path().join("node_modules/leaf")).unwrap();
 
         let report = inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(report.installation_checked && !report.requires_review(), "{report:?}");
+        assert!(
+            report.installation_checked && !report.requires_review(),
+            "{report:?}"
+        );
         let projection = dependency_topology::build(root.path())
-            .unwrap().trust_graph_projection().unwrap();
-        assert_eq!(projection.root_dependencies, BTreeSet::from(["actual".into()]));
-        assert_eq!(projection.dependencies["actual"], BTreeSet::from(["leaf".into()]));
-        for request in ["../outside", "./vendor/archive.tgz/", "./vendor//other", "./node_modules/pkg"] {
-            assert!(npm_file_dependency_target("", request).is_err(), "{request}");
+            .unwrap()
+            .trust_graph_projection()
+            .unwrap();
+        assert_eq!(
+            projection.root_dependencies,
+            BTreeSet::from(["actual".into()])
+        );
+        assert_eq!(
+            projection.dependencies["actual"],
+            BTreeSet::from(["leaf".into()])
+        );
+        for request in [
+            "../outside",
+            "./vendor/archive.tgz/",
+            "./vendor//other",
+            "./node_modules/pkg",
+        ] {
+            assert!(
+                npm_file_dependency_target("", request).is_err(),
+                "{request}"
+            );
         }
-        for other in ["owner/repo", "npm:alias@1", "https://example.invalid/pkg", "1.2.3"] {
+        for other in [
+            "owner/repo",
+            "npm:alias@1",
+            "https://example.invalid/pkg",
+            "1.2.3",
+        ] {
             assert_eq!(npm_file_dependency_target("", other).unwrap(), None);
         }
     }
@@ -583,7 +723,15 @@ mod tests {
     #[test]
     fn npm_file_links_refuse_manifest_target_and_authority_substitution() {
         use crate::supply_chain::module_resolution_graph::dependency_topology;
-        for mutation in ["request", "lock-target", "version", "dependency", "name", "override", "nested-lock"] {
+        for mutation in [
+            "request",
+            "lock-target",
+            "version",
+            "dependency",
+            "name",
+            "override",
+            "nested-lock",
+        ] {
             let root = npm_file_fixture();
             let path = root.path().join("packages/shared/package.json");
             let mut local: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -596,7 +744,8 @@ mod tests {
                 }
                 "lock-target" => {
                     let path = root.path().join("package-lock.json");
-                    let mut lock: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    let mut lock: Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                     lock["packages"]["node_modules/shared"]["resolved"] = json!("packages/leaf");
                     fs::write(path, serde_json::to_vec(&lock).unwrap()).unwrap();
                 }
@@ -609,13 +758,21 @@ mod tests {
                     app["overrides"] = json!({"dep":"^1"});
                     fs::write(path, serde_json::to_vec(&app).unwrap()).unwrap();
                 }
-                "nested-lock" => fs::write(root.path().join("packages/shared/package-lock.json"), "{}").unwrap(),
+                "nested-lock" => {
+                    fs::write(root.path().join("packages/shared/package-lock.json"), "{}").unwrap()
+                }
                 _ => unreachable!(),
             }
             fs::write(path, serde_json::to_vec(&local).unwrap()).unwrap();
             let admission = inspect(root.path(), deadline());
-            assert!(admission.is_err() || admission.unwrap().requires_review(), "{mutation}");
-            assert!(dependency_topology::build(root.path()).is_err(), "{mutation}");
+            assert!(
+                admission.is_err() || admission.unwrap().requires_review(),
+                "{mutation}"
+            );
+            assert!(
+                dependency_topology::build(root.path()).is_err(),
+                "{mutation}"
+            );
         }
     }
 
@@ -631,28 +788,51 @@ mod tests {
                     fs::rename(&path, root.path().join("retained-original-link")).unwrap();
                     symlink("../packages/leaf", path).unwrap();
                 }
-                "private-version" => write(root.path(), "packages/shared/node_modules/dep",
-                    json!({"name":"dep","version":"1.4.0"})),
+                "private-version" => write(
+                    root.path(),
+                    "packages/shared/node_modules/dep",
+                    json!({"name":"dep","version":"1.4.0"}),
+                ),
                 "missing-private" => fs::rename(
                     root.path().join("packages/shared/node_modules/dep"),
                     root.path().join("retained-private-package"),
-                ).unwrap(),
+                )
+                .unwrap(),
                 _ => unreachable!(),
             }
             let report = inspect_for_execution(root.path(), deadline());
-            assert!(report.is_err() || report.unwrap().requires_review(), "{mutation}");
+            assert!(
+                report.is_err() || report.unwrap().requires_review(),
+                "{mutation}"
+            );
         }
     }
 
     #[test]
     fn npm_file_paths_and_target_metadata_cannot_escape_capture() {
-        use crate::supply_chain::module_resolution_graph::{dependency_topology, npm_file_dependency_target};
+        use crate::supply_chain::module_resolution_graph::{
+            dependency_topology, npm_file_dependency_target,
+        };
         use std::os::unix::fs::symlink;
-        assert_eq!(npm_file_dependency_target("packages/shared", "file:../leaf").unwrap(), Some("packages/leaf".into()));
-        for request in ["file:", "file:../outside", "file:/tmp/shared", "file:~/shared",
-            "file:packages/%2e%2e/shared", "file:packages/shared.tgz", "file:node_modules/shared",
-            "file:.franken-node/shared", "file:packages/shared?query"] {
-            assert!(npm_file_dependency_target("", request).is_err(), "{request}");
+        assert_eq!(
+            npm_file_dependency_target("packages/shared", "file:../leaf").unwrap(),
+            Some("packages/leaf".into())
+        );
+        for request in [
+            "file:",
+            "file:../outside",
+            "file:/tmp/shared",
+            "file:~/shared",
+            "file:packages/%2e%2e/shared",
+            "file:packages/shared.tgz",
+            "file:node_modules/shared",
+            "file:.franken-node/shared",
+            "file:packages/shared?query",
+        ] {
+            assert!(
+                npm_file_dependency_target("", request).is_err(),
+                "{request}"
+            );
         }
         let root = npm_file_fixture();
         let path = root.path().join("packages/shared/package.json");
@@ -671,12 +851,15 @@ mod tests {
             match marker {
                 "lifecycle" => {
                     let path = root.path().join("packages/shared/package.json");
-                    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    let mut manifest: Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                     manifest["scripts"] = json!({"prepare":"node build.js"});
                     fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
                 }
                 "gyp" => fs::write(root.path().join("packages/shared/binding.gyp"), "{}").unwrap(),
-                "native-payload" => fs::write(root.path().join("packages/shared/addon.node"), b"native").unwrap(),
+                "native-payload" => {
+                    fs::write(root.path().join("packages/shared/addon.node"), b"native").unwrap()
+                }
                 _ => unreachable!(),
             }
             let report = inspect_for_execution(root.path(), deadline()).unwrap();
@@ -687,10 +870,15 @@ mod tests {
     #[test]
     fn npm_file_optional_absence_never_grants_an_unrequested_local_link() {
         use crate::supply_chain::module_resolution_graph::dependency_topology;
-        let root = fixture(json!({"optionalDependencies":{"absent":"file:packages/absent"}}),
-            Some(json!({"lockfileVersion":3,"packages":{}})));
+        let root = fixture(
+            json!({"optionalDependencies":{"absent":"file:packages/absent"}}),
+            Some(json!({"lockfileVersion":3,"packages":{}})),
+        );
         assert!(!inspect(root.path(), deadline()).unwrap().requires_review());
-        let projection = dependency_topology::build(root.path()).unwrap().trust_graph_projection().unwrap();
+        let projection = dependency_topology::build(root.path())
+            .unwrap()
+            .trust_graph_projection()
+            .unwrap();
         assert_eq!(projection.coverage.unresolved_optional_edges, 1);
 
         let root = npm_file_fixture();
@@ -867,27 +1055,66 @@ mod tests {
         write(root.path(), "packages/ui", ui);
         write(root.path(), "packages/lib", core);
         fs::create_dir_all(root.path().join("packages/unused")).unwrap();
-        fs::write(root.path().join("packages/unused/package.json"), "not selected").unwrap();
+        fs::write(
+            root.path().join("packages/unused/package.json"),
+            "not selected",
+        )
+        .unwrap();
         fs::create_dir_all(root.path().join("node_modules/@fixture")).unwrap();
         symlink("../packages/lib", root.path().join("node_modules/core")).unwrap();
-        symlink("../../packages/ui", root.path().join("node_modules/@fixture/ui")).unwrap();
+        symlink(
+            "../../packages/ui",
+            root.path().join("node_modules/@fixture/ui"),
+        )
+        .unwrap();
 
         let graph = build_canonical_module_resolution_graph(root.path()).unwrap();
         assert_eq!(graph.packages.len(), 3);
         assert_eq!(graph.dependency_edges.len(), 2);
-        assert!(graph.dependency_edges.iter().all(|edge| edge.target_package_id.is_some()));
+        assert!(
+            graph
+                .dependency_edges
+                .iter()
+                .all(|edge| edge.target_package_id.is_some())
+        );
         let report = inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(report.installation_checked && !report.requires_review(), "{report:#?}");
+        assert!(
+            report.installation_checked && !report.requires_review(),
+            "{report:#?}"
+        );
         assert_eq!(report.manifests_scanned, 3);
         assert_eq!(report.installed_packages_scanned, 2);
-        assert!(!report.inputs.iter().any(|input| input.path.contains("unused")));
-        let input = report.inputs.iter().find(|input| input.path == "package.json").unwrap();
-        assert_eq!(input.sha256, hex::encode(Sha256::digest(fs::read(root.path().join("package.json")).unwrap())));
+        assert!(
+            !report
+                .inputs
+                .iter()
+                .any(|input| input.path.contains("unused"))
+        );
+        let input = report
+            .inputs
+            .iter()
+            .find(|input| input.path == "package.json")
+            .unwrap();
+        assert_eq!(
+            input.sha256,
+            hex::encode(Sha256::digest(
+                fs::read(root.path().join("package.json")).unwrap()
+            ))
+        );
 
-        write(root.path(), "packages/lib", json!({"name":"core","version":"2.0.0"}));
+        write(
+            root.path(),
+            "packages/lib",
+            json!({"name":"core","version":"2.0.0"}),
+        );
         let changed = inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(changed.findings.iter().any(|finding|
-            finding.code == "workspace_review" && finding.source == "packages/lib/package.json"));
+        assert!(
+            changed
+                .findings
+                .iter()
+                .any(|finding| finding.code == "workspace_review"
+                    && finding.source == "packages/lib/package.json")
+        );
     }
 
     #[test]
@@ -899,13 +1126,33 @@ mod tests {
         let core = json!({"name":"core","version":"1.0.0"});
         let ui = json!({"name":"ui","version":"1.0.0","dependencies":{"core":"^1"}});
         for (selectors, npm_selects_invalid_manifest) in [
-            (json!(["{apps,packages}/{core,ui,missing}", "packages/{core,core}"]), false),
-            (json!(["packages/cor?", "apps/[uv]i", "!packages/[!c]*"]), false),
-            (json!(["{apps,packages}/[cu]*", "!{apps,packages}/*[!ei]", "packages/co?e"]), false),
+            (
+                json!(["{apps,packages}/{core,ui,missing}", "packages/{core,core}"]),
+                false,
+            ),
+            (
+                json!(["packages/cor?", "apps/[uv]i", "!packages/[!c]*"]),
+                false,
+            ),
+            (
+                json!([
+                    "{apps,packages}/[cu]*",
+                    "!{apps,packages}/*[!ei]",
+                    "packages/co?e"
+                ]),
+                false,
+            ),
             // npm's workspace mapper matches the exclusion against the *spelling*
             // of a later selector. The final '?' cancels it, restoring the
             // earlier positive match for packages/unselected. Bun keeps it excluded.
-            (json!(["{apps,packages}/[cu]*", "!{apps,packages}/*[!ei]", "packages/co??"]), true),
+            (
+                json!([
+                    "{apps,packages}/[cu]*",
+                    "!{apps,packages}/*[!ei]",
+                    "packages/co??"
+                ]),
+                true,
+            ),
         ] {
             for bun in [false, true] {
                 let root_manifest = json!({"name":"root", "workspaces":selectors,
@@ -952,7 +1199,9 @@ mod tests {
                 if !bun && npm_selects_invalid_manifest {
                     let failure = inspect_for_execution(root.path(), deadline()).unwrap_err();
                     assert!(
-                        failure.to_string().contains("invalid dependency JSON in packages/unselected/package.json"),
+                        failure.to_string().contains(
+                            "invalid dependency JSON in packages/unselected/package.json"
+                        ),
                         "{failure:#}"
                     );
                     continue;

@@ -2978,7 +2978,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn release_source_policy_preserves_historical_signatures_and_binds_capsule_mode() {
         // Recreate the historical struct's exact field order, not a generic
@@ -3012,7 +3011,10 @@ mod tests {
             engine_compatibility: &release.engine_compatibility,
             installed_at_epoch_secs: release.installed_at_epoch_secs,
         };
-        assert_eq!(signing_message(&old).unwrap(), signing_message(&release).unwrap());
+        assert_eq!(
+            signing_message(&old).unwrap(),
+            signing_message(&release).unwrap()
+        );
         let historical = f.authority.seal(old).unwrap();
         let bytes = serde_json::to_vec(&historical).unwrap();
         let mut decoded: SignedRecord<ReleaseRecord> = serde_json::from_slice(&bytes).unwrap();
@@ -3023,19 +3025,27 @@ mod tests {
         decoded.payload.source_policy = ReleaseSourcePolicy::Capsule;
         assert!(f.authority.open(&decoded, "forged capsule policy").is_err());
         let signed_capsule = f.authority.seal(decoded.payload).unwrap();
-        f.authority.open(&signed_capsule, "capsule release").unwrap();
+        f.authority
+            .open(&signed_capsule, "capsule release")
+            .unwrap();
         let mut value = serde_json::to_value(&signed_capsule).unwrap();
         assert_eq!(value["payload"]["source_policy"], "capsule");
-        let capsule: SignedRecord<ReleaseRecord> =
-            serde_json::from_value(value.clone()).unwrap();
+        let capsule: SignedRecord<ReleaseRecord> = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(capsule, signed_capsule);
         for invalid in [serde_json::Value::Null, serde_json::json!("unverified")] {
             value["payload"]["source_policy"] = invalid;
             assert!(serde_json::from_value::<SignedRecord<ReleaseRecord>>(value.clone()).is_err());
         }
-        value["payload"].as_object_mut().unwrap().remove("source_policy");
+        value["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_policy");
         let downgrade: SignedRecord<ReleaseRecord> = serde_json::from_value(value).unwrap();
-        assert!(f.authority.open(&downgrade, "removed capsule policy").is_err());
+        assert!(
+            f.authority
+                .open(&downgrade, "removed capsule policy")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3043,10 +3053,19 @@ mod tests {
         let f = fixture();
         let lock = f.store.lock().unwrap();
         let mut release = test_release(&f.store, "v1");
-        f.store.install_release(&lock, &f.authority, release.clone()).unwrap();
+        f.store
+            .install_release(&lock, &f.authority, release.clone())
+            .unwrap();
         release.source_policy = ReleaseSourcePolicy::Capsule;
-        let error = f.store.install_release(&lock, &f.authority, release).unwrap_err();
-        assert!(error.to_string().contains("already exists with different content"));
+        let error = f
+            .store
+            .install_release(&lock, &f.authority, release)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already exists with different content")
+        );
         assert_eq!(
             f.store.release(&f.authority, "v1").unwrap().source_policy,
             ReleaseSourcePolicy::Live,

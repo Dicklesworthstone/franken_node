@@ -1087,14 +1087,26 @@ mod tests {
         let snapshot = Snapshot::capture(root.path(), deadline()).unwrap();
         let mut encoded = BTreeMap::new();
         let stored = store_snapshot(&snapshot, &mut encoded, &mut 0, &mut 0, deadline()).unwrap();
-        let blobs = encoded.into_iter()
+        let blobs = encoded
+            .into_iter()
             .map(|(sha, text)| (sha, hex::decode(text).unwrap()))
             .collect();
         let restore = |stored: &StoredSnapshot| {
-            restore_snapshot(stored, &blobs, &mut BTreeSet::new(), &mut 0, &mut 0, deadline()).unwrap()
+            restore_snapshot(
+                stored,
+                &blobs,
+                &mut BTreeSet::new(),
+                &mut 0,
+                &mut 0,
+                deadline(),
+            )
+            .unwrap()
         };
         let current = restore(&stored);
-        assert_eq!(current.tests().unwrap(), [PathBuf::from("known.test.js"), PathBuf::from("test.js")]);
+        assert_eq!(
+            current.tests().unwrap(),
+            [PathBuf::from("known.test.js"), PathBuf::from("test.js")]
+        );
 
         // Serialize the exact historical field order and shape. Hashing uses
         // canonical struct serialization, so an added false field would also
@@ -1107,7 +1119,8 @@ mod tests {
         let historical_bytes = serde_json::to_vec(&HistoricalSnapshot {
             input_sha256: &stored.input_sha256,
             entries: &stored.entries,
-        }).unwrap();
+        })
+        .unwrap();
         let historical: StoredSnapshot = serde_json::from_slice(&historical_bytes).unwrap();
         assert_eq!(serde_json::to_vec(&historical).unwrap(), historical_bytes);
         let restored = restore(&historical);
@@ -1115,7 +1128,8 @@ mod tests {
         assert_eq!(restored.tests().unwrap(), [PathBuf::from("known.test.js")]);
         let derived = restored.with_entries(restored.entries.clone());
         assert_eq!(derived.tests().unwrap(), restored.tests().unwrap());
-        let restaged = store_snapshot(&derived, &mut BTreeMap::new(), &mut 0, &mut 0, deadline()).unwrap();
+        let restaged =
+            store_snapshot(&derived, &mut BTreeMap::new(), &mut 0, &mut 0, deadline()).unwrap();
         assert_eq!(serde_json::to_vec(&restaged).unwrap(), historical_bytes);
     }
 

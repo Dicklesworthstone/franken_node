@@ -666,7 +666,8 @@ impl TrustCardRegistryStore {
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !allow_existing || !authority_marker_present(&self.authority_path)? {
                     return Err(write_error(
-                        "another initializer established authority; reload committed state".to_string(),
+                        "another initializer established authority; reload committed state"
+                            .to_string(),
                     ));
                 }
             }
@@ -718,9 +719,11 @@ impl TrustCardRegistryStore {
             }
             if let Some((snapshot, None)) = state.as_ref() {
                 let preserves_legacy_snapshot =
-                    previous_state.as_ref().is_some_and(|(previous, high_water)| {
-                        high_water.is_none() && previous == snapshot
-                    });
+                    previous_state
+                        .as_ref()
+                        .is_some_and(|(previous, high_water)| {
+                            high_water.is_none() && previous == snapshot
+                        });
                 if !preserves_legacy_snapshot {
                     return Err(authority_error(
                         &self.db_path,
@@ -1007,7 +1010,9 @@ mod tests {
         // introduce that condition. Model the old state outside the writer.
         store
             .with_connection(|connection| {
-                let mut tx = connection.transaction().expect("legacy fixture transaction");
+                let mut tx = connection
+                    .transaction()
+                    .expect("legacy fixture transaction");
                 ensure_schema(&tx)?;
                 upsert_slot(&tx, SLOT_SNAPSHOT, "{\"epoch\":5}")?;
                 tx.commit().expect("commit old snapshot-only state");

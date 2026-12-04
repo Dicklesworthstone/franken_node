@@ -218,9 +218,8 @@ impl fmt::Display for ResolutionReceiptError {
             Self::ExpectedIdentityInvalid => formatter.write_str(
                 "expected resolution identity requires a canonical SHA-256 receipt commitment",
             ),
-            Self::ExpectedIdentityMismatch => formatter.write_str(
-                "authenticated resolution receipt does not match the expected decision",
-            ),
+            Self::ExpectedIdentityMismatch => formatter
+                .write_str("authenticated resolution receipt does not match the expected decision"),
             Self::Json(source) => write!(formatter, "resolution receipt JSON error: {source}"),
             Self::NonCanonicalEncoding => {
                 write!(formatter, "resolution receipt bytes are not canonical")

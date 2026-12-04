@@ -498,10 +498,18 @@ impl Budget {
         Ok(())
     }
     fn search_paths(&mut self, roots: Option<&[SearchRoot]>) -> Result<()> {
-        let bytes = roots.unwrap_or_default().iter().try_fold(0_usize, |bytes, root| {
-            bytes.checked_add(root.text.len() + std::mem::size_of::<SearchRoot>()).ok_or_else(limit)
-        })?;
-        let total = self.search_path_bytes.checked_add(bytes).ok_or_else(limit)?;
+        let bytes = roots
+            .unwrap_or_default()
+            .iter()
+            .try_fold(0_usize, |bytes, root| {
+                bytes
+                    .checked_add(root.text.len() + std::mem::size_of::<SearchRoot>())
+                    .ok_or_else(limit)
+            })?;
+        let total = self
+            .search_path_bytes
+            .checked_add(bytes)
+            .ok_or_else(limit)?;
         if total > MAX_EVIDENCE_BYTES {
             return Err(limit());
         }
@@ -545,7 +553,11 @@ pub fn capture(
 /// Only the entry operand may use the literal root marker. Every source,
 /// dependency and capsule observation still uses the canonical path grammar.
 fn validate_entrypoint(entrypoint: &str) -> Result<()> {
-    if entrypoint == "." { Ok(()) } else { validate_path(entrypoint) }
+    if entrypoint == "." {
+        Ok(())
+    } else {
+        validate_path(entrypoint)
+    }
 }
 
 fn select_entrypoint(resolver: &mut Resolver, operand: &str) -> Result<(String, Rc<Entry>, bool)> {
@@ -572,10 +584,15 @@ fn select_entrypoint(resolver: &mut Resolver, operand: &str) -> Result<(String, 
     // following it even when links in the rest of the graph are permitted.
     let manifest_path = super::join(&directory, "package.json");
     if matches!(
-        resolver.raw_probe_with_bytes(&manifest_path, false)?.as_ref(),
+        resolver
+            .raw_probe_with_bytes(&manifest_path, false)?
+            .as_ref(),
         Entry::Symlink { .. }
     ) {
-        return Err(error("ERR_INVALID_PACKAGE_CONFIG", "directory entry manifest is a symlink"));
+        return Err(error(
+            "ERR_INVALID_PACKAGE_CONFIG",
+            "directory entry manifest is a symlink",
+        ));
     }
     if let Some(manifest) = resolver.manifest(&directory)?
         && let Some(main) = manifest.main.as_deref().filter(|main| !main.is_empty())
@@ -601,7 +618,10 @@ fn select_entrypoint(resolver: &mut Resolver, operand: &str) -> Result<(String, 
     let selected = selected?.ok_or_else(missing)?;
     let (physical, _) = resolver.locate_with_bytes(&selected, false)?;
     if !directory.is_empty() && !Path::new(&physical).starts_with(&directory) {
-        return Err(error("ERR_MODULE_OUTSIDE_PROJECT", "directory entry leaves the selected package"));
+        return Err(error(
+            "ERR_MODULE_OUTSIDE_PROJECT",
+            "directory entry leaves the selected package",
+        ));
     }
     let (_, source) = resolver.locate(&selected)?;
     Ok((physical, source, true))
@@ -816,7 +836,11 @@ fn build(
                         resolver.request_from_paths(parent(&id.path), request, paths)
                     }
                     _ => resolver.request(
-                        if load.normalized_dirname_request { "" } else { parent(&id.path) },
+                        if load.normalized_dirname_request {
+                            ""
+                        } else {
+                            parent(&id.path)
+                        },
                         request,
                         mode,
                         0,
@@ -874,9 +898,15 @@ fn build(
                         edge.state = EdgeState::NonLiteral;
                         edge.error = Some(error(
                             "ERR_MODULE_RESOLVED_FILENAME_REQUIRED",
-                            format!("{} require.resolve did not select an ordinary file: {}",
-                                if edge.resolved_filename_binding.is_some() { "stored" } else { "nested" },
-                                e.code),
+                            format!(
+                                "{} require.resolve did not select an ordinary file: {}",
+                                if edge.resolved_filename_binding.is_some() {
+                                    "stored"
+                                } else {
+                                    "nested"
+                                },
+                                e.code
+                            ),
                         ));
                     }
                     Err(e) => {
@@ -1027,16 +1057,26 @@ impl Load {
         if self.lookup_paths {
             return Ok(Some(CommonJsSearch::LookupPaths));
         }
-        self.search_paths.as_ref().map(|roots| {
-            let paths = roots.iter().map(|root| {
-                super::normalize(
-                    if root.importer_relative { parent(&importer.path) } else { "" },
-                    &root.text,
-                )
-            }).collect::<Result<Vec<_>>>()?;
-            super::validate_search_paths(&paths)?;
-            Ok(CommonJsSearch::Paths { paths })
-        }).transpose()
+        self.search_paths
+            .as_ref()
+            .map(|roots| {
+                let paths = roots
+                    .iter()
+                    .map(|root| {
+                        super::normalize(
+                            if root.importer_relative {
+                                parent(&importer.path)
+                            } else {
+                                ""
+                            },
+                            &root.text,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                super::validate_search_paths(&paths)?;
+                Ok(CommonJsSearch::Paths { paths })
+            })
+            .transpose()
     }
 }
 
@@ -2006,8 +2046,7 @@ fn initialization_statement(
             statement
                 .named_children(&mut declarations)
                 .all(|declaration| {
-                    declaration.kind() == "comment"
-                        || declaration_is_passive(declaration)
+                    declaration.kind() == "comment" || declaration_is_passive(declaration)
                 })
         }
         _ => false,
@@ -2176,10 +2215,17 @@ impl<'source> ConstStringBindings<'source> {
                     && initialization_statement(statement, |declaration| {
                         budget.ast_nodes += 1;
                         budget.ast_nodes <= MAX_AST_NODES
-                            && declaration.child_by_field_name("name")
+                            && declaration
+                                .child_by_field_name("name")
                                 .is_some_and(|name| name.kind() == "identifier")
-                            && declaration.child_by_field_name("value")
-                                .is_some_and(|value| matches!(value.kind(), "string" | "number" | "true" | "false" | "null"))
+                            && declaration
+                                .child_by_field_name("value")
+                                .is_some_and(|value| {
+                                    matches!(
+                                        value.kind(),
+                                        "string" | "number" | "true" | "false" | "null"
+                                    )
+                                })
                     });
                 if budget.ast_nodes > MAX_AST_NODES {
                     return Err(limit());
@@ -2264,7 +2310,12 @@ impl<'source> ConstStringBindings<'source> {
                             && statement.parent() == Some(root)
                             && !matches!(
                                 name.utf8_text(source.as_bytes()),
-                                Ok("require" | "module" | "exports" | "__filename" | "__dirname" | "arguments")
+                                Ok("require"
+                                    | "module"
+                                    | "exports"
+                                    | "__filename"
+                                    | "__dirname"
+                                    | "arguments")
                             ))
                         .then_some((root, has_exports || node.end_byte() > literal_prelude_end))
                     })
@@ -2350,7 +2401,15 @@ impl<'source> ConstStringBindings<'source> {
                     // Bound the total retained values and alias-copy work for
                     // all constants, not merely each initializer in isolation.
                     let mut inference_budget = FiniteStringBudget::default();
-                    for &(spelling, value, available_after, scope_end, declaration, eager_reads_only) in &candidates {
+                    for &(
+                        spelling,
+                        value,
+                        available_after,
+                        scope_end,
+                        declaration,
+                        eager_reads_only,
+                    ) in &candidates
+                    {
                         if non_reads.get(spelling) == Some(&Some(declaration))
                             && let Some(alternatives) = finite_strings(
                                 value,
@@ -2465,7 +2524,15 @@ impl<'source> ConstStringBindings<'source> {
                     // suffix or select an immutable table property. Retry only
                     // previously opaque declarations and
                     // retain the same aggregate inference/copy budget.
-                    for (spelling, value, available_after, scope_end, declaration, eager_reads_only) in candidates {
+                    for (
+                        spelling,
+                        value,
+                        available_after,
+                        scope_end,
+                        declaration,
+                        eager_reads_only,
+                    ) in candidates
+                    {
                         if !bindings.values.contains_key(spelling)
                             && non_reads.get(spelling) == Some(&Some(declaration))
                             && let Some(alternatives) = finite_strings(
@@ -2575,12 +2642,16 @@ fn discover_module_tables<'source>(
                             return None;
                         }
                         expect_element = false;
-                        (properties.len().to_string().encode_utf16().collect(), property)
+                        (
+                            properties.len().to_string().encode_utf16().collect(),
+                            property,
+                        )
                     } else {
                         if property.kind() != "pair" {
                             return None;
                         }
-                        let key = module_table_literal_key(property.child_by_field_name("key")?, source)?;
+                        let key =
+                            module_table_literal_key(property.child_by_field_name("key")?, source)?;
                         // __proto__ in an object initializer is a prototype
                         // setter, not an own data property.
                         if key.iter().copied().eq("__proto__".encode_utf16())
@@ -2741,7 +2812,11 @@ fn module_table_keys(
             Some(BTreeSet::from([key]))
         }
         "subscript_expression" => module_table_index_keys(
-            member.child_by_field_name("index")?, source, strings, budget, depth + 1,
+            member.child_by_field_name("index")?,
+            source,
+            strings,
+            budget,
+            depth + 1,
         ),
         _ => None,
     }
@@ -2773,10 +2848,18 @@ fn module_table_index_keys(
         "ternary_expression" => {
             budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
             let mut keys = module_table_index_keys(
-                node.child_by_field_name("consequence")?, source, strings, budget, depth + 1,
+                node.child_by_field_name("consequence")?,
+                source,
+                strings,
+                budget,
+                depth + 1,
             )?;
             keys.extend(module_table_index_keys(
-                node.child_by_field_name("alternative")?, source, strings, budget, depth + 1,
+                node.child_by_field_name("alternative")?,
+                source,
+                strings,
+                budget,
+                depth + 1,
             )?);
             (keys.len() <= MAX_STRING_ALTERNATIVES).then_some(keys)
         }
@@ -2976,8 +3059,13 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
                     },
                 ));
             }
-            if !erased && matches!(node.kind(),
-                "identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern")
+            if !erased
+                && matches!(
+                    node.kind(),
+                    "identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                )
             {
                 let spelling = node.utf8_text(source.as_bytes()).unwrap_or("");
                 // Without decoded binding identities an escaped declaration
@@ -2986,7 +3074,8 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
                     return Ok(Self::default());
                 }
                 if !const_string_read(node) {
-                    non_reads.entry(spelling)
+                    non_reads
+                        .entry(spelling)
                         .and_modify(|id| *id = None)
                         .or_insert(Some(node.id()));
                 }
@@ -3025,9 +3114,11 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
         if operand.kind() != "identifier" {
             return None;
         }
-        let value = self.values.get(operand.utf8_text(source.as_bytes()).ok()?)?;
-        (call.start_byte() >= value.declaration.end_byte()
-            && call.end_byte() <= value.scope_end).then_some(*value)
+        let value = self
+            .values
+            .get(operand.utf8_text(source.as_bytes()).ok()?)?;
+        (call.start_byte() >= value.declaration.end_byte() && call.end_byte() <= value.scope_end)
+            .then_some(*value)
     }
 }
 
@@ -3306,7 +3397,8 @@ fn scan(
                 } else if bindings.metadata_resolvers.contains_key(spelling) {
                     if !direct_callee(node, text)
                         && !bindings.direct_loader_use(node, text)
-                        && !loader_typeof_probe(node) {
+                        && !loader_typeof_probe(node)
+                    {
                         issue = Some((
                             "INDIRECT_METADATA_RESOLVER",
                             "metadata resolver is shadowed, mutated or escapes its captured direct calls",
@@ -3342,7 +3434,10 @@ fn scan(
                 } else if spelling == "Function" {
                     if function_methods.is_none() {
                         function_methods = Some(PassiveFunctionMethods::discover(
-                            tree.root_node(), text, language, budget,
+                            tree.root_node(),
+                            text,
+                            language,
+                            budget,
                         )?);
                     }
                     if !function_methods.as_ref().is_some_and(|methods| {
@@ -3440,15 +3535,13 @@ fn scan(
             "subscript_expression"
                 if !erased
                     && commonjs_module_member(node, text)
-                    && node
-                        .child_by_field_name("index")
-                        .is_none_or(|index| {
-                            let index = runtime_operand(index);
-                            // These primitive property keys cannot spell require
-                            // and cannot invoke guest coercion hooks.
-                            !matches!(index.kind(), "number" | "true" | "false" | "null")
-                                && literal(index, text).is_none()
-                        }) =>
+                    && node.child_by_field_name("index").is_none_or(|index| {
+                        let index = runtime_operand(index);
+                        // These primitive property keys cannot spell require
+                        // and cannot invoke guest coercion hooks.
+                        !matches!(index.kind(), "number" | "true" | "false" | "null")
+                            && literal(index, text).is_none()
+                    }) =>
             {
                 issue = Some((
                     "INDIRECT_REQUIRE",
@@ -3555,10 +3648,15 @@ fn scan(
             {
                 if filename_bindings.is_none() {
                     filename_bindings = Some(ResolvedFilenameBindings::discover(
-                        tree.root_node(), text, language, &bindings, budget,
+                        tree.root_node(),
+                        text,
+                        language,
+                        &bindings,
+                        budget,
                     )?);
                 }
-                if let Some(value) = filename_bindings.as_ref()
+                if let Some(value) = filename_bindings
+                    .as_ref()
                     .and_then(|bindings| bindings.get(argument, node, text))
                 {
                     // Resolve the declaration's original metadata recipe,
@@ -3583,7 +3681,8 @@ fn scan(
                 let stable = match directory_origin_stable {
                     Some(stable) => stable,
                     None => {
-                        let stable = stable_search_directory_origin(tree.root_node(), text, budget)?;
+                        let stable =
+                            stable_search_directory_origin(tree.root_node(), text, budget)?;
                         directory_origin_stable = Some(stable);
                         stable
                     }
@@ -3592,8 +3691,10 @@ fn scan(
                     specifiers = Some(requests);
                     dirname_request = true;
                 } else {
-                    issue = Some(("MUTABLE_DIRNAME_REQUEST",
-                        "module-relative loads require the unchanged module-owned __dirname binding"));
+                    issue = Some((
+                        "MUTABLE_DIRNAME_REQUEST",
+                        "module-relative loads require the unchanged module-owned __dirname binding",
+                    ));
                 }
             }
             if specifiers.is_none()
@@ -3604,7 +3705,11 @@ fn scan(
             {
                 if path_bindings.is_none() {
                     path_bindings = Some(PathFunctionBindings::discover(
-                        tree.root_node(), text, budget, &bindings, &strings,
+                        tree.root_node(),
+                        text,
+                        budget,
+                        &bindings,
+                        &strings,
                     )?);
                 }
                 if let Some(requests) = path_bindings.as_ref().and_then(|bindings| {
@@ -3613,7 +3718,8 @@ fn scan(
                     let stable = match directory_origin_stable {
                         Some(stable) => stable,
                         None => {
-                            let stable = stable_search_directory_origin(tree.root_node(), text, budget)?;
+                            let stable =
+                                stable_search_directory_origin(tree.root_node(), text, budget)?;
                             directory_origin_stable = Some(stable);
                             stable
                         }
@@ -3633,28 +3739,45 @@ fn scan(
                 && !lookup_paths
                 && !erased
                 && !specifiers.as_ref().is_some_and(|requests| {
-                    requests.iter().all(|request| {
-                        request.starts_with("node:") || super::bare_builtin(request)
-                    })
+                    requests
+                        .iter()
+                        .all(|request| request.starts_with("node:") || super::bare_builtin(request))
                 })
             {
                 let metadata_call = filename_resolution.map(|(call, _)| call).unwrap_or(node);
                 let captured = match search_option_operands(metadata_call, text) {
                     Some(Some(operands)) => {
-                        let mut roots = capture_search_roots(&operands, text, &strings, path_bindings.as_ref());
+                        let mut roots =
+                            capture_search_roots(&operands, text, &strings, path_bindings.as_ref());
                         if roots.is_none() {
                             if !strings_discovered {
-                                strings = ConstStringBindings::discover(tree.root_node(), text, language, budget)?;
+                                strings = ConstStringBindings::discover(
+                                    tree.root_node(),
+                                    text,
+                                    language,
+                                    budget,
+                                )?;
                                 strings_discovered = true;
                             }
-                            if path_bindings.is_none() && operands.iter().any(|operand| {
-                                runtime_operand(*operand).kind() == "call_expression"
-                            }) {
+                            if path_bindings.is_none()
+                                && operands.iter().any(|operand| {
+                                    runtime_operand(*operand).kind() == "call_expression"
+                                })
+                            {
                                 path_bindings = Some(PathFunctionBindings::discover(
-                                    tree.root_node(), text, budget, &bindings, &strings,
+                                    tree.root_node(),
+                                    text,
+                                    budget,
+                                    &bindings,
+                                    &strings,
                                 )?);
                             }
-                            roots = capture_search_roots(&operands, text, &strings, path_bindings.as_ref());
+                            roots = capture_search_roots(
+                                &operands,
+                                text,
+                                &strings,
+                                path_bindings.as_ref(),
+                            );
                         }
                         roots.map(Some)
                     }
@@ -3663,30 +3786,39 @@ fn scan(
                 };
                 if let Some(roots) = captured {
                     if (dirname_request || normalized_dirname_request) && roots.is_some() {
-                        issue = Some(("REQUIRE_RESOLVE_OPTIONS",
-                            "dirname-derived filename lookup cannot be combined with explicit search roots"));
+                        issue = Some((
+                            "REQUIRE_RESOLVE_OPTIONS",
+                            "dirname-derived filename lookup cannot be combined with explicit search roots",
+                        ));
                         specifiers = None;
                         dirname_request = false;
                         normalized_dirname_request = false;
-                    } else if roots.as_ref().is_some_and(|roots| roots.iter().any(|root| root.importer_relative))
+                    } else if roots
+                        .as_ref()
+                        .is_some_and(|roots| roots.iter().any(|root| root.importer_relative))
                         && !match directory_origin_stable {
                             Some(stable) => stable,
                             None => {
-                                let stable = stable_search_directory_origin(tree.root_node(), text, budget)?;
+                                let stable =
+                                    stable_search_directory_origin(tree.root_node(), text, budget)?;
                                 directory_origin_stable = Some(stable);
                                 stable
                             }
                         }
                     {
-                        issue = Some(("REQUIRE_RESOLVE_OPTIONS",
-                            "search directories require unchanged module-owned dirname origins"));
+                        issue = Some((
+                            "REQUIRE_RESOLVE_OPTIONS",
+                            "search directories require unchanged module-owned dirname origins",
+                        ));
                         specifiers = None;
                     } else {
                         search_paths = roots;
                     }
                 } else {
-                    issue = Some(("REQUIRE_RESOLVE_OPTIONS",
-                        "require.resolve options require a bounded literal paths array with captured strings or module dirname origins"));
+                    issue = Some((
+                        "REQUIRE_RESOLVE_OPTIONS",
+                        "require.resolve options require a bounded literal paths array with captured strings or module dirname origins",
+                    ));
                     specifiers = None;
                 }
             }
@@ -3729,13 +3861,23 @@ fn scan(
                 } else {
                     search_paths.as_ref()
                 };
-                let singleton_roots = kind == LoadKind::RequireResolve && specifier.as_deref()
-                    .is_some_and(super::commonjs_relative_request)
+                let singleton_roots = kind == LoadKind::RequireResolve
+                    && specifier
+                        .as_deref()
+                        .is_some_and(super::commonjs_relative_request)
                     && roots.is_some_and(|roots| !roots.is_empty());
-                let count = if singleton_roots { roots.unwrap().len() } else { 1 };
+                let count = if singleton_roots {
+                    roots.unwrap().len()
+                } else {
+                    1
+                };
                 for index in 0..count {
                     let selected = roots.map(|roots| {
-                        if singleton_roots { &roots[index..index + 1] } else { roots.as_slice() }
+                        if singleton_roots {
+                            &roots[index..index + 1]
+                        } else {
+                            roots.as_slice()
+                        }
                     });
                     budget.site()?;
                     budget.search_paths(selected)?;
@@ -3845,8 +3987,7 @@ fn search_option_operands<'tree>(
         return None;
     }
     let key = pair.child_by_field_name("key")?;
-    if !(key.kind() == "property_identifier"
-        && key.utf8_text(source.as_bytes()) == Ok("paths"))
+    if !(key.kind() == "property_identifier" && key.utf8_text(source.as_bytes()) == Ok("paths"))
         && literal(key, source).as_deref() != Some("paths")
     {
         return None;
@@ -3883,25 +4024,33 @@ fn capture_search_roots(
     paths: Option<&PathFunctionBindings<'_>>,
 ) -> Option<Vec<SearchRoot>> {
     let mut bytes = 0_usize;
-    operands.iter().map(|&operand| {
-        let root = if runtime_operand(operand).kind() == "call_expression" {
-            // Node computes the absolute directory before the resolve callback.
-            // Preserve the importer's origin and require one exact path per
-            // array slot. A failed slot must never shorten the search list.
-            let mut values = paths?.dirname_requests(operand, source, strings)?;
-            if values.len() != 1 {
+    operands
+        .iter()
+        .map(|&operand| {
+            let root = if runtime_operand(operand).kind() == "call_expression" {
+                // Node computes the absolute directory before the resolve callback.
+                // Preserve the importer's origin and require one exact path per
+                // array slot. A failed slot must never shorten the search list.
+                let mut values = paths?.dirname_requests(operand, source, strings)?;
+                if values.len() != 1 {
+                    return None;
+                }
+                SearchRoot {
+                    importer_relative: true,
+                    text: values.pop()?,
+                }
+            } else {
+                search_root(operand, source, strings)?
+            };
+            bytes = bytes.checked_add(root.text.len())?;
+            if root.text.len() > super::MAX_PATH
+                || bytes > super::MAX_COMMONJS_SEARCH_PATHS * super::MAX_PATH
+            {
                 return None;
             }
-            SearchRoot { importer_relative: true, text: values.pop()? }
-        } else {
-            search_root(operand, source, strings)?
-        };
-        bytes = bytes.checked_add(root.text.len())?;
-        if root.text.len() > super::MAX_PATH || bytes > super::MAX_COMMONJS_SEARCH_PATHS * super::MAX_PATH {
-            return None;
-        }
-        Some(root)
-    }).collect()
+            Some(root)
+        })
+        .collect()
 }
 
 fn module_directory_origin(node: Node<'_>, source: &str) -> bool {
@@ -3927,9 +4076,12 @@ fn search_root(
         });
     }
     if node.kind() == "binary_expression"
-        && node.child_by_field_name("operator")
+        && node
+            .child_by_field_name("operator")
             .is_some_and(|operator| operator.utf8_text(source.as_bytes()) == Ok("+"))
-        && node.child_by_field_name("left").is_some_and(|left| module_directory_origin(left, source))
+        && node
+            .child_by_field_name("left")
+            .is_some_and(|left| module_directory_origin(left, source))
     {
         let values = request_literals(node.child_by_field_name("right")?, source, strings)?;
         let [suffix] = values.as_slice() else {
@@ -4000,16 +4152,28 @@ fn normalized_dirname_specifier(importer: &ModuleId, request: &str) -> Result<St
 fn path_module_source(node: Node<'_>, source: &str) -> bool {
     let node = runtime_operand(node);
     if node.kind() != "call_expression"
-        || !node.child_by_field_name("function").is_some_and(|callee| is_require(callee, source))
+        || !node
+            .child_by_field_name("function")
+            .is_some_and(|callee| is_require(callee, source))
     {
         return false;
     }
-    let Some(arguments) = node.child_by_field_name("arguments") else { return false; };
+    let Some(arguments) = node.child_by_field_name("arguments") else {
+        return false;
+    };
     let mut cursor = arguments.walk();
-    let mut arguments = arguments.named_children(&mut cursor)
+    let mut arguments = arguments
+        .named_children(&mut cursor)
         .filter(|argument| argument.kind() != "comment");
-    arguments.next().and_then(|argument| literal(argument, source))
-        .is_some_and(|name| matches!(name.as_str(), "path" | "node:path" | "path/posix" | "node:path/posix"))
+    arguments
+        .next()
+        .and_then(|argument| literal(argument, source))
+        .is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "path" | "node:path" | "path/posix" | "node:path/posix"
+            )
+        })
         && arguments.next().is_none()
 }
 
@@ -4032,7 +4196,10 @@ impl<'source> PathFunctionBindings<'source> {
         scope_end: usize,
         source: &'source str,
     ) -> Result<()> {
-        if !matches!(name.kind(), "identifier" | "shorthand_property_identifier_pattern") {
+        if !matches!(
+            name.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        ) {
             self.valid = false;
             return Ok(());
         }
@@ -4044,7 +4211,14 @@ impl<'source> PathFunctionBindings<'source> {
         if self.values.len() >= MAX_SITES {
             return Err(limit());
         }
-        self.values.insert(spelling, PathFunctionBinding { kind, available_after, scope_end });
+        self.values.insert(
+            spelling,
+            PathFunctionBinding {
+                kind,
+                available_after,
+                scope_end,
+            },
+        );
         self.declarations.insert(name.id());
         Ok(())
     }
@@ -4056,71 +4230,132 @@ impl<'source> PathFunctionBindings<'source> {
         loaders: &CreateRequireBindings<'_>,
         strings: &ConstStringBindings<'_>,
     ) -> Result<Self> {
-        let mut bindings = Self { valid: true, ..Self::default() };
+        let mut bindings = Self {
+            valid: true,
+            ..Self::default()
+        };
         let mut cursor = root.walk();
         loop {
             budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
-            if budget.ast_nodes > MAX_AST_NODES { return Err(limit()); }
+            if budget.ast_nodes > MAX_AST_NODES {
+                return Err(limit());
+            }
             let node = cursor.node();
             if node.kind() == "variable_declarator"
                 && let Some(scope) = const_string_scope(node)
-                && let (Some(name), Some(value)) =
-                    (node.child_by_field_name("name"), node.child_by_field_name("value"))
+                && let (Some(name), Some(value)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                )
                 && path_module_source(value, source)
             {
                 bindings.sources.insert(runtime_operand(value).id());
                 if name.kind() == "identifier" {
-                    bindings.add(name, PathBindingKind::Namespace, node.end_byte(), scope.end_byte(), source)?;
+                    bindings.add(
+                        name,
+                        PathBindingKind::Namespace,
+                        node.end_byte(),
+                        scope.end_byte(),
+                        source,
+                    )?;
                 } else if name.kind() == "object_pattern" {
                     let mut members = name.walk();
-                    for member in name.named_children(&mut members).filter(|member| member.kind() != "comment") {
-                        let (key, local) = if member.kind() == "shorthand_property_identifier_pattern" {
-                            (member, member)
-                        } else if member.kind() == "pair_pattern"
-                            && let (Some(key), Some(value)) =
-                                (member.child_by_field_name("key"), member.child_by_field_name("value"))
-                        {
-                            (key, value)
-                        } else {
-                            bindings.valid = false;
-                            continue;
-                        };
+                    for member in name
+                        .named_children(&mut members)
+                        .filter(|member| member.kind() != "comment")
+                    {
+                        let (key, local) =
+                            if member.kind() == "shorthand_property_identifier_pattern" {
+                                (member, member)
+                            } else if member.kind() == "pair_pattern"
+                                && let (Some(key), Some(value)) = (
+                                    member.child_by_field_name("key"),
+                                    member.child_by_field_name("value"),
+                                )
+                            {
+                                (key, value)
+                            } else {
+                                bindings.valid = false;
+                                continue;
+                            };
                         let key = key.utf8_text(source.as_bytes()).unwrap_or("");
                         let kind = match key {
                             "join" => CapturedPathFunction::Join,
                             "resolve" => CapturedPathFunction::Resolve,
-                            _ => { bindings.valid = false; continue; }
+                            _ => {
+                                bindings.valid = false;
+                                continue;
+                            }
                         };
-                        bindings.add(local, PathBindingKind::Function(kind), node.end_byte(), scope.end_byte(), source)?;
+                        bindings.add(
+                            local,
+                            PathBindingKind::Function(kind),
+                            node.end_byte(),
+                            scope.end_byte(),
+                            source,
+                        )?;
                     }
                 } else {
                     bindings.valid = false;
                 }
             } else if node.kind() == "import_statement"
                 && !keyword(node, "type")
-                && node.child_by_field_name("source").and_then(|value| literal(value, source))
-                    .is_some_and(|name| matches!(name.as_str(), "path" | "node:path" | "path/posix" | "node:path/posix"))
+                && node
+                    .child_by_field_name("source")
+                    .and_then(|value| literal(value, source))
+                    .is_some_and(|name| {
+                        matches!(
+                            name.as_str(),
+                            "path" | "node:path" | "path/posix" | "node:path/posix"
+                        )
+                    })
             {
                 let mut clauses = node.walk();
-                for clause in node.named_children(&mut clauses).filter(|clause| clause.kind() == "import_clause") {
+                for clause in node
+                    .named_children(&mut clauses)
+                    .filter(|clause| clause.kind() == "import_clause")
+                {
                     let mut parts = clause.walk();
                     for part in clause.named_children(&mut parts) {
                         match part.kind() {
-                            "identifier" => bindings.add(part, PathBindingKind::Namespace, 0, root.end_byte(), source)?,
+                            "identifier" => bindings.add(
+                                part,
+                                PathBindingKind::Namespace,
+                                0,
+                                root.end_byte(),
+                                source,
+                            )?,
                             "namespace_import" => {
                                 if let Some(name) = part.named_child(0) {
-                                    bindings.add(name, PathBindingKind::Namespace, 0, root.end_byte(), source)?;
+                                    bindings.add(
+                                        name,
+                                        PathBindingKind::Namespace,
+                                        0,
+                                        root.end_byte(),
+                                        source,
+                                    )?;
                                 }
                             }
                             "named_imports" => {
                                 let mut names = part.walk();
                                 for specifier in part.named_children(&mut names) {
-                                    if specifier.kind() != "import_specifier" || keyword(specifier, "type") { continue; }
-                                    let Some(name) = specifier.child_by_field_name("name") else { continue; };
-                                    let kind = match name.utf8_text(source.as_bytes()).unwrap_or("") {
+                                    if specifier.kind() != "import_specifier"
+                                        || keyword(specifier, "type")
+                                    {
+                                        continue;
+                                    }
+                                    let Some(name) = specifier.child_by_field_name("name") else {
+                                        continue;
+                                    };
+                                    let kind = match name.utf8_text(source.as_bytes()).unwrap_or("")
+                                    {
                                         "default" => PathBindingKind::Namespace,
-                                        "join" => PathBindingKind::Function(CapturedPathFunction::Join),
-                                        "resolve" => PathBindingKind::Function(CapturedPathFunction::Resolve),
+                                        "join" => {
+                                            PathBindingKind::Function(CapturedPathFunction::Join)
+                                        }
+                                        "resolve" => {
+                                            PathBindingKind::Function(CapturedPathFunction::Resolve)
+                                        }
                                         "posix" | "win32" => {
                                             // These exports expose native namespace objects;
                                             // an untracked alias could replace join/resolve.
@@ -4134,7 +4369,8 @@ impl<'source> PathFunctionBindings<'source> {
                                         }
                                         _ => continue,
                                     };
-                                    let local = specifier.child_by_field_name("alias").unwrap_or(name);
+                                    let local =
+                                        specifier.child_by_field_name("alias").unwrap_or(name);
                                     bindings.declarations.insert(name.id());
                                     bindings.add(local, kind, 0, root.end_byte(), source)?;
                                 }
@@ -4144,9 +4380,13 @@ impl<'source> PathFunctionBindings<'source> {
                     }
                 }
             }
-            if cursor.goto_first_child() { continue; }
+            if cursor.goto_first_child() {
+                continue;
+            }
             loop {
-                if cursor.goto_next_sibling() { break; }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
                 if !cursor.goto_parent() {
                     return bindings.prove(root, source, budget, loaders, strings);
                 }
@@ -4165,72 +4405,121 @@ impl<'source> PathFunctionBindings<'source> {
         let mut cursor = root.walk();
         loop {
             budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
-            if budget.ast_nodes > MAX_AST_NODES { return Err(limit()); }
+            if budget.ast_nodes > MAX_AST_NODES {
+                return Err(limit());
+            }
             let node = cursor.node();
             let path_namespace = node.kind() == "call_expression"
                 && node.child_by_field_name("function").is_some_and(|callee| {
                     let callee = runtime_operand(callee);
-                    callee.kind() == "import" || is_require(callee, source) || loaders.is_loader(callee, source)
+                    callee.kind() == "import"
+                        || is_require(callee, source)
+                        || loaders.is_loader(callee, source)
                 })
-                && node.child_by_field_name("arguments").is_some_and(|arguments| {
-                    let mut children = arguments.walk();
-                    arguments.named_children(&mut children)
-                        .find(|argument| argument.kind() != "comment")
-                        .and_then(|argument| request_literals(argument, source, strings))
-                        .is_some_and(|names| names.iter().any(|name| {
-                            matches!(name.as_str(), "path" | "node:path" | "path/posix" | "node:path/posix")
-                        }))
-                });
+                && node
+                    .child_by_field_name("arguments")
+                    .is_some_and(|arguments| {
+                        let mut children = arguments.walk();
+                        arguments
+                            .named_children(&mut children)
+                            .find(|argument| argument.kind() != "comment")
+                            .and_then(|argument| request_literals(argument, source, strings))
+                            .is_some_and(|names| {
+                                names.iter().any(|name| {
+                                    matches!(
+                                        name.as_str(),
+                                        "path" | "node:path" | "path/posix" | "node:path/posix"
+                                    )
+                                })
+                            })
+                    });
             if path_namespace && !self.sources.contains(&node.id()) {
                 // A fresh inline require('path').join/resolve call is allowed.
                 // Any other use can expose or replace the shared namespace.
-                let allowed = path_module_source(node, source) && node.parent().is_some_and(|member| {
-                    path_function_member(member, source).is_some()
-                        && member.child_by_field_name("object").is_some_and(|object| object.id() == node.id())
-                        && direct_callee(member, source)
-                });
+                let allowed = path_module_source(node, source)
+                    && node.parent().is_some_and(|member| {
+                        path_function_member(member, source).is_some()
+                            && member
+                                .child_by_field_name("object")
+                                .is_some_and(|object| object.id() == node.id())
+                            && direct_callee(member, source)
+                    });
                 self.valid &= allowed;
             }
-            if matches!(node.kind(), "identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern") {
+            if matches!(
+                node.kind(),
+                "identifier"
+                    | "shorthand_property_identifier"
+                    | "shorthand_property_identifier_pattern"
+            ) {
                 let name = node.utf8_text(source.as_bytes()).unwrap_or("");
                 if name.contains('\\') {
                     self.valid = false;
                 } else if let Some(binding) = self.values.get(name)
                     && !self.declarations.contains(&node.id())
                 {
-                    let within_scope = node.start_byte() >= binding.available_after && node.end_byte() <= binding.scope_end;
+                    let within_scope = node.start_byte() >= binding.available_after
+                        && node.end_byte() <= binding.scope_end;
                     let read_only = match binding.kind {
-                        PathBindingKind::Function(_) => direct_callee(node, source) || loader_typeof_probe(node),
+                        PathBindingKind::Function(_) => {
+                            direct_callee(node, source) || loader_typeof_probe(node)
+                        }
                         PathBindingKind::Namespace => Self::namespace_read(node, source),
                     };
                     self.valid &= within_scope && read_only;
                 }
             }
-            if cursor.goto_first_child() { continue; }
+            if cursor.goto_first_child() {
+                continue;
+            }
             loop {
-                if cursor.goto_next_sibling() { break; }
-                if !cursor.goto_parent() { return Ok(self); }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return Ok(self);
+                }
             }
         }
     }
 
     fn namespace_read(mut node: Node<'_>, source: &str) -> bool {
         for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
-            let Some(parent) = node.parent() else { return false; };
+            let Some(parent) = node.parent() else {
+                return false;
+            };
             if wrapper_operand(parent).is_some_and(|operand| operand.id() == node.id()) {
                 node = parent;
                 continue;
             }
-            if !parent.child_by_field_name("object").is_some_and(|object| object.id() == node.id()) {
+            if !parent
+                .child_by_field_name("object")
+                .is_some_and(|object| object.id() == node.id())
+            {
                 return false;
             }
-            if ["sep", "delimiter"].iter().any(|name| named_member(parent, name, source)) {
+            if ["sep", "delimiter"]
+                .iter()
+                .any(|name| named_member(parent, name, source))
+            {
                 return immutable_filename_use(parent);
             }
             return [
-                "join", "resolve", "normalize", "isAbsolute", "relative", "dirname",
-                "basename", "extname", "format", "parse", "toNamespacedPath", "matchesGlob",
-            ].iter().any(|name| named_member(parent, name, source))
+                "join",
+                "resolve",
+                "normalize",
+                "isAbsolute",
+                "relative",
+                "dirname",
+                "basename",
+                "extname",
+                "format",
+                "parse",
+                "toNamespacedPath",
+                "matchesGlob",
+            ]
+            .iter()
+            .any(|name| named_member(parent, name, source))
                 && direct_callee(parent, source);
         }
         false
@@ -4239,8 +4528,10 @@ impl<'source> PathFunctionBindings<'source> {
     fn function(&self, callee: Node<'_>, source: &str) -> Option<CapturedPathFunction> {
         let callee = runtime_operand(callee);
         if callee.kind() == "identifier"
-            && let PathBindingKind::Function(function) =
-                self.values.get(callee.utf8_text(source.as_bytes()).ok()?)?.kind
+            && let PathBindingKind::Function(function) = self
+                .values
+                .get(callee.utf8_text(source.as_bytes()).ok()?)?
+                .kind
         {
             return Some(function);
         }
@@ -4248,7 +4539,12 @@ impl<'source> PathFunctionBindings<'source> {
         let object = runtime_operand(callee.child_by_field_name("object")?);
         if path_module_source(object, source)
             || (object.kind() == "identifier"
-                && matches!(self.values.get(object.utf8_text(source.as_bytes()).ok()?)?.kind, PathBindingKind::Namespace))
+                && matches!(
+                    self.values
+                        .get(object.utf8_text(source.as_bytes()).ok()?)?
+                        .kind,
+                    PathBindingKind::Namespace
+                ))
         {
             Some(function)
         } else {
@@ -4262,43 +4558,58 @@ impl<'source> PathFunctionBindings<'source> {
         source: &str,
         strings: &ConstStringBindings<'_>,
     ) -> Option<Vec<String>> {
-        if !self.valid { return None; }
+        if !self.valid {
+            return None;
+        }
         let node = runtime_operand(node);
         let function = self.function(node.child_by_field_name("function")?, source)?;
         let arguments = node.child_by_field_name("arguments")?;
         let mut cursor = arguments.walk();
-        let mut arguments = arguments.named_children(&mut cursor)
+        let mut arguments = arguments
+            .named_children(&mut cursor)
             .filter(|argument| argument.kind() != "comment");
         let origin = runtime_operand(arguments.next()?);
-        if !module_directory_origin(origin, source) { return None; }
+        if !module_directory_origin(origin, source) {
+            return None;
+        }
         let mut values = BTreeSet::from([".".to_owned()]);
         let mut copied = MAX_STRING_EXPRESSION_BYTES;
         for (index, argument) in arguments.enumerate() {
-            if index >= MAX_STRING_ALTERNATIVES { return None; }
+            if index >= MAX_STRING_ALTERNATIVES {
+                return None;
+            }
             let alternatives = request_literals(argument, source, strings)?;
             let mut joined = BTreeSet::new();
             for prefix in &values {
                 for suffix in &alternatives {
                     // resolve would reset its authority at an absolute later
                     // operand. Do not infer a new origin or consult the cwd.
-                    if matches!(function, CapturedPathFunction::Resolve) && suffix.starts_with('/') {
+                    if matches!(function, CapturedPathFunction::Resolve) && suffix.starts_with('/')
+                    {
                         return None;
                     }
                     let length = prefix.len().checked_add(suffix.len())?.checked_add(1)?;
-                    if length > super::MAX_PATH { return None; }
+                    if length > super::MAX_PATH {
+                        return None;
+                    }
                     copied = copied.checked_sub(length)?;
                     joined.insert(if suffix.is_empty() {
                         prefix.clone()
                     } else {
                         format!("{prefix}/{suffix}")
                     });
-                    if joined.len() > MAX_STRING_ALTERNATIVES { return None; }
+                    if joined.len() > MAX_STRING_ALTERNATIVES {
+                        return None;
+                    }
                 }
             }
             values = joined;
         }
         if matches!(function, CapturedPathFunction::Resolve) {
-            values = values.into_iter().map(|value| value.trim_end_matches('/').to_owned()).collect();
+            values = values
+                .into_iter()
+                .map(|value| value.trim_end_matches('/').to_owned())
+                .collect();
         }
         Some(values.into_iter().collect())
     }
@@ -4320,7 +4631,9 @@ fn capture_dirname_requests(
     // original two-operand form.
     if node.kind() == "binary_expression"
         && node.child_by_field_name("operator")?.kind() == "+"
-        && node.child_by_field_name("left").is_some_and(|left| module_directory_origin(left, source))
+        && node
+            .child_by_field_name("left")
+            .is_some_and(|left| module_directory_origin(left, source))
     {
         return request_literals(node.child_by_field_name("right")?, source, strings)?
             .into_iter()
@@ -4351,7 +4664,9 @@ fn capture_dirname_requests(
                     return None;
                 }
                 let mut cursor = part.walk();
-                let operand = part.named_children(&mut cursor).find(|child| child.kind() != "comment")?;
+                let operand = part
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() != "comment")?;
                 runtime_operand(operand)
             }
             _ => return None,
@@ -4377,7 +4692,9 @@ fn stable_search_directory_origin(
         let node = cursor.node();
         if matches!(
             node.kind(),
-            "identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern"
+            "identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
         ) {
             let name = &source[node.byte_range()];
             if name.contains('\\')
@@ -5190,7 +5507,8 @@ fn direct_import_meta_resolve_use(mut node: Node<'_>, source: &str) -> bool {
 fn is_require_lookup_paths(node: Node<'_>, source: &str) -> bool {
     let node = runtime_operand(node);
     named_member(node, "paths", source)
-        && node.child_by_field_name("object")
+        && node
+            .child_by_field_name("object")
             .is_some_and(|object| is_require_resolve(object, source))
 }
 
@@ -5326,12 +5644,28 @@ fn eager_program_string_read(mut node: Node<'_>, budget: &mut FiniteStringBudget
         node = node.parent()?;
         match node.kind() {
             "program" => return Some(()),
-            "expression_statement" | "lexical_declaration" | "variable_declaration"
-            | "variable_declarator" | "export_statement" | "call_expression" | "arguments"
-            | "assignment_expression" | "binary_expression" | "ternary_expression"
-            | "parenthesized_expression" | "template_substitution" | "template_string"
-            | "member_expression" | "subscript_expression" | "array" | "object" | "pair"
-            | "as_expression" | "satisfies_expression" | "non_null_expression" | "type_assertion" => {}
+            "expression_statement"
+            | "lexical_declaration"
+            | "variable_declaration"
+            | "variable_declarator"
+            | "export_statement"
+            | "call_expression"
+            | "arguments"
+            | "assignment_expression"
+            | "binary_expression"
+            | "ternary_expression"
+            | "parenthesized_expression"
+            | "template_substitution"
+            | "template_string"
+            | "member_expression"
+            | "subscript_expression"
+            | "array"
+            | "object"
+            | "pair"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "type_assertion" => {}
             _ => return None,
         }
     }
@@ -5359,11 +5693,14 @@ fn finite_strings(
         | "as_expression"
         | "satisfies_expression"
         | "non_null_expression"
-        | "type_assertion" => {
-            finite_strings(
-                wrapper_operand(node)?, source, bindings, budget, depth + 1, dirname_prefix,
-            )
-        }
+        | "type_assertion" => finite_strings(
+            wrapper_operand(node)?,
+            source,
+            bindings,
+            budget,
+            depth + 1,
+            dirname_prefix,
+        ),
         "identifier" => {
             let value = bindings
                 .values
@@ -5429,9 +5766,9 @@ fn finite_strings(
         }
         "binary_expression"
             if dirname_prefix.is_none()
-                && node.child_by_field_name("operator").is_some_and(|operator| {
-                    matches!(operator.kind(), "||" | "&&" | "??")
-                }) =>
+                && node
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| matches!(operator.kind(), "||" | "&&" | "??")) =>
         {
             // The relocatable dirname prefix is represented by an empty
             // suffix, not an actual empty runtime string. Never use that
@@ -5538,7 +5875,12 @@ fn finite_strings(
                             }
                         }
                         let choices = finite_strings(
-                            expression?, source, bindings, budget, depth + 1, dirname_prefix,
+                            expression?,
+                            source,
+                            bindings,
+                            budget,
+                            depth + 1,
+                            dirname_prefix,
                         )?;
                         values = concatenate_strings(values, choices, budget)?;
                         start = part.end_byte();
@@ -5706,7 +6048,8 @@ mod tests {
     fn directory_entry_launch_corpus_matches_selected_sources_and_replays() {
         let cases: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../fixtures/compatibility/projects/directory-entry.corpus.json"
-        )).unwrap();
+        ))
+        .unwrap();
         for case in cases["cases"].as_array().unwrap() {
             let winner = match case["id"].as_str().unwrap() {
                 "directory-root-commonjs-main" => "src/start.cjs",
@@ -5737,17 +6080,33 @@ mod tests {
     #[test]
     fn directory_entry_pins_main_and_negative_sibling_probes() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app/package.json", r#"{"main":"./dist/entry"}"#);
+        put(
+            root.path(),
+            "app/package.json",
+            r#"{"main":"./dist/entry"}"#,
+        );
         put(root.path(), "app/dist/entry/index.js", "module.exports=42;");
         put(root.path(), "app/index.js", "module.exports=0;");
         let capture_app = || capture(root.path(), "app", GraphOptions::default()).unwrap();
         let original = capture_app();
         let capsule = capsule::encode(&original).unwrap();
         assert_eq!(original.admitted_entrypoint(), "app/dist/entry/index.js");
-        assert!(original.report().probes.iter().any(|probe| probe.path == "app.js"
-            && probe.kind == super::super::ProbeKind::Missing));
-        assert!(original.report().probes.iter().any(|probe| probe.path == "app/dist/entry.js"
-            && probe.kind == super::super::ProbeKind::Missing));
+        assert!(
+            original
+                .report()
+                .probes
+                .iter()
+                .any(|probe| probe.path == "app.js"
+                    && probe.kind == super::super::ProbeKind::Missing)
+        );
+        assert!(
+            original
+                .report()
+                .probes
+                .iter()
+                .any(|probe| probe.path == "app/dist/entry.js"
+                    && probe.kind == super::super::ProbeKind::Missing)
+        );
 
         put(root.path(), "app/dist/entry.js", "module.exports=1;");
         let earlier_main = capture_app();
@@ -5758,7 +6117,13 @@ mod tests {
         put(root.path(), "app.js", "module.exports=2;");
         let sibling = capture_app();
         assert_eq!(sibling.admitted_entrypoint(), "app.js");
-        assert!(!sibling.report().probes.iter().any(|probe| probe.path == "app/package.json"));
+        assert!(
+            !sibling
+                .report()
+                .probes
+                .iter()
+                .any(|probe| probe.path == "app/package.json")
+        );
         for changed in [earlier_main, changed_main, sibling] {
             assert_ne!(original.report().input_hash, changed.report().input_hash);
         }
@@ -5773,30 +6138,71 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "outside.cjs", "module.exports=1;");
         put(root.path(), "app/index.js", "module.exports=2;");
-        for operand in ["", "./", "app/", "./app", "../app", "app/../app", ".git", "app/.franken-node"] {
+        for operand in [
+            "",
+            "./",
+            "app/",
+            "./app",
+            "../app",
+            "app/../app",
+            ".git",
+            "app/.franken-node",
+        ] {
             assert_eq!(
-                capture(root.path(), operand, GraphOptions::default()).err().unwrap().code,
+                capture(root.path(), operand, GraphOptions::default())
+                    .err()
+                    .unwrap()
+                    .code,
                 "ERR_INVALID_MODULE_SPECIFIER",
                 "{operand:?}",
             );
         }
-        for main in ["../outside.cjs", ".", "./", "dist/../index.js", "/outside.cjs"] {
-            put(root.path(), "app/package.json", &serde_json::json!({"main":main}).to_string());
-            assert!(capture(root.path(), "app", GraphOptions::default()).is_err(), "{main}");
+        for main in [
+            "../outside.cjs",
+            ".",
+            "./",
+            "dist/../index.js",
+            "/outside.cjs",
+        ] {
+            put(
+                root.path(),
+                "app/package.json",
+                &serde_json::json!({"main":main}).to_string(),
+            );
+            assert!(
+                capture(root.path(), "app", GraphOptions::default()).is_err(),
+                "{main}"
+            );
         }
         put(root.path(), "app/package.json", r#"{"main":"./entry.cjs"}"#);
         symlink("../outside.cjs", root.path().join("app/entry.cjs")).unwrap();
-        let contained = || GraphOptions { symlink_policy: SymlinkPolicy::Contained, ..Default::default() };
+        let contained = || GraphOptions {
+            symlink_policy: SymlinkPolicy::Contained,
+            ..Default::default()
+        };
         // The target is too large for source capture. Its type alone lets
         // selection reject the package escape before reading any payload.
-        let outside = std::fs::OpenOptions::new().write(true).open(root.path().join("outside.cjs")).unwrap();
+        let outside = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join("outside.cjs"))
+            .unwrap();
         outside.set_len(super::super::MAX_FILE as u64 + 1).unwrap();
-        assert_eq!(capture(root.path(), "app", contained()).err().unwrap().code, "ERR_MODULE_OUTSIDE_PROJECT");
+        assert_eq!(
+            capture(root.path(), "app", contained()).err().unwrap().code,
+            "ERR_MODULE_OUTSIDE_PROJECT"
+        );
         drop(outside);
         put(root.path(), "outside.cjs", "module.exports=1;");
-        std::fs::rename(root.path().join("app/package.json"), root.path().join("manifest.json")).unwrap();
+        std::fs::rename(
+            root.path().join("app/package.json"),
+            root.path().join("manifest.json"),
+        )
+        .unwrap();
         symlink("../manifest.json", root.path().join("app/package.json")).unwrap();
-        assert_eq!(capture(root.path(), "app", contained()).err().unwrap().code, "ERR_INVALID_PACKAGE_CONFIG");
+        assert_eq!(
+            capture(root.path(), "app", contained()).err().unwrap().code,
+            "ERR_INVALID_PACKAGE_CONFIG"
+        );
 
         // Existing file aliases retain their signed logical entrypoint.
         symlink("outside.cjs", root.path().join("file.cjs")).unwrap();
@@ -5819,20 +6225,54 @@ mod tests {
     #[test]
     fn nested_require_resolve_captures_file_closure_with_separate_metadata_authority() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "const target='dual'; require(require.resolve(target)); require(require.resolve('./data.json')); require.resolve('./metadata-only.cjs');");
-        put(root.path(), "node_modules/dual/package.json", r#"{"exports":{"import":"./import.mjs","require":"./require.cjs"}}"#);
-        put(root.path(), "node_modules/dual/require.cjs", "module.exports=require('./child.cjs');");
-        put(root.path(), "node_modules/dual/child.cjs", "module.exports=42;");
-        put(root.path(), "node_modules/dual/import.mjs", "export default 99;");
+        put(
+            root.path(),
+            "app.cjs",
+            "const target='dual'; require(require.resolve(target)); require(require.resolve('./data.json')); require.resolve('./metadata-only.cjs');",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/package.json",
+            r#"{"exports":{"import":"./import.mjs","require":"./require.cjs"}}"#,
+        );
+        put(
+            root.path(),
+            "node_modules/dual/require.cjs",
+            "module.exports=require('./child.cjs');",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/child.cjs",
+            "module.exports=42;",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/import.mjs",
+            "export default 99;",
+        );
         put(root.path(), "data.json", r#"{"answer":42}"#);
-        put(root.path(), "metadata-only.cjs", "require('./uncaptured.cjs');");
+        put(
+            root.path(),
+            "metadata-only.cjs",
+            "require('./uncaptured.cjs');",
+        );
         let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         assert!(captured.report.fully_resolved, "{:?}", captured.report);
-        assert_eq!(paths(&captured), vec![
-            "app.cjs", "data.json", "node_modules/dual/child.cjs", "node_modules/dual/require.cjs",
-        ]);
-        let derived: Vec<_> = captured.report.edges.iter()
-            .filter(|edge| edge.resolved_filename_request.is_some()).collect();
+        assert_eq!(
+            paths(&captured),
+            vec![
+                "app.cjs",
+                "data.json",
+                "node_modules/dual/child.cjs",
+                "node_modules/dual/require.cjs",
+            ]
+        );
+        let derived: Vec<_> = captured
+            .report
+            .edges
+            .iter()
+            .filter(|edge| edge.resolved_filename_request.is_some())
+            .collect();
         assert_eq!(derived.len(), 2);
         for edge in derived {
             let target = edge.target.as_ref().unwrap();
@@ -5841,66 +6281,146 @@ mod tests {
             assert!(edge.commonjs_search.is_none());
             assert!(!edge.dirname_request && !edge.normalized_dirname_request);
             assert!(captured.report.edges.iter().any(|inner| {
-                inner.importer == edge.importer && inner.kind == LoadKind::RequireResolve
+                inner.importer == edge.importer
+                    && inner.kind == LoadKind::RequireResolve
                     && Some(&inner.site) == edge.resolved_filename_request.as_ref()
-                    && inner.target == edge.target && inner.site.start_byte > edge.site.start_byte
+                    && inner.target == edge.target
+                    && inner.site.start_byte > edge.site.start_byte
                     && inner.site.end_byte < edge.site.end_byte
             }));
         }
-        assert!(captured.report.resolution_targets.iter()
-            .any(|target| target.id.path == "metadata-only.cjs"));
-        assert!(!captured.report.probes.iter().any(|probe| probe.path == "uncaptured.cjs"));
+        assert!(
+            captured
+                .report
+                .resolution_targets
+                .iter()
+                .any(|target| target.id.path == "metadata-only.cjs")
+        );
+        assert!(
+            !captured
+                .report
+                .probes
+                .iter()
+                .any(|probe| probe.path == "uncaptured.cjs")
+        );
         let encoded = capsule::encode(&captured).unwrap();
-        put(root.path(), "node_modules/dual/require.cjs", "require('./replacement.cjs');");
+        put(
+            root.path(),
+            "node_modules/dual/require.cjs",
+            "require('./replacement.cjs');",
+        );
         let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
-        assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
-            serde_json::to_value(captured.report()).unwrap());
+        assert_eq!(
+            serde_json::to_value(replayed.report()).unwrap(),
+            serde_json::to_value(captured.report()).unwrap()
+        );
     }
 
     #[test]
     fn nested_require_resolve_explicit_paths_load_only_the_first_success() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "nested/app.cjs", "require(require.resolve('./value.cjs',{paths:['missing','first','second']}));");
-        put(root.path(), "first/value.cjs", "module.exports=require('./child.cjs');");
+        put(
+            root.path(),
+            "nested/app.cjs",
+            "require(require.resolve('./value.cjs',{paths:['missing','first','second']}));",
+        );
+        put(
+            root.path(),
+            "first/value.cjs",
+            "module.exports=require('./child.cjs');",
+        );
         put(root.path(), "first/child.cjs", "module.exports=42;");
-        put(root.path(), "second/value.cjs", "require('./not-a-dependency.cjs');");
+        put(
+            root.path(),
+            "second/value.cjs",
+            "require('./not-a-dependency.cjs');",
+        );
         let captured = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
-        let outer = captured.report.edges.iter()
-            .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+        let outer = captured
+            .report
+            .edges
+            .iter()
+            .find(|edge| edge.resolved_filename_request.is_some())
+            .unwrap();
         assert_eq!(outer.state, EdgeState::Resolved);
         assert_eq!(outer.specifier.as_deref(), Some("./first/value.cjs"));
-        assert_eq!(paths(&captured), vec!["first/child.cjs", "first/value.cjs", "nested/app.cjs"]);
-        let metadata: Vec<_> = captured.report.edges.iter()
-            .filter(|edge| edge.kind == LoadKind::RequireResolve).collect();
+        assert_eq!(
+            paths(&captured),
+            vec!["first/child.cjs", "first/value.cjs", "nested/app.cjs"]
+        );
+        let metadata: Vec<_> = captured
+            .report
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == LoadKind::RequireResolve)
+            .collect();
         assert_eq!(metadata.len(), 3);
         assert_eq!(metadata[0].state, EdgeState::Unresolved);
         assert_eq!(metadata[1].target, outer.target);
-        assert_eq!(metadata[2].target.as_ref().unwrap().path, "second/value.cjs");
-        assert!(!captured.report.probes.iter()
-            .any(|probe| probe.path.ends_with("not-a-dependency.cjs")));
+        assert_eq!(
+            metadata[2].target.as_ref().unwrap().path,
+            "second/value.cjs"
+        );
+        assert!(
+            !captured
+                .report
+                .probes
+                .iter()
+                .any(|probe| probe.path.ends_with("not-a-dependency.cjs"))
+        );
     }
 
     #[test]
     fn nested_require_resolve_proved_aliases_preserve_the_metadata_call_site() {
         for (entry, source) in [
-            ("app.cjs", "const lookup=require.resolve; require(lookup('./dep.cjs'));"),
-            ("app.cjs", "const load=require; load(load.resolve('./dep.cjs'));"),
-            ("app.mjs", "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(load.resolve('./dep.cjs'));"),
-            ("app.ts", "const name: string='./dep.cjs'; require((require.resolve(name) as string));"),
+            (
+                "app.cjs",
+                "const lookup=require.resolve; require(lookup('./dep.cjs'));",
+            ),
+            (
+                "app.cjs",
+                "const load=require; load(load.resolve('./dep.cjs'));",
+            ),
+            (
+                "app.mjs",
+                "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); load(load.resolve('./dep.cjs'));",
+            ),
+            (
+                "app.ts",
+                "const name: string='./dep.cjs'; require((require.resolve(name) as string));",
+            ),
         ] {
             let root = tempfile::tempdir().unwrap();
             put(root.path(), entry, source);
             put(root.path(), "dep.cjs", "module.exports=42;");
             let captured = capture(root.path(), entry, GraphOptions::default()).unwrap();
-            assert!(captured.report.diagnostics.is_empty(), "{source}: {:?}", captured.report);
-            let outer = captured.report.edges.iter()
-                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
-            assert_eq!(outer.state, EdgeState::Resolved, "{source}: {:?}", captured.report);
+            assert!(
+                captured.report.diagnostics.is_empty(),
+                "{source}: {:?}",
+                captured.report
+            );
+            let outer = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_request.is_some())
+                .unwrap();
+            assert_eq!(
+                outer.state,
+                EdgeState::Resolved,
+                "{source}: {:?}",
+                captured.report
+            );
             assert_eq!(outer.target.as_ref().unwrap().path, "dep.cjs");
-            assert!(captured.report.edges.iter().any(|inner|
-                inner.kind == LoadKind::RequireResolve
-                    && Some(&inner.site) == outer.resolved_filename_request.as_ref()
-                    && inner.target == outer.target));
+            assert!(
+                captured
+                    .report
+                    .edges
+                    .iter()
+                    .any(|inner| inner.kind == LoadKind::RequireResolve
+                        && Some(&inner.site) == outer.resolved_filename_request.as_ref()
+                        && inner.target == outer.target)
+            );
         }
     }
 
@@ -5958,21 +6478,48 @@ mod tests {
         ] {
             let root = tempfile::tempdir().unwrap();
             put(root.path(), entry, source);
-            put(root.path(), "nested/lib/entry.cjs", "module.exports=require('./child.cjs');");
+            put(
+                root.path(),
+                "nested/lib/entry.cjs",
+                "module.exports=require('./child.cjs');",
+            );
             put(root.path(), "nested/lib/child.cjs", "module.exports=42;");
-            put(root.path(), "root.cjs", "module.exports=require('./nested/lib/child.cjs');");
+            put(
+                root.path(),
+                "root.cjs",
+                "module.exports=require('./nested/lib/child.cjs');",
+            );
             let captured = capture(root.path(), entry, GraphOptions::default()).unwrap();
-            assert!(captured.report.diagnostics.is_empty(), "{source}: {:?}", captured.report);
-            let outer = captured.report.edges.iter()
-                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
-            assert_eq!(outer.state, EdgeState::Resolved, "{source}: {:?}", captured.report);
+            assert!(
+                captured.report.diagnostics.is_empty(),
+                "{source}: {:?}",
+                captured.report
+            );
+            let outer = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_request.is_some())
+                .unwrap();
+            assert_eq!(
+                outer.state,
+                EdgeState::Resolved,
+                "{source}: {:?}",
+                captured.report
+            );
             assert_eq!(outer.specifier, Some(format!("./{target}")));
             assert_eq!(outer.target.as_ref().unwrap().path, target);
             assert!(!outer.dirname_request && !outer.normalized_dirname_request);
             assert!(outer.commonjs_search.is_none() && outer.mappings.is_empty());
-            let inner = captured.report.edges.iter().find(|edge|
-                edge.kind == LoadKind::RequireResolve
-                    && Some(&edge.site) == outer.resolved_filename_request.as_ref()).unwrap();
+            let inner = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| {
+                    edge.kind == LoadKind::RequireResolve
+                        && Some(&edge.site) == outer.resolved_filename_request.as_ref()
+                })
+                .unwrap();
             assert_eq!(inner.target, outer.target);
             assert_eq!(inner.normalized_dirname_request, normalized);
             assert_eq!(inner.dirname_request, !normalized);
@@ -5982,8 +6529,10 @@ mod tests {
             let encoded = capsule::encode(&captured).unwrap();
             put(root.path(), target, "require('./mutable-replacement.cjs');");
             let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
-            assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
-                serde_json::to_value(captured.report()).unwrap());
+            assert_eq!(
+                serde_json::to_value(replayed.report()).unwrap(),
+                serde_json::to_value(captured.report()).unwrap()
+            );
         }
     }
 
@@ -6005,11 +6554,23 @@ mod tests {
             put(root.path(), "dep.cjs", "module.exports=42;");
             let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             assert!(!captured.report.fully_resolved, "{source}");
-            assert!(captured.report.edges.iter().any(|edge|
-                edge.kind == LoadKind::Require && edge.state == EdgeState::NonLiteral),
-                "unproved outer load lost its refusal: {source}");
-            assert!(captured.report.edges.iter().all(|edge|
-                edge.resolved_filename_request.is_none()), "{source}");
+            assert!(
+                captured
+                    .report
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kind == LoadKind::Require
+                        && edge.state == EdgeState::NonLiteral),
+                "unproved outer load lost its refusal: {source}"
+            );
+            assert!(
+                captured
+                    .report
+                    .edges
+                    .iter()
+                    .all(|edge| edge.resolved_filename_request.is_none()),
+                "{source}"
+            );
             assert_eq!(paths(&captured), ["app.cjs"], "{source}");
         }
         for operand in [
@@ -6017,14 +6578,25 @@ mod tests {
             "require('node:path').join(__dirname,'missing.cjs')",
         ] {
             let root = tempfile::tempdir().unwrap();
-            put(root.path(), "app.cjs", &format!("require(require.resolve({operand}));"));
+            put(
+                root.path(),
+                "app.cjs",
+                &format!("require(require.resolve({operand}));"),
+            );
             let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
-            let outer = captured.report.edges.iter()
-                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            let outer = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_request.is_some())
+                .unwrap();
             assert_eq!(outer.state, EdgeState::NonLiteral);
             assert!(outer.target.is_none() && outer.specifier.is_none());
             assert!(!outer.dirname_request && !outer.normalized_dirname_request);
-            assert_eq!(outer.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
+            assert_eq!(
+                outer.error.as_ref().unwrap().code,
+                "ERR_MODULE_RESOLVED_FILENAME_REQUIRED"
+            );
         }
     }
 
@@ -6045,25 +6617,47 @@ mod tests {
             put(root.path(), "app.cjs", source);
             put(root.path(), "dep.cjs", "module.exports=42;");
             let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
-            assert!(!captured.report.fully_resolved, "unproved metadata origin: {source}");
-            assert!(!captured.report.diagnostics.is_empty()
-                || captured.report.edges.iter().any(|edge| edge.state == EdgeState::NonLiteral),
-                "unproved metadata origin lost its refusal: {source}");
+            assert!(
+                !captured.report.fully_resolved,
+                "unproved metadata origin: {source}"
+            );
+            assert!(
+                !captured.report.diagnostics.is_empty()
+                    || captured
+                        .report
+                        .edges
+                        .iter()
+                        .any(|edge| edge.state == EdgeState::NonLiteral),
+                "unproved metadata origin lost its refusal: {source}"
+            );
         }
         for request in ["./missing.cjs", "path", "node:fs"] {
             let root = tempfile::tempdir().unwrap();
-            put(root.path(), "app.cjs", &format!("require(require.resolve({request:?}));"));
+            put(
+                root.path(),
+                "app.cjs",
+                &format!("require(require.resolve({request:?}));"),
+            );
             let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
-            let outer = captured.report.edges.iter()
-                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            let outer = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_request.is_some())
+                .unwrap();
             assert_eq!(outer.state, EdgeState::NonLiteral);
             assert!(outer.specifier.is_none() && outer.target.is_none());
-            assert_eq!(outer.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
+            assert_eq!(
+                outer.error.as_ref().unwrap().code,
+                "ERR_MODULE_RESOLVED_FILENAME_REQUIRED"
+            );
             assert_eq!(paths(&captured), vec!["app.cjs"]);
             let encoded = capsule::encode(&captured).unwrap();
             let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
-            assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
-                serde_json::to_value(captured.report()).unwrap());
+            assert_eq!(
+                serde_json::to_value(replayed.report()).unwrap(),
+                serde_json::to_value(captured.report()).unwrap()
+            );
         }
     }
 
@@ -6072,21 +6666,51 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = "const filename=require.resolve('dual'); const data=require.resolve('./data.json'); const ignored=require.resolve('./metadata-only.cjs'); require(filename); require(filename); require(data); require(require.resolve('./direct.cjs'));";
         put(root.path(), "app.cjs", source);
-        put(root.path(), "node_modules/dual/package.json", r#"{"exports":{"import":"./wrong.mjs","require":"./entry.cjs"}}"#);
-        put(root.path(), "node_modules/dual/entry.cjs", "const child=require.resolve('./child.cjs'); module.exports=require(child);");
-        put(root.path(), "node_modules/dual/child.cjs", "module.exports=42;");
-        put(root.path(), "node_modules/dual/wrong.mjs", "export default 0;");
+        put(
+            root.path(),
+            "node_modules/dual/package.json",
+            r#"{"exports":{"import":"./wrong.mjs","require":"./entry.cjs"}}"#,
+        );
+        put(
+            root.path(),
+            "node_modules/dual/entry.cjs",
+            "const child=require.resolve('./child.cjs'); module.exports=require(child);",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/child.cjs",
+            "module.exports=42;",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/wrong.mjs",
+            "export default 0;",
+        );
         put(root.path(), "data.json", r#"{"answer":42}"#);
         put(root.path(), "direct.cjs", "module.exports=43;");
-        put(root.path(), "metadata-only.cjs", "require('./not-a-dependency.cjs');");
+        put(
+            root.path(),
+            "metadata-only.cjs",
+            "require('./not-a-dependency.cjs');",
+        );
         let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         assert!(captured.report.fully_resolved, "{:?}", captured.report);
-        assert_eq!(paths(&captured), [
-            "app.cjs", "data.json", "direct.cjs", "node_modules/dual/child.cjs",
-            "node_modules/dual/entry.cjs",
-        ]);
-        let stored: Vec<_> = captured.report.edges.iter()
-            .filter(|edge| edge.resolved_filename_binding.is_some()).collect();
+        assert_eq!(
+            paths(&captured),
+            [
+                "app.cjs",
+                "data.json",
+                "direct.cjs",
+                "node_modules/dual/child.cjs",
+                "node_modules/dual/entry.cjs",
+            ]
+        );
+        let stored: Vec<_> = captured
+            .report
+            .edges
+            .iter()
+            .filter(|edge| edge.resolved_filename_binding.is_some())
+            .collect();
         assert_eq!(stored.len(), 4);
         for outer in stored {
             let declaration = outer.resolved_filename_binding.as_ref().unwrap();
@@ -6096,88 +6720,213 @@ mod tests {
             // A direct initializer ends at the declarator's final byte.
             assert_eq!(lookup.end_byte, declaration.end_byte);
             assert!(declaration.end_byte <= outer.site.start_byte);
-            assert_eq!(outer.specifier, Some(format!("./{}", outer.target.as_ref().unwrap().path)));
+            assert_eq!(
+                outer.specifier,
+                Some(format!("./{}", outer.target.as_ref().unwrap().path))
+            );
             assert!(!outer.dirname_request && !outer.normalized_dirname_request);
             assert!(outer.commonjs_search.is_none() && outer.mappings.is_empty());
-            assert!(captured.report.edges.iter().any(|inner|
-                inner.kind == LoadKind::RequireResolve && inner.importer == outer.importer
-                    && inner.site == *lookup && inner.target == outer.target
-                    && inner.resolved_filename_request.is_none()
-                    && inner.resolved_filename_binding.is_none()));
+            assert!(captured.report.edges.iter().any(|inner| inner.kind
+                == LoadKind::RequireResolve
+                && inner.importer == outer.importer
+                && inner.site == *lookup
+                && inner.target == outer.target
+                && inner.resolved_filename_request.is_none()
+                && inner.resolved_filename_binding.is_none()));
         }
-        let nested = captured.report.edges.iter().find(|edge|
-            edge.resolved_filename_request.is_some() && edge.resolved_filename_binding.is_none()).unwrap();
+        let nested = captured
+            .report
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.resolved_filename_request.is_some() && edge.resolved_filename_binding.is_none()
+            })
+            .unwrap();
         let lookup = nested.resolved_filename_request.as_ref().unwrap();
-        assert!(nested.site.start_byte < lookup.start_byte && lookup.end_byte < nested.site.end_byte);
-        assert!(captured.report.resolution_targets.iter()
-            .any(|target| target.id.path == "metadata-only.cjs"));
-        assert!(!captured.report.probes.iter().any(|probe| probe.path == "not-a-dependency.cjs"));
+        assert!(
+            nested.site.start_byte < lookup.start_byte && lookup.end_byte < nested.site.end_byte
+        );
+        assert!(
+            captured
+                .report
+                .resolution_targets
+                .iter()
+                .any(|target| target.id.path == "metadata-only.cjs")
+        );
+        assert!(
+            !captured
+                .report
+                .probes
+                .iter()
+                .any(|probe| probe.path == "not-a-dependency.cjs")
+        );
         let encoded = capsule::encode(&captured).unwrap();
-        put(root.path(), "node_modules/dual/entry.cjs", "require('./uncaptured-replacement.cjs');");
+        put(
+            root.path(),
+            "node_modules/dual/entry.cjs",
+            "require('./uncaptured-replacement.cjs');",
+        );
         let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
-        assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
-            serde_json::to_value(captured.report()).unwrap());
+        assert_eq!(
+            serde_json::to_value(replayed.report()).unwrap(),
+            serde_json::to_value(captured.report()).unwrap()
+        );
     }
 
     #[test]
     fn stored_require_resolve_filenames_preserve_metadata_recipes_and_const_scope() {
         for (entry, source, target) in [
-            ("app.cjs", "{const filename=require.resolve('./dep.cjs'); require(filename);}", "dep.cjs"),
-            ("app.cjs", "const filename=require.resolve('./dep.cjs'), value=require(filename);", "dep.cjs"),
-            ("app.cjs", "const filename=require.resolve('./dep.cjs'); function load(){return require(filename);} load();", "dep.cjs"),
-            ("app.cjs", "const filename=require.resolve('./dep.cjs'); console.log(filename); const info={filename}; require(filename);", "dep.cjs"),
-            ("app.cjs", "const request='./dep.cjs'; const lookup=require.resolve; const filename=lookup(request); const load=require; load(filename);", "dep.cjs"),
-            ("nested/app.cjs", "const filename=require.resolve(__dirname + '/../dep.cjs'); require(filename);", "dep.cjs"),
-            ("nested/app.cjs", "const path=require('node:path'); const filename=require.resolve(path.join(__dirname,'..','dep.cjs')); require(filename);", "dep.cjs"),
-            ("app.cts", "const request:string='./dep.cjs'; const filename:string=(require.resolve(request) as string); require((filename as string));", "dep.cjs"),
-            ("app.mjs", "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); const filename=load.resolve('./dep.cjs'); load(filename);", "dep.cjs"),
+            (
+                "app.cjs",
+                "{const filename=require.resolve('./dep.cjs'); require(filename);}",
+                "dep.cjs",
+            ),
+            (
+                "app.cjs",
+                "const filename=require.resolve('./dep.cjs'), value=require(filename);",
+                "dep.cjs",
+            ),
+            (
+                "app.cjs",
+                "const filename=require.resolve('./dep.cjs'); function load(){return require(filename);} load();",
+                "dep.cjs",
+            ),
+            (
+                "app.cjs",
+                "const filename=require.resolve('./dep.cjs'); console.log(filename); const info={filename}; require(filename);",
+                "dep.cjs",
+            ),
+            (
+                "app.cjs",
+                "const request='./dep.cjs'; const lookup=require.resolve; const filename=lookup(request); const load=require; load(filename);",
+                "dep.cjs",
+            ),
+            (
+                "nested/app.cjs",
+                "const filename=require.resolve(__dirname + '/../dep.cjs'); require(filename);",
+                "dep.cjs",
+            ),
+            (
+                "nested/app.cjs",
+                "const path=require('node:path'); const filename=require.resolve(path.join(__dirname,'..','dep.cjs')); require(filename);",
+                "dep.cjs",
+            ),
+            (
+                "app.cts",
+                "const request:string='./dep.cjs'; const filename:string=(require.resolve(request) as string); require((filename as string));",
+                "dep.cjs",
+            ),
+            (
+                "app.mjs",
+                "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); const filename=load.resolve('./dep.cjs'); load(filename);",
+                "dep.cjs",
+            ),
         ] {
             let root = tempfile::tempdir().unwrap();
             put(root.path(), entry, source);
             put(root.path(), "dep.cjs", "module.exports=42;");
             let captured = capture(root.path(), entry, GraphOptions::default()).unwrap();
-            assert!(captured.report.diagnostics.is_empty(), "{source}: {:?}", captured.report);
-            let outer = captured.report.edges.iter()
-                .find(|edge| edge.resolved_filename_binding.is_some()).unwrap();
-            assert_eq!(outer.state, EdgeState::Resolved, "{source}: {:?}", captured.report);
+            assert!(
+                captured.report.diagnostics.is_empty(),
+                "{source}: {:?}",
+                captured.report
+            );
+            let outer = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_binding.is_some())
+                .unwrap();
+            assert_eq!(
+                outer.state,
+                EdgeState::Resolved,
+                "{source}: {:?}",
+                captured.report
+            );
             assert_eq!(outer.target.as_ref().unwrap().path, target);
             assert_eq!(outer.specifier, Some(format!("./{target}")));
             assert!(!outer.dirname_request && !outer.normalized_dirname_request);
             assert!(outer.commonjs_search.is_none());
             let lookup = outer.resolved_filename_request.as_ref().unwrap();
             let declaration = outer.resolved_filename_binding.as_ref().unwrap();
-            assert!(lookup.end_byte <= declaration.end_byte && declaration.end_byte <= outer.site.start_byte);
-            assert!(captured.report.edges.iter().any(|edge|
-                edge.kind == LoadKind::RequireResolve && edge.site == *lookup
-                    && edge.target == outer.target && edge.conditions == outer.conditions));
+            assert!(
+                lookup.end_byte <= declaration.end_byte
+                    && declaration.end_byte <= outer.site.start_byte
+            );
+            assert!(
+                captured
+                    .report
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kind == LoadKind::RequireResolve
+                        && edge.site == *lookup
+                        && edge.target == outer.target
+                        && edge.conditions == outer.conditions)
+            );
         }
     }
 
     #[test]
     fn stored_require_resolve_filenames_select_first_success_and_keep_finite_alternatives() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "nested/app.cjs", "const filename=require.resolve('./value.cjs',{paths:['missing','first','second']}); require(filename); const choice=require.resolve(flag?'./one.cjs':'./two.cjs'); require(choice);");
-        put(root.path(), "first/value.cjs", "module.exports=require('./child.cjs');");
+        put(
+            root.path(),
+            "nested/app.cjs",
+            "const filename=require.resolve('./value.cjs',{paths:['missing','first','second']}); require(filename); const choice=require.resolve(flag?'./one.cjs':'./two.cjs'); require(choice);",
+        );
+        put(
+            root.path(),
+            "first/value.cjs",
+            "module.exports=require('./child.cjs');",
+        );
         put(root.path(), "first/child.cjs", "module.exports=42;");
-        put(root.path(), "second/value.cjs", "require('./not-selected.cjs');");
+        put(
+            root.path(),
+            "second/value.cjs",
+            "require('./not-selected.cjs');",
+        );
         put(root.path(), "nested/one.cjs", "module.exports=1;");
         put(root.path(), "nested/two.cjs", "module.exports=2;");
         let captured = capture(root.path(), "nested/app.cjs", GraphOptions::default()).unwrap();
         assert!(captured.report.diagnostics.is_empty());
-        let stored: Vec<_> = captured.report.edges.iter()
-            .filter(|edge| edge.resolved_filename_binding.is_some()).collect();
+        let stored: Vec<_> = captured
+            .report
+            .edges
+            .iter()
+            .filter(|edge| edge.resolved_filename_binding.is_some())
+            .collect();
         assert_eq!(stored.len(), 3);
-        assert_eq!(stored.iter().map(|edge| edge.target.as_ref().unwrap().path.as_str())
-            .collect::<Vec<_>>(), ["first/value.cjs", "nested/one.cjs", "nested/two.cjs"]);
-        let metadata: Vec<_> = captured.report.edges.iter().filter(|edge|
-            edge.kind == LoadKind::RequireResolve
-                && Some(&edge.site) == stored[0].resolved_filename_request.as_ref()).collect();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|edge| edge.target.as_ref().unwrap().path.as_str())
+                .collect::<Vec<_>>(),
+            ["first/value.cjs", "nested/one.cjs", "nested/two.cjs"]
+        );
+        let metadata: Vec<_> = captured
+            .report
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kind == LoadKind::RequireResolve
+                    && Some(&edge.site) == stored[0].resolved_filename_request.as_ref()
+            })
+            .collect();
         assert_eq!(metadata.len(), 3);
         assert_eq!(metadata[0].state, EdgeState::Unresolved);
         assert_eq!(metadata[1].target, stored[0].target);
-        assert_eq!(metadata[2].target.as_ref().unwrap().path, "second/value.cjs");
+        assert_eq!(
+            metadata[2].target.as_ref().unwrap().path,
+            "second/value.cjs"
+        );
         assert!(!paths(&captured).contains(&"second/value.cjs"));
-        assert!(!captured.report.probes.iter().any(|probe| probe.path.ends_with("not-selected.cjs")));
+        assert!(
+            !captured
+                .report
+                .probes
+                .iter()
+                .any(|probe| probe.path.ends_with("not-selected.cjs"))
+        );
     }
 
     #[test]
@@ -6206,10 +6955,27 @@ mod tests {
             put(root.path(), "dep.cjs", "module.exports=42;");
             put(root.path(), "other.cjs", "module.exports=99;");
             let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
-            assert!(!captured.report.fully_resolved, "unproved binding: {source}");
-            assert!(captured.report.edges.iter().all(|edge| edge.resolved_filename_binding.is_none()), "{source}");
-            assert!(captured.report.edges.iter().any(|edge|
-                edge.kind == LoadKind::Require && edge.state == EdgeState::NonLiteral), "{source}");
+            assert!(
+                !captured.report.fully_resolved,
+                "unproved binding: {source}"
+            );
+            assert!(
+                captured
+                    .report
+                    .edges
+                    .iter()
+                    .all(|edge| edge.resolved_filename_binding.is_none()),
+                "{source}"
+            );
+            assert!(
+                captured
+                    .report
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kind == LoadKind::Require
+                        && edge.state == EdgeState::NonLiteral),
+                "{source}"
+            );
         }
         for source in [
             "const filename=require.resolve('./dep.cjs'); with({filename:'./other.cjs'}){require(filename);}",
@@ -6222,21 +6988,37 @@ mod tests {
             put(root.path(), "dep.cjs", "module.exports=42;");
             let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             assert!(!captured.report.fully_resolved, "{source}");
-            assert!(!captured.report.diagnostics.is_empty(), "dynamic scope/loader lost refusal: {source}");
+            assert!(
+                !captured.report.diagnostics.is_empty(),
+                "dynamic scope/loader lost refusal: {source}"
+            );
         }
         for request in ["./missing.cjs", "node:path"] {
             let root = tempfile::tempdir().unwrap();
-            put(root.path(), "app.cjs", &format!("const filename=require.resolve({request:?}); require(filename);"));
+            put(
+                root.path(),
+                "app.cjs",
+                &format!("const filename=require.resolve({request:?}); require(filename);"),
+            );
             let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
-            let outer = captured.report.edges.iter()
-                .find(|edge| edge.resolved_filename_binding.is_some()).unwrap();
+            let outer = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_binding.is_some())
+                .unwrap();
             assert_eq!(outer.state, EdgeState::NonLiteral);
             assert!(outer.target.is_none() && outer.specifier.is_none());
-            assert_eq!(outer.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
+            assert_eq!(
+                outer.error.as_ref().unwrap().code,
+                "ERR_MODULE_RESOLVED_FILENAME_REQUIRED"
+            );
             let encoded = capsule::encode(&captured).unwrap();
             let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
-            assert_eq!(serde_json::to_value(replayed.report()).unwrap(),
-                serde_json::to_value(captured.report()).unwrap());
+            assert_eq!(
+                serde_json::to_value(replayed.report()).unwrap(),
+                serde_json::to_value(captured.report()).unwrap()
+            );
         }
     }
 
@@ -6287,12 +7069,17 @@ import.meta.resolve('https://example.com/a');
 "#;
         let incomplete = "import './missing.mjs'; import(loadAtRuntime);";
         let normalized = "import './path-loader.cjs';";
-        put(root.path(), "path-loader.cjs", r#"
+        put(
+            root.path(),
+            "path-loader.cjs",
+            r#"
 const path = require('node:path');
 require(path.join(__dirname, '.', 'value.json'));
 require.resolve(path.resolve(__dirname, 'opaque.asset'));
-"#);
-        for (source, fully_resolved) in [(complete, true), (incomplete, false), (normalized, false)] {
+"#,
+        );
+        for (source, fully_resolved) in [(complete, true), (incomplete, false), (normalized, false)]
+        {
             put(root.path(), "app.mjs", source);
             let captured = capture(
                 root.path(),
@@ -6337,8 +7124,15 @@ require.resolve(path.resolve(__dirname, 'opaque.asset'));
             let encoded = capsule::encode(&captured).unwrap();
             if source == normalized {
                 assert!(captured.report().diagnostics.is_empty());
-                assert_eq!(captured.report().edges.iter()
-                    .filter(|edge| edge.normalized_dirname_request).count(), 2);
+                assert_eq!(
+                    captured
+                        .report()
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.normalized_dirname_request)
+                        .count(),
+                    2
+                );
             }
             let report = serde_json::to_vec(captured.report()).unwrap();
             let signer = SigningKey::from_bytes(&[0x6d; 32]);
@@ -7718,7 +8512,10 @@ if (false) { import.meta.resolve('./unused.node'); }
             } else {
                 assert_eq!(
                     actual,
-                    expected.into_iter().map(|value| Some(value.to_owned())).collect::<Vec<_>>(),
+                    expected
+                        .into_iter()
+                        .map(|value| Some(value.to_owned()))
+                        .collect::<Vec<_>>(),
                     "{source}",
                 );
             }
@@ -7760,9 +8557,8 @@ if (false) { import.meta.resolve('./unused.node'); }
             "table?.dev;",
             "table.d\\u0065v;",
         ] {
-            let source = format!(
-                "const table={{dev:'./dev.cjs'}}; {interference} require(table.dev);"
-            );
+            let source =
+                format!("const table={{dev:'./dev.cjs'}}; {interference} require(table.dev);");
             assert_eq!(
                 scan_source_requests(&source, SourceLanguage::JavaScript),
                 [None],
@@ -7841,7 +8637,11 @@ if (false) { import.meta.resolve('./unused.node'); }
         };
         assert_eq!(
             scan_source_requests(
-                &format!("const table={{a:{},b:{}}}; require(table[flag?'a':'b']);", choices("a"), choices("b")),
+                &format!(
+                    "const table={{a:{},b:{}}}; require(table[flag?'a':'b']);",
+                    choices("a"),
+                    choices("b")
+                ),
                 SourceLanguage::JavaScript,
             ),
             [None],
@@ -7860,13 +8660,24 @@ if (false) { import.meta.resolve('./unused.node'); }
         );
         let source = "const table={a:'./one.cjs',b:'./two.cjs'}; require(table[flag?'a':'b']);";
         for mut budget in [
-            Budget { ast_nodes: MAX_AST_NODES - 1, ..Budget::default() },
-            Budget { sites: MAX_SITES - 1, ..Budget::default() },
+            Budget {
+                ast_nodes: MAX_AST_NODES - 1,
+                ..Budget::default()
+            },
+            Budget {
+                sites: MAX_SITES - 1,
+                ..Budget::default()
+            },
         ] {
             assert_eq!(
-                scan(&mut Parser::new(), source.as_bytes(), SourceLanguage::JavaScript, &mut budget)
-                    .unwrap_err()
-                    .code,
+                scan(
+                    &mut Parser::new(),
+                    source.as_bytes(),
+                    SourceLanguage::JavaScript,
+                    &mut budget
+                )
+                .unwrap_err()
+                .code,
                 "ERR_MODULE_GRAPH_LIMIT",
             );
         }
@@ -7883,21 +8694,43 @@ if (false) { import.meta.resolve('./unused.node'); }
         let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         assert!(!graph.report().fully_resolved);
         assert_eq!(
-            graph.report().edges.iter().filter(|edge| edge.state == EdgeState::Unresolved).count(),
+            graph
+                .report()
+                .edges
+                .iter()
+                .filter(|edge| edge.state == EdgeState::Unresolved)
+                .count(),
             1,
         );
         assert_eq!(paths(&graph), ["app.cjs", "one.cjs", "two.cjs"]);
         let pin = graph.report().input_hash.clone();
         let original_report = serde_json::to_value(graph.report()).unwrap();
         let encoded = capsule::encode(&graph).unwrap();
-        put(root.path(), "one.cjs", "throw Error('live source reopened');");
-        put(root.path(), "two.cjs", "throw Error('live source reopened');");
-        put(root.path(), "node_modules/optional/index.js", "module.exports='newly installed';");
+        put(
+            root.path(),
+            "one.cjs",
+            "throw Error('live source reopened');",
+        );
+        put(
+            root.path(),
+            "two.cjs",
+            "throw Error('live source reopened');",
+        );
+        put(
+            root.path(),
+            "node_modules/optional/index.js",
+            "module.exports='newly installed';",
+        );
         let restored = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
-        assert_eq!(serde_json::to_value(restored.report()).unwrap(), original_report);
+        assert_eq!(
+            serde_json::to_value(restored.report()).unwrap(),
+            original_report
+        );
         let registry = PinnedModuleRegistry::new(restored, &pin).unwrap();
         let entry = registry.entrypoint();
-        let one = registry.lookup(Some(entry), "./one.cjs", RequestStyle::Require).unwrap();
+        let one = registry
+            .lookup(Some(entry), "./one.cjs", RequestStyle::Require)
+            .unwrap();
         assert_eq!(one.source(), "module.exports='one';");
         for (referrer, request, style) in [
             (Some(entry), "./uncaptured.cjs", RequestStyle::Require),
@@ -7905,12 +8738,20 @@ if (false) { import.meta.resolve('./unused.node'); }
             (Some(one.id()), "./two.cjs", RequestStyle::Require),
         ] {
             assert_eq!(
-                registry.lookup(referrer, request, style).err().unwrap().code,
+                registry
+                    .lookup(referrer, request, style)
+                    .err()
+                    .unwrap()
+                    .code,
                 "ERR_MODULE_REGISTRY_ROUTE",
             );
         }
         assert_eq!(
-            registry.lookup(Some(entry), "optional", RequestStyle::Require).err().unwrap().code,
+            registry
+                .lookup(Some(entry), "optional", RequestStyle::Require)
+                .err()
+                .unwrap()
+                .code,
             "MODULE_NOT_FOUND",
         );
         let changed = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
@@ -7920,7 +8761,11 @@ if (false) { import.meta.resolve('./unused.node'); }
     #[test]
     fn module_dispatch_tables_refuse_capsules_with_older_incomplete_analysis() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "const table={dep:'./dep.cjs'}; require(table.dep);");
+        put(
+            root.path(),
+            "app.cjs",
+            "const table={dep:'./dep.cjs'}; require(table.dep);",
+        );
         put(root.path(), "dep.cjs", "module.exports=42;");
         for retain_dependency in [false, true] {
             let mut graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
@@ -7935,7 +8780,10 @@ if (false) { import.meta.resolve('./unused.node'); }
             edge.target = None;
             edge.mappings.clear();
             graph.report.fully_resolved = false;
-            graph.report.modules.retain(|module| module.id.path == "app.cjs");
+            graph
+                .report
+                .modules
+                .retain(|module| module.id.path == "app.cjs");
             graph.sources.retain(|id, _| id.path == "app.cjs");
             if !retain_dependency {
                 graph.report.probes.retain(|probe| probe.path != "dep.cjs");
@@ -7946,7 +8794,10 @@ if (false) { import.meta.resolve('./unused.node'); }
             assert_ne!(graph.report.input_hash, current_pin);
             let encoded = capsule::encode(&graph).unwrap();
             assert_eq!(
-                capsule::replay(encoded.bytes(), encoded.digest()).err().unwrap().code,
+                capsule::replay(encoded.bytes(), encoded.digest())
+                    .err()
+                    .unwrap()
+                    .code,
                 if retain_dependency {
                     "ERR_MODULE_CAPSULE_REPLAY_MISMATCH"
                 } else {
@@ -8614,10 +9465,22 @@ locate('./asset.cjs');
             );
         }
         for (source, language) in [
-            ("'use strict'; var prefix='./', stem='dep'; let suffix='.cjs'; require(prefix+stem+suffix);", SourceLanguage::JavaScript),
-            ("runSetup(); var target='./dep.cjs'; module.exports=require(target);", SourceLanguage::JavaScript),
-            ("export function before(){} var target='./dep.cjs'; require(target);", SourceLanguage::JavaScript),
-            ("let target: string='./dep.cjs'; function load(){return require(target);} load();", SourceLanguage::TypeScript),
+            (
+                "'use strict'; var prefix='./', stem='dep'; let suffix='.cjs'; require(prefix+stem+suffix);",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "runSetup(); var target='./dep.cjs'; module.exports=require(target);",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "export function before(){} var target='./dep.cjs'; require(target);",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "let target: string='./dep.cjs'; function load(){return require(target);} load();",
+                SourceLanguage::TypeScript,
+            ),
         ] {
             assert_eq!(
                 scan_source_requests(source, language),
@@ -8632,7 +9495,11 @@ locate('./asset.cjs');
         use super::registry::{PinnedModuleRegistry, RequestStyle};
 
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "console.log(require('adapter-kit'));");
+        put(
+            root.path(),
+            "app.cjs",
+            "console.log(require('adapter-kit'));",
+        );
         put(
             root.path(),
             "node_modules/adapter-kit/package.json",
@@ -8643,26 +9510,52 @@ locate('./asset.cjs');
             "node_modules/adapter-kit/index.cjs",
             "'use strict'; require('./setup.cjs'); var prefix='./', adapter='native'; let suffix='.cjs'; const request=prefix+adapter+suffix; module.exports=require(request);",
         );
-        put(root.path(), "node_modules/adapter-kit/setup.cjs", "module.exports=true;");
-        put(root.path(), "node_modules/adapter-kit/native.cjs", "module.exports=42;");
+        put(
+            root.path(),
+            "node_modules/adapter-kit/setup.cjs",
+            "module.exports=true;",
+        );
+        put(
+            root.path(),
+            "node_modules/adapter-kit/native.cjs",
+            "module.exports=42;",
+        );
         let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         assert!(graph.report().fully_resolved);
         assert_eq!(graph.report().modules.len(), 4);
         let pin = graph.report().input_hash.clone();
         let capsule = super::capsule::encode(&graph).unwrap();
-        put(root.path(), "node_modules/adapter-kit/native.cjs", "module.exports=999;");
+        put(
+            root.path(),
+            "node_modules/adapter-kit/native.cjs",
+            "module.exports=999;",
+        );
         let replayed = super::capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
         let registry = PinnedModuleRegistry::new(replayed, &pin).unwrap();
         let package = registry
-            .lookup(Some(registry.entrypoint()), "adapter-kit", RequestStyle::Require)
+            .lookup(
+                Some(registry.entrypoint()),
+                "adapter-kit",
+                RequestStyle::Require,
+            )
             .unwrap();
         assert_eq!(
-            registry.lookup(Some(package.id()), "./native.cjs", RequestStyle::Require).unwrap().source(),
+            registry
+                .lookup(Some(package.id()), "./native.cjs", RequestStyle::Require)
+                .unwrap()
+                .source(),
             "module.exports=42;",
         );
         assert_eq!(
-            registry.lookup(Some(registry.entrypoint()), "./native.cjs", RequestStyle::Require)
-                .err().unwrap().code,
+            registry
+                .lookup(
+                    Some(registry.entrypoint()),
+                    "./native.cjs",
+                    RequestStyle::Require
+                )
+                .err()
+                .unwrap()
+                .code,
             "ERR_MODULE_REGISTRY_ROUTE",
         );
     }
@@ -11116,7 +12009,10 @@ const fromPackage = require('string-' + 'fixture');
         ] {
             assert_eq!(
                 scan_string_requests(expression, SourceLanguage::JavaScript),
-                expected.into_iter().map(|value| Some(value.to_owned())).collect::<Vec<_>>(),
+                expected
+                    .into_iter()
+                    .map(|value| Some(value.to_owned()))
+                    .collect::<Vec<_>>(),
                 "{expression}"
             );
         }
@@ -11134,7 +12030,16 @@ const fromPackage = require('string-' + 'fixture');
         for (source, expected) in [
             (
                 "const option=flag?'./one.cjs':''; const target=option||'./two.cjs'; const load=require; load(target); load.resolve(target); import(target); import.meta.resolve(target);",
-                vec!["./one.cjs", "./two.cjs", "./one.cjs", "./two.cjs", "./one.cjs", "./two.cjs", "./one.cjs", "./two.cjs"],
+                vec![
+                    "./one.cjs",
+                    "./two.cjs",
+                    "./one.cjs",
+                    "./two.cjs",
+                    "./one.cjs",
+                    "./two.cjs",
+                    "./one.cjs",
+                    "./two.cjs",
+                ],
             ),
             (
                 "function load(name){'use strict'; const target=name||'./two.cjs'; return require(target);} load('./one.cjs'); load('');",
@@ -11147,7 +12052,10 @@ const fromPackage = require('string-' + 'fixture');
         ] {
             assert_eq!(
                 scan_source_requests(source, SourceLanguage::JavaScript),
-                expected.into_iter().map(|value| Some(value.to_owned())).collect::<Vec<_>>(),
+                expected
+                    .into_iter()
+                    .map(|value| Some(value.to_owned()))
+                    .collect::<Vec<_>>(),
                 "{source}"
             );
         }
@@ -11192,7 +12100,11 @@ const fromPackage = require('string-' + 'fixture');
             );
         }
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "require((flag ? './one.cjs' : '') || unknown);");
+        put(
+            root.path(),
+            "app.cjs",
+            "require((flag ? './one.cjs' : '') || unknown);",
+        );
         put(root.path(), "one.cjs", "module.exports=1;");
         let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         assert!(!graph.report().fully_resolved);
@@ -11201,7 +12113,10 @@ const fromPackage = require('string-' + 'fixture');
         assert_eq!(graph.report().edges[0].state, EdgeState::NonLiteral);
         let pin = graph.report().input_hash.clone();
         assert_eq!(
-            registry::PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
+            registry::PinnedModuleRegistry::new(graph, &pin)
+                .err()
+                .unwrap()
+                .code,
             "ERR_MODULE_REGISTRY_INCOMPLETE"
         );
     }
@@ -11224,10 +12139,13 @@ const fromPackage = require('string-' + 'fixture');
             b"require('./one.cjs' || import(unknown));",
             SourceLanguage::JavaScript,
             &mut Budget::default(),
-        ).unwrap();
-        assert!(loads.iter().any(|load| {
-            load.kind == LoadKind::DynamicImport && load.specifier.is_none()
-        }));
+        )
+        .unwrap();
+        assert!(
+            loads
+                .iter()
+                .any(|load| { load.kind == LoadKind::DynamicImport && load.specifier.is_none() })
+        );
         for source in [
             "require('./one.cjs' || eval('target'));",
             "require('' && Function('return target'));",
@@ -11238,19 +12156,30 @@ const fromPackage = require('string-' + 'fixture');
                 source.as_bytes(),
                 SourceLanguage::JavaScript,
                 &mut Budget::default(),
-            ).unwrap();
-            assert!(!notices.is_empty(), "short circuit concealed unsafe code: {source}");
+            )
+            .unwrap();
+            assert!(
+                !notices.is_empty(),
+                "short circuit concealed unsafe code: {source}"
+            );
         }
     }
 
     #[test]
     fn logical_strings_do_not_prove_loader_identity_or_dirname_truthiness() {
         let mut parser = Parser::new();
-        parser.set_language(&tree_sitter_javascript::LANGUAGE.into()).unwrap();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
         for operator in ["||", "&&", "??"] {
             let source = format!("'./one.cjs' {operator} './two.cjs';");
             let tree = parser.parse(source.as_bytes(), None).unwrap();
-            let expression = tree.root_node().named_child(0).unwrap().named_child(0).unwrap();
+            let expression = tree
+                .root_node()
+                .named_child(0)
+                .unwrap()
+                .named_child(0)
+                .unwrap();
             assert!(literal(expression, &source).is_none(), "{source}");
 
             for source in [
@@ -11258,17 +12187,26 @@ const fromPackage = require('string-' + 'fixture');
                 format!("__dirname + ('' {operator} '/fallback');"),
             ] {
                 let tree = parser.parse(source.as_bytes(), None).unwrap();
-                let expression = tree.root_node().named_child(0).unwrap().named_child(0).unwrap();
+                let expression = tree
+                    .root_node()
+                    .named_child(0)
+                    .unwrap()
+                    .named_child(0)
+                    .unwrap();
                 let prefix = expression.child_by_field_name("left").unwrap();
                 assert_eq!(prefix.utf8_text(source.as_bytes()).unwrap(), "__dirname");
-                assert!(finite_strings(
-                    expression,
-                    &source,
-                    &ConstStringBindings::default(),
-                    &mut FiniteStringBudget::default(),
-                    0,
-                    Some(prefix.id()),
-                ).is_none(), "{source}");
+                assert!(
+                    finite_strings(
+                        expression,
+                        &source,
+                        &ConstStringBindings::default(),
+                        &mut FiniteStringBudget::default(),
+                        0,
+                        Some(prefix.id()),
+                    )
+                    .is_none(),
+                    "{source}"
+                );
             }
         }
         for source in [
@@ -11276,7 +12214,11 @@ const fromPackage = require('string-' + 'fixture');
             "require(`${__dirname||''}/value.cjs`);",
             "require(__dirname+'/' + (''||'value.cjs'));",
         ] {
-            assert_eq!(scan_source_requests(source, SourceLanguage::JavaScript), vec![None], "{source}");
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                vec![None],
+                "{source}"
+            );
         }
         // A separate suffix expression is a genuine string and can be proved
         // without assigning truthiness to the relocatable dirname marker.
@@ -11285,7 +12227,8 @@ const fromPackage = require('string-' + 'fixture');
             b"require(__dirname + ('' || '/value.cjs'));",
             SourceLanguage::JavaScript,
             &mut Budget::default(),
-        ).unwrap();
+        )
+        .unwrap();
         assert!(analyzed && notices.is_empty());
         assert_eq!(loads.len(), 1);
         assert!(loads[0].dirname_request);
@@ -11299,7 +12242,11 @@ const fromPackage = require('string-' + 'fixture');
                 return format!("'{}'", values[0]);
             }
             let middle = values.len() / 2;
-            format!("(flag ? {} : {})", choices(&values[..middle]), choices(&values[middle..]))
+            format!(
+                "(flag ? {} : {})",
+                choices(&values[..middle]),
+                choices(&values[middle..])
+            )
         }
         let paths = (0..MAX_STRING_ALTERNATIVES)
             .map(|index| format!("./variant-{index:02}.cjs"))
@@ -11315,7 +12262,10 @@ const fromPackage = require('string-' + 'fixture');
         let mut right = paths[split..].to_vec();
         right.push("./overflow.cjs".into());
         assert_eq!(
-            scan_string_requests(&format!("{} || {}", choices(&left), choices(&right)), SourceLanguage::JavaScript),
+            scan_string_requests(
+                &format!("{} || {}", choices(&left), choices(&right)),
+                SourceLanguage::JavaScript
+            ),
             vec![None]
         );
         let mut work_overflow = "''".to_owned();
@@ -11323,21 +12273,39 @@ const fromPackage = require('string-' + 'fixture');
             work_overflow = format!("({work_overflow}+{work_overflow})");
         }
         for expression in [
-            format!("(flag ? './one.cjs' : '') || '{}'", "x".repeat(super::super::MAX_PATH + 1)),
-            format!("'ready' && {}'x'{}", "(".repeat(MAX_STRING_EXPRESSION_DEPTH + 1), ")".repeat(MAX_STRING_EXPRESSION_DEPTH + 1)),
+            format!(
+                "(flag ? './one.cjs' : '') || '{}'",
+                "x".repeat(super::super::MAX_PATH + 1)
+            ),
+            format!(
+                "'ready' && {}'x'{}",
+                "(".repeat(MAX_STRING_EXPRESSION_DEPTH + 1),
+                ")".repeat(MAX_STRING_EXPRESSION_DEPTH + 1)
+            ),
             format!("({work_overflow}) || './fallback.cjs'"),
-            format!("'' || '{}'", "\\\n".repeat(MAX_STRING_EXPRESSION_BYTES / 2 + 1)),
+            format!(
+                "'' || '{}'",
+                "\\\n".repeat(MAX_STRING_EXPRESSION_BYTES / 2 + 1)
+            ),
         ] {
-            assert_eq!(scan_string_requests(&expression, SourceLanguage::JavaScript), vec![None]);
+            assert_eq!(
+                scan_string_requests(&expression, SourceLanguage::JavaScript),
+                vec![None]
+            );
         }
-        let mut budget = Budget { sites: MAX_SITES - 1, ..Budget::default() };
+        let mut budget = Budget {
+            sites: MAX_SITES - 1,
+            ..Budget::default()
+        };
         assert_eq!(
             scan(
                 &mut Parser::new(),
                 b"require((flag ? './one.cjs' : '') || './two.cjs');",
                 SourceLanguage::JavaScript,
                 &mut budget,
-            ).unwrap_err().code,
+            )
+            .unwrap_err()
+            .code,
             "ERR_MODULE_GRAPH_LIMIT"
         );
     }
@@ -11709,7 +12677,10 @@ const fromPackage = require('string-' + 'fixture');
             (SourceLanguage::JavaScript, "typeof module.require;"),
             (SourceLanguage::JavaScript, "typeof ((module).require);"),
             (SourceLanguage::JavaScript, "typeof module['require'];"),
-            (SourceLanguage::JavaScript, "typeof ((module)['re' + 'quire']);"),
+            (
+                SourceLanguage::JavaScript,
+                "typeof ((module)['re' + 'quire']);",
+            ),
             (SourceLanguage::TypeScript, "typeof (require as Loader);"),
             (
                 SourceLanguage::TypeScript,

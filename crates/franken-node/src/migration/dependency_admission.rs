@@ -732,7 +732,9 @@ fn declarations(
         // review finding. They never supply a path or a local-link grant.
         let file_target = crate::supply_chain::module_resolution_graph::npm_file_dependency_target(
             consumer, request,
-        ).ok().flatten();
+        )
+        .ok()
+        .flatten();
         let bound_file = file_target.as_ref().is_some_and(|target| {
             selected.is_some_and(|package| {
                 package.linked && authority.file_links.get(&package.path) == Some(target)
@@ -1159,16 +1161,17 @@ fn inspect_with_installation(
             }
             manifests
         }
-        None => workspaces::capture(
-            &mut capture,
-            manifest,
-            WorkspaceSelectionMode::Npm,
-        )?,
+        None => workspaces::capture(&mut capture, manifest, WorkspaceSelectionMode::Npm)?,
     };
     let local = if source == "bun.lock" {
         workspaces::LocalDependencies::default()
     } else {
-        workspaces::capture_file_dependencies(&mut capture, &mut manifests, lock.as_ref(), &packages)?
+        workspaces::capture_file_dependencies(
+            &mut capture,
+            &mut manifests,
+            lock.as_ref(),
+            &packages,
+        )?
     };
     for directory in manifests.keys().filter(|directory| !directory.is_empty()) {
         capture.refuse_unsupported_dependency_authorities(directory)?;
@@ -1280,13 +1283,8 @@ fn inspect_with_installation(
         // Metadata remains complete and conservative. Only exact native/build
         // findings on physically absent optional npm pins can proceed to the
         // complete installed gate, which independently checks required edges.
-        let pending = omissions::Pending::capture(
-            &capture,
-            &packages,
-            lock.as_ref(),
-            source,
-            &report,
-        )?;
+        let pending =
+            omissions::Pending::capture(&capture, &packages, lock.as_ref(), source, &report)?;
         if report.requires_review() && pending.is_none() {
             report.scope.push_str(
                 "; installed tree not inspected because metadata already requires review",
@@ -1658,11 +1656,19 @@ mod tests {
                 .iter()
                 .map(|finding| {
                     assert_eq!(finding.code, "install_script");
-                    finding.source.strip_prefix("package.json#scripts.").unwrap()
+                    finding
+                        .source
+                        .strip_prefix("package.json#scripts.")
+                        .unwrap()
                 })
                 .collect();
             let mut expected = BTreeSet::from([
-                "preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare",
+                "preinstall",
+                "install",
+                "postinstall",
+                "preprepare",
+                "prepare",
+                "postprepare",
             ]);
             if !bun {
                 expected.insert("prepublish");

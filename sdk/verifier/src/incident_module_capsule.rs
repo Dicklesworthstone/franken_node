@@ -925,7 +925,13 @@ pub(crate) fn inspect_graph_report(
             ));
         }
         if let Some(site) = &edge.resolved_filename_request
-            && !resolved_filename_request_valid(&report, edge, site, *source_bytes, &filename_lookups)
+            && !resolved_filename_request_valid(
+                &report,
+                edge,
+                site,
+                *source_bytes,
+                &filename_lookups,
+            )
         {
             return Err(invalid(
                 FIELD,
@@ -1325,11 +1331,18 @@ fn verify_frame<'a>(
         condition_count: options.conditions.as_ref().map(Vec::len),
         additional_condition_count: options.additional_conditions.len(),
     };
-    let frame = VerifiedFrame { header, payload, summary };
+    let frame = VerifiedFrame {
+        header,
+        payload,
+        summary,
+    };
     if let Some(expected) = entrypoint
         && !frame.matches_admitted_entry(expected)?
     {
-        return Err(invalid(FIELD, "source capsule entrypoint disagrees with the signed admission"));
+        return Err(invalid(
+            FIELD,
+            "source capsule entrypoint disagrees with the signed admission",
+        ));
     }
     Ok(frame)
 }
@@ -1420,7 +1433,11 @@ pub(super) fn verify_capture_binding(
     // Directory inputs sign the regular file selected by their retained
     // control observations. Exact file captures keep their original spelling,
     // including file aliases in historical signed admissions.
-    let signed_entry = if entry.directory_operand { entry.physical } else { &frame.header.entrypoint };
+    let signed_entry = if entry.directory_operand {
+        entry.physical
+    } else {
+        &frame.header.entrypoint
+    };
     if !source_file.starts_with(&root)
         || source_file.len() <= root.len()
         || source_file[root.len()..].join("/") != signed_entry
@@ -1639,7 +1656,10 @@ pub(super) mod tests {
     fn resolved_filename_graph_report() -> Value {
         let mut report = normalized_dirname_graph_report();
         let outer = &mut report["edges"][0];
-        outer.as_object_mut().unwrap().remove("normalized_dirname_request");
+        outer
+            .as_object_mut()
+            .unwrap()
+            .remove("normalized_dirname_request");
         outer["deferred_or_conditional"] = json!(true);
         let mut site = outer["site"].clone();
         site["start_byte"] = json!(site["start_byte"].as_u64().unwrap() + 1);
@@ -1647,13 +1667,20 @@ pub(super) mod tests {
         site["column"] = json!(site["column"].as_u64().unwrap() + 1);
         outer["resolved_filename_request"] = site.clone();
         let mut inner = outer.clone();
-        inner.as_object_mut().unwrap().remove("resolved_filename_request");
+        inner
+            .as_object_mut()
+            .unwrap()
+            .remove("resolved_filename_request");
         inner["kind"] = json!("require_resolve");
         inner["specifier"] = json!("workspace");
         inner["site"] = site;
         let target = inner["target"].clone();
-        let module = report["modules"].as_array().unwrap().iter()
-            .find(|module| module["id"] == target).unwrap();
+        let module = report["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["id"] == target)
+            .unwrap();
         report["resolution_targets"] = json!([{
             "id": target,
             "content_sha256": module["content_sha256"],
@@ -1672,7 +1699,10 @@ pub(super) mod tests {
         assert!(!facts.graph_semantics_reconstructed);
         assert_eq!(facts.edge_count, 3);
         let mut changed: Value = serde_json::from_slice(&report).unwrap();
-        changed["edges"][0].as_object_mut().unwrap().remove("resolved_filename_request");
+        changed["edges"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("resolved_filename_request");
         assert!(inspect_graph_report(&capsule, &serde_json::to_vec(&changed).unwrap()).is_err());
     }
 
@@ -1680,13 +1710,19 @@ pub(super) mod tests {
     fn graph_commitment_rejects_resealed_filename_load_authority_substitution() {
         let source = resolved_filename_graph_report();
         for (pointer, value) in [
-            ("/schema_version", json!("franken-node/module-source-graph/v2")),
+            (
+                "/schema_version",
+                json!("franken-node/module-source-graph/v2"),
+            ),
             ("/edges/0/kind", json!("dynamic_import")),
             ("/edges/0/specifier", json!("./lib.js")),
             ("/edges/0/dirname_request", json!(true)),
             ("/edges/0/normalized_dirname_request", json!(true)),
             ("/edges/0/deferred_or_conditional", json!(false)),
-            ("/edges/0/commonjs_search", json!({"kind":"paths","paths":[""]})),
+            (
+                "/edges/0/commonjs_search",
+                json!({"kind":"paths","paths":[""]}),
+            ),
             ("/edges/0/import_attributes", json!({"type":"json"})),
             ("/edges/0/resolved_filename_request/start_byte", json!(0)),
             ("/edges/0/resolved_filename_request/end_byte", json!(0)),
@@ -1701,11 +1737,17 @@ pub(super) mod tests {
             let (parent, field) = pointer.rsplit_once('/').unwrap();
             changed.pointer_mut(parent).unwrap()[field] = value;
             let (capsule, report) = reseal_graph_witness(&changed);
-            assert!(inspect_graph_report(&capsule, &report).is_err(), "{pointer}");
+            assert!(
+                inspect_graph_report(&capsule, &report).is_err(),
+                "{pointer}"
+            );
         }
         let mut missing = source;
         missing["edges"].as_array_mut().unwrap().remove(1);
-        missing.as_object_mut().unwrap().remove("resolution_targets");
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("resolution_targets");
         let (capsule, report) = reseal_graph_witness(&missing);
         assert!(inspect_graph_report(&capsule, &report).is_err());
     }
@@ -1741,14 +1783,20 @@ pub(super) mod tests {
     fn graph_commitment_rejects_resealed_stored_filename_origin_substitution() {
         let source = stored_filename_graph_report();
         for (pointer, value) in [
-            ("/schema_version", json!("franken-node/module-source-graph/v2")),
+            (
+                "/schema_version",
+                json!("franken-node/module-source-graph/v2"),
+            ),
             ("/edges/1/resolved_filename_binding/start_byte", json!(1)),
             ("/edges/1/resolved_filename_binding/end_byte", json!(6)),
             ("/edges/1/resolved_filename_binding/end_byte", json!(10)),
             ("/edges/1/resolved_filename_binding/end_byte", json!(20)),
             ("/edges/1/resolved_filename_binding/line", json!(0)),
             ("/edges/1/resolved_filename_binding/column", json!(0)),
-            ("/edges/1/resolved_filename_binding", source["edges"][1]["site"].clone()),
+            (
+                "/edges/1/resolved_filename_binding",
+                source["edges"][1]["site"].clone(),
+            ),
             ("/edges/1/resolved_filename_request/column", json!(999)),
             ("/edges/1/site/start_byte", json!(7)),
             ("/edges/1/importer", source["edges"][1]["target"].clone()),
@@ -1756,19 +1804,28 @@ pub(super) mod tests {
             ("/edges/1/deferred_or_conditional", json!(false)),
             ("/edges/0/target", source["resolved_entrypoint"].clone()),
             ("/edges/0/conditions", json!(["require"])),
-            ("/edges/0/resolved_filename_binding", source["edges"][1]["resolved_filename_binding"].clone()),
+            (
+                "/edges/0/resolved_filename_binding",
+                source["edges"][1]["resolved_filename_binding"].clone(),
+            ),
         ] {
             let mut changed = source.clone();
             let (parent, field) = pointer.rsplit_once('/').unwrap();
             changed.pointer_mut(parent).unwrap()[field] = value;
             let (capsule, report) = reseal_graph_witness(&changed);
-            assert!(inspect_graph_report(&capsule, &report).is_err(), "{pointer}");
+            assert!(
+                inspect_graph_report(&capsule, &report).is_err(),
+                "{pointer}"
+            );
         }
         for marker in ["resolved_filename_binding", "resolved_filename_request"] {
             let mut changed = source.clone();
             changed["edges"][1].as_object_mut().unwrap().remove(marker);
             let (capsule, report) = reseal_graph_witness(&changed);
-            assert!(inspect_graph_report(&capsule, &report).is_err(), "missing {marker}");
+            assert!(
+                inspect_graph_report(&capsule, &report).is_err(),
+                "missing {marker}"
+            );
         }
         let mut substituted = source.clone();
         substituted["edges"][1]["target"] = source["resolved_entrypoint"].clone();
@@ -1777,24 +1834,39 @@ pub(super) mod tests {
         assert!(inspect_graph_report(&capsule, &report).is_err());
         let mut missing = source;
         missing["edges"].as_array_mut().unwrap().remove(0);
-        missing.as_object_mut().unwrap().remove("resolution_targets");
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("resolution_targets");
         let (capsule, report) = reseal_graph_witness(&missing);
         assert!(inspect_graph_report(&capsule, &report).is_err());
     }
 
     #[test]
     fn stored_filename_orphans_are_invalid_in_refused_and_legacy_reports() {
-        for schema in ["franken-node/module-source-graph/v2", "franken-node/module-source-graph/v3"] {
+        for schema in [
+            "franken-node/module-source-graph/v2",
+            "franken-node/module-source-graph/v3",
+        ] {
             for refused in [false, true] {
                 let mut source = stored_filename_graph_report();
                 source["schema_version"] = json!(schema);
-                source["edges"][1].as_object_mut().unwrap().remove("resolved_filename_request");
+                source["edges"][1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("resolved_filename_request");
                 if refused {
                     // Keep the ordinary executable route so the refusal does
                     // not merely fail inventory reachability before this check.
                     let mut executable = source["edges"][1].clone();
-                    executable.as_object_mut().unwrap().remove("resolved_filename_binding");
-                    source["edges"].as_array_mut().unwrap().insert(2, executable);
+                    executable
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("resolved_filename_binding");
+                    source["edges"]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(2, executable);
                     source["edges"][1]["state"] = json!("non_literal");
                     source["edges"][1]["specifier"] = Value::Null;
                     source["edges"][1]["target"] = Value::Null;
@@ -1802,8 +1874,12 @@ pub(super) mod tests {
                 }
                 let (capsule, report) = reseal_graph_witness(&source);
                 let error = inspect_graph_report(&capsule, &report).err().unwrap();
-                assert!(error.to_string().contains("stored filename binding has no metadata lookup"),
-                    "schema={schema} refused={refused}: {error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("stored filename binding has no metadata lookup"),
+                    "schema={schema} refused={refused}: {error}"
+                );
             }
         }
     }
@@ -2067,7 +2143,12 @@ pub(super) mod tests {
             "./*":"./selected.js","./lib/*":"./selected.js","./lib/*.js":"./selected.js",
             "./lib/internal/*":null,"./lib/private.js":null,"./lib/exact.js":"./selected.js"
         }}"#;
-        assert!(accepts(exports, "exports", "./lib/exact.js", "./lib/exact.js"));
+        assert!(accepts(
+            exports,
+            "exports",
+            "./lib/exact.js",
+            "./lib/exact.js"
+        ));
         assert!(accepts(exports, "exports", "./lib/α.js", "./lib/*.js"));
         assert!(accepts(exports, "exports", "./lib/α", "./lib/*"));
         for (request, key) in [
@@ -2078,7 +2159,10 @@ pub(super) mod tests {
             ("./lib/α.js", "./lib/*"),
             ("./lib/α", "./*"),
         ] {
-            assert!(!accepts(exports, "exports", request, key), "{request} {key}");
+            assert!(
+                !accepts(exports, "exports", request, key),
+                "{request} {key}"
+            );
         }
         let imports = r##"{"imports":{"#/*":"./selected.js","#/x/*":null}}"##;
         assert!(accepts(imports, "imports", "#/x", "#/*"));
@@ -2396,7 +2480,10 @@ pub(super) mod tests {
         let program = "module.exports = 42;";
         let root = entry_sources(".", &[("index.js", program)], &[], &[]);
         let (mut header, data) = decode(&root);
-        header.inputs.push(Input { path: "package.json".into(), content: Content::Missing });
+        header.inputs.push(Input {
+            path: "package.json".into(),
+            content: Content::Missing,
+        });
         header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
         let sources = sources_from_parts(&header, &data);
         let package = json!({"module_root":"/captured", "source_file":"/captured/index.js", "source":program});
@@ -2414,7 +2501,10 @@ pub(super) mod tests {
         let input = entry_sources("pkg", &files, &["pkg", "pkg/lib"], &[]);
         let (mut header, data) = decode(&input);
         for path in ["pkg.js", "pkg/lib/entry"] {
-            header.inputs.push(Input { path: path.into(), content: Content::Missing });
+            header.inputs.push(Input {
+                path: path.into(),
+                content: Content::Missing,
+            });
         }
         header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
         let sources = sources_from_parts(&header, &data);
@@ -2426,10 +2516,18 @@ pub(super) mod tests {
         for missing in ["pkg.js", "pkg/lib/entry"] {
             let mut incomplete = header.clone();
             incomplete.inputs.retain(|item| item.path != missing);
-            assert!(verify_capture_binding(&sources_from_parts(&incomplete, &data), &package, &json!({})).is_err());
+            assert!(
+                verify_capture_binding(
+                    &sources_from_parts(&incomplete, &data),
+                    &package,
+                    &json!({})
+                )
+                .is_err()
+            );
         }
         let sibling = entry_sources("pkg", &[("pkg.js", program)], &["pkg"], &[]);
-        let package = json!({"module_root":"/captured", "source_file":"/captured/pkg.js", "source":program});
+        let package =
+            json!({"module_root":"/captured", "source_file":"/captured/pkg.js", "source":program});
         verify_capture_binding(&sibling, &package, &json!({})).unwrap();
     }
 
@@ -2437,22 +2535,51 @@ pub(super) mod tests {
     fn directory_entry_never_grants_a_package_escape_or_metadata_only_authority() {
         let program = "module.exports = 42;";
         let package = json!({"module_root":"/captured", "source_file":"/captured/other.js", "source":program});
-        let input = entry_sources("pkg", &[("other.js", program), ("pkg/package.json", r#"{"main":"entry.js"}"#)],
-            &["pkg"], &[("pkg/entry.js", "../other.js")]);
+        let input = entry_sources(
+            "pkg",
+            &[
+                ("other.js", program),
+                ("pkg/package.json", r#"{"main":"entry.js"}"#),
+            ],
+            &["pkg"],
+            &[("pkg/entry.js", "../other.js")],
+        );
         let (mut header, data) = decode(&input);
-        header.inputs.push(Input { path: "pkg.js".into(), content: Content::Missing });
+        header.inputs.push(Input {
+            path: "pkg.js".into(),
+            content: Content::Missing,
+        });
         header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
-        assert!(verify_capture_binding(&sources_from_parts(&header, &data), &package, &json!({})).is_err());
-        for main in ["../other.js", ".", "dir/../../escape", ".franken-node/state"] {
+        assert!(
+            verify_capture_binding(&sources_from_parts(&header, &data), &package, &json!({}))
+                .is_err()
+        );
+        for main in [
+            "../other.js",
+            ".",
+            "dir/../../escape",
+            ".franken-node/state",
+        ] {
             let manifest = serde_json::json!({"main":main}).to_string();
-            let root = entry_sources(".", &[("package.json", &manifest), ("index.js", program)], &[], &[]);
+            let root = entry_sources(
+                ".",
+                &[("package.json", &manifest), ("index.js", program)],
+                &[],
+                &[],
+            );
             let (bytes, hash) = decode_sources(&root).unwrap();
             assert!(inspect_admitted(&bytes, hash, "index.js").is_err());
         }
         let root = entry_sources(".", &[("index.json", "{}")], &[], &[]);
         let (mut header, data) = decode(&root);
-        for (path, content) in [("index.js", Content::FileMetadata), ("package.json", Content::Missing)] {
-            header.inputs.push(Input { path: path.into(), content });
+        for (path, content) in [
+            ("index.js", Content::FileMetadata),
+            ("package.json", Content::Missing),
+        ] {
+            header.inputs.push(Input {
+                path: path.into(),
+                content,
+            });
         }
         header.inputs.sort_by(|a, b| a.path.cmp(&b.path));
         let sources = sources_from_parts(&header, &data);

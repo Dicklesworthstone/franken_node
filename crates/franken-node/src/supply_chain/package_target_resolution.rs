@@ -1188,15 +1188,20 @@ mod tests {
             "@sc%20ope/pkg/data.js",
             "@scope/pkg%20name/data.js",
         ] {
-            let source = serde_json::json!({"imports":{"#data":[target,"./fallback.js"]}}).to_string();
+            let source =
+                serde_json::json!({"imports":{"#data":[target,"./fallback.js"]}}).to_string();
             assert_eq!(
-                select(&source, MapKind::Imports, "#data", &[]).unwrap_err().code,
+                select(&source, MapKind::Imports, "#data", &[])
+                    .unwrap_err()
+                    .code,
                 "ERR_INVALID_MODULE_SPECIFIER",
             );
         }
         let patterned = r##"{"imports":{"#load/*":["@scope/*/entry.js","./fallback.js"]}}"##;
         assert_eq!(
-            select(patterned, MapKind::Imports, "#load/a%20b", &[]).unwrap_err().code,
+            select(patterned, MapKind::Imports, "#load/a%20b", &[])
+                .unwrap_err()
+                .code,
             "ERR_INVALID_MODULE_SPECIFIER",
         );
         // Bare package targets remain invalid in exports, where fallback is allowed.
@@ -1212,9 +1217,12 @@ mod tests {
             "pkg/%6eode_modules/file",
             "pkg/invalid%ZZ",
         ] {
-            let source = serde_json::json!({"imports":{"#data":[target,"./fallback.js"]}}).to_string();
+            let source =
+                serde_json::json!({"imports":{"#data":[target,"./fallback.js"]}}).to_string();
             assert_eq!(
-                select(&source, MapKind::Imports, "#data", &[]).unwrap_err().code,
+                select(&source, MapKind::Imports, "#data", &[])
+                    .unwrap_err()
+                    .code,
                 "ERR_INVALID_MODULE_SPECIFIER",
             );
         }
@@ -1307,7 +1315,9 @@ mod tests {
             "ERR_PACKAGE_PATH_NOT_EXPORTED"
         );
         assert_eq!(
-            select("{}", MapKind::Imports, "#/missing", &[]).unwrap_err().code,
+            select("{}", MapKind::Imports, "#/missing", &[])
+                .unwrap_err()
+                .code,
             "ERR_PACKAGE_IMPORT_NOT_DEFINED"
         );
         for request in ["#", "#/", "#mapped/", "#/nested/", "bare", ""] {

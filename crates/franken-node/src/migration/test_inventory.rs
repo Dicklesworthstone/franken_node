@@ -425,7 +425,9 @@ fn inventory_with_discovery(entries: &BTreeMap<PathBuf, Entry>, legacy: bool) ->
     let Some(entry) = entries.get(Path::new(MANIFEST_PATH)) else {
         let tests: BTreeMap<_, _> = entries
             .iter()
-            .filter(|(path, entry)| !matches!(entry.data, EntryData::Directory) && is_test(path, legacy))
+            .filter(|(path, entry)| {
+                !matches!(entry.data, EntryData::Directory) && is_test(path, legacy)
+            })
             .map(|(path, entry)| {
                 // Match explicit manifest admission. Silently dropping a
                 // test-looking link could turn an incomplete suite into PASS;
@@ -878,23 +880,40 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut expected = Vec::new();
         for ext in ["js", "cjs", "mjs", "jsx", "ts", "cts", "mts", "tsx"] {
-            for stem in ["test", "test-example", "example-test", "example_test", "test-"] {
+            for stem in [
+                "test",
+                "test-example",
+                "example-test",
+                "example_test",
+                "test-",
+            ] {
                 let name = format!("pkg/{stem}.{ext}");
                 write(root.path(), &name, "// harness");
                 expected.push(PathBuf::from(name));
             }
         }
         for name in [
-            "pkg/testing.js", "pkg/test_example.tsx", "pkg/contest.ts", "pkg/test.d.ts",
-            "pkg/test-task.d.cts", "pkg/example_test.txt", "node_modules/dep/test.js",
-            ".migrate-backup/test.tsx", ".franken-node/test-a.js",
+            "pkg/testing.js",
+            "pkg/test_example.tsx",
+            "pkg/contest.ts",
+            "pkg/test.d.ts",
+            "pkg/test-task.d.cts",
+            "pkg/example_test.txt",
+            "node_modules/dep/test.js",
+            ".migrate-backup/test.tsx",
+            ".franken-node/test-a.js",
         ] {
             write(root.path(), name, "// excluded");
         }
         expected.sort();
         let snap = snapshot(root.path());
         assert_eq!(snap.tests().unwrap(), expected);
-        assert!(inventory_with_discovery(&snap.entries, true).unwrap().tests.is_empty());
+        assert!(
+            inventory_with_discovery(&snap.entries, true)
+                .unwrap()
+                .tests
+                .is_empty()
+        );
     }
 
     #[test]
@@ -909,9 +928,15 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..MAX_CONCURRENT_TESTS {
                 scope.spawn(|| {
-                    assert!(std::ptr::eq(original.admitted_inventory().unwrap(), admitted));
+                    assert!(std::ptr::eq(
+                        original.admitted_inventory().unwrap(),
+                        admitted
+                    ));
                     assert_eq!(concurrency(&original).unwrap(), 1);
-                    assert_eq!(expected_exit_codes(&original).unwrap()[Path::new("a.test.js")], 0);
+                    assert_eq!(
+                        expected_exit_codes(&original).unwrap()[Path::new("a.test.js")],
+                        0
+                    );
                 });
             }
         });
@@ -922,7 +947,10 @@ mod tests {
         assert!(derived.admitted_tests.get().is_none());
         assert!(derived.tests().is_err());
         assert!(derived.admitted_tests.get().is_none());
-        assert!(std::ptr::eq(original.admitted_inventory().unwrap(), admitted));
+        assert!(std::ptr::eq(
+            original.admitted_inventory().unwrap(),
+            admitted
+        ));
     }
 
     #[test]

@@ -76,7 +76,8 @@ mod tests {
         scanner.observe(
             Path::new("a.ts"),
             "src/a.ts",
-            Some(r#"
+            Some(
+                r#"
                 import type {Stats} from 'fs';
                 import {join} from 'path';
                 export {basename} from 'node:path';
@@ -86,7 +87,8 @@ mod tests {
                 const u=import('node:unknown');
                 // require('crypto');
                 const s="require('net')";
-            "#),
+            "#,
+            ),
         );
         for rel in ["b.cjs", "c.cjs", "d.cjs"] {
             scanner.observe(Path::new(rel), rel, Some(r#"require('p\x61th');"#));

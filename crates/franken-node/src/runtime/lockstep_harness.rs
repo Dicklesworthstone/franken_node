@@ -581,7 +581,10 @@ impl LockstepHarness {
         // This command runs original paths in place. A project manifest needs
         // the corpus runner's per-leg staging of its declared input bytes.
         if manifest.schema_version.as_deref() == Some("compat-corpus-fixture-v2")
-            || manifest.cases.iter().any(|case| case.project_files.is_some())
+            || manifest
+                .cases
+                .iter()
+                .any(|case| case.project_files.is_some())
         {
             anyhow::bail!(
                 "project fixture manifests require `ops compat-corpus-run --corpus-root <corpus-root>`"
@@ -686,13 +689,15 @@ impl LockstepHarness {
             let scopes = [original_scope.clone(), input_scope.clone()];
             let conditions = self.module_conditions.clone();
             let worker = thread::Builder::new().spawn(move || {
-                let output = Self::execute_runtime_admitted(&rt, &app_path_buf, &scopes, &conditions)?;
+                let output =
+                    Self::execute_runtime_admitted(&rt, &app_path_buf, &scopes, &conditions)?;
                 Ok::<_, anyhow::Error>((rt, output))
             });
             match worker {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
-                    execution_error = Some(anyhow::Error::new(error).context("start lockstep worker"));
+                    execution_error =
+                        Some(anyhow::Error::new(error).context("start lockstep worker"));
                     break;
                 }
             }

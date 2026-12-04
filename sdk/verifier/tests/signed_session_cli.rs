@@ -441,8 +441,14 @@ fn signed_session_cli_refuses_invalid_policy_before_consuming_candidate_evidence
     let (anchor, _) = fixture(VerificationVerdict::Pass);
     for (bytes, expected_error) in [
         (Vec::new(), "SESSION_POLICY_INVALID"),
-        (br#"{"steps":[],"steps":[]}"#.to_vec(), "SESSION_POLICY_INVALID"),
-        (vec![b' '; MAX_SIGNED_SESSION_POLICY_BYTES + 1], "SESSION_POLICY_TOO_LARGE"),
+        (
+            br#"{"steps":[],"steps":[]}"#.to_vec(),
+            "SESSION_POLICY_INVALID",
+        ),
+        (
+            vec![b' '; MAX_SIGNED_SESSION_POLICY_BYTES + 1],
+            "SESSION_POLICY_TOO_LARGE",
+        ),
     ] {
         let file = SessionPolicyFile::new(&bytes);
         let (output, response) = invoke(
@@ -506,7 +512,9 @@ try {
     let mut command = match language {
         "python" => {
             let mut command = Command::new("python3");
-            command.args(["-c", PYTHON]).arg(root.join("bindings/python"));
+            command
+                .args(["-c", PYTHON])
+                .arg(root.join("bindings/python"));
             command
         }
         "javascript" => {
@@ -550,7 +558,11 @@ fn signed_session_language_clients_use_the_real_verifier_and_independent_policy(
         let bytes = serde_json::to_vec_pretty(&policy).unwrap();
         let file = SessionPolicyFile::new(&bytes);
         let (output, response) = invoke_session_client(
-            language, &input, &anchor, &file, env!("CARGO_BIN_EXE_franken-verifier"),
+            language,
+            &input,
+            &anchor,
+            &file,
+            env!("CARGO_BIN_EXE_franken-verifier"),
         );
         assert_eq!(output.status.code(), Some(0), "{language}: {response}");
         assert_eq!(response["facts"]["final_verdict"], "pass");
@@ -585,24 +597,37 @@ fn signed_session_language_clients_use_the_real_verifier_and_independent_policy(
                 env!("CARGO_BIN_EXE_franken-verifier"),
             );
             assert_eq!(output.status.code(), Some(0), "{language}: {response}");
-            assert_eq!(response["facts"]["final_verdict"], serde_json::to_value(verdict).unwrap());
+            assert_eq!(
+                response["facts"]["final_verdict"],
+                serde_json::to_value(verdict).unwrap()
+            );
         }
         let mut other = policy.clone();
         other.steps[1].operation = VerificationOperation::MigrationArtifact;
         let file = SessionPolicyFile::new(&serde_json::to_vec(&other).unwrap());
         let (output, response) = invoke_session_client(
-            language, &input, &anchor, &file, env!("CARGO_BIN_EXE_franken-verifier"),
+            language,
+            &input,
+            &anchor,
+            &file,
+            env!("CARGO_BIN_EXE_franken-verifier"),
         );
         assert_eq!(output.status.code(), Some(1), "{language}: {response}");
         assert_eq!(response["code"], "SESSION_POLICY_MISMATCH");
 
         // Both bindings reject duplicate decoded names even when spellings differ.
         let ambiguous = serde_json::to_string(&policy).unwrap().replacen(
-            "\"steps\":", "\"\\u0073teps\":[],\"steps\":", 1,
+            "\"steps\":",
+            "\"\\u0073teps\":[],\"steps\":",
+            1,
         );
         let file = SessionPolicyFile::new(ambiguous.as_bytes());
         let (output, response) = invoke_session_client(
-            language, &input, &anchor, &file, env!("CARGO_BIN_EXE_franken-verifier"),
+            language,
+            &input,
+            &anchor,
+            &file,
+            env!("CARGO_BIN_EXE_franken-verifier"),
         );
         assert_eq!(output.status.code(), Some(1), "{language}: {response}");
         assert_eq!(response["code"], "SESSION_POLICY_INVALID");
@@ -617,7 +642,8 @@ fn signed_session_language_clients_reject_policy_replacement_after_their_initial
     // A deliberately dishonest executable tests only the clients' process
     // protocol checks. It changes whitespace in the policy after the client
     // reads it, then returns a response naming the substituted file's digest.
-    let executable = SessionPolicyFile::new(br#"#!/usr/bin/env python3
+    let executable = SessionPolicyFile::new(
+        br#"#!/usr/bin/env python3
 import hashlib, json, sys
 data = sys.stdin.buffer.read()
 transcript = json.loads(data)
@@ -637,7 +663,8 @@ print(json.dumps({
     "format": "signed-session", "scope": "authenticated_verification_session",
     "artifact_sha256": hashlib.sha256(data).hexdigest(), "facts": facts,
 }, separators=(",", ":")))
-"#);
+"#,
+    );
     std::fs::set_permissions(&executable.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (anchor, transcript) = fixture(VerificationVerdict::Pass);
     let input = serde_json::to_vec(&transcript).unwrap();

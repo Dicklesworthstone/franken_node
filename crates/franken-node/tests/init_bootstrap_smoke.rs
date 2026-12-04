@@ -938,7 +938,9 @@ fn init_detects_all_five_project_archetypes_and_emits_fmp_telemetry() {
             expected_slug: "cli_tool",
             expected_label: "CLI Tool",
             expected_signal: "package.json:bin",
-            expected_cmd_contains: Some("franken-node run . --policy balanced --package-bin=my-cli"),
+            expected_cmd_contains: Some(
+                "franken-node run . --policy balanced --package-bin=my-cli",
+            ),
         },
         Case {
             name: "monorepo",

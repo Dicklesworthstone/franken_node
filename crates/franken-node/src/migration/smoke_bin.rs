@@ -128,7 +128,10 @@ mod tests {
                 target.entry_path,
                 root.join("bin/tool").canonicalize().unwrap()
             );
-            assert_eq!(target.invocation, SmokeInvocation::PackageBin(expected_name.into()));
+            assert_eq!(
+                target.invocation,
+                SmokeInvocation::PackageBin(expected_name.into())
+            );
             let cmd = native_migration_smoke_command(Path::new("franken-node"), &target).unwrap();
             let cli = crate::cli::Cli::try_parse_from(
                 std::iter::once(cmd.get_program()).chain(cmd.get_args()),

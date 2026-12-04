@@ -2030,7 +2030,9 @@ fn build_graph_parts(
         capture_npm_file_manifests(
             project_root,
             &mut manifests,
-            captured_manifests.as_mut().expect("root manifests are retained"),
+            captured_manifests
+                .as_mut()
+                .expect("root manifests are retained"),
             &lockfile_pins,
             &details,
         )?
@@ -2086,7 +2088,9 @@ fn build_graph_parts(
             ));
         };
         if !package.workspace && !file_links.contains(path) {
-            return invalid_metadata("local directory link has no independently captured file: declaration");
+            return invalid_metadata(
+                "local directory link has no independently captured file: declaration",
+            );
         }
     }
     let lockfile_by_path = lockfile_pins
@@ -2723,11 +2727,16 @@ pub(crate) fn npm_file_dependency_target(
         || path.starts_with(['/', '~'])
         || path.contains(['\\', ':', '%', '?', '#'])
         || path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-        || [".tgz", ".tar", ".tar.gz"].iter().any(|suffix| path.ends_with(*suffix))
+        || [".tgz", ".tar", ".tar.gz"]
+            .iter()
+            .any(|suffix| path.ends_with(*suffix))
     {
         return invalid_metadata("file: dependency must name a bounded project-local directory");
     }
-    let mut parts: Vec<_> = consumer.split('/').filter(|part| !part.is_empty()).collect();
+    let mut parts: Vec<_> = consumer
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
     for part in path.split('/') {
         match part {
             "." => {}
@@ -2737,7 +2746,9 @@ pub(crate) fn npm_file_dependency_target(
                 }
             }
             "" | ".git" | ".franken-node" | "node_modules" => {
-                return invalid_metadata("file: dependency targets a reserved or ambiguous directory");
+                return invalid_metadata(
+                    "file: dependency targets a reserved or ambiguous directory",
+                );
             }
             _ => parts.push(part),
         }
@@ -2779,13 +2790,18 @@ pub(crate) fn npm_file_manifest_matches(
         return false;
     }
     let empty = serde_json::Map::new();
-    ["dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta"]
-        .into_iter()
-        .all(|field| {
-            let left = manifest.get(field).map_or(Some(&empty), Value::as_object);
-            let right = recorded.get(field).map_or(Some(&empty), Value::as_object);
-            left.is_some() && left == right
-        })
+    [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+    ]
+    .into_iter()
+    .all(|field| {
+        let left = manifest.get(field).map_or(Some(&empty), Value::as_object);
+        let right = recorded.get(field).map_or(Some(&empty), Value::as_object);
+        left.is_some() && left == right
+    })
 }
 
 fn capture_npm_file_manifests(
@@ -2795,7 +2811,10 @@ fn capture_npm_file_manifests(
     pins: &[LockfilePin],
     details: &LockfileDetails,
 ) -> ModuleResolutionGraphResult<BTreeSet<String>> {
-    let by_path = pins.iter().map(|pin| (pin.package_path.as_str(), pin)).collect();
+    let by_path = pins
+        .iter()
+        .map(|pin| (pin.package_path.as_str(), pin))
+        .collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut visited = 0;
     let mut edges = 0;
@@ -2809,9 +2828,17 @@ fn capture_npm_file_manifests(
         // The ordinary graph retains all kinds; file discovery follows npm's
         // winning declaration so a superseded optional edge grants no access.
         let mut selected = BTreeMap::new();
-        for kind in [DependencyKind::Peer, DependencyKind::Production,
-            DependencyKind::Optional, DependencyKind::Development] {
-            for edge in manifest.dependencies.iter().filter(|edge| edge.kind == kind) {
+        for kind in [
+            DependencyKind::Peer,
+            DependencyKind::Production,
+            DependencyKind::Optional,
+            DependencyKind::Development,
+        ] {
+            for edge in manifest
+                .dependencies
+                .iter()
+                .filter(|edge| edge.kind == kind)
+            {
                 selected.insert(edge.name.clone(), edge.clone());
             }
         }
@@ -2822,10 +2849,13 @@ fn capture_npm_file_manifests(
             let Some(target) = npm_file_dependency_target(&consumer, &edge.requested_range)? else {
                 continue;
             };
-            if captured.values[""].get("overrides").is_some_and(|rules| {
-                !rules.as_object().is_some_and(serde_json::Map::is_empty)
-            }) {
-                return invalid_metadata("file: dependencies with root overrides require explicit review");
+            if captured.values[""]
+                .get("overrides")
+                .is_some_and(|rules| !rules.as_object().is_some_and(serde_json::Map::is_empty))
+            {
+                return invalid_metadata(
+                    "file: dependencies with root overrides require explicit review",
+                );
             }
             let Some(pin) = nearest_lockfile_pin(&consumer, &edge.name, &by_path) else {
                 if edge.optional {
@@ -2834,7 +2864,9 @@ fn capture_npm_file_manifests(
                 return invalid_metadata("file: dependency has no nearest locked installation");
             };
             if details.links.get(&pin.package_path) != Some(&target) {
-                return invalid_metadata("file: request differs from its nearest locked link target");
+                return invalid_metadata(
+                    "file: request differs from its nearest locked link target",
+                );
             }
             let record = details.local_records.get(&target).ok_or_else(|| {
                 ModuleResolutionGraphError::InvalidMetadata {
@@ -2842,7 +2874,11 @@ fn capture_npm_file_manifests(
                 }
             })?;
             if !captured.values.contains_key(&target) {
-                enforce_len("package manifests", manifests.len() + 1, MAX_PACKAGE_MANIFESTS)?;
+                enforce_len(
+                    "package manifests",
+                    manifests.len() + 1,
+                    MAX_PACKAGE_MANIFESTS,
+                )?;
                 let mut local = parse_manifest(
                     project_root,
                     &project_root.join(&target).join("package.json"),
@@ -2851,7 +2887,9 @@ fn capture_npm_file_manifests(
                 )?;
                 let value = &captured.values[&target];
                 if value.get("workspaces").is_some() {
-                    return invalid_metadata("file: dependency cannot introduce another workspace authority");
+                    return invalid_metadata(
+                        "file: dependency cannot introduce another workspace authority",
+                    );
                 }
                 local.package.workspace = false;
                 local.dependencies = effective_dependencies(value, false)?;
@@ -2859,7 +2897,9 @@ fn capture_npm_file_manifests(
             }
             let value = &captured.values[&target];
             if !npm_file_manifest_matches(&edge.name, value, record) {
-                return invalid_metadata("file: dependency name, version or runtime declarations differ from its captured lock descriptor");
+                return invalid_metadata(
+                    "file: dependency name, version or runtime declarations differ from its captured lock descriptor",
+                );
             }
             bound.insert(pin.package_path.clone());
             for name in ["package-lock.json", "npm-shrinkwrap.json", "bun.lock"] {
@@ -2867,7 +2907,11 @@ fn capture_npm_file_manifests(
                 match read_project_metadata(project_root, &path, 0) {
                     Err(ModuleResolutionGraphError::Io { source, .. })
                         if source.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return invalid_metadata("file: dependency has an independent lock authority"),
+                    _ => {
+                        return invalid_metadata(
+                            "file: dependency has an independent lock authority",
+                        );
+                    }
                 }
             }
         }
@@ -3181,7 +3225,10 @@ fn read_package_lock(
                         "invalid installed package location {package_path:?}"
                     ));
                 }
-                if matches!(value.get("lockfileVersion").and_then(Value::as_u64), Some(2 | 3)) {
+                if matches!(
+                    value.get("lockfileVersion").and_then(Value::as_u64),
+                    Some(2 | 3)
+                ) {
                     lockfile
                         .details
                         .local_records

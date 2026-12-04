@@ -7600,7 +7600,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn deploy_install_source_policy_is_explicit_and_defaults_to_live() {
         for (extra, expected) in [

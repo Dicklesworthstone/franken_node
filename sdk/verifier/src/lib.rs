@@ -621,8 +621,7 @@ pub struct SignedSessionTranscript {
 }
 
 /// Schema for a caller-owned expected verification workflow.
-pub const SIGNED_SESSION_POLICY_SCHEMA_VERSION: &str =
-    "franken-verifier/signed-session-policy/v1";
+pub const SIGNED_SESSION_POLICY_SCHEMA_VERSION: &str = "franken-verifier/signed-session-policy/v1";
 
 /// Maximum serialized size of an independently supplied session policy.
 pub const MAX_SIGNED_SESSION_POLICY_BYTES: usize = 256 * 1024;
@@ -774,17 +773,13 @@ pub fn parse_signed_session_policy(
     // Serde's derived structs and unit enums also accept array and map
     // representations. The public JSON policy schema requires objects with
     // string operations and verdicts, consistently across all language clients.
-    let object = value
-        .as_object()
-        .ok_or(SignedSessionPolicyError::Invalid)?;
+    let object = value.as_object().ok_or(SignedSessionPolicyError::Invalid)?;
     let steps = object
         .get("steps")
         .and_then(serde_json::Value::as_array)
         .ok_or(SignedSessionPolicyError::Invalid)?;
     for step in steps {
-        let step = step
-            .as_object()
-            .ok_or(SignedSessionPolicyError::Invalid)?;
+        let step = step.as_object().ok_or(SignedSessionPolicyError::Invalid)?;
         if !step
             .get("operation")
             .is_some_and(serde_json::Value::is_string)
@@ -1548,10 +1543,7 @@ impl VerifierSdk {
             )?;
 
             update_workflow_binding_field(&mut workflow_hasher, stage_name.as_bytes());
-            update_workflow_binding_field(
-                &mut workflow_hasher,
-                verified.integrity_hash.as_bytes(),
-            );
+            update_workflow_binding_field(&mut workflow_hasher, verified.integrity_hash.as_bytes());
             update_workflow_binding_field(&mut workflow_hasher, verifying_key.as_bytes());
 
             assertions.push(AssertionResult {
@@ -1864,10 +1856,7 @@ impl VerifierSdk {
         let mut workflow_hasher = Sha256::new();
         workflow_hasher.update(b"frankenengine-verifier-sdk:validation-workflow-integrity:v1:");
         update_workflow_binding_field(&mut workflow_hasher, workflow_name.as_bytes());
-        update_workflow_binding_field(
-            &mut workflow_hasher,
-            verified.integrity_hash.as_bytes(),
-        );
+        update_workflow_binding_field(&mut workflow_hasher, verified.integrity_hash.as_bytes());
         update_workflow_binding_field(&mut workflow_hasher, verifying_key.as_bytes());
         let workflow_binding_hash = hex::encode(workflow_hasher.finalize());
 
@@ -2896,11 +2885,7 @@ fn session_step_signature(
 }
 
 fn update_workflow_binding_field(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update(
-        u64::try_from(bytes.len())
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
+    hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
     hasher.update(bytes);
 }
 
@@ -9575,8 +9560,7 @@ mod signed_session_policy_tests {
         );
         let mut session = sdk.create_session("portable-audit-session").unwrap();
         if verdict != VerificationVerdict::Inconclusive {
-            let bundle: crate::bundle::ReplayBundle =
-                serde_json::from_slice(BUNDLE).unwrap();
+            let bundle: crate::bundle::ReplayBundle = serde_json::from_slice(BUNDLE).unwrap();
             let canonical = crate::bundle::serialize(&bundle).unwrap();
             let pass = sdk
                 .verify_trust_state(&canonical, &bundle.integrity_hash)
@@ -9597,12 +9581,10 @@ mod signed_session_policy_tests {
         (sdk.verifying_key(), transcript)
     }
 
-
     fn expected_trust_session_policy() -> SignedSessionPolicy {
         // These expectations come from a trusted fixture and the requested workflow,
         // independently of any candidate transcript.
-        let bundle: crate::bundle::ReplayBundle =
-            serde_json::from_slice(BUNDLE).unwrap();
+        let bundle: crate::bundle::ReplayBundle = serde_json::from_slice(BUNDLE).unwrap();
         SignedSessionPolicy {
             schema_version: SIGNED_SESSION_POLICY_SCHEMA_VERSION.into(),
             session_id: "portable-audit-session".into(),
@@ -9677,10 +9659,11 @@ mod signed_session_policy_tests {
             "verifier://facade-test",
             SigningKey::from_bytes(&[91_u8; 32]),
         );
-        let bundle: crate::bundle::ReplayBundle =
-            serde_json::from_slice(BUNDLE).unwrap();
+        let bundle: crate::bundle::ReplayBundle = serde_json::from_slice(BUNDLE).unwrap();
         let canonical = crate::bundle::serialize(&bundle).unwrap();
-        let trust = sdk.verify_trust_state(&canonical, &bundle.integrity_hash).unwrap();
+        let trust = sdk
+            .verify_trust_state(&canonical, &bundle.integrity_hash)
+            .unwrap();
         let migration = sdk.verify_migration_artifact(&canonical).unwrap();
         assert_eq!(migration.verdict, VerificationVerdict::Fail);
         let expected = SignedSessionPolicy {
@@ -9714,7 +9697,9 @@ mod signed_session_policy_tests {
             let candidate = sdk.export_signed_session(&session).unwrap();
             VerifierSdk::verify_signed_session(&sdk.verifying_key(), &candidate).unwrap();
             let actual = VerifierSdk::verify_signed_session_with_policy(
-                &sdk.verifying_key(), &candidate, &expected,
+                &sdk.verifying_key(),
+                &candidate,
+                &expected,
             );
             if should_match {
                 actual.unwrap();
@@ -9828,7 +9813,8 @@ mod signed_session_policy_tests {
             );
         }
         let encoded = serde_json::to_string(&expected).unwrap();
-        let duplicate_outer = encoded.replacen('{', "{\"session_id\":\"portable-audit-session\",", 1);
+        let duplicate_outer =
+            encoded.replacen('{', "{\"session_id\":\"portable-audit-session\",", 1);
         let duplicate_step = encoded.replacen(
             "\"operation\":\"trust_state\"",
             "\"operation\":\"trust_state\",\"operation\":\"trust_state\"",
@@ -9845,7 +9831,9 @@ mod signed_session_policy_tests {
         let mut bounded = expected.clone();
         bounded.session_id = "s".repeat(255);
         bounded.verifier_identity = format!("verifier://{}", "v".repeat(255));
-        bounded.steps.resize(MAX_VERIFICATION_SESSION_STEPS, expected.steps[0].clone());
+        bounded
+            .steps
+            .resize(MAX_VERIFICATION_SESSION_STEPS, expected.steps[0].clone());
         let encoded = serde_json::to_vec(&bounded).unwrap();
         assert!(encoded.len() < MAX_SIGNED_SESSION_POLICY_BYTES);
         parse_signed_session_policy(&encoded).unwrap();
@@ -9884,7 +9872,9 @@ mod signed_session_policy_tests {
         let bundle: crate::bundle::ReplayBundle = serde_json::from_slice(BUNDLE).unwrap();
         let bytes = crate::bundle::serialize(&bundle).unwrap();
         let signer = SigningKey::from_bytes(&[seed; 32]);
-        let signature = crate::bundle::sign_bundle(&signer, &bundle).to_bytes().to_vec();
+        let signature = crate::bundle::sign_bundle(&signer, &bundle)
+            .to_bytes()
+            .to_vec();
         (bytes, signer.verifying_key(), signature)
     }
 
@@ -9909,7 +9899,10 @@ mod signed_session_policy_tests {
             .unwrap();
         assert_eq!(expected_result.verdict, VerificationVerdict::Pass);
         assert_eq!(other_result.verdict, VerificationVerdict::Pass);
-        assert_ne!(expected_result.artifact_binding_hash, other_result.artifact_binding_hash);
+        assert_ne!(
+            expected_result.artifact_binding_hash,
+            other_result.artifact_binding_hash
+        );
 
         let policy = SignedSessionPolicy {
             schema_version: SIGNED_SESSION_POLICY_SCHEMA_VERSION.into(),
@@ -9928,7 +9921,9 @@ mod signed_session_policy_tests {
             let transcript = sdk.export_signed_session(&session).unwrap();
             VerifierSdk::verify_signed_session(&sdk.verifying_key(), &transcript).unwrap();
             let outcome = VerifierSdk::verify_signed_session_with_policy(
-                &sdk.verifying_key(), &transcript, &policy,
+                &sdk.verifying_key(),
+                &transcript,
+                &policy,
             );
             if matches {
                 outcome.unwrap();
@@ -9951,7 +9946,10 @@ mod signed_session_policy_tests {
         for candidate in [&renamed, &other_signer] {
             let verified = sdk.verify_workflow_execution("audit", candidate).unwrap();
             assert_eq!(verified.verdict, VerificationVerdict::Pass);
-            assert_ne!(original.artifact_binding_hash, verified.artifact_binding_hash);
+            assert_ne!(
+                original.artifact_binding_hash,
+                verified.artifact_binding_hash
+            );
         }
 
         let mut forward = BTreeMap::new();
@@ -9961,8 +9959,12 @@ mod signed_session_policy_tests {
         backward.insert("b".to_owned(), second);
         backward.insert("a".to_owned(), first);
         assert_eq!(
-            sdk.verify_workflow_execution("audit", &forward).unwrap().artifact_binding_hash,
-            sdk.verify_workflow_execution("audit", &backward).unwrap().artifact_binding_hash,
+            sdk.verify_workflow_execution("audit", &forward)
+                .unwrap()
+                .artifact_binding_hash,
+            sdk.verify_workflow_execution("audit", &backward)
+                .unwrap()
+                .artifact_binding_hash,
         );
         let mut invalid = baseline;
         invalid.get_mut("security-audit").unwrap().2[0] ^= 1;
@@ -9982,23 +9984,29 @@ mod signed_session_policy_tests {
             ValidationWorkflow::IncidentValidation,
             ValidationWorkflow::ComplianceAudit,
         ] {
-            let result = sdk.execute_workflow(workflow, &bytes, &key, &signature).unwrap();
+            let result = sdk
+                .execute_workflow(workflow, &bytes, &key, &signature)
+                .unwrap();
             assert_eq!(result.verdict, VerificationVerdict::Pass);
             assert_eq!(
                 result.artifact_binding_hash,
                 sdk.execute_workflow(workflow, &bytes, &key, &signature)
-                    .unwrap().artifact_binding_hash,
+                    .unwrap()
+                    .artifact_binding_hash,
             );
             bindings.insert(result.artifact_binding_hash);
         }
         assert_eq!(bindings.len(), 3);
         let (other_bytes, other_key, other_signature) = signed_workflow_stage(72);
-        let other = sdk.execute_workflow(
-            ValidationWorkflow::IncidentValidation,
-            &other_bytes, &other_key, &other_signature,
-        ).unwrap();
+        let other = sdk
+            .execute_workflow(
+                ValidationWorkflow::IncidentValidation,
+                &other_bytes,
+                &other_key,
+                &other_signature,
+            )
+            .unwrap();
         assert_eq!(other.verdict, VerificationVerdict::Pass);
         assert!(!bindings.contains(&other.artifact_binding_hash));
     }
-
 }

@@ -135,11 +135,19 @@ impl fmt::Debug for CounterfactualPromotionError {
 impl fmt::Display for CounterfactualPromotionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Incident(_) => "counterfactual promotion baseline or simulation verification failed",
-            Self::ReportInvalid => "counterfactual promotion report has an unsupported or invalid shape",
-            Self::ContextMismatch { .. } => "counterfactual promotion report or contract bindings disagree",
+            Self::Incident(_) => {
+                "counterfactual promotion baseline or simulation verification failed"
+            }
+            Self::ReportInvalid => {
+                "counterfactual promotion report has an unsupported or invalid shape"
+            }
+            Self::ContextMismatch { .. } => {
+                "counterfactual promotion report or contract bindings disagree"
+            }
             Self::ReceiptInvalid => "counterfactual promotion receipt has invalid protocol fields",
-            Self::SignatureInvalid => "counterfactual promotion operator signature verification failed",
+            Self::SignatureInvalid => {
+                "counterfactual promotion operator signature verification failed"
+            }
         })
     }
 }
@@ -605,17 +613,32 @@ pub fn verify_counterfactual_promotion(
     trust: &CounterfactualIncidentTrust<'_>,
 ) -> Result<VerifiedCounterfactualPromotion, CounterfactualPromotionError> {
     let context = authenticate_counterfactual_baseline(baseline_bytes, trust)?;
-    let report_value =
-        decode_evidence_json(report_bytes).map_err(|_| CounterfactualPromotionError::ReportInvalid)?;
+    let report_value = decode_evidence_json(report_bytes)
+        .map_err(|_| CounterfactualPromotionError::ReportInvalid)?;
     validate_counterfactual_output_bounds(&report_value)?;
     let report = promotion_object(
         &report_value,
         &[
-            "schema_version", "timestamp", "bundle_id", "incident_id", "bundle_created_at",
-            "bundle_integrity_hash", "policy", "original_policy", "counterfactual_policy",
-            "executor", "evidence_refs", "total_decisions", "changed_decisions", "severity_delta",
-            "decision_deltas", "counterfactual_digest", "counterfactual", "promotion_contract",
-            "promotion_contract_digest", "promotion_signature",
+            "schema_version",
+            "timestamp",
+            "bundle_id",
+            "incident_id",
+            "bundle_created_at",
+            "bundle_integrity_hash",
+            "policy",
+            "original_policy",
+            "counterfactual_policy",
+            "executor",
+            "evidence_refs",
+            "total_decisions",
+            "changed_decisions",
+            "severity_delta",
+            "decision_deltas",
+            "counterfactual_digest",
+            "counterfactual",
+            "promotion_contract",
+            "promotion_contract_digest",
+            "promotion_signature",
         ],
     )?;
     if report["schema_version"].as_str() != Some("franken-node/incident-counterfactual-report/v2") {
@@ -672,13 +695,24 @@ pub fn verify_counterfactual_promotion(
     let rollout = promotion_object(
         &promotion["rollout"],
         &[
-            "mitigation_id", "policy_diff", "expected_loss_delta", "operator_id",
-            "valid_from_epoch_ms", "valid_until_epoch_ms", "signature",
+            "mitigation_id",
+            "policy_diff",
+            "expected_loss_delta",
+            "operator_id",
+            "valid_from_epoch_ms",
+            "valid_until_epoch_ms",
+            "signature",
         ],
     )?;
     let rollback = promotion_object(
         &promotion["rollback"],
-        &["mitigation_id", "rollback_trigger", "rollback_policy", "operator_id", "signature"],
+        &[
+            "mitigation_id",
+            "rollback_trigger",
+            "rollback_policy",
+            "operator_id",
+            "signature",
+        ],
     )?;
     let mitigation_id = promotion_text(&promotion["mitigation_id"], true)?;
     let expected_mitigation = format!(
@@ -693,13 +727,18 @@ pub fn verify_counterfactual_promotion(
     let valid_until_epoch_ms = rollout["valid_until_epoch_ms"]
         .as_i64()
         .ok_or(CounterfactualPromotionError::ReportInvalid)?;
-    promotion_binding(valid_until_epoch_ms > valid_from_epoch_ms, "validity_interval")?;
+    promotion_binding(
+        valid_until_epoch_ms > valid_from_epoch_ms,
+        "validity_interval",
+    )?;
     let fallback_diff = serde_json::json!([{
         "field": "policy",
         "original": context.baseline.policy_version,
         "counterfactual": policy,
     }]);
-    let expected_diff = output.pointer("/metadata/policy_override_diff").unwrap_or(&fallback_diff);
+    let expected_diff = output
+        .pointer("/metadata/policy_override_diff")
+        .unwrap_or(&fallback_diff);
     promotion_binding(
         mitigation_id == expected_mitigation
             && rollout["mitigation_id"].as_str() == Some(mitigation_id)
@@ -707,7 +746,8 @@ pub fn verify_counterfactual_promotion(
             && rollback["operator_id"].as_str() == Some(operator_id)
             && rollout["expected_loss_delta"].as_i64() == Some(expected_loss_delta)
             && &rollout["policy_diff"] == expected_diff
-            && rollback["rollback_policy"].as_str() == Some(context.baseline.policy_version.as_str())
+            && rollback["rollback_policy"].as_str()
+                == Some(context.baseline.policy_version.as_str())
             && rollback["rollback_trigger"].as_str()
                 == Some("operator_abort_or_expected_loss_delta_non_positive"),
         "promotion_contract",
@@ -751,12 +791,21 @@ pub fn verify_counterfactual_promotion(
         ),
     ] {
         verify_promotion_contract_receipt(
-            receipt, action, output_hash, rollback_command, &receipt_context,
+            receipt,
+            action,
+            output_hash,
+            rollback_command,
+            &receipt_context,
         )?;
     }
     let operator_id = operator_id.to_string();
     let mitigation_id = mitigation_id.to_string();
-    let CounterfactualBaseline { baseline, run_origin, runtime_origin, .. } = context;
+    let CounterfactualBaseline {
+        baseline,
+        run_origin,
+        runtime_origin,
+        ..
+    } = context;
     Ok(VerifiedCounterfactualPromotion {
         baseline,
         run_origin,
@@ -819,10 +868,7 @@ fn bind_promotion_report_context(
     // `evidence_refs`, while promotion reports and receipts always serialize an
     // array (`[]` when empty). Normalize only an omitted baseline field to `[]`.
     let empty_refs = Value::Array(Vec::new());
-    let expected_evidence_refs = context
-        .document
-        .get("evidence_refs")
-        .unwrap_or(&empty_refs);
+    let expected_evidence_refs = context.document.get("evidence_refs").unwrap_or(&empty_refs);
     promotion_binding(
         report["bundle_id"].as_str() == Some(baseline.bundle_id.as_str())
             && report["incident_id"].as_str() == Some(baseline.incident_id.as_str())
@@ -845,29 +891,33 @@ fn promotion_summary(output: &Value) -> Result<(u64, u64, i64), CounterfactualPr
     for result in results {
         let statistics = &result["summary_statistics"];
         total = total
-            .checked_add(statistics["total_decisions"].as_u64().ok_or(
-                CounterfactualPromotionError::ReportInvalid,
-            )?)
+            .checked_add(
+                statistics["total_decisions"]
+                    .as_u64()
+                    .ok_or(CounterfactualPromotionError::ReportInvalid)?,
+            )
             .ok_or(CounterfactualPromotionError::ReportInvalid)?;
         changed = changed
-            .checked_add(statistics["changed_decisions"].as_u64().ok_or(
-                CounterfactualPromotionError::ReportInvalid,
-            )?)
+            .checked_add(
+                statistics["changed_decisions"]
+                    .as_u64()
+                    .ok_or(CounterfactualPromotionError::ReportInvalid)?,
+            )
             .ok_or(CounterfactualPromotionError::ReportInvalid)?;
         // Match the producer's bounded sweep aggregation, without interpreting
         // a model assessment as independently measured risk reduction.
         severity_delta = severity_delta.saturating_add(
-            statistics["severity_delta"].as_i64().ok_or(
-                CounterfactualPromotionError::ReportInvalid,
-            )?,
+            statistics["severity_delta"]
+                .as_i64()
+                .ok_or(CounterfactualPromotionError::ReportInvalid)?,
         );
     }
     Ok((total, changed, severity_delta))
 }
 
 fn promotion_json_digest(value: &Value) -> Result<String, CounterfactualPromotionError> {
-    let canonical = canonical_json_bytes(value)
-        .map_err(|_| CounterfactualPromotionError::ReportInvalid)?;
+    let canonical =
+        canonical_json_bytes(value).map_err(|_| CounterfactualPromotionError::ReportInvalid)?;
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
 }
 
@@ -899,22 +949,50 @@ fn verify_promotion_contract_receipt(
     let signed = exact_counterfactual_object(
         value,
         &[
-            "receipt_id", "action_name", "actor_identity", "timestamp", "signature_version",
-            "crypto_suite", "nonce", "audience", "input_hash", "output_hash", "decision",
-            "rationale", "evidence_refs", "policy_rule_chain", "confidence",
-            "rollback_command", "previous_receipt_hash", "signer_key_id", "chain_hash", "signature",
+            "receipt_id",
+            "action_name",
+            "actor_identity",
+            "timestamp",
+            "signature_version",
+            "crypto_suite",
+            "nonce",
+            "audience",
+            "input_hash",
+            "output_hash",
+            "decision",
+            "rationale",
+            "evidence_refs",
+            "policy_rule_chain",
+            "confidence",
+            "rollback_command",
+            "previous_receipt_hash",
+            "signer_key_id",
+            "chain_hash",
+            "signature",
         ],
         &[],
     )
     .map_err(|_| CounterfactualPromotionError::ReceiptInvalid)?;
     for field in [
-        "receipt_id", "action_name", "actor_identity", "timestamp", "nonce", "audience",
-        "input_hash", "output_hash", "decision", "rationale", "rollback_command",
+        "receipt_id",
+        "action_name",
+        "actor_identity",
+        "timestamp",
+        "nonce",
+        "audience",
+        "input_hash",
+        "output_hash",
+        "decision",
+        "rationale",
+        "rollback_command",
     ] {
         promotion_text(&signed[field], false)
             .map_err(|_| CounterfactualPromotionError::ReceiptInvalid)?;
     }
-    if signed["receipt_id"].as_str().is_none_or(|id| id.len() > 128) {
+    if signed["receipt_id"]
+        .as_str()
+        .is_none_or(|id| id.len() > 128)
+    {
         return Err(CounterfactualPromotionError::ReceiptInvalid);
     }
     for field in ["evidence_refs", "policy_rule_chain"] {
@@ -923,13 +1001,18 @@ fn verify_promotion_contract_receipt(
             .filter(|refs| refs.len() <= 256)
             .ok_or(CounterfactualPromotionError::ReceiptInvalid)?;
         for value in refs {
-            let text = value.as_str().ok_or(CounterfactualPromotionError::ReceiptInvalid)?;
+            let text = value
+                .as_str()
+                .ok_or(CounterfactualPromotionError::ReceiptInvalid)?;
             if text.len() > 512 || text.chars().any(char::is_control) {
                 return Err(CounterfactualPromotionError::ReceiptInvalid);
             }
         }
     }
-    let receipt_id = format!("{action}:{}", &output_hash["sha256:".len().."sha256:".len() + 16]);
+    let receipt_id = format!(
+        "{action}:{}",
+        &output_hash["sha256:".len().."sha256:".len() + 16]
+    );
     let rationale = format!(
         "signed counterfactual promotion contract for policy {}; expected_loss_delta={}",
         context.policy, context.expected_loss_delta,
@@ -998,7 +1081,11 @@ fn promotion_receipt_chain_hash(canonical: &[u8]) -> String {
     digest.update(b"decision_receipt_chain_v1:");
     digest.update(7_u64.to_le_bytes());
     digest.update(b"GENESIS");
-    digest.update(u64::try_from(canonical.len()).unwrap_or(u64::MAX).to_le_bytes());
+    digest.update(
+        u64::try_from(canonical.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
     digest.update(canonical);
     hex::encode(digest.finalize())
 }
@@ -1577,9 +1664,15 @@ mod tests {
         key: &SigningKey,
         rollback_command: &str,
     ) -> Value {
-        let operator = report["promotion_contract"]["rollout"]["operator_id"].as_str().unwrap();
+        let operator = report["promotion_contract"]["rollout"]["operator_id"]
+            .as_str()
+            .unwrap();
         let policy = report["policy"].as_str().unwrap();
-        let delta = report["severity_delta"].as_i64().unwrap().checked_neg().unwrap();
+        let delta = report["severity_delta"]
+            .as_i64()
+            .unwrap()
+            .checked_neg()
+            .unwrap();
         let payload = json!({
             "receipt_id": format!("{action}:{}", &output_hash[7..23]),
             "action_name": action,
@@ -1627,20 +1720,31 @@ mod tests {
             report["executor"].as_str().unwrap(),
             std::str::from_utf8(&output).unwrap(),
         );
-        report["counterfactual_digest"] =
-            json!(format!("sha256:{}", hex::encode(Sha256::digest(preimage.as_bytes()))));
+        report["counterfactual_digest"] = json!(format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(preimage.as_bytes()))
+        ));
         let rollout_unsigned = {
-            let mut value = report["promotion_contract"]["rollout"].as_object().unwrap().clone();
+            let mut value = report["promotion_contract"]["rollout"]
+                .as_object()
+                .unwrap()
+                .clone();
             value.remove("signature");
             Value::Object(value)
         };
         let rollback_unsigned = {
-            let mut value = report["promotion_contract"]["rollback"].as_object().unwrap().clone();
+            let mut value = report["promotion_contract"]["rollback"]
+                .as_object()
+                .unwrap()
+                .clone();
             value.remove("signature");
             Value::Object(value)
         };
         let hash = |value: &Value| {
-            format!("sha256:{}", hex::encode(Sha256::digest(canonical_json_bytes(value).unwrap())))
+            format!(
+                "sha256:{}",
+                hex::encode(Sha256::digest(canonical_json_bytes(value).unwrap()))
+            )
         };
         let rollout = promotion_test_receipt(
             "incident.counterfactual.rollout",
@@ -1650,7 +1754,10 @@ mod tests {
             "operator_abort_or_expected_loss_delta_non_positive",
         );
         report["promotion_contract"]["rollout"]["signature"] = rollout;
-        let rollback_command = format!("restore_policy_version:{}", report["original_policy"].as_str().unwrap());
+        let rollback_command = format!(
+            "restore_policy_version:{}",
+            report["original_policy"].as_str().unwrap()
+        );
         let rollback = promotion_test_receipt(
             "incident.counterfactual.rollback",
             &hash(&rollback_unsigned),
@@ -1688,9 +1795,20 @@ mod tests {
             "incident-counterfactual-report/v2\nexecutor=synthetic\n{}",
             std::str::from_utf8(&output_canonical).unwrap(),
         );
-        let digest = format!("sha256:{}", hex::encode(Sha256::digest(digest_preimage.as_bytes())));
-        let policy = if sweep { "sweep:observe_threshold=10,20" } else { baseline["policy_version"].as_str().unwrap() };
-        let mitigation = format!("{}:{policy}:{}", baseline["incident_id"].as_str().unwrap(), &digest[7..23]);
+        let digest = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(digest_preimage.as_bytes()))
+        );
+        let policy = if sweep {
+            "sweep:observe_threshold=10,20"
+        } else {
+            baseline["policy_version"].as_str().unwrap()
+        };
+        let mitigation = format!(
+            "{}:{policy}:{}",
+            baseline["incident_id"].as_str().unwrap(),
+            &digest[7..23]
+        );
         let (total, changed, severity) = promotion_summary(&output).unwrap();
         let policy_diff = if sweep {
             json!([{"field":"policy", "original":baseline["policy_version"], "counterfactual":policy}])
@@ -1698,7 +1816,9 @@ mod tests {
             output["metadata"]["policy_override_diff"].clone()
         };
         let timestamp = baseline["created_at"].clone();
-        let start = chrono::DateTime::parse_from_rfc3339(timestamp.as_str().unwrap()).unwrap().timestamp_millis();
+        let start = chrono::DateTime::parse_from_rfc3339(timestamp.as_str().unwrap())
+            .unwrap()
+            .timestamp_millis();
         let mut report = json!({
             "schema_version": "franken-node/incident-counterfactual-report/v2",
             "timestamp": timestamp,
@@ -1756,8 +1876,11 @@ mod tests {
             let bytes = serde_json::to_vec(&report).unwrap();
             let pin = report["bundle_integrity_hash"].as_str().unwrap();
             let verified = verify_counterfactual_promotion(
-                INCIDENT_FIXTURE, &bytes, &incident_trust(pin, &operator_key, &exporter),
-            ).unwrap();
+                INCIDENT_FIXTURE,
+                &bytes,
+                &incident_trust(pin, &operator_key, &exporter),
+            )
+            .unwrap();
             assert_eq!(verified.baseline.incident_id, "INC-SDK-FIXTURE-1");
             assert_eq!(verified.executor, "synthetic");
             assert_eq!(verified.mode, if sweep { "sweep" } else { "single" });
@@ -1765,8 +1888,14 @@ mod tests {
             assert_eq!(verified.expected_loss_delta, if sweep { 14 } else { 7 });
             assert_eq!(verified.operator_id, "operator://independent-test");
             assert_eq!(verified.report_sha256, hex::encode(Sha256::digest(&bytes)));
-            assert_eq!(verified.operator_public_key_hex, hex::encode(operator_key.as_bytes()));
-            assert_eq!(verified.valid_until_epoch_ms - verified.valid_from_epoch_ms, 86_400_000);
+            assert_eq!(
+                verified.operator_public_key_hex,
+                hex::encode(operator_key.as_bytes())
+            );
+            assert_eq!(
+                verified.valid_until_epoch_ms - verified.valid_from_epoch_ms,
+                86_400_000
+            );
             assert!(!verified.guest_execution_verified && !verified.rollout_authorized);
         }
     }
@@ -1781,12 +1910,22 @@ mod tests {
         let pin = report["bundle_integrity_hash"].as_str().unwrap();
         let bytes = serde_json::to_vec(&report).unwrap();
         assert_eq!(
-            verify_counterfactual_promotion(INCIDENT_FIXTURE, &bytes, &incident_trust(pin, &foreign, &exporter)),
+            verify_counterfactual_promotion(
+                INCIDENT_FIXTURE,
+                &bytes,
+                &incident_trust(pin, &foreign, &exporter)
+            ),
             Err(CounterfactualPromotionError::SignatureInvalid),
         );
         assert!(matches!(
-            verify_counterfactual_promotion(INCIDENT_FIXTURE, &bytes, &incident_trust(pin, &operator_key, &foreign)),
-            Err(CounterfactualPromotionError::Incident(CounterfactualIncidentError::Baseline(_))),
+            verify_counterfactual_promotion(
+                INCIDENT_FIXTURE,
+                &bytes,
+                &incident_trust(pin, &operator_key, &foreign)
+            ),
+            Err(CounterfactualPromotionError::Incident(
+                CounterfactualIncidentError::Baseline(_)
+            )),
         ));
         let mut replacement: Value = serde_json::from_slice(INCIDENT_FIXTURE).unwrap();
         replacement["evidence_refs"] = json!(["another-signed-incident"]);
@@ -1794,23 +1933,39 @@ mod tests {
         let replacement_report = promotion_test_report(&replacement_bytes, &operator, false);
         assert_eq!(
             verify_counterfactual_promotion(
-                &replacement_bytes, &serde_json::to_vec(&replacement_report).unwrap(),
+                &replacement_bytes,
+                &serde_json::to_vec(&replacement_report).unwrap(),
                 &incident_trust(pin, &operator_key, &exporter),
             ),
-            Err(CounterfactualPromotionError::Incident(CounterfactualIncidentError::ExpectedBaselineMismatch)),
+            Err(CounterfactualPromotionError::Incident(
+                CounterfactualIncidentError::ExpectedBaselineMismatch
+            )),
         );
         let run_report = promotion_test_report(RUN_INCIDENT_FIXTURE, &operator, false);
         let run_key = SigningKey::from_bytes(&[0x41; 32]).verifying_key();
-        let mut trust = incident_trust(run_report["bundle_integrity_hash"].as_str().unwrap(), &operator_key, &exporter);
+        let mut trust = incident_trust(
+            run_report["bundle_integrity_hash"].as_str().unwrap(),
+            &operator_key,
+            &exporter,
+        );
         trust.trusted_run_signer = Some(&run_key);
         let verified = verify_counterfactual_promotion(
-            RUN_INCIDENT_FIXTURE, &serde_json::to_vec(&run_report).unwrap(), &trust,
-        ).unwrap();
+            RUN_INCIDENT_FIXTURE,
+            &serde_json::to_vec(&run_report).unwrap(),
+            &trust,
+        )
+        .unwrap();
         assert!(verified.run_origin.is_some());
         trust.trusted_product_root = Some(&foreign);
         assert!(matches!(
-            verify_counterfactual_promotion(RUN_INCIDENT_FIXTURE, &serde_json::to_vec(&run_report).unwrap(), &trust),
-            Err(CounterfactualPromotionError::Incident(CounterfactualIncidentError::Baseline(_))),
+            verify_counterfactual_promotion(
+                RUN_INCIDENT_FIXTURE,
+                &serde_json::to_vec(&run_report).unwrap(),
+                &trust
+            ),
+            Err(CounterfactualPromotionError::Incident(
+                CounterfactualIncidentError::Baseline(_)
+            )),
         ));
     }
 
@@ -1833,7 +1988,10 @@ mod tests {
             if pointer != "/promotion_signature" {
                 let contract_hash = promotion_json_digest(&changed["promotion_contract"]).unwrap();
                 changed["promotion_contract_digest"] = json!(contract_hash);
-                let rollback_command = format!("restore_policy_version:{}", changed["original_policy"].as_str().unwrap());
+                let rollback_command = format!(
+                    "restore_policy_version:{}",
+                    changed["original_policy"].as_str().unwrap()
+                );
                 changed["promotion_signature"] = promotion_test_receipt(
                     "incident.counterfactual.promote",
                     changed["promotion_contract_digest"].as_str().unwrap(),
@@ -1843,7 +2001,11 @@ mod tests {
                 );
             }
             assert_eq!(
-                verify_counterfactual_promotion(INCIDENT_FIXTURE, &serde_json::to_vec(&changed).unwrap(), &incident_trust(pin, &operator_key, &exporter)),
+                verify_counterfactual_promotion(
+                    INCIDENT_FIXTURE,
+                    &serde_json::to_vec(&changed).unwrap(),
+                    &incident_trust(pin, &operator_key, &exporter)
+                ),
                 Err(CounterfactualPromotionError::SignatureInvalid),
                 "{pointer}",
             );
@@ -1851,7 +2013,11 @@ mod tests {
         let mut changed = report.clone();
         changed["promotion_signature"]["chain_hash"] = json!("00".repeat(32));
         assert_eq!(
-            verify_counterfactual_promotion(INCIDENT_FIXTURE, &serde_json::to_vec(&changed).unwrap(), &incident_trust(pin, &operator_key, &exporter)),
+            verify_counterfactual_promotion(
+                INCIDENT_FIXTURE,
+                &serde_json::to_vec(&changed).unwrap(),
+                &incident_trust(pin, &operator_key, &exporter)
+            ),
             Err(CounterfactualPromotionError::ReceiptInvalid),
         );
     }
@@ -1864,30 +2030,60 @@ mod tests {
         let original = promotion_test_report(INCIDENT_FIXTURE, &operator, false);
         let pin = original["bundle_integrity_hash"].as_str().unwrap();
         for mutation in [
-            "event-order", "capture-time", "policy", "summary", "rollout-delta",
-            "rollback-policy", "policy-diff", "operator", "validity",
+            "event-order",
+            "capture-time",
+            "policy",
+            "summary",
+            "rollout-delta",
+            "rollback-policy",
+            "policy-diff",
+            "operator",
+            "validity",
         ] {
             let mut changed = original.clone();
             match mutation {
-                "event-order" => changed["counterfactual"]["original_outcomes"].as_array_mut().unwrap().reverse(),
-                "capture-time" => changed["counterfactual"]["metadata"]["replay_timestamp"] = json!("2000-01-01T00:00:00Z"),
+                "event-order" => changed["counterfactual"]["original_outcomes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .reverse(),
+                "capture-time" => {
+                    changed["counterfactual"]["metadata"]["replay_timestamp"] =
+                        json!("2000-01-01T00:00:00Z")
+                }
                 "policy" => changed["counterfactual_policy"] = json!("PRIVATE-other-policy"),
                 "summary" => changed["changed_decisions"] = json!(1),
-                "rollout-delta" => changed["promotion_contract"]["rollout"]["expected_loss_delta"] = json!(999),
-                "rollback-policy" => changed["promotion_contract"]["rollback"]["rollback_policy"] = json!("PRIVATE-other-policy"),
-                "policy-diff" => changed["promotion_contract"]["rollout"]["policy_diff"] = json!([{"field":"policy","original":"different","counterfactual":"different"}]),
-                "operator" => changed["promotion_contract"]["rollback"]["operator_id"] = json!("different-operator"),
+                "rollout-delta" => {
+                    changed["promotion_contract"]["rollout"]["expected_loss_delta"] = json!(999)
+                }
+                "rollback-policy" => {
+                    changed["promotion_contract"]["rollback"]["rollback_policy"] =
+                        json!("PRIVATE-other-policy")
+                }
+                "policy-diff" => {
+                    changed["promotion_contract"]["rollout"]["policy_diff"] = json!([{"field":"policy","original":"different","counterfactual":"different"}])
+                }
+                "operator" => {
+                    changed["promotion_contract"]["rollback"]["operator_id"] =
+                        json!("different-operator")
+                }
                 "validity" => {
-                    let start = changed["promotion_contract"]["rollout"]["valid_from_epoch_ms"].clone();
+                    let start =
+                        changed["promotion_contract"]["rollout"]["valid_from_epoch_ms"].clone();
                     changed["promotion_contract"]["rollout"]["valid_until_epoch_ms"] = start;
                 }
                 _ => unreachable!(),
             }
             sign_promotion_test_report(&mut changed, &operator);
             let error = verify_counterfactual_promotion(
-                INCIDENT_FIXTURE, &serde_json::to_vec(&changed).unwrap(), &incident_trust(pin, &operator_key, &exporter),
-            ).unwrap_err();
-            assert!(!format!("{error:?} {error}").contains("PRIVATE-"), "{mutation}");
+                INCIDENT_FIXTURE,
+                &serde_json::to_vec(&changed).unwrap(),
+                &incident_trust(pin, &operator_key, &exporter),
+            )
+            .unwrap_err();
+            assert!(
+                !format!("{error:?} {error}").contains("PRIVATE-"),
+                "{mutation}"
+            );
         }
     }
 
@@ -1903,26 +2099,46 @@ mod tests {
             ("executor", json!("native")),
             ("promotion_signature", Value::Null),
             ("promotion_contract", Value::Null),
-            ("schema_version", json!("franken-node/incident-native-counterfactual/v1")),
-            ("schema_version", json!("franken-node/incident-native-counterfactual/v2")),
+            (
+                "schema_version",
+                json!("franken-node/incident-native-counterfactual/v1"),
+            ),
+            (
+                "schema_version",
+                json!("franken-node/incident-native-counterfactual/v2"),
+            ),
         ] {
             let mut changed = original.clone();
             changed[field] = replacement;
-            assert!(verify_counterfactual_promotion(
-                INCIDENT_FIXTURE, &serde_json::to_vec(&changed).unwrap(), &incident_trust(pin, &operator_key, &exporter),
-            ).is_err(), "{field}");
+            assert!(
+                verify_counterfactual_promotion(
+                    INCIDENT_FIXTURE,
+                    &serde_json::to_vec(&changed).unwrap(),
+                    &incident_trust(pin, &operator_key, &exporter),
+                )
+                .is_err(),
+                "{field}"
+            );
         }
         let mut duplicate = serde_json::to_string(&original).unwrap();
         duplicate.pop();
         duplicate.push_str(",\"executor\":\"synthetic\"}");
         assert_eq!(
-            verify_counterfactual_promotion(INCIDENT_FIXTURE, duplicate.as_bytes(), &incident_trust(pin, &operator_key, &exporter)),
+            verify_counterfactual_promotion(
+                INCIDENT_FIXTURE,
+                duplicate.as_bytes(),
+                &incident_trust(pin, &operator_key, &exporter)
+            ),
             Err(CounterfactualPromotionError::ReportInvalid),
         );
         let mut changed = original.clone();
         changed["promotion_signature"]["signature"] = json!("not-base64");
         assert_eq!(
-            verify_counterfactual_promotion(INCIDENT_FIXTURE, &serde_json::to_vec(&changed).unwrap(), &incident_trust(pin, &operator_key, &exporter)),
+            verify_counterfactual_promotion(
+                INCIDENT_FIXTURE,
+                &serde_json::to_vec(&changed).unwrap(),
+                &incident_trust(pin, &operator_key, &exporter)
+            ),
             Err(CounterfactualPromotionError::ReceiptInvalid),
         );
     }

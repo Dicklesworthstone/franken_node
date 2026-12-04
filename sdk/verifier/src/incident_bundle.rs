@@ -223,7 +223,9 @@ pub enum IncidentBundleError {
 impl std::fmt::Display for IncidentBundleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TimelineSequenceOutOfRange => write!(f, "timeline sequence is outside this incident"),
+            Self::TimelineSequenceOutOfRange => {
+                write!(f, "timeline sequence is outside this incident")
+            }
             Self::TooLarge { bytes } => {
                 write!(f, "incident bundle exceeds size limit ({bytes} bytes)")
             }
@@ -608,7 +610,9 @@ pub fn verify_incident_bundle_with_graph_report(
         bundle: verified.bundle,
         run_origin: verified.run_origin,
         runtime_origin: verified.runtime_origin,
-        graph_report: verified.graph_report.ok_or(IncidentBundleError::SourceGraphMissing)?,
+        graph_report: verified
+            .graph_report
+            .ok_or(IncidentBundleError::SourceGraphMissing)?,
     })
 }
 
@@ -633,7 +637,9 @@ pub fn inspect_incident_bundle(
     graph_report_bytes: Option<&[u8]>,
     timeline_from: Option<std::num::NonZeroUsize>,
 ) -> Result<VerifiedIncidentInspection, IncidentBundleError> {
-    if graph_report_bytes.is_some_and(|report| report.is_empty() || report.len() > MAX_SOURCE_GRAPH_REPORT_BYTES) {
+    if graph_report_bytes
+        .is_some_and(|report| report.is_empty() || report.len() > MAX_SOURCE_GRAPH_REPORT_BYTES)
+    {
         return Err(IncidentBundleError::SourceGraphInvalid);
     }
     if trusted_product_root.is_some() && trusted_run_signer.is_none() {
@@ -655,13 +661,24 @@ pub fn inspect_incident_bundle(
     let timeline_page = timeline_from
         .map(|first| timeline_page(&value["timeline"], first.get()))
         .transpose()?;
-    Ok(VerifiedIncidentInspection { bundle, run_origin, runtime_origin, graph_report, timeline_page })
+    Ok(VerifiedIncidentInspection {
+        bundle,
+        run_origin,
+        runtime_origin,
+        graph_report,
+        timeline_page,
+    })
 }
 
-fn timeline_page(value: &Value, first_sequence: usize) -> Result<IncidentTimelinePage, IncidentBundleError> {
+fn timeline_page(
+    value: &Value,
+    first_sequence: usize,
+) -> Result<IncidentTimelinePage, IncidentBundleError> {
     use crate::bundle::{EffectPolicyOutcome, EffectReceiptChainEntry};
 
-    let timeline = value.as_array().ok_or(IncidentBundleError::WrongType { field: "timeline" })?;
+    let timeline = value
+        .as_array()
+        .ok_or(IncidentBundleError::WrongType { field: "timeline" })?;
     let offset = first_sequence - 1;
     if first_sequence > timeline.len().max(1) {
         return Err(IncidentBundleError::TimelineSequenceOutOfRange);
@@ -672,8 +689,11 @@ fn timeline_page(value: &Value, first_sequence: usize) -> Result<IncidentTimelin
         let mut row = IncidentTimelineEvent::deserialize(event)
             .map_err(|_| IncidentBundleError::WrongType { field: "timeline" })?;
         if let Some(entry) = event["payload"].get("effect_receipt_chain_entry") {
-            let entry = EffectReceiptChainEntry::deserialize(entry)
-                .map_err(|_| IncidentBundleError::WrongType { field: "effect_receipt_chain_entry" })?;
+            let entry = EffectReceiptChainEntry::deserialize(entry).map_err(|_| {
+                IncidentBundleError::WrongType {
+                    field: "effect_receipt_chain_entry",
+                }
+            })?;
             let outcome = match entry.receipt.policy_outcome {
                 EffectPolicyOutcome::Allowed { .. } => "allowed",
                 EffectPolicyOutcome::Denied { .. } => "denied",

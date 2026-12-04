@@ -421,7 +421,10 @@ fn project_digest_binds_declared_bytes_and_keeps_the_captured_snapshot_immutable
     )
     .unwrap();
     assert_ne!(corpus_version(root.path()), original);
-    assert_eq!(content_addressed_corpus_version(&snapshot).unwrap(), original);
+    assert_eq!(
+        content_addressed_corpus_version(&snapshot).unwrap(),
+        original
+    );
 }
 
 #[cfg(unix)]
@@ -439,7 +442,10 @@ fn project_inputs_require_versioned_canonical_paths_within_their_own_case() {
     capture(&pristine).unwrap();
     let mut legacy = pristine.clone();
     legacy["schema_version"] = json!("compat-corpus-fixture-v1");
-    assert!(capture(&legacy).is_err(), "v1 cannot silently ignore project_files");
+    assert!(
+        capture(&legacy).is_err(),
+        "v1 cannot silently ignore project_files"
+    );
 
     let helper = "one/lib/message.mjs";
     for paths in [
@@ -454,7 +460,10 @@ fn project_inputs_require_versioned_canonical_paths_within_their_own_case() {
     ] {
         let mut invalid = pristine.clone();
         invalid["cases"][0]["project_files"] = paths.clone();
-        assert!(capture(&invalid).is_err(), "unexpected admission of {paths}");
+        assert!(
+            capture(&invalid).is_err(),
+            "unexpected admission of {paths}"
+        );
     }
 
     // A second case's entry inside this case's root makes the sandbox
@@ -464,17 +473,27 @@ fn project_inputs_require_versioned_canonical_paths_within_their_own_case() {
     nested["cases"][1]["file"] = json!("one/lib/other.mjs");
     nested["cases"][1]["project_files"] = json!(["one/lib/nested-only.mjs"]);
     std::fs::write(root.path().join("path/one/lib/nested-only.mjs"), "").unwrap();
-    assert!(capture(&nested).is_err(), "overlapping project roots must refuse");
+    assert!(
+        capture(&nested).is_err(),
+        "overlapping project roots must refuse"
+    );
 
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("target.js"), "outside").unwrap();
     let project_dir = root.path().join("path/one");
-    symlink(outside.path().join("target.js"), project_dir.join("leaf.js")).unwrap();
+    symlink(
+        outside.path().join("target.js"),
+        project_dir.join("leaf.js"),
+    )
+    .unwrap();
     symlink(outside.path(), project_dir.join("linked")).unwrap();
     for path in ["one/leaf.js", "one/linked/target.js"] {
         let mut linked = pristine.clone();
         linked["cases"][0]["project_files"] = json!([path]);
-        assert!(capture(&linked).is_err(), "unexpected admission through {path}");
+        assert!(
+            capture(&linked).is_err(),
+            "unexpected admission through {path}"
+        );
     }
 }
 
@@ -516,8 +535,14 @@ printf '%s\n' "$own"
     write_executable(&bin.join("bun"), probe);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_franken-node"))
         .args([
-            "ops", "compat-corpus-run", "--corpus-root", "corpus", "--out",
-            "results.json", "--require-node-reference", "--json",
+            "ops",
+            "compat-corpus-run",
+            "--corpus-root",
+            "corpus",
+            "--out",
+            "results.json",
+            "--require-node-reference",
+            "--json",
         ])
         .current_dir(work.path())
         .env("PATH", &bin)
@@ -529,15 +554,16 @@ printf '%s\n' "$own"
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    let document: Value = serde_json::from_slice(
-        &std::fs::read(work.path().join("results.json")).unwrap(),
-    )
-    .unwrap();
+    let document: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("results.json")).unwrap()).unwrap();
     let rows = document["per_test_results"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for name in ["one", "two"] {
         let id = format!("tc::path::{name}");
-        let row = rows.iter().find(|row| row["test_id"] == id.as_str()).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["test_id"] == id.as_str())
+            .unwrap();
         let expected = sha256_prefixed(format!("{name}\n").as_bytes());
         for runtime in ["bun", "node", "franken-engine-native"] {
             let observation = &row["runtime_observations"][runtime];

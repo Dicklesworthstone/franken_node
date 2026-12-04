@@ -138,12 +138,16 @@ impl Planner<'_> {
                 continue;
             }
             let mut arguments = words.into_iter().skip(1);
-            let action = arguments.next().ok_or("npm delegation requires a command")?;
+            let action = arguments
+                .next()
+                .ok_or("npm delegation requires a command")?;
             let target = match action.unquoted.as_str() {
-                "run" | "run-script" => arguments
-                    .next()
-                    .ok_or("npm run requires a declared script name")?
-                    .unquoted,
+                "run" | "run-script" => {
+                    arguments
+                        .next()
+                        .ok_or("npm run requires a declared script name")?
+                        .unquoted
+                }
                 "test" | "start" => action.unquoted,
                 _ => return Err("expected npm run <declared script>, npm test or npm start".into()),
             };

@@ -178,14 +178,20 @@ fn typeless_source_requires_esm(
             "class_declaration" | "variable_declarator" => {
                 let at_top = parent_kind == Some("program")
                     || (parent_kind == Some("lexical_declaration")
-                        && node.parent().and_then(|p| p.parent()).is_some_and(|p| p.kind() == "program"));
+                        && node
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .is_some_and(|p| p.kind() == "program"));
                 if at_top && let Some(name) = node.child_by_field_name("name") {
                     lexical_name = name.byte_range();
                 }
             }
             "identifier" | "shorthand_property_identifier_pattern"
                 if lexical_name.contains(&node.start_byte())
-                    && matches!(text(source, node), "require" | "module" | "exports" | "__dirname" | "__filename") =>
+                    && matches!(
+                        text(source, node),
+                        "require" | "module" | "exports" | "__dirname" | "__filename"
+                    ) =>
             {
                 ambiguous = true;
             }
@@ -222,7 +228,9 @@ fn function_body(node: Node<'_>) -> bool {
                 | "generator_function"
                 | "arrow_function"
                 | "method_definition"
-        ) && parent.child_by_field_name("body").is_some_and(|body| body.id() == node.id())
+        ) && parent
+            .child_by_field_name("body")
+            .is_some_and(|body| body.id() == node.id())
     })
 }
 
@@ -791,9 +799,9 @@ fn visit_module_requests(
         };
         if let Some(literal) = literal {
             let require = node.kind() == "import_require_clause"
-                || node.child_by_field_name("function").is_some_and(|f| {
-                    f.kind() == "identifier" && text(source, f) == "require"
-                });
+                || node
+                    .child_by_field_name("function")
+                    .is_some_and(|f| f.kind() == "identifier" && text(source, f) == "require");
             visit(static_literal(source, literal), require)?;
         }
         if !skip_children && cursor.goto_first_child() {
@@ -1103,13 +1111,20 @@ mod tests {
         let source = "/* import 'fs' */ const s = \"export {}\"; module.exports = import('path');";
         let (esm, result) = rewrite(source).unwrap();
         assert!(!esm);
-        assert_eq!(result.rewritten_content, source.replace("'path'", "'node:path'"));
+        assert_eq!(
+            result.rewritten_content,
+            source.replace("'path'", "'node:path'")
+        );
         let (esm, result) = rewrite("export { sep } from 'path';").unwrap();
         assert!(esm);
         assert_eq!(result.rewritten_content, "export { sep } from 'node:path';");
         assert!(rewrite("import 'path'; module.exports = 1;").is_err());
         assert!(rewrite("import 'path'; import(target);").is_err());
-        assert!(rewrite("function url() { return import.meta.url } import('fs');").unwrap().0);
+        assert!(
+            rewrite("function url() { return import.meta.url } import('fs');")
+                .unwrap()
+                .0
+        );
         assert!(rewrite("{ await job(); } import('path');").is_err());
         assert!(rewrite("for await (const item of items) {} import('path');").is_err());
         assert!(rewrite("const { __dirname } = paths; import('path');").is_err());
@@ -1727,8 +1742,7 @@ mod tests {
     fn escaped_literals_add_only_builtin_prefixes_without_reserializing_source() {
         let source = r#"const path=require('p\x61th');const fs=require(`\u0066s`);const later=import('o\u{73}');const found=require['res\u006flve']('p\x61th');module.exports={path,fs,later,found};"#;
         let expected = r#"const path=require('node:p\x61th');const fs=require(`node:\u0066s`);const later=import('node:o\u{73}');const found=require['res\u006flve']('p\x61th');module.exports={path,fs,later,found};"#;
-        let (actual, count) =
-            rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
+        let (actual, count) = rewrite_commonjs(source, Instant::now() + REWRITE_TIMEOUT).unwrap();
         assert_eq!((actual.as_str(), count), (expected, 3));
         assert_eq!(
             rewrite_commonjs(&actual, Instant::now() + REWRITE_TIMEOUT).unwrap(),

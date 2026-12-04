@@ -1407,7 +1407,11 @@ mod tests {
 
         fn with_modules(entrypoint: &str, source: &str, modules: &[(&str, &str)]) -> Self {
             let directory = tempfile::tempdir().unwrap();
-            let source_file = if entrypoint == "." { "index.js" } else { entrypoint };
+            let source_file = if entrypoint == "." {
+                "index.js"
+            } else {
+                entrypoint
+            };
             std::fs::write(directory.path().join(source_file), source).unwrap();
             std::fs::write(directory.path().join("side.cjs"), "module.exports = 42;\n").unwrap();
             for (path, contents) in modules {
@@ -2464,14 +2468,31 @@ mod tests {
         let fixture = Fixture::with_entrypoint(".", "module.exports = 42;\n");
         let approval = fixture.approval();
         assert_eq!(approval.entrypoint(), "index.js");
-        approval.validate_run("index.js", true, false, &[], Some(&fixture.graph_hash)).unwrap();
-        assert!(approval.validate_run("other.js", true, false, &[], Some(&fixture.graph_hash)).is_err());
-        std::fs::write(fixture.directory.path().join("package.json"), r#"{"main":"other.js"}"#).unwrap();
-        std::fs::write(fixture.directory.path().join("other.js"), "module.exports = 99;").unwrap();
+        approval
+            .validate_run("index.js", true, false, &[], Some(&fixture.graph_hash))
+            .unwrap();
+        assert!(
+            approval
+                .validate_run("other.js", true, false, &[], Some(&fixture.graph_hash))
+                .is_err()
+        );
+        std::fs::write(
+            fixture.directory.path().join("package.json"),
+            r#"{"main":"other.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.directory.path().join("other.js"),
+            "module.exports = 99;",
+        )
+        .unwrap();
         let graph = approval.revalidate_source_graph().unwrap();
         assert_eq!(graph.report().entrypoint, ".");
         assert_eq!(graph.admitted_entrypoint(), "index.js");
-        assert_eq!(graph.source_bytes(&graph.report().resolved_entrypoint), Some(&b"module.exports = 42;\n"[..]));
+        assert_eq!(
+            graph.source_bytes(&graph.report().resolved_entrypoint),
+            Some(&b"module.exports = 42;\n"[..])
+        );
     }
 
     #[test]

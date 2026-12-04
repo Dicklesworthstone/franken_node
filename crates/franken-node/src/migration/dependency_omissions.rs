@@ -7,8 +7,8 @@
 //! No package manager or lifecycle code runs, and no present package is exempt.
 
 use super::{
-    Capture, DependencyAdmission, DependencyFinding, LockedPackage,
-    OmittedOptionalDependency, flag, graph, identity, relative, time_remaining,
+    Capture, DependencyAdmission, DependencyFinding, LockedPackage, OmittedOptionalDependency,
+    flag, graph, identity, relative, time_remaining,
 };
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
@@ -95,7 +95,10 @@ impl Pending {
             return Ok(None);
         }
         let Some(lock) = lock.filter(|lock| {
-            matches!(lock.get("lockfileVersion").and_then(Value::as_u64), Some(2 | 3))
+            matches!(
+                lock.get("lockfileVersion").and_then(Value::as_u64),
+                Some(2 | 3)
+            )
         }) else {
             return Ok(None);
         };
@@ -121,11 +124,8 @@ impl Pending {
             if package.linked
                 || package.unresolved
                 || !flag(record, "optional")?
-                || graph::version_review(
-                    package.version.as_deref(),
-                    package.version.as_deref(),
-                )
-                .is_some()
+                || graph::version_review(package.version.as_deref(), package.version.as_deref())
+                    .is_some()
             {
                 return Ok(None);
             }
@@ -194,7 +194,6 @@ impl Pending {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::super::{inspect, inspect_for_execution};
@@ -217,7 +216,10 @@ mod tests {
 
     fn fixture(manifest: Value, mut records: Value) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
-        records.as_object_mut().unwrap().insert(String::new(), manifest.clone());
+        records
+            .as_object_mut()
+            .unwrap()
+            .insert(String::new(), manifest.clone());
         put(root.path(), "package.json", &manifest);
         put(
             root.path(),
@@ -258,10 +260,9 @@ mod tests {
                     "name":"sharp","version":"1.0.0","optional":true,"hasInstallScript":true
                 }}),
             );
-            let mut lock: Value = serde_json::from_slice(
-                &fs::read(root.path().join("package-lock.json")).unwrap(),
-            )
-            .unwrap();
+            let mut lock: Value =
+                serde_json::from_slice(&fs::read(root.path().join("package-lock.json")).unwrap())
+                    .unwrap();
             lock["lockfileVersion"] = json!(version);
             put(root.path(), source, &lock);
 
@@ -270,7 +271,10 @@ mod tests {
             assert!(!metadata.installation_checked);
             assert!(metadata.omitted_optional_dependencies.is_empty());
             let report = inspect_for_execution(root.path(), deadline()).unwrap();
-            assert!(report.installation_checked && !report.requires_review(), "{report:#?}");
+            assert!(
+                report.installation_checked && !report.requires_review(),
+                "{report:#?}"
+            );
             assert_eq!(report.packages_scanned, 1);
             assert_eq!(report.installed_packages_scanned, 0);
             assert_eq!(report.inputs, metadata.inputs);
@@ -292,7 +296,10 @@ mod tests {
             let decoded: DependencyAdmission = serde_json::from_value(encoded.clone()).unwrap();
             assert_eq!(decoded, report);
             let mut old_wire = encoded;
-            old_wire.as_object_mut().unwrap().remove("omitted_optional_dependencies");
+            old_wire
+                .as_object_mut()
+                .unwrap()
+                .remove("omitted_optional_dependencies");
             let old_report: DependencyAdmission = serde_json::from_value(old_wire).unwrap();
             assert!(old_report.omitted_optional_dependencies.is_empty());
         }
@@ -300,7 +307,13 @@ mod tests {
 
     #[test]
     fn any_present_installation_or_symlinked_parent_keeps_original_review_barriers() {
-        for kind in ["directory", "file", "dangling-link", "clean-manifest", "parent-link"] {
+        for kind in [
+            "directory",
+            "file",
+            "dangling-link",
+            "clean-manifest",
+            "parent-link",
+        ] {
             let root = optional_native();
             if kind == "parent-link" {
                 symlink("missing-store", root.path().join("node_modules")).unwrap();
@@ -343,7 +356,10 @@ mod tests {
                 }}),
             );
             let report = inspect_for_execution(root.path(), deadline()).unwrap();
-            assert!(report.installation_checked && report.requires_review(), "{section}: {report:#?}");
+            assert!(
+                report.installation_checked && report.requires_review(),
+                "{section}: {report:#?}"
+            );
             assert!(report.findings.iter().any(|finding| {
                 finding.code == "missing_installed_dependency"
                     && finding.source.ends_with(&format!("#{section}"))
@@ -371,13 +387,21 @@ mod tests {
             &json!({"name":"consumer","version":"1.0.0","dependencies":{"bcrypt":"1"}}),
         );
         let report = inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(report.installation_checked && report.requires_review(), "{report:#?}");
+        assert!(
+            report.installation_checked && report.requires_review(),
+            "{report:#?}"
+        );
         assert_eq!(report.installed_packages_scanned, 1);
         assert!(report.findings.iter().any(|finding| {
             finding.code == "missing_installed_dependency"
                 && finding.source == "node_modules/consumer/package.json#dependencies"
         }));
-        assert!(report.findings.iter().any(|finding| finding.code == "native_addon"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "native_addon")
+        );
         assert_eq!(report.omitted_optional_dependencies.len(), 1);
     }
 
@@ -398,12 +422,21 @@ mod tests {
             );
             let report = inspect_for_execution(root.path(), deadline()).unwrap();
             if child_optional {
-                assert!(report.installation_checked && !report.requires_review(), "{report:#?}");
-                let paths: Vec<_> = report.omitted_optional_dependencies
-                    .iter().map(|item| item.package_path.as_str()).collect();
+                assert!(
+                    report.installation_checked && !report.requires_review(),
+                    "{report:#?}"
+                );
+                let paths: Vec<_> = report
+                    .omitted_optional_dependencies
+                    .iter()
+                    .map(|item| item.package_path.as_str())
+                    .collect();
                 assert_eq!(paths, ["node_modules/node-addon-api", "node_modules/sharp"]);
             } else {
-                assert!(report.requires_review() && !report.installation_checked, "{report:#?}");
+                assert!(
+                    report.requires_review() && !report.installation_checked,
+                    "{report:#?}"
+                );
                 assert!(report.omitted_optional_dependencies.is_empty());
             }
         }
@@ -430,10 +463,17 @@ mod tests {
             }
             put(root.path(), "node_modules/ordinary/package.json", &manifest);
             if issue == "native-payload" {
-                fs::write(root.path().join("node_modules/ordinary/native.node"), b"native").unwrap();
+                fs::write(
+                    root.path().join("node_modules/ordinary/native.node"),
+                    b"native",
+                )
+                .unwrap();
             }
             let report = inspect_for_execution(root.path(), deadline()).unwrap();
-            assert!(report.installation_checked && report.requires_review(), "{issue}: {report:#?}");
+            assert!(
+                report.installation_checked && report.requires_review(),
+                "{issue}: {report:#?}"
+            );
             assert_eq!(report.omitted_optional_dependencies.len(), 1);
             assert_eq!(
                 report.omitted_optional_dependencies[0].package_path,
@@ -445,10 +485,13 @@ mod tests {
                 "hidden-edge" => "installed_dependency_metadata_mismatch",
                 _ => unreachable!(),
             };
-            assert!(report.findings.iter().any(|finding| {
-                finding.code == expected
-                    && finding.package_path.as_deref() == Some("node_modules/ordinary")
-            }), "{issue}: {report:#?}");
+            assert!(
+                report.findings.iter().any(|finding| {
+                    finding.code == expected
+                        && finding.package_path.as_deref() == Some("node_modules/ordinary")
+                }),
+                "{issue}: {report:#?}"
+            );
         }
     }
 
@@ -457,9 +500,24 @@ mod tests {
         for context in ["root", "installed-consumer", "omitted-parent"] {
             for (installed_as, request, actual, root_code) in [
                 ("bcrypt", "^2", "bcrypt", "dependency_version_mismatch"),
-                ("friendly", "npm:sharp@^2", "sharp", "dependency_version_mismatch"),
-                ("bcrypt", "https://example.invalid/pkg.tgz", "bcrypt", "unverifiable_dependency_version"),
-                ("bcrypt", "npm:ordinary@1", "bcrypt", "unresolved_declaration"),
+                (
+                    "friendly",
+                    "npm:sharp@^2",
+                    "sharp",
+                    "dependency_version_mismatch",
+                ),
+                (
+                    "bcrypt",
+                    "https://example.invalid/pkg.tgz",
+                    "bcrypt",
+                    "unverifiable_dependency_version",
+                ),
+                (
+                    "bcrypt",
+                    "npm:ordinary@1",
+                    "bcrypt",
+                    "unresolved_declaration",
+                ),
             ] {
                 let declarations = json!({(installed_as):request});
                 let target = format!("node_modules/{installed_as}");
@@ -503,10 +561,21 @@ mod tests {
                     root_code
                 };
                 let report = inspect_for_execution(root.path(), deadline()).unwrap();
-                assert!(report.requires_review() && !report.installation_checked, "{context} {request}: {report:#?}");
+                assert!(
+                    report.requires_review() && !report.installation_checked,
+                    "{context} {request}: {report:#?}"
+                );
                 assert!(report.omitted_optional_dependencies.is_empty());
-                assert!(report.findings.iter().any(|finding| finding.code == "native_addon"));
-                assert!(report.findings.iter().any(|finding| finding.code == code), "{context} {request}: {report:#?}");
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "native_addon")
+                );
+                assert!(
+                    report.findings.iter().any(|finding| finding.code == code),
+                    "{context} {request}: {report:#?}"
+                );
             }
         }
     }
@@ -532,13 +601,29 @@ mod tests {
             );
             let report = inspect_for_execution(root.path(), deadline()).unwrap();
             if version == "2.0.0" {
-                assert!(report.installation_checked && !report.requires_review(), "{report:#?}");
+                assert!(
+                    report.installation_checked && !report.requires_review(),
+                    "{report:#?}"
+                );
                 assert_eq!(report.omitted_optional_dependencies.len(), 1);
             } else {
-                assert!(report.requires_review() && !report.installation_checked, "{report:#?}");
+                assert!(
+                    report.requires_review() && !report.installation_checked,
+                    "{report:#?}"
+                );
                 assert!(report.omitted_optional_dependencies.is_empty());
-                assert!(report.findings.iter().any(|finding| finding.code == "dependency_version_mismatch"));
-                assert!(report.findings.iter().any(|finding| finding.code == "native_addon"));
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "dependency_version_mismatch")
+                );
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "native_addon")
+                );
             }
         }
 
@@ -554,10 +639,23 @@ mod tests {
             }),
         );
         let report = inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(report.requires_review() && !report.installation_checked, "{report:#?}");
+        assert!(
+            report.requires_review() && !report.installation_checked,
+            "{report:#?}"
+        );
         assert!(report.omitted_optional_dependencies.is_empty());
-        assert!(report.findings.iter().any(|finding| finding.code == "invalid_peer_placement"));
-        assert!(report.findings.iter().any(|finding| finding.code == "native_addon"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "invalid_peer_placement")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "native_addon")
+        );
     }
 
     #[test]
@@ -572,14 +670,20 @@ mod tests {
         assert!(inspect_for_execution(malformed.path(), deadline()).is_err());
 
         let root = optional_native();
-        put(root.path(), "package-lock.json", &json!({
-            "lockfileVersion":1,
-            "dependencies":{"bcrypt":{"version":"1.0.0","optional":true,"hasInstallScript":true}}
-        }));
+        put(
+            root.path(),
+            "package-lock.json",
+            &json!({
+                "lockfileVersion":1,
+                "dependencies":{"bcrypt":{"version":"1.0.0","optional":true,"hasInstallScript":true}}
+            }),
+        );
         let report = inspect_for_execution(root.path(), deadline()).unwrap();
         assert!(report.requires_review() && !report.installation_checked);
         assert!(report.omitted_optional_dependencies.is_empty());
-        assert!(inspect_for_execution(root.path(), Instant::now() - Duration::from_secs(1)).is_err());
+        assert!(
+            inspect_for_execution(root.path(), Instant::now() - Duration::from_secs(1)).is_err()
+        );
     }
 
     #[test]
@@ -592,13 +696,25 @@ mod tests {
             let mut report = inspect(root.path(), deadline()).unwrap();
             let original = report.findings.clone();
             let mut capture = Capture::new(root.path(), deadline()).unwrap();
-            let manifest = capture.read("package.json", super::super::MAX_MANIFEST_BYTES).unwrap().unwrap();
-            let lock = capture.read("package-lock.json", super::super::MAX_LOCK_BYTES).unwrap().unwrap();
+            let manifest = capture
+                .read("package.json", super::super::MAX_MANIFEST_BYTES)
+                .unwrap()
+                .unwrap();
+            let lock = capture
+                .read("package-lock.json", super::super::MAX_LOCK_BYTES)
+                .unwrap()
+                .unwrap();
             let packages = super::super::modern(&lock, capture.deadline).unwrap();
             let projects = BTreeMap::from([(String::new(), manifest)]);
             let pending = Pending::capture(
-                &capture, &packages, Some(&lock), "package-lock.json", &report,
-            ).unwrap().unwrap();
+                &capture,
+                &packages,
+                Some(&lock),
+                "package-lock.json",
+                &report,
+            )
+            .unwrap()
+            .unwrap();
             super::super::installed::inspect(
                 &mut capture,
                 &packages,
@@ -607,7 +723,8 @@ mod tests {
                 &super::super::declaration_selection::Overrides::default(),
                 &std::collections::BTreeSet::new(),
                 &mut report,
-            ).unwrap();
+            )
+            .unwrap();
             assert!(report.installation_checked);
             let package = root.path().join("node_modules/bcrypt");
             if kind == "directory" {
@@ -620,7 +737,10 @@ mod tests {
                 fs::write(root.path().join("node_modules/unrelated"), b"changed").unwrap();
             }
             let error = pending.complete(&capture, &mut report).unwrap_err();
-            assert!(error.to_string().contains("optional installation changed"), "{error:#}");
+            assert!(
+                error.to_string().contains("optional installation changed"),
+                "{error:#}"
+            );
             assert_eq!(report.findings, original);
             assert!(report.omitted_optional_dependencies.is_empty());
         }

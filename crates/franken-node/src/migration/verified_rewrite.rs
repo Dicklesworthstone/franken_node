@@ -11,9 +11,7 @@
 use super::rewrite_transaction::{AppliedRewrite, Edit, RewriteTransaction};
 use super::validation_suite::rewrite_candidate::{Replacement, RewriteCandidate};
 use super::validation_suite::{SuiteReport, product_oracle::ProductReport};
-use super::{
-    MigrationRewriteAction, MigrationRewriteReport, MigrationValidateReport, run_rewrite,
-};
+use super::{MigrationRewriteAction, MigrationRewriteReport, MigrationValidateReport, run_rewrite};
 #[cfg(test)]
 use super::{MigrationValidationOptions, run_validate};
 use anyhow::{Result, ensure};
@@ -564,7 +562,8 @@ mod tests {
         fs::write(
             root.path().join("package.json"),
             serde_json::to_vec(&manifest).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         fs::write(
             root.path().join("package-lock.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -575,8 +574,10 @@ mod tests {
                         "version":"2.3.3","optional":true,"hasInstallScript":true,"os":["darwin"]
                     }
                 }
-            })).unwrap(),
-        ).unwrap();
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         root
     }
 
@@ -611,14 +612,26 @@ mod tests {
             let mut called = false;
             let report = run_with_evidence(&root, |candidate| {
                 called = true;
-                assert!(!shadow_before_validation, "a private stage cannot hide a sibling");
+                assert!(
+                    !shadow_before_validation,
+                    "a private stage cannot hide a sibling"
+                );
                 let result = pair_evidence(candidate)?;
                 fs::write(&sibling, "console.log('added during validation');")?;
                 Ok(result)
             });
             assert_eq!(called, !shadow_before_validation, "{report:#?}");
-            assert!(report.errors.iter().any(|error| error.contains("ambiguous sibling")), "{report:#?}");
-            assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), manifest);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("ambiguous sibling")),
+                "{report:#?}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("package.json")).unwrap(),
+                manifest
+            );
         }
     }
 
@@ -629,11 +642,22 @@ mod tests {
         let lock = fs::read(root.path().join("package-lock.json")).unwrap();
         let metadata = run_audit(root.path()).unwrap();
         let original_findings = &metadata.dependency_admission.as_ref().unwrap().findings;
-        assert!(original_findings.iter().any(|finding| finding.code == "install_script"));
-        assert!(!run_validate(
-            root.path(),
-            MigrationValidationOptions { static_only: true, ..Default::default() },
-        ).unwrap().is_pass());
+        assert!(
+            original_findings
+                .iter()
+                .any(|finding| finding.code == "install_script")
+        );
+        assert!(
+            !run_validate(
+                root.path(),
+                MigrationValidationOptions {
+                    static_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .is_pass()
+        );
 
         let report = node_pair(root.path());
         assert_eq!(report.status, CheckedRewriteStatus::Applied, "{report:#?}");
@@ -653,7 +677,10 @@ mod tests {
             fs::read_to_string(root.path().join(".migrate-backup/helper.mjs")).unwrap(),
             original,
         );
-        assert_eq!(fs::read(root.path().join("package-lock.json")).unwrap(), lock);
+        assert_eq!(
+            fs::read(root.path().join("package-lock.json")).unwrap(),
+            lock
+        );
         assert!(!root.path().join("node_modules").exists());
         let text = render(&report);
         assert!(text.contains("dependency_omitted_optional=node_modules/fsevents"));
@@ -663,9 +690,19 @@ mod tests {
             json["dependency_admission"]["omitted_optional_dependencies"][0]["findings"][0]["code"],
             "install_script",
         );
-        assert!(run_audit(root.path()).unwrap().dependency_admission.unwrap().requires_review());
+        assert!(
+            run_audit(root.path())
+                .unwrap()
+                .dependency_admission
+                .unwrap()
+                .requires_review()
+        );
         let repeated = node_pair(root.path());
-        assert_eq!(repeated.status, CheckedRewriteStatus::Unchanged, "{repeated:#?}");
+        assert_eq!(
+            repeated.status,
+            CheckedRewriteStatus::Unchanged,
+            "{repeated:#?}"
+        );
     }
 
     #[test]
@@ -674,9 +711,15 @@ mod tests {
             let root = omitted_optional_project();
             if issue == "risky-build" {
                 let mut manifest: serde_json::Value =
-                    serde_json::from_slice(&fs::read(root.path().join("package.json")).unwrap()).unwrap();
-                manifest["scripts"] = serde_json::json!({"build":"curl https://example.invalid/build"});
-                fs::write(root.path().join("package.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+                    serde_json::from_slice(&fs::read(root.path().join("package.json")).unwrap())
+                        .unwrap();
+                manifest["scripts"] =
+                    serde_json::json!({"build":"curl https://example.invalid/build"});
+                fs::write(
+                    root.path().join("package.json"),
+                    serde_json::to_vec(&manifest).unwrap(),
+                )
+                .unwrap();
             } else {
                 fs::write(
                     root.path().join("helper.mjs"),
@@ -687,7 +730,11 @@ mod tests {
             let report = run_with_evidence(root.path(), |_| {
                 panic!("unrelated review must prevent every comparison runtime")
             });
-            assert_eq!(report.status, CheckedRewriteStatus::Rejected, "{issue}: {report:#?}");
+            assert_eq!(
+                report.status,
+                CheckedRewriteStatus::Rejected,
+                "{issue}: {report:#?}"
+            );
             let dependencies = report.dependency_admission.as_ref().unwrap();
             assert!(dependencies.installation_checked && !dependencies.requires_review());
             assert_eq!(dependencies.omitted_optional_dependencies.len(), 1);
@@ -711,13 +758,18 @@ mod tests {
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(root.path().join("package.json")).unwrap()).unwrap();
         manifest["optionalDependencies"] = serde_json::json!({"bcrypt":"^2"});
-        fs::write(root.path().join("package.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(
+            root.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
         fs::write(
             root.path().join("package-lock.json"),
             r#"{"lockfileVersion":3,"packages":{
                 "node_modules/bcrypt":{"version":"1.0.0","optional":true,"hasInstallScript":true}
             }}"#,
-        ).unwrap();
+        )
+        .unwrap();
         let report = run_with_evidence(root.path(), |_| {
             panic!("a native marker must never conceal a stale optional pin")
         });
@@ -725,10 +777,24 @@ mod tests {
         let dependencies = report.dependency_admission.as_ref().unwrap();
         assert!(!dependencies.installation_checked);
         assert!(dependencies.omitted_optional_dependencies.is_empty());
-        assert!(dependencies.findings.iter().any(|finding| finding.code == "native_addon"));
-        assert!(dependencies.findings.iter().any(|finding| finding.code == "dependency_version_mismatch"));
+        assert!(
+            dependencies
+                .findings
+                .iter()
+                .any(|finding| finding.code == "native_addon")
+        );
+        assert!(
+            dependencies
+                .findings
+                .iter()
+                .any(|finding| finding.code == "dependency_version_mismatch")
+        );
         assert!(!report.static_validation.as_ref().unwrap().is_pass());
-        assert!(report.rewrite.is_none() && report.validation.is_none() && report.product_validation.is_none());
+        assert!(
+            report.rewrite.is_none()
+                && report.validation.is_none()
+                && report.product_validation.is_none()
+        );
         assert_eq!(source(root.path()), original);
         assert!(!root.path().join(".migrate-backup/helper.mjs").exists());
     }
@@ -748,9 +814,20 @@ mod tests {
         // command reaches runtime selection, not that a native triad passed.
         assert_eq!(report.status, CheckedRewriteStatus::Error, "{report:#?}");
         assert!(report.static_validation.as_ref().unwrap().is_pass());
-        assert!(report.dependency_admission.as_ref().unwrap().installation_checked);
+        assert!(
+            report
+                .dependency_admission
+                .as_ref()
+                .unwrap()
+                .installation_checked
+        );
         assert_eq!(
-            report.dependency_admission.as_ref().unwrap().omitted_optional_dependencies.len(),
+            report
+                .dependency_admission
+                .as_ref()
+                .unwrap()
+                .omitted_optional_dependencies
+                .len(),
             1,
         );
         assert!(report.rewrite.is_some());
@@ -765,16 +842,31 @@ mod tests {
         let container = tempfile::tempdir().unwrap();
         let app = container.path().join("app");
         fs::create_dir(&app).unwrap();
-        for name in ["package.json", "package-lock.json", "helper.mjs", "case.test.mjs"] {
-            fs::write(app.join(name), fs::read(selected.path().join(name)).unwrap()).unwrap();
+        for name in [
+            "package.json",
+            "package-lock.json",
+            "helper.mjs",
+            "case.test.mjs",
+        ] {
+            fs::write(
+                app.join(name),
+                fs::read(selected.path().join(name)).unwrap(),
+            )
+            .unwrap();
         }
         let report = super::super::run_validate_staged(
             container.path(),
             Instant::now() + Duration::from_secs(30),
-        ).unwrap();
+        )
+        .unwrap();
         assert!(report.is_pass(), "{report:#?}");
         let dependencies = report.dependency_admission.unwrap();
-        assert!(dependencies.inputs.iter().all(|input| input.path.starts_with("app/")));
+        assert!(
+            dependencies
+                .inputs
+                .iter()
+                .all(|input| input.path.starts_with("app/"))
+        );
         let omitted = &dependencies.omitted_optional_dependencies[0];
         assert_eq!(omitted.package_path, "app/node_modules/fsevents");
         assert_eq!(omitted.absent_path, "app/node_modules");
@@ -1030,8 +1122,14 @@ mod tests {
         // Optional absence is admissible only after inspection; a physically
         // present nested native package retains the original review barrier.
         for (path, manifest) in [
-            ("node_modules/ordinary", r#"{"name":"ordinary","version":"1.0.0"}"#),
-            ("node_modules/ordinary/node_modules/sharp", r#"{"name":"sharp","version":"0.33.0"}"#),
+            (
+                "node_modules/ordinary",
+                r#"{"name":"ordinary","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules/ordinary/node_modules/sharp",
+                r#"{"name":"sharp","version":"0.33.0"}"#,
+            ),
         ] {
             fs::create_dir_all(root.path().join(path)).unwrap();
             fs::write(root.path().join(path).join("package.json"), manifest).unwrap();

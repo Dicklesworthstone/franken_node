@@ -7,8 +7,8 @@
 //! engine consumers must authorize every lookup through ModulePolicyHook.
 
 use super::{
-    CapturedModuleGraph, CommonJsSearch, EdgeState, ImportAttributes, LoadKind, ModuleId, ResolutionError,
-    ResolutionUrl, SourceLanguage, error,
+    CapturedModuleGraph, CommonJsSearch, EdgeState, ImportAttributes, LoadKind, ModuleId,
+    ResolutionError, ResolutionUrl, SourceLanguage, error,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -388,8 +388,13 @@ impl PinnedModuleRegistry {
         // or belongs to an older schema that cannot represent this authority.
         for edge in &report.edges {
             if let Some(binding) = &edge.resolved_filename_binding {
-                let site = edge.resolved_filename_request.as_ref().ok_or_else(invalid_graph)?;
-                let source = graph.source_bytes(&edge.importer).ok_or_else(invalid_graph)?;
+                let site = edge
+                    .resolved_filename_request
+                    .as_ref()
+                    .ok_or_else(invalid_graph)?;
+                let source = graph
+                    .source_bytes(&edge.importer)
+                    .ok_or_else(invalid_graph)?;
                 if report.schema_version != "franken-node/module-source-graph/v3"
                     || !resolved_filename_sites_valid(&edge.site, site, Some(binding), source.len())
                 {
@@ -445,31 +450,47 @@ impl PinnedModuleRegistry {
         // and nested-call or immutable-declaration provenance, not by another
         // resolve call that happens to name a file.
         // Index the proof once so admission remains bounded by graph size.
-        let resolved_filename_origins: BTreeSet<_> = report.edges.iter()
-            .filter(|edge| edge.kind == LoadKind::RequireResolve
-                && edge.state == EdgeState::Resolved
-                && edge.deferred_or_conditional
-                && edge.resolved_filename_request.is_none()
-                && edge.resolved_filename_binding.is_none()
-                && edge.error.is_none()
-                && edge.resolved_url.is_none()
-                && edge.import_attributes.is_empty()
-                && !matches!(edge.commonjs_search, Some(CommonJsSearch::LookupPaths)))
-            .filter_map(|edge| edge.target.as_ref().map(|target| (
-                &edge.importer, edge.site.start_byte, edge.site.end_byte,
-                edge.site.line, edge.site.column, target, &edge.conditions,
-            )))
+        let resolved_filename_origins: BTreeSet<_> = report
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kind == LoadKind::RequireResolve
+                    && edge.state == EdgeState::Resolved
+                    && edge.deferred_or_conditional
+                    && edge.resolved_filename_request.is_none()
+                    && edge.resolved_filename_binding.is_none()
+                    && edge.error.is_none()
+                    && edge.resolved_url.is_none()
+                    && edge.import_attributes.is_empty()
+                    && !matches!(edge.commonjs_search, Some(CommonJsSearch::LookupPaths))
+            })
+            .filter_map(|edge| {
+                edge.target.as_ref().map(|target| {
+                    (
+                        &edge.importer,
+                        edge.site.start_byte,
+                        edge.site.end_byte,
+                        edge.site.line,
+                        edge.site.column,
+                        target,
+                        &edge.conditions,
+                    )
+                })
+            })
             .collect();
         for edge in &report.edges {
             if let Some(site) = &edge.resolved_filename_request {
                 if edge.state != EdgeState::Resolved {
                     return Err(incomplete_with(format!(
                         "unproven resolved filename in {}:{}",
-                        bounded_diagnostic_token(&edge.importer.path, 160), edge.site.line,
+                        bounded_diagnostic_token(&edge.importer.path, 160),
+                        edge.site.line,
                     )));
                 }
                 let target = edge.target.as_ref().ok_or_else(invalid_graph)?;
-                let source = graph.source_bytes(&edge.importer).ok_or_else(invalid_graph)?;
+                let source = graph
+                    .source_bytes(&edge.importer)
+                    .ok_or_else(invalid_graph)?;
                 if report.schema_version != "franken-node/module-source-graph/v3"
                     || edge.kind != LoadKind::Require
                     || !edge.deferred_or_conditional
@@ -483,11 +504,19 @@ impl PinnedModuleRegistry {
                     || !target.url_suffix.is_empty()
                     || edge.specifier.as_deref() != Some(format!("./{}", target.path).as_str())
                     || !resolved_filename_sites_valid(
-                        &edge.site, site, edge.resolved_filename_binding.as_ref(), source.len(),
+                        &edge.site,
+                        site,
+                        edge.resolved_filename_binding.as_ref(),
+                        source.len(),
                     )
                     || !resolved_filename_origins.contains(&(
-                        &edge.importer, site.start_byte, site.end_byte,
-                        site.line, site.column, target, &edge.conditions,
+                        &edge.importer,
+                        site.start_byte,
+                        site.end_byte,
+                        site.line,
+                        site.column,
+                        target,
+                        &edge.conditions,
                     ))
                 {
                     return Err(invalid_graph());
@@ -513,7 +542,10 @@ impl PinnedModuleRegistry {
             if edge.dirname_request
                 && (!matches!(edge.kind, LoadKind::Require | LoadKind::RequireResolve)
                     || edge.commonjs_search.is_some()
-                    || !edge.specifier.as_deref().is_some_and(|request| request.starts_with("./"))
+                    || !edge
+                        .specifier
+                        .as_deref()
+                        .is_some_and(|request| request.starts_with("./"))
                     || !edge.import_attributes.is_empty()
                     || edge.state == EdgeState::TypeOnly)
             {
@@ -534,7 +566,10 @@ impl PinnedModuleRegistry {
                         if edge.target.is_some()
                             || edge.resolved_url.is_some()
                             || !edge.mappings.is_empty()
-                            || !matches!(edge.state, EdgeState::Resolved | EdgeState::RuntimeRequired)
+                            || !matches!(
+                                edge.state,
+                                EdgeState::Resolved | EdgeState::RuntimeRequired
+                            )
                             || (edge.state == EdgeState::Resolved && edge.error.is_some())
                         {
                             return Err(invalid_graph());
@@ -578,7 +613,10 @@ impl PinnedModuleRegistry {
                         ))
                     })?;
                     let style = RequestStyle::for_load(edge.kind);
-                    if matches!(edge.commonjs_search.as_ref(), Some(CommonJsSearch::LookupPaths)) {
+                    if matches!(
+                        edge.commonjs_search.as_ref(),
+                        Some(CommonJsSearch::LookupPaths)
+                    ) {
                         match native_builtin(request, style) {
                             Ok(Some(name)) => {
                                 builtin_targets.insert(
@@ -918,8 +956,10 @@ impl PinnedModuleRegistry {
         let mut normalized_dirname_routes = BTreeMap::<String, ImporterRoutes>::new();
         let mut resolved_filename_routes = BTreeMap::<String, ImporterRoutes>::new();
         let mut resolution_routes = BTreeMap::<String, BTreeMap<String, RegisteredTarget>>::new();
-        let mut dirname_resolution_routes = BTreeMap::<String, BTreeMap<String, RegisteredTarget>>::new();
-        let mut normalized_dirname_resolution_routes = BTreeMap::<String, BTreeMap<String, RegisteredTarget>>::new();
+        let mut dirname_resolution_routes =
+            BTreeMap::<String, BTreeMap<String, RegisteredTarget>>::new();
+        let mut normalized_dirname_resolution_routes =
+            BTreeMap::<String, BTreeMap<String, RegisteredTarget>>::new();
         let mut explicit_resolution_routes = ExplicitResolutionRoutes::new();
         let mut lookup_path_routes = LookupPathRoutes::new();
         let mut url_resolution_routes =
@@ -937,14 +977,18 @@ impl PinnedModuleRegistry {
             let importer = identities.get(&edge.importer).ok_or_else(invalid_graph)?;
             let specifier = edge.specifier.as_ref().ok_or_else(invalid_graph)?;
             let style = RequestStyle::for_load(edge.kind);
-            if matches!(edge.commonjs_search.as_ref(), Some(CommonJsSearch::LookupPaths)) {
+            if matches!(
+                edge.commonjs_search.as_ref(),
+                Some(CommonJsSearch::LookupPaths)
+            ) {
                 if !modules.contains_key(importer) {
                     return Err(invalid_graph());
                 }
-                let target = match builtin_targets.get(&(edge.importer.clone(), style, specifier.clone())) {
-                    Some((id, _)) => LookupPathTarget::Builtin { id: id.clone() },
-                    None => LookupPathTarget::Directories,
-                };
+                let target =
+                    match builtin_targets.get(&(edge.importer.clone(), style, specifier.clone())) {
+                        Some((id, _)) => LookupPathTarget::Builtin { id: id.clone() },
+                        None => LookupPathTarget::Directories,
+                    };
                 let requests = lookup_path_routes.entry(importer.clone()).or_default();
                 if let Some(previous) = requests.get(specifier) {
                     if previous != &target {
@@ -1025,8 +1069,10 @@ impl PinnedModuleRegistry {
                 }
                 if let Some(CommonJsSearch::Paths { paths }) = &edge.commonjs_search {
                     let by_paths = explicit_resolution_routes
-                        .entry(importer.clone()).or_default()
-                        .entry(specifier.clone()).or_default();
+                        .entry(importer.clone())
+                        .or_default()
+                        .entry(specifier.clone())
+                        .or_default();
                     if let Some(previous) = by_paths.get(paths) {
                         if previous != &target {
                             return Err(invalid_graph());
@@ -1246,7 +1292,9 @@ impl PinnedModuleRegistry {
         dirname_request: bool,
         normalized_dirname_request: bool,
     ) -> Result<&RegisteredResolution> {
-        if dirname_request && normalized_dirname_request { return Err(invalid_graph()); }
+        if dirname_request && normalized_dirname_request {
+            return Err(invalid_graph());
+        }
         validate_specifier(specifier)?;
         let importer = referrer.ok_or_else(|| {
             error(
@@ -1293,14 +1341,17 @@ impl PinnedModuleRegistry {
         validate_specifier(specifier)?;
         super::super::validate_search_paths(paths)?;
         let importer = self.metadata_importer(referrer)?;
-        let target = self.explicit_resolution_routes
+        let target = self
+            .explicit_resolution_routes
             .get(importer)
             .and_then(|requests| requests.get(specifier))
             .and_then(|requests| requests.get(paths))
-            .ok_or_else(|| error(
-                "ERR_MODULE_REGISTRY_ROUTE",
-                "ordered filename search roots were not captured for this importer",
-            ))?;
+            .ok_or_else(|| {
+                error(
+                    "ERR_MODULE_REGISTRY_ROUTE",
+                    "ordered filename search roots were not captured for this importer",
+                )
+            })?;
         match target {
             RegisteredTarget::Module { id } => self.resolutions.get(id).ok_or_else(invalid_graph),
             RegisteredTarget::Missing { error } => Err(error.clone()),
@@ -1316,16 +1367,22 @@ impl PinnedModuleRegistry {
     ) -> Result<RegisteredLookupPaths<'_>> {
         validate_specifier(specifier)?;
         let importer = self.metadata_importer(referrer)?;
-        let target = self.lookup_path_routes
+        let target = self
+            .lookup_path_routes
             .get(importer)
             .and_then(|requests| requests.get(specifier))
-            .ok_or_else(|| error(
-                "ERR_MODULE_REGISTRY_ROUTE",
-                "lookup directories were not captured for this importer",
-            ))?;
+            .ok_or_else(|| {
+                error(
+                    "ERR_MODULE_REGISTRY_ROUTE",
+                    "lookup directories were not captured for this importer",
+                )
+            })?;
         match target {
-            LookupPathTarget::Builtin { id } => self.resolutions.get(id)
-                .map(RegisteredLookupPaths::Builtin).ok_or_else(invalid_graph),
+            LookupPathTarget::Builtin { id } => self
+                .resolutions
+                .get(id)
+                .map(RegisteredLookupPaths::Builtin)
+                .ok_or_else(invalid_graph),
             LookupPathTarget::Directories => {
                 let module = self.modules.get(importer).ok_or_else(invalid_graph)?;
                 Ok(RegisteredLookupPaths::Directories(
@@ -1343,10 +1400,12 @@ impl PinnedModuleRegistry {
     }
 
     fn metadata_importer<'a>(&self, referrer: Option<&'a str>) -> Result<&'a str> {
-        let importer = referrer.ok_or_else(|| error(
-            "ERR_MODULE_REGISTRY_ENTRY",
-            "CommonJS metadata requires a captured source referrer",
-        ))?;
+        let importer = referrer.ok_or_else(|| {
+            error(
+                "ERR_MODULE_REGISTRY_ENTRY",
+                "CommonJS metadata requires a captured source referrer",
+            )
+        })?;
         if !self.modules.contains_key(importer) {
             return Err(error(
                 "ERR_MODULE_REGISTRY_REFERRER",
@@ -1378,7 +1437,13 @@ impl PinnedModuleRegistry {
         style: RequestStyle,
         import_attributes: &ImportAttributes,
     ) -> Result<&RegisteredModule> {
-        self.lookup_source(referrer, specifier, style, import_attributes, SourceRequestOrigin::Literal)
+        self.lookup_source(
+            referrer,
+            specifier,
+            style,
+            import_attributes,
+            SourceRequestOrigin::Literal,
+        )
     }
 
     /// Select only the dirname-origin CommonJS table. Ordinary relative
@@ -1389,7 +1454,13 @@ impl PinnedModuleRegistry {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<&RegisteredModule> {
-        self.lookup_source(referrer, specifier, RequestStyle::Require, &EMPTY_IMPORT_ATTRIBUTES, SourceRequestOrigin::Dirname)
+        self.lookup_source(
+            referrer,
+            specifier,
+            RequestStyle::Require,
+            &EMPTY_IMPORT_ATTRIBUTES,
+            SourceRequestOrigin::Dirname,
+        )
     }
 
     /// Normalized native-path results never borrow ordinary relative or raw
@@ -1399,7 +1470,13 @@ impl PinnedModuleRegistry {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<&RegisteredModule> {
-        self.lookup_source(referrer, specifier, RequestStyle::Require, &EMPTY_IMPORT_ATTRIBUTES, SourceRequestOrigin::NormalizedDirname)
+        self.lookup_source(
+            referrer,
+            specifier,
+            RequestStyle::Require,
+            &EMPTY_IMPORT_ATTRIBUTES,
+            SourceRequestOrigin::NormalizedDirname,
+        )
     }
 
     /// Select only a captured require(require.resolve(...)) filename load.
@@ -1409,7 +1486,13 @@ impl PinnedModuleRegistry {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<&RegisteredModule> {
-        self.lookup_source(referrer, specifier, RequestStyle::Require, &EMPTY_IMPORT_ATTRIBUTES, SourceRequestOrigin::ResolvedFilename)
+        self.lookup_source(
+            referrer,
+            specifier,
+            RequestStyle::Require,
+            &EMPTY_IMPORT_ATTRIBUTES,
+            SourceRequestOrigin::ResolvedFilename,
+        )
     }
 
     pub(super) fn has_resolved_filename_request(&self, referrer: &str, specifier: &str) -> bool {
@@ -1430,12 +1513,14 @@ impl PinnedModuleRegistry {
         style: RequestStyle,
     ) -> bool {
         match style {
-            RequestStyle::Require => self.normalized_dirname_routes
+            RequestStyle::Require => self
+                .normalized_dirname_routes
                 .get(referrer)
                 .and_then(|styles| styles.get(&style))
                 .and_then(|requests| requests.get(specifier))
                 .is_some_and(|attributes| attributes.contains_key(&EMPTY_IMPORT_ATTRIBUTES)),
-            RequestStyle::RequireResolve => self.normalized_dirname_resolution_routes
+            RequestStyle::RequireResolve => self
+                .normalized_dirname_resolution_routes
                 .get(referrer)
                 .is_some_and(|requests| requests.contains_key(specifier)),
             _ => false,
@@ -1538,7 +1623,13 @@ impl PinnedModuleRegistry {
         style: RequestStyle,
         import_attributes: &'a ImportAttributes,
     ) -> Result<ReachableRequests<'a>> {
-        self.walk_source_requests(referrer, specifier, style, import_attributes, SourceRequestOrigin::Literal)
+        self.walk_source_requests(
+            referrer,
+            specifier,
+            style,
+            import_attributes,
+            SourceRequestOrigin::Literal,
+        )
     }
 
     pub(super) fn walk_source_requests<'a>(
@@ -1583,7 +1674,17 @@ impl PinnedModuleRegistry {
         referrer: Option<&str>,
         specifier: &str,
         style: RequestStyle,
-    ) -> Result<Vec<(Option<String>, String, RequestStyle, ImportAttributes, bool, bool, bool)>> {
+    ) -> Result<
+        Vec<(
+            Option<String>,
+            String,
+            RequestStyle,
+            ImportAttributes,
+            bool,
+            bool,
+            bool,
+        )>,
+    > {
         self.walk_requests(referrer, specifier, style)?
             .map(|request| {
                 request.map(|request| {
@@ -1755,25 +1856,55 @@ mod tests {
     #[test]
     fn resolved_filename_loads_keep_separate_caller_and_purpose_authority() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "require(require.resolve('pkg')); require.resolve('./metadata-only.cjs'); require('./side.cjs');");
-        put(root.path(), "node_modules/pkg/package.json", r#"{"exports":{".":"./lib/main.cjs"}}"#);
-        put(root.path(), "node_modules/pkg/lib/main.cjs", "module.exports = 42;");
-        put(root.path(), "metadata-only.cjs", "require('./never-captured.cjs');");
+        put(
+            root.path(),
+            "app.cjs",
+            "require(require.resolve('pkg')); require.resolve('./metadata-only.cjs'); require('./side.cjs');",
+        );
+        put(
+            root.path(),
+            "node_modules/pkg/package.json",
+            r#"{"exports":{".":"./lib/main.cjs"}}"#,
+        );
+        put(
+            root.path(),
+            "node_modules/pkg/lib/main.cjs",
+            "module.exports = 42;",
+        );
+        put(
+            root.path(),
+            "metadata-only.cjs",
+            "require('./never-captured.cjs');",
+        );
         put(root.path(), "side.cjs", "module.exports = 'side';");
         let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         let pin = captured.report().input_hash.clone();
         let encoded = capsule::encode(&captured).unwrap();
-        put(root.path(), "node_modules/pkg/lib/main.cjs", "throw Error('changed');");
+        put(
+            root.path(),
+            "node_modules/pkg/lib/main.cjs",
+            "throw Error('changed');",
+        );
         let replay = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
         let registry = PinnedModuleRegistry::new(replay, &pin).ok().unwrap();
         assert_eq!(registry.summary().modules, 3);
         assert_eq!(registry.summary().resolution_targets, 2);
         let importer = registry.entrypoint();
         let canonical_request = "./node_modules/pkg/lib/main.cjs";
-        let loaded = registry.lookup_resolved_filename(Some(importer), canonical_request).unwrap();
+        let loaded = registry
+            .lookup_resolved_filename(Some(importer), canonical_request)
+            .unwrap();
         assert_eq!(loaded.source(), "module.exports = 42;");
-        assert_eq!(registry.lookup_resolution(Some(importer), "pkg").unwrap().id(), loaded.id());
-        let side = registry.lookup(Some(importer), "./side.cjs", RequestStyle::Require).unwrap();
+        assert_eq!(
+            registry
+                .lookup_resolution(Some(importer), "pkg")
+                .unwrap()
+                .id(),
+            loaded.id()
+        );
+        let side = registry
+            .lookup(Some(importer), "./side.cjs", RequestStyle::Require)
+            .unwrap();
         for (caller, request) in [
             (importer, "./metadata-only.cjs"),
             (importer, "./side.cjs"),
@@ -1781,33 +1912,76 @@ mod tests {
             (loaded.id(), canonical_request),
             (importer, "./node_modules/pkg/lib/./main.cjs"),
         ] {
-            assert_eq!(registry.lookup_resolved_filename(Some(caller), request).err().unwrap().code,
-                "ERR_MODULE_REGISTRY_ROUTE");
+            assert_eq!(
+                registry
+                    .lookup_resolved_filename(Some(caller), request)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_ROUTE"
+            );
         }
         for request in [canonical_request, "pkg"] {
-            assert_eq!(registry.lookup(Some(importer), request, RequestStyle::Require).err().unwrap().code,
-                "ERR_MODULE_REGISTRY_ROUTE");
+            assert_eq!(
+                registry
+                    .lookup(Some(importer), request, RequestStyle::Require)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_ROUTE"
+            );
         }
-        assert!(registry.lookup_dirname(Some(importer), canonical_request).is_err());
-        assert!(registry.lookup_normalized_dirname(Some(importer), canonical_request).is_err());
-        assert!(registry.lookup_resolution(Some(importer), canonical_request).is_err());
-        let routes = registry.reachable_requests(None, importer, RequestStyle::Require).unwrap();
+        assert!(
+            registry
+                .lookup_dirname(Some(importer), canonical_request)
+                .is_err()
+        );
+        assert!(
+            registry
+                .lookup_normalized_dirname(Some(importer), canonical_request)
+                .is_err()
+        );
+        assert!(
+            registry
+                .lookup_resolution(Some(importer), canonical_request)
+                .is_err()
+        );
+        let routes = registry
+            .reachable_requests(None, importer, RequestStyle::Require)
+            .unwrap();
         assert_eq!(routes.len(), 3);
-        let derived = routes.iter().find(|route| route.1 == canonical_request).unwrap();
+        let derived = routes
+            .iter()
+            .find(|route| route.1 == canonical_request)
+            .unwrap();
         assert!(!derived.4 && !derived.5 && derived.6);
-        assert!(entry(&registry).dependencies().iter().any(|dependency| dependency.resolved_filename_request));
+        assert!(
+            entry(&registry)
+                .dependencies()
+                .iter()
+                .any(|dependency| dependency.resolved_filename_request)
+        );
     }
 
     #[test]
     fn resolved_filename_provenance_is_checked_before_source_preparation() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "require(require.resolve('./dep.cjs')); require('./other.cjs');");
+        put(
+            root.path(),
+            "app.cjs",
+            "require(require.resolve('./dep.cjs')); require('./other.cjs');",
+        );
         put(root.path(), "dep.cjs", "module.exports = 1;");
         put(root.path(), "other.cjs", "module.exports = 2;");
         for mutation in 0..10 {
             let mut graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             let pin = graph.report().input_hash.clone();
-            let index = graph.report.edges.iter().position(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            let index = graph
+                .report
+                .edges
+                .iter()
+                .position(|edge| edge.resolved_filename_request.is_some())
+                .unwrap();
             let edge = &mut graph.report.edges[index];
             match mutation {
                 0 => edge.resolved_filename_request.as_mut().unwrap().column += 1,
@@ -1819,54 +1993,124 @@ mod tests {
                 3 => edge.dirname_request = true,
                 4 => edge.normalized_dirname_request = true,
                 5 => edge.conditions.push("uncaptured".to_owned()),
-                6 => edge.resolved_filename_request.as_mut().unwrap().start_byte = edge.site.start_byte,
+                6 => {
+                    edge.resolved_filename_request.as_mut().unwrap().start_byte =
+                        edge.site.start_byte
+                }
                 7 => edge.deferred_or_conditional = false,
                 8 => {
-                    graph.report.edges.iter_mut()
-                        .find(|edge| edge.kind == LoadKind::RequireResolve).unwrap()
+                    graph
+                        .report
+                        .edges
+                        .iter_mut()
+                        .find(|edge| edge.kind == LoadKind::RequireResolve)
+                        .unwrap()
                         .deferred_or_conditional = false;
                 }
-                _ => graph.report.edges.retain(|edge| edge.kind != LoadKind::RequireResolve),
+                _ => graph
+                    .report
+                    .edges
+                    .retain(|edge| edge.kind != LoadKind::RequireResolve),
             }
             let prepared = std::cell::Cell::new(false);
             let failure = PinnedModuleRegistry::new_with_kind_resolver(
-                graph, &pin,
-                |_, _, _| { prepared.set(true); Ok(ModuleKind::CommonJs) },
+                graph,
+                &pin,
+                |_, _, _| {
+                    prepared.set(true);
+                    Ok(ModuleKind::CommonJs)
+                },
                 |_, _| Ok(None),
-            ).err().unwrap();
-            assert_eq!(failure.code, "ERR_MODULE_REGISTRY_GRAPH", "mutation {mutation}");
-            assert!(!prepared.get(), "mutation {mutation} reached source preparation");
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                failure.code, "ERR_MODULE_REGISTRY_GRAPH",
+                "mutation {mutation}"
+            );
+            assert!(
+                !prepared.get(),
+                "mutation {mutation} reached source preparation"
+            );
         }
     }
 
     #[test]
     fn stored_resolved_filenames_replay_with_exact_caller_and_load_authority() {
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), "app.cjs", "const filename = require.resolve('./dep.cjs'); require(filename); require(filename); require.resolve('./metadata-only.cjs'); require('./side.cjs');");
+        put(
+            root.path(),
+            "app.cjs",
+            "const filename = require.resolve('./dep.cjs'); require(filename); require(filename); require.resolve('./metadata-only.cjs'); require('./side.cjs');",
+        );
         put(root.path(), "dep.cjs", "module.exports = 42;");
-        put(root.path(), "metadata-only.cjs", "require('./not-captured.cjs');");
+        put(
+            root.path(),
+            "metadata-only.cjs",
+            "require('./not-captured.cjs');",
+        );
         put(root.path(), "side.cjs", "module.exports = 'side';");
         let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
         let pin = captured.report().input_hash.clone();
-        let stored: Vec<_> = captured.report().edges.iter()
-            .filter(|edge| edge.resolved_filename_binding.is_some()).collect();
+        let stored: Vec<_> = captured
+            .report()
+            .edges
+            .iter()
+            .filter(|edge| edge.resolved_filename_binding.is_some())
+            .collect();
         assert_eq!(stored.len(), 2);
-        assert_eq!(stored[0].resolved_filename_binding, stored[1].resolved_filename_binding);
-        assert_eq!(stored[0].resolved_filename_request, stored[1].resolved_filename_request);
+        assert_eq!(
+            stored[0].resolved_filename_binding,
+            stored[1].resolved_filename_binding
+        );
+        assert_eq!(
+            stored[0].resolved_filename_request,
+            stored[1].resolved_filename_request
+        );
         let encoded = capsule::encode(&captured).unwrap();
-        put(root.path(), "dep.cjs", "throw Error('live source replaced');");
+        put(
+            root.path(),
+            "dep.cjs",
+            "throw Error('live source replaced');",
+        );
         let replay = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
         let registry = PinnedModuleRegistry::new(replay, &pin).ok().unwrap();
         let caller = registry.entrypoint();
-        let loaded = registry.lookup_resolved_filename(Some(caller), "./dep.cjs").unwrap();
+        let loaded = registry
+            .lookup_resolved_filename(Some(caller), "./dep.cjs")
+            .unwrap();
         assert_eq!(loaded.source(), "module.exports = 42;");
-        assert_eq!(loaded.id(), registry.lookup_resolution(Some(caller), "./dep.cjs").unwrap().id());
+        assert_eq!(
+            loaded.id(),
+            registry
+                .lookup_resolution(Some(caller), "./dep.cjs")
+                .unwrap()
+                .id()
+        );
         assert_eq!(registry.summary().modules, 3);
-        assert!(registry.lookup(Some(caller), "./dep.cjs", RequestStyle::Require).is_err());
-        assert!(registry.lookup_resolved_filename(Some(caller), "./metadata-only.cjs").is_err());
-        assert!(registry.lookup_resolved_filename(Some(loaded.id()), "./dep.cjs").is_err());
-        let side = registry.lookup(Some(caller), "./side.cjs", RequestStyle::Require).unwrap();
-        assert!(registry.lookup_resolved_filename(Some(side.id()), "./dep.cjs").is_err());
+        assert!(
+            registry
+                .lookup(Some(caller), "./dep.cjs", RequestStyle::Require)
+                .is_err()
+        );
+        assert!(
+            registry
+                .lookup_resolved_filename(Some(caller), "./metadata-only.cjs")
+                .is_err()
+        );
+        assert!(
+            registry
+                .lookup_resolved_filename(Some(loaded.id()), "./dep.cjs")
+                .is_err()
+        );
+        let side = registry
+            .lookup(Some(caller), "./side.cjs", RequestStyle::Require)
+            .unwrap();
+        assert!(
+            registry
+                .lookup_resolved_filename(Some(side.id()), "./dep.cjs")
+                .is_err()
+        );
     }
 
     #[test]
@@ -1879,17 +2123,28 @@ mod tests {
         for mutation in 0..16 {
             let mut graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             let pin = graph.report().input_hash.clone();
-            let index = graph.report.edges.iter()
-                .position(|edge| edge.resolved_filename_binding.is_some()).unwrap();
+            let index = graph
+                .report
+                .edges
+                .iter()
+                .position(|edge| edge.resolved_filename_binding.is_some())
+                .unwrap();
             let edge = &mut graph.report.edges[index];
             let lookup = edge.resolved_filename_request.clone().unwrap();
             let binding = edge.resolved_filename_binding.clone().unwrap();
             match mutation {
                 0 => edge.resolved_filename_binding = None,
                 1 => edge.resolved_filename_request = None,
-                2 => edge.resolved_filename_binding.as_mut().unwrap().start_byte = lookup.start_byte,
-                3 => edge.resolved_filename_binding.as_mut().unwrap().end_byte = lookup.end_byte - 1,
-                4 => edge.resolved_filename_binding.as_mut().unwrap().end_byte = edge.site.start_byte + 1,
+                2 => {
+                    edge.resolved_filename_binding.as_mut().unwrap().start_byte = lookup.start_byte
+                }
+                3 => {
+                    edge.resolved_filename_binding.as_mut().unwrap().end_byte = lookup.end_byte - 1
+                }
+                4 => {
+                    edge.resolved_filename_binding.as_mut().unwrap().end_byte =
+                        edge.site.start_byte + 1
+                }
                 5 => edge.resolved_filename_binding.as_mut().unwrap().line = 0,
                 6 => edge.resolved_filename_binding.as_mut().unwrap().column = 0,
                 7 => edge.resolved_filename_binding.as_mut().unwrap().end_byte = source.len() + 1,
@@ -1899,24 +2154,45 @@ mod tests {
                     edge.specifier = Some("./other.cjs".to_owned());
                 }
                 10 => edge.conditions.push("uncaptured".to_owned()),
-                11 => graph.report.edges.retain(|edge| edge.kind != LoadKind::RequireResolve),
+                11 => graph
+                    .report
+                    .edges
+                    .retain(|edge| edge.kind != LoadKind::RequireResolve),
                 12 => edge.importer.path = "other.cjs".to_owned(),
-                13 => graph.report.schema_version = "franken-node/module-source-graph/v2".to_owned(),
+                13 => {
+                    graph.report.schema_version = "franken-node/module-source-graph/v2".to_owned()
+                }
                 14 => {
-                    graph.report.edges.iter_mut()
-                        .find(|edge| edge.kind == LoadKind::RequireResolve).unwrap()
+                    graph
+                        .report
+                        .edges
+                        .iter_mut()
+                        .find(|edge| edge.kind == LoadKind::RequireResolve)
+                        .unwrap()
                         .resolved_filename_binding = Some(binding);
                 }
                 _ => edge.deferred_or_conditional = false,
             }
             let prepared = std::cell::Cell::new(false);
             let failure = PinnedModuleRegistry::new_with_kind_resolver(
-                graph, &pin,
-                |_, _, _| { prepared.set(true); Ok(ModuleKind::CommonJs) },
+                graph,
+                &pin,
+                |_, _, _| {
+                    prepared.set(true);
+                    Ok(ModuleKind::CommonJs)
+                },
                 |_, _| Ok(None),
-            ).err().unwrap();
-            assert_eq!(failure.code, "ERR_MODULE_REGISTRY_GRAPH", "mutation {mutation}");
-            assert!(!prepared.get(), "mutation {mutation} reached source preparation");
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                failure.code, "ERR_MODULE_REGISTRY_GRAPH",
+                "mutation {mutation}"
+            );
+            assert!(
+                !prepared.get(),
+                "mutation {mutation} reached source preparation"
+            );
         }
     }
 
@@ -1939,9 +2215,14 @@ mod tests {
                 if legacy {
                     graph.report.schema_version = "franken-node/module-source-graph/v2".to_owned();
                 }
-                let failure = PinnedModuleRegistry::validate_source_closure(&graph, &pin, |_, _| Ok(None))
-                    .err().unwrap();
-                assert_eq!(failure.code, "ERR_MODULE_REGISTRY_GRAPH", "legacy={legacy} refused={refused}");
+                let failure =
+                    PinnedModuleRegistry::validate_source_closure(&graph, &pin, |_, _| Ok(None))
+                        .err()
+                        .unwrap();
+                assert_eq!(
+                    failure.code, "ERR_MODULE_REGISTRY_GRAPH",
+                    "legacy={legacy} refused={refused}"
+                );
             }
         }
     }
@@ -1958,8 +2239,11 @@ mod tests {
             put(root.path(), "app.cjs", source);
             let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             let pin = graph.report().input_hash.clone();
-            let failure = PinnedModuleRegistry::validate_source_closure(&graph, &pin, |_, _| Ok(Some("node:path")))
-                .err().unwrap();
+            let failure = PinnedModuleRegistry::validate_source_closure(&graph, &pin, |_, _| {
+                Ok(Some("node:path"))
+            })
+            .err()
+            .unwrap();
             assert_eq!(failure.code, "ERR_MODULE_REGISTRY_INCOMPLETE", "{source}");
         }
     }

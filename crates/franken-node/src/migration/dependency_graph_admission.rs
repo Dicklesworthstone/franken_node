@@ -856,9 +856,12 @@ mod tests {
         .unwrap();
         assert_eq!(report.findings[0].code, "native_addon");
         assert_eq!(report.findings[0].package, "sharp");
-        assert!(report.findings.iter().any(|finding| {
-            finding.code == "unresolved_transitive_dependency"
-        }));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.code == "unresolved_transitive_dependency" })
+        );
     }
 
     #[test]

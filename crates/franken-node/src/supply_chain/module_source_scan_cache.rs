@@ -62,8 +62,10 @@ impl ScanCache {
                 .ast_nodes
                 .checked_add(cached.ast_nodes)
                 .ok_or_else(limit)?;
-            let search_path_bytes = budget.search_path_bytes
-                .checked_add(cached.search_path_bytes).ok_or_else(limit)?;
+            let search_path_bytes = budget
+                .search_path_bytes
+                .checked_add(cached.search_path_bytes)
+                .ok_or_else(limit)?;
             if sites > super::MAX_SITES
                 || ast_nodes > super::MAX_AST_NODES
                 || search_path_bytes > super::MAX_EVIDENCE_BYTES
@@ -231,7 +233,10 @@ mod tests {
                 assert_eq!(actual, expected, "{text}");
                 assert_eq!(cached_budget.sites, direct_budget.sites, "{text}");
                 assert_eq!(cached_budget.ast_nodes, direct_budget.ast_nodes, "{text}");
-                assert_eq!(cached_budget.search_path_bytes, direct_budget.search_path_bytes, "{text}");
+                assert_eq!(
+                    cached_budget.search_path_bytes, direct_budget.search_path_bytes,
+                    "{text}"
+                );
             }
             assert_eq!(cache.scans, 1, "{text}");
         }
@@ -317,7 +322,14 @@ mod tests {
         let mut parser = Parser::new();
         let mut cache = variants("shared.cjs");
         let mut initial = Budget::default();
-        cache.scan(&mut parser, "shared.cjs", &source, SourceLanguage::JavaScript, &mut initial)
+        cache
+            .scan(
+                &mut parser,
+                "shared.cjs",
+                &source,
+                SourceLanguage::JavaScript,
+                &mut initial,
+            )
             .unwrap();
         assert!(initial.search_path_bytes > 0);
         for bytes in [super::super::MAX_EVIDENCE_BYTES, usize::MAX] {
@@ -327,11 +339,28 @@ mod tests {
                 evidence_bytes: 7,
                 search_path_bytes: bytes,
             };
-            assert_eq!(cache.scan(&mut parser, "shared.cjs", &source,
-                SourceLanguage::JavaScript, &mut budget).unwrap_err().code,
-                "ERR_MODULE_GRAPH_LIMIT");
-            assert_eq!((budget.sites, budget.ast_nodes, budget.evidence_bytes, budget.search_path_bytes),
-                (3, 5, 7, bytes));
+            assert_eq!(
+                cache
+                    .scan(
+                        &mut parser,
+                        "shared.cjs",
+                        &source,
+                        SourceLanguage::JavaScript,
+                        &mut budget
+                    )
+                    .unwrap_err()
+                    .code,
+                "ERR_MODULE_GRAPH_LIMIT"
+            );
+            assert_eq!(
+                (
+                    budget.sites,
+                    budget.ast_nodes,
+                    budget.evidence_bytes,
+                    budget.search_path_bytes
+                ),
+                (3, 5, 7, bytes)
+            );
         }
     }
 

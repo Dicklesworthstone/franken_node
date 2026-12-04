@@ -1082,7 +1082,9 @@ impl fmt::Display for NativeSessionDrainArchiveError {
             Self::CensusSignatureInvalid => "original native drain census signature is invalid",
             Self::TerminalSignatureInvalid => "original native drain terminal signature is invalid",
             Self::ExpectedArchiveDigestInvalid => "expected native drain archive digest is invalid",
-            Self::ExpectedArchiveDigestMismatch => "native drain archive differs from its pinned digest",
+            Self::ExpectedArchiveDigestMismatch => {
+                "native drain archive differs from its pinned digest"
+            }
         })
     }
 }
@@ -1168,7 +1170,9 @@ fn drain_project_identity(value: &str) -> Option<DrainProjectIdentity<'_>> {
             rest.split('/').collect::<Vec<_>>()
         };
         if components.len() + 1 > 128
-            || components.iter().any(|part| matches!(*part, "" | "." | ".."))
+            || components
+                .iter()
+                .any(|part| matches!(*part, "" | "." | ".."))
         {
             return None;
         }
@@ -1232,7 +1236,9 @@ fn drain_project_identity(value: &str) -> Option<DrainProjectIdentity<'_>> {
         rest.split('\\').collect::<Vec<_>>()
     };
     if components.len() + 2 > 128
-        || components.iter().any(|part| matches!(*part, "" | "." | ".."))
+        || components
+            .iter()
+            .any(|part| matches!(*part, "" | "." | ".."))
     {
         return None;
     }
@@ -1247,7 +1253,10 @@ fn archived_nonce_shape(value: &str) -> bool {
     }
     let value = match value.len() {
         36 => value,
-        38 => match value.strip_prefix('{').and_then(|value| value.strip_suffix('}')) {
+        38 => match value
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+        {
             Some(value) => value,
             None => return false,
         },
@@ -1337,7 +1346,10 @@ fn archive_signature_payload(archive: &DrainArchive) -> DrainArchiveResult<Vec<u
         entries_sha256: &archive.entries_sha256,
         signing_public_key_hex: &archive.signing_public_key_hex,
     })?;
-    Ok(drain_archive_preimage(DRAIN_ARCHIVE_SIGNATURE_DOMAIN, &bytes))
+    Ok(drain_archive_preimage(
+        DRAIN_ARCHIVE_SIGNATURE_DOMAIN,
+        &bytes,
+    ))
 }
 
 fn archive_signature(encoded: &str) -> DrainArchiveResult<Signature> {
@@ -1360,7 +1372,8 @@ fn verify_archived_drain(
     if entry.state_json.len() > MAX_DRAIN_ARCHIVE_STATE_BYTES {
         return Err(Error::InputTooLarge);
     }
-    let value = decode_evidence_json(entry.state_json.as_bytes()).map_err(|_| Error::JsonInvalid)?;
+    let value =
+        decode_evidence_json(entry.state_json.as_bytes()).map_err(|_| Error::JsonInvalid)?;
     let drain: ArchivedDrain = serde_json::from_value(value).map_err(|_| Error::JsonInvalid)?;
     if drain.drain_id != entry.drain_id
         || drain.project_root != entry.project_root
@@ -1374,20 +1387,35 @@ fn verify_archived_drain(
         || drain.fence_held
         || !drain.maintenance_hold_ids.is_empty()
         || drain.session_nonces.len() > MAX_DRAIN_ARCHIVE_POPULATION
-        || drain.session_nonces.iter().any(|nonce| !archived_nonce_shape(nonce))
-        || drain.session_nonces.windows(2).any(|pair| pair[0] >= pair[1])
+        || drain
+            .session_nonces
+            .iter()
+            .any(|nonce| !archived_nonce_shape(nonce))
+        || drain
+            .session_nonces
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
         || drain.actions.action_count > MAX_ACTIONS
         || !digest_shape(&drain.actions.actions_sha256)
     {
         return Err(Error::DrainInvalid);
     }
     let census_signature = archive_signature(
-        drain.census_signature_hex.as_deref().ok_or(Error::DrainInvalid)?,
+        drain
+            .census_signature_hex
+            .as_deref()
+            .ok_or(Error::DrainInvalid)?,
     )?;
     root.verify_strict(&archived_census_payload(&drain)?, &census_signature)
         .map_err(|_| Error::CensusSignatureInvalid)?;
-    let checkpoint = drain.attested_checkpoint.as_ref().ok_or(Error::DrainInvalid)?;
-    let attestation = checkpoint.supervisor_attestation.as_ref().ok_or(Error::DrainInvalid)?;
+    let checkpoint = drain
+        .attested_checkpoint
+        .as_ref()
+        .ok_or(Error::DrainInvalid)?;
+    let attestation = checkpoint
+        .supervisor_attestation
+        .as_ref()
+        .ok_or(Error::DrainInvalid)?;
     let mut population = Sha256::new();
     population.update(b"franken-node/local-native-drain-population/v1\0");
     population.update((drain.session_nonces.len() as u64).to_be_bytes());
@@ -1405,7 +1433,10 @@ fn verify_archived_drain(
         || checkpoint.pending_sessions != 0
         || checkpoint.indeterminate_sessions != 0
         || checkpoint.fence_held
-        || !ct_equal(&checkpoint.session_set_sha256, &hex::encode(population.finalize()))
+        || !ct_equal(
+            &checkpoint.session_set_sha256,
+            &hex::encode(population.finalize()),
+        )
         || attestation.schema_version != "franken-node/native-session-drain-attestation/v1"
         || attestation.drain_id != drain.drain_id
         || attestation.generation != drain.generation
@@ -1413,7 +1444,10 @@ fn verify_archived_drain(
         || attestation.zone_id != drain.zone_id
         || !timestamp_shape(attestation.observed_at)
         || !ct_equal(&attestation.product_root_key_id, root_key_id)
-        || !ct_equal(&attestation.project_root_sha256, &hex::encode(Sha256::digest(project)))
+        || !ct_equal(
+            &attestation.project_root_sha256,
+            &hex::encode(Sha256::digest(project)),
+        )
         || !ct_equal(
             &attestation.checkpoint_sha256,
             &checkpoint_digest(checkpoint).map_err(|_| Error::DrainInvalid)?,
@@ -1479,7 +1513,10 @@ pub fn verify_native_session_drain_archive(
     if drain_archive_json(&archive)?.len() > MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES {
         return Err(Error::InputTooLarge);
     }
-    if !ct_equal(&archive.entries_sha256, &archive_entries_digest(&archive.entries)?) {
+    if !ct_equal(
+        &archive.entries_sha256,
+        &archive_entries_digest(&archive.entries)?,
+    ) {
         return Err(Error::ArchiveInvalid);
     }
     trusted_product_root
@@ -1504,7 +1541,9 @@ pub fn verify_native_session_drain_archive(
         }
         let project = drain_project_identity(&entry.project_root).ok_or(Error::DrainInvalid)?;
         let identity = (project.clone(), entry.generation, entry.drain_id.as_str());
-        if previous.as_ref().is_some_and(|previous| previous >= &identity)
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous >= &identity)
             || !identities.insert(entry.drain_id.as_str())
             || !generations.insert((project.clone(), entry.generation))
         {
@@ -1526,7 +1565,9 @@ pub fn verify_native_session_drain_archive(
         archive_sha256,
         signer_public_key_hex: key_hex,
         product_root_key_id: key_id,
-        archived_at: archive.archived_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        archived_at: archive
+            .archived_at
+            .to_rfc3339_opts(SecondsFormat::AutoSi, true),
         drain_count: archive.drain_count,
         project_count: projects.len(),
         original_census_signatures_verified: true,
@@ -1550,7 +1591,8 @@ mod drain_archive_tests {
     fn sign_originals(drain: &mut ArchivedDrain) {
         let key = root();
         drain.census_signature_hex = Some(hex::encode(
-            key.sign(&archived_census_payload(drain).unwrap()).to_bytes(),
+            key.sign(&archived_census_payload(drain).unwrap())
+                .to_bytes(),
         ));
         let mut population = Sha256::new();
         population.update(b"franken-node/local-native-drain-population/v1\0");
@@ -1584,8 +1626,10 @@ mod drain_archive_tests {
             checkpoint_sha256: checkpoint_digest(&checkpoint).unwrap(),
             signature_hex: String::new(),
         };
-        attestation.signature_hex =
-            hex::encode(key.sign(&signature_payload(&attestation).unwrap()).to_bytes());
+        attestation.signature_hex = hex::encode(
+            key.sign(&signature_payload(&attestation).unwrap())
+                .to_bytes(),
+        );
         checkpoint.supervisor_attestation = Some(attestation);
         drain.attested_checkpoint = Some(checkpoint);
     }
@@ -1620,7 +1664,9 @@ mod drain_archive_tests {
     fn resign(archive: &mut DrainArchive) {
         archive.entries_sha256 = archive_entries_digest(&archive.entries).unwrap();
         archive.signature_hex = hex::encode(
-            root().sign(&archive_signature_payload(archive).unwrap()).to_bytes(),
+            root()
+                .sign(&archive_signature_payload(archive).unwrap())
+                .to_bytes(),
         );
     }
 
@@ -1672,7 +1718,14 @@ mod drain_archive_tests {
         assert!(!facts.historical_completeness);
         assert!(!facts.latest_generation_retention_proven);
         let output = serde_json::to_string(&facts).unwrap();
-        for private in ["/private", "private-node", "private-zone", "private-operator", "private retention", "12345678-1234"] {
+        for private in [
+            "/private",
+            "private-node",
+            "private-zone",
+            "private-operator",
+            "private retention",
+            "12345678-1234",
+        ] {
             assert!(!output.contains(private));
         }
         // Empty cohorts and zero-action snapshots are valid historical proofs.
@@ -1704,7 +1757,11 @@ mod drain_archive_tests {
             Err(Error::ExpectedArchiveDigestInvalid)
         );
         assert_eq!(
-            verify_native_session_drain_archive(&raw, &SigningKey::from_bytes(&[18; 32]).verifying_key(), None),
+            verify_native_session_drain_archive(
+                &raw,
+                &SigningKey::from_bytes(&[18; 32]).verifying_key(),
+                None
+            ),
             Err(Error::SignerUntrusted)
         );
         let mut changed = archive;
@@ -1722,16 +1779,21 @@ mod drain_archive_tests {
     fn resigning_archive_cannot_replace_original_census_or_terminal_signatures() {
         use NativeSessionDrainArchiveError as Error;
         let mut census = fixture();
-        change_state(&mut census, |state| state["node_id"] = json!("changed-node"));
+        change_state(&mut census, |state| {
+            state["node_id"] = json!("changed-node")
+        });
         assert_eq!(verify(&census), Err(Error::CensusSignatureInvalid));
         let mut terminal = fixture();
         change_state(&mut terminal, |state| {
-            state["attested_checkpoint"]["supervisor_attestation"]["observed_at"] = json!("2026-01-01T00:00:00Z");
+            state["attested_checkpoint"]["supervisor_attestation"]["observed_at"] =
+                json!("2026-01-01T00:00:00Z");
         });
         assert_eq!(verify(&terminal), Err(Error::TerminalSignatureInvalid));
         for field in ["census_signature_hex", "attested_checkpoint"] {
             let mut missing = fixture();
-            change_state(&mut missing, |state| { state.as_object_mut().unwrap().remove(field); });
+            change_state(&mut missing, |state| {
+                state.as_object_mut().unwrap().remove(field);
+            });
             assert_eq!(verify(&missing), Err(Error::DrainInvalid));
         }
     }
@@ -1751,14 +1813,35 @@ mod drain_archive_tests {
                 7 => state["attested_checkpoint"]["admitted_sessions"] = json!(2),
                 8 => state["attested_checkpoint"]["applied_actions"]["action_count"] = json!(3),
                 9 => state["attested_checkpoint"]["session_set_sha256"] = json!("00".repeat(32)),
-                10 => state["attested_checkpoint"]["supervisor_attestation"]["project_root_sha256"] = json!("00".repeat(32)),
-                11 => state["attested_checkpoint"]["supervisor_attestation"]["generation"] = json!(2),
-                12 => state["attested_checkpoint"]["supervisor_attestation"]["drain_id"] = json!("00000000-0000-0000-0000-000000000002"),
-                13 => state["attested_checkpoint"]["supervisor_attestation"]["node_id"] = json!("other-node"),
-                14 => state["attested_checkpoint"]["supervisor_attestation"]["zone_id"] = json!("other-zone"),
-                _ => state["attested_checkpoint"]["supervisor_attestation"]["product_root_key_id"] = json!(format!("ed25519:{}", "00".repeat(32))),
+                10 => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["project_root_sha256"] =
+                        json!("00".repeat(32))
+                }
+                11 => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["generation"] = json!(2)
+                }
+                12 => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["drain_id"] =
+                        json!("00000000-0000-0000-0000-000000000002")
+                }
+                13 => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["node_id"] =
+                        json!("other-node")
+                }
+                14 => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["zone_id"] =
+                        json!("other-zone")
+                }
+                _ => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["product_root_key_id"] =
+                        json!(format!("ed25519:{}", "00".repeat(32)))
+                }
             });
-            assert_eq!(verify(&archive), Err(NativeSessionDrainArchiveError::DrainInvalid), "mutation {mutation}");
+            assert_eq!(
+                verify(&archive),
+                Err(NativeSessionDrainArchiveError::DrainInvalid),
+                "mutation {mutation}"
+            );
         }
     }
 
@@ -1767,26 +1850,55 @@ mod drain_archive_tests {
         use NativeSessionDrainArchiveError as Error;
         let archive = fixture();
         let raw = serde_json::to_string(&archive).unwrap();
-        let duplicate = raw.replacen("\"drain_count\":1", "\"drain_count\":0,\"drain_count\":1", 1);
+        let duplicate = raw.replacen(
+            "\"drain_count\":1",
+            "\"drain_count\":0,\"drain_count\":1",
+            1,
+        );
         assert_ne!(raw, duplicate);
-        assert_eq!(verify_native_session_drain_archive(duplicate.as_bytes(), &root().verifying_key(), None), Err(Error::JsonInvalid));
+        assert_eq!(
+            verify_native_session_drain_archive(
+                duplicate.as_bytes(),
+                &root().verifying_key(),
+                None
+            ),
+            Err(Error::JsonInvalid)
+        );
         let mut outer: Value = serde_json::from_str(&raw).unwrap();
         outer["assert_current_quiescence"] = json!(true);
-        assert_eq!(verify_native_session_drain_archive(&serde_json::to_vec(&outer).unwrap(), &root().verifying_key(), None), Err(Error::JsonInvalid));
+        assert_eq!(
+            verify_native_session_drain_archive(
+                &serde_json::to_vec(&outer).unwrap(),
+                &root().verifying_key(),
+                None
+            ),
+            Err(Error::JsonInvalid)
+        );
         for mutation in 0..5 {
             let mut inner = fixture();
             if mutation == 0 {
-                inner.entries[0].state_json = inner.entries[0].state_json.replacen("\"generation\":1", "\"generation\":0,\"generation\":1", 1);
+                inner.entries[0].state_json = inner.entries[0].state_json.replacen(
+                    "\"generation\":1",
+                    "\"generation\":0,\"generation\":1",
+                    1,
+                );
                 resign(&mut inner);
             } else {
                 change_state(&mut inner, |state| match mutation {
                     1 => state["assert_current_quiescence"] = json!(true),
                     2 => state["actions"]["assert_applied"] = json!(true),
                     3 => state["attested_checkpoint"]["assert_terminal"] = json!(true),
-                    _ => state["attested_checkpoint"]["supervisor_attestation"]["embedded_authority"] = json!(true),
+                    _ => {
+                        state["attested_checkpoint"]["supervisor_attestation"]["embedded_authority"] =
+                            json!(true)
+                    }
                 });
             }
-            assert_eq!(verify(&inner), Err(Error::JsonInvalid), "mutation {mutation}");
+            assert_eq!(
+                verify(&inner),
+                Err(Error::JsonInvalid),
+                "mutation {mutation}"
+            );
         }
     }
 
@@ -1812,22 +1924,56 @@ mod drain_archive_tests {
 
     #[test]
     fn foreign_paths_are_lexical_and_never_interpreted_on_the_verifier_host() {
-        for path in ["/", "/private/project", r"C:\private\project", r"\\server\share\project", r"\\?\C:\private\project"] {
-            assert!(verify(&archive(vec![entry(path, 1, 1)])).is_ok(), "valid {path}");
+        for path in [
+            "/",
+            "/private/project",
+            r"C:\private\project",
+            r"\\server\share\project",
+            r"\\?\C:\private\project",
+        ] {
+            assert!(
+                verify(&archive(vec![entry(path, 1, 1)])).is_ok(),
+                "valid {path}"
+            );
         }
-        for path in ["relative", "/scope/../other", "/scope/./other", "/scope//other", "/scope/", r"C:\scope\..\other", r"C:/scope", "\0"] {
-            assert!(verify(&archive(vec![entry(path, 1, 1)])).is_err(), "invalid {path}");
+        for path in [
+            "relative",
+            "/scope/../other",
+            "/scope/./other",
+            "/scope//other",
+            "/scope/",
+            r"C:\scope\..\other",
+            r"C:/scope",
+            "\0",
+        ] {
+            assert!(
+                verify(&archive(vec![entry(path, 1, 1)])).is_err(),
+                "invalid {path}"
+            );
         }
-        let windows = archive(vec![entry(r"C:\scope\a\b", 1, 1), entry(r"C:\scope\a-b", 1, 2)]);
+        let windows = archive(vec![
+            entry(r"C:\scope\a\b", 1, 1),
+            entry(r"C:\scope\a-b", 1, 2),
+        ]);
         assert!(verify(&windows).is_ok());
         let duplicate = archive(vec![entry(r"C:\scope", 1, 1), entry(r"c:\scope", 1, 2)]);
-        assert_eq!(verify(&duplicate), Err(NativeSessionDrainArchiveError::ArchiveInvalid));
+        assert_eq!(
+            verify(&duplicate),
+            Err(NativeSessionDrainArchiveError::ArchiveInvalid)
+        );
     }
 
     #[test]
     fn malformed_shapes_and_resource_budgets_fail_closed() {
         use NativeSessionDrainArchiveError as Error;
-        assert_eq!(verify_native_session_drain_archive(&vec![b' '; MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES + 1], &root().verifying_key(), None), Err(Error::InputTooLarge));
+        assert_eq!(
+            verify_native_session_drain_archive(
+                &vec![b' '; MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES + 1],
+                &root().verifying_key(),
+                None
+            ),
+            Err(Error::InputTooLarge)
+        );
         let mut oversized = fixture();
         oversized.entries[0].state_json = " ".repeat(MAX_DRAIN_ARCHIVE_STATE_BYTES + 1);
         resign(&mut oversized);
@@ -1842,11 +1988,25 @@ mod drain_archive_tests {
             change_state(&mut malformed, |state| match mutation {
                 0 => state["session_nonces"] = json!(["urn:uuid:12345678123412341234123456789abc"]),
                 1 => state["session_nonces"] = json!(["{12345678123412341234123456789abc}"]),
-                2 => state["session_nonces"] = json!(["12345678-1234-1234-1234-123456789abc", "12345678-1234-1234-1234-123456789abc"]),
+                2 => {
+                    state["session_nonces"] = json!([
+                        "12345678-1234-1234-1234-123456789abc",
+                        "12345678-1234-1234-1234-123456789abc"
+                    ])
+                }
                 3 => state["actions"]["action_count"] = json!(MAX_ACTIONS + 1),
-                4 => state["attested_checkpoint"]["supervisor_attestation"]["observed_at"] = json!("2016-12-31T23:59:60Z"),
-                5 => state["attested_checkpoint"]["supervisor_attestation"]["observed_at"] = json!("+10000-01-01T00:00:00Z"),
-                _ => state["attested_checkpoint"]["supervisor_attestation"]["signature_hex"] = json!("AA".repeat(64)),
+                4 => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["observed_at"] =
+                        json!("2016-12-31T23:59:60Z")
+                }
+                5 => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["observed_at"] =
+                        json!("+10000-01-01T00:00:00Z")
+                }
+                _ => {
+                    state["attested_checkpoint"]["supervisor_attestation"]["signature_hex"] =
+                        json!("AA".repeat(64))
+                }
             });
             assert!(verify(&malformed).is_err(), "malformed {mutation}");
         }
@@ -2595,7 +2755,10 @@ mod tests {
                 Err(FleetQuiescenceError::EpochProofInvalid)
             );
             let mut stripped = response.clone();
-            stripped["certificate"].as_object_mut().unwrap().remove(field);
+            stripped["certificate"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
             assert_eq!(
                 verify_epoch(&stripped, &policy, &trust),
                 Err(FleetQuiescenceError::EpochProofInvalid)

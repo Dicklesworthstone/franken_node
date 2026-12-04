@@ -217,7 +217,10 @@ fn native_migration_smoke_preserves_script_arguments_without_changing_process_re
             .args(["migrate", "validate"])
             .arg(project.path())
             .arg("--json")
-            .env("FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION", "false")
+            .env(
+                "FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION",
+                "false",
+            )
             .env_remove("FRANKEN_NODE_ALLOW_DEGRADED_RUNTIME_FALLBACK")
             .env_remove("FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE");
         let output = native_smoke_supervisor::run_command_with_timeout(

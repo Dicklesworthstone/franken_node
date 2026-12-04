@@ -161,8 +161,11 @@ fn verification_report_exercises_rust_scanner_contract() {
 fn locked_transitive_native_addon_uses_its_actual_identity_and_selected_version() {
     let root = tempdir().unwrap();
     let project = root.path();
-    std::fs::write(project.join("package.json"),
-        r#"{"name":"service","dependencies":{"image-service":"1"}}"#).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"name":"service","dependencies":{"image-service":"1"}}"#,
+    )
+    .unwrap();
     std::fs::write(project.join("package-lock.json"), r#"{
         "lockfileVersion":3,
         "packages":{
@@ -174,9 +177,13 @@ fn locked_transitive_native_addon_uses_its_actual_identity_and_selected_version(
     let report = scan_project_at(project, "fixed").unwrap();
     assert_eq!(report.dependencies.len(), 2);
     assert!(report.dependencies.iter().any(|dep| dep.name == "sharp"
-        && dep.version.as_deref() == Some("0.33.5") && dep.has_native_addon));
+        && dep.version.as_deref() == Some("0.33.5")
+        && dep.has_native_addon));
     assert_eq!(report.summary.risk_distribution.critical, 1);
-    assert_eq!(report.summary.migration_readiness, MigrationReadiness::NotReady);
+    assert_eq!(
+        report.summary.migration_readiness,
+        MigrationReadiness::NotReady
+    );
     std::fs::write(project.join("npm-shrinkwrap.json"), "{").unwrap();
     assert!(scan_project_at(project, "fixed").is_err());
 }
@@ -184,10 +191,16 @@ fn locked_transitive_native_addon_uses_its_actual_identity_and_selected_version(
 #[test]
 fn optional_native_dependency_blocks_manifest_only_projects() {
     let root = tempdir().unwrap();
-    std::fs::write(root.path().join("package.json"),
-        r#"{"optionalDependencies":{"codec":"npm:sharp@^0.33"},"peerDependencies":{"host":"^1"}}"#).unwrap();
+    std::fs::write(
+        root.path().join("package.json"),
+        r#"{"optionalDependencies":{"codec":"npm:sharp@^0.33"},"peerDependencies":{"host":"^1"}}"#,
+    )
+    .unwrap();
     let report = scan_project_at(root.path(), "fixed").unwrap();
     assert_eq!(report.dependencies.len(), 2);
-    assert_eq!(report.summary.migration_readiness, MigrationReadiness::NotReady);
+    assert_eq!(
+        report.summary.migration_readiness,
+        MigrationReadiness::NotReady
+    );
     assert!(scan_project_at(root.path().join("absent"), "fixed").is_err());
 }

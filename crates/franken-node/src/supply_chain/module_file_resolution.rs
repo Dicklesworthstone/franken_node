@@ -1130,14 +1130,9 @@ impl Resolver {
                     if let Some(manifest) = self.manifest(&package)?
                         && manifest.exports
                     {
-                        return self.mapping(
-                            &package,
-                            &manifest,
-                            MapKind::Exports,
-                            &subpath,
-                            mode,
-                            depth,
-                        ).map(Some);
+                        return self
+                            .mapping(&package, &manifest, MapKind::Exports, &subpath, mode, depth)
+                            .map(Some);
                     }
                     if lookup == PackageLookup::PackageUrl {
                         if subpath == "." {
@@ -1850,7 +1845,11 @@ mod tests {
         let app = "nested/app.cjs";
         let shadow = "nested/node_modules/kit";
         let outer = "node_modules/kit/feature.cjs";
-        put(root.path(), app, b"module.exports = require('kit/feature.cjs');");
+        put(
+            root.path(),
+            app,
+            b"module.exports = require('kit/feature.cjs');",
+        );
         put(root.path(), outer, b"module.exports = 42;");
         put(root.path(), shadow, b"");
         File::options()
@@ -1864,18 +1863,32 @@ mod tests {
             let selected = run(root.path(), app, "kit/feature.cjs", mode);
             assert_eq!(selected.report.path, outer);
             assert_eq!(selected.source_bytes(), b"module.exports = 42;");
-            let observed = selected.report.probes.iter()
-                .find(|probe| probe.path == shadow).unwrap();
+            let observed = selected
+                .report
+                .probes
+                .iter()
+                .find(|probe| probe.path == shadow)
+                .unwrap();
             assert_eq!(observed.kind, ProbeKind::FileMetadata);
             assert!(observed.bytes.is_none() && observed.sha256.is_none());
         }
         assert_eq!(
-            rejected(root.path(), app, "./node_modules/kit/", ResolutionMode::Require),
+            rejected(
+                root.path(),
+                app,
+                "./node_modules/kit/",
+                ResolutionMode::Require
+            ),
             "MODULE_NOT_FOUND"
         );
         // A load that actually selects the large file still enforces the cap.
         assert_eq!(
-            rejected(root.path(), app, "./node_modules/kit", ResolutionMode::Require),
+            rejected(
+                root.path(),
+                app,
+                "./node_modules/kit",
+                ResolutionMode::Require
+            ),
             "ERR_MODULE_RESOLUTION_LIMIT"
         );
 
@@ -2417,7 +2430,11 @@ mod tests {
         for (path, suffix, expected) in [
             (asset, "", br#"{"value":42}"#.as_slice()),
             (tagged, "", b"module.exports = 17;".as_slice()),
-            (tagged, "?version=urn:one", b"module.exports = 17;".as_slice()),
+            (
+                tagged,
+                "?version=urn:one",
+                b"module.exports = 17;".as_slice(),
+            ),
         ] {
             let id = source_graph::ModuleId {
                 path: path.into(),
@@ -2474,9 +2491,12 @@ mod tests {
             );
         }
         put(root.path(), "app.mjs", b"import.meta.resolve('#dir');");
-        let graph =
-            source_graph::capture(root.path(), "app.mjs", source_graph::GraphOptions::default())
-                .unwrap();
+        let graph = source_graph::capture(
+            root.path(),
+            "app.mjs",
+            source_graph::GraphOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
             graph.report().edges[0].resolved_url,
             Some(source_graph::ResolutionUrl::File {
@@ -4343,18 +4363,39 @@ import 'tool/value.mjs/';"#,
     #[test]
     fn directory_resolution_preserves_literal_main_and_commonjs_candidate_order() {
         for (main, files, expected) in [
-            (" entry.js ", vec![" entry.js ", "entry.js", "index.js"], " entry.js "),
+            (
+                " entry.js ",
+                vec![" entry.js ", "entry.js", "index.js"],
+                " entry.js ",
+            ),
             (" ", vec![" ", "index.js"], " "),
             ("start", vec!["start", "start.js", "start.json"], "start"),
-            ("start", vec!["start.js", "start.json", "start.node"], "start.js"),
-            ("start", vec!["start.json", "start.node", "index.js"], "start.json"),
+            (
+                "start",
+                vec!["start.js", "start.json", "start.node"],
+                "start.js",
+            ),
+            (
+                "start",
+                vec!["start.json", "start.node", "index.js"],
+                "start.json",
+            ),
             ("start", vec!["start.node", "index.js"], "start.node"),
             (
                 "lib",
-                vec!["lib/index.js", "lib/index.json", "lib/alternate.js", "index.js"],
+                vec![
+                    "lib/index.js",
+                    "lib/index.json",
+                    "lib/alternate.js",
+                    "index.js",
+                ],
                 "lib/index.js",
             ),
-            ("lib", vec!["lib/index.json", "lib/index.node"], "lib/index.json"),
+            (
+                "lib",
+                vec!["lib/index.json", "lib/index.node"],
+                "lib/index.json",
+            ),
             ("lib", vec!["lib/index.node", "index.js"], "lib/index.node"),
             ("lib/", vec!["lib.js", "lib/index.js"], "lib.js"),
             ("lib/.", vec!["lib.js", "lib/index.js"], "lib.js"),
@@ -4383,7 +4424,11 @@ import 'tool/value.mjs/';"#,
             let captured = run(root.path(), "app.js", "pkg", ResolutionMode::Require);
             let expected = format!("node_modules/pkg/{expected}");
             assert_eq!(captured.report.path, expected, "main={main:?}");
-            assert_eq!(captured.source_bytes(), expected.as_bytes(), "main={main:?}");
+            assert_eq!(
+                captured.source_bytes(),
+                expected.as_bytes(),
+                "main={main:?}"
+            );
         }
     }
 

@@ -30,7 +30,10 @@ impl<'a> Inputs<'a> {
                 _ => 0,
             };
             let end = offset + length;
-            entries.insert(input.path.as_str(), (&input.content, &frame.payload[offset..end]));
+            entries.insert(
+                input.path.as_str(),
+                (&input.content, &frame.payload[offset..end]),
+            );
             offset = end;
         }
         Self { entries }
@@ -60,7 +63,9 @@ impl<'a> Inputs<'a> {
                 _ => resolved.push(part),
             }
             let candidate = resolved.join("/");
-            let (&recorded, &(content, source)) = self.entries.get_key_value(candidate.as_str())
+            let (&recorded, &(content, source)) = self
+                .entries
+                .get_key_value(candidate.as_str())
                 .ok_or_else(|| invalid(FIELD, "source capsule entry observation is missing"))?;
             current = match content {
                 Content::Missing => Observation::Missing,
@@ -70,15 +75,23 @@ impl<'a> Inputs<'a> {
                 Content::Symlink { target, .. } => {
                     links += 1;
                     if links > MAX_LINK_HOPS {
-                        return Err(invalid(FIELD, "source capsule entry exceeds its link bound"));
+                        return Err(invalid(
+                            FIELD,
+                            "source capsule entry exceeds its link bound",
+                        ));
                     }
                     resolved.pop();
                     let components = target.split('/');
                     if resolved.len() + components.clone().count() + pending.len() > MAX_PATH_DEPTH
-                        || candidate.len() + target.len()
-                            + pending.iter().map(|part| part.len() + 1).sum::<usize>() > MAX_PATH_BYTES
+                        || candidate.len()
+                            + target.len()
+                            + pending.iter().map(|part| part.len() + 1).sum::<usize>()
+                            > MAX_PATH_BYTES
                     {
-                        return Err(invalid(FIELD, "source capsule entry exceeds its path bound"));
+                        return Err(invalid(
+                            FIELD,
+                            "source capsule entry exceeds its path bound",
+                        ));
                     }
                     for component in components.rev() {
                         pending.push_front(component);
@@ -95,41 +108,72 @@ impl<'a> Inputs<'a> {
         match self.lookup(path)? {
             Observation::File(path, source) => Ok(Some((path, source))),
             Observation::Missing | Observation::Directory(_) => Ok(None),
-            Observation::Metadata => Err(invalid(FIELD, "selected capsule entry lacks source bytes")),
+            Observation::Metadata => {
+                Err(invalid(FIELD, "selected capsule entry lacks source bytes"))
+            }
         }
     }
 
     fn directory_file(&self, directory: &str) -> Result<(&'a str, &'a [u8])> {
         let join = |name: &str| {
-            if directory.is_empty() { name.to_owned() } else { format!("{directory}/{name}") }
+            if directory.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{directory}/{name}")
+            }
         };
         let manifest = join("package.json");
         let mut candidates = Vec::new();
-        if matches!(self.entries.get(manifest.as_str()), Some((Content::Symlink { .. }, _))) {
+        if matches!(
+            self.entries.get(manifest.as_str()),
+            Some((Content::Symlink { .. }, _))
+        ) {
             return Err(invalid(FIELD, "directory entry manifest is a symlink"));
         }
         match self.lookup(&manifest)? {
             Observation::Missing => {}
             Observation::File(_, source) => {
                 let value = crate::incident_bundle::decode_evidence_json_with_limit(
-                    source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source), MAX_MANIFEST_BYTES,
-                ).map_err(|_| invalid(FIELD, "invalid captured package manifest"))?;
+                    source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source),
+                    MAX_MANIFEST_BYTES,
+                )
+                .map_err(|_| invalid(FIELD, "invalid captured package manifest"))?;
                 validate_manifest_bounds(&value)?;
-                let package = value.as_object().ok_or_else(|| invalid(FIELD, "invalid captured package manifest"))?;
+                let package = value
+                    .as_object()
+                    .ok_or_else(|| invalid(FIELD, "invalid captured package manifest"))?;
                 if ["name", "main", "type"].iter().any(|key| {
-                    package.get(*key).is_some_and(|value| !value.is_null() && !value.is_string())
+                    package
+                        .get(*key)
+                        .is_some_and(|value| !value.is_null() && !value.is_string())
                 }) {
                     return Err(invalid(FIELD, "invalid captured package manifest field"));
                 }
-                if let Some(main) = package.get("main").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    if main.starts_with('/') || main.contains(['\\', ':']) || main.chars().any(char::is_control)
+                if let Some(main) = package
+                    .get("main")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if main.starts_with('/')
+                        || main.contains(['\\', ':'])
+                        || main.chars().any(char::is_control)
                         || main.split('/').any(|s| s == "..")
                     {
-                        return Err(invalid(FIELD, "directory entry main is outside its package"));
+                        return Err(invalid(
+                            FIELD,
+                            "directory entry main is outside its package",
+                        ));
                     }
-                    let main = main.split('/').filter(|part| !matches!(*part, "" | ".")).collect::<Vec<_>>().join("/");
+                    let main = main
+                        .split('/')
+                        .filter(|part| !matches!(*part, "" | "."))
+                        .collect::<Vec<_>>()
+                        .join("/");
                     if main.is_empty() || !valid_path(&main) || operator_control_path(&main) {
-                        return Err(invalid(FIELD, "directory entry main is not a contained file operand"));
+                        return Err(invalid(
+                            FIELD,
+                            "directory entry main is not a contained file operand",
+                        ));
                     }
                     let base = join(&main);
                     candidates.push(base.clone());
@@ -141,7 +185,12 @@ impl<'a> Inputs<'a> {
                     }
                 }
             }
-            _ => return Err(invalid(FIELD, "directory entry manifest is not a captured file")),
+            _ => {
+                return Err(invalid(
+                    FIELD,
+                    "directory entry manifest is not a captured file",
+                ));
+            }
         }
         for ext in [".js", ".json", ".node"] {
             candidates.push(join(&format!("index{ext}")));
@@ -149,14 +198,22 @@ impl<'a> Inputs<'a> {
         for candidate in candidates {
             if let Some((physical, source)) = self.candidate(&candidate)? {
                 if !directory.is_empty()
-                    && !physical.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/'))
+                    && !physical
+                        .strip_prefix(directory)
+                        .is_some_and(|rest| rest.starts_with('/'))
                 {
-                    return Err(invalid(FIELD, "directory entry escapes its selected package"));
+                    return Err(invalid(
+                        FIELD,
+                        "directory entry escapes its selected package",
+                    ));
                 }
                 return Ok((physical, source));
             }
         }
-        Err(invalid(FIELD, "source capsule has no selected directory entry"))
+        Err(invalid(
+            FIELD,
+            "source capsule has no selected directory entry",
+        ))
     }
 }
 
@@ -172,7 +229,10 @@ fn validate_manifest_bounds(value: &Value) -> Result<()> {
     while let Some((item, depth)) = pending.pop() {
         count += 1;
         if count > 65_536 || depth > 64 {
-            return Err(invalid(FIELD, "directory entry manifest exceeds its structure bounds"));
+            return Err(invalid(
+                FIELD,
+                "directory entry manifest exceeds its structure bounds",
+            ));
         }
         match item {
             Value::Array(values) if values.len() <= 4096 => {
@@ -182,7 +242,10 @@ fn validate_manifest_bounds(value: &Value) -> Result<()> {
                 pending.extend(values.values().map(|child| (child, depth + 1)));
             }
             Value::Array(_) | Value::Object(_) => {
-                return Err(invalid(FIELD, "directory entry manifest exceeds its member bound"));
+                return Err(invalid(
+                    FIELD,
+                    "directory entry manifest exceeds its member bound",
+                ));
             }
             _ => {}
         }
@@ -200,26 +263,47 @@ impl VerifiedFrame<'_> {
             Observation::Directory(directory) => {
                 // Keep byte-only inspection of historical file captures intact.
                 // A directory launch cannot use or traverse operator controls.
-                if operator_control_path(operand) || self.header.inputs.iter().any(|input| {
-                    operator_control_path(&input.path) || matches!(&input.content,
+                if operator_control_path(operand)
+                    || self.header.inputs.iter().any(|input| {
+                        operator_control_path(&input.path)
+                            || matches!(&input.content,
                         Content::Symlink { target, .. } if operator_control_path(target))
-                }) {
-                    return Err(invalid(FIELD, "directory entry references reserved operator state"));
+                    })
+                {
+                    return Err(invalid(
+                        FIELD,
+                        "directory entry references reserved operator state",
+                    ));
                 }
-                let sibling = if exact.is_empty() { None } else { inputs.candidate(&format!("{exact}.js"))? };
+                let sibling = if exact.is_empty() {
+                    None
+                } else {
+                    inputs.candidate(&format!("{exact}.js"))?
+                };
                 let (path, source) = match sibling {
                     Some(file) => file,
                     None => inputs.directory_file(directory)?,
                 };
                 (path, source, true)
             }
-            _ => return Err(invalid(FIELD, "source capsule entry is not a captured file")),
+            _ => {
+                return Err(invalid(
+                    FIELD,
+                    "source capsule entry is not a captured file",
+                ));
+            }
         };
-        Ok(Selection { physical, source, directory_operand })
+        Ok(Selection {
+            physical,
+            source,
+            directory_operand,
+        })
     }
 
     pub(super) fn recorded_file(&self, path: &str) -> Result<(&str, &[u8])> {
-        Inputs::new(self).candidate(path)?.ok_or_else(|| invalid(FIELD, "source capsule entry is not a captured file"))
+        Inputs::new(self)
+            .candidate(path)?
+            .ok_or_else(|| invalid(FIELD, "source capsule entry is not a captured file"))
     }
 
     pub(super) fn matches_admitted_entry(&self, signed: &str) -> Result<bool> {
@@ -227,7 +311,10 @@ impl VerifiedFrame<'_> {
         if operand != "." && signed == operand {
             // File-only pre-entry forensic records historically need no entry
             // bytes. Preserve that check unless a directory is actually proved.
-            if !matches!(Inputs::new(self).lookup(operand), Ok(Observation::Directory(_))) {
+            if !matches!(
+                Inputs::new(self).lookup(operand),
+                Ok(Observation::Directory(_))
+            ) {
                 return Ok(true);
             }
         }

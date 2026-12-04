@@ -266,23 +266,40 @@ pub(super) fn expand_optional_peers(manifest: &mut Value, deadline: Instant) -> 
     let Some(metadata) = manifest.get("peerDependenciesMeta") else {
         return Ok(());
     };
-    let metadata = metadata.as_object().context("peerDependenciesMeta must be an object")?;
-    ensure!(metadata.len() <= MAX_PACKAGES, "Bun peer metadata exceeds limit");
-    let peers = manifest.get("peerDependencies")
-        .map(|value| value.as_object().context("peerDependencies must be an object"))
+    let metadata = metadata
+        .as_object()
+        .context("peerDependenciesMeta must be an object")?;
+    ensure!(
+        metadata.len() <= MAX_PACKAGES,
+        "Bun peer metadata exceeds limit"
+    );
+    let peers = manifest
+        .get("peerDependencies")
+        .map(|value| {
+            value
+                .as_object()
+                .context("peerDependencies must be an object")
+        })
         .transpose()?;
     let mut missing = Vec::new();
     for (package, value) in metadata {
         time_remaining(deadline)?;
-        let entry = value.as_object().context("peer dependency metadata must be an object")?;
-        if super::flag(entry, "optional")? && peers.is_none_or(|peers| !peers.contains_key(package)) {
+        let entry = value
+            .as_object()
+            .context("peer dependency metadata must be an object")?;
+        if super::flag(entry, "optional")? && peers.is_none_or(|peers| !peers.contains_key(package))
+        {
             missing.push(name(package)?.to_owned());
         }
     }
     if !missing.is_empty() {
-        let peers = manifest.as_object_mut().context("Bun manifest must be an object")?
-            .entry("peerDependencies").or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut().context("peerDependencies must be an object")?;
+        let peers = manifest
+            .as_object_mut()
+            .context("Bun manifest must be an object")?
+            .entry("peerDependencies")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .context("peerDependencies must be an object")?;
         for package in missing {
             peers.insert(package, Value::String("*".into()));
         }
@@ -903,13 +920,27 @@ mod tests {
         installed(root.path(), "packages/member", member);
         let actual = json!({"name":"ordinary","version":"1.0.0","peerDependenciesMeta":meta});
         installed(root.path(), "node_modules/ordinary", actual.clone());
-        std::os::unix::fs::symlink("../packages/member", root.path().join("node_modules/member")).unwrap();
+        std::os::unix::fs::symlink(
+            "../packages/member",
+            root.path().join("node_modules/member"),
+        )
+        .unwrap();
         let report = super::super::inspect_for_execution(root.path(), deadline()).unwrap();
-        assert!(report.installation_checked && !report.requires_review(), "{report:?}");
-        let topology = crate::supply_chain::module_resolution_graph::dependency_topology::build(root.path()).unwrap();
+        assert!(
+            report.installation_checked && !report.requires_review(),
+            "{report:?}"
+        );
+        let topology =
+            crate::supply_chain::module_resolution_graph::dependency_topology::build(root.path())
+                .unwrap();
         let dependencies = topology.trust_dependencies(".", false).unwrap();
-        assert!(dependencies.iter().any(|edge| edge.dependency_name == "extra"
-            && edge.requested_range == "*" && edge.optional));
+        assert!(
+            dependencies
+                .iter()
+                .any(|edge| edge.dependency_name == "extra"
+                    && edge.requested_range == "*"
+                    && edge.optional)
+        );
 
         // Neither an explicit narrow range nor the absence of an optional
         // marker can justify the lockfile's synthesized wildcard edge.
@@ -918,7 +949,13 @@ mod tests {
         for changed in [explicit, json!({"name":"ordinary","version":"1.0.0"})] {
             installed(root.path(), "node_modules/ordinary", changed);
             let report = super::super::inspect_for_execution(root.path(), deadline()).unwrap();
-            assert!(report.findings.iter().any(|f| f.code == "installed_dependency_metadata_mismatch"), "{report:?}");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "installed_dependency_metadata_mismatch"),
+                "{report:?}"
+            );
         }
     }
 

@@ -196,16 +196,20 @@ fn is_test(path: &Path, legacy: bool) -> bool {
         .unwrap_or("");
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     let node_name = !legacy
-        && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
-            stem == "test"
-                || stem.starts_with("test-")
-                || stem.ends_with("-test")
-                || stem.ends_with("_test")
-        });
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| {
+                stem == "test"
+                    || stem.starts_with("test-")
+                    || stem.ends_with("-test")
+                    || stem.ends_with("_test")
+            });
     is_test_source(path)
-        && (node_name || name
-            .strip_suffix(extension)
-            .is_some_and(|stem| stem.ends_with(".test.") || stem.ends_with(".spec."))
+        && (node_name
+            || name
+                .strip_suffix(extension)
+                .is_some_and(|stem| stem.ends_with(".test.") || stem.ends_with(".spec."))
             || path.parent().is_some_and(|parent| {
                 parent.components().any(|part|
             matches!(part, Component::Normal(name) if name == "test" || name == "__tests__"))
@@ -1874,23 +1878,29 @@ mod tests {
             let metadata = dependency_admission::inspect(
                 project.path(),
                 Instant::now() + Duration::from_secs(20),
-            ).unwrap();
+            )
+            .unwrap();
             assert!(metadata.requires_review());
-            let result = with_captured_dependency_inputs(
-                project.path(),
-                &metadata.inputs,
-                |staged| {
-                    assert_eq!(state, "optional-absent", "unadmitted installation dispatched");
+            let result =
+                with_captured_dependency_inputs(project.path(), &metadata.inputs, |staged| {
+                    assert_eq!(
+                        state, "optional-absent",
+                        "unadmitted installation dispatched"
+                    );
                     assert_ne!(staged, project.path());
                     assert!(!staged.join("node_modules").exists());
                     Ok(42)
-                },
-            );
+                });
             if state == "optional-absent" {
                 assert_eq!(result.unwrap(), 42);
             } else {
                 let error = result.unwrap_err();
-                assert!(error.to_string().contains("captured installation requires review"), "{error:#}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("captured installation requires review"),
+                    "{error:#}"
+                );
                 let code = if state == "required-absent" {
                     "missing_installed_dependency"
                 } else {

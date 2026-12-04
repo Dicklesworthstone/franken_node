@@ -514,7 +514,11 @@ fn routes(
         }
         let source = workspaces::manifest_path(consumer);
         for edge in declaration_selection::select(
-            manifest, development_roots.contains(consumer), deadline, edges, MAX_EDGES,
+            manifest,
+            development_roots.contains(consumer),
+            deadline,
+            edges,
+            MAX_EDGES,
         )? {
             let selected = nearest_package(actual, &source, edge.installed_as);
             if selected.is_none() && edge.optional {
@@ -569,7 +573,8 @@ pub(super) fn inspect(
         layout.populate_aliases(&mut inspector.actual, inspector.capture.deadline)?;
     }
     let mut edges = 0;
-    let development_roots = projects.keys()
+    let development_roots = projects
+        .keys()
         .filter(|directory| !local_directories.contains(*directory))
         .cloned()
         .collect();

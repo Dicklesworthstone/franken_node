@@ -1392,7 +1392,9 @@ mod tests {
             .attest_committed(authorization, &response.evidence, &response.certificate)
             .unwrap();
         assert!(
-            response.validate_for_export(&FleetEpochCommitLookup::Epoch(8)).is_err(),
+            response
+                .validate_for_export(&FleetEpochCommitLookup::Epoch(8))
+                .is_err(),
             "legacy claims cannot be exported as public proof"
         );
         response.commit_proof = Some(proof);

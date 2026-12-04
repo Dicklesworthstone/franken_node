@@ -479,7 +479,9 @@ impl SourcePreparer {
                 )?;
                 if !original_routes.iter().any(|route| route.6)
                     || original_routes != prepared_routes
-                    || !original_routes.iter().filter(|route| !route.6)
+                    || !original_routes
+                        .iter()
+                        .filter(|route| !route.6)
                         .eq(expected.iter().filter(|route| !route.6))
                 {
                     return Err(error(
@@ -814,28 +816,47 @@ mod tests {
 
     #[test]
     fn stored_filename_recipes_preserve_their_origin_when_type_offsets_change() {
-        let module = ModuleId { path: "src/app.cts".into(), url_suffix: String::new() };
+        let module = ModuleId {
+            path: "src/app.cts".into(),
+            url_suffix: String::new(),
+        };
         let routes = |source: &str, language| {
             scanned_routes(
-                &mut tree_sitter::Parser::new(), source, language, &module, &mut Budget::default(),
+                &mut tree_sitter::Parser::new(),
+                source,
+                language,
+                &module,
+                &mut Budget::default(),
             )
         };
-        let typed = routes(r#"
+        let typed = routes(
+            r#"
 import type { Missing } from '../unread-types.d.ts';
 const filename: string = require.resolve('./value.cjs');
 module.exports = require(filename as string);
-"#, SourceLanguage::TypeScript).unwrap();
+"#,
+            SourceLanguage::TypeScript,
+        )
+        .unwrap();
         let prepared = routes(
             "const filename = require.resolve('./value.cjs'); module.exports = require(filename);",
             SourceLanguage::JavaScript,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(typed, prepared);
-        assert_eq!(prepared.iter().filter(|route| route.6 && route.7).count(), 1);
+        assert_eq!(
+            prepared.iter().filter(|route| route.6 && route.7).count(),
+            1
+        );
         let nested = routes(
             "module.exports = require(require.resolve('./value.cjs'));",
             SourceLanguage::JavaScript,
-        ).unwrap();
-        assert_ne!(prepared, nested, "normalization cannot replace a stored proof with a nested proof");
+        )
+        .unwrap();
+        assert_ne!(
+            prepared, nested,
+            "normalization cannot replace a stored proof with a nested proof"
+        );
         assert!(routes(
             "let filename = require.resolve('./value.cjs'); module.exports = require(filename);",
             SourceLanguage::JavaScript,

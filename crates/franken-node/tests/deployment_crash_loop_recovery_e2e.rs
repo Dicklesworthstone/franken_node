@@ -361,7 +361,10 @@ impl Drill {
             ],
         );
         assert_eq!(installed["release"]["release_id"], version, "{installed}");
-        assert_eq!(installed["release"]["source_policy"], "capsule", "{installed}");
+        assert_eq!(
+            installed["release"]["source_policy"], "capsule",
+            "{installed}"
+        );
         assert_eq!(installed["created"], true, "{installed}");
     }
 
@@ -830,11 +833,18 @@ fn capsule_deployment_installs_and_runs_retired_cjs_and_esm_workspace_sources() 
         let (code, healthy) = drill.run();
         assert_eq!(code, Some(0), "{healthy}");
         assert_eq!(healthy["phase"], "healthy", "{healthy}");
-        assert_eq!(healthy["observation_authentication"]["verified"], true, "{healthy}");
+        assert_eq!(
+            healthy["observation_authentication"]["verified"], true,
+            "{healthy}"
+        );
         assert_workspace_run(&healthy["run"], &admitted, expected);
 
         // A later source replacement must not replace the signed capsule.
-        fs::write(release.join("app.js"), "throw Error('LIVE_SOURCE_REPLACEMENT');\n").unwrap();
+        fs::write(
+            release.join("app.js"),
+            "throw Error('LIVE_SOURCE_REPLACEMENT');\n",
+        )
+        .unwrap();
         let (code, replayed) = drill.run();
         assert_eq!(code, Some(0), "{replayed}");
         assert_workspace_run(&replayed["run"], &admitted, expected);
@@ -867,7 +877,10 @@ fn capsule_deployment_rolls_back_to_retired_known_good_source() {
     assert_eq!(code, Some(0), "{recovered}");
     assert_eq!(recovered["phase"], "resumed_healthy", "{recovered}");
     assert_eq!(recovered["recovery"]["selected_release_id"], "1.0.0");
-    assert_eq!(recovered["recovery"]["candidate_refusals"], serde_json::json!([]));
+    assert_eq!(
+        recovered["recovery"]["candidate_refusals"],
+        serde_json::json!([])
+    );
     assert_workspace_run(
         &recovered["resumed"]["run"],
         &admitted,
@@ -892,7 +905,10 @@ fn capsule_deployment_retains_dependency_revocation_without_live_metadata() {
     drill.activate("1.0.0");
     assert_eq!(drill.run().1["phase"], "healthy");
     let revoked = drill.ok(&release, &["trust", "revoke", "npm:shared", "--json"]);
-    assert_eq!(revoked["revocation_status"]["status"], "revoked", "{revoked}");
+    assert_eq!(
+        revoked["revocation_status"]["status"], "revoked",
+        "{revoked}"
+    );
 
     let active = fs::read(drill.state_path("active.json")).unwrap();
     let (code, blocked) = drill.run();
@@ -915,10 +931,15 @@ fn capsule_deployment_retains_dependency_revocation_without_live_metadata() {
     let (code, recovered) = drill.crash_until_loop();
     assert_ne!(code, Some(0), "{recovered}");
     assert_eq!(recovered["phase"], "contained_no_known_good", "{recovered}");
-    let refusals = recovered["recovery"]["candidate_refusals"].as_array().unwrap();
+    let refusals = recovered["recovery"]["candidate_refusals"]
+        .as_array()
+        .unwrap();
     assert_eq!(refusals.len(), 1, "{recovered}");
     let reason = refusals[0]["reason"].as_str().unwrap();
-    assert!(reason.contains("npm:shared") && reason.contains("revoked"), "{recovered}");
+    assert!(
+        reason.contains("npm:shared") && reason.contains("revoked"),
+        "{recovered}"
+    );
     assert!(recovered.get("resumed").is_none(), "{recovered}");
     assert_eq!(drill.status()["active"]["release_id"], "2.0.0");
 }
@@ -969,23 +990,30 @@ fn capsule_deployment_preserves_resolved_entry_scope_after_source_symlink_retire
     let drill = Drill::new();
     let release = drill.root.path().join("releases/1.0.0");
     fs::create_dir_all(release.join("captured")).unwrap();
-    fs::write(release.join("package.json"), r#"{"name":"deployed-app","version":"1.0.0"}"#)
-        .unwrap();
+    fs::write(
+        release.join("package.json"),
+        r#"{"name":"deployed-app","version":"1.0.0"}"#,
+    )
+    .unwrap();
     fs::write(release.join("captured/app.cjs"), HEALTHY_V1).unwrap();
     std::os::unix::fs::symlink("captured/app.cjs", release.join("app.js")).unwrap();
     drill.init_project(&release);
-    let (_, manifest) = drill.publish_source_graph(
-        "1.0.0",
+    let (_, manifest) =
+        drill.publish_source_graph("1.0.0", &release, &["--allow-contained-symlinks"]);
+    set_release_runtime(
         &release,
-        &["--allow-contained-symlinks"],
+        "frozen_module_symlinks",
+        toml::Value::Boolean(true),
     );
-    set_release_runtime(&release, "frozen_module_symlinks", toml::Value::Boolean(true));
     retire_capsule_source_inputs(&drill, &release, &["app.js", "package.json", "captured"]);
     drill.install_capsule_published("1.0.0", &release, &manifest);
     drill.activate("1.0.0");
     let (code, healthy) = drill.run();
     assert_eq!(code, Some(0), "{healthy}");
-    assert_eq!(healthy["observation_authentication"]["verified"], true, "{healthy}");
+    assert_eq!(
+        healthy["observation_authentication"]["verified"], true,
+        "{healthy}"
+    );
     assert_eq!(guest_stdout(&healthy["run"]), "RELEASE_ONE_HEALTHY\n");
 
     // The live requested entry no longer points to the captured origin.
@@ -1011,7 +1039,10 @@ fn capsule_deployment_preserves_resolved_entry_scope_after_source_symlink_retire
     let (code, blocked) = drill.run();
     assert_ne!(code, Some(0), "{blocked}");
     let reason = blocked["error"].as_str().unwrap();
-    assert!(reason.contains("safe mode") && reason.contains("captured"), "{blocked}");
+    assert!(
+        reason.contains("safe mode") && reason.contains("captured"),
+        "{blocked}"
+    );
     assert!(blocked.get("run").is_none(), "{blocked}");
     assert_eq!(drill.status()["releases"][0]["healthy_runs"], 1);
 }

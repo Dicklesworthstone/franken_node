@@ -1124,9 +1124,14 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
                 &request.expected_native_identity,
                 request.expected_archive_root.as_deref(),
             ) {
-                (Some(expected), root) => verify_native_session_cold_archive_with_expected_admission(
-                    bytes, trusted_key, expected, root,
-                ),
+                (Some(expected), root) => {
+                    verify_native_session_cold_archive_with_expected_admission(
+                        bytes,
+                        trusted_key,
+                        expected,
+                        root,
+                    )
+                }
                 (None, Some(root)) => {
                     verify_native_session_cold_archive_with_expected_root(bytes, trusted_key, root)
                 }
@@ -1289,10 +1294,22 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
         }
         "incident-bundle" => {
             let verified = inspect_incident_bundle(
-                bytes, trusted_key, request.run_anchor.as_ref(), request.runtime_anchor.as_ref(),
-                request.graph_report.as_ref().map(|report| report.bytes.as_slice()), request.timeline_from,
-            ).map_err(|error| incident_failure(&error))?;
-            let mut response = incident_verification_response(verified.bundle, verified.run_origin, verified.runtime_origin);
+                bytes,
+                trusted_key,
+                request.run_anchor.as_ref(),
+                request.runtime_anchor.as_ref(),
+                request
+                    .graph_report
+                    .as_ref()
+                    .map(|report| report.bytes.as_slice()),
+                request.timeline_from,
+            )
+            .map_err(|error| incident_failure(&error))?;
+            let mut response = incident_verification_response(
+                verified.bundle,
+                verified.run_origin,
+                verified.runtime_origin,
+            );
             if let Some(report) = verified.graph_report {
                 response["facts"]["graph_report"] = json!(report);
             }
@@ -1856,17 +1873,31 @@ mod tests {
         let error = run(&request, &mut malformed).unwrap_err();
         assert_eq!(error.code, "DRAIN_ARCHIVE_JSON_INVALID");
         assert!(!error.message.contains("private"));
-        assert_eq!(error.message, "historical drain archive verification failed");
+        assert_eq!(
+            error.message,
+            "historical drain archive verification failed"
+        );
     }
 
     #[test]
     fn timeline_cli_preserves_requested_run_authority_and_omits_private_payloads() {
         let bundle = include_bytes!("../tests/fixtures/run_origin_protocol/producer-run.fnbundle");
-        let exporter = include_str!("../tests/fixtures/run_origin_protocol/bundle-authority.pub").trim();
-        let authority = include_str!("../tests/fixtures/run_origin_protocol/run-authority.pub").trim();
+        let exporter =
+            include_str!("../tests/fixtures/run_origin_protocol/bundle-authority.pub").trim();
+        let authority =
+            include_str!("../tests/fixtures/run_origin_protocol/run-authority.pub").trim();
         let mut request = args("incident-bundle", exporter);
-        assert!(run(&request, &mut &bundle[..]).unwrap()["facts"].get("timeline_page").is_none());
-        request.extend(["--timeline-from".into(), "1".into(), "--trusted-run-key-hex".into(), authority.into()]);
+        assert!(
+            run(&request, &mut &bundle[..]).unwrap()["facts"]
+                .get("timeline_page")
+                .is_none()
+        );
+        request.extend([
+            "--timeline-from".into(),
+            "1".into(),
+            "--trusted-run-key-hex".into(),
+            authority.into(),
+        ]);
         let result = run(&request, &mut &bundle[..]).unwrap();
         assert_eq!(result["scope"], "authenticated_run_incident");
         let row = &result["facts"]["timeline_page"]["events"][0];
@@ -1875,15 +1906,25 @@ mod tests {
         assert_eq!(row["sequence_number"], 1);
         assert!(row.get("payload").is_none());
         *request.last_mut().unwrap() = exporter.into();
-        assert_eq!(run(&request, &mut &bundle[..]).unwrap_err().code, "RUN_ORIGIN_SIGNATURE_INVALID");
-        for (format, cursor) in [("incident-bundle", "0"), ("incident-bundle", "+1"), ("signed-session", "1")] {
+        assert_eq!(
+            run(&request, &mut &bundle[..]).unwrap_err().code,
+            "RUN_ORIGIN_SIGNATURE_INVALID"
+        );
+        for (format, cursor) in [
+            ("incident-bundle", "0"),
+            ("incident-bundle", "+1"),
+            ("signed-session", "1"),
+        ] {
             let mut options = args(format, ANCHOR);
             options.extend(["--timeline-from".into(), cursor.into()]);
             assert_eq!(arguments(&options).unwrap_err().code, "USAGE");
         }
         let mut outside = args("incident-bundle", exporter);
         outside.extend(["--timeline-from".into(), "2".into()]);
-        assert_eq!(run(&outside, &mut &bundle[..]).unwrap_err().code, "TIMELINE_SEQUENCE_OUT_OF_RANGE");
+        assert_eq!(
+            run(&outside, &mut &bundle[..]).unwrap_err().code,
+            "TIMELINE_SEQUENCE_OUT_OF_RANGE"
+        );
     }
 
     #[test]

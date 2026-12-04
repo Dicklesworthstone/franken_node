@@ -8,7 +8,10 @@
 use super::super::{MAX_CAPTURE, MAX_FILE, MAX_PROBES, validate_link_target};
 #[cfg(any(feature = "engine", test))]
 use super::super::{Mapping, Probe};
-use super::{CapturedModuleGraph, Entry, GraphOptions, Resolver, Result, build, error, parent, validate_entrypoint, validate_path};
+use super::{
+    CapturedModuleGraph, Entry, GraphOptions, Resolver, Result, build, error, parent,
+    validate_entrypoint, validate_path,
+};
 #[cfg(any(feature = "engine", test))]
 use super::{
     CommonJsSearch, EdgeState, ImportAttributes, LoadKind, ModuleId, ResolutionError,
@@ -542,7 +545,9 @@ impl AdmittedSourceGraphWire {
             return None;
         }
         // Reject oversized base64 before allocating decoded bytes.
-        let max_b64_len = MAX_ADMITTED_WIRE_CAPSULE_BYTES.div_ceil(3).saturating_mul(4);
+        let max_b64_len = MAX_ADMITTED_WIRE_CAPSULE_BYTES
+            .div_ceil(3)
+            .saturating_mul(4);
         if self.capsule_base64.len() > max_b64_len {
             return None;
         }
@@ -563,8 +568,11 @@ impl AdmittedSourceGraphWire {
             return None;
         }
         let mut recorded = recorded_resolver(&header, payload).ok()?;
-        let (selected, _, directory_operand) = super::select_entrypoint(&mut recorded, entrypoint).ok()?;
-        if selected != self.resolved_entrypoint.path || !self.resolved_entrypoint.url_suffix.is_empty() {
+        let (selected, _, directory_operand) =
+            super::select_entrypoint(&mut recorded, entrypoint).ok()?;
+        if selected != self.resolved_entrypoint.path
+            || !self.resolved_entrypoint.url_suffix.is_empty()
+        {
             return None;
         }
         recorded.sealed = false;
@@ -636,7 +644,10 @@ impl AdmittedSourceGraphWire {
             if bytes.len() != module.content_bytes || sha256 != &module.content_sha256 {
                 return None;
             }
-            if sources.insert(module.id.clone(), Rc::clone(entry)).is_some() {
+            if sources
+                .insert(module.id.clone(), Rc::clone(entry))
+                .is_some()
+            {
                 return None;
             }
         }
@@ -753,7 +764,9 @@ mod tests {
         let encoded = encode(&graph).unwrap();
         let wire = AdmittedSourceGraphWire::from_graph_and_capsule(&graph, &encoded).unwrap();
         let pin = &graph.report().input_hash;
-        let restored = wire.verify_live_and_reconstruct(root.path(), "nested", &options, Some(pin)).unwrap();
+        let restored = wire
+            .verify_live_and_reconstruct(root.path(), "nested", &options, Some(pin))
+            .unwrap();
         assert_eq!(restored.admitted_entrypoint(), "nested/lib/index.js");
         assert_eq!(restored.report(), graph.report());
 
@@ -761,11 +774,23 @@ mod tests {
             let missing = modify(&encoded, |header| {
                 header.inputs.retain(|input| input.path != path);
             });
-            assert_eq!(failure(&missing), "ERR_MODULE_CAPSULE_INPUT_MISSING", "{path}");
+            assert_eq!(
+                failure(&missing),
+                "ERR_MODULE_CAPSULE_INPUT_MISSING",
+                "{path}"
+            );
         }
         put(root.path(), "nested.js", "module.exports=7;");
-        assert!(wire.verify_live_and_reconstruct(root.path(), "nested", &options, Some(pin)).is_none());
-        assert_eq!(replay(encoded.bytes(), encoded.digest()).unwrap().admitted_entrypoint(), "nested/lib/index.js");
+        assert!(
+            wire.verify_live_and_reconstruct(root.path(), "nested", &options, Some(pin))
+                .is_none()
+        );
+        assert_eq!(
+            replay(encoded.bytes(), encoded.digest())
+                .unwrap()
+                .admitted_entrypoint(),
+            "nested/lib/index.js"
+        );
     }
 
     #[test]
@@ -813,8 +838,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "dep.cjs", "module.exports = 42;");
         for (target, stored) in [
-            ("./dep.cjs", false), ("./missing.cjs", false), ("node:path", false),
-            ("./dep.cjs", true), ("./missing.cjs", true), ("node:path", true),
+            ("./dep.cjs", false),
+            ("./missing.cjs", false),
+            ("node:path", false),
+            ("./dep.cjs", true),
+            ("./missing.cjs", true),
+            ("node:path", true),
         ] {
             let source = if stored {
                 format!("const file = require.resolve('{target}'); require(file);")
@@ -828,35 +857,67 @@ mod tests {
             let wire = AdmittedSourceGraphWire::from_graph_and_capsule(&graph, &encoded)
                 .expect("wire records both successful filenames and explicit capture refusals");
             let pin = graph.report().input_hash.as_str();
-            let restored = wire.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin))
+            let restored = wire
+                .verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin))
                 .expect("unchanged snapshot must retain filename provenance");
             assert_eq!(restored.report(), graph.report());
-            let derived = restored.report().edges.iter()
-                .find(|edge| edge.resolved_filename_request.is_some()).unwrap();
+            let derived = restored
+                .report()
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_request.is_some())
+                .unwrap();
             assert_eq!(derived.resolved_filename_binding.is_some(), stored);
             if target == "./dep.cjs" {
                 assert_eq!(derived.state, EdgeState::Resolved);
                 assert_eq!(derived.specifier.as_deref(), Some("./dep.cjs"));
             } else {
                 assert_eq!(derived.state, EdgeState::NonLiteral);
-                assert_eq!(derived.error.as_ref().unwrap().code, "ERR_MODULE_RESOLVED_FILENAME_REQUIRED");
+                assert_eq!(
+                    derived.error.as_ref().unwrap().code,
+                    "ERR_MODULE_RESOLVED_FILENAME_REQUIRED"
+                );
                 assert!(derived.target.is_none());
                 assert!(!restored.report().fully_resolved);
             }
             if stored {
                 let mut tampered = wire.clone();
-                tampered.edges.iter_mut()
-                    .find_map(|edge| edge.resolved_filename_binding.as_mut()).unwrap().column += 1;
-                assert!(tampered.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin)).is_none());
+                tampered
+                    .edges
+                    .iter_mut()
+                    .find_map(|edge| edge.resolved_filename_binding.as_mut())
+                    .unwrap()
+                    .column += 1;
+                assert!(
+                    tampered
+                        .verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin))
+                        .is_none()
+                );
                 let mut omitted = wire.clone();
-                omitted.edges.iter_mut()
-                    .find(|edge| edge.resolved_filename_binding.is_some()).unwrap().resolved_filename_binding = None;
-                assert!(omitted.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin)).is_none());
+                omitted
+                    .edges
+                    .iter_mut()
+                    .find(|edge| edge.resolved_filename_binding.is_some())
+                    .unwrap()
+                    .resolved_filename_binding = None;
+                assert!(
+                    omitted
+                        .verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin))
+                        .is_none()
+                );
             }
             let mut tampered = wire;
-            tampered.edges.iter_mut()
-                .find_map(|edge| edge.resolved_filename_request.as_mut()).unwrap().column += 1;
-            assert!(tampered.verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin)).is_none());
+            tampered
+                .edges
+                .iter_mut()
+                .find_map(|edge| edge.resolved_filename_request.as_mut())
+                .unwrap()
+                .column += 1;
+            assert!(
+                tampered
+                    .verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin))
+                    .is_none()
+            );
         }
     }
 
