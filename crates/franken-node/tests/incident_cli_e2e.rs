@@ -3786,7 +3786,7 @@ fn configured_native_replay_retains_completion_and_failure_without_a_capture_fla
             "LIVE_INPUT_MUST_NOT_BE_READ",
         )
         .unwrap();
-        let replay = execute_native_replay_with(&bundle_name, &invoke);
+        let replay = execute_native_replay_with(&bundle_name, invoke);
         assert!(
             replay.status.success(),
             "stdout={} stderr={}",

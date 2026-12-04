@@ -41,15 +41,15 @@ fn alternating_str_medians<const N: usize>(
             let _ = black_box(ct_eq(black_box(base), black_box(candidate)));
         }
     }
-    let mut rounds = [[Duration::ZERO; MEDIAN_ROUNDS]; N];
-    for round in 0..MEDIAN_ROUNDS {
+    let mut rounds = [[Duration::ZERO; N]; MEDIAN_ROUNDS];
+    for (round, row) in rounds.iter_mut().enumerate() {
         for step in 0..N {
             let idx = (step + round) % N;
             let (candidate, expected) = candidates[idx];
-            rounds[idx][round] = measure_str_batch(base, candidate, expected, trials);
+            row[idx] = measure_str_batch(base, candidate, expected, trials);
         }
     }
-    std::array::from_fn(|idx| median_duration(rounds[idx]))
+    std::array::from_fn(|idx| median_duration(std::array::from_fn(|round| rounds[round][idx])))
 }
 
 fn alternating_bytes_medians<const N: usize>(
@@ -62,15 +62,15 @@ fn alternating_bytes_medians<const N: usize>(
             let _ = black_box(ct_eq_bytes(black_box(base), black_box(candidate)));
         }
     }
-    let mut rounds = [[Duration::ZERO; MEDIAN_ROUNDS]; N];
-    for round in 0..MEDIAN_ROUNDS {
+    let mut rounds = [[Duration::ZERO; N]; MEDIAN_ROUNDS];
+    for (round, row) in rounds.iter_mut().enumerate() {
         for step in 0..N {
             let idx = (step + round) % N;
             let (candidate, expected) = candidates[idx];
-            rounds[idx][round] = measure_bytes_batch(base, candidate, expected, trials);
+            row[idx] = measure_bytes_batch(base, candidate, expected, trials);
         }
     }
-    std::array::from_fn(|idx| median_duration(rounds[idx]))
+    std::array::from_fn(|idx| median_duration(std::array::from_fn(|round| rounds[round][idx])))
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

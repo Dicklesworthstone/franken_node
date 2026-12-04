@@ -59,15 +59,15 @@ fn verify_test_proof_backend_source_gating(source: &str) -> Result<usize, String
                 }
                 gated_items += 1;
             }
-            Item::Use(item_use) if matches!(item_use.vis, Visibility::Public(_)) => {
-                if use_tree_mentions_ident(&item_use.tree, "TestProofBackend")
-                    && !has_test_support_only_cfg(&item_use.attrs)
-                {
-                    return Err(
-                        "public re-export of TestProofBackend is missing #[cfg(any(test, feature = \"test-support\"))]"
-                            .to_string(),
-                    );
-                }
+            Item::Use(item_use)
+                if matches!(item_use.vis, Visibility::Public(_))
+                    && use_tree_mentions_ident(&item_use.tree, "TestProofBackend")
+                    && !has_test_support_only_cfg(&item_use.attrs) =>
+            {
+                return Err(
+                    "public re-export of TestProofBackend is missing #[cfg(any(test, feature = \"test-support\"))]"
+                        .to_string(),
+                );
             }
             _ => {}
         }

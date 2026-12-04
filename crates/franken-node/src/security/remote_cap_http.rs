@@ -542,7 +542,22 @@ mod tests {
             request("POST", "https://example.test/api?version=2", b"payload"),
             request("POST", "https://example.test/api?version=1", b"changed"),
         ];
-        assert!(changed.iter().all(|other| other.summary != first.summary));
+        assert!(
+            PreparedRemoteCapHttpRequest::new(
+                "GET",
+                "https://example.test/",
+                None,
+                Vec::new(),
+                DEFAULT_TIMEOUT_MS,
+                MAX_RESPONSE_WIRE_BYTES,
+            )
+            .is_ok()
+        );
+        assert!(
+            changed
+                .iter()
+                .all(|other| other.summary() != first.summary())
+        );
         let HostIoRequest::NetworkRequest { payload, .. } = &first.request else {
             panic!("network request");
         };
