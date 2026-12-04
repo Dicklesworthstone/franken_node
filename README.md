@@ -1919,6 +1919,11 @@ bulkhead_retry_after_ms = 50
 # Also FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE; environment overrides TOML.
 # Replay capture retains supplied arguments and this bounded grant. It does
 # not grant environment values, filesystem, network, or child-process access.
+# Optional guest output directories, relative to the admitted project root.
+# Create them before running; roots and their ancestors must be real directories.
+# Nonempty roots grant fs_write in strict/balanced and restrict writes in every
+# profile, including legacy-risky. Omission preserves the profile default.
+# filesystem_write_roots = ["out", "cache"]
 # Instruction budget for one `run` in the native engine (optional; default
 # strict 200M, balanced 1B, legacy-risky 5B). Also
 # FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS. The wall-clock timeout still applies.
@@ -4525,7 +4530,7 @@ Profile selection changes concrete behavior. The salient differences:
 | `registry.require_signatures` | required | required | may be relaxed |
 | `registry.require_provenance` | required | required | may be relaxed |
 | Compatibility mode | tightest | balanced | permissive |
-| Guest file writes (`fs.writeFileSync` and friends; confined to the project root) | denied | denied | allowed |
+| Guest file writes (`fs.writeFileSync` and friends; confined to the project root) | denied unless `runtime.filesystem_write_roots` is declared | denied unless `runtime.filesystem_write_roots` is declared | allowed; declared write roots narrow the authority |
 | Allowlisted process metadata reads in native entrypoint code (`process.argv`, `process.platform`) | denied unless `runtime.allow_process_shape=true` | denied unless `runtime.allow_process_shape=true` | allowed unless `runtime.allow_process_shape=false` |
 | `process.env` reads | denied | denied | denied (no profile grants them yet) |
 | Pure builtins (JSON, Error, Number, `path` string operations) | allowed | allowed | allowed |
@@ -4537,6 +4542,48 @@ Profile selection changes concrete behavior. The salient differences:
 The profile string is canonicalized at load time and recorded in every
 decision receipt; replays under a different profile produce a
 counterfactual diff, not a bug.
+
+Projects that need generated files can declare output directories while keeping
+the `balanced` profile. Create the directories before execution, then add them
+to `franken_node.toml`:
+
+```toml
+[runtime]
+filesystem_write_roots = ["out", "cache"]
+```
+
+Each root is a normalized project-relative directory, with at most 64 roots and
+64 path components per root. The native worker refuses missing directories,
+symlink roots or ancestors, and replaced directory identities. The default
+empty list preserves the profile's existing authority. A nonempty list grants
+the filesystem write capability in `strict` and `balanced` and confines writes
+in every profile, including `legacy-risky`, to those subtrees. Publisher
+capability ceilings still apply.
+
+Writes, appends, truncation, directory creation, metadata mutations, and both
+rename operands must stay within the declared roots. Copying a readable source
+into an output directory is allowed. Symlinks cannot redirect a write outside
+the roots; multiply linked files are refused. Declared roots cannot be renamed
+or removed, while recursive creation of an already-existing root is allowed.
+The scope excludes operator state, VCS directories, `node_modules`, package
+manifests, lockfiles, and package-manager configuration, even beneath an output
+directory. Recursive mutations also check existing descendants. Checks run
+before write-ahead effect admission and preserve the engine's filesystem errors
+for permitted operations.
+
+All descriptor opens, including read-only opens, must be inside the write roots
+when this opt-in is active: the engine classifies opening a descriptor as write
+authority, and descriptor metadata operations can mutate a read-only file.
+Ordinary path-based reads retain their existing read permissions. Signed child
+processes keep their separately admitted filesystem policy. These checks do
+not provide an atomic boundary against an independent host process concurrently
+changing the filesystem.
+
+Completed native decisions and run receipts for explicitly scoped runs expose
+`filesystem_write_policy` with the effective `granted` flag and exact `roots`; the receipt hash and
+identity bind both. An absent report denotes historical or unreported state.
+Offline native replay continues to consume captured outcomes without repeating
+host writes; it does not certify unrecorded filesystem policy state.
 
 For entrypoint scripts that need their arguments while retaining balanced
 policy, set `[runtime] allow_process_shape = true` or run:

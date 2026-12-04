@@ -1581,6 +1581,18 @@ impl Config {
                     MAX_MERGE_DECISIONS,
                 );
             }
+            if let Some(value) = &section.filesystem_write_roots {
+                self.runtime.filesystem_write_roots.clone_from(value);
+                push_bounded(
+                    decisions,
+                    MergeDecision::new(
+                        stage.clone(),
+                        "runtime.filesystem_write_roots",
+                        serde_json::to_string(value).expect("write-root strings serialize"),
+                    ),
+                    MAX_MERGE_DECISIONS,
+                );
+            }
             if let Some(value) = section.max_instructions {
                 self.runtime.max_instructions = Some(value);
                 push_bounded(
@@ -2593,6 +2605,7 @@ impl Config {
         self.runtime.validate_execution_budget()?;
         self.runtime.validate_parse_budget()?;
         self.runtime.validate_environment_allowlist()?;
+        self.runtime.validate_filesystem_write_roots()?;
         self.runtime.validate_frozen_module_graph_hash()?;
         self.runtime.validate_module_conditions()?;
         self.validate_migration()?;
@@ -3577,6 +3590,7 @@ struct RuntimeOverrides {
     pub frozen_module_graph_hash: Option<String>,
     pub module_conditions: Option<Vec<String>>,
     pub environment_allowlist: Option<BTreeSet<String>>,
+    pub filesystem_write_roots: Option<BTreeSet<String>>,
     pub max_instructions: Option<u64>,
     pub max_registers: Option<u32>,
     pub max_call_depth: Option<usize>,
@@ -4743,6 +4757,15 @@ pub struct RuntimeConfig {
     /// access remain denied by lowering.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub environment_allowlist: BTreeSet<String>,
+    /// Explicit filesystem write authority for existing project-relative output
+    /// directories. A nonempty set grants `fs_write` and confines every guest
+    /// mutation to these subtrees, including under `legacy-risky`. Directory
+    /// roots must be real, nonsymlink directories at native admission; operator
+    /// state, VCS metadata, package-manager controls, and escaped aliases remain
+    /// protected. Empty preserves the profile's existing authority. This does
+    /// not authorize subprocess filesystem access or weaken publisher ceilings.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub filesystem_write_roots: BTreeSet<String>,
     /// Instruction budget for one `run` of guest code in the native engine,
     /// replacing the profile's default (strict 200M, balanced 1B,
     /// legacy-risky 5B). The wall-clock timeout still applies.
@@ -4842,6 +4865,61 @@ pub struct RuntimeParseBudget {
     pub max_recursion_depth: u64,
 }
 
+/// Validate the bounded portable syntax of explicitly granted output roots.
+/// The native provider separately admits actual directory identities and checks
+/// every mutation, alias, descriptor, and transfer against those identities.
+pub fn validate_filesystem_write_roots_shape(roots: &BTreeSet<String>) -> Result<(), String> {
+    const MAX_ROOTS: usize = 64;
+    const MAX_ROOT_BYTES: usize = 4096;
+    const MAX_COMPONENTS: usize = 64;
+    const PROTECTED_NAMES: &[&str] = &[
+        ".git",
+        ".hg",
+        ".svn",
+        ".beads",
+        ".franken-node",
+        "node_modules",
+        "franken_node.toml",
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "pnpm-lock.yaml",
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "pnpm-workspace.yaml",
+    ];
+    if roots.len() > MAX_ROOTS {
+        return Err(format!(
+            "runtime.filesystem_write_roots must contain at most {MAX_ROOTS} directories"
+        ));
+    }
+    for root in roots {
+        let invalid = root.is_empty()
+            || root.len() > MAX_ROOT_BYTES
+            || root.contains(['\\', ':'])
+            || root.chars().any(char::is_control)
+            || root.split('/').count() > MAX_COMPONENTS
+            || root.split('/').any(|component| {
+                component.is_empty()
+                    || matches!(component, "." | "..")
+                    || component.ends_with(['.', ' '])
+                    || PROTECTED_NAMES
+                        .iter()
+                        .any(|reserved| component.eq_ignore_ascii_case(reserved))
+            });
+        if invalid {
+            return Err(
+                "runtime.filesystem_write_roots requires bounded, normalized project-relative output directories outside operator, VCS, and package-manager control paths".to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_module_condition_names(conditions: &[String]) -> Result<(), ConfigError> {
     if conditions.len() > 62
         || conditions.iter().any(|condition| {
@@ -4916,6 +4994,14 @@ impl RuntimeConfig {
             }
         }
         Ok(())
+    }
+
+    /// Validate portable directory spellings before native admission resolves
+    /// them against the selected project. Filesystem identity and containment
+    /// remain checks at the host-I/O boundary, not assumptions from this text.
+    pub fn validate_filesystem_write_roots(&self) -> Result<(), ConfigError> {
+        validate_filesystem_write_roots_shape(&self.filesystem_write_roots)
+            .map_err(ConfigError::ValidationFailed)
     }
 
     /// Effective per-lane instruction ceiling, shared by native execution and
@@ -5103,6 +5189,7 @@ impl RuntimeConfig {
             frozen_module_graph_hash: None,
             module_conditions: Vec::new(),
             environment_allowlist: BTreeSet::new(),
+            filesystem_write_roots: BTreeSet::new(),
             max_instructions: None,
             max_registers: None,
             max_call_depth: None,
@@ -5147,6 +5234,7 @@ impl RuntimeConfig {
             frozen_module_graph_hash: None,
             module_conditions: Vec::new(),
             environment_allowlist: BTreeSet::new(),
+            filesystem_write_roots: BTreeSet::new(),
             max_instructions: None,
             max_registers: None,
             max_call_depth: None,
@@ -5191,6 +5279,7 @@ impl RuntimeConfig {
             frozen_module_graph_hash: None,
             module_conditions: Vec::new(),
             environment_allowlist: BTreeSet::new(),
+            filesystem_write_roots: BTreeSet::new(),
             max_instructions: None,
             max_registers: None,
             max_call_depth: None,
@@ -7853,6 +7942,128 @@ registry_signing_key = "x8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8c="
             error.to_string().contains("runtime.environment_allowlist"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn filesystem_write_roots_merge_by_profile_and_roundtrip_without_default_grants() {
+        for profile in [Profile::Strict, Profile::Balanced, Profile::LegacyRisky] {
+            let config = Config::for_profile(profile);
+            assert!(config.runtime.filesystem_write_roots.is_empty());
+            assert!(!config.to_toml().unwrap().contains("filesystem_write_roots"));
+        }
+        let (_dir, path) = security_baseline_file();
+        let baseline = std::fs::read_to_string(&path).expect("baseline config");
+        std::fs::write(
+            &path,
+            format!(
+                "{baseline}\n[runtime]\nfilesystem_write_roots = [\"cache\"]\n\
+                 [profiles.balanced.runtime]\nfilesystem_write_roots = [\"out\", \"reports/daily\"]\n",
+            ),
+        )
+        .expect("write output-directory policy");
+        let resolved = Config::resolve_with_env(
+            Some(&path),
+            CliOverrides::default(),
+            &map_lookup(BTreeMap::new()),
+        )
+        .expect("resolve output-directory policy");
+        let expected = BTreeSet::from(["out".to_string(), "reports/daily".to_string()]);
+        assert_eq!(resolved.config.runtime.filesystem_write_roots, expected);
+        assert!(resolved.decisions.iter().any(|decision| {
+            decision.field == "runtime.filesystem_write_roots"
+                && decision.stage == MergeStage::Profile
+                && decision.value == "[\"out\",\"reports/daily\"]"
+        }));
+        let roundtrip: Config =
+            serde_json::from_str(&serde_json::to_string(&resolved.config).unwrap()).unwrap();
+        assert_eq!(roundtrip.runtime.filesystem_write_roots, expected);
+        let toml_roundtrip: Config = toml::from_str(&resolved.config.to_toml().unwrap()).unwrap();
+        assert_eq!(toml_roundtrip.runtime.filesystem_write_roots, expected);
+
+        std::fs::write(
+            &path,
+            format!(
+                "{baseline}\n[runtime]\nfilesystem_write_roots = [\"out\"]\n\
+                 [profiles.balanced.runtime]\nfilesystem_write_roots = []\n",
+            ),
+        )
+        .expect("write cleared profile override");
+        let cleared = Config::resolve_with_env(
+            Some(&path),
+            CliOverrides::default(),
+            &map_lookup(BTreeMap::new()),
+        )
+        .expect("resolve explicit empty override");
+        assert!(cleared.config.runtime.filesystem_write_roots.is_empty());
+    }
+
+    #[test]
+    fn filesystem_write_roots_reject_escapes_controls_and_unbounded_configuration() {
+        let mut config = valid_base_config(Profile::Balanced);
+        let invalid_roots = [
+            "",
+            ".",
+            "..",
+            "/out",
+            "out/",
+            "out//nested",
+            "./out",
+            "out/../src",
+            "out/./nested",
+            "out\\nested",
+            "C:out",
+            "out\0name",
+            "out\nname",
+            "out.",
+            "out ",
+            ".git",
+            "out/.GIT/hooks",
+            "out/.hg",
+            "out/.svn",
+            "out/.beads",
+            "out/.franken-node",
+            "out/node_modules/.bin",
+            "out/franken_node.toml",
+            "out/package.json",
+            "out/package-lock.json",
+            "out/npm-shrinkwrap.json",
+            "out/yarn.lock",
+            "out/bun.lock",
+            "out/bun.lockb",
+            "out/pnpm-lock.yaml",
+            "out/.npmrc",
+            "out/.yarnrc",
+            "out/.yarnrc.yml",
+            "out/pnpm-workspace.yaml",
+        ];
+        for root in invalid_roots {
+            config.runtime.filesystem_write_roots = BTreeSet::from([root.to_string()]);
+            let error = config.validate().expect_err("invalid write root rejected");
+            assert!(
+                error.to_string().contains("runtime.filesystem_write_roots"),
+                "root {root:?}: {error}"
+            );
+        }
+        for root in ["x".repeat(4097), vec!["x"; 65].join("/")] {
+            config.runtime.filesystem_write_roots = BTreeSet::from([root]);
+            assert!(config.runtime.validate_filesystem_write_roots().is_err());
+        }
+        config.runtime.filesystem_write_roots = (0..64).map(|i| format!("out{i}")).collect();
+        config.validate().expect("bounded write-root population");
+        config
+            .runtime
+            .filesystem_write_roots
+            .insert("overflow".to_string());
+        assert!(config.runtime.validate_filesystem_write_roots().is_err());
+        config.runtime.filesystem_write_roots = BTreeSet::from([
+            "output".to_string(),
+            "nested/reports".to_string(),
+            "package.json-reports".to_string(),
+            vec!["x"; 64].join("/"),
+        ]);
+        config
+            .validate()
+            .expect("normalized output-directory names");
     }
 
     #[test]

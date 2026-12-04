@@ -1,0 +1,62 @@
+{
+  "summary_id": "scoped-filesystem-write-authority",
+  "contract_version": "1.0",
+  "change_summary": {
+    "intent": "Allow explicit native output-directory grants while preserving default profiles and restricting every guest filesystem mutation before effect admission.",
+    "scope": {
+      "subsystems": ["franken_node.config", "franken_node.native_execution", "franken_node.filesystem_policy", "franken_node.run_receipts"],
+      "modules": ["crates/franken-node/src/config.rs", "crates/franken-node/src/ops/engine_dispatcher.rs", "crates/franken-node/src/ops/operator_state_gated_host_io.rs", "crates/franken-node/src/main.rs"]
+    },
+    "surface_area_delta": {
+      "new_apis": ["runtime.filesystem_write_roots", "OperatorStateGatedHostIo::with_write_roots", "FilesystemWritePolicyReport", "RunExecutionReceiptCore.filesystem_write_policy"],
+      "removed_apis": [],
+      "changed_signatures": []
+    },
+    "affected_contracts": {
+      "beads": ["bd-bpmb2", "bd-reality-20260923-26n9r.4"],
+      "documents": ["README.md", "docs/plans/PLAN_TO_CREATE_FRANKEN_NODE.md"]
+    },
+    "operational_impact": {
+      "operator_notes": "Create the selected output directories before running and declare normalized project-relative roots in runtime.filesystem_write_roots. Empty roots retain profile defaults. Nonempty roots grant fs_write in strict/balanced and restrict writes in every profile, including legacy-risky; publisher ceilings still apply.",
+      "required_actions": ["Rebuild the binary before using the new opt-in.", "Keep VCS state, node_modules, package manifests, lockfiles and package-manager configuration outside guest write authority."],
+      "rollout_notes": "Both transfer operands, resolved aliases, descriptor admission and recursive mutations cross the existing serialized operator-state boundary outside the effect WAL. Temporary-directory prefixes authorize the complete generated namespace, including candidates after collisions, and support trailing-slash prefixes inside an admitted root. Write roots must already exist without symlink ancestors and retain their admitted identities. Worker requests carry an explicit scope witness so an older worker cannot silently discard the restriction. Completed scoped decisions bind exact roots and effective grant into signed run receipts. Open, including read-only open, remains conservatively write-class. Signed subprocesses retain their separately admitted policy."
+    },
+    "risk_delta": {
+      "previous_tier": "high",
+      "new_tier": "high",
+      "rationale": "The operator can authorize useful bounded output without selecting unrestricted legacy writes. This is an explicit new capability grant, not a change to default policy or a claim of atomic isolation against independent host filesystem mutation."
+    },
+    "compatibility": {
+      "backward_compatibility": "compatible",
+      "forward_compatibility": "enables",
+      "details": "Absent and empty roots retain existing profile behavior and serialized defaults. New scoped worker requests fail closed on workers that cannot enforce them. Guest-only replay still consumes captured outcomes without a live host provider; no new filesystem-policy replay proof scope is claimed."
+    },
+    "dependency_changes": {"added": [], "removed": [], "updated": []}
+  },
+  "validation": {
+    "base_commit": "898747560655eb494ea0f95d379ac6e9b0110603",
+    "toolchain": "nightly-2026-09-21",
+    "status": "focused_verification_complete",
+    "passed": [
+      "All 23 tests in the complete production operator_state_gated_host_io.rs module pass with the real pinned frankenengine-extension-host and real filesystem: zero failed or ignored. The focused harness includes the production source directly; no policy or I/O implementation is substituted.",
+      "All three new temporary-directory regressions fail before the prefix-authority repair and pass afterward: protected first candidate, protected later candidate after a collision, and a trailing-slash prefix inside an admitted output directory.",
+      "Seven independent boundary and security tests pass against the exact production validate_filesystem_write_roots_shape function, compiled with pinned rustc and -D warnings. These cover portable syntax, reserved controls, root and component counts, and UTF-8 byte limits.",
+      "Pinned clippy-driver checks the complete production provider and its tests with --test --emit=metadata -D warnings and the exact compiled dependency metadata: exit zero with no diagnostics. This focused source lint/typecheck does not claim full-workspace Clippy.",
+      "Pinned formatting of changed Rust ranges and git diff --check pass. The change-summary validator passes for the exact ten-file feature change list with zero errors or warnings.",
+      "Source review confirms capability attenuation, worker witness validation, historical receipt compatibility, and binding of the reported scope into receipt identity, content hashing and the enclosing run-record signature."
+    ],
+    "tests_added": [
+      "Configuration shape, merge, serialization and default-preserving grant tests.",
+      "Eight real filesystem provider tests covering permitted outputs, descriptor writes, every mutation family, control namespaces, symlinks, hard links, renamed roots, root-admission bounds and generated temporary-directory names.",
+      "Native worker scope-witness consistency and receipt identity binding tests.",
+      "Six registered operator_state_execution CLI tests covering three profiles, default denial, refused escapes, pre-entry root admission and side-effect-free replay."
+    ],
+    "limitations": [
+      "Full product Cargo check, full-workspace Clippy and the configuration/dispatcher/receipt/native CLI tests have not completed. Repeated shared-host storage and memory exhaustion interrupted earlier build attempts; final available resources were insufficient for a full product build. Focused provider and pure-validator success is not native end-to-end qualification.",
+      "The focused Cargo Clippy command was killed while compiling upstream zerocopy dependency metadata before reaching this source. The subsequent direct pinned clippy-driver check reused exact compiled dependency metadata and completed successfully.",
+      "The explicit owner decision about default balanced write authority remains open; this change does not widen defaults.",
+      "Unreported or incomplete native decisions do not fabricate an effective-policy receipt.",
+      "The new grant does not resolve sibling-engine performance, npm compatibility or independent release qualification beads."
+    ]
+  }
+}

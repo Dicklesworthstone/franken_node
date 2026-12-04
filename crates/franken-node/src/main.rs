@@ -947,6 +947,11 @@ struct RunExecutionReceiptCore {
     /// Missing historical or unreported settings do not imply a denied grant.
     #[serde(skip_serializing_if = "Option::is_none")]
     process_shape_read_allowed: Option<bool>,
+    /// Actual filesystem write capability and the operator's declared roots.
+    /// Missing historical or incomplete decisions do not imply unrestricted
+    /// authority; reported roots and grant participate in receipt identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filesystem_write_policy: Option<ops::engine_dispatcher::FilesystemWritePolicyReport>,
     /// Effective native limits. A selected lane is present only when reported
     /// by a completed engine decision.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7233,8 +7238,9 @@ fn verified_deploy_launch_operand(release: &runtime::deployment::ReleaseRecord) 
         )
         .context("release config does not match its admission")?;
         let (_, key) = deploy_publisher_key(&release.publisher_public_key_path, &directory)?;
-        let (observed, published) = PublisherSourceGraphApproval::load_source_graph(&release.registry_manifest, &key)
-            .context("publisher approval no longer verifies")?;
+        let (observed, published) =
+            PublisherSourceGraphApproval::load_source_graph(&release.registry_manifest, &key)
+                .context("publisher approval no longer verifies")?;
         anyhow::ensure!(
             observed == release.approval,
             "publisher approval changed after admission"
@@ -7257,22 +7263,20 @@ fn verified_deploy_launch_operand(release: &runtime::deployment::ReleaseRecord) 
             .enforce_attenuated_capability_envelope(&release_config.config)
             .context("release fails capability envelope attenuation")?;
         let captured = match release.source_policy {
-            runtime::deployment::ReleaseSourcePolicy::Live => {
-                capture(
-                    &directory,
-                    &published.report().entrypoint,
-                    GraphOptions {
-                        symlink_policy: if contained_symlinks {
-                            SymlinkPolicy::Contained
-                        } else {
-                            SymlinkPolicy::Reject
-                        },
-                        additional_conditions: runtime.module_conditions.clone(),
-                        ..GraphOptions::default()
+            runtime::deployment::ReleaseSourcePolicy::Live => capture(
+                &directory,
+                &published.report().entrypoint,
+                GraphOptions {
+                    symlink_policy: if contained_symlinks {
+                        SymlinkPolicy::Contained
+                    } else {
+                        SymlinkPolicy::Reject
                     },
-                )
-                .context("release source graph is unreadable")?
-            }
+                    additional_conditions: runtime.module_conditions.clone(),
+                    ..GraphOptions::default()
+                },
+            )
+            .context("release source graph is unreadable")?,
             runtime::deployment::ReleaseSourcePolicy::Capsule => published,
         };
         let graph = captured.report().input_hash.clone();
@@ -7282,28 +7286,29 @@ fn verified_deploy_launch_operand(release: &runtime::deployment::ReleaseRecord) 
             release.approval.graph_input_hash()
         );
         let directory_entry = captured.admitted_entrypoint() != captured.report().entrypoint;
-        let launch_from_release_root =
-            directory_entry || release.source_policy == runtime::deployment::ReleaseSourcePolicy::Capsule;
+        let launch_from_release_root = directory_entry
+            || release.source_policy == runtime::deployment::ReleaseSourcePolicy::Capsule;
         // Source origins are safe-mode scopes even after their files retire.
         // Derive both origins only from the authenticated, replayed capsule;
         // a replacement live symlink cannot select another containment scope.
-        let capsule_permit =
-            if launch_from_release_root {
-                let permit = runtime::safe_mode::ContainmentGate::acquire_deploy_capsule(
-                    &directory,
-                    Path::new(captured.admitted_entrypoint()),
-                    Path::new(&captured.report().resolved_entrypoint.path),
-                    None,
-                ).context("release capsule fails operator safe-mode containment")?;
-                Some(if directory_entry {
-                    permit.with_capsule_directory(Path::new(&captured.report().entrypoint))
-                        .context("release package directory fails operator safe-mode containment")?
-                } else {
-                    permit
-                })
+        let capsule_permit = if launch_from_release_root {
+            let permit = runtime::safe_mode::ContainmentGate::acquire_deploy_capsule(
+                &directory,
+                Path::new(captured.admitted_entrypoint()),
+                Path::new(&captured.report().resolved_entrypoint.path),
+                None,
+            )
+            .context("release capsule fails operator safe-mode containment")?;
+            Some(if directory_entry {
+                permit
+                    .with_capsule_directory(Path::new(&captured.report().entrypoint))
+                    .context("release package directory fails operator safe-mode containment")?
             } else {
-                None
-            };
+                permit
+            })
+        } else {
+            None
+        };
         let protected_paths =
             run_operator_protected_paths(&release_config, &directory, &directory)?;
         let operator_requirements =
@@ -7342,7 +7347,11 @@ fn verified_deploy_launch_operand(release: &runtime::deployment::ReleaseRecord) 
         }
         // Launch from the same release root used by the publisher. Passing a
         // nested selected file instead could choose a different package root.
-        Ok(if launch_from_release_root { "." } else { release.entrypoint.as_str() })
+        Ok(if launch_from_release_root {
+            "."
+        } else {
+            release.entrypoint.as_str()
+        })
     }
 }
 
@@ -7653,8 +7662,12 @@ fn spawn_deploy_release_child(
     // after a retained crash loop or an indeterminate native host effect.
     store.enforce_release_execution_health(authority, &release.release_id)?;
     // All launch and restart paths revalidate live selection under the deployment lock.
-    let launch_operand = verified_deploy_launch_operand(release)
-        .with_context(|| format!("release `{}` failed verification before spawn", release.release_id))?;
+    let launch_operand = verified_deploy_launch_operand(release).with_context(|| {
+        format!(
+            "release `{}` failed verification before spawn",
+            release.release_id
+        )
+    })?;
     // Bind the complete approval, including its publisher and authority
     // envelope, rather than accepting a newly signed replacement at the same
     // manifest path. The child checks this after authenticating what it loads.
@@ -13065,6 +13078,10 @@ fn build_run_execution_receipt(
                     .invocation_settings
                     .map(|settings| settings.execution_limits)
             }),
+        filesystem_write_policy: dispatch
+            .engine_decision
+            .as_ref()
+            .and_then(|decision| decision.filesystem_write_policy.clone()),
         native_replay_payload_sha256: dispatch
             .native_replay
             .as_ref()
@@ -17957,7 +17974,12 @@ fn trust_graph_report(args: &cli::TrustGraphArgs) -> Result<TrustGraphCliReport>
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
     let (lockfile, dependencies) = load_project_lockfile_graph(Path::new("."))?;
     let graph = build_trust_graph(&cards, &snapshot.cards_by_extension, &dependencies);
-    let focus = match args.extension.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+    let focus = match args
+        .extension
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
         None => None,
         Some(extension_id) => {
             let node = graph
@@ -18147,12 +18169,19 @@ fn render_trust_graph_human(report: &TrustGraphCliReport) -> String {
                         "  conformal {}: status={} decision={} score_bp={} benign_ceiling_bp={}",
                         priority.priority.package_id,
                         serde_json::to_value(advisory.status)
-                            .ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default(),
-                        advisory.decision.and_then(|decision| serde_json::to_value(decision).ok())
-                            .and_then(|value| value.as_str().map(str::to_string)).unwrap_or_else(|| "unavailable".to_string()),
+                            .ok()
+                            .and_then(|value| value.as_str().map(str::to_string))
+                            .unwrap_or_default(),
+                        advisory
+                            .decision
+                            .and_then(|decision| serde_json::to_value(decision).ok())
+                            .and_then(|value| value.as_str().map(str::to_string))
+                            .unwrap_or_else(|| "unavailable".to_string()),
                         advisory.observed_score_bp,
-                        advisory.benign_score_ceiling_bp
-                            .map_or_else(|| "unavailable".to_string(), |ceiling| ceiling.to_string()),
+                        advisory.benign_score_ceiling_bp.map_or_else(
+                            || "unavailable".to_string(),
+                            |ceiling| ceiling.to_string()
+                        ),
                     ));
                 }
             }
@@ -35563,8 +35592,7 @@ fn handle_ops_session_inventory(command: &cli::OpsSessionInventoryCommand) -> Re
                     );
                     println!(
                         "  retired_archived_sessions={} retired_archived_sidecars={}",
-                        report.retired_archived_sessions,
-                        report.retired_archived_sidecars,
+                        report.retired_archived_sessions, report.retired_archived_sidecars,
                     );
                     println!(
                         "  reserved_bytes={} -> {} ({:.2}% -> {:.2}%)",
@@ -43320,7 +43348,8 @@ fn validate_compatibility_report(
         .filter_map(|(band, threshold)| {
             let (total, passed) = band_breakdown.get(band).copied().unwrap_or((0, 0));
             let rate = unrounded_pass_rate_pct(passed as u64, total as u64);
-            (total == 0 || rate < *threshold).then(|| format!("{band}:{passed}/{total} required {threshold}%"))
+            (total == 0 || rate < *threshold)
+                .then(|| format!("{band}:{passed}/{total} required {threshold}%"))
         })
         .collect::<Vec<_>>();
     invariants.push(verify_corpus_invariant(
@@ -49435,19 +49464,32 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
             "recommendations": scan.recommendations,
         });
         if !args.json {
-            println!("Project migration readiness: {:?}", scan.summary.migration_readiness);
+            println!(
+                "Project migration readiness: {:?}",
+                scan.summary.migration_readiness
+            );
             for dep in deps {
-                println!("  Native dependency: {} {}", dep.name, dep.version.as_deref().unwrap_or(""));
+                println!(
+                    "  Native dependency: {} {}",
+                    dep.name,
+                    dep.version.as_deref().unwrap_or("")
+                );
             }
             for api in apis {
                 let location = match api.line_number {
                     Some(line) => format!("{}:{line}", api.source_file),
                     None => api.source_file.clone(),
                 };
-                println!("  {:?}: {}.{} in {location}", api.risk_level, api.api_family, api.api_name);
+                println!(
+                    "  {:?}: {}.{} in {location}",
+                    api.risk_level, api.api_family, api.api_name
+                );
             }
             if omitted_apis > 0 || omitted_dependencies > 0 {
-                println!("  Additional findings omitted: {} APIs, {} dependencies", omitted_apis, omitted_dependencies);
+                println!(
+                    "  Additional findings omitted: {} APIs, {} dependencies",
+                    omitted_apis, omitted_dependencies
+                );
             }
         }
     }
@@ -50579,10 +50621,14 @@ fn handle_trust_calibrate_conformal(args: &cli::TrustCalibrateConformalArgs) -> 
         if let Some(model) = &scoped_model {
             println!(
                 "  scoped benign calibration: workload={} scorer_binary={} cutoff={} expires={}",
-                model.scope.workload_id, model.scorer_binary_sha256,
-                model.scope.calibration_cutoff_epoch_secs, model.scope.expires_at_epoch_secs,
+                model.scope.workload_id,
+                model.scorer_binary_sha256,
+                model.scope.calibration_cutoff_epoch_secs,
+                model.scope.expires_at_epoch_secs,
             );
-            println!("  Original benign labels and scores are operator attested; coverage remains conditional on exchangeability.");
+            println!(
+                "  Original benign labels and scores are operator attested; coverage remains conditional on exchangeability."
+            );
         }
     }
     Ok(())
@@ -54581,15 +54627,24 @@ mod run_trust_gate_tests {
                 activation_retirement_safe: false,
             });
             run.authentication_error = None;
-            assert!(matches!(classify_deploy_run(&run), DeployRunVerdict::Failed));
-            run.native_observation.as_mut().unwrap().terminal_native_outcome = true;
+            assert!(matches!(
+                classify_deploy_run(&run),
+                DeployRunVerdict::Failed
+            ));
+            run.native_observation
+                .as_mut()
+                .unwrap()
+                .terminal_native_outcome = true;
             if outcome == DeployNativeOutcome::Completed {
                 assert!(matches!(
                     classify_deploy_run(&run),
                     DeployRunVerdict::Healthy { .. }
                 ));
             } else {
-                assert!(matches!(classify_deploy_run(&run), DeployRunVerdict::Failed));
+                assert!(matches!(
+                    classify_deploy_run(&run),
+                    DeployRunVerdict::Failed
+                ));
             }
         }
     }
@@ -54655,7 +54710,11 @@ mod run_trust_gate_tests {
                 }
                 let reopened = DeploymentStore::open(fixture.root.path(), "follow").unwrap();
                 let health = reopened.health(&fixture.authority, "v1").unwrap();
-                assert_eq!(health.events.len(), 1, "duplicate retention must be idempotent");
+                assert_eq!(
+                    health.events.len(),
+                    1,
+                    "duplicate retention must be idempotent"
+                );
                 assert_eq!(health.healthy_runs(), 0);
                 assert!(!health.crash_looped());
                 assert!(health.has_indeterminate_native_effects());
@@ -54667,12 +54726,7 @@ mod run_trust_gate_tests {
                 assert_eq!(evidence.observed_at_epoch_secs, 42);
                 assert!(
                     health
-                        .native_crash_loop_evidence(
-                            &nonce,
-                            1,
-                            60,
-                            &run.safe_mode_state_path,
-                        )
+                        .native_crash_loop_evidence(&nonce, 1, 60, &run.safe_mode_state_path,)
                         .is_err(),
                     "indeterminate effects cannot manufacture a panic"
                 );
@@ -54697,13 +54751,8 @@ mod run_trust_gate_tests {
             serde_json::json!({"success": false, "session_nonce": nonce}),
         );
         assert!(matches!(
-            classify_and_record_deploy_run(
-                &fixture.store,
-                &fixture.authority,
-                &release,
-                &run,
-            )
-            .unwrap(),
+            classify_and_record_deploy_run(&fixture.store, &fixture.authority, &release, &run,)
+                .unwrap(),
             DeployRunVerdict::Failed
         ));
         run.native_observation = Some(DeployNativeObservation {
@@ -54721,13 +54770,8 @@ mod run_trust_gate_tests {
         });
         run.authentication_error = None;
         assert!(matches!(
-            classify_and_record_deploy_run(
-                &fixture.store,
-                &fixture.authority,
-                &release,
-                &run,
-            )
-            .unwrap(),
+            classify_and_record_deploy_run(&fixture.store, &fixture.authority, &release, &run,)
+                .unwrap(),
             DeployRunVerdict::Failed
         ));
         assert!(
@@ -55814,6 +55858,7 @@ mod run_trust_gate_tests {
             runtime_version: None,
             parser_budget: None,
             process_shape_read_allowed: None,
+            filesystem_write_policy: None,
             execution_limits: None,
             native_replay_payload_sha256: None,
             native_module_graph: None,
@@ -55926,6 +55971,59 @@ mod run_trust_gate_tests {
         }
         assert_eq!(hashes.len(), 3, "unknown, denied, and allowed are distinct");
         assert_eq!(ids.len(), 3, "grant changes cannot reuse a run identity");
+    }
+
+    #[test]
+    fn filesystem_write_scope_is_bound_to_run_receipt_hash_and_identity() {
+        use ops::engine_dispatcher::FilesystemWritePolicyReport;
+        let mut core = sample_failed_run_receipt_core();
+        assert!(
+            serde_json::to_value(&core)
+                .unwrap()
+                .get("filesystem_write_policy")
+                .is_none()
+        );
+        let mut hashes = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for policy in [
+            None,
+            Some(FilesystemWritePolicyReport {
+                granted: false,
+                roots: BTreeSet::new(),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::new(),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::from(["out".to_owned()]),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::from(["cache".to_owned()]),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: false,
+                roots: BTreeSet::from(["out".to_owned()]),
+            }),
+        ] {
+            core.filesystem_write_policy = policy;
+            hashes.insert(compute_run_execution_receipt_hash(&core).unwrap());
+            ids.insert(deterministic_run_execution_receipt_id(
+                &compute_run_execution_receipt_seed_hash(&core).unwrap(),
+            ));
+        }
+        assert_eq!(
+            hashes.len(),
+            6,
+            "scope removal, replacement and grant changes must alter the signed content"
+        );
+        assert_eq!(
+            ids.len(),
+            6,
+            "different effective filesystem authority must not reuse a run identity"
+        );
     }
 
     #[test]

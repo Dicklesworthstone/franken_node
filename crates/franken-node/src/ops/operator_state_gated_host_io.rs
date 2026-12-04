@@ -11,12 +11,17 @@
 //! atomic policy boundary against a separate host process changing the tree
 //! between policy inspection and the engine operation. This boundary covers
 //! HostIo requests; signed subprocess filesystem access has separate authority.
+//!
+//! Explicit filesystem write roots additionally confine guest mutations to
+//! preexisting operator-selected directories. They never grant access to
+//! project control files, permit moving the admitted roots, or authorize an
+//! effect before its resolved destination has crossed this boundary.
 
 use frankenengine_extension_host::host_io::{
     FsMetaResult, FsOperation, HostIoCapability, HostIoControl, HostIoError,
     HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRequest, HostIoResponse,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -30,6 +35,28 @@ const MAX_SYMLINKS: usize = 40;
 const MAX_INSPECTED_ENTRIES: usize = 16_384;
 const MAX_INSPECTION_TIME: Duration = Duration::from_secs(2);
 const MAX_DESCRIPTORS: usize = 4096;
+const MAX_WRITE_ROOTS: usize = 64;
+const MAX_WRITE_ROOT_COMPONENTS: usize = 64;
+const WRITE_CONTROL_NAMES: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".beads",
+    ".franken-node",
+    "node_modules",
+    "franken_node.toml",
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "pnpm-lock.yaml",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    "pnpm-workspace.yaml",
+];
 
 fn denied(detail: &str) -> HostIoError {
     HostIoError::Denied {
@@ -46,6 +73,18 @@ fn reserved_name(name: &OsStr) -> bool {
 fn reserved_path(path: &Path) -> bool {
     path.components()
         .any(|part| matches!(part, Component::Normal(name) if reserved_name(name)))
+}
+
+fn write_control_name(name: &OsStr) -> bool {
+    name.to_str().is_none_or(|name| {
+        // Reject platform-dependent aliases (including Windows trailing-dot
+        // names and alternate streams), not just the common exact spelling.
+        name.ends_with(['.', ' '])
+            || name.contains(':')
+            || WRITE_CONTROL_NAMES
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    })
 }
 
 /// Resolve existing operator-selected ancestors even when the selected file
@@ -179,6 +218,8 @@ pub struct OperatorStateGatedHostIo<P> {
     root: PathBuf,
     root_identity: fs::Metadata,
     protected_paths: Vec<PathBuf>,
+    write_roots: Vec<PathBuf>,
+    write_root_ancestors: BTreeMap<PathBuf, fs::Metadata>,
     files: Mutex<GuestFiles>,
 }
 
@@ -234,8 +275,119 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             root,
             root_identity,
             protected_paths: protected,
+            write_roots: Vec::new(),
+            write_root_ancestors: BTreeMap::new(),
             files: Mutex::new(GuestFiles::default()),
         })
+    }
+
+    /// Apply explicit project-relative directory grants to the existing
+    /// operator-state boundary. Empty grants retain the profile's filesystem
+    /// behavior; they do not themselves grant `FsWrite`. Nonempty grants only
+    /// admit writes beneath real directories already present at admission.
+    pub fn with_write_roots(
+        inner: P,
+        root: &Path,
+        protected_paths: &[PathBuf],
+        write_roots: &BTreeSet<String>,
+    ) -> io::Result<Self> {
+        let mut gate = Self::new(inner, root, protected_paths)?;
+        if write_roots.len() > MAX_WRITE_ROOTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "filesystem write root count exceeds the admission bound",
+            ));
+        }
+        for relative in write_roots {
+            if relative.is_empty()
+                || relative.len() > MAX_PATH_BYTES
+                || relative.contains(['\\', ':'])
+                || relative.chars().any(char::is_control)
+                || relative.split('/').count() > MAX_WRITE_ROOT_COMPONENTS
+                || relative.split('/').any(|part| {
+                    matches!(part, "" | "." | "..") || write_control_name(OsStr::new(part))
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "filesystem write roots must be normalized project-relative directories outside control namespaces",
+                ));
+            }
+            let mut path = gate.root.clone();
+            for part in relative.split('/') {
+                path.push(part);
+                gate.check_operator_path(&path).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "filesystem write root reaches protected operator state",
+                    )
+                })?;
+                let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("filesystem write root {relative:?} must already exist as an ordinary directory: {error}"),
+                    )
+                })?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "filesystem write roots require existing directories without symlink ancestors",
+                    ));
+                }
+                gate.write_root_ancestors.insert(path.clone(), metadata);
+            }
+            gate.write_roots.push(path);
+        }
+        gate.check_write_root_ancestors().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "filesystem write root changed during admission",
+            )
+        })?;
+        Ok(gate)
+    }
+
+    fn check_write_root_ancestors(&self) -> Result<(), HostIoError> {
+        for (path, admitted) in &self.write_root_ancestors {
+            let current = fs::symlink_metadata(path)
+                .map_err(|_| denied("admitted filesystem write root is no longer available"))?;
+            if !current.is_dir() || current.file_type().is_symlink() {
+                return Err(denied("filesystem write root changed after admission"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if current.dev() != admitted.dev() || current.ino() != admitted.ino() {
+                    return Err(denied("filesystem write root changed after admission"));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = admitted;
+        }
+        Ok(())
+    }
+
+    fn check_write_scope(&self, path: &Path) -> Result<(), HostIoError> {
+        if self.write_roots.is_empty() {
+            return Ok(());
+        }
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| denied("filesystem mutation escapes the project"))?;
+        if relative
+            .components()
+            .any(|part| matches!(part, Component::Normal(name) if write_control_name(name)))
+        {
+            return Err(denied(
+                "scoped filesystem writes cannot mutate project control files",
+            ));
+        }
+        if !self.write_roots.iter().any(|root| path.starts_with(root)) {
+            return Err(denied(
+                "filesystem mutation is outside the declared write roots",
+            ));
+        }
+        Ok(())
     }
 
     fn check_root(&self) -> Result<(), HostIoError> {
@@ -434,6 +586,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                 let entry =
                     entry.map_err(|_| denied("cannot inspect directory mutation descendants"))?;
                 self.check_operator_path(&entry.path())?;
+                self.check_write_scope(&entry.path())?;
                 // Never traverse a link during a recursive namespace check.
                 // Moving/removing the link does not move/remove its referent.
                 let kind = entry
@@ -447,7 +600,12 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         Ok(())
     }
 
-    fn inspect_mutation(&self, raw: &str, descendants: bool) -> Result<(), HostIoError> {
+    fn inspect_mutation(
+        &self,
+        raw: &str,
+        descendants: bool,
+        existing_directory: bool,
+    ) -> Result<(), HostIoError> {
         // Check the requested namespace before following aliases, then the
         // destination even when it is absent. Otherwise a guest could install
         // or replace a parent symlink before the operator creates its file.
@@ -456,8 +614,20 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             spelled.push(part);
         }
         self.check_mutated_ancestor(&spelled)?;
+        self.check_write_scope(&spelled)?;
         let (path, metadata) = self.inspect_path(raw)?;
         self.check_mutated_ancestor(&path)?;
+        self.check_write_scope(&path)?;
+        if !existing_directory
+            && self
+                .write_roots
+                .iter()
+                .any(|root| root.starts_with(&spelled) || root.starts_with(&path))
+        {
+            return Err(denied(
+                "guest cannot mutate an admitted filesystem write root or its ancestors",
+            ));
+        }
         if descendants && metadata.is_some_and(|metadata| metadata.is_dir()) {
             if path == self.root {
                 return Err(denied(
@@ -480,15 +650,102 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             })
     }
 
+    /// The engine appends exactly six decimal digits to the raw prefix and
+    /// calls mkdir without following an existing final entry. Prove authority
+    /// for that complete namespace, including candidates after collisions,
+    /// rather than authorizing the prefix as if it were the mutated pathname.
+    fn inspect_mkdtemp(&self, raw: &str) -> Result<(), HostIoError> {
+        let mut prefix_path = self.root.clone();
+        for part in Self::components(raw)? {
+            prefix_path.push(part);
+        }
+        self.check_write_scope(&prefix_path)?;
+
+        let first_candidate = format!("{raw}000000");
+        let mut parts = Self::components(&first_candidate)?;
+        let name = parts
+            .pop_back()
+            .ok_or_else(|| denied("invalid temporary-directory prefix"))?;
+        let prefix = name
+            .to_str()
+            .and_then(|name| name.strip_suffix("000000"))
+            .ok_or_else(|| denied("invalid temporary-directory prefix"))?;
+        let mut parent_relative = PathBuf::new();
+        for part in parts {
+            parent_relative.push(part);
+        }
+        let parent_spelled = self.root.join(&parent_relative);
+        let (parent_resolved, _) =
+            self.inspect_path(if parent_relative.as_os_str().is_empty() {
+                "."
+            } else {
+                parent_relative
+                    .to_str()
+                    .ok_or_else(|| denied("invalid temporary-directory parent"))?
+            })?;
+        // In particular, `out/` generates children of the admitted directory,
+        // whereas `out` generates siblings and cannot borrow its authority.
+        self.check_write_scope(&parent_spelled)?;
+        self.check_write_scope(&parent_resolved)?;
+        self.inspect_mutation(&first_candidate, false, false)?;
+
+        let is_generated_name = |name: &str| {
+            name.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        };
+        let contains_protected_path = |parent: &Path, protected: &Path| {
+            protected
+                .strip_prefix(parent)
+                .ok()
+                .and_then(|relative| relative.components().next())
+                .and_then(|part| match part {
+                    Component::Normal(name) => name.to_str(),
+                    _ => None,
+                })
+                .is_some_and(is_generated_name)
+        };
+        if self
+            .protected_paths
+            .iter()
+            .chain(&self.write_roots)
+            .any(|protected| {
+                contains_protected_path(&parent_spelled, protected)
+                    || contains_protected_path(&parent_resolved, protected)
+            })
+        {
+            return Err(denied(
+                "temporary-directory candidates reach protected operator state or an admitted write root",
+            ));
+        }
+        // A suffix cannot introduce ':' or a trailing-dot/space alias; those
+        // are already covered above. Check the finite reserved-name set too,
+        // so adding a numeric control name cannot silently weaken this proof.
+        let folded_prefix = prefix.to_ascii_lowercase();
+        if !self.write_roots.is_empty()
+            && WRITE_CONTROL_NAMES.iter().any(|name| {
+                name.strip_prefix(&folded_prefix).is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })
+        {
+            return Err(denied(
+                "temporary-directory candidates reach project control files",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_request(
         &self,
         request: &HostIoRequest,
         files: &GuestFiles,
     ) -> Result<(), HostIoError> {
         self.check_root()?;
+        self.check_write_root_ancestors()?;
         match request {
             HostIoRequest::FsRead { path } => self.inspect_path(path).map(|_| ()),
-            HostIoRequest::FsWrite { path, .. } => self.inspect_mutation(path, false),
+            HostIoRequest::FsWrite { path, .. } => self.inspect_mutation(path, false, false),
             HostIoRequest::FsMeta {
                 operation,
                 path,
@@ -521,11 +778,11 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                             detail: "filesystem transfer requires a destination".into(),
                         })?;
                         if *operation == Op::Rename {
-                            self.inspect_mutation(path, true)?;
+                            self.inspect_mutation(path, true, false)?;
                         } else {
                             self.inspect_path(path)?;
                         }
-                        self.inspect_mutation(destination, *operation == Op::Rename)?;
+                        self.inspect_mutation(destination, *operation == Op::Rename, false)?;
                         if *operation == Op::Symlink {
                             // A relative stored target is interpreted from the link's
                             // parent, not the sandbox root. Check that spelling too.
@@ -547,9 +804,15 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                         if files.descriptors.len() >= MAX_DESCRIPTORS {
                             return Err(denied("guest descriptor admission bound exceeded"));
                         }
-                        self.inspect_mutation(path, false)
+                        self.inspect_mutation(path, false, false)
                     }
-                    Op::Remove | Op::RemoveDir | Op::Chmod => self.inspect_mutation(path, true),
+                    Op::Remove | Op::RemoveDir | Op::Chmod => {
+                        self.inspect_mutation(path, true, false)
+                    }
+                    // Roots already exist; preserve recursive-mkdir without
+                    // permitting their removal or relocation.
+                    Op::Mkdir => self.inspect_mutation(path, false, true),
+                    Op::Mkdtemp => self.inspect_mkdtemp(path),
                     Op::Read
                     | Op::Exists
                     | Op::ReadDir
@@ -558,13 +821,9 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                     | Op::ReadLink
                     | Op::Access
                     | Op::Realpath => self.inspect_path(path).map(|_| ()),
-                    Op::Write
-                    | Op::Append
-                    | Op::Mkdir
-                    | Op::Unlink
-                    | Op::Truncate
-                    | Op::Utimes
-                    | Op::Mkdtemp => self.inspect_mutation(path, false),
+                    Op::Write | Op::Append | Op::Unlink | Op::Truncate | Op::Utimes => {
+                        self.inspect_mutation(path, false, false)
+                    }
                 }
             }
             _ => Ok(()),
@@ -719,6 +978,36 @@ mod tests {
         HostIoRequest::FsRead { path: path.into() }
     }
 
+    fn scoped(
+        root: &Path,
+        roots: &[&str],
+    ) -> (OperatorStateGatedHostIo<Observed>, Arc<AtomicUsize>) {
+        scoped_with_protected(root, roots, &[])
+    }
+
+    fn scoped_with_protected(
+        root: &Path,
+        roots: &[&str],
+        protected: &[PathBuf],
+    ) -> (OperatorStateGatedHostIo<Observed>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Observed {
+            inner: SandboxedHostIo::with_root(root).unwrap(),
+            calls: calls.clone(),
+            controlled: Arc::new(AtomicUsize::new(0)),
+        };
+        (
+            OperatorStateGatedHostIo::with_write_roots(
+                provider,
+                root,
+                protected,
+                &roots.iter().map(|root| (*root).to_owned()).collect(),
+            )
+            .unwrap(),
+            calls,
+        )
+    }
+
     fn write(path: &str) -> HostIoRequest {
         HostIoRequest::FsWrite {
             path: path.into(),
@@ -746,6 +1035,385 @@ mod tests {
             ),
             "{request:?}",
         );
+    }
+
+    #[test]
+    fn scoped_writes_support_outputs_transfers_and_owned_descriptors() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        fs::create_dir(root.path().join("cache")).unwrap();
+        fs::write(root.path().join("input.txt"), b"input").unwrap();
+        let (gate, _) = scoped(root.path(), &["out", "cache"]);
+        assert!(gate.perform(&read("input.txt"), GRANTS).is_ok());
+        assert!(
+            gate.perform(
+                &meta(FsOperation::Mkdir, "out", &["recursive=true"]),
+                GRANTS
+            )
+            .is_ok()
+        );
+        assert!(gate.perform(&write("out/result.txt"), GRANTS).is_ok());
+        assert!(
+            gate.perform(
+                &meta(FsOperation::CopyFile, "input.txt", &["out/copied.txt"]),
+                GRANTS
+            )
+            .is_ok()
+        );
+        assert!(
+            gate.perform(
+                &meta(FsOperation::Rename, "out/copied.txt", &["cache/copied.txt"]),
+                GRANTS
+            )
+            .is_ok()
+        );
+        let opened = gate
+            .perform(
+                &meta(FsOperation::Open, "out/descriptor.txt", &["flags=w"]),
+                GRANTS,
+            )
+            .unwrap();
+        let HostIoResponse::FsMeta {
+            result: FsMetaResult::Unsigned(fd),
+        } = opened
+        else {
+            panic!("expected owned descriptor");
+        };
+        let fd_arg = format!("fd={fd}");
+        assert!(
+            gate.perform(&meta(FsOperation::WriteFd, "", &[&fd_arg]), GRANTS)
+                .is_ok()
+        );
+        assert!(
+            gate.perform(&meta(FsOperation::Fsync, "", &[&fd_arg]), GRANTS)
+                .is_ok()
+        );
+        assert!(
+            gate.perform(&meta(FsOperation::CloseFd, "", &[&fd_arg]), GRANTS)
+                .is_ok()
+        );
+        assert_eq!(
+            fs::read(root.path().join("out/result.txt")).unwrap(),
+            b"changed"
+        );
+        assert_eq!(
+            fs::read(root.path().join("out/descriptor.txt")).unwrap(),
+            b"changed"
+        );
+        assert_eq!(
+            fs::read(root.path().join("cache/copied.txt")).unwrap(),
+            b"input"
+        );
+        assert_eq!(fs::read(root.path().join("input.txt")).unwrap(), b"input");
+    }
+
+    #[test]
+    fn scoped_write_denials_precede_effects_for_every_mutation_family() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        fs::write(root.path().join("input.txt"), b"input").unwrap();
+        fs::write(root.path().join("out/output.txt"), b"output").unwrap();
+        let (gate, calls) = scoped(root.path(), &["out"]);
+        for path in ["input.txt", "outside", "out/../input.txt", "outbound/file"] {
+            assert_refused(&gate, &write(path));
+            for operation in [
+                FsOperation::Write,
+                FsOperation::Append,
+                FsOperation::Mkdir,
+                FsOperation::Open,
+                FsOperation::Unlink,
+                FsOperation::Remove,
+                FsOperation::RemoveDir,
+                FsOperation::Truncate,
+                FsOperation::Chmod,
+                FsOperation::Utimes,
+                FsOperation::Mkdtemp,
+            ] {
+                assert_refused(
+                    &gate,
+                    &meta(operation, path, &["flags=w", "recursive=true", "mode=0"]),
+                );
+            }
+        }
+        for operation in [
+            FsOperation::Rename,
+            FsOperation::CopyFile,
+            FsOperation::Symlink,
+        ] {
+            assert_refused(&gate, &meta(operation, "out/output.txt", &["input.txt"]));
+        }
+        assert_refused(
+            &gate,
+            &meta(FsOperation::Rename, "input.txt", &["out/moved.txt"]),
+        );
+        // A prefix matching the admitted directory would create a sibling.
+        assert_refused(&gate, &meta(FsOperation::Mkdtemp, "out", &[]));
+        assert_refused(
+            &gate,
+            &meta(FsOperation::Remove, "out", &["recursive=true"]),
+        );
+        assert_refused(&gate, &meta(FsOperation::Rename, "out", &["out/moved"]));
+        // Read-only opens cannot import descriptor metadata-write authority.
+        assert_refused(&gate, &meta(FsOperation::Open, "input.txt", &["flags=r"]));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(root.path().join("input.txt")).unwrap(), b"input");
+        assert_eq!(
+            fs::read(root.path().join("out/output.txt")).unwrap(),
+            b"output"
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn mkdtemp_preserves_generated_operator_paths_before_effects() {
+        for roots in [&[][..], &["out"][..]] {
+            for (suffix, occupied, descendant) in [("000000", false, false), ("000001", true, true)]
+            {
+                let root = tempfile::tempdir().unwrap();
+                fs::create_dir(root.path().join("out")).unwrap();
+                if occupied {
+                    fs::create_dir(root.path().join("out/tmp-000000")).unwrap();
+                }
+                let destination = root
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(format!("out/tmp-{suffix}"));
+                let protected = [if descendant {
+                    destination.join("operator.key")
+                } else {
+                    destination.clone()
+                }];
+                let (gate, calls) = scoped_with_protected(root.path(), roots, &protected);
+                assert_refused(&gate, &meta(FsOperation::Mkdtemp, "out/tmp-", &[]));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!destination.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn mkdtemp_checks_later_protected_candidates_before_any_effect() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        let protected = [root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("out/tmp-999999/operator.key")];
+        let (gate, calls) = scoped_with_protected(root.path(), &["out"], &protected);
+        assert_refused(&gate, &meta(FsOperation::Mkdtemp, "out/tmp-", &[]));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_dir(root.path().join("out")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn scoped_mkdtemp_accepts_directory_prefixes_without_granting_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        let protected = [root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("out/tmp-0000000/operator.key")];
+        let (gate, calls) = scoped_with_protected(root.path(), &["out"], &protected);
+        assert_refused(&gate, &meta(FsOperation::Mkdtemp, "out", &[]));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for (prefix, expected) in [
+            ("out/", "out/000000"),
+            ("out/tmp-", "out/tmp-000000"),
+            ("out/tmp-", "out/tmp-000001"),
+        ] {
+            assert_eq!(
+                gate.perform(&meta(FsOperation::Mkdtemp, prefix, &[]), GRANTS),
+                Ok(HostIoResponse::FsMeta {
+                    result: FsMetaResult::String(expected.into()),
+                }),
+            );
+            assert!(root.path().join(expected).is_dir());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!root.path().join("out000000").exists());
+        assert!(!root.path().join("out/tmp-0000000").exists());
+    }
+
+    #[test]
+    fn scoped_writes_preserve_control_files_and_nested_root_anchors() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("out/nested")).unwrap();
+        fs::create_dir_all(root.path().join("out/existing/.git")).unwrap();
+        fs::write(root.path().join("out/existing/.git/config"), b"control").unwrap();
+        let (gate, calls) = scoped(root.path(), &["out", "out/nested"]);
+        for name in [
+            ".git/config",
+            ".GIT/hooks/pre-commit",
+            ".hg/config",
+            ".svn/state",
+            ".beads/issues.jsonl",
+            ".franken-node/key",
+            "node_modules/pkg/index.js",
+            "franken_node.toml",
+            "package.json",
+            "PACKAGE.JSON",
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            "yarn.lock",
+            "bun.lock",
+            "bun.lockb",
+            "pnpm-lock.yaml",
+            ".npmrc",
+            ".yarnrc",
+            ".yarnrc.yml",
+            "pnpm-workspace.yaml",
+            "package.json.",
+            "package.json ",
+            "package.json:stream",
+        ] {
+            assert_refused(&gate, &write(&format!("out/{name}")));
+        }
+        for operation in [
+            FsOperation::Remove,
+            FsOperation::RemoveDir,
+            FsOperation::Chmod,
+        ] {
+            assert_refused(
+                &gate,
+                &meta(operation, "out/nested", &["recursive=true", "mode=0"]),
+            );
+            assert_refused(
+                &gate,
+                &meta(operation, "out/existing", &["recursive=true", "mode=0"]),
+            );
+        }
+        assert_refused(
+            &gate,
+            &meta(FsOperation::Rename, "out/existing", &["out/renamed"]),
+        );
+        assert_refused(
+            &gate,
+            &meta(FsOperation::Rename, "out/nested", &["out/renamed"]),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fs::read(root.path().join("out/existing/.git/config")).unwrap(),
+            b"control"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_writes_reject_alias_escapes_and_changed_admitted_directories() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("parent/out")).unwrap();
+        fs::create_dir(root.path().join("other")).unwrap();
+        fs::write(root.path().join("other/input.txt"), b"private").unwrap();
+        symlink("../../other", root.path().join("parent/out/escape")).unwrap();
+        symlink(
+            "../../other/absent",
+            root.path().join("parent/out/dangling"),
+        )
+        .unwrap();
+        fs::hard_link(
+            root.path().join("other/input.txt"),
+            root.path().join("parent/out/hardlink"),
+        )
+        .unwrap();
+        let (gate, calls) = scoped(root.path(), &["parent/out"]);
+        for path in [
+            "parent/out/escape/input.txt",
+            "parent/out/dangling",
+            "parent/out/hardlink",
+        ] {
+            assert_refused(&gate, &write(path));
+        }
+        fs::rename(
+            root.path().join("parent"),
+            root.path().join("original-parent"),
+        )
+        .unwrap();
+        symlink("original-parent", root.path().join("parent")).unwrap();
+        assert_refused(&gate, &write("parent/out/after-swap.txt"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !root
+                .path()
+                .join("original-parent/out/after-swap.txt")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(root.path().join("other/input.txt")).unwrap(),
+            b"private"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        let (gate, calls) = scoped(root.path(), &["out"]);
+        fs::rename(root.path().join("out"), root.path().join("retained-out")).unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        assert_refused(&gate, &write("out/after-replacement.txt"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!root.path().join("out/after-replacement.txt").exists());
+    }
+
+    #[test]
+    fn scoped_write_admission_requires_bounded_normalized_existing_directories() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        fs::write(root.path().join("file"), b"file").unwrap();
+        for path in [
+            "",
+            ".",
+            "..",
+            "/out",
+            "out/",
+            "out//nested",
+            "out/../out",
+            "out\\nested",
+            "out:stream",
+            "out\n",
+            "missing",
+            "file",
+            ".git",
+            "node_modules/pkg",
+            "out/package.json",
+        ] {
+            assert!(
+                OperatorStateGatedHostIo::with_write_roots(
+                    SandboxedHostIo::with_root(root.path()).unwrap(),
+                    root.path(),
+                    &[],
+                    &BTreeSet::from([path.to_owned()]),
+                )
+                .is_err(),
+                "must refuse invalid root {path:?}"
+            );
+        }
+        let too_many = (0..=MAX_WRITE_ROOTS)
+            .map(|index| format!("out/{index}"))
+            .collect();
+        assert!(
+            OperatorStateGatedHostIo::with_write_roots(
+                SandboxedHostIo::with_root(root.path()).unwrap(),
+                root.path(),
+                &[],
+                &too_many,
+            )
+            .is_err()
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("out", root.path().join("alias")).unwrap();
+            assert!(
+                OperatorStateGatedHostIo::with_write_roots(
+                    SandboxedHostIo::with_root(root.path()).unwrap(),
+                    root.path(),
+                    &[],
+                    &BTreeSet::from(["alias".to_owned()]),
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

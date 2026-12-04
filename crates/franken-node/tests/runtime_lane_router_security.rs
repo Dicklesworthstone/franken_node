@@ -45,6 +45,7 @@ fn runtime_config() -> RuntimeConfig {
         frozen_module_graph_hash: None,
         module_conditions: Vec::new(),
         environment_allowlist: Default::default(),
+        filesystem_write_roots: Default::default(),
         max_instructions: None,
         max_registers: None,
         max_call_depth: None,
