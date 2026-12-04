@@ -558,6 +558,10 @@ impl ProcessSpawnProvider for AdmissionBoundProcessSpawn {
         "admission-bound-native-process-spawn"
     }
 
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        self.inner.exception_provenance()
+    }
+
     fn preflight_request(
         &self,
         request: &ProcessSpawnRequest,
@@ -4008,6 +4012,10 @@ impl PublisherAuthorityProcessSpawn {
 impl ProcessSpawnProvider for PublisherAuthorityProcessSpawn {
     fn name(&self) -> &str {
         "publisher-authority-process-spawn"
+    }
+
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        self.inner.exception_provenance()
     }
 
     fn preflight_request(
@@ -9951,6 +9959,10 @@ struct AttributingProcessSpawnProvider {
 impl ProcessSpawnProvider for AttributingProcessSpawnProvider {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn exception_provenance(&self) -> HostIoExceptionProvenance {
+        self.inner.exception_provenance()
     }
 
     fn preflight_request(
@@ -19085,6 +19097,95 @@ mod tests {
                 assert_eq!(admitted, 7);
             });
             assert_eq!(state.calls.load(Ordering::Acquire), 7);
+        }
+
+        #[test]
+        fn process_spawn_decorators_delegate_exception_provenance() {
+            let root = tempfile::tempdir().unwrap();
+            let policy = ProcessSpawnPolicy::jailed(root.path()).unwrap();
+            let native = NativeProcessSpawn::new(policy).unwrap();
+            assert_eq!(
+                native.exception_provenance(),
+                HostIoExceptionProvenance::ProviderInternal
+            );
+
+            let tracker = Arc::new(RuntimePackageAttributionTracker::from_captured_resolver(
+                root.path(),
+                "sha256:test",
+                &[],
+                &CapturedPackageIdentities {
+                    manifests: BTreeMap::new(),
+                },
+            ));
+
+            let admission: Arc<dyn ProcessSpawnProvider> =
+                Arc::new(AdmissionBoundProcessSpawn::new(native, 0, None));
+            assert_eq!(
+                admission.exception_provenance(),
+                HostIoExceptionProvenance::ProviderInternal
+            );
+            let publisher: Arc<dyn ProcessSpawnProvider> = Arc::new(
+                PublisherAuthorityProcessSpawn::new(
+                    admission,
+                    publisher_ceiling(&["process_spawn"], 1),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                publisher.exception_provenance(),
+                HostIoExceptionProvenance::ProviderInternal
+            );
+            let attributing: Arc<dyn ProcessSpawnProvider> =
+                Arc::new(AttributingProcessSpawnProvider {
+                    inner: publisher,
+                    tracker: Arc::clone(&tracker),
+                });
+            assert_eq!(
+                attributing.exception_provenance(),
+                HostIoExceptionProvenance::ProviderInternal
+            );
+            let capturing =
+                crate::ops::native_replay::CapturingProcessSpawnProvider::new(attributing);
+            assert_eq!(
+                capturing.exception_provenance(),
+                HostIoExceptionProvenance::ProviderInternal
+            );
+
+            // Fail-high custom providers with Unknown provenance must never be
+            // downgraded by any decorator layer.
+            let unknown_inner: Arc<dyn ProcessSpawnProvider> = Arc::new(CountingProcessBoundary(
+                Arc::new(ProcessBoundaryState::default()),
+            ));
+            assert_eq!(
+                unknown_inner.exception_provenance(),
+                HostIoExceptionProvenance::Unknown
+            );
+            let unknown_publisher: Arc<dyn ProcessSpawnProvider> = Arc::new(
+                PublisherAuthorityProcessSpawn::new(
+                    unknown_inner,
+                    publisher_ceiling(&["process_spawn"], 1),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                unknown_publisher.exception_provenance(),
+                HostIoExceptionProvenance::Unknown
+            );
+            let unknown_attributing: Arc<dyn ProcessSpawnProvider> =
+                Arc::new(AttributingProcessSpawnProvider {
+                    inner: unknown_publisher,
+                    tracker,
+                });
+            assert_eq!(
+                unknown_attributing.exception_provenance(),
+                HostIoExceptionProvenance::Unknown
+            );
+            let unknown_capturing =
+                crate::ops::native_replay::CapturingProcessSpawnProvider::new(unknown_attributing);
+            assert_eq!(
+                unknown_capturing.exception_provenance(),
+                HostIoExceptionProvenance::Unknown
+            );
         }
 
         #[cfg(unix)]
