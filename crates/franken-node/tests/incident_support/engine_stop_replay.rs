@@ -349,6 +349,17 @@ fn native_engine_stop_cli_captures_and_replays_capability_denial_after_real_read
 }
 
 #[test]
+fn native_engine_stop_cli_replays_exact_unknown_hostcall_without_claiming_an_ifc_cause() {
+    // The engine's supported legacy hostcall annotation requests this exact
+    // unknown tag. The spelling must stay a generic typed denial even though
+    // it resembles a confidentiality-policy stop.
+    exercise_stop(
+        "'hostcall<\"fs:write:confidentiality\"> public';",
+        serde_json::json!({"kind":"capability_denied","capability":"fs:write:confidentiality"}),
+    );
+}
+
+#[test]
 fn native_engine_stop_cli_captures_and_replays_instruction_exhaustion_after_real_read() {
     exercise_stop(
         EXHAUSTION,

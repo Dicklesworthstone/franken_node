@@ -32,6 +32,7 @@ const MAX_PROCESS_PREPARATION_BYTES: usize = MAX_PAYLOAD_BYTES / 2;
 // values against actual native captures; inspection never executes the guest.
 const MAX_NATIVE_CONSOLE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_NATIVE_CONSOLE_ENTRIES: [u64; 2] = [100_000, 1_000_000];
+const MAX_DENIED_CAPABILITY_BYTES: usize = 256;
 const ENVELOPE_FIELDS: &[&str] = &["schema_version", "payload_json", "payload_sha256"];
 const PAYLOAD_FIELDS: &[&str] = &[
     "package",
@@ -481,6 +482,104 @@ fn validate_failure_context(value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn capability_denial_reason(expected: &Value, diagnostic: &str) -> Result<()> {
+    let reason = &expected["reason"];
+    exact(
+        reason,
+        ".payload.expected.reason",
+        &["kind", "capability"],
+        &[],
+    )?;
+    let capability = text(&reason["capability"], ".payload.expected.reason.capability")?;
+    if capability.is_empty()
+        || capability.len() > MAX_DENIED_CAPABILITY_BYTES
+        || capability
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(invalid(
+            ".payload.expected.reason.capability",
+            "denied capability must be bounded and contain no whitespace or controls",
+        ));
+    }
+    if diagnostic != format!("capability denied: {capability}") {
+        return Err(invalid(
+            ".payload.expected.diagnostic",
+            "diagnostic must match the exact typed capability denial",
+        ));
+    }
+
+    // Frozen v3 contract for historical captures without a sealed failure
+    // context. Do not treat dispatcher prefixes as authority names: arbitrary
+    // guest hostcalls and runtime policy stops can have identical denied tags.
+    // The suffix of a tag never establishes which security policy rejected it.
+    let historical_authority = matches!(
+        capability,
+        "vm_dispatch"
+            | "gc_invoke"
+            | "ir_lowering"
+            | "policy_read"
+            | "policy_write"
+            | "evidence_emit"
+            | "decision_invoke"
+            | "network_egress"
+            | "lease_management"
+            | "idempotency_derive"
+            | "extension_lifecycle"
+            | "heap_allocate"
+            | "env_read"
+            | "process_spawn"
+            | "fs_read"
+            | "fs_write"
+            | "module_load"
+            | "console"
+            | "timer"
+            | "builtin"
+            | "declassify"
+            | "random_read"
+            | "module:require"
+            | "module:import"
+            | "module.import"
+            | "module:dynamic_import"
+            | "fs"
+            | "fs.read"
+            | "fs:read"
+            | "fs:read:promise"
+            | "fs.write"
+            | "fs:write"
+            | "env.read"
+            | "env.has"
+            | "env:read"
+            | "env:has"
+            | "network"
+            | "net"
+            | "net.write"
+            | "network.write"
+            | "net.send"
+            | "net.connect"
+            | "net:connect"
+            | "net.fetch"
+            | "net:fetch"
+            | "net.request"
+            | "net:request"
+            | "net.outbound"
+            | "net:outbound"
+            | "net:client_request"
+            | "telemetry.emit"
+            | "evidence.emit"
+            | "timer.set"
+            | "random.read"
+            | "process.spawn"
+    );
+    if !historical_authority && expected.get("failure_context").is_none() {
+        return Err(invalid(
+            ".payload.expected.failure_context",
+            "noncanonical denied tags require a sealed failure context",
+        ));
+    }
+    Ok(())
+}
+
 // Both IR3 hashes are commitments from the recorder. Verify their linkage
 // and the IR4 wire records without recompiling or executing any guest code.
 fn validate_completed_witness(payload: &Value) -> Result<()> {
@@ -648,13 +747,7 @@ fn terminal(payload: &Value) -> Result<CapturedNativeTerminalState> {
             object(reason, ".payload.expected.reason")?;
             match text(&reason["kind"], ".payload.expected.reason.kind")? {
                 "capability_denied" => {
-                    exact(
-                        reason,
-                        ".payload.expected.reason",
-                        &["kind", "capability"],
-                        &[],
-                    )?;
-                    nonblank(&reason["capability"], ".payload.expected.reason.capability")?;
+                    capability_denial_reason(expected, diagnostic)?;
                 }
                 "instruction_budget_exhausted" => {
                     exact(reason, ".payload.expected.reason", &["kind", "budget"], &[])?;
@@ -1796,6 +1889,7 @@ pub(in crate::incident_bundle) mod tests {
     fn native_reasons_need_their_own_typed_shape_and_bound_budget() {
         let mut value = payload("engine_failure");
         value["expected"]["reason"] = json!({"kind":"capability_denied","capability":"env_read"});
+        value["expected"]["diagnostic"] = json!("capability denied: env_read");
         assert!(verify(&captured(&value)).is_ok());
         for reason in [
             json!({"kind":"instruction_budget_exhausted","budget":99}),
@@ -1816,6 +1910,129 @@ pub(in crate::incident_bundle) mod tests {
                 .captured_terminal_state,
             CapturedNativeTerminalState::UncaughtException
         );
+    }
+
+    fn denied_hostcall_payload(capability: &str) -> Value {
+        let mut value = payload_with_trace("engine_failure", empty_nondeterminism_trace());
+        value["expected"]["reason"] = json!({"kind":"capability_denied","capability":capability});
+        value["expected"]["diagnostic"] = json!(format!("capability denied: {capability}"));
+        value
+    }
+
+    #[test]
+    fn exact_denied_hostcalls_retain_signed_metadata_without_inventing_policy_origin() {
+        use super::super::verify_incident_bundle;
+
+        for capability in [
+            "fs:write:confidentiality",
+            "net:request:confidentiality",
+            "process_spawn:confidentiality",
+            "console:log:confidentiality",
+            "PRIVATE-UNKNOWN-HOSTCALL",
+        ] {
+            let value = denied_hostcall_payload(capability);
+            let mut initial = with_run_context("engine_failure");
+            initial["native_replay"] = captured(&value)["native_replay"].clone();
+            let raw = signed_bundle(initial);
+            let verified = verify_incident_bundle(&raw, &signing_key().verifying_key()).unwrap();
+            let metadata = verified.native_capture.unwrap();
+            assert_eq!(
+                metadata.captured_terminal_state,
+                CapturedNativeTerminalState::EngineFailure
+            );
+            assert!(!format!("{metadata:?}").contains(capability));
+            let stranger = ed25519_dalek::SigningKey::from_bytes(&[0x12; 32]);
+            assert!(matches!(
+                verify_incident_bundle(&raw, &stranger.verifying_key()),
+                Err(IncidentBundleError::SignerNotTrusted)
+            ));
+
+            // The wire representation retains the typed denial only. Neither
+            // guest-controlled spellings nor a diagnostic certify an IFC cause.
+            let mut invented = value.clone();
+            invented["expected"]["reason"]["kind"] = json!("confidentiality_denied");
+            assert!(verify(&captured(&invented)).is_err());
+            invented = value.clone();
+            invented["expected"]["reason"]["source_label"] = json!("Secret");
+            assert!(verify(&captured(&invented)).is_err());
+
+            let mut guest = payload("uncaught_exception");
+            guest["expected"]["exception_value"] = value["expected"]["diagnostic"].clone();
+            assert_eq!(
+                verify(&captured(&guest))
+                    .unwrap()
+                    .unwrap()
+                    .captured_terminal_state,
+                CapturedNativeTerminalState::UncaughtException
+            );
+        }
+    }
+
+    #[test]
+    fn denied_tag_families_require_context_and_exact_native_diagnostics() {
+        for capability in [
+            "unknown:hostcall",
+            "fs:write:confidentiality",
+            "console:log",
+            "console:log:confidentiality:confidentiality",
+            "builtin:CryptoRandomBytes",
+            "timer:unknown",
+            "declassify:unknown",
+        ] {
+            let value = denied_hostcall_payload(capability);
+            assert!(verify(&captured(&value)).is_ok());
+            let mut changed = value.clone();
+            changed["expected"]
+                .as_object_mut()
+                .unwrap()
+                .remove("failure_context");
+            assert!(verify(&captured(&changed)).is_err(), "{capability}");
+            changed["expected"]["failure_context"] = Value::Null;
+            assert!(verify(&captured(&changed)).is_err(), "{capability}");
+
+            for diagnostic in [
+                "capability denied",
+                "capability denied: fs_write",
+                "guest says capability denied: unknown:hostcall",
+                "capability denied: unknown:hostcall ",
+            ] {
+                let mut changed = value.clone();
+                changed["expected"]["diagnostic"] = json!(diagnostic);
+                assert!(verify(&captured(&changed)).is_err(), "{capability}");
+            }
+        }
+        for capability in ["fs_write", "fs:write", "env_read", "env.has", "module_load"] {
+            let mut value = denied_hostcall_payload(capability);
+            value["expected"]
+                .as_object_mut()
+                .unwrap()
+                .remove("failure_context");
+            assert!(verify(&captured(&value)).is_ok(), "{capability}");
+            value["expected"]["diagnostic"] = json!("capability denied: a_different_tag");
+            assert!(verify(&captured(&value)).is_err(), "{capability}");
+        }
+    }
+
+    #[test]
+    fn denied_hostcall_bounds_count_utf8_bytes_and_never_echo_invalid_tags() {
+        for capability in ["x".repeat(256), "α".repeat(128)] {
+            assert!(verify(&captured(&denied_hostcall_payload(&capability))).is_ok());
+        }
+        for capability in [
+            String::new(),
+            "x".repeat(257),
+            "α".repeat(129),
+            "PRIVATE-TAG\nFORGED".into(),
+            "PRIVATE-TAG\0".into(),
+            "PRIVATE TAG".into(),
+            " PRIVATE-TAG".into(),
+            "PRIVATE-TAG\u{2003}".into(),
+        ] {
+            let error = verify(&captured(&denied_hostcall_payload(&capability))).unwrap_err();
+            assert!(matches!(&error, IncidentBundleError::Structure { path, .. }
+                if path == "$.initial_state_snapshot.native_replay.payload.expected.reason.capability"));
+            assert!(!format!("{error:?}").contains("PRIVATE"));
+        }
     }
 
     fn console_stop_payload(entries: u64, max_entries: u64, bytes: u64) -> Value {

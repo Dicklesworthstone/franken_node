@@ -27,6 +27,37 @@ This does not broaden the accepted failure boundary: supervisor deadlines,
 external cancellation, panics, interrupted effects, and incomplete cleanup
 remain non-replayable.
 
+### Exact denied hostcalls
+
+Capability-denial captures retain the exact tag from the engine's typed
+`InterpreterError::CapabilityDenied`, including tags such as
+`fs:write:confidentiality`, `net:request:confidentiality`, and rejected unknown
+hostcalls. These failures previously could not be captured when the tag did
+not map to a declared runtime capability. They now use the existing
+`capability_denied` reason and the same native failure-prefix replay path.
+
+A denied tag must contain 1–256 UTF-8 bytes without whitespace or control
+characters. Its diagnostic must be exactly `capability denied: <tag>`.
+Noncanonical tags require the engine's sealed failure context: the IR3 hash,
+instruction count, nondeterminism transcript, imported module hashes, and
+dropped-console count. The producer checks that this context belongs to the
+same primary typed error. Offline execution must reproduce the complete
+captured failure prefix and exact denial; a matching message alone cannot
+certify replay. Historical canonical authority names and a fixed set of
+ordinary aliases retain their original replay support, but still need a sealed
+context to seed a counterfactual. Dispatcher prefixes such as `console:` or
+`builtin:` do not exempt an unfamiliar tag from that context requirement.
+
+The denial does **not** certify which security policy caused it. An ordinary
+guest-specified hostcall can have the same spelling as a runtime
+confidentiality denial, and the engine's public failure context does not expose
+an authenticated IFC audit witness to distinguish them. Both therefore remain
+typed capability denials; the capture does not infer source labels, sink
+clearance, declassification decisions, or a new confidentiality outcome from
+a suffix. Static lowering rejections remain outside this interpreter-prefix
+format. The standalone verifier checks these wire constraints as signed
+metadata, while execution equivalence still requires native replay.
+
 ## Inspecting attempts that never finalized
 
 An engine panic, interrupted supervisor, or failed evidence write can prevent

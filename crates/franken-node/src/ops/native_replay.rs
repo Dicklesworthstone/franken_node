@@ -2299,11 +2299,188 @@ mod supervised {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
+mod denied_capability {
+    // This finite compatibility list is also consumed by the independent SDK.
+    // Dispatcher-family prefixes are deliberately absent: they include names
+    // that do not identify any implemented hostcall or authority.
+    const LEGACY_DENIED_CAPABILITY_TAGS: &[&str] = &[
+        "vm_dispatch",
+        "gc_invoke",
+        "ir_lowering",
+        "policy_read",
+        "policy_write",
+        "evidence_emit",
+        "decision_invoke",
+        "network_egress",
+        "lease_management",
+        "idempotency_derive",
+        "extension_lifecycle",
+        "heap_allocate",
+        "env_read",
+        "process_spawn",
+        "fs_read",
+        "fs_write",
+        "module_load",
+        "console",
+        "timer",
+        "builtin",
+        "declassify",
+        "random_read",
+        "module:require",
+        "module:import",
+        "module.import",
+        "module:dynamic_import",
+        "fs",
+        "fs.read",
+        "fs:read",
+        "fs:read:promise",
+        "fs.write",
+        "fs:write",
+        "env.read",
+        "env.has",
+        "env:read",
+        "env:has",
+        "network",
+        "net",
+        "net.write",
+        "network.write",
+        "net.send",
+        "net.connect",
+        "net:connect",
+        "net.fetch",
+        "net:fetch",
+        "net.request",
+        "net:request",
+        "net.outbound",
+        "net:outbound",
+        "net:client_request",
+        "telemetry.emit",
+        "evidence.emit",
+        "timer.set",
+        "random.read",
+        "process.spawn",
+    ];
+
+    // The engine bounds retained capability-gate tags to 256 bytes. Retain
+    // the exact spelling rather than canonicalizing a refusal into another
+    // authority. The containing signed capture authenticates this metadata;
+    // only native reexecution can certify that the same engine stop recurs.
+    const MAX_DENIED_CAPABILITY_TAG_BYTES: usize = 256;
+
+    pub(super) fn validate_denied_capability(
+        capability: &str,
+        diagnostic: &str,
+        has_failure_context: bool,
+    ) -> Result<(), String> {
+        if capability.is_empty()
+            || capability.len() > MAX_DENIED_CAPABILITY_TAG_BYTES
+            || capability
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(
+                "captured denied capability must be a nonempty, bounded tag without whitespace or control characters"
+                    .to_string(),
+            );
+        }
+        if diagnostic != format!("capability denied: {capability}") {
+            return Err(
+                "captured denied capability does not match its exact native diagnostic".to_string(),
+            );
+        }
+        if !LEGACY_DENIED_CAPABILITY_TAGS.contains(&capability) && !has_failure_context {
+            return Err(
+                "captured noncanonical capability denial requires a sealed failure context"
+                    .to_string(),
+            );
+        }
+        // A suffix such as ':confidentiality' is only part of the denied tag.
+        // A guest can request that spelling as an unknown hostcall. The pinned
+        // engine's public failure context does not distinguish the gate refusal
+        // from an IFC stop, so this contract never infers flow labels or a sink.
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn exact_denial_contract_preserves_only_finite_legacy_spellings_without_context() {
+            for capability in LEGACY_DENIED_CAPABILITY_TAGS {
+                let diagnostic = format!("capability denied: {capability}");
+                validate_denied_capability(capability, &diagnostic, false).unwrap();
+                validate_denied_capability(capability, &diagnostic, true).unwrap();
+            }
+            for capability in [
+                "fs:write:confidentiality",
+                "console:log:confidentiality",
+                "console:future",
+                "builtin:future",
+                "timer:future",
+                "declassify:future",
+                "future.authority",
+                "guest:λ",
+            ] {
+                let diagnostic = format!("capability denied: {capability}");
+                validate_denied_capability(capability, &diagnostic, true).unwrap();
+                assert!(
+                    validate_denied_capability(capability, &diagnostic, false)
+                        .unwrap_err()
+                        .contains("sealed failure context"),
+                    "dispatcher prefixes cannot authorize legacy evidence for {capability}",
+                );
+            }
+        }
+
+        #[test]
+        fn exact_denial_contract_bounds_utf8_and_refuses_whitespace_controls_and_forged_text() {
+            let limit = "λ".repeat(128);
+            validate_denied_capability(&limit, &format!("capability denied: {limit}"), true)
+                .unwrap();
+            for capability in [
+                String::new(),
+                "x".repeat(257),
+                "λ".repeat(129),
+                " fs_read".into(),
+                "fs_read ".into(),
+                "fs\tread".into(),
+                "fs\nread".into(),
+                "fs\0read".into(),
+                "fs\u{a0}read".into(),
+                "fs\u{85}read".into(),
+            ] {
+                let error = validate_denied_capability(
+                    &capability,
+                    &format!("capability denied: {capability}"),
+                    true,
+                )
+                .unwrap_err();
+                assert!(error.contains("bounded tag"));
+            }
+            for diagnostic in [
+                "capability denied: fs_write",
+                "uncaught exception: capability denied: fs_read",
+                "capability denied: fs_read\n",
+                "instruction budget exhausted: 1/1",
+            ] {
+                assert!(
+                    validate_denied_capability("fs_read", diagnostic, true)
+                        .unwrap_err()
+                        .contains("exact native diagnostic"),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(feature = "engine")]
 pub use engine::{CapturedModuleSources, CapturingProcessSpawnProvider};
 
 #[cfg(feature = "engine")]
 mod engine {
+    use super::denied_capability::validate_denied_capability;
     use base64::Engine as _;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
@@ -3220,17 +3397,21 @@ mod engine {
             }
             match &self.reason {
                 EngineFailureReason::CapabilityDenied { capability } => {
-                    let denied = RuntimeCapability::from_tag_str(capability).ok_or_else(|| {
-                        "native engine-failure capture has an unrecognized denied capability"
-                            .to_string()
-                    })?;
+                    validate_denied_capability(
+                        capability,
+                        &self.diagnostic,
+                        self.failure_context.is_some(),
+                    )?;
+                    let denied = RuntimeCapability::from_tag_str(capability);
                     // Replay strips ModuleLoad. That artificial restriction
                     // cannot stand in for an original denial of a granted cap.
                     if payload.module_sources.is_none()
-                        && denied == RuntimeCapability::ModuleLoad
-                        && payload.package.capabilities.iter().any(|capability| {
-                            RuntimeCapability::from_tag_str(capability).as_ref() == Some(&denied)
-                        })
+                        && denied == Some(RuntimeCapability::ModuleLoad)
+                        && payload
+                            .package
+                            .capabilities
+                            .iter()
+                            .any(|capability| RuntimeCapability::from_tag_str(capability) == denied)
                     {
                         return Err("native replay cannot certify a denial of originally granted module loading".to_string());
                     }
@@ -4359,6 +4540,13 @@ mod engine {
         } = finalized_failure_boundary(orchestrator, error)?;
         let failure_context = match orchestrator.last_failed_execution_replay_context() {
             Some(ctx) => {
+                if !matches!(primary, OrchestratorError::Interpreter(actual) if actual == &ctx.error)
+                {
+                    return Err(
+                        "native failure replay context does not certify the exact terminal interpreter error"
+                            .to_string(),
+                    );
+                }
                 if ctx.console_output != console_output
                     || ctx.host_effect_transcript != host_effect_transcript
                 {
@@ -4389,11 +4577,16 @@ mod engine {
                 })
             }
             OrchestratorError::Interpreter(error) => {
+                let reason = engine_failure_reason(error)
+                    .ok_or_else(|| "unsupported native failure reason".to_string())?;
+                let diagnostic = error.to_string();
+                if let EngineFailureReason::CapabilityDenied { capability } = &reason {
+                    validate_denied_capability(capability, &diagnostic, failure_context.is_some())?;
+                }
                 CapturedAttempt::EngineFailure(CapturedEngineFailure {
                     trace_id: trace_id.to_string(),
-                    reason: engine_failure_reason(error)
-                        .ok_or_else(|| "unsupported native failure reason".to_string())?,
-                    diagnostic: error.to_string(),
+                    reason,
+                    diagnostic,
                     console_output,
                     failure_context,
                 })
@@ -9289,12 +9482,18 @@ mod engine {
                             expected.reason = EngineFailureReason::CapabilityDenied {
                                 capability: "fs_write".into(),
                             };
+                            expected.diagnostic = "capability denied: fs_write".into();
                         } else {
                             expected.diagnostic.push_str(" altered");
                         }
                         // Rehash to test execution comparison independently of
                         // the enclosing signature, which would also reject it.
-                        let outcome = reexecute(&encode_capture(&changed).unwrap()).unwrap();
+                        let replay = reexecute(&encode_capture(&changed).unwrap());
+                        if !change_reason && !budget_stop {
+                            assert!(replay.unwrap_err().contains("exact native diagnostic"));
+                            continue;
+                        }
+                        let outcome = replay.unwrap();
                         assert!(!outcome.matched);
                         assert!(outcome.terminal_state_match && outcome.host_effects_match);
                         assert!(
@@ -9404,10 +9603,145 @@ mod engine {
         }
 
         #[test]
+        fn engine_failure_capture_rejects_another_error_under_genuine_cell_cleanup() {
+            on_native_stack(|| {
+                let root = tempfile::tempdir().unwrap();
+                let (package, config, runtime, orchestrator, mut error) =
+                    stopped_run(root.path(), true);
+                let OrchestratorError::PostCellFailure(failure) = &mut error else {
+                    panic!("native stop must retain its finalized cell");
+                };
+                failure.primary_error = Box::new(OrchestratorError::Interpreter(
+                    InterpreterError::CapabilityDenied {
+                        capability: "fs:write:confidentiality".into(),
+                    },
+                ));
+                let refusal = NativeReplayCapture::from_finalized_failure(
+                    &package,
+                    &config,
+                    &runtime,
+                    AmbientAuthorityGrant::DenyAll,
+                    &[],
+                    None,
+                    None,
+                    &orchestrator,
+                    &error,
+                )
+                .expect_err("genuine cleanup cannot certify a substituted interpreter error");
+                assert!(
+                    refusal.contains("exact terminal interpreter error"),
+                    "{refusal}"
+                );
+            });
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn exact_denial_replay_and_counterfactual_preserve_frozen_sources_and_inputs() {
+            on_native_stack(|| {
+                let workspace = tempfile::tempdir().unwrap();
+                let root = workspace.path().join("original");
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("input.txt"), "captured-before-denial").unwrap();
+                // This is an actual unknown-hostcall gate refusal. Its spelling
+                // deliberately resembles an IFC refusal: even sealed, genuinely
+                // executed evidence must never relabel it as a proved flow.
+                let source = concat!(
+                    "const fs = require('fs'); ",
+                    "const value = fs.readFileSync('input.txt', 'utf8'); ",
+                    "console.log(value); ",
+                    "'hostcall<\"fs:write:confidentiality\"> public';",
+                );
+                let capture = record_frozen_attempt(
+                    &root,
+                    source,
+                    ["module_load", "builtin", "fs_read", "fs_write", "timer"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    Arc::new(SandboxedHostIo::with_root(&root).unwrap()),
+                    NativeReplayTerminalState::EngineFailure,
+                );
+                let original = decode_capture(&capture).unwrap();
+                let CapturedAttempt::EngineFailure(failure) = &original.expected else {
+                    panic!("a denied hostcall remains an engine failure");
+                };
+                assert_eq!(
+                    failure.reason,
+                    EngineFailureReason::CapabilityDenied {
+                        capability: "fs:write:confidentiality".into(),
+                    },
+                );
+                assert_eq!(
+                    failure.diagnostic,
+                    "capability denied: fs:write:confidentiality"
+                );
+                assert!(failure.failure_context.is_some());
+                assert_eq!(original.host_effect_transcript.len(), 1);
+                assert_eq!(failure.console_output.len(), 1);
+                assert_eq!(failure.console_output[0].message, "captured-before-denial");
+
+                std::fs::rename(&root, workspace.path().join("retired")).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("app.cjs"), "throw 'LIVE_SOURCE_MUST_NOT_RUN';").unwrap();
+                std::fs::write(root.join("input.txt"), "LIVE_INPUT_MUST_NOT_BE_READ").unwrap();
+                let replay = reexecute(&capture).unwrap();
+                assert!(
+                    replay.satisfies_certified_engine_failure_prefix(),
+                    "{replay:?}"
+                );
+                assert!(!replay.satisfies_policy_equivalence());
+                assert_eq!(replay.ir4_witness_match, None);
+                let restricted = counterfactual(&capture, &["fs_read".into()]).unwrap();
+                assert!(
+                    restricted
+                        .baseline
+                        .satisfies_certified_engine_failure_prefix()
+                );
+                assert_eq!(
+                    restricted.terminal_state,
+                    NativeReplayTerminalState::EngineFailure
+                );
+                assert_eq!(restricted.captured_host_effects, 1);
+                assert_eq!(restricted.consumed_host_effects, 0);
+                assert_eq!(restricted.unused_original_host_effects, 1);
+                assert!(restricted.console_output.is_empty());
+                assert_eq!(
+                    std::fs::read_to_string(root.join("input.txt")).unwrap(),
+                    "LIVE_INPUT_MUST_NOT_BE_READ",
+                );
+
+                let mut missing_context = original.clone();
+                let CapturedAttempt::EngineFailure(failure) = &mut missing_context.expected else {
+                    panic!();
+                };
+                failure.failure_context = None;
+                assert!(
+                    reexecute(&encode_capture(&missing_context).unwrap())
+                        .unwrap_err()
+                        .contains("sealed failure context"),
+                );
+                let mut changed_context = original;
+                let CapturedAttempt::EngineFailure(failure) = &mut changed_context.expected else {
+                    panic!();
+                };
+                failure
+                    .failure_context
+                    .as_mut()
+                    .unwrap()
+                    .instructions_executed += 1;
+                let changed = encode_capture(&changed_context).unwrap();
+                assert!(!reexecute(&changed).unwrap().matched);
+                assert!(counterfactual(&changed, &["fs_read".into()]).is_err());
+            });
+        }
+
+        #[test]
         fn engine_failure_capture_never_infers_certification_from_diagnostic_text() {
             assert!(engine_failure_reason(&InterpreterError::Cancelled).is_none());
             for value in [
                 "capability denied: env_read",
+                "capability denied: fs:write:confidentiality",
                 "instruction budget exhausted",
                 "wrapper_timeout",
             ] {
@@ -9426,6 +9760,34 @@ mod engine {
                     capability: "env_read".into()
                 })
             );
+            for capability in ["env_read", "fs:write:confidentiality", "console:future"] {
+                let error = InterpreterError::CapabilityDenied {
+                    capability: capability.into(),
+                };
+                validate_denied_capability(capability, &error.to_string(), true).unwrap();
+                assert_eq!(
+                    engine_failure_reason(&error),
+                    Some(EngineFailureReason::CapabilityDenied {
+                        capability: capability.into(),
+                    }),
+                    "even a confidentiality-shaped tag remains an exact capability denial",
+                );
+            }
+            for error in [
+                InterpreterError::ModuleLoweringFailed {
+                    specifier: "./malicious.cjs".into(),
+                    error: "unauthorized flow: Secret -> Internal".into(),
+                },
+                InterpreterError::TypeError {
+                    expected: "capability denied: fs:write:confidentiality".into(),
+                    got: "guest text".into(),
+                },
+                InterpreterError::InternalError {
+                    details: "capability denied: fs:write:confidentiality".into(),
+                },
+            ] {
+                assert!(engine_failure_reason(&error).is_none());
+            }
             on_native_stack(|| {
                 let root = tempfile::tempdir().unwrap();
                 let (package, config, runtime, orchestrator, _) = stopped_run(root.path(), false);
@@ -9472,12 +9834,15 @@ mod engine {
                     |f| {
                         f.reason = EngineFailureReason::CapabilityDenied {
                             capability: "unknown_capability".into(),
-                        }
+                        };
+                        f.diagnostic = "capability denied: unknown_capability".into();
+                        f.failure_context = None;
                     },
                     |f| {
                         f.reason = EngineFailureReason::CapabilityDenied {
                             capability: "module_load".into(),
-                        }
+                        };
+                        f.diagnostic = "capability denied: module_load".into();
                     },
                     |f| f.reason = EngineFailureReason::InstructionBudgetExhausted { budget: 7 },
                 ] {
