@@ -15,20 +15,22 @@ use preparation::{PreparedSources, SourcePreparer};
 
 use super::registry::{
     ModuleKind, PinnedModuleRegistry, RegisteredLookupPaths, RegisteredModule,
-    RegisteredResolution, RegisteredTarget, RegistrySummary,
-    RequestStyle, ResolutionKind, SourceRequestOrigin,
+    RegisteredResolution, RegisteredTarget, RegistrySummary, RequestStyle, ResolutionKind,
+    SourceRequestOrigin,
 };
-use super::{CapturedModuleGraph, ModuleId, ResolutionError as CaptureError, ResolutionUrl, SourceLanguage};
+use super::{
+    CapturedModuleGraph, ModuleId, ResolutionError as CaptureError, ResolutionUrl, SourceLanguage,
+};
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::hash_tiers::ContentHash;
 use frankenengine_engine::import_attributes::ImportAttributes as EngineImportAttributes;
 use frankenengine_engine::module_compatibility_matrix::CompatibilityMode;
 use frankenengine_engine::module_resolver::{
-    ExecutionModuleResolver, ImportStyle, MetadataResolutionOutcome, ModuleDependency,
-    ModuleMetadata, ModuleMetadataTarget, ModulePolicyHook, ModuleProvenance, ModuleRecord,
-    ModuleRequest, ModuleResolver, ModuleSourceKind, ModuleSourceLocation, ModuleSyntax,
-    NativeBuiltinModule, ResolutionContext, ResolutionError, ResolutionErrorCode, ResolutionEvent,
-    ResolutionOutcome, ResolutionResult, ResolvedModule, ResolvedModuleMetadata,
+    CapabilityPolicyHook, ExecutionModuleResolver, ImportStyle, MetadataResolutionOutcome,
+    ModuleDependency, ModuleMetadata, ModuleMetadataTarget, ModulePolicyHook, ModuleProvenance,
+    ModuleRecord, ModuleRequest, ModuleResolver, ModuleSourceKind, ModuleSourceLocation,
+    ModuleSyntax, NativeBuiltinModule, ResolutionContext, ResolutionError, ResolutionErrorCode,
+    ResolutionEvent, ResolutionOutcome, ResolutionResult, ResolvedModule, ResolvedModuleMetadata,
     SharedModuleRecord, SharedResolutionOutcome, SharedResolvedModule, node_builtin_specifier,
     validate_import_attributes, validate_metadata_import_attributes,
 };
@@ -41,6 +43,11 @@ use std::sync::{Arc, OnceLock};
 const MAX_CHAIN_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SHARED_RECORD_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 1024;
+
+/// Observe a successful source authorization without changing its policy.
+/// Metadata-only requests and denied loads do not notify this observer.
+pub type ModuleAuthorizationObserver =
+    Arc<dyn Fn(&ModuleRequest, &ModuleRecord, &ResolutionContext) + Send + Sync>;
 
 /// Source-free per-module provenance and capability-import summary extracted
 /// from a sealed [`CapturedEngineResolver`] for per-package runtime attribution
@@ -362,6 +369,48 @@ impl CapturedEngineResolver {
         project_root: &Path,
         policy: Arc<dyn ModulePolicyHook + Send + Sync>,
     ) -> Result<ExecutionModuleResolver, CaptureError> {
+        let locations = self.execution_source_locations(project_root)?;
+        Ok(ExecutionModuleResolver::new(
+            self.registry.entrypoint(),
+            Arc::new(RootedCapturedEngineResolver {
+                inner: Arc::clone(self),
+                root: project_root.to_owned(),
+                authorization_observer: None,
+            }),
+            policy,
+        )
+        .with_source_locations(locations))
+    }
+
+    /// Install an explicit immutable capability policy that the engine can
+    /// seal with delivered-module inputs, including finalized failure prefixes.
+    /// Source locations and request authorization are identical to the generic
+    /// installation. The optional observer retains runtime attribution after
+    /// successful authorization without replacing or widening the sealed policy.
+    /// Custom decision-making hooks must keep using [`Self::execution_resolver`].
+    pub fn execution_replayable_resolver(
+        self: &Arc<Self>,
+        project_root: &Path,
+        policy: CapabilityPolicyHook,
+        observer: Option<ModuleAuthorizationObserver>,
+    ) -> Result<ExecutionModuleResolver, CaptureError> {
+        let locations = self.execution_source_locations(project_root)?;
+        Ok(ExecutionModuleResolver::new_replayable(
+            self.registry.entrypoint(),
+            Arc::new(RootedCapturedEngineResolver {
+                inner: Arc::clone(self),
+                root: project_root.to_owned(),
+                authorization_observer: observer,
+            }),
+            policy,
+        )
+        .with_source_locations(locations))
+    }
+
+    fn execution_source_locations(
+        &self,
+        project_root: &Path,
+    ) -> Result<BTreeMap<String, ModuleSourceLocation>, CaptureError> {
         if !project_root.is_absolute() {
             return Err(super::error(
                 "ERR_MODULE_ENGINE_SOURCE_LOCATION",
@@ -433,15 +482,7 @@ impl CapturedEngineResolver {
                 },
             );
         }
-        Ok(ExecutionModuleResolver::new(
-            self.registry.entrypoint(),
-            Arc::new(RootedCapturedEngineResolver {
-                inner: Arc::clone(self),
-                root: project_root.to_owned(),
-            }) as Arc<dyn ModuleResolver + Send + Sync>,
-            policy,
-        )
-        .with_source_locations(locations))
+        Ok(locations)
     }
 
     fn filename_metadata(&self, target: &RegisteredResolution) -> ModuleMetadata {
@@ -988,6 +1029,36 @@ impl CapturedEngineResolver {
 struct RootedCapturedEngineResolver {
     inner: Arc<CapturedEngineResolver>,
     root: PathBuf,
+    authorization_observer: Option<ModuleAuthorizationObserver>,
+}
+
+struct ObservedModulePolicy<'a> {
+    inner: &'a dyn ModulePolicyHook,
+    observer: Option<&'a ModuleAuthorizationObserver>,
+}
+
+impl ModulePolicyHook for ObservedModulePolicy<'_> {
+    fn authorize(
+        &self,
+        request: &ModuleRequest,
+        record: &ModuleRecord,
+        context: &ResolutionContext,
+    ) -> ResolutionResult<()> {
+        self.inner.authorize(request, record, context)?;
+        if let Some(observer) = self.observer {
+            observer(request, record, context);
+        }
+        Ok(())
+    }
+
+    fn authorize_metadata(
+        &self,
+        request: &ModuleRequest,
+        metadata: &ModuleMetadata,
+        context: &ResolutionContext,
+    ) -> ResolutionResult<()> {
+        self.inner.authorize_metadata(request, metadata, context)
+    }
 }
 
 struct CapturedAbsoluteRequest {
@@ -1112,6 +1183,11 @@ impl ModuleResolver for RootedCapturedEngineResolver {
     fn resolve(
         &self, request: &ModuleRequest, context: &ResolutionContext, policy: &dyn ModulePolicyHook,
     ) -> ResolutionResult<ResolutionOutcome> {
+        let observed_policy = ObservedModulePolicy {
+            inner: policy,
+            observer: self.authorization_observer.as_ref(),
+        };
+        let policy = &observed_policy;
         self.inner.validate_request(request, context)?;
         let Some(derived) = self.absolute_request(request, context, RequestStyle::Require)? else {
             return self.inner.resolve(request, context, policy);
@@ -1131,6 +1207,11 @@ impl ModuleResolver for RootedCapturedEngineResolver {
     fn resolve_shared(
         &self, request: &ModuleRequest, context: &ResolutionContext, policy: &dyn ModulePolicyHook,
     ) -> ResolutionResult<SharedResolutionOutcome> {
+        let observed_policy = ObservedModulePolicy {
+            inner: policy,
+            observer: self.authorization_observer.as_ref(),
+        };
+        let policy = &observed_policy;
         self.inner.validate_request(request, context)?;
         let Some(derived) = self.absolute_request(request, context, RequestStyle::Require)? else {
             return self.inner.resolve_shared(request, context, policy);
@@ -1188,6 +1269,11 @@ impl ModuleResolver for RootedCapturedEngineResolver {
     fn resolve_chain(
         &self, request: &ModuleRequest, context: &ResolutionContext, policy: &dyn ModulePolicyHook,
     ) -> ResolutionResult<Vec<ResolutionOutcome>> {
+        let observed_policy = ObservedModulePolicy {
+            inner: policy,
+            observer: self.authorization_observer.as_ref(),
+        };
+        let policy = &observed_policy;
         let derived = self.absolute_request(request, context, RequestStyle::Require)?;
         self.inner.resolve_chain_at(request, context, policy, Some(&self.root), derived.as_ref())
     }
@@ -1425,6 +1511,126 @@ mod tests {
     }
 
     #[test]
+    fn replayable_installation_seals_exact_policy_inputs_and_preserves_attribution() {
+        use frankenengine_engine::module_resolver::{ModuleReplayEvent, ModuleReplayLimits};
+        use std::sync::Mutex;
+
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            "require('./dep.cjs'); require('./blocked.cjs'); require.resolve('./metadata.cjs');",
+        );
+        put(root.path(), "dep.cjs", "module.exports = 42;");
+        put(root.path(), "blocked.cjs", "module.exports = 'blocked';");
+        put(
+            root.path(),
+            "metadata.cjs",
+            "throw 'metadata must not execute';",
+        );
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
+        let mut policy = granted();
+        policy.denied_specifiers.insert("./blocked.cjs".into());
+        let context = context();
+        let entry = resolver
+            .resolve(&resolver.entry_request(), &context, &policy)
+            .unwrap();
+        let request = |specifier: &str| {
+            ModuleRequest::new(specifier, ImportStyle::Require)
+                .with_referrer(entry.module.record.id.clone())
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
+        let dep = request("./dep.cjs");
+        let original = resolver.resolve(&dep, &context, &policy).unwrap();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let tracker = Arc::clone(&observed);
+        let observer: ModuleAuthorizationObserver = Arc::new(move |request, record, context| {
+            tracker.lock().unwrap().push((
+                request.clone(),
+                record.id.clone(),
+                record.canonical_hash(),
+                context.clone(),
+            ));
+        });
+        let plain = resolver
+            .execution_replayable_resolver(root.path(), policy.clone(), None)
+            .unwrap();
+        let attributed = resolver
+            .execution_replayable_resolver(root.path(), policy.clone(), Some(observer))
+            .unwrap();
+        let generic = resolver
+            .execution_resolver(root.path(), Arc::new(policy.clone()))
+            .unwrap();
+        assert!(
+            generic.capture_policy().is_none(),
+            "custom hooks remain unsealed"
+        );
+        assert_eq!(attributed.capture_policy(), Some(&policy));
+        for id in [&entry.module.record.id, &original.module.record.id] {
+            assert_eq!(attributed.source_location(id), generic.source_location(id));
+        }
+        let limits = ModuleReplayLimits {
+            max_source_bytes: 1024 * 1024,
+            max_graph_bytes: 4 * 1024 * 1024,
+            max_events: 16,
+        };
+        let (plain, plain_capture) = plain.start_replay_capture(&entry, limits).unwrap();
+        let (attributed, attributed_capture) =
+            attributed.start_replay_capture(&entry, limits).unwrap();
+        for name in ["app.cjs", "dep.cjs", "blocked.cjs", "metadata.cjs"] {
+            std::fs::rename(
+                root.path().join(name),
+                root.path().join(format!("saved-{name}")),
+            )
+            .unwrap();
+        }
+        for installed in [&plain, &attributed] {
+            let first = installed.resolve_shared(&dep, &context).unwrap();
+            assert_eq!(first.module.content_hash, original.module.content_hash);
+            assert_eq!(installed.resolve(&dep, &context).unwrap(), original);
+            let cached = installed.resolve_shared(&dep, &context).unwrap();
+            assert!(Arc::ptr_eq(&first.module.record, &cached.module.record));
+            installed
+                .resolve_metadata(&request("./metadata.cjs"), &context)
+                .unwrap();
+            assert_eq!(
+                installed
+                    .resolve(&request("./blocked.cjs"), &context)
+                    .unwrap_err()
+                    .code,
+                ResolutionErrorCode::PolicyDenied,
+            );
+        }
+        let captured = attributed_capture.finish().unwrap();
+        assert_eq!(captured, plain_capture.finish().unwrap());
+        assert_eq!(captured.policy, Some(policy));
+        assert_eq!(captured.entry, entry);
+        assert_eq!(captured.events.len(), 5);
+        for event in &captured.events {
+            let authorizations = match event {
+                ModuleReplayEvent::Load { authorizations, .. }
+                | ModuleReplayEvent::Metadata { authorizations, .. }
+                | ModuleReplayEvent::LookupPaths { authorizations, .. } => authorizations,
+            };
+            assert!(
+                !authorizations.is_empty(),
+                "observer must retain engine policy recording"
+            );
+        }
+        let expected = (
+            dep,
+            original.module.record.id,
+            original.module.content_hash,
+            context,
+        );
+        assert_eq!(*observed.lock().unwrap(), vec![expected; 3]);
+        assert!(!root.path().join("dep.cjs").exists());
+        assert!(!root.path().join("metadata.cjs").exists());
+    }
+
+    #[test]
     #[cfg(unix)]
     fn resolved_filename_requests_relocate_exactly_and_reauthorize_cached_cycles() {
         let source = tempfile::tempdir().unwrap();
@@ -1438,7 +1644,11 @@ mod tests {
         assert!(inner.resolve_chain(&entry, &context(), &granted()).is_err());
         put(source.path(), "dep.cjs", "throw Error('live source was reopened');");
         for destination in [PathBuf::from("/"), source.path().join("unopened root"), source.path().join("unused/../literal root")] {
-            let rooted = RootedCapturedEngineResolver { inner: Arc::clone(&inner), root: destination.clone() };
+            let rooted = RootedCapturedEngineResolver {
+                inner: Arc::clone(&inner),
+                root: destination.clone(),
+                authorization_observer: None,
+            };
             let request = |specifier: String| ModuleRequest::new(specifier, ImportStyle::Require)
                 .with_referrer(entry.specifier.clone())
                 .with_compatibility_mode(CompatibilityMode::NodeCompat);
@@ -1497,7 +1707,11 @@ mod tests {
         assert!(inner.resolve_chain(&entry, &context(), &granted()).is_err());
         let destination = root.path().join("unopened destination");
         assert!(!destination.exists());
-        let rooted = RootedCapturedEngineResolver { inner, root: destination.clone() };
+        let rooted = RootedCapturedEngineResolver {
+            inner,
+            root: destination.clone(),
+            authorization_observer: None,
+        };
         let observe = Observe(RefCell::new(Vec::new()));
         let outcomes = rooted.resolve_chain(&entry, &context(), &observe).unwrap();
         assert_eq!(outcomes.len(), 2);
@@ -1526,7 +1740,11 @@ mod tests {
         let entry = inner.entry_request();
         // No file in the execution root is read. The engine supplies '/' as
         // dirname for '/app.cjs', so concatenating '/dep.cjs' yields '//dep.cjs'.
-        let rooted = RootedCapturedEngineResolver { inner, root: PathBuf::from("/") };
+        let rooted = RootedCapturedEngineResolver {
+            inner,
+            root: PathBuf::from("/"),
+            authorization_observer: None,
+        };
         let request = |specifier: &str| ModuleRequest::new(specifier, ImportStyle::Require)
             .with_referrer(entry.specifier.clone())
             .with_compatibility_mode(CompatibilityMode::NodeCompat);
@@ -1574,11 +1792,17 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             .with_referrer(entry.specifier.clone())
             .with_compatibility_mode(CompatibilityMode::NodeCompat);
         let lexical_root = RootedCapturedEngineResolver {
-            inner: Arc::clone(&inner), root: PathBuf::from("/unopened/./discard/../"),
+            inner: Arc::clone(&inner),
+            root: PathBuf::from("/unopened/./discard/../"),
+            authorization_observer: None,
         };
         assert!(lexical_root.resolve_shared(&request("/unopened/nested/dep.cjs"), &context(), &policy).is_ok());
         assert!(lexical_root.resolve_shared(&request("/unopened/discard/../nested/dep.cjs"), &context(), &policy).is_err());
-        let rooted = RootedCapturedEngineResolver { inner, root: PathBuf::from("/") };
+        let rooted = RootedCapturedEngineResolver {
+            inner,
+            root: PathBuf::from("/"),
+            authorization_observer: None,
+        };
         let loaded = rooted.resolve_shared(&request("/nested/dep.cjs"), &context(), &policy).unwrap();
         assert_eq!(loaded.module.request_specifier, "/nested/dep.cjs");
         assert_eq!(rooted.resolve_metadata(&request("/asset.txt"), &context(), &policy)
@@ -4043,7 +4267,11 @@ module.exports = answer;
         let request = ModuleRequest::new(destination.join("lib/value.cjs").to_str().unwrap(), ImportStyle::Require)
             .with_referrer(restored.entry_request().specifier)
             .with_compatibility_mode(CompatibilityMode::NodeCompat);
-        let rooted = RootedCapturedEngineResolver { inner: restored, root: destination };
+        let rooted = RootedCapturedEngineResolver {
+            inner: restored,
+            root: destination,
+            authorization_observer: None,
+        };
         let metadata = rooted.resolve_metadata(&request, &context(), &policy).unwrap();
         let loaded = rooted.resolve_shared(&request, &context(), &policy).unwrap();
         assert_eq!(loaded.module.record.id, metadata.module.metadata.id);
