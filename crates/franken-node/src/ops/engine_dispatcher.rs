@@ -10232,14 +10232,15 @@ fn prepare_native_frozen_modules(
             )
             .with_entrypoint_origin(resolver.summary().entrypoint.clone()),
         );
+        let capability_policy = CapabilityPolicyHook::new(
+            capabilities
+                .iter()
+                .filter_map(|capability| RuntimeCapability::from_tag_str(capability))
+                .collect(),
+        );
         let policy: Arc<dyn frankenengine_engine::module_resolver::ModulePolicyHook + Send + Sync> =
             Arc::new(AttributingModulePolicyHook {
-                inner: Arc::new(CapabilityPolicyHook::new(
-                    capabilities
-                        .iter()
-                        .filter_map(|capability| RuntimeCapability::from_tag_str(capability))
-                        .collect(),
-                )),
+                inner: Arc::new(capability_policy.clone()),
                 tracker: Arc::clone(&attribution_tracker),
             });
         let admission_context = ResolutionContext::new(
@@ -10271,9 +10272,19 @@ fn prepare_native_frozen_modules(
             contained_symlinks,
             publisher_artifact: publisher_approval.map(|approval| approval.identity().clone()),
         };
-        let resolver = resolver
-            .execution_resolver(root, policy)
-            .map_err(|error| format!("Frozen module runtime installation failed: {error}"))?;
+        let resolver = if capture_replay {
+            let tracker = Arc::clone(&attribution_tracker);
+            resolver.execution_replayable_resolver(
+                root,
+                capability_policy,
+                Some(Arc::new(move |request, record, _context| {
+                    tracker.observe_module_authorization(request, record);
+                })),
+            )
+        } else {
+            resolver.execution_resolver(root, policy)
+        }
+        .map_err(|error| format!("Frozen module runtime installation failed: {error}"))?;
         Ok(FrozenNativeModules {
             entry,
             resolver,

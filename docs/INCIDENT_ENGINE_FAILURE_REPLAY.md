@@ -118,8 +118,13 @@ console, host effects, IR3, instruction count and nondeterminism context. Its
 baseline remains `guest_failure_prefix`: failed runs do not retain the sealed
 policy decisions needed to establish original-policy equivalence. A divergent
 baseline or one without the required sealed failure context refuses the entire
-counterfactual. Engine-failure originals, interrupted sessions and incomplete
-captures remain unsupported.
+counterfactual. A finalized engine stop is also eligible when replay reproduces
+its typed stopping reason, exact diagnostic, IR3, instruction count,
+nondeterminism context, console and finalized host-effect prefix. This includes
+capability denials and instruction/console-budget stops. Its baseline remains
+`engine_failure_prefix`, with no completed-run or original-policy witnesses.
+Historical engine-stop captures without sealed failure context, interrupted
+sessions and incomplete captures remain unsupported.
 
 The second execution preserves the captured source, arguments, ambient
 authority, runtime settings and nondeterminism inputs while subtracting the
@@ -147,7 +152,9 @@ refused as restrictions. Captured ambient process-shape authority is preserved.
 Completed originals produce `franken-node/incident-native-counterfactual/v1`.
 Certified uncaught-exception originals produce
 `franken-node/incident-native-counterfactual/v2`, with execution scope
-`certified_failure_prefix_capability_attenuation`. Each version binds the
+`certified_failure_prefix_capability_attenuation`. Certified engine-stop
+originals produce `franken-node/incident-native-counterfactual/v3`, with scope
+`certified_engine_failure_prefix_capability_attenuation`. Each version binds the
 original incident, verified origins, restriction and observed outcome into its
 own versioned digest domain.
 It includes the verified baseline, remaining declared capabilities, actual terminal
@@ -164,6 +171,13 @@ classes only. For example, removing an unused grant can preserve the original
 uncaught exception, while removing `fs_write` can stop the branch before its
 recorded write. Neither result by itself establishes that an alternative policy
 preserves intended application behavior.
+
+For an engine-stop original, denying `fs_read` can stop the restricted branch
+before a recorded read that preceded the original denial or budget exhaustion.
+The unused original inputs remain visible in the report. Both executions may
+have terminal class `engine_failure` while stopping for different reasons;
+inspect the branch diagnostic and consumed inputs as well as
+`terminal_state_matches_original`.
 
 ## Required finalization
 
@@ -221,12 +235,15 @@ console and finalized ordered effects. Another stop of the same broad class is
 not enough. Missing, reordered or unused transcript entries fail certification,
 including when execution stops at the same later instruction budget.
 
-Budget diagnostics preserve the engine's own observed work-count text. They
-are not a completed IR4 witness, independently finalized instruction count or
-complete nondeterminism trace. Those unavailable comparison fields remain
-`null`, as do the guest-exception and completed-policy comparisons for an
-engine stop. No probability of maliciousness or general runtime equivalence
-follows from reproducing this prefix.
+Budget diagnostics preserve the engine's own observed work-count text. Modern
+finalized stops also retain sealed failure context: replay compares its IR3,
+observed instruction count and nondeterminism prefix. Historical captures
+without that context retain `null` for those comparisons and cannot authorize
+a native counterfactual. Neither kind carries a completed IR4 witness, a
+completed execution value or original-policy decisions; those comparisons,
+along with the guest-exception comparison, remain `null`. No probability of
+maliciousness or general runtime equivalence follows from reproducing this
+prefix.
 
 The enclosing signed record or bundle must be authenticated against an
 independent trust anchor before re-execution. Rehashing a modified payload is

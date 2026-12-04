@@ -31684,6 +31684,14 @@ fn handle_native_incident_counterfactual(args: &cli::IncidentCounterfactualArgs)
                 "incident-native-counterfactual/v2",
                 "baseline uncaught-exception prefix verified; original-policy equivalence unavailable",
             ),
+            (
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_OUTCOME_SCHEMA,
+                ops::native_replay::NATIVE_COUNTERFACTUAL_ENGINE_FAILURE_SCOPE,
+            ) => (
+                "franken-node/incident-native-counterfactual/v3",
+                "incident-native-counterfactual/v3",
+                "baseline engine-stop prefix verified; original-policy equivalence unavailable",
+            ),
             _ => anyhow::bail!("native counterfactual returned an unsupported verification scope"),
         };
         let mut report = serde_json::json!({
