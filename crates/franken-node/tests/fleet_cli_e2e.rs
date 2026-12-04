@@ -4252,6 +4252,409 @@ fn fleet_status_json_includes_full_shared_state() {
     assert!(payload["state"]["nodes"].is_array());
 }
 
+#[cfg(feature = "fleet-control-plane-server")]
+mod agent_reconnect_http {
+    use super::*;
+    use frankenengine_node::control_plane::fleet_http_server::{
+        FleetControlPlaneService, FleetHttpRequest,
+    };
+    #[cfg(feature = "engine")]
+    use frankenengine_node::control_plane::fleet_transport_http::FLEET_HTTP_HEALTH_PATH;
+    use frankenengine_node::control_plane::fleet_transport_http::{
+        FLEET_HTTP_ACTIONS_PATH, FLEET_HTTP_NODES_PATH,
+    };
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering};
+
+    const TOKEN: &str = "reconnect-operator-0123456789abcdef0123456789";
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        #[cfg(feature = "engine")]
+        StartupAndLostHeartbeat,
+        NodeStatus(u16),
+        TruncatedRefusal(u16),
+        MalformedActions,
+        InvalidHeartbeatAcknowledgement,
+        HeartbeatUnavailable,
+    }
+
+    /// A socket fault injector in front of the real coordinator/store. Only
+    /// transport failures are synthesized; successful actions, reconciliation
+    /// and acknowledgements use the production service and durable state.
+    struct Coordinator {
+        url: String,
+        stop: Arc<AtomicBool>,
+        requests: Arc<Mutex<Vec<(String, String)>>>,
+        heartbeats: Arc<Mutex<Vec<NodeStatus>>>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Coordinator {
+        fn start(state_dir: &std::path::Path, fault: Fault) -> Self {
+            let service = FleetControlPlaneService::open(state_dir.to_path_buf(), TOKEN)
+                .expect("real coordinator store");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let heartbeats = Arc::new(Mutex::new(Vec::new()));
+            let server_stop = Arc::clone(&stop);
+            let server_requests = Arc::clone(&requests);
+            let server_heartbeats = Arc::clone(&heartbeats);
+            let server = std::thread::spawn(move || {
+                #[cfg(feature = "engine")]
+                let mut startup_failed = false;
+                #[cfg(feature = "engine")]
+                let mut heartbeat_lost = false;
+                while !server_stop.load(Ordering::SeqCst) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(accepted) => accepted,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(error) => panic!("accept coordinator fixture request: {error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let mut request_line = line.split_whitespace();
+                    let method = request_line.next().unwrap().to_owned();
+                    let path = request_line.next().unwrap().to_owned();
+                    let mut authorization = None;
+                    let mut content_length = 0;
+                    let mut header_bytes = line.len();
+                    loop {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        header_bytes += line.len();
+                        assert!(header_bytes <= 64 * 1024);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("authorization") {
+                                authorization = Some(value.trim().to_owned());
+                            } else if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse::<usize>().unwrap();
+                            }
+                        }
+                    }
+                    assert!(content_length <= 64 * 1024);
+                    let mut body = vec![0; content_length];
+                    reader.read_exact(&mut body).unwrap();
+                    drop(reader);
+                    server_requests
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone()));
+                    let mut response = service.handle(FleetHttpRequest {
+                        method: &method,
+                        path: &path,
+                        authorization: authorization.as_deref(),
+                        body: &body,
+                    });
+                    if method == "POST" && path == FLEET_HTTP_NODES_PATH {
+                        assert_eq!(response.status, 200, "real heartbeat application");
+                        server_heartbeats
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap());
+                    }
+                    match fault {
+                        #[cfg(feature = "engine")]
+                        Fault::StartupAndLostHeartbeat
+                            if path == FLEET_HTTP_HEALTH_PATH && !startup_failed =>
+                        {
+                            startup_failed = true;
+                            response.status = 503;
+                            response.body = b"temporary coordinator restart".to_vec();
+                        }
+                        #[cfg(feature = "engine")]
+                        Fault::StartupAndLostHeartbeat
+                            if method == "POST"
+                                && path == FLEET_HTTP_NODES_PATH
+                                && !heartbeat_lost =>
+                        {
+                            heartbeat_lost = true;
+                            let hold = FleetActionRecord {
+                                action_id: "reconnect-operator-hold".into(),
+                                emitted_at: Utc::now(),
+                                action: FleetAction::NativeSessionHold {
+                                    zone_id: "east".into(),
+                                    reason: "published during lost acknowledgement".into(),
+                                },
+                            };
+                            let accepted = service.handle(FleetHttpRequest {
+                                method: "POST",
+                                path: FLEET_HTTP_ACTIONS_PATH,
+                                authorization: Some(&format!("Bearer {TOKEN}")),
+                                body: &serde_json::to_vec(&hold).unwrap(),
+                            });
+                            assert_eq!(accepted.status, 201, "publish concurrent real hold");
+                            // The heartbeat committed, but no response reaches
+                            // the agent. Its next attempt must re-read actions.
+                            continue;
+                        }
+                        Fault::NodeStatus(status) | Fault::TruncatedRefusal(status)
+                            if method == "GET" && path == FLEET_HTTP_NODES_PATH =>
+                        {
+                            response.status = status;
+                            response.body = b"injected coordinator refusal".to_vec();
+                        }
+                        Fault::MalformedActions if path == FLEET_HTTP_ACTIONS_PATH => {
+                            response.body = b"{malformed coordinator state".to_vec();
+                        }
+                        Fault::InvalidHeartbeatAcknowledgement
+                            if method == "POST" && path == FLEET_HTTP_NODES_PATH =>
+                        {
+                            response.body = serde_json::to_vec(&serde_json::json!({
+                                "schema_version": "franken-node/fleet-http-api/v2",
+                                "accepted": "east/another-node"
+                            }))
+                            .unwrap();
+                        }
+                        Fault::HeartbeatUnavailable
+                            if method == "POST" && path == FLEET_HTTP_NODES_PATH =>
+                        {
+                            response.status = 503;
+                            response.body = b"heartbeat response unavailable".to_vec();
+                        }
+                        _ => {}
+                    }
+                    let content_length = response.body.len()
+                        + if matches!(fault, Fault::TruncatedRefusal(_))
+                            && method == "GET"
+                            && path == FLEET_HTTP_NODES_PATH
+                        {
+                            64
+                        } else {
+                            0
+                        };
+                    write!(stream, "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n", response.status).unwrap();
+                    stream.write_all(&response.body).unwrap();
+                }
+            });
+            Self {
+                url,
+                stop,
+                requests,
+                heartbeats,
+                server: Some(server),
+            }
+        }
+
+        fn run_agent(&self, project: &std::path::Path, timeout: u64) -> Output {
+            let token_path = project.join("coordinator.token");
+            std::fs::write(&token_path, TOKEN).unwrap();
+            let fleet_state = project.join("agent-state");
+            let mut child = franken_node_command()
+                .current_dir(project)
+                .args([
+                    "fleet",
+                    "agent",
+                    "--node-id",
+                    "reconnect-node",
+                    "--zone",
+                    "east",
+                    "--once",
+                    "--json",
+                ])
+                .env("FRANKEN_NODE_FLEET_STATE_DIR", &fleet_state)
+                .env(
+                    "XDG_STATE_HOME",
+                    runtime_state_home_for_fleet(project, &fleet_state),
+                )
+                .env_remove("FRANKEN_NODE_PROFILE")
+                .env_remove("FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH")
+                .env("FRANKEN_NODE_FLEET_CONTROL_PLANE_URL", &self.url)
+                .env("FRANKEN_NODE_FLEET_CONTROL_PLANE_TOKEN_PATH", &token_path)
+                .env(
+                    "FRANKEN_NODE_FLEET_CONVERGENCE_TIMEOUT_SECONDS",
+                    timeout.to_string(),
+                )
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn bounded fleet agent fixture");
+            // An independent harness deadline catches a renewed retry budget
+            // without leaving a stuck subprocess or hanging the test suite.
+            let deadline = Instant::now() + Duration::from_secs(timeout + 10);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    return child.wait_with_output().unwrap();
+                }
+                if Instant::now() >= deadline {
+                    child
+                        .kill()
+                        .expect("stop fleet agent exceeding fixture deadline");
+                    let output = child.wait_with_output().unwrap();
+                    panic!(
+                        "fleet agent exceeded independent fixture deadline: {}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for Coordinator {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(server) = self.server.take() {
+                server.join().expect("coordinator socket fixture");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn fleet_agent_reconnects_and_reconciles_new_hold_after_lost_heartbeat() {
+        let project = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let coordinator = Coordinator::start(state.path(), Fault::StartupAndLostHeartbeat);
+        let output = coordinator.run_agent(project.path(), 20);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let poll = json_stdout(&output, "reconnected agent");
+        assert_eq!(
+            poll["cycle"], 1,
+            "failed attempts are not acknowledged polls"
+        );
+        assert_eq!(poll["node_health"], "maintenance");
+        assert_eq!(poll["native_session_drain"]["fence_held"], true);
+        assert_eq!(
+            poll["native_session_drain"]["applied_actions"]["action_count"],
+            1
+        );
+        let heartbeats = coordinator.heartbeats.lock().unwrap();
+        assert_eq!(heartbeats.len(), 2);
+        assert_eq!(
+            heartbeats[0].applied_actions.as_ref().unwrap().action_count,
+            0
+        );
+        assert_eq!(
+            heartbeats[1].applied_actions.as_ref().unwrap().action_count,
+            1
+        );
+        assert_eq!(heartbeats[1].health, NodeHealth::Maintenance);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("FLEET_AGENT_RECONNECT_WAIT"), "{stderr}");
+        assert!(stderr.contains("FLEET_AGENT_RECONNECTED"), "{stderr}");
+        let requests = coordinator.requests.lock().unwrap();
+        let heartbeats: Vec<_> = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, (method, path))| method == "POST" && path == FLEET_HTTP_NODES_PATH)
+            .map(|(index, _)| index)
+            .collect();
+        assert!(
+            requests[heartbeats[0] + 1..heartbeats[1]]
+                .iter()
+                .any(|(method, path)| method == "GET" && path == FLEET_HTTP_ACTIONS_PATH)
+        );
+    }
+
+    #[test]
+    fn fleet_agent_does_not_reconnect_after_permanent_refusals_or_invalid_evidence() {
+        for fault in [
+            Fault::NodeStatus(401),
+            Fault::NodeStatus(403),
+            Fault::NodeStatus(409),
+            Fault::TruncatedRefusal(401),
+            Fault::TruncatedRefusal(403),
+            Fault::MalformedActions,
+            Fault::InvalidHeartbeatAcknowledgement,
+        ] {
+            let project = tempdir().unwrap();
+            let state = tempdir().unwrap();
+            let coordinator = Coordinator::start(state.path(), fault);
+            let output = coordinator.run_agent(project.path(), 20);
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("FLEET_AGENT_RECONNECT_WAIT"), "{stderr}");
+            assert!(!stderr.contains("FLEET_AGENT_RECONNECTED"), "{stderr}");
+            assert!(coordinator.heartbeats.lock().unwrap().len() <= 1);
+            let requests = coordinator.requests.lock().unwrap();
+            let (method, path, expected_error) = match fault {
+                Fault::NodeStatus(status) | Fault::TruncatedRefusal(status) => {
+                    ("GET", FLEET_HTTP_NODES_PATH, format!("HTTP {status}"))
+                }
+                Fault::MalformedActions => {
+                    ("GET", FLEET_HTTP_ACTIONS_PATH, "malformed body".to_owned())
+                }
+                Fault::InvalidHeartbeatAcknowledgement => {
+                    ("POST", FLEET_HTTP_NODES_PATH, "another-node".to_owned())
+                }
+                _ => unreachable!("fatal-refusal fixtures only"),
+            };
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|(observed_method, observed_path)| observed_method == method
+                        && observed_path == path)
+                    .count(),
+                1,
+                "fixture must reach its intended fault exactly once"
+            );
+            let combined = format!("{}{}", String::from_utf8_lossy(&output.stdout), stderr);
+            assert!(combined.contains(&expected_error), "{combined}");
+        }
+    }
+
+    #[test]
+    fn fleet_agent_bounds_reconnects_even_when_action_reads_keep_succeeding() {
+        for fault in [Fault::NodeStatus(503), Fault::HeartbeatUnavailable] {
+            let project = tempdir().unwrap();
+            let state = tempdir().unwrap();
+            let coordinator = Coordinator::start(state.path(), fault);
+            let started = Instant::now();
+            let output = coordinator.run_agent(project.path(), 1);
+            assert!(!output.status.success());
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "reconnect budget was renewed"
+            );
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                combined.contains("reconnect budget") || combined.contains("operation deadline"),
+                "{combined}"
+            );
+            let requests = coordinator.requests.lock().unwrap();
+            assert!(requests.len() <= 20, "unbounded retry storm");
+            let fault_method = match fault {
+                Fault::NodeStatus(_) => "GET",
+                Fault::HeartbeatUnavailable => "POST",
+                _ => unreachable!("temporary-unavailability fixtures only"),
+            };
+            assert!(
+                requests
+                    .iter()
+                    .any(|(method, path)| method == fault_method && path == FLEET_HTTP_NODES_PATH),
+                "fixture must reach the failing request"
+            );
+        }
+    }
+}
+
 #[test]
 fn fleet_agent_runs_poll_cycles_and_exits_on_max_cycles() {
     let fleet_state = tempdir().expect("tempdir");

@@ -766,9 +766,35 @@ impl HttpFleetTransport {
     }
 
     fn unreachable(&self, endpoint: &str, err: &ureq::Error) -> FleetTransportError {
-        FleetTransportError::io(format!(
-            "fleet control plane unreachable at {endpoint}: {err}"
-        ))
+        let detail = format!("fleet control plane unreachable at {endpoint}: {err}");
+        // Only connectivity/timeout failures admit bounded reconnection. A TLS
+        // refusal, invalid HTTP, oversized response or redirect cannot become
+        // a transient error just because it originated in the HTTP client.
+        let transient = match err {
+            ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
+                true
+            }
+            ureq::Error::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+            ),
+            _ => false,
+        };
+        if transient {
+            FleetTransportError::unavailable(detail)
+        } else {
+            FleetTransportError::io(detail)
+        }
     }
 
     fn decode_with_limit<T: serde::de::DeserializeOwned>(
@@ -791,36 +817,56 @@ impl HttpFleetTransport {
             .limit(response_limit)
             .read_to_vec()
             .map_err(|err| {
-                FleetTransportError::io(format!("failed reading response from {endpoint}: {err}"))
+                // A known permanent refusal remains fatal even if its body is
+                // truncated or stalls. A failed error-body read must never
+                // turn an authentication or history conflict into a retry.
+                if !(200..300).contains(&status)
+                    && !matches!(status, 408 | 423 | 429 | 502 | 503 | 504)
+                {
+                    self.status_error(
+                        endpoint,
+                        status,
+                        &format!("response body could not be read: {err}"),
+                    )
+                } else {
+                    self.unreachable(endpoint, &err)
+                }
             })?;
         if !(200..300).contains(&status) {
             let detail = serde_json::from_slice::<FleetHttpProblem>(&body).map_or_else(
                 |_| String::from_utf8_lossy(&body).chars().take(512).collect(),
                 |problem| format!("{}: {}", problem.code, problem.detail),
             );
-            return Err(match status {
-                401 | 403 => FleetTransportError::not_initialized(format!(
-                    "fleet control plane at {endpoint} refused the bearer token (HTTP {status}): {detail}"
-                )),
-                400 | 413 | 422 => FleetTransportError::serialization(format!(
-                    "fleet control plane at {endpoint} rejected the request (HTTP {status}): {detail}"
-                )),
-                409 => FleetTransportError::action_conflict(format!(
-                    "fleet control plane at {endpoint} rejected a conflicting action (HTTP {status}): {detail}"
-                )),
-                423 | 429 | 503 => FleetTransportError::lock_contention(format!(
-                    "fleet control plane at {endpoint} is busy (HTTP {status}): {detail}"
-                )),
-                _ => FleetTransportError::io(format!(
-                    "fleet control plane at {endpoint} failed (HTTP {status}): {detail}"
-                )),
-            });
+            return Err(self.status_error(endpoint, status, &detail));
         }
         serde_json::from_slice(&body).map_err(|err| {
             FleetTransportError::serialization(format!(
                 "fleet control plane at {endpoint} returned a malformed body: {err}"
             ))
         })
+    }
+
+    fn status_error(&self, endpoint: &str, status: u16, detail: &str) -> FleetTransportError {
+        match status {
+            401 | 403 => FleetTransportError::not_initialized(format!(
+                "fleet control plane at {endpoint} refused the bearer token (HTTP {status}): {detail}"
+            )),
+            400 | 413 | 422 => FleetTransportError::serialization(format!(
+                "fleet control plane at {endpoint} rejected the request (HTTP {status}): {detail}"
+            )),
+            409 => FleetTransportError::action_conflict(format!(
+                "fleet control plane at {endpoint} rejected a conflicting action (HTTP {status}): {detail}"
+            )),
+            423 | 429 | 503 => FleetTransportError::lock_contention(format!(
+                "fleet control plane at {endpoint} is busy (HTTP {status}): {detail}"
+            )),
+            408 | 502 | 504 => FleetTransportError::unavailable(format!(
+                "fleet control plane at {endpoint} is temporarily unavailable (HTTP {status}): {detail}"
+            )),
+            _ => FleetTransportError::io(format!(
+                "fleet control plane at {endpoint} failed (HTTP {status}): {detail}"
+            )),
+        }
     }
 
     fn check_schema(&self, schema_version: &str) -> Result<(), FleetTransportError> {
@@ -1100,6 +1146,40 @@ impl HttpFleetTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_classification_preserves_protocol_tls_and_size_refusals() {
+        let client = HttpFleetTransport::new(
+            "http://127.0.0.1:1",
+            "0123456789abcdef0123456789abcdef",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        for error in [
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            ureq::Error::Io(std::io::ErrorKind::ConnectionRefused.into()),
+            ureq::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+            ureq::Error::Io(std::io::ErrorKind::UnexpectedEof.into()),
+            ureq::Error::Io(std::io::ErrorKind::TimedOut.into()),
+        ] {
+            assert!(client.unreachable("fixture", &error).permits_reconnect());
+        }
+        for error in [
+            ureq::Error::Tls("certificate validation refused"),
+            ureq::Error::BodyExceedsLimit(64),
+            ureq::Error::LargeResponseHeader(100, 64),
+            ureq::Error::TooManyRedirects,
+            ureq::Error::RedirectFailed,
+            ureq::Error::Io(std::io::ErrorKind::InvalidData.into()),
+            ureq::Error::Io(std::io::ErrorKind::PermissionDenied.into()),
+        ] {
+            assert!(
+                !client.unreachable("fixture", &error).permits_reconnect(),
+                "{error} must remain fatal"
+            );
+        }
+    }
 
     fn certified_epoch_response() -> (FleetHttpEpochBarrierRequest, FleetHttpEpochBarrierResponse) {
         use std::collections::BTreeMap;

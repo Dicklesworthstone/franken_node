@@ -3072,6 +3072,8 @@ pub fn validate_fleet_certified_maintenance_guard(
 pub enum FleetTransportError {
     #[error("fleet transport io error: {detail}")]
     IoError { detail: String },
+    #[error("fleet transport temporarily unavailable: {detail}")]
+    Unavailable { detail: String },
     #[error("fleet transport serialization error: {detail}")]
     SerializationError { detail: String },
     #[error("fleet transport lock contention: {detail}")]
@@ -3090,6 +3092,22 @@ impl FleetTransportError {
         Self::IoError {
             detail: detail.into(),
         }
+    }
+
+    #[must_use]
+    pub fn unavailable(detail: impl Into<String>) -> Self {
+        Self::Unavailable {
+            detail: detail.into(),
+        }
+    }
+
+    /// A transient transport failure permits a bounded reconnect attempt, not
+    /// an assumption that a preceding mutation failed or is safe to repeat.
+    /// Authentication, invalid evidence, conflicting history and generic I/O
+    /// errors remain fatal; callers must reconcile uncertain writes explicitly.
+    #[must_use]
+    pub const fn permits_reconnect(&self) -> bool {
+        matches!(self, Self::Unavailable { .. } | Self::LockContention { .. })
     }
 
     #[must_use]

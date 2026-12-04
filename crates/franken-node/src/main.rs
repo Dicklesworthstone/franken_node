@@ -35065,11 +35065,8 @@ fn open_fleet_transport_with_deadline(
     let mut transport = fleet_transport_durable::DurableFleetTransport::new_with_deadline(
         state_dir.clone(),
         deadline,
-    )
-    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-    transport
-        .initialize()
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    )?;
+    transport.initialize()?;
     Ok((
         resolved.config.fleet.convergence_timeout_seconds,
         state_dir,
@@ -35105,12 +35102,9 @@ fn open_http_fleet_transport(
         url,
         &token,
         control_plane::fleet_transport_http::FLEET_HTTP_DEFAULT_TIMEOUT,
-    )
-    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    )?;
     transport.set_operation_deadline(deadline)?;
-    transport
-        .initialize()
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    transport.initialize()?;
     Ok(FleetTransportHandle::Http(transport))
 }
 
@@ -37357,6 +37351,7 @@ struct ResolvedFleetAgentArgs {
     node_id: String,
     zone_id: String,
     poll_interval_secs: u64,
+    reconnect_timeout_secs: u64,
     max_cycles: Option<u64>,
     json: bool,
 }
@@ -37397,6 +37392,7 @@ fn resolve_fleet_agent_args(args: &FleetAgentArgs) -> Result<ResolvedFleetAgentA
         node_id,
         zone_id: args.zone.clone(),
         poll_interval_secs,
+        reconnect_timeout_secs: resolved.config.fleet.convergence_timeout_seconds,
         max_cycles,
         json: args.json,
     })
@@ -37924,6 +37920,205 @@ fn run_fleet_serve(_args: &cli::FleetServeArgs) -> Result<()> {
     )
 }
 
+/// One reconnect budget covers the complete unacknowledged poll, including
+/// requests, reconciliation and backoff. Reading actions successfully cannot
+/// renew a repeatedly failing heartbeat's budget. No mutation is retried here:
+/// the agent starts reconciliation again from a fresh coordinator snapshot.
+struct FleetAgentReconnect {
+    timeout: Duration,
+    deadline: Option<Instant>,
+    failures: u32,
+}
+
+impl FleetAgentReconnect {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            deadline: None,
+            failures: 0,
+        }
+    }
+
+    fn operation_deadline(&mut self) -> Result<Instant> {
+        if let Some(deadline) = self.deadline {
+            return Ok(deadline);
+        }
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .context("fleet agent reconnect timeout exceeds the monotonic clock range")?;
+        self.deadline = Some(deadline);
+        Ok(deadline)
+    }
+
+    fn recovered(&mut self, args: &ResolvedFleetAgentArgs, operation: &str) -> Result<()> {
+        if self.failures > 0 {
+            eprintln!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "event_code": "FLEET_AGENT_RECONNECTED",
+                    "node_id": args.node_id,
+                    "zone_id": args.zone_id,
+                    "operation": operation,
+                    "failed_attempts": self.failures,
+                }))?
+            );
+        }
+        self.deadline = None;
+        self.failures = 0;
+        Ok(())
+    }
+
+    fn wait_after_failure(
+        &mut self,
+        error: anyhow::Error,
+        operation: &str,
+        args: &ResolvedFleetAgentArgs,
+        shutdown_requested: &std::sync::atomic::AtomicBool,
+        #[cfg(feature = "asupersync-transport")] asupersync_cx: Option<&asupersync::Cx>,
+    ) -> Result<bool> {
+        if !error
+            .downcast_ref::<FleetTransportError>()
+            .is_some_and(FleetTransportError::permits_reconnect)
+        {
+            return Err(error.context(format!("fleet agent failed {operation}")));
+        }
+        if shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let deadline = self.operation_deadline()?;
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return Err(error.context(format!(
+                "fleet agent reconnect budget of {}s exhausted during {operation}; retained fences and obligations remain in force",
+                args.reconnect_timeout_secs,
+            )));
+        };
+        self.failures = self.failures.saturating_add(1);
+        let backoff = Duration::from_millis(250)
+            .saturating_mul(1 << self.failures.saturating_sub(1).min(3))
+            .min(remaining);
+        eprintln!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "event_code": "FLEET_AGENT_RECONNECT_WAIT",
+                "node_id": args.node_id,
+                "zone_id": args.zone_id,
+                "operation": operation,
+                "failed_attempts": self.failures,
+                "retry_after_ms": backoff.as_millis(),
+                "budget_remaining_ms": remaining.as_millis(),
+                "error": error.to_string(),
+            }))?
+        );
+        if sleep_until_next_fleet_poll(
+            backoff,
+            shutdown_requested,
+            #[cfg(feature = "asupersync-transport")]
+            asupersync_cx,
+        ) {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Err(error.context(format!(
+                "fleet agent reconnect budget of {}s exhausted during {operation}; retained fences and obligations remain in force",
+                args.reconnect_timeout_secs,
+            )));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod fleet_agent_reconnect_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn args() -> ResolvedFleetAgentArgs {
+        ResolvedFleetAgentArgs {
+            node_id: "reconnect-node".to_owned(),
+            zone_id: "east".to_owned(),
+            poll_interval_secs: 1,
+            reconnect_timeout_secs: 1,
+            max_cycles: Some(1),
+            json: true,
+        }
+    }
+
+    #[test]
+    fn fleet_reconnect_preserves_the_original_deadline_until_acknowledged() {
+        let mut reconnect = FleetAgentReconnect::new(Duration::from_secs(1));
+        let deadline = reconnect.operation_deadline().unwrap();
+        reconnect.failures = 3;
+        assert_eq!(reconnect.operation_deadline().unwrap(), deadline);
+        reconnect.recovered(&args(), "poll reconciliation").unwrap();
+        assert!(reconnect.deadline.is_none());
+        assert_eq!(reconnect.failures, 0);
+    }
+
+    #[test]
+    fn fleet_reconnect_refuses_authentication_invalid_evidence_and_conflicting_history() {
+        for error in [
+            FleetTransportError::not_initialized("wrong bearer token"),
+            FleetTransportError::serialization("malformed signed checkpoint"),
+            FleetTransportError::action_conflict("inconsistent action history"),
+            FleetTransportError::stale_state("invalid heartbeat acknowledgement"),
+            FleetTransportError::io("TLS identity validation failed"),
+        ] {
+            let mut reconnect = FleetAgentReconnect::new(Duration::from_secs(1));
+            let refused = reconnect
+                .wait_after_failure(
+                    error.clone().into(),
+                    "initialization",
+                    &args(),
+                    &AtomicBool::new(false),
+                    #[cfg(feature = "asupersync-transport")]
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(refused.downcast_ref::<FleetTransportError>(), Some(&error));
+            assert_eq!(reconnect.failures, 0);
+            assert!(reconnect.deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn fleet_reconnect_deadline_and_shutdown_end_retries_without_releasing_state() {
+        let mut reconnect = FleetAgentReconnect::new(Duration::from_secs(1));
+        let deadline = Instant::now();
+        reconnect.deadline = Some(deadline);
+        let error = reconnect
+            .wait_after_failure(
+                FleetTransportError::unavailable("coordinator disconnected").into(),
+                "publishing node heartbeat",
+                &args(),
+                &AtomicBool::new(false),
+                #[cfg(feature = "asupersync-transport")]
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("reconnect budget"), "{error}");
+        assert_eq!(reconnect.deadline, Some(deadline));
+        assert_eq!(reconnect.failures, 0);
+        reconnect.deadline = None;
+        assert!(
+            !reconnect
+                .wait_after_failure(
+                    FleetTransportError::unavailable("coordinator disconnected").into(),
+                    "listing fleet actions",
+                    &args(),
+                    &AtomicBool::new(true),
+                    #[cfg(feature = "asupersync-transport")]
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(reconnect.deadline.is_none());
+        assert_eq!(reconnect.failures, 0);
+    }
+}
+
 /// Run the fleet agent polling loop.
 fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
     use control_plane::fleet_transport::{
@@ -37938,7 +38133,32 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
     let _native_agent_guard =
         ops::native_session_inventory::acquire_local_native_session_agent(Path::new("."))
             .context("another fleet agent owns this project's native reconciliation")?;
-    let (_, _state_dir, mut transport) = open_fleet_transport(Path::new("."))?;
+    let mut reconnect =
+        FleetAgentReconnect::new(Duration::from_secs(resolved.reconnect_timeout_secs));
+    let (_, _state_dir, mut transport) = loop {
+        if shutdown_requested.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let deadline = reconnect.operation_deadline()?;
+        match open_fleet_transport_with_deadline(Path::new("."), Some(deadline)) {
+            Ok(opened) => {
+                reconnect.recovered(&resolved, "initialization")?;
+                break opened;
+            }
+            Err(error) => {
+                if !reconnect.wait_after_failure(
+                    error,
+                    "initialization",
+                    &resolved,
+                    shutdown_requested.as_ref(),
+                    #[cfg(feature = "asupersync-transport")]
+                    None,
+                )? {
+                    return Ok(());
+                }
+            }
+        }
+    };
     let transport_kind = transport.kind();
 
     // A configured coordinator makes this a live multi-node agent: actions are
@@ -38088,7 +38308,7 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
             break;
         }
 
-        cycle = cycle.saturating_add(1);
+        transport.set_operation_deadline(Some(reconnect.operation_deadline()?))?;
         let poll_timestamp = Utc::now();
         let now_secs = u64::try_from(poll_timestamp.timestamp()).unwrap_or_default();
         let mut node_health = NodeHealth::Healthy;
@@ -38096,9 +38316,22 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
         // Apply the coordinator's committed sequence. Issuer timestamps and
         // action IDs cannot retire a newly delivered quarantine under an older
         // release or prevent a backdated release from clearing its own incident.
-        let actions = transport
-            .list_actions()
-            .map_err(|err| anyhow::anyhow!("failed listing fleet actions: {err}"))?;
+        let actions = match transport.list_actions() {
+            Ok(actions) => actions,
+            Err(error) => {
+                if !reconnect.wait_after_failure(
+                    error.into(),
+                    "listing fleet actions",
+                    &resolved,
+                    shutdown_requested.as_ref(),
+                    #[cfg(feature = "asupersync-transport")]
+                    asupersync_control_lane.as_ref().map(|(_, cx, _)| cx),
+                )? {
+                    break;
+                }
+                continue;
+            }
+        };
         let latest_actions = actions.clone();
 
         let expected_checkpoint = fleet_application_checkpoint(&actions, &resolved.zone_id)
@@ -38528,9 +38761,24 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
                 anyhow::anyhow!("failed upserting status on asupersync control lane: {err}")
             })?;
         }
-        transport
-            .upsert_node_status(&node_status)
-            .map_err(|err| anyhow::anyhow!("failed upserting node status: {err}"))?;
+        if let Err(error) = transport.upsert_node_status(&node_status) {
+            // The coordinator may already have accepted this heartbeat. Never
+            // replay it with a new timestamp or call it acknowledged: fetch
+            // current actions and recheck the retained local drain instead.
+            if !reconnect.wait_after_failure(
+                error.into(),
+                "publishing node heartbeat",
+                &resolved,
+                shutdown_requested.as_ref(),
+                #[cfg(feature = "asupersync-transport")]
+                asupersync_control_lane.as_ref().map(|(_, cx, _)| cx),
+            )? {
+                break;
+            }
+            continue;
+        }
+        reconnect.recovered(&resolved, "poll reconciliation")?;
+        cycle = cycle.saturating_add(1);
 
         // Emit poll result
         let result = FleetAgentPollResult {
