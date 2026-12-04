@@ -330,8 +330,8 @@ impl NativeCounterfactualModuleExpectation {
                 "native counterfactual worker changed the authenticated module restriction".into(),
             );
         }
-        if let Some(denial) = &observed.observed_denial {
-            if terminal_state != NativeReplayTerminalState::EngineFailure
+        if let Some(denial) = &observed.observed_denial
+            && (terminal_state != NativeReplayTerminalState::EngineFailure
                 || !matches!(denial.resolution_kind.as_str(), "load" | "metadata")
                 || denial.request_specifier.is_empty()
                 || denial.request_specifier.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES
@@ -344,12 +344,9 @@ impl NativeCounterfactualModuleExpectation {
                         .denied_module_ids
                         .binary_search(&denial.module_id)
                         .is_ok()
-                })
-            {
-                return Err(
-                    "native counterfactual worker returned an unbound module denial".into(),
-                );
-            }
+                }))
+        {
+            return Err("native counterfactual worker returned an unbound module denial".into());
         }
         Ok(())
     }
