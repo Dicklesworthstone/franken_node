@@ -7,10 +7,11 @@
 //! Process-authorized captures preserve the globally ordered effect journal and
 //! the exact request preparation observed at the authenticated provider. Replay
 //! uses an expired process authority and a provider that cannot dispatch effects.
-//! The original process-capture run applies the engine's conservative Unknown
-//! exception floor before lowering, matching the ordered replay journal's floor.
-//! This can deny a flow the ordinary bounded live provider would permit; neither
-//! captured witnesses nor replay provenance are weakened to obtain a match.
+//! Bounded process-capture runs preserve the wrapped provider's
+//! `ProviderInternal` exception floor, matching the source-bound ordered replay
+//! journal; custom providers and generic caller-supplied journals remain
+//! fail-high (`Unknown`), and neither captured witnesses nor replay provenance
+//! are weakened to obtain a match.
 //! An explicit process-shape grant is replayable: argv comes from the captured
 //! launch arguments, while platform and pid are fixed engine-contained values.
 //! This grant never admits environment values or access to the raw process object.
@@ -4872,12 +4873,16 @@ mod engine {
                     "native replay result does not belong to the captured execution".to_string(),
                 );
             }
+            let host_io_exception_provenance = process_preparation.map_or(
+                HostIoExceptionProvenance::ProviderInternal,
+                ProcessSpawnProvider::exception_provenance,
+            );
             let payload = NativeReplayPayload {
                 package: package.clone(),
                 orchestrator: CapturedOrchestratorSettings::capture(orchestrator_config)?,
                 runtime: runtime_config.clone(),
                 ambient_authority,
-                host_io_exception_provenance: HostIoExceptionProvenance::ProviderInternal,
+                host_io_exception_provenance,
                 process_argv: process_argv.to_vec(),
                 clock_epoch_ms,
                 host_effect_transcript: result.host_effect_transcript.clone(),
@@ -5016,12 +5021,16 @@ mod engine {
                 host_effect_transcript,
                 host_effect_journal: journal,
             } = observe_failure(orchestrator, error)?;
+            let host_io_exception_provenance = process_preparation.map_or(
+                HostIoExceptionProvenance::ProviderInternal,
+                ProcessSpawnProvider::exception_provenance,
+            );
             let payload = NativeReplayPayload {
                 package: package.clone(),
                 orchestrator: CapturedOrchestratorSettings::capture(orchestrator_config)?,
                 runtime: runtime_config.clone(),
                 ambient_authority,
-                host_io_exception_provenance: HostIoExceptionProvenance::ProviderInternal,
+                host_io_exception_provenance,
                 process_argv: process_argv.to_vec(),
                 clock_epoch_ms,
                 host_effect_transcript,
@@ -5042,7 +5051,7 @@ mod engine {
             "Replay disables runtime module loading. Its changed declared-capability population can change Bayesian and containment decisions; decisions_match is informational and is excluded from the guest execution verdict."
         }.to_string();
         if process_replay {
-            note.push_str(" The original process-capture run and ordered replay journal both use the engine's conservative Unknown exception floor. Capture mode can deny flows the ordinary live provider permits. IR, execution, and effect comparisons remain exact; no captured witness or replay outcome is relabeled to obtain a match.");
+            note.push_str(" Bounded process capture and source-bound ordered replay preserve the wrapped provider's ProviderInternal exception floor; custom providers and generic caller-supplied journals remain fail-high (Unknown). IR, execution, and effect comparisons remain exact; no captured witness or replay outcome is relabeled to obtain a match.");
         }
         note
     }
@@ -10879,6 +10888,97 @@ mod engine {
                     provider.state.lock().unwrap().entries.is_empty(),
                     "oversized preflight must not allocate retained capture entries"
                 );
+            });
+        }
+
+        #[test]
+        fn process_capture_rejects_unknown_exception_provenance_provider() {
+            on_native_stack(|| {
+                let unknown_provider = Arc::new(CapturingProcessSpawnProvider::new(Arc::new(
+                    frankenengine_extension_host::process_spawn::DenyAllProcessSpawn,
+                )));
+                assert_eq!(
+                    unknown_provider.exception_provenance(),
+                    HostIoExceptionProvenance::Unknown
+                );
+
+                for throws in [false, true] {
+                    let config = OrchestratorConfig {
+                        commonjs_entry: false,
+                        ..OrchestratorConfig::default()
+                    };
+                    let runtime = RuntimeConfig::default();
+                    let package = ExtensionPackage {
+                        extension_id: "native-unknown-process-provenance-capture".to_string(),
+                        source: if throws {
+                            "throw new Error('boom');".to_string()
+                        } else {
+                            "console.log('ok');".to_string()
+                        },
+                        source_file: None,
+                        module_root: None,
+                        capabilities: vec!["process_spawn".to_string(), "builtin".to_string()],
+                        version: "test".to_string(),
+                        metadata: BTreeMap::new(),
+                    };
+                    let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+                        "franken-node.native-unknown-process-provenance-test",
+                        config.epoch,
+                        1,
+                        None,
+                    )
+                    .expect("runtime-owned test evidence authority");
+                    let mut orchestrator =
+                        ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+                            config.clone(),
+                            runtime.clone(),
+                            AmbientAuthorityGrant::DenyAll,
+                            authority,
+                        )
+                        .expect("native orchestrator");
+                    let journal = Arc::new(InMemoryHostEffectJournal::recording());
+                    orchestrator.set_process_spawn(
+                        unknown_provider.clone(),
+                        journal,
+                        ProcessSpawnAttemptAuthority::expiring_at_unix_ms(u64::MAX),
+                    );
+                    let err = if throws {
+                        let exec_err = orchestrator
+                            .execute(&package)
+                            .expect_err("throwing guest should fail");
+                        NativeReplayCapture::from_finalized_failure(
+                            &package,
+                            &config,
+                            &runtime,
+                            AmbientAuthorityGrant::DenyAll,
+                            &[],
+                            Some(unknown_provider.as_ref()),
+                            None,
+                            &orchestrator,
+                            &exec_err,
+                        )
+                        .expect_err("Unknown process provider must fail closed on failure capture")
+                    } else {
+                        let result = orchestrator
+                            .execute(&package)
+                            .expect("non-throwing guest should complete");
+                        NativeReplayCapture::from_execution(
+                            &package,
+                            &config,
+                            &runtime,
+                            AmbientAuthorityGrant::DenyAll,
+                            &[],
+                            Some(unknown_provider.as_ref()),
+                            None,
+                            &result,
+                        )
+                        .expect_err("Unknown process provider must fail closed on success capture")
+                    };
+                    assert!(
+                        err.contains("exception provenance"),
+                        "expected exception provenance rejection, got: {err}"
+                    );
+                }
             });
         }
 

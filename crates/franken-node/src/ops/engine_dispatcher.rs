@@ -19203,7 +19203,9 @@ mod tests {
                 .expect("standard Unix cat executable");
             for controlled in [false, true] {
                 let mut policy = ProcessSpawnPolicy::jailed(root.path()).unwrap();
-                policy.authorize_alias("echo-input", executable).unwrap();
+                policy
+                    .authorize_trusted_system_alias("echo-input", executable)
+                    .unwrap();
                 let provider = PublisherAuthorityProcessSpawn::new(
                     Arc::new(NativeProcessSpawn::new(policy).unwrap()),
                     publisher_ceiling(&["process_spawn"], 1),
@@ -25181,7 +25183,7 @@ exec "$2" pinned-worker-image"#,
             .find(|candidate| candidate.is_file())
             .expect("find echo binary");
         subproject_policy
-            .authorize_alias("echo", echo_bin)
+            .authorize_trusted_system_alias("echo", echo_bin)
             .expect("authorize echo alias");
         let live_provider = AdmissionBoundProcessSpawn::new(
             NativeProcessSpawn::new(subproject_policy)
