@@ -2088,6 +2088,45 @@ fn retain_admission_record_with_root(
     Ok(())
 }
 
+/// Flush child publications before their parent namespace. Directory existence
+/// is not evidence of durability: an earlier failed staging attempt may have
+/// created a directory without ever synchronizing its name in `protected_root`.
+/// A successful retry must establish its own parent barrier, even when it has
+/// no newly created directories. Keep that barrier after all parallel child
+/// flushes and propagate every error before admission can commit.
+#[cfg(unix)]
+fn sync_native_session_evidence_directories(
+    protected_root: &Path,
+    directories: &[&Path],
+) -> std::io::Result<()> {
+    match directories {
+        [] => {}
+        [only] => std::fs::File::open(only)?.sync_all()?,
+        [first, rest @ ..] => {
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = rest
+                    .iter()
+                    .copied()
+                    .map(|dir| scope.spawn(move || std::fs::File::open(dir)?.sync_all()))
+                    .collect();
+                let first_result = std::fs::File::open(first).and_then(|dir| dir.sync_all());
+                let mut all = Vec::with_capacity(handles.len() + 1);
+                all.push(first_result);
+                for handle in handles {
+                    all.push(handle.join().unwrap_or_else(|_| {
+                        Err(std::io::Error::other("evidence directory sync panicked"))
+                    }));
+                }
+                all
+            });
+            for result in results {
+                result?;
+            }
+        }
+    }
+    std::fs::File::open(protected_root)?.sync_all()
+}
+
 /// Stage and durably flush pre-spawn admission artifacts (optionally including
 /// the freshly minted identity capture and pre-staged effect-journal header,
 /// plus the unpublished supervisor ownership lease) in parallel before
@@ -2241,10 +2280,10 @@ fn retain_pre_spawn_artifacts_with_root(
         });
 
     let capture_staged = capture_stage.transpose()?;
-    let (receipt_staged, created_receipt_dir) = receipt_stage?;
+    let (receipt_staged, _) = receipt_stage?;
     let journal_staged = journal_stage.transpose()?;
     let lease_staged = lease_stage?;
-    let (record_staged, created_record_dir) = record_stage?;
+    let (record_staged, _) = record_stage?;
 
     // Phase 2: Publish in strict causal order:
     //   1. identity capture (when deferred)
@@ -2310,8 +2349,6 @@ fn retain_pre_spawn_artifacts_with_root(
     // insertion.
     #[cfg(unix)]
     {
-        let sync_protected_root =
-            (published_receipt && created_receipt_dir) || (published_record && created_record_dir);
         let mut dirs_to_sync: Vec<&Path> = Vec::with_capacity(3);
         if published_capture {
             dirs_to_sync.push(capture_dir.as_path());
@@ -2322,43 +2359,11 @@ fn retain_pre_spawn_artifacts_with_root(
         if published_record {
             dirs_to_sync.push(record_dir.as_path());
         }
-        match dirs_to_sync.as_slice() {
-            [] => {}
-            [only] => {
-                std::fs::File::open(only)?.sync_all()?;
-            }
-            [first, rest @ ..] => {
-                let results =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = rest
-                            .iter()
-                            .copied()
-                            .map(|dir| scope.spawn(move || std::fs::File::open(dir)?.sync_all()))
-                            .collect();
-                        let first_res = std::fs::File::open(first).and_then(|dir| dir.sync_all());
-                        let mut all = Vec::with_capacity(handles.len() + 1);
-                        all.push(first_res);
-                        for handle in handles {
-                            all.push(handle.join().unwrap_or_else(|_| {
-                                Err(std::io::Error::other("dir sync panicked"))
-                            }));
-                        }
-                        all
-                    });
-                for res in results {
-                    res?;
-                }
-            }
-        }
-        if sync_protected_root {
-            std::fs::File::open(protected_root)?.sync_all()?;
-        }
+        sync_native_session_evidence_directories(protected_root, &dirs_to_sync)?;
     }
     #[cfg(not(unix))]
     let _ = (
         capture_dir,
-        created_receipt_dir,
-        created_record_dir,
         published_capture,
         published_receipt,
         published_record,
@@ -9999,6 +10004,53 @@ pub fn compact_local_native_session_drains(
     request: &NativeSessionDrainCompactRequest,
 ) -> Result<NativeSessionDrainCompactReport> {
     compact_native_session_drains_at(&inventory_root()?, request)
+}
+
+#[cfg(all(test, unix))]
+mod evidence_publication_sync_tests {
+    use super::sync_native_session_evidence_directories;
+
+    #[test]
+    fn publication_requires_parent_barrier_for_existing_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let directories: Vec<_> = ["captures", "receipts", "records"]
+            .into_iter()
+            .map(|name| temp.path().join(name))
+            .collect();
+        // Model directories left by a failed staging attempt. No directory
+        // creation flag from that attempt is available to the successful retry.
+        for directory in &directories {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let paths: Vec<_> = directories.iter().map(std::path::PathBuf::as_path).collect();
+        let unavailable_parent = temp.path().join("unavailable-parent");
+        for count in [0, 1, paths.len()] {
+            sync_native_session_evidence_directories(temp.path(), &paths[..count]).unwrap();
+            // Use a real filesystem open failure at the parent barrier. Every
+            // child can still be synchronized; accepting this result would
+            // allow admission without proving its parent namespace durable.
+            let error =
+                sync_native_session_evidence_directories(&unavailable_parent, &paths[..count])
+                    .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn publication_propagates_a_failed_parallel_child_barrier() {
+        let temp = tempfile::tempdir().unwrap();
+        let published = temp.path().join("published");
+        let unavailable = temp.path().join("unavailable");
+        std::fs::create_dir(&published).unwrap();
+        for directories in [
+            [published.as_path(), unavailable.as_path()],
+            [unavailable.as_path(), published.as_path()],
+        ] {
+            let error =
+                sync_native_session_evidence_directories(temp.path(), &directories).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
 }
 
 #[cfg(test)]
