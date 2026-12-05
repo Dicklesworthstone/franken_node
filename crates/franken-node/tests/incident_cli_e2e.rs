@@ -4820,3 +4820,253 @@ fn native_replay_capture_preserves_unsupported_failure_without_certifying_it() {
     );
     assert!(!workspace.path().join("forbidden.txt").exists());
 }
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
+#[test]
+fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let (workspace, run) = native_replay_workspace_with_arguments(
+        "const { writeFileSync } = require('fs');\n\
+         const n1 = Math.random();\n\
+         const n2 = Math.random();\n\
+         writeFileSync('tt-effect.txt', 'original-tt-effect');\n\
+         const state = { marker: 'CLI_TT_STATE_MARKER', sum: n1 + n2 };\n\
+         console.log('tt-cli:' + state.marker);\n\
+         state.marker;\n",
+        "legacy-risky",
+        true,
+        false,
+        &[],
+    );
+    let (bundle_name, _) = capture_native_run_bundle(
+        workspace.path(),
+        run["receipt"]["receipt_id"]
+            .as_str()
+            .expect("native receipt"),
+    );
+    let effect_path = workspace.path().join("tt-effect.txt");
+    assert_eq!(
+        fs::read_to_string(&effect_path).expect("original fs effect"),
+        "original-tt-effect"
+    );
+    fs::rename(
+        &effect_path,
+        workspace.path().join("preserved-tt-effect.txt"),
+    )
+    .expect("move original effect so any live write is immediately detectable");
+
+    // 1. Flag guards fail closed when `--execute` is omitted.
+    let robot_no_exec = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "replay",
+            "--bundle",
+            &bundle_name,
+            "--robot",
+            "--json",
+        ],
+    );
+    assert!(!robot_no_exec.status.success());
+    let robot_no_exec_json: serde_json::Value =
+        serde_json::from_slice(&robot_no_exec.stdout).expect("robot fail-closed JSON");
+    assert!(
+        robot_no_exec_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--robot requires --execute")
+    );
+
+    let tick_no_exec = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "replay",
+            "--bundle",
+            &bundle_name,
+            "--native-tick",
+            "0",
+            "--json",
+        ],
+    );
+    assert!(!tick_no_exec.status.success());
+    let tick_no_exec_json: serde_json::Value =
+        serde_json::from_slice(&tick_no_exec.stdout).expect("native-tick fail-closed JSON");
+    assert!(
+        tick_no_exec_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--native-tick requires --execute")
+    );
+
+    // 2. `--execute --inspect-steps --json` attaches verified native time-travel state & why chain.
+    let inspected = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "replay",
+            "--bundle",
+            &bundle_name,
+            "--execute",
+            "--inspect-steps",
+            "--trusted-public-key",
+            ".franken-node/keys/receipt-signing.pub",
+            "--json",
+        ],
+    );
+    assert!(
+        inspected.status.success(),
+        "inspect-steps failed: {}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let inspected_json: serde_json::Value =
+        serde_json::from_slice(&inspected.stdout).expect("inspect-steps JSON");
+    assert_eq!(inspected_json["replay_result"]["matched"], true);
+    assert_eq!(inspected_json["time_travel"]["schema_version"], "ttr-v1.1");
+    let native_tt = &inspected_json["native_time_travel"];
+    assert_eq!(
+        native_tt["schema_version"],
+        "franken-node/native-time-travel-report/v1"
+    );
+    assert_eq!(native_tt["state_snapshot_verified"], true);
+    let total_ticks = native_tt["total_ticks"].as_u64().expect("total_ticks");
+    assert!(total_ticks >= 2, "expected Math.random ticks: {native_tt}");
+    assert_eq!(native_tt["selected_tick"], total_ticks);
+    assert!(
+        serde_json::to_string(&native_tt["state_snapshot"])
+            .expect("serialize snapshot")
+            .contains("CLI_TT_STATE_MARKER"),
+        "expected captured guest marker in offline state snapshot: {native_tt}"
+    );
+    assert!(native_tt["why_report"]["verdict"].is_string());
+    assert!(
+        !effect_path.exists(),
+        "inspect-steps must not repeat live writes"
+    );
+
+    // 3. `--execute --native-tick 0 --json` seeks to tick 0; `--native-tick 999` fails closed.
+    let tick0 = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "replay",
+            "--bundle",
+            &bundle_name,
+            "--execute",
+            "--native-tick",
+            "0",
+            "--trusted-public-key",
+            ".franken-node/keys/receipt-signing.pub",
+            "--json",
+        ],
+    );
+    assert!(
+        tick0.status.success(),
+        "native-tick 0 failed: {}",
+        String::from_utf8_lossy(&tick0.stderr)
+    );
+    let tick0_json: serde_json::Value =
+        serde_json::from_slice(&tick0.stdout).expect("native-tick 0 JSON");
+    assert_eq!(tick0_json["native_time_travel"]["selected_tick"], 0);
+    assert_eq!(
+        tick0_json["native_time_travel"]["state_snapshot_verified"],
+        true
+    );
+
+    let tick_overflow = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "replay",
+            "--bundle",
+            &bundle_name,
+            "--execute",
+            "--native-tick",
+            "999",
+            "--trusted-public-key",
+            ".franken-node/keys/receipt-signing.pub",
+            "--json",
+        ],
+    );
+    assert!(!tick_overflow.status.success());
+    let overflow_json: serde_json::Value =
+        serde_json::from_slice(&tick_overflow.stdout).expect("overflow JSON");
+    assert!(
+        overflow_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("out of range")
+    );
+
+    // 4. `--execute --robot` runs deterministic JSONL protocol on stdin/stdout.
+    let robot_input = format!(
+        "{{\"cmd\":\"state\"}}\n\
+         {{\"cmd\":\"step\"}}\n\
+         {{\"cmd\":\"back\"}}\n\
+         {{\"cmd\":\"goto\",\"tick\":{total_ticks}}}\n\
+         {{\"cmd\":\"inspect\",\"tick\":{total_ticks}}}\n\
+         {{\"cmd\":\"why\",\"tick\":{total_ticks}}}\n\
+         not-json\n"
+    );
+    let run_robot = || -> String {
+        let mut child = Command::new(resolve_binary_path())
+            .current_dir(workspace.path())
+            .args([
+                "incident",
+                "replay",
+                "--bundle",
+                &bundle_name,
+                "--execute",
+                "--robot",
+                "--trusted-public-key",
+                ".franken-node/keys/receipt-signing.pub",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn incident replay --robot");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(robot_input.as_bytes())
+            .expect("write robot commands");
+        let output = child.wait_with_output().expect("wait for --robot");
+        assert!(
+            output.status.success(),
+            "--robot failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("UTF-8 robot stdout")
+    };
+    let first = run_robot();
+    let second = run_robot();
+    assert_eq!(first, second, "--robot stdout must be byte-identical");
+    let lines: Vec<&str> = first.lines().collect();
+    assert_eq!(lines.len(), 7, "one JSONL response per request: {first}");
+    let parsed: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("single-line JSON response"))
+        .collect();
+    assert_eq!(parsed[0]["ok"], true);
+    assert_eq!(parsed[0]["payload"]["kind"], "state");
+    assert_eq!(parsed[1]["payload"]["state"]["tick"], 1);
+    assert_eq!(parsed[2]["payload"]["state"]["tick"], 0);
+    assert_eq!(parsed[3]["payload"]["state"]["tick"], total_ticks);
+    assert_eq!(parsed[4]["ok"], true);
+    assert_eq!(parsed[4]["payload"]["kind"], "inspection");
+    assert!(lines[4].contains("CLI_TT_STATE_MARKER"), "{}", lines[4]);
+    assert_eq!(parsed[5]["ok"], true);
+    assert_eq!(parsed[5]["payload"]["kind"], "why");
+    assert_eq!(parsed[6]["ok"], false);
+    assert!(
+        parsed[6]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bad request")
+    );
+    assert!(!effect_path.exists(), "--robot must not repeat live writes");
+}

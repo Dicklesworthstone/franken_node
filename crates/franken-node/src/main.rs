@@ -30610,6 +30610,9 @@ struct IncidentReplayCliSummary {
     /// the reconstructed incident timeline alongside the replay result.
     timeline: Vec<tools::replay_bundle::TimelineEvent>,
     execution_result: Option<ops::native_replay::NativeReplayOutcome>,
+    /// Authenticated native replay capture extracted from the single immutable
+    /// bundle buffer when `--execute` is enabled. Never re-read from disk.
+    native_replay_capture: Option<ops::native_replay::NativeReplayCapture>,
     run_origin: Option<frankenengine_verifier_sdk::incident_bundle::VerifiedRunOrigin>,
     runtime_origin: Option<frankenengine_verifier_sdk::incident_bundle::VerifiedRuntimeOrigin>,
 }
@@ -30728,7 +30731,10 @@ fn incident_replay_cli_summary(
     let outcome = replay_bundle_with_trusted_keys(&bundle, trusted_key_ids).map_err(|err| {
         anyhow::anyhow!("failed replaying bundle {}: {err:#}", bundle_path.display())
     })?;
-    let execution_result: Option<ops::native_replay::NativeReplayOutcome> = if execute {
+    let (execution_result, native_replay_capture): (
+        Option<ops::native_replay::NativeReplayOutcome>,
+        Option<ops::native_replay::NativeReplayCapture>,
+    ) = if execute {
         if !outcome.matched {
             anyhow::bail!("recorded trace integrity failed before native re-execution");
         }
@@ -30753,17 +30759,16 @@ fn incident_replay_cli_summary(
             } else {
                 ops::native_replay::reexecute_supervised(&capture, timeout)
             };
-            Some(
-                execution
-                    .map_err(|error| anyhow::anyhow!("native re-execution failed: {error}"))?,
-            )
+            let execution = execution
+                .map_err(|error| anyhow::anyhow!("native re-execution failed: {error}"))?;
+            (Some(execution), Some(capture))
         }
         #[cfg(not(feature = "engine"))]
         {
             anyhow::bail!("incident replay --execute requires a build with the `engine` feature");
         }
     } else {
-        None
+        (None, None)
     };
     let matched = outcome.matched
         && execution_result
@@ -30788,6 +30793,7 @@ fn incident_replay_cli_summary(
         replayed_sequence_hash: outcome.replayed_sequence_hash,
         timeline: bundle.timeline,
         execution_result,
+        native_replay_capture,
         run_origin,
         runtime_origin,
     })
@@ -30926,7 +30932,58 @@ fn build_incident_time_travel_report(
     Ok(navigator.build_report(ttr_replay.verdict, inspect_steps))
 }
 
+fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
+    use std::io::BufRead as _;
+
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut lines = Vec::new();
+    let mut total_bytes = 0_usize;
+    loop {
+        let mut line = String::new();
+        let bytes = reader
+            .read_line(&mut line)
+            .context("failed reading native time-travel --robot command from stdin")?;
+        if bytes == 0 {
+            break;
+        }
+        if lines.len() >= ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES {
+            anyhow::bail!(
+                "native time-travel --robot input exceeds maximum of {} command lines",
+                ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES
+            );
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        total_bytes = total_bytes.saturating_add(trimmed.len());
+        if total_bytes > ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES {
+            anyhow::bail!(
+                "native time-travel --robot input exceeds maximum of {} bytes",
+                ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
+            );
+        }
+        lines.push(trimmed);
+    }
+    Ok(lines)
+}
+
 fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> {
+    if args.robot && !args.execute {
+        return incident_fail("incident.replay", args.json, "--robot requires --execute");
+    }
+    if args.native_tick.is_some() && !args.execute {
+        return incident_fail(
+            "incident.replay",
+            args.json,
+            "--native-tick requires --execute",
+        );
+    }
+    if args.robot && (args.inspect_steps || args.step.is_some() || args.native_tick.is_some()) {
+        return incident_fail(
+            "incident.replay",
+            args.json,
+            "--robot cannot be combined with --inspect-steps, --step, or --native-tick",
+        );
+    }
     if args.require_policy_equivalence
         && (!args.execute
             || args.trusted_run_public_key.is_none()
@@ -30952,7 +31009,7 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
             "`incident replay` requires --bundle",
         );
     }
-    if !args.json {
+    if !args.json && !args.robot {
         eprintln!(
             "franken-node incident replay: bundle={}",
             args.bundle.display()
@@ -30985,6 +31042,7 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
         Ok(key) => key,
         Err(err) => return incident_fail("incident.replay", args.json, err),
     };
+    let timeout = std::time::Duration::from_millis(args.timeout_ms);
     let summary = match incident_replay_cli_summary(
         &args.bundle,
         &trusted_key_ids,
@@ -30992,15 +31050,143 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
         args.require_policy_equivalence,
         trusted_run_key.as_ref(),
         trusted_runtime_key.as_ref(),
-        std::time::Duration::from_millis(args.timeout_ms),
+        timeout,
     ) {
         Ok(summary) => summary,
         Err(err) => return incident_fail("incident.replay", args.json, err),
     };
+    if args.robot {
+        if !summary.matched {
+            return incident_fail(
+                "incident.replay",
+                args.json,
+                format!(
+                    "replay mismatch for incident {} in bundle {}; refusing --robot session",
+                    summary.incident_id,
+                    args.bundle.display()
+                ),
+            );
+        }
+        let Some(capture) = summary.native_replay_capture.as_ref() else {
+            return incident_fail(
+                "incident.replay",
+                args.json,
+                "native time-travel --robot requires a verified native replay capture",
+            );
+        };
+        let lines = match read_bounded_native_robot_lines() {
+            Ok(lines) => lines,
+            Err(err) => return incident_fail("incident.replay", args.json, err),
+        };
+        let robot_request = ops::native_replay::NativeTimeTravelRobotRequest {
+            lines,
+            checkpoint_interval: None,
+            redact_secret_values: true,
+            require_policy_equivalence: args.require_policy_equivalence,
+        };
+        #[cfg(feature = "engine")]
+        {
+            let responses = match ops::native_replay::time_travel_robot_supervised(
+                capture,
+                &robot_request,
+                timeout,
+            ) {
+                Ok(responses) => responses,
+                Err(error) => {
+                    return incident_fail(
+                        "incident.replay",
+                        args.json,
+                        anyhow::anyhow!("native time-travel --robot session failed: {error}"),
+                    );
+                }
+            };
+            for line in responses {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            let _ = (capture, robot_request, timeout);
+            return incident_fail(
+                "incident.replay",
+                args.json,
+                "incident replay --robot requires a build with the `engine` feature",
+            );
+        }
+    }
     let time_travel_report = if args.inspect_steps || args.step.is_some() {
         match build_incident_time_travel_report(&summary, args.inspect_steps, args.step) {
             Ok(report) => Some(report),
             Err(err) => return incident_fail("incident.replay", args.json, err),
+        }
+    } else {
+        None
+    };
+    let native_time_travel: Option<serde_json::Value> = if args.execute
+        && (args.inspect_steps || args.native_tick.is_some())
+        && summary.matched
+    {
+        let capture = summary.native_replay_capture.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("authenticated native replay capture missing after --execute")
+        })?;
+        match capture.terminal_state() {
+            Ok(ops::native_replay::NativeReplayTerminalState::Completed) => {
+                let tt_request = ops::native_replay::NativeTimeTravelRequest {
+                    tick: args.native_tick,
+                    why_tick: None,
+                    checkpoint_interval: None,
+                    include_events: args.inspect_steps,
+                    capture_state_snapshot: true,
+                    redact_secret_values: true,
+                    breakpoints: Vec::new(),
+                    require_policy_equivalence: args.require_policy_equivalence,
+                };
+                #[cfg(feature = "engine")]
+                {
+                    match ops::native_replay::time_travel_inspect_supervised(
+                        capture,
+                        &tt_request,
+                        timeout,
+                    ) {
+                        Ok(report) => Some(serde_json::to_value(report)?),
+                        Err(error) => {
+                            return incident_fail(
+                                "incident.replay",
+                                args.json,
+                                anyhow::anyhow!("native time-travel inspection failed: {error}"),
+                            );
+                        }
+                    }
+                }
+                #[cfg(not(feature = "engine"))]
+                {
+                    let _ = (tt_request, timeout);
+                    return incident_fail(
+                        "incident.replay",
+                        args.json,
+                        "native time-travel inspection requires a build with the `engine` feature",
+                    );
+                }
+            }
+            Ok(_) if args.native_tick.is_some() => {
+                return incident_fail(
+                    "incident.replay",
+                    args.json,
+                    "--native-tick requires a completed native capture",
+                );
+            }
+            Ok(_) => Some(serde_json::json!({
+                "available": false,
+                "reason": "native time-travel cursor requires a completed native capture (failure-prefix captures carry no finalized nondeterminism cursor)",
+            })),
+            Err(error) => {
+                return incident_fail(
+                    "incident.replay",
+                    args.json,
+                    anyhow::anyhow!("native replay capture terminal state invalid: {error}"),
+                );
+            }
         }
     } else {
         None
@@ -31122,6 +31308,9 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
         if let Some(report) = &time_travel_report {
             payload["time_travel"] = serde_json::to_value(report)?;
         }
+        if let Some(native_tt) = &native_time_travel {
+            payload["native_time_travel"] = native_tt.clone();
+        }
         println!("{}", serde_json::to_string_pretty(&payload)?);
         if !summary.matched {
             // The machine-parseable `incident replay result:` line is already
@@ -31146,6 +31335,23 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
                 report.selected_step.prefix_digest,
                 report.replay_verdict
             );
+        }
+        if let Some(native_tt) = &native_time_travel {
+            if let (Some(tick), Some(total), Some(verified)) = (
+                native_tt["selected_tick"].as_u64(),
+                native_tt["total_ticks"].as_u64(),
+                native_tt["state_snapshot_verified"].as_bool(),
+            ) {
+                println!(
+                    "native time-travel: tick={tick}/{total} state_snapshot_verified={verified} policy_equivalence_certified={} secret_values_redacted={}",
+                    native_tt["policy_equivalence_certified"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    native_tt["secret_values_redacted"].as_u64().unwrap_or(0)
+                );
+            } else if let Some(reason) = native_tt["reason"].as_str() {
+                println!("native time-travel: unavailable ({reason})");
+            }
         }
         if let Some(execution) = &summary.execution_result {
             println!(

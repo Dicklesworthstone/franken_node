@@ -4536,12 +4536,24 @@ pub struct IncidentReplayArgs {
     pub trace_id: String,
 
     /// Build a CAS-backed time-travel workflow trace and inspect step views + prefix digests.
+    /// When combined with `--execute` on a completed native capture, also attaches engine
+    /// stepwise time-travel cursor, causal `why` report, and redacted offline VM state snapshot.
     #[arg(long)]
     pub inspect_steps: bool,
 
     /// Seek the time-travel step navigator to 0-based step `<SEQ>` (fails closed on overflow).
     #[arg(long, value_name = "SEQ")]
     pub step: Option<u64>,
+
+    /// Seek the native engine time-travel cursor to nondeterminism tick `<TICK>` and capture
+    /// a redacted offline interpreter state snapshot (requires `--execute`; fails closed on overflow).
+    #[arg(long, value_name = "TICK")]
+    pub native_tick: Option<u64>,
+
+    /// Run the deterministic native time-travel debugger `--robot` JSON-line protocol over
+    /// stdin/stdout (requires `--execute`; one JSON response line per input command line).
+    #[arg(long)]
+    pub robot: bool,
 }
 
 #[derive(Debug, Parser)]
