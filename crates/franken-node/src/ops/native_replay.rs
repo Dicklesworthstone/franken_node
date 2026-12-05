@@ -9438,16 +9438,15 @@ mod engine {
                     for byte_stop in [false, true] {
                         let root = tempfile::tempdir().unwrap();
                         let source = "const rows = []; for (let i = 0; i < 100; i++) rows.push({ id: i }); console.log('unreachable');";
-                        let path = root.path().join("app.mjs");
+                        let path = root.path().join("app.cjs");
                         std::fs::write(&path, source).unwrap();
-                        let graph = capture(root.path(), "app.mjs", GraphOptions::default())
+                        let graph = capture(root.path(), "app.cjs", GraphOptions::default())
                             .expect("capture frozen memory-admission source");
                         let sources = CapturedModuleSources::capture(&graph).unwrap();
                         let graph_hash = graph.report().input_hash.clone();
                         let config = OrchestratorConfig {
                             force_lane: Some(lane),
-                            commonjs_entry: false,
-                            parse_goal: ParseGoal::Module,
+                            commonjs_entry: true,
                             ..OrchestratorConfig::default()
                         };
                         let resolver = Arc::new(
