@@ -6921,6 +6921,16 @@ mod engine {
                 }
                 self.filesystem.perform(request, granted)
             }
+
+            fn perform_controlled(
+                &self,
+                request: &HostIoRequest,
+                granted: &[HostIoCapability],
+                control: Arc<dyn HostIoControl>,
+            ) -> HostIoOutcome {
+                control.checkpoint()?;
+                self.perform(request, granted)
+            }
         }
 
         #[cfg(unix)]
@@ -7525,7 +7535,7 @@ mod engine {
                         .as_millis(),
                 )
                 .unwrap()
-                .saturating_add(60_000);
+                .saturating_add(600_000);
                 orchestrator.set_process_spawn(
                     provider.clone(),
                     Arc::new(InMemoryHostEffectJournal::recording()),
@@ -8289,6 +8299,16 @@ mod engine {
                     assert!(granted.contains(&HostIoCapability::NetworkSend));
                     self.calls.fetch_add(1, Ordering::Relaxed);
                     engine_network_refusal()
+                }
+
+                fn perform_controlled(
+                    &self,
+                    request: &HostIoRequest,
+                    granted: &[HostIoCapability],
+                    control: Arc<dyn HostIoControl>,
+                ) -> HostIoOutcome {
+                    control.checkpoint()?;
+                    self.perform(request, granted)
                 }
             }
 
@@ -9418,16 +9438,40 @@ mod engine {
                     for byte_stop in [false, true] {
                         let root = tempfile::tempdir().unwrap();
                         let source = "const rows = []; for (let i = 0; i < 100; i++) rows.push({ id: i }); console.log('unreachable');";
-                        let path = root.path().join("app.js");
+                        let path = root.path().join("app.mjs");
                         std::fs::write(&path, source).unwrap();
-                        let graph = capture(root.path(), "app.js", GraphOptions::default())
+                        let graph = capture(root.path(), "app.mjs", GraphOptions::default())
                             .expect("capture frozen memory-admission source");
                         let sources = CapturedModuleSources::capture(&graph).unwrap();
+                        let graph_hash = graph.report().input_hash.clone();
                         let config = OrchestratorConfig {
                             force_lane: Some(lane),
                             commonjs_entry: false,
+                            parse_goal: ParseGoal::Module,
                             ..OrchestratorConfig::default()
                         };
+                        let resolver = Arc::new(
+                            CapturedEngineResolver::new_with_parser_options(
+                                graph,
+                                &graph_hash,
+                                config.parser_options.clone(),
+                            )
+                            .expect("admit frozen memory-admission graph"),
+                        );
+                        let policy = Arc::new(CapabilityPolicyHook::new(
+                            [RuntimeCapability::ModuleLoad].into_iter().collect(),
+                        ));
+                        let context = ResolutionContext::new(
+                            "native-memory-admission",
+                            "native-memory-admission",
+                            &config.policy_id,
+                        );
+                        let entry = resolver
+                            .resolve(&resolver.entry_request(), &context, policy.as_ref())
+                            .expect("admit frozen memory-admission entry");
+                        let lowering_only = resolver
+                            .authorize_closed_world_lowering_only_entry(&context, policy.as_ref())
+                            .expect("admit lowering-only memory-admission entry");
                         let mut runtime = RuntimeConfig::default();
                         if byte_stop {
                             runtime.execution.max_total_memory_bytes = Some(1);
@@ -9436,7 +9480,7 @@ mod engine {
                         }
                         let package = ExtensionPackage {
                             extension_id: "native-memory-admission-replay".into(),
-                            source: source.into(),
+                            source: entry.module.record.source.clone(),
                             source_file: Some(path.display().to_string()),
                             module_root: Some(root.path().display().to_string()),
                             capabilities: vec!["module_load".into(), "builtin".into()],
@@ -9458,7 +9502,20 @@ mod engine {
                                 authority,
                             )
                             .unwrap();
-                        let error = orchestrator.execute(&package).unwrap_err();
+                        let error = execute_counterfactual_entry(
+                            &mut orchestrator,
+                            &package,
+                            &entry,
+                            resolver
+                                .execution_replayable_resolver(
+                                    root.path(),
+                                    policy.as_ref().clone(),
+                                    None,
+                                )
+                                .unwrap(),
+                            lowering_only,
+                        )
+                        .unwrap_err();
                         assert!(
                             matches!(
                                 error.primary_error(),
@@ -10393,7 +10450,7 @@ mod engine {
                 .as_millis();
             let expires_at = u64::try_from(expires_at)
                 .expect("test time fits")
-                .saturating_add(60_000);
+                .saturating_add(600_000);
             orchestrator.set_process_spawn(
                 provider.clone(),
                 Arc::new(InMemoryHostEffectJournal::recording()),
@@ -10449,7 +10506,29 @@ mod engine {
                     "const cp = require('child_process'); cp.execFileSync('mark', [{admitted_json}]); try {{ cp.execFileSync('mark', [{denied_json}]); console.log('quota-bypassed'); }} catch (error) {{ console.log('quota-enforced'); }}",
                 );
                 let ceiling = scoped_process_ceiling(1);
-                let capture = record_process_under_ceiling(root.path(), &source, Some(&ceiling));
+                let capture = record_frozen_attempt_with_process(
+                    root.path(),
+                    &source,
+                    [
+                        "module_load",
+                        "process_spawn",
+                        "builtin",
+                        "fs_read",
+                        "fs_write",
+                        "timer",
+                    ]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                    Arc::new(
+                        SandboxedHostIo::with_root(root.path()).expect("live bounded host I/O"),
+                    ),
+                    NativeReplayTerminalState::Completed,
+                    RuntimeConfig::default(),
+                    Some(process_provider(root.path(), Some(&ceiling))),
+                )
+                .with_capability_ceiling(&ceiling)
+                .expect("bind the exact enforced publisher process ceiling");
                 assert!(
                     admitted.is_file(),
                     "an admitted child performs its real effect"
@@ -10467,8 +10546,8 @@ mod engine {
                 )));
                 std::fs::rename(&admitted, root.path().join("saved-admitted-marker")).unwrap();
                 std::fs::rename(
-                    root.path().join("process.cjs"),
-                    root.path().join("saved-process.cjs"),
+                    root.path().join("app.cjs"),
+                    root.path().join("saved-app.cjs"),
                 )
                 .unwrap();
                 for _ in 0..2 {
@@ -10937,10 +11016,18 @@ mod engine {
                         )
                         .expect("native orchestrator");
                     let journal = Arc::new(InMemoryHostEffectJournal::recording());
+                    let expires_at = u64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .expect("test clock")
+                            .as_millis(),
+                    )
+                    .expect("test time fits")
+                    .saturating_add(600_000);
                     orchestrator.set_process_spawn(
                         unknown_provider.clone(),
                         journal,
-                        ProcessSpawnAttemptAuthority::expiring_at_unix_ms(u64::MAX),
+                        ProcessSpawnAttemptAuthority::expiring_at_unix_ms(expires_at),
                     );
                     let err = if throws {
                         let exec_err = orchestrator
