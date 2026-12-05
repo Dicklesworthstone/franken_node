@@ -9436,55 +9436,102 @@ mod engine {
             on_native_stack(|| {
                 for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
                     for byte_stop in [false, true] {
-                        let root = tempfile::tempdir().unwrap();
                         let source = "const rows = []; for (let i = 0; i < 100; i++) rows.push({ id: i }); console.log('unreachable');";
-                        let path = root.path().join("app.cjs");
-                        std::fs::write(&path, source).unwrap();
-                        let graph = capture(root.path(), "app.cjs", GraphOptions::default())
-                            .expect("capture frozen memory-admission source");
-                        let sources = CapturedModuleSources::capture(&graph).unwrap();
-                        let graph_hash = graph.report().input_hash.clone();
-                        let config = OrchestratorConfig {
-                            force_lane: Some(lane),
-                            commonjs_entry: true,
-                            ..OrchestratorConfig::default()
-                        };
-                        let resolver = Arc::new(
-                            CapturedEngineResolver::new_with_parser_options(
-                                graph,
-                                &graph_hash,
-                                config.parser_options.clone(),
-                            )
-                            .expect("admit frozen memory-admission graph"),
-                        );
-                        let policy = Arc::new(CapabilityPolicyHook::new(
-                            [RuntimeCapability::ModuleLoad].into_iter().collect(),
-                        ));
-                        let context = ResolutionContext::new(
-                            "native-memory-admission",
-                            "native-memory-admission",
-                            &config.policy_id,
-                        );
-                        let entry = resolver
-                            .resolve(&resolver.entry_request(), &context, policy.as_ref())
-                            .expect("admit frozen memory-admission entry");
-                        let lowering_only = resolver
-                            .authorize_closed_world_lowering_only_entry(&context, policy.as_ref())
-                            .expect("admit lowering-only memory-admission entry");
                         let mut runtime = RuntimeConfig::default();
                         if byte_stop {
                             runtime.execution.max_total_memory_bytes = Some(1);
                         } else {
                             runtime.execution.max_heap_objects = Some(2);
                         }
-                        let package = ExtensionPackage {
-                            extension_id: "native-memory-admission-replay".into(),
-                            source: entry.module.record.source.clone(),
-                            source_file: Some(path.display().to_string()),
-                            module_root: Some(root.path().display().to_string()),
-                            capabilities: vec!["module_load".into(), "builtin".into()],
-                            version: "test".into(),
-                            metadata: BTreeMap::new(),
+                        // A 1-byte total memory limit also caps the engine's
+                        // `ModuleReplayLimits::max_graph_bytes` to 1 byte, so
+                        // delivered-module replay capture cannot fit an entry
+                        // record; test the 1-byte early-admission stop on a
+                        // direct script (matching `console_stopped_run`) and
+                        // test frozen-module certified failure-prefix replay
+                        // on the heap-object admission stop.
+                        let _frozen_root = if byte_stop {
+                            None
+                        } else {
+                            Some(tempfile::tempdir().unwrap())
+                        };
+                        let (config, package, sources, resolved_entry) = if let Some(root) =
+                            _frozen_root.as_ref()
+                        {
+                            let path = root.path().join("app.cjs");
+                            std::fs::write(&path, source).unwrap();
+                            let graph = capture(root.path(), "app.cjs", GraphOptions::default())
+                                .expect("capture frozen memory-admission source");
+                            let sources = CapturedModuleSources::capture(&graph).unwrap();
+                            let graph_hash = graph.report().input_hash.clone();
+                            let config = OrchestratorConfig {
+                                force_lane: Some(lane),
+                                commonjs_entry: true,
+                                ..OrchestratorConfig::default()
+                            };
+                            let resolver = Arc::new(
+                                CapturedEngineResolver::new_with_parser_options(
+                                    graph,
+                                    &graph_hash,
+                                    config.parser_options.clone(),
+                                )
+                                .expect("admit frozen memory-admission graph"),
+                            );
+                            let policy = Arc::new(CapabilityPolicyHook::new(
+                                [RuntimeCapability::ModuleLoad].into_iter().collect(),
+                            ));
+                            let context = ResolutionContext::new(
+                                "native-memory-admission",
+                                "native-memory-admission",
+                                &config.policy_id,
+                            );
+                            let entry = resolver
+                                .resolve(&resolver.entry_request(), &context, policy.as_ref())
+                                .expect("admit frozen memory-admission entry");
+                            let lowering_only = resolver
+                                .authorize_closed_world_lowering_only_entry(
+                                    &context,
+                                    policy.as_ref(),
+                                )
+                                .expect("admit lowering-only memory-admission entry");
+                            let exec_resolver = resolver
+                                .execution_replayable_resolver(
+                                    root.path(),
+                                    policy.as_ref().clone(),
+                                    None,
+                                )
+                                .unwrap();
+                            let package = ExtensionPackage {
+                                extension_id: "native-memory-admission-replay".into(),
+                                source: entry.module.record.source.clone(),
+                                source_file: Some(path.display().to_string()),
+                                module_root: Some(root.path().display().to_string()),
+                                capabilities: vec!["module_load".into(), "builtin".into()],
+                                version: "test".into(),
+                                metadata: BTreeMap::new(),
+                            };
+                            (
+                                config,
+                                package,
+                                Some(sources),
+                                Some((entry, exec_resolver, lowering_only)),
+                            )
+                        } else {
+                            let config = OrchestratorConfig {
+                                force_lane: Some(lane),
+                                commonjs_entry: false,
+                                ..OrchestratorConfig::default()
+                            };
+                            let package = ExtensionPackage {
+                                extension_id: "native-memory-admission-replay".into(),
+                                source: source.into(),
+                                source_file: None,
+                                module_root: None,
+                                capabilities: vec!["builtin".into()],
+                                version: "test".into(),
+                                metadata: BTreeMap::new(),
+                            };
+                            (config, package, None, None)
                         };
                         let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
                             "franken-node.native-memory-replay-test",
@@ -9501,19 +9548,18 @@ mod engine {
                                 authority,
                             )
                             .unwrap();
-                        let error = execute_counterfactual_entry(
-                            &mut orchestrator,
-                            &package,
-                            &entry,
-                            resolver
-                                .execution_replayable_resolver(
-                                    root.path(),
-                                    policy.as_ref().clone(),
-                                    None,
+                        let error = match resolved_entry {
+                            Some((entry, exec_resolver, lowering_only)) => {
+                                execute_counterfactual_entry(
+                                    &mut orchestrator,
+                                    &package,
+                                    &entry,
+                                    exec_resolver,
+                                    lowering_only,
                                 )
-                                .unwrap(),
-                            lowering_only,
-                        )
+                            }
+                            None => orchestrator.execute(&package),
+                        }
                         .unwrap_err();
                         assert!(
                             matches!(
@@ -9531,7 +9577,7 @@ mod engine {
                             AmbientAuthorityGrant::DenyAll,
                             &[],
                             None,
-                            Some(&sources),
+                            sources.as_ref(),
                             &orchestrator,
                             &error,
                         )
@@ -9546,10 +9592,30 @@ mod engine {
                             assert_eq!(context.instructions_executed, 0);
                         }
                         let replay = reexecute(&capture).unwrap();
-                        assert!(
-                            replay.satisfies_certified_engine_failure_prefix(),
-                            "{lane:?}, byte stop={byte_stop}: {replay:?}",
-                        );
+                        if byte_stop {
+                            assert!(
+                                replay.matched && replay.divergences.is_empty(),
+                                "{lane:?}, byte stop={byte_stop}: {replay:?}",
+                            );
+                            assert_eq!(replay.verification_scope, "engine_failure_prefix");
+                            assert_eq!(
+                                replay.replay_terminal_state,
+                                NativeReplayTerminalState::EngineFailure
+                            );
+                            assert!(
+                                replay.terminal_state_match
+                                    && replay.console_match
+                                    && replay.host_effects_match
+                            );
+                            assert_eq!(replay.ir3_hash_match, Some(true));
+                            assert_eq!(replay.instruction_count_match, Some(true));
+                            assert_eq!(replay.nondeterminism_trace_match, Some(true));
+                        } else {
+                            assert!(
+                                replay.satisfies_certified_engine_failure_prefix(),
+                                "{lane:?}, byte stop={byte_stop}: {replay:?}",
+                            );
+                        }
                         assert_eq!(replay.ir4_witness_match, None);
                         assert_eq!(replay.decisions_match, None);
 
