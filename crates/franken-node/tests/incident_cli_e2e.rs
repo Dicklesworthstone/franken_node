@@ -4829,11 +4829,11 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
 
     let (workspace, run) = native_replay_workspace_with_arguments(
         "const { writeFileSync } = require('fs');\n\
-         const n1 = Math.random();\n\
-         const n2 = Math.random();\n\
+         const t1 = performance.now();\n\
          writeFileSync('tt-effect.txt', 'original-tt-effect');\n\
-         const state = { marker: 'CLI_TT_STATE_MARKER', sum: n1 + n2 };\n\
-         console.log('tt-cli:' + state.marker);\n\
+         const state = { marker: 'CLI_TT_STATE_MARKER', t1 };\n\
+         const t2 = performance.now();\n\
+         console.log('tt-cli:' + state.marker + ':' + (t2 >= t1));\n\
          state.marker;\n",
         "legacy-risky",
         true,
@@ -4911,6 +4911,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
             &bundle_name,
             "--execute",
             "--inspect-steps",
+            "--timeout-ms",
+            "120000",
             "--trusted-public-key",
             ".franken-node/keys/receipt-signing.pub",
             "--json",
@@ -4918,7 +4920,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
     );
     assert!(
         inspected.status.success(),
-        "inspect-steps failed: {}",
+        "inspect-steps failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inspected.stdout),
         String::from_utf8_lossy(&inspected.stderr)
     );
     let inspected_json: serde_json::Value =
@@ -4932,7 +4935,10 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
     );
     assert_eq!(native_tt["state_snapshot_verified"], true);
     let total_ticks = native_tt["total_ticks"].as_u64().expect("total_ticks");
-    assert!(total_ticks >= 2, "expected Math.random ticks: {native_tt}");
+    assert!(
+        total_ticks >= 2,
+        "expected performance.now() ticks: {native_tt}"
+    );
     assert_eq!(native_tt["selected_tick"], total_ticks);
     assert!(
         serde_json::to_string(&native_tt["state_snapshot"])
@@ -4946,7 +4952,7 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
         "inspect-steps must not repeat live writes"
     );
 
-    // 3. `--execute --native-tick 0 --json` seeks to tick 0; `--native-tick 999` fails closed.
+    // 3. `--execute --native-tick 0 --json` seeks to tick 0 (before marker allocation); `--native-tick 999` fails closed.
     let tick0 = run_cli_in_workspace(
         workspace.path(),
         &[
@@ -4957,6 +4963,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
             "--execute",
             "--native-tick",
             "0",
+            "--timeout-ms",
+            "120000",
             "--trusted-public-key",
             ".franken-node/keys/receipt-signing.pub",
             "--json",
@@ -4964,7 +4972,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
     );
     assert!(
         tick0.status.success(),
-        "native-tick 0 failed: {}",
+        "native-tick 0 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&tick0.stdout),
         String::from_utf8_lossy(&tick0.stderr)
     );
     let tick0_json: serde_json::Value =
@@ -4973,6 +4982,12 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
     assert_eq!(
         tick0_json["native_time_travel"]["state_snapshot_verified"],
         true
+    );
+    assert!(
+        !serde_json::to_string(&tick0_json["native_time_travel"]["state_snapshot"])
+            .expect("serialize tick 0 snapshot")
+            .contains("CLI_TT_STATE_MARKER"),
+        "tick 0 pre-execution snapshot must not contain post-execution marker"
     );
 
     let tick_overflow = run_cli_in_workspace(
@@ -4985,6 +5000,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
             "--execute",
             "--native-tick",
             "999",
+            "--timeout-ms",
+            "120000",
             "--trusted-public-key",
             ".franken-node/keys/receipt-signing.pub",
             "--json",
@@ -4997,7 +5014,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
         overflow_json["error"]
             .as_str()
             .unwrap_or("")
-            .contains("out of range")
+            .contains("out of range"),
+        "expected out-of-range error: {overflow_json}"
     );
 
     // 4. `--execute --robot` runs deterministic JSONL protocol on stdin/stdout.
@@ -5007,6 +5025,9 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
          {{\"cmd\":\"back\"}}\n\
          {{\"cmd\":\"goto\",\"tick\":{total_ticks}}}\n\
          {{\"cmd\":\"inspect\",\"tick\":{total_ticks}}}\n\
+         {{\"cmd\":\"add_breakpoint\",\"breakpoint\":{{\"type\":\"kind_is\",\"kind\":\"PosteriorObserved\"}}}}\n\
+         {{\"cmd\":\"goto\",\"tick\":0}}\n\
+         {{\"cmd\":\"run_until_break\"}}\n\
          {{\"cmd\":\"why\",\"tick\":{total_ticks}}}\n\
          not-json\n"
     );
@@ -5020,6 +5041,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
                 &bundle_name,
                 "--execute",
                 "--robot",
+                "--timeout-ms",
+                "120000",
                 "--trusted-public-key",
                 ".franken-node/keys/receipt-signing.pub",
             ])
@@ -5037,7 +5060,8 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
         let output = child.wait_with_output().expect("wait for --robot");
         assert!(
             output.status.success(),
-            "--robot failed: {}",
+            "--robot failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).expect("UTF-8 robot stdout")
@@ -5046,7 +5070,7 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
     let second = run_robot();
     assert_eq!(first, second, "--robot stdout must be byte-identical");
     let lines: Vec<&str> = first.lines().collect();
-    assert_eq!(lines.len(), 7, "one JSONL response per request: {first}");
+    assert_eq!(lines.len(), 10, "one JSONL response per request: {first}");
     let parsed: Vec<serde_json::Value> = lines
         .iter()
         .map(|line| serde_json::from_str(line).expect("single-line JSON response"))
@@ -5060,10 +5084,15 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
     assert_eq!(parsed[4]["payload"]["kind"], "inspection");
     assert!(lines[4].contains("CLI_TT_STATE_MARKER"), "{}", lines[4]);
     assert_eq!(parsed[5]["ok"], true);
-    assert_eq!(parsed[5]["payload"]["kind"], "why");
-    assert_eq!(parsed[6]["ok"], false);
+    assert_eq!(parsed[5]["payload"]["kind"], "breakpoint_added");
+    assert_eq!(parsed[6]["payload"]["state"]["tick"], 0);
+    assert_eq!(parsed[7]["ok"], true);
+    assert_eq!(parsed[7]["payload"]["kind"], "break_hit");
+    assert_eq!(parsed[8]["ok"], true);
+    assert_eq!(parsed[8]["payload"]["kind"], "why");
+    assert_eq!(parsed[9]["ok"], false);
     assert!(
-        parsed[6]["error"]
+        parsed[9]["error"]
             .as_str()
             .unwrap_or("")
             .contains("bad request")

@@ -30933,12 +30933,17 @@ fn build_incident_time_travel_report(
 }
 
 fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
-    use std::io::BufRead as _;
+    use std::io::{BufRead as _, Read as _};
 
+    // Bound raw stdin consumption at the reader layer so an adversarial single
+    // line without newlines cannot allocate unbounded memory before checks run.
+    let max_raw_bytes = ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
+        .saturating_add(ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES.saturating_mul(2));
     let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
+    let mut reader = std::io::BufReader::new(stdin.lock().take(max_raw_bytes as u64 + 1));
     let mut lines = Vec::new();
     let mut total_bytes = 0_usize;
+    let mut raw_bytes = 0_usize;
     loop {
         let mut line = String::new();
         let bytes = reader
@@ -30946,6 +30951,13 @@ fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
             .context("failed reading native time-travel --robot command from stdin")?;
         if bytes == 0 {
             break;
+        }
+        raw_bytes = raw_bytes.saturating_add(bytes);
+        if raw_bytes > max_raw_bytes {
+            anyhow::bail!(
+                "native time-travel --robot input exceeds maximum of {} bytes",
+                ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
+            );
         }
         if lines.len() >= ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES {
             anyhow::bail!(

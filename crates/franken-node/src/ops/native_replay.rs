@@ -1775,8 +1775,19 @@ mod supervised {
         + 2 * super::MAX_NATIVE_COUNTERFACTUAL_DENIALS * 4096
         + super::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
         + 4096;
+    // Time-travel responses can include one or more full VM heap snapshots.
+    const TIME_TRAVEL_RESPONSE_BODY_LIMIT: usize = 32 * 1024 * 1024;
     const DIAGNOSTIC_LIMIT: usize = 64 * 1024;
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+    const fn response_body_limit(operation: &Operation) -> usize {
+        match operation {
+            Operation::Replay | Operation::Counterfactual(_) => BODY_LIMIT,
+            Operation::TimeTravelInspect(_) | Operation::TimeTravelRobot(_) => {
+                TIME_TRAVEL_RESPONSE_BODY_LIMIT
+            }
+        }
+    }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(
@@ -1826,11 +1837,12 @@ mod supervised {
 
     struct FrameWriter {
         bytes: Vec<u8>,
+        body_limit: usize,
     }
 
     impl Write for FrameWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > (BODY_LIMIT + HEADER_BYTES).saturating_sub(self.bytes.len()) {
+            if bytes.len() > (self.body_limit + HEADER_BYTES).saturating_sub(self.bytes.len()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "native replay protocol frame exceeds its byte limit",
@@ -1846,8 +1858,16 @@ mod supervised {
     }
 
     fn encode_frame(value: &impl Serialize) -> Result<Vec<u8>, String> {
+        encode_frame_with_limit(value, BODY_LIMIT)
+    }
+
+    fn encode_frame_with_limit(
+        value: &impl Serialize,
+        body_limit: usize,
+    ) -> Result<Vec<u8>, String> {
         let mut writer = FrameWriter {
             bytes: vec![0; HEADER_BYTES],
+            body_limit,
         };
         serde_json::to_writer(&mut writer, value)
             .map_err(|error| format!("encode native replay protocol frame: {error}"))?;
@@ -1859,7 +1879,7 @@ mod supervised {
         Ok(writer.bytes)
     }
 
-    fn body_length(header: &[u8]) -> Result<usize, String> {
+    fn body_length_with_limit(header: &[u8], body_limit: usize) -> Result<usize, String> {
         if header.len() < HEADER_BYTES || &header[..8] != FRAME_MAGIC {
             return Err(
                 "native replay protocol frame has an invalid version or header".to_string(),
@@ -1872,14 +1892,17 @@ mod supervised {
         );
         let length = usize::try_from(length)
             .map_err(|_| "native replay protocol length is not representable".to_string())?;
-        if length == 0 || length > BODY_LIMIT {
+        if length == 0 || length > body_limit {
             return Err("native replay protocol frame exceeds its byte limit".to_string());
         }
         Ok(length)
     }
 
-    fn decode_frame<T: DeserializeOwned>(frame: &[u8]) -> Result<T, String> {
-        let length = body_length(frame)?;
+    fn decode_frame_with_limit<T: DeserializeOwned>(
+        frame: &[u8],
+        body_limit: usize,
+    ) -> Result<T, String> {
+        let length = body_length_with_limit(frame, body_limit)?;
         if frame.len() != HEADER_BYTES + length {
             return Err(
                 "native replay protocol frame is truncated or has trailing bytes".to_string(),
@@ -1893,12 +1916,16 @@ mod supervised {
             .map_err(|error| format!("invalid native replay protocol JSON: {error}"))
     }
 
+    fn decode_frame<T: DeserializeOwned>(frame: &[u8]) -> Result<T, String> {
+        decode_frame_with_limit(frame, BODY_LIMIT)
+    }
+
     fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>, String> {
         let mut header = [0_u8; HEADER_BYTES];
         reader
             .read_exact(&mut header)
             .map_err(|error| format!("read native replay protocol header: {error}"))?;
-        let length = body_length(&header)?;
+        let length = body_length_with_limit(&header, BODY_LIMIT)?;
         let mut frame = vec![0_u8; HEADER_BYTES + length];
         frame[..HEADER_BYTES].copy_from_slice(&header);
         reader
@@ -2098,6 +2125,7 @@ mod supervised {
                 "native counterfactual request has no authenticated module projection".into(),
             );
         }
+        let response_limit = response_body_limit(operation);
         let mut stdout = Vec::new();
         let mut diagnostics = 0_usize;
         let completion = supervise_with_redirected_input(
@@ -2108,7 +2136,7 @@ mod supervised {
             |_| Ok(()),
             |stream, bytes| match stream {
                 Stream::Stdout => {
-                    if bytes.len() > (BODY_LIMIT + HEADER_BYTES).saturating_sub(stdout.len()) {
+                    if bytes.len() > (response_limit + HEADER_BYTES).saturating_sub(stdout.len()) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "native replay worker stdout exceeds the protocol frame limit",
@@ -2150,7 +2178,7 @@ mod supervised {
         }
         // The shared supervisor has proved exit, drained both pipes, and
         // completed cleanup. Never accept a prefix emitted by a live child.
-        let response: Response = decode_frame(&stdout)?;
+        let response: Response = decode_frame_with_limit(&stdout, response_limit)?;
         if response.schema_version != RESPONSE_SCHEMA
             || response.request_id != request_id
             || response.request_sha256 != request_sha256
@@ -2246,6 +2274,7 @@ mod supervised {
             return Err("native replay worker request does not match its launch".to_string());
         }
         request.capture.validate()?;
+        let response_limit = response_body_limit(&request.operation);
         let outcome = match request.operation {
             Operation::Replay => super::reexecute(&request.capture)
                 .map(|outcome| WorkerOutcome::Replay(Box::new(outcome))),
@@ -2274,7 +2303,7 @@ mod supervised {
             // both executions are covered by the parent's single deadline.
             outcome,
         };
-        let response = encode_frame(&response)?;
+        let response = encode_frame_with_limit(&response, response_limit)?;
         let stdout = io::stdout();
         let mut output = stdout.lock();
         output
@@ -7110,13 +7139,39 @@ mod engine {
                     && let Some(inner) = map
                         .get_mut("element")
                         .and_then(serde_json::Value::as_object_mut)
-                    && inner.get("label").is_some_and(json_label_is_secret)
-                    && let Some(value) = inner.get_mut("value")
+                    && let Some(field) = inner
+                        .get_mut("Field")
+                        .and_then(serde_json::Value::as_object_mut)
+                    && field.get("label").is_some_and(json_label_is_secret)
+                    && let Some(value) = field.get_mut("value")
                 {
                     *value = serde_json::Value::String("[redacted:secret]".to_string());
                     redacted = redacted.saturating_add(1);
                 }
             }
+        }
+
+        if let Some(weak_ref) = object
+            .get_mut("weak_ref_target")
+            .and_then(serde_json::Value::as_object_mut)
+            && weak_ref.get("label").is_some_and(json_label_is_secret)
+            && let Some(value) = weak_ref.get_mut("value")
+        {
+            *value = serde_json::Value::String("[redacted:secret]".to_string());
+            redacted = redacted.saturating_add(1);
+        }
+
+        if let Some(host_slots) = object
+            .get_mut("host_slots")
+            .and_then(serde_json::Value::as_object_mut)
+            && let Some(iter) = host_slots
+                .get_mut("RegExpStringIterator")
+                .and_then(serde_json::Value::as_object_mut)
+            && iter.get("subject_label").is_some_and(json_label_is_secret)
+            && let Some(subject) = iter.get_mut("subject")
+        {
+            *subject = serde_json::Value::String("[redacted:secret]".to_string());
+            redacted = redacted.saturating_add(1);
         }
 
         redacted
@@ -13010,11 +13065,11 @@ mod engine {
                 let source = r#"
 const fs = require('fs');
 const data = fs.readFileSync('input.txt', 'utf8');
-const r1 = Math.random();
-const r2 = Math.random();
+const t1 = performance.now();
 fs.writeFileSync('output.txt', data + ':written');
-const summary = { tag: 'TT_STATE_MARKER', len: data.length, sum: r1 + r2 };
-console.log('tt:' + summary.tag + ':' + summary.len);
+const summary = { tag: 'TT_STATE_MARKER', len: data.length, t1 };
+const t2 = performance.now();
+console.log('tt:' + summary.tag + ':' + summary.len + ':' + (t2 >= t1));
 summary.tag;
 "#;
                 let capture = record_frozen_execution(
@@ -13057,7 +13112,7 @@ summary.tag;
                 assert!(report.state_snapshot_unavailable_reason.is_none());
                 assert!(
                     report.total_ticks >= 2,
-                    "expected nondeterminism ticks from Math.random"
+                    "expected nondeterminism ticks from performance.now()"
                 );
                 assert_eq!(report.selected_tick, report.total_ticks);
                 assert!(report.checkpoint_count >= 2);
@@ -13072,14 +13127,15 @@ summary.tag;
                 let snapshot_text = serde_json::to_string(snapshot).expect("serialize snapshot");
                 assert!(
                     snapshot_text.contains("TT_STATE_MARKER"),
-                    "real interpreter state snapshot must capture guest state: {snapshot_text}"
+                    "real interpreter state snapshot at tick {} must capture guest state: {snapshot_text}",
+                    report.selected_tick
                 );
                 assert!(
                     !output_path.exists(),
                     "offline time travel must never repeat live fs writes"
                 );
 
-                // Navigate to tick 0 and verify out-of-range ticks fail closed.
+                // Navigate to tick 0 (pre-execution) and tick 1 (post-read, pre-summary) and verify state progression.
                 let tick0 = time_travel_inspect(
                     &capture,
                     &NativeTimeTravelRequest {
@@ -13092,6 +13148,33 @@ summary.tag;
                 .expect("tick 0 inspection");
                 assert_eq!(tick0.selected_tick, 0);
                 assert!(tick0.state_snapshot_verified);
+                let tick0_text = serde_json::to_string(&tick0.state_snapshot).expect("tick 0 JSON");
+                assert!(
+                    !tick0_text.contains("TT_STATE_MARKER"),
+                    "tick 0 pre-execution snapshot must not contain post-execution marker"
+                );
+
+                let tick1 = time_travel_inspect(
+                    &capture,
+                    &NativeTimeTravelRequest {
+                        tick: Some(1),
+                        checkpoint_interval: Some(1),
+                        require_policy_equivalence: true,
+                        ..NativeTimeTravelRequest::default()
+                    },
+                )
+                .expect("tick 1 inspection");
+                assert_eq!(tick1.selected_tick, 1);
+                assert!(tick1.state_snapshot_verified);
+                let tick1_text = serde_json::to_string(&tick1.state_snapshot).expect("tick 1 JSON");
+                assert!(
+                    tick1_text.contains("captured-payload"),
+                    "tick 1 snapshot after fs.readFileSync must observe captured file data: {tick1_text}"
+                );
+                assert!(
+                    !tick1_text.contains("TT_STATE_MARKER"),
+                    "tick 1 snapshot before summary allocation must not yet contain TT_STATE_MARKER"
+                );
 
                 let overflow = time_travel_inspect(
                     &capture,
@@ -13112,7 +13195,7 @@ summary.tag;
                         r#"{"cmd":"back"}"#.to_string(),
                         format!(r#"{{"cmd":"goto","tick":{}}}"#, report.total_ticks),
                         format!(r#"{{"cmd":"inspect","tick":{}}}"#, report.total_ticks),
-                        r#"{"cmd":"add_breakpoint","breakpoint":{"type":"kind_is","kind":"posterior_observed"}}"#
+                        r#"{"cmd":"add_breakpoint","breakpoint":{"type":"kind_is","kind":"PosteriorObserved"}}"#
                             .to_string(),
                         r#"{"cmd":"goto","tick":0}"#.to_string(),
                         r#"{"cmd":"run_until_break"}"#.to_string(),
@@ -13142,6 +13225,12 @@ summary.tag;
                     "robot inspect must return verified offline host-I/O state: {}",
                     first[5]
                 );
+                assert_eq!(
+                    parsed[6]["ok"], true,
+                    "add_breakpoint must succeed: {}",
+                    first[6]
+                );
+                assert_eq!(parsed[6]["payload"]["kind"], "breakpoint_added");
                 assert_eq!(parsed[8]["ok"], true);
                 assert_eq!(parsed[8]["payload"]["kind"], "break_hit");
                 assert_eq!(parsed[9]["ok"], true);
@@ -13167,7 +13256,8 @@ summary.tag;
                 let source = r#"
 const secret = process.env.TOP_SECRET_API_KEY;
 const box = { leaked: secret, public_label: 'SAFE_PUBLIC_MARKER' };
-box.public_label;
+const t1 = performance.now();
+box.public_label + ':' + (t1 >= 0);
 "#;
                 let capture = record_environment(
                     source,
@@ -13180,6 +13270,8 @@ box.public_label;
                 assert_eq!(report.verification_scope, "guest_execution");
                 assert!(!report.policy_equivalence_certified);
                 assert!(report.state_snapshot_verified);
+                assert!(report.total_ticks >= 1, "expected performance.now() tick");
+                assert_eq!(report.selected_tick, report.total_ticks);
                 assert!(
                     report.secret_values_redacted >= 1,
                     "expected at least one Secret value redacted, got {}",
@@ -13195,6 +13287,10 @@ box.public_label;
                         || serialized.contains("secret_label_redacted"),
                     "expected explicit secret redaction marker in snapshot"
                 );
+                assert!(
+                    serialized.contains("SAFE_PUBLIC_MARKER"),
+                    "surgical IFC redaction must preserve non-secret guest values"
+                );
                 let debug_text = format!("{report:?}");
                 assert!(!debug_text.contains(secret));
                 assert!(!debug_text.contains("SAFE_PUBLIC_MARKER"));
@@ -13202,20 +13298,27 @@ box.public_label;
                 let robot = time_travel_robot(
                     &capture,
                     &NativeTimeTravelRobotRequest {
-                        lines: vec![r#"{"cmd":"inspect","tick":0}"#.to_string()],
+                        lines: vec![
+                            format!(r#"{{"cmd":"goto","tick":{}}}"#, report.total_ticks),
+                            r#"{"cmd":"inspect"}"#.to_string(),
+                        ],
                         checkpoint_interval: None,
                         redact_secret_values: true,
                         require_policy_equivalence: false,
                     },
                 )
                 .expect("robot env inspect");
-                assert_eq!(robot.len(), 1);
+                assert_eq!(robot.len(), 2);
                 assert!(
-                    !robot[0].contains(secret),
+                    !robot[1].contains(secret),
                     "default redacted robot inspect must never expose Secret env values"
                 );
+                assert!(
+                    robot[1].contains("SAFE_PUBLIC_MARKER"),
+                    "robot inspect must preserve non-secret guest values"
+                );
                 let parsed: serde_json::Value =
-                    serde_json::from_str(&robot[0]).expect("valid robot JSON");
+                    serde_json::from_str(&robot[1]).expect("valid robot JSON");
                 assert_eq!(parsed["ok"], true);
                 assert_eq!(parsed["payload"]["kind"], "inspection");
                 assert!(
@@ -13224,6 +13327,74 @@ box.public_label;
                         .unwrap_or(0)
                         >= 1
                 );
+
+                // Directly verify surgical redaction across all 5 IFC-labeled HeapObject wire slots
+                // (property_labels, derived_constructor_parent_label, ES2022 PrivateElement::Field,
+                // WeakRefTarget, and RegExpStringIteratorSlots) while keeping Public peers intact.
+                let mut wire_obj = serde_json::json!({
+                    "properties": {
+                        "secret_prop": "SECRET_PROP_VALUE",
+                        "public_prop": "PUBLIC_PROP_VALUE"
+                    },
+                    "property_labels": {
+                        "secret_prop": "Secret",
+                        "public_prop": "Public"
+                    },
+                    "derived_constructor_parent": "SECRET_PARENT_VALUE",
+                    "derived_constructor_parent_label": "TopSecret",
+                    "private_elements": [
+                        {
+                            "symbol_id": 1,
+                            "element": {
+                                "Field": {
+                                    "value": "SECRET_PRIVATE_FIELD",
+                                    "label": "Secret"
+                                }
+                            }
+                        },
+                        {
+                            "symbol_id": 2,
+                            "element": {
+                                "Field": {
+                                    "value": "PUBLIC_PRIVATE_FIELD",
+                                    "label": "Public"
+                                }
+                            }
+                        }
+                    ],
+                    "weak_ref_target": {
+                        "value": "SECRET_WEAKREF_TARGET",
+                        "label": "Secret"
+                    },
+                    "host_slots": {
+                        "RegExpStringIterator": {
+                            "subject": "SECRET_REGEX_SUBJECT",
+                            "subject_label": "Secret",
+                            "global": true,
+                            "full_unicode": false,
+                            "done": false
+                        }
+                    }
+                });
+                let wire_redacted = redact_secret_heap_object_fields(
+                    wire_obj.as_object_mut().expect("wire JSON object"),
+                );
+                assert_eq!(wire_redacted, 5, "all 5 secret slots must be redacted");
+                let wire_text = serde_json::to_string(&wire_obj).expect("serialize wire object");
+                for secret_val in [
+                    "SECRET_PROP_VALUE",
+                    "SECRET_PARENT_VALUE",
+                    "SECRET_PRIVATE_FIELD",
+                    "SECRET_WEAKREF_TARGET",
+                    "SECRET_REGEX_SUBJECT",
+                ] {
+                    assert!(
+                        !wire_text.contains(secret_val),
+                        "wire redaction leaked {secret_val}: {wire_text}"
+                    );
+                }
+                assert!(wire_text.contains("PUBLIC_PROP_VALUE"));
+                assert!(wire_text.contains("PUBLIC_PRIVATE_FIELD"));
             });
         }
 
