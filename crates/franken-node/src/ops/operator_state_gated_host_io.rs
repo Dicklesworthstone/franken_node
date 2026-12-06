@@ -16,6 +16,9 @@
 //! preexisting operator-selected directories. They never grant access to
 //! project control files, permit moving the admitted roots, or authorize an
 //! effect before its resolved destination has crossed this boundary.
+//! Read-only descriptors may still read ordinary project inputs outside those
+//! write roots. Each descriptor retains its admitted mutation authority so a
+//! later metadata or data operation cannot turn that read into a scoped write.
 
 use frankenengine_extension_host::host_io::{
     FsMetaResult, FsOperation, HostIoCapability, HostIoControl, HostIoError,
@@ -203,9 +206,14 @@ fn protected_destination_under_root(
     protected_destination(path)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GuestDescriptor {
+    mutation_allowed: bool,
+}
+
 #[derive(Debug, Default)]
 struct GuestFiles {
-    descriptors: BTreeSet<u64>,
+    descriptors: BTreeMap<u64, GuestDescriptor>,
 }
 
 /// Wrap a fresh, exclusively owned filesystem provider. Explicit protected
@@ -435,6 +443,21 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         Ok(())
     }
 
+    fn check_mutation_namespace(
+        &self,
+        path: &Path,
+        existing_directory: bool,
+    ) -> Result<(), HostIoError> {
+        self.check_mutated_ancestor(path)?;
+        self.check_write_scope(path)?;
+        if !existing_directory && self.write_roots.iter().any(|root| root.starts_with(path)) {
+            return Err(denied(
+                "guest cannot mutate an admitted filesystem write root or its ancestors",
+            ));
+        }
+        Ok(())
+    }
+
     fn components(raw: &str) -> Result<VecDeque<OsString>, HostIoError> {
         if raw.is_empty() || raw.len() > MAX_PATH_BYTES || raw.contains(['\0', '\\']) {
             return Err(denied("invalid or oversized guest filesystem path"));
@@ -613,21 +636,9 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         for part in Self::components(raw)? {
             spelled.push(part);
         }
-        self.check_mutated_ancestor(&spelled)?;
-        self.check_write_scope(&spelled)?;
+        self.check_mutation_namespace(&spelled, existing_directory)?;
         let (path, metadata) = self.inspect_path(raw)?;
-        self.check_mutated_ancestor(&path)?;
-        self.check_write_scope(&path)?;
-        if !existing_directory
-            && self
-                .write_roots
-                .iter()
-                .any(|root| root.starts_with(&spelled) || root.starts_with(&path))
-        {
-            return Err(denied(
-                "guest cannot mutate an admitted filesystem write root or its ancestors",
-            ));
-        }
+        self.check_mutation_namespace(&path, existing_directory)?;
         if descendants && metadata.is_some_and(|metadata| metadata.is_dir()) {
             if path == self.root {
                 return Err(denied(
@@ -637,6 +648,40 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             self.inspect_descendants(&path)?;
         }
         Ok(())
+    }
+
+    fn inspect_open_descriptor(
+        &self,
+        raw: &str,
+        arguments: &[String],
+    ) -> Result<GuestDescriptor, HostIoError> {
+        // Match the engine's first flags= argument and default exactly. Unknown
+        // or write-capable flags keep the existing mutation admission path;
+        // the engine remains responsible for flag validity and actual I/O.
+        let flags = arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("flags="))
+            .unwrap_or("r");
+        if !matches!(flags, "r" | "rs" | "sr") {
+            self.inspect_mutation(raw, false, false)?;
+            return Ok(GuestDescriptor {
+                mutation_allowed: true,
+            });
+        }
+        let (path, _) = self.inspect_path(raw)?;
+        let mut spelled = self.root.clone();
+        for part in Self::components(raw)? {
+            spelled.push(part);
+        }
+        // POSIX permits metadata changes through O_RDONLY descriptors. Retain
+        // those operations only when both the original name and resolved target
+        // crossed the same write boundary as a mutating open. Read-only inputs
+        // gain no mutation authority, even when a later request supplies an
+        // unrelated allowed pathname. Existing unscoped behavior is preserved.
+        Ok(GuestDescriptor {
+            mutation_allowed: self.check_mutation_namespace(&spelled, false).is_ok()
+                && self.check_mutation_namespace(&path, false).is_ok(),
+        })
     }
 
     fn descriptor(arguments: &[String]) -> Result<u64, HostIoError> {
@@ -740,7 +785,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         &self,
         request: &HostIoRequest,
         files: &GuestFiles,
-    ) -> Result<(), HostIoError> {
+    ) -> Result<Option<GuestDescriptor>, HostIoError> {
         self.check_root()?;
         self.check_write_root_ancestors()?;
         match request {
@@ -764,11 +809,18 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                     | Op::Fchmod
                     | Op::Futimes => {
                         let fd = Self::descriptor(arguments)?;
-                        if !files.descriptors.contains(&fd) {
+                        let Some(authority) = files.descriptors.get(&fd) else {
                             return Err(HostIoError::Fs {
                                 code: "EBADF".into(),
                                 detail: "descriptor was not admitted through the operator-state boundary".into(),
                             });
+                        };
+                        if !matches!(operation, Op::ReadFd | Op::Fstat | Op::CloseFd)
+                            && !authority.mutation_allowed
+                        {
+                            return Err(denied(
+                                "descriptor has no mutation authority within the declared write roots",
+                            ));
                         }
                         Ok(())
                     }
@@ -804,7 +856,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                         if files.descriptors.len() >= MAX_DESCRIPTORS {
                             return Err(denied("guest descriptor admission bound exceeded"));
                         }
-                        self.inspect_mutation(path, false, false)
+                        return self.inspect_open_descriptor(path, arguments).map(Some);
                     }
                     Op::Remove | Op::RemoveDir | Op::Chmod => {
                         self.inspect_mutation(path, true, false)
@@ -827,7 +879,8 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                 }
             }
             _ => Ok(()),
-        }
+        }?;
+        Ok(None)
     }
 
     fn dispatch(
@@ -852,7 +905,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             .files
             .lock()
             .map_err(|_| denied("filesystem policy state is unavailable"))?;
-        self.check_request(request, &files)?;
+        let descriptor_authority = self.check_request(request, &files)?;
         let outcome = perform();
         if let HostIoRequest::FsMeta {
             operation,
@@ -860,16 +913,17 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             ..
         } = request
         {
-            match (operation, &outcome) {
+            match (operation, &outcome, descriptor_authority) {
                 (
                     FsOperation::Open,
                     Ok(HostIoResponse::FsMeta {
                         result: FsMetaResult::Unsigned(fd),
                     }),
+                    Some(authority),
                 ) => {
-                    files.descriptors.insert(*fd);
+                    files.descriptors.insert(*fd, authority);
                 }
-                (FsOperation::CloseFd, Ok(_)) => {
+                (FsOperation::CloseFd, Ok(_), _) => {
                     files.descriptors.remove(&Self::descriptor(arguments)?);
                 }
                 _ => {}
@@ -1107,6 +1161,148 @@ mod tests {
         assert_eq!(fs::read(root.path().join("input.txt")).unwrap(), b"input");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scoped_read_only_descriptors_read_inputs_without_importing_mutation_authority() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        let input = root.path().join("input.txt");
+        fs::write(&input, b"input").unwrap();
+        let original = fs::metadata(&input).unwrap();
+        let (gate, calls) = scoped(root.path(), &["out"]);
+        for arguments in [
+            &[][..],
+            &["flags=r"][..],
+            &["flags=rs"][..],
+            &["flags=sr"][..],
+            &["flags=r", "flags=w"][..],
+        ] {
+            let opened = gate
+                .perform_controlled(
+                    &meta(FsOperation::Open, "input.txt", arguments),
+                    GRANTS,
+                    Arc::new(UnrestrictedHostIoControl),
+                )
+                .expect("a read-only input does not need a filesystem write root");
+            let HostIoResponse::FsMeta {
+                result: FsMetaResult::Unsigned(fd),
+            } = opened
+            else {
+                panic!("expected a real read-only descriptor");
+            };
+            let fd = format!("fd={fd}");
+            assert!(matches!(
+                gate.perform(
+                    &meta(FsOperation::ReadFd, "", &[&fd, "length=5"]),
+                    GRANTS,
+                ),
+                Ok(HostIoResponse::FsMeta {
+                    result: FsMetaResult::Bytes(bytes),
+                }) if bytes == b"input",
+            ));
+            assert!(matches!(
+                gate.perform(&meta(FsOperation::Fstat, "", &[&fd]), GRANTS),
+                Ok(HostIoResponse::FsMeta {
+                    result: FsMetaResult::Metadata(_),
+                }),
+            ));
+            let before_denials = calls.load(Ordering::SeqCst);
+            for operation in [
+                FsOperation::WriteFd,
+                FsOperation::Ftruncate,
+                FsOperation::Fchmod,
+                FsOperation::Futimes,
+                FsOperation::Fsync,
+                FsOperation::Fdatasync,
+            ] {
+                // An allowed pathname cannot replace the descriptor's original
+                // authority, even for metadata operations on an O_RDONLY file.
+                let request = meta(
+                    operation,
+                    "out/forged-authority.txt",
+                    &[&fd, "length=0", "mode=0", "atime=0", "mtime=0"],
+                );
+                assert_refused(&gate, &request);
+                assert!(matches!(
+                    gate.perform_controlled(
+                        &request,
+                        GRANTS,
+                        Arc::new(UnrestrictedHostIoControl),
+                    ),
+                    Err(HostIoError::Denied { reason }) if reason.starts_with("operator_state:"),
+                ));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), before_denials);
+            assert!(
+                gate.perform(&meta(FsOperation::CloseFd, "", &[&fd]), GRANTS)
+                    .is_ok(),
+            );
+            assert!(matches!(
+                gate.perform(
+                    &meta(FsOperation::ReadFd, "", &[&fd, "length=5"]),
+                    GRANTS,
+                ),
+                Err(HostIoError::Fs { code, .. }) if code == "EBADF",
+            ));
+        }
+        assert_eq!(fs::read(&input).unwrap(), b"input");
+        let after = fs::metadata(&input).unwrap();
+        assert_eq!(after.permissions().mode(), original.permissions().mode());
+        assert_eq!(after.modified().unwrap(), original.modified().unwrap());
+        assert_eq!(fs::read_dir(root.path().join("out")).unwrap().count(), 0);
+        assert!(gate.files.lock().unwrap().descriptors.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_read_only_descriptor_permissions_follow_admitted_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        fs::write(root.path().join("input.txt"), b"input").unwrap();
+        fs::write(root.path().join("out/output.txt"), b"output").unwrap();
+        symlink("../input.txt", root.path().join("out/input-alias")).unwrap();
+        let (gate, calls) = scoped(root.path(), &["out"]);
+        for (path, may_change_metadata) in [("out/output.txt", true), ("out/input-alias", false)] {
+            let opened = gate
+                .perform(&meta(FsOperation::Open, path, &["flags=r"]), GRANTS)
+                .unwrap();
+            let HostIoResponse::FsMeta {
+                result: FsMetaResult::Unsigned(fd),
+            } = opened
+            else {
+                panic!("expected a real descriptor");
+            };
+            let fd = format!("fd={fd}");
+            let chmod = meta(FsOperation::Fchmod, "", &[&fd, "mode=256"]);
+            if may_change_metadata {
+                gate.perform(&chmod, GRANTS).unwrap();
+                assert_eq!(
+                    fs::metadata(root.path().join("out/output.txt"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o400,
+                );
+            } else {
+                let before = calls.load(Ordering::SeqCst);
+                assert_refused(&gate, &chmod);
+                assert_eq!(calls.load(Ordering::SeqCst), before);
+            }
+            gate.perform(&meta(FsOperation::CloseFd, "", &[&fd]), GRANTS)
+                .unwrap();
+        }
+        assert_eq!(fs::read(root.path().join("input.txt")).unwrap(), b"input");
+        assert_eq!(
+            fs::read(root.path().join("out/output.txt")).unwrap(),
+            b"output"
+        );
+    }
+
     #[test]
     fn scoped_write_denials_precede_effects_for_every_mutation_family() {
         let root = tempfile::tempdir().unwrap();
@@ -1153,8 +1349,18 @@ mod tests {
             &meta(FsOperation::Remove, "out", &["recursive=true"]),
         );
         assert_refused(&gate, &meta(FsOperation::Rename, "out", &["out/moved"]));
-        // Read-only opens cannot import descriptor metadata-write authority.
-        assert_refused(&gate, &meta(FsOperation::Open, "input.txt", &["flags=r"]));
+        // Read-only admission is exercised separately. Every read/write flag
+        // still requires scoped mutation authority before opening the input.
+        for flags in ["r+", "rs+", "sr+", "w", "w+", "a", "a+"] {
+            assert_refused(
+                &gate,
+                &meta(FsOperation::Open, "input.txt", &[&format!("flags={flags}")]),
+            );
+        }
+        assert_refused(
+            &gate,
+            &meta(FsOperation::Open, "input.txt", &["flags=w", "flags=r"]),
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read(root.path().join("input.txt")).unwrap(), b"input");
         assert_eq!(

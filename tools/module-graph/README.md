@@ -618,12 +618,16 @@ Capture records both routes at the loader site, in the helper's original module
 context. The same primitive-string proof applies to `import()`, `require.resolve`
 and `import.meta.resolve`, and to local const aliases derived from a proved
 parameter. Each syntactic use of the helper binding must be a direct call with
-a finite value for the relevant simple parameter. The helper can be a private top-level function declaration or a top-level
-`const` arrow such as `const loadAdapter = name => require(name)`. Its name
-and parameter must be unique and unmodified. Simple TypeScript parameters
-can carry erased type annotations. Calls can precede a hoisted function
-declaration. Arrow calls must follow their initializer, and argument constants
-must already be initialized and in scope at each call.
+a finite value for the relevant simple parameter. The helper can be a private
+top-level function declaration, a top-level `const` arrow, or an anonymous
+function expression assigned to a top-level `const`, such as
+`const loadAdapter = function(name) { 'use strict'; return require(name); };`.
+Its name and parameter must be unique and unmodified. Simple TypeScript
+parameters can carry erased type annotations. Calls can precede a hoisted
+function declaration. Arrow and function-expression calls must follow their
+initializer, and argument constants must already be initialized and in scope
+at each call. Named function expressions remain outside this proof because
+their internal callable binding needs separate scope analysis.
 
 The helper must have strict semantics, established by an exact `use strict`
 directive in its own or the module's directive prologue, observed JavaScript
