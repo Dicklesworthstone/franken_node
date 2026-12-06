@@ -4087,15 +4087,52 @@ impl FileFleetTransport {
                         &file,
                         self.layout.actions_path(),
                     )?;
-                    for action in &actions {
-                        validate_action_record(action)?;
+                    let holds = validated_native_session_holds(&actions)?;
+                    let mut retained_zones = holds
+                        .into_values()
+                        .filter(|(_, active)| *active)
+                        .map(|(zone, _)| zone.to_owned())
+                        .collect::<BTreeSet<_>>();
+                    let all_zones_held = retained_zones.contains("all");
+                    // A hold reserves its audience before any node heartbeat.
+                    // Registered nodes can remain offline or durably begin a
+                    // newer drain before publishing their next checkpoint.
+                    // Even a suffix beyond the last heartbeat may therefore
+                    // already be bound locally. Retain the entire audience,
+                    // including wildcard actions, until no participant or
+                    // active hold remains. Other zones can still compact.
+                    // Snapshot and file locks keep these observations stable
+                    // until the replacement log has been published.
+                    let mut checked_prefixes = BTreeSet::new();
+                    for node in self.list_node_statuses_unlocked()? {
+                        retained_zones.insert(node.zone_id.clone());
+                        let checkpoints = node.applied_actions.iter().chain(
+                            node.native_session_drain
+                                .as_ref()
+                                .map(|drain| &drain.applied_actions),
+                        );
+                        for checkpoint in checkpoints {
+                            if checked_prefixes.insert((
+                                node.zone_id.clone(),
+                                checkpoint.action_count,
+                                checkpoint.actions_sha256.clone(),
+                            )) {
+                                let _ = fleet_action_snapshot_prefix(
+                                    &actions,
+                                    &node.zone_id,
+                                    checkpoint,
+                                )?;
+                            }
+                        }
                     }
                     // The log's serialized append order is authoritative.
                     // Sorting by issuer time could retire a newer quarantine
                     // under an older release, including during compaction.
                     // Quarantines do not expire merely because their incident
                     // is old. Retain its whole history until it is released and
-                    // every incident record has aged past retention, so pruning
+                    // every incident record has aged past retention and no
+                    // retained audience depends on it. Protect whole incidents,
+                    // including releases after the last heartbeat, so pruning
                     // cannot forget containment or resurrect a retired action.
                     let mut incidents =
                         std::collections::BTreeMap::<(String, String), (bool, bool)>::new();
@@ -4116,7 +4153,10 @@ impl FileFleetTransport {
                         let state = incidents
                             .entry((zone.clone(), incident.clone()))
                             .or_default();
-                        state.0 |= now.signed_duration_since(record.emitted_at) <= retention_window;
+                        state.0 |= now.signed_duration_since(record.emitted_at) <= retention_window
+                            || all_zones_held
+                            || retained_zones.contains(zone)
+                            || (zone == "all" && !retained_zones.is_empty());
                         state.1 = active;
                     }
                     let retained_actions = actions
@@ -8688,6 +8728,306 @@ mod tests {
             .map(String::from)
             .collect()
         );
+    }
+
+    #[test]
+    fn file_transport_compaction_preserves_signed_drain_prefix_and_unpublished_suffix() {
+        let directory = tempdir().unwrap();
+        let mut transport = FileFleetTransport::new(directory.path());
+        transport.initialize().unwrap();
+        let now = Utc::now();
+        let old = now - chrono::TimeDelta::days(60);
+        let root = SigningKey::from_bytes(&[37; 32]);
+        let (hold, mut status) = signed_supervisor_fixture(&root, old);
+        let quarantine = FleetActionRecord {
+            action_id: "referenced-quarantine".into(),
+            emitted_at: old,
+            action: FleetAction::Quarantine {
+                zone_id: "zone-a".into(),
+                incident_id: "referenced-incident".into(),
+                target_id: "extension".into(),
+                target_kind: FleetTargetKind::Extension,
+                reason: "retained drain still binds this incident".into(),
+                quarantine_version: 1,
+            },
+        };
+        let release = |id: &str, zone: &str, incident: &str| FleetActionRecord {
+            action_id: id.into(),
+            emitted_at: old,
+            action: FleetAction::Release {
+                zone_id: zone.into(),
+                incident_id: incident.into(),
+                reason: None,
+            },
+        };
+        let wildcard = release("referenced-wildcard", "all", "wildcard-incident");
+        let unrelated = release("unreferenced-other-zone", "zone-b", "other-incident");
+        let prefix = vec![
+            quarantine.clone(),
+            unrelated,
+            wildcard.clone(),
+            hold.clone(),
+        ];
+        let checkpoint = fleet_application_checkpoint(&prefix, "zone-a").unwrap();
+        assert_eq!(checkpoint.action_count, 3);
+        status.applied_actions = Some(checkpoint.clone());
+        let drain = status.native_session_drain.as_mut().unwrap();
+        drain.applied_actions = checkpoint.clone();
+        let digest = drain.observation_sha256().unwrap();
+        let attestation = drain.supervisor_attestation.as_mut().unwrap();
+        attestation.checkpoint_sha256 = digest;
+        attestation.signature_hex = hex::encode(
+            root.sign(&attestation.signing_payload().unwrap())
+                .to_bytes(),
+        );
+        let later_release = release("referenced-release", "zone-a", "referenced-incident");
+        let suffix = release("unpublished-later-incident", "zone-a", "later-incident");
+        for action in prefix.iter().chain([&later_release, &suffix]) {
+            transport.publish_action(action).unwrap();
+        }
+        transport.upsert_node_status(&status).unwrap();
+
+        transport
+            .compact_action_log_if_needed(1, ACTION_LOG_RETENTION_DAYS, now)
+            .unwrap();
+        drop(transport);
+        let mut recovered = FileFleetTransport::new(directory.path());
+        recovered.initialize().unwrap();
+        let state = recovered.read_shared_state().unwrap();
+        assert_eq!(
+            state.actions,
+            [
+                quarantine.clone(),
+                wildcard.clone(),
+                hold.clone(),
+                later_release,
+                suffix,
+            ]
+        );
+        assert_eq!(state.nodes, [status.clone()]);
+        assert_eq!(
+            super::fleet_action_snapshot_prefix(&state.actions, "zone-a", &checkpoint).unwrap(),
+            [quarantine, wildcard, hold.clone()]
+        );
+        let drain = state.nodes[0].native_session_drain.as_ref().unwrap();
+        drain
+            .supervisor_attestation
+            .as_ref()
+            .unwrap()
+            .verify(drain, "node-a", "zone-a", &root.verifying_key())
+            .unwrap();
+
+        // The incident remains released, and this exact maintenance owner
+        // can resume without replacing or dropping its retained census.
+        recovered
+            .publish_action(&FleetActionRecord {
+                action_id: "resume-retained-owner".into(),
+                emitted_at: now,
+                action: FleetAction::NativeSessionResume {
+                    zone_id: "zone-a".into(),
+                    hold_action_id: hold.action_id,
+                    reason: None,
+                },
+            })
+            .unwrap();
+        let actions = recovered.list_actions().unwrap();
+        assert!(
+            super::fleet_native_session_holds(&actions, "zone-a")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(super::fleet_action_snapshot_prefix(&actions, "zone-a", &checkpoint).is_ok());
+    }
+
+    #[test]
+    fn file_transport_compaction_keeps_withdrawn_and_unfinished_node_audiences() {
+        let directory = tempdir().unwrap();
+        let mut transport = FileFleetTransport::new(directory.path());
+        transport.initialize().unwrap();
+        let now = Utc::now();
+        let old = now - chrono::TimeDelta::days(60);
+        let mut actions = Vec::new();
+        for zone in ["all", "zone-a", "zone-b", "zone-c", "zone-d"] {
+            let action = FleetActionRecord {
+                action_id: format!("release-{zone}"),
+                emitted_at: old,
+                action: FleetAction::Release {
+                    zone_id: zone.into(),
+                    incident_id: format!("incident-{zone}"),
+                    reason: None,
+                },
+            };
+            transport.publish_action(&action).unwrap();
+            actions.push(action);
+        }
+        let withdrawn = node_status(
+            "zone-a",
+            "offline",
+            &old.to_rfc3339(),
+            1,
+            NodeHealth::Degraded,
+        );
+        transport.upsert_node_status(&withdrawn).unwrap();
+        let mut unfinished = node_status(
+            "zone-b",
+            "draining",
+            &old.to_rfc3339(),
+            1,
+            NodeHealth::Degraded,
+        );
+        let checkpoint = fleet_application_checkpoint(&actions, "zone-b").unwrap();
+        unfinished.native_session_drain = Some(super::NativeSessionDrainCheckpoint {
+            applied_actions: checkpoint.clone(),
+            session_set_sha256: "a".repeat(64),
+            admitted_sessions: 2,
+            terminal_sessions: 0,
+            pending_sessions: 1,
+            indeterminate_sessions: 1,
+            fence_held: true,
+            supervisor_attestation: None,
+        });
+        transport.upsert_node_status(&unfinished).unwrap();
+        let mut applied = node_status(
+            "zone-c",
+            "applied",
+            &old.to_rfc3339(),
+            1,
+            NodeHealth::Healthy,
+        );
+        applied.applied_actions = Some(fleet_application_checkpoint(&actions, "zone-c").unwrap());
+        transport.upsert_node_status(&applied).unwrap();
+        // The agent may already have bound this suffix locally without
+        // publishing its next heartbeat. Its old public prefix is not a
+        // proof that this newer action is unreferenced.
+        let suffix = FleetActionRecord {
+            action_id: "unpublished-zone-c-release".into(),
+            emitted_at: old,
+            action: FleetAction::Release {
+                zone_id: "zone-c".into(),
+                incident_id: "unpublished-zone-c-incident".into(),
+                reason: None,
+            },
+        };
+        transport.publish_action(&suffix).unwrap();
+        transport
+            .compact_action_log_if_needed(1, ACTION_LOG_RETENTION_DAYS, now)
+            .unwrap();
+        let state = transport.read_shared_state().unwrap();
+        let mut retained = actions[..4].to_vec();
+        retained.push(suffix);
+        assert_eq!(state.actions, retained);
+        assert_eq!(state.nodes, [withdrawn, unfinished, applied]);
+        assert_eq!(
+            super::fleet_action_snapshot_prefix(&state.actions, "zone-b", &checkpoint).unwrap(),
+            [actions[0].clone(), actions[2].clone()]
+        );
+    }
+
+    #[test]
+    fn file_transport_compaction_retains_active_hold_audiences_before_first_heartbeat() {
+        for hold_zone in ["zone-a", "all"] {
+            let directory = tempdir().unwrap();
+            let mut transport = FileFleetTransport::new(directory.path());
+            transport.initialize().unwrap();
+            let now = Utc::now();
+            let old = now - chrono::TimeDelta::days(60);
+            let mut actions = Vec::new();
+            for zone in ["all", "zone-a", "zone-b"] {
+                let record = FleetActionRecord {
+                    action_id: format!("old-release-{zone}"),
+                    emitted_at: old,
+                    action: FleetAction::Release {
+                        zone_id: zone.into(),
+                        incident_id: format!("incident-{zone}"),
+                        reason: None,
+                    },
+                };
+                transport.publish_action(&record).unwrap();
+                actions.push(record);
+            }
+            let hold = FleetActionRecord {
+                action_id: "unacknowledged-hold".into(),
+                emitted_at: old,
+                action: FleetAction::NativeSessionHold {
+                    zone_id: hold_zone.into(),
+                    reason: "awaiting initial participant heartbeat".into(),
+                },
+            };
+            transport.publish_action(&hold).unwrap();
+            actions.push(hold.clone());
+            let checkpoint = fleet_application_checkpoint(&actions, "zone-a").unwrap();
+            assert!(transport.list_node_statuses().unwrap().is_empty());
+            transport
+                .compact_action_log_if_needed(1, ACTION_LOG_RETENTION_DAYS, now)
+                .unwrap();
+            let retained = transport.list_actions().unwrap();
+            assert_eq!(
+                retained,
+                if hold_zone == "all" {
+                    actions.clone()
+                } else {
+                    vec![actions[0].clone(), actions[1].clone(), hold.clone()]
+                },
+            );
+            assert!(super::fleet_action_snapshot_prefix(&retained, "zone-a", &checkpoint).is_ok());
+
+            // Once that exact owner resumes, an audience without registered
+            // participants can retire old incidents again.
+            let resume = FleetActionRecord {
+                action_id: "resume-unacknowledged-hold".into(),
+                emitted_at: now,
+                action: FleetAction::NativeSessionResume {
+                    zone_id: hold_zone.into(),
+                    hold_action_id: hold.action_id.clone(),
+                    reason: None,
+                },
+            };
+            transport.publish_action(&resume).unwrap();
+            transport
+                .compact_action_log_if_needed(1, ACTION_LOG_RETENTION_DAYS, now)
+                .unwrap();
+            assert_eq!(transport.list_actions().unwrap(), [hold, resume]);
+        }
+    }
+
+    #[test]
+    fn file_transport_compaction_refuses_inconsistent_checkpoint_without_rewriting_log() {
+        for mismatch in ["digest", "missing-prefix", "zone"] {
+            let directory = tempdir().unwrap();
+            let mut transport = FileFleetTransport::new(directory.path());
+            transport.initialize().unwrap();
+            let now = Utc::now();
+            let old = now - chrono::TimeDelta::days(60);
+            let action = release_action_record("old-release", &old.to_rfc3339(), "old-incident");
+            transport.publish_action(&action).unwrap();
+            let mut checkpoint =
+                fleet_application_checkpoint(std::slice::from_ref(&action), "prod").unwrap();
+            let zone = match mismatch {
+                "digest" => {
+                    checkpoint.actions_sha256 = "a".repeat(64);
+                    "prod"
+                }
+                "missing-prefix" => {
+                    checkpoint.action_count += 1;
+                    "prod"
+                }
+                _ => "other-zone",
+            };
+            let mut status =
+                node_status(zone, "offline", &old.to_rfc3339(), 1, NodeHealth::Healthy);
+            status.applied_actions = Some(checkpoint);
+            transport.upsert_node_status(&status).unwrap();
+            let before = fs::read(transport.layout().actions_path()).unwrap();
+            assert!(
+                transport
+                    .compact_action_log_if_needed(1, ACTION_LOG_RETENTION_DAYS, now)
+                    .is_err(),
+                "{mismatch} must refuse before writing a compacted log"
+            );
+            assert_eq!(fs::read(transport.layout().actions_path()).unwrap(), before);
+            assert_eq!(transport.list_node_statuses().unwrap(), [status]);
+            assert!(temp_leftovers(transport.layout().root_dir(), ".jsonl.tmp-").is_empty());
+        }
     }
 
     #[test]
