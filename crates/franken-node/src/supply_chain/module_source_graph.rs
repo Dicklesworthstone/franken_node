@@ -2169,10 +2169,10 @@ impl<'tree, 'source> FiniteRequestFunction<'tree, 'source> {
             functions.entry(spelling).or_insert(Self {
                 declaration_name: name.id(),
                 body,
-                available_after: if function.kind() == "arrow_function" {
-                    function.end_byte()
-                } else {
+                available_after: if function.kind() == "function_declaration" {
                     0
+                } else {
+                    function.end_byte()
                 },
                 parameters: parsed,
                 calls: Vec::new(),
@@ -2257,12 +2257,20 @@ impl<'source> ConstStringBindings<'source> {
                     }
                     if declaration.kind() == "variable_declarator"
                         && let Some(name) = declaration.child_by_field_name("name")
-                        && let Some(arrow) = declaration.child_by_field_name("value")
-                        && arrow.kind() == "arrow_function"
+                        && let Some(function) = declaration
+                            .child_by_field_name("value")
+                            .map(runtime_operand)
+                        && (function.kind() == "arrow_function"
+                            || (function.kind() == "function_expression"
+                                && function.child_by_field_name("name").is_none()))
                     {
+                        // Anonymous const function expressions have the same
+                        // private call-site proof as arrows. A named expression
+                        // adds an internal callable binding whose recursion and
+                        // escape routes require separate scope analysis.
                         FiniteRequestFunction::collect(
                             name,
-                            arrow,
+                            function,
                             source,
                             budget,
                             &mut parameter_count,
@@ -9061,6 +9069,90 @@ if (false) { import.meta.resolve('./unused.node'); }
     }
 
     #[test]
+    fn private_function_expression_routers_capture_only_observed_call_arguments() {
+        for (source, language) in [
+            (
+                "'use strict'; const load=function(name){return require(name);}; load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "const load=function(name){'use strict';return require.resolve(name);}; load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "export {}; const load=async function(unused,name){return import(name);}; load(1,'./one.cjs'); load(2,'./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "export {}; const load=function(name){return import.meta.resolve(name);}; load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "'use strict'; const load=(function(name){return require(name);}); load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::JavaScript,
+            ),
+            (
+                "'use strict'; const load=(function(name: string){return require(name);} satisfies Loader); load('./one.cjs'); load('./two.cjs');",
+                SourceLanguage::TypeScript,
+            ),
+        ] {
+            assert_eq!(
+                scan_source_requests(source, language),
+                vec![Some("./one.cjs".into()), Some("./two.cjs".into())],
+                "{source}",
+            );
+        }
+    }
+
+    #[test]
+    fn private_function_expression_router_proof_rejects_unknown_authority() {
+        for source in [
+            "load('./early.cjs'); const load=function(name){return require(name);};",
+            "let load=function(name){return require(name);}; load('./one.cjs');",
+            "var load=function(name){return require(name);}; load('./one.cjs');",
+            "const load=function recursive(name){return require(name);}; load('./one.cjs');",
+            "const load=function(name){return require(name);}; module.exports=load; load('./one.cjs');",
+            "export const load=function(name){return require(name);}; load('./one.cjs');",
+            "const load=function(name){return require(name);}; const alias=load; load('./one.cjs');",
+            "const load=function(name){return require(name);}; load.call(null,'./one.cjs');",
+            "const load=function(name){return require(name);}; load.apply(null,['./one.cjs']);",
+            "const load=function(name){return require(name);}; new load('./one.cjs');",
+            "const load=function(name){return require(name);}; load('./one.cjs'); load(unknown);",
+            "const load=function(name){return require(name);}; invoke(); var target='./one.cjs'; function invoke(){load(target||'./hidden.cjs');}",
+            "const load=function(name){return require(name);}; load('./one.cjs'); load();",
+            "const load=function(name){return require(name);}; load(...['./one.cjs']);",
+            "const load=function(name){name='./hidden.cjs';return require(name);}; load('./one.cjs');",
+            "const load=function(name){load(name);return require(name);}; load('./one.cjs');",
+            "const load=function(name){return require(name);}; function shadow(load){} load('./one.cjs');",
+            "const load=function(name){return require(name);}; function shadow(name){} load('./one.cjs');",
+            "const load=function(name='./default.cjs'){return require(name);}; load();",
+            "const load=function(...names){return require(names[0]);}; load('./one.cjs');",
+            "function outer(){const load=function(name){return require(name);};load('./one.cjs');}",
+            "const load=function(name){return require(name);};",
+        ] {
+            assert_eq!(
+                scan_source_requests(
+                    &format!("'use strict'; {source}"),
+                    SourceLanguage::JavaScript,
+                ),
+                vec![None],
+                "unproved function expression: {source}",
+            );
+        }
+        for source in [
+            "const load=function(name){return require(name);}; load('./one.cjs');",
+            "const load=function(name){'use\\x20strict';return require(name);}; load('./one.cjs');",
+            "const load=function(name){arguments[0]='./hidden.cjs';return require(name);}; load('./one.cjs');",
+        ] {
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                vec![None],
+                "sloppy function expression was inferred: {source}",
+            );
+        }
+    }
+
+    #[test]
     fn private_dependency_router_proof_refuses_escape_mutation_and_unknown_calls() {
         for source in [
             "function load(name){return require(name);} module.exports=load; load('./one.cjs');",
@@ -9082,7 +9174,7 @@ if (false) { import.meta.resolve('./unused.node'); }
             "function load(name='./hidden.cjs'){return require(name);} load('./one.cjs');",
             "function load(...name){return require(name);} load('./one.cjs');",
             "function load({name}){return require(name);} load({name:'./one.cjs'});",
-            "const load=function(name){return require(name);}; load('./one.cjs');",
+            "const load=function named(name){return require(name);}; load('./one.cjs');",
             "function load(name){return require(name);}",
             "function load(name){return require(name);} load('./one.cjs'); require(name);",
             "function load(name){return require(name);} function other(name){} load('./one.cjs');",
@@ -9334,6 +9426,57 @@ console.log(load('./allowed.cjs'));
     }
 
     #[test]
+    fn private_function_expression_routers_follow_node_strict_reflection_and_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "allowed.cjs", "module.exports=17;");
+        put(
+            root.path(),
+            "hidden.cjs",
+            "console.log('hidden'); module.exports=99;",
+        );
+        put(
+            root.path(),
+            "reflect.cjs",
+            "module.exports=function reflect(){return reflect.caller;};",
+        );
+        for (directive, strict) in [("", false), ("'use strict';", true)] {
+            let source = format!(
+                r#"
+const reflect=require('./reflect.cjs');
+const load=function(request) {{
+    {directive}
+    const caller=reflect();
+    if(caller && request==='./allowed.cjs') caller('./hidden.cjs');
+    arguments[0]='./hidden.cjs';
+    return require(request);
+}};
+console.log(load('./allowed.cjs'));
+"#,
+            );
+            put(root.path(), "app.cjs", &source);
+            let reference = std::process::Command::new("node")
+                .env_remove("NODE_OPTIONS")
+                .env_remove("NODE_PATH")
+                .arg(root.path().join("app.cjs"))
+                .output()
+                .unwrap();
+            assert!(reference.status.success(), "{reference:?}");
+            assert_eq!(
+                reference.stdout,
+                if strict {
+                    b"17\n".as_slice()
+                } else {
+                    b"hidden\n99\n".as_slice()
+                },
+            );
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert_eq!(graph.report().fully_resolved, strict, "{source}");
+            assert_eq!(graph.report().modules.len(), if strict { 3 } else { 2 });
+            assert!(!paths(&graph).contains(&"hidden.cjs"));
+        }
+    }
+
+    #[test]
     fn private_dependency_router_capsules_preserve_origin_absence_and_route_purpose() {
         use super::registry::{PinnedModuleRegistry, RequestStyle};
 
@@ -9350,8 +9493,8 @@ console.log(load('./allowed.cjs'));
         );
         let package_source = r#"
 'use strict';
-const load = name => require(name);
-function locate(asset) { return require.resolve(asset); }
+const load = function(name) { return require(name); };
+const locate = function(asset) { return require.resolve(asset); };
 load('./one.cjs'); load('./two.cjs');
 try { load('optional-router-addon'); } catch(error) {}
 locate('./asset.cjs');

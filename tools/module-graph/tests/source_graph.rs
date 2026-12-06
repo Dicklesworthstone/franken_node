@@ -2425,9 +2425,9 @@ fn private_dependency_routers_match_node_and_replay_all_captured_choices() {
         r#"
 import adapters from 'router-kit';
 console.log(adapters[0]+':'+adapters[1]+':'+adapters[2]);
-async function importAdapter(request) { return import(request); }
+const importAdapter = async function(request) { return import(request); };
 console.log((await importAdapter('./esm/adapter.mjs')).default);
-function locateResource(resource) { return import.meta.resolve(resource); }
+const locateResource = function(resource) { return import.meta.resolve(resource); };
 console.log(locateResource('./asset.txt').endsWith('/asset.txt'));
 "#,
     );
@@ -2441,8 +2441,8 @@ console.log(locateResource('./asset.txt').endsWith('/asset.txt'));
         "node_modules/router-kit/index.cjs",
         r#"
 'use strict';
-function loadAdapter(specifier) { return require(specifier); }
-function locateAdapter(assetName) { return require.resolve(assetName); }
+const loadAdapter = function(specifier) { return require(specifier); };
+const locateAdapter = function(assetName) { return require.resolve(assetName); };
 const one=loadAdapter('./one.cjs'), two=loadAdapter('./two.cjs');
 let optional;
 try { optional=loadAdapter('optional-router-addon'); }
@@ -2549,22 +2549,25 @@ module.exports=[one,two,optional,locateAdapter('./template.txt')];
 fn one_unknown_or_escaped_router_call_cannot_partially_capture_requests() {
     let root = tempfile::tempdir().unwrap();
     put(root.path(), "allowed.cjs", "module.exports=42;");
-    for extra in [
-        "load(unknown);",
-        "module.exports=load;",
-        "load(...['./allowed.cjs']);",
+    for helper in [
+        "function load(request){return require(request);}",
+        "const load=function(request){return require(request);};",
     ] {
-        put(
-            root.path(),
-            "app.cjs",
-            &format!(
-                "'use strict'; function load(request){{return require(request);}} load('./allowed.cjs'); {extra}",
-            ),
-        );
-        let (code, report) = run(root.path(), "app.cjs", &[]);
-        assert_eq!(code, 1, "{extra}: {report}");
-        assert_eq!(paths(&report), ["app.cjs"], "{extra}: {report}");
-        assert_eq!(report["source_graph"]["edges"][0]["state"], "non_literal");
+        for extra in [
+            "load(unknown);",
+            "module.exports=load;",
+            "load(...['./allowed.cjs']);",
+        ] {
+            put(
+                root.path(),
+                "app.cjs",
+                &format!("'use strict'; {helper} load('./allowed.cjs'); {extra}"),
+            );
+            let (code, report) = run(root.path(), "app.cjs", &[]);
+            assert_eq!(code, 1, "{helper} {extra}: {report}");
+            assert_eq!(paths(&report), ["app.cjs"], "{helper} {extra}: {report}");
+            assert_eq!(report["source_graph"]["edges"][0]["state"], "non_literal");
+        }
     }
 }
 
