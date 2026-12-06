@@ -346,6 +346,31 @@ impl NativeTimeTravelReport {
             "guest_execution"
         };
         let expected_policy = self.baseline.satisfies_policy_equivalence();
+        let selected_tick_matches = match request.tick {
+            Some(requested) => self.selected_tick == requested,
+            None => self.selected_tick == self.total_ticks,
+        };
+        let why_tick_matches = request
+            .why_tick
+            .is_none_or(|requested| self.why_tick == requested);
+        let ir3_hash_valid = self.ir3_hash.len() == 64
+            && self
+                .ir3_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+        let expected_events_truncated =
+            request.include_events && self.total_debugger_events > MAX_NATIVE_TIME_TRAVEL_EVENTS;
+        let snapshot_reason_valid = if self.state_snapshot.is_some() {
+            self.state_snapshot_unavailable_reason.is_none()
+        } else if request.capture_state_snapshot {
+            self.secret_values_redacted == 0
+                && self
+                    .state_snapshot_unavailable_reason
+                    .as_deref()
+                    .is_some_and(|reason| !reason.trim().is_empty())
+        } else {
+            self.secret_values_redacted == 0 && self.state_snapshot_unavailable_reason.is_none()
+        };
         if self.schema_version != NATIVE_TIME_TRAVEL_REPORT_SCHEMA
             || self.execution_kind != "native_time_travel"
             || self.verification_scope != expected_scope
@@ -353,13 +378,20 @@ impl NativeTimeTravelReport {
             || !self.baseline.completed_guest_execution_matches()
             || self.policy_equivalence_certified != expected_policy
             || (request.require_policy_equivalence && !self.policy_equivalence_certified)
+            || !ir3_hash_valid
             || self.selected_tick > self.total_ticks
+            || !selected_tick_matches
+            || !why_tick_matches
             || self.checkpoint_interval != request.effective_checkpoint_interval()
             || self.checkpoint_count == 0
+            || self.events_truncated != expected_events_truncated
+            || self.events_at_tick.len() > MAX_NATIVE_TIME_TRAVEL_EVENTS
             || self.events.len() > MAX_NATIVE_TIME_TRAVEL_EVENTS
             || (!request.include_events && !self.events.is_empty())
+            || self.breakpoint_hits.len() > MAX_NATIVE_TIME_TRAVEL_EVENTS
+            || (request.breakpoints.is_empty() && !self.breakpoint_hits.is_empty())
             || self.state_snapshot_verified != self.state_snapshot.is_some()
-            || (self.state_snapshot.is_some() && self.state_snapshot_unavailable_reason.is_some())
+            || !snapshot_reason_valid
             || (!request.capture_state_snapshot && self.state_snapshot.is_some())
         {
             return Err(
@@ -7174,6 +7206,56 @@ mod engine {
             redacted = redacted.saturating_add(1);
         }
 
+        // Collect secret Symbol-keyed property slots from `symbol_property_labels`
+        // (both data `value` and accessor `get`/`set`) and redact matching entries
+        // in `symbol_properties`.
+        let mut secret_symbol_slots: BTreeMap<u64, (bool, bool, bool)> = BTreeMap::new();
+        if let Some(serde_json::Value::Array(sym_labels)) = object.get("symbol_property_labels") {
+            for entry in sym_labels {
+                if let Some(map) = entry.as_object()
+                    && let Some(symbol_id) =
+                        map.get("symbol_id").and_then(serde_json::Value::as_u64)
+                {
+                    let redact_value = map.get("value").is_some_and(json_label_is_secret);
+                    let redact_get = map.get("get").is_some_and(json_label_is_secret);
+                    let redact_set = map.get("set").is_some_and(json_label_is_secret);
+                    if redact_value || redact_get || redact_set {
+                        let slot = secret_symbol_slots
+                            .entry(symbol_id)
+                            .or_insert((false, false, false));
+                        slot.0 |= redact_value;
+                        slot.1 |= redact_get;
+                        slot.2 |= redact_set;
+                    }
+                }
+            }
+        }
+        if !secret_symbol_slots.is_empty()
+            && let Some(serde_json::Value::Array(sym_props)) = object.get_mut("symbol_properties")
+        {
+            for entry in sym_props {
+                if let Some(map) = entry.as_object_mut()
+                    && let Some(symbol_id) =
+                        map.get("symbol_id").and_then(serde_json::Value::as_u64)
+                    && let Some(&(redact_value, redact_get, redact_set)) =
+                        secret_symbol_slots.get(&symbol_id)
+                {
+                    if redact_value && let Some(slot) = map.get_mut("value") {
+                        *slot = serde_json::Value::String("[redacted:secret]".to_string());
+                        redacted = redacted.saturating_add(1);
+                    }
+                    if redact_get && let Some(slot) = map.get_mut("get") {
+                        *slot = serde_json::Value::String("[redacted:secret]".to_string());
+                        redacted = redacted.saturating_add(1);
+                    }
+                    if redact_set && let Some(slot) = map.get_mut("set") {
+                        *slot = serde_json::Value::String("[redacted:secret]".to_string());
+                        redacted = redacted.saturating_add(1);
+                    }
+                }
+            }
+        }
+
         redacted
     }
 
@@ -7227,6 +7309,33 @@ mod engine {
         Ok((value, redacted))
     }
 
+    fn format_robot_inspection_response(
+        tick: u64,
+        snapshot: &InterpreterStateSnapshot,
+        redact_secret_values: bool,
+    ) -> Result<String, String> {
+        let (snapshot_json, redacted_count) =
+            redact_state_snapshot_json(snapshot, redact_secret_values)?;
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "kind".to_string(),
+            serde_json::Value::String("inspection".to_string()),
+        );
+        payload.insert("tick".to_string(), serde_json::Value::from(tick));
+        payload.insert("snapshot".to_string(), snapshot_json);
+        if redact_secret_values {
+            payload.insert(
+                "secret_values_redacted".to_string(),
+                serde_json::Value::from(redacted_count),
+            );
+        }
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("ok".to_string(), serde_json::Value::Bool(true));
+        envelope.insert("payload".to_string(), serde_json::Value::Object(payload));
+        serde_json::to_string(&serde_json::Value::Object(envelope))
+            .map_err(|error| format!("serialize robot inspection response: {error}"))
+    }
+
     fn redact_robot_response_line(
         line: &str,
         redact_secret_values: bool,
@@ -7269,6 +7378,7 @@ mod engine {
         clock_epoch_ms: Option<i64>,
         host_effect_transcript: Vec<(HostIoRequest, HostIoOutcome)>,
         use_regenerating_recorder: bool,
+        preserve_runtime_module_loads: bool,
         process: Option<CapturedProcessReplay>,
         host_io_exception_provenance: HostIoExceptionProvenance,
     }
@@ -7398,6 +7508,7 @@ mod engine {
                 host_effect_transcript: payload.host_effect_transcript.clone(),
                 use_regenerating_recorder: payload.capability_ceiling.is_some()
                     && payload.process.is_none(),
+                preserve_runtime_module_loads,
                 process: payload.process.clone(),
                 host_io_exception_provenance: payload.host_io_exception_provenance,
             })
@@ -7407,6 +7518,7 @@ mod engine {
             if self.host_effect_transcript.is_empty()
                 && self.process.is_none()
                 && self.clock_epoch_ms.is_none()
+                && !self.preserve_runtime_module_loads
             {
                 Some(ReplayStateProducer::new(
                     self.ir3.clone(),
@@ -7774,7 +7886,7 @@ mod engine {
                     Some(producer) => RobotSession::new_with_producer(debugger, producer),
                     None => RobotSession::new(debugger),
                 };
-                let mut cached_snapshots: BTreeMap<u64, InterpreterStateSnapshot> = BTreeMap::new();
+                let mut cached_inspection_lines: BTreeMap<u64, String> = BTreeMap::new();
                 let mut responses = Vec::with_capacity(request.lines.len());
 
                 for line in &request.lines {
@@ -7795,42 +7907,30 @@ mod engine {
                             serde_json::to_string(&response).map_err(|error| {
                                 format!("serialize robot error response: {error}")
                             })?
-                        } else if let Some(snapshot) = cached_snapshots.get(&resolved_tick) {
-                            let response = RobotResponse {
-                                ok: true,
-                                payload: Some(RobotResponsePayload::Inspection {
-                                    tick: resolved_tick,
-                                    snapshot: Box::new(snapshot.clone()),
-                                }),
-                                error: None,
-                            };
-                            serde_json::to_string(&response).map_err(|error| {
-                                format!("serialize cached robot inspection response: {error}")
-                            })?
+                        } else if let Some(cached) = cached_inspection_lines.get(&resolved_tick) {
+                            cached.clone()
                         } else if session
                             .debugger()
                             .interpreter_state_at_tick(resolved_tick)
                             .is_some()
                         {
-                            session.handle_line(line)
+                            let raw = session.handle_line(line);
+                            redact_robot_response_line(&raw, request.redact_secret_values)?
                         } else if let Ok(prepared) = &prepared_core {
                             if prepared.pure_replay_state_producer().is_some() {
-                                session.handle_line(line)
+                                let raw = session.handle_line(line);
+                                redact_robot_response_line(&raw, request.redact_secret_values)?
                             } else {
                                 match prepared.snapshot_at(resolved_tick) {
                                     Ok(snapshot) => {
-                                        cached_snapshots.insert(resolved_tick, snapshot.clone());
-                                        let response = RobotResponse {
-                                            ok: true,
-                                            payload: Some(RobotResponsePayload::Inspection {
-                                                tick: resolved_tick,
-                                                snapshot: Box::new(snapshot),
-                                            }),
-                                            error: None,
-                                        };
-                                        serde_json::to_string(&response).map_err(|error| {
-                                            format!("serialize robot inspection response: {error}")
-                                        })?
+                                        let formatted = format_robot_inspection_response(
+                                            resolved_tick,
+                                            &snapshot,
+                                            request.redact_secret_values,
+                                        )?;
+                                        cached_inspection_lines
+                                            .insert(resolved_tick, formatted.clone());
+                                        formatted
                                     }
                                     Err(error) => {
                                         let response = RobotResponse {
@@ -7864,12 +7964,10 @@ mod engine {
                             })?
                         }
                     } else {
-                        session.handle_line(line)
+                        let raw = session.handle_line(line);
+                        redact_robot_response_line(&raw, request.redact_secret_values)?
                     };
-                    responses.push(redact_robot_response_line(
-                        &response_line,
-                        request.redact_secret_values,
-                    )?);
+                    responses.push(response_line);
                 }
 
                 Ok(responses)
@@ -13328,9 +13426,10 @@ box.public_label + ':' + (t1 >= 0);
                         >= 1
                 );
 
-                // Directly verify surgical redaction across all 5 IFC-labeled HeapObject wire slots
+                // Directly verify surgical redaction across all 6 IFC-labeled HeapObject wire slots
                 // (property_labels, derived_constructor_parent_label, ES2022 PrivateElement::Field,
-                // WeakRefTarget, and RegExpStringIteratorSlots) while keeping Public peers intact.
+                // WeakRefTarget, RegExpStringIteratorSlots, and Symbol data+accessor property labels)
+                // while keeping Public peers intact.
                 let mut wire_obj = serde_json::json!({
                     "properties": {
                         "secret_prop": "SECRET_PROP_VALUE",
@@ -13374,12 +13473,48 @@ box.public_label + ':' + (t1 >= 0);
                             "full_unicode": false,
                             "done": false
                         }
-                    }
+                    },
+                    "symbol_properties": [
+                        {
+                            "symbol_id": 7,
+                            "kind": "data",
+                            "value": "SECRET_SYM_DATA_VALUE"
+                        },
+                        {
+                            "symbol_id": 8,
+                            "kind": "accessor",
+                            "get": "SECRET_SYM_GETTER",
+                            "set": "PUBLIC_SYM_SETTER"
+                        },
+                        {
+                            "symbol_id": 9,
+                            "kind": "data",
+                            "value": "PUBLIC_SYM_DATA_VALUE"
+                        }
+                    ],
+                    "symbol_property_labels": [
+                        {
+                            "symbol_id": 7,
+                            "kind": "data",
+                            "value": "Secret"
+                        },
+                        {
+                            "symbol_id": 8,
+                            "kind": "accessor",
+                            "get": "TopSecret",
+                            "set": "Public"
+                        },
+                        {
+                            "symbol_id": 9,
+                            "kind": "data",
+                            "value": "Public"
+                        }
+                    ]
                 });
                 let wire_redacted = redact_secret_heap_object_fields(
                     wire_obj.as_object_mut().expect("wire JSON object"),
                 );
-                assert_eq!(wire_redacted, 5, "all 5 secret slots must be redacted");
+                assert_eq!(wire_redacted, 7, "all 7 secret slots must be redacted");
                 let wire_text = serde_json::to_string(&wire_obj).expect("serialize wire object");
                 for secret_val in [
                     "SECRET_PROP_VALUE",
@@ -13387,6 +13522,8 @@ box.public_label + ':' + (t1 >= 0);
                     "SECRET_PRIVATE_FIELD",
                     "SECRET_WEAKREF_TARGET",
                     "SECRET_REGEX_SUBJECT",
+                    "SECRET_SYM_DATA_VALUE",
+                    "SECRET_SYM_GETTER",
                 ] {
                     assert!(
                         !wire_text.contains(secret_val),
@@ -13395,6 +13532,8 @@ box.public_label + ':' + (t1 >= 0);
                 }
                 assert!(wire_text.contains("PUBLIC_PROP_VALUE"));
                 assert!(wire_text.contains("PUBLIC_PRIVATE_FIELD"));
+                assert!(wire_text.contains("PUBLIC_SYM_SETTER"));
+                assert!(wire_text.contains("PUBLIC_SYM_DATA_VALUE"));
             });
         }
 
@@ -15325,5 +15464,110 @@ mod tests {
             require_policy_equivalence: false,
         };
         assert!(oversized_robot.validate().is_err());
+
+        // Verify parent-side NativeTimeTravelReport::validate_for_request rejects
+        // every contradictory or mismatched worker field.
+        let sha = "a".repeat(64);
+        let ir3 = "b".repeat(64);
+        let valid_req = NativeTimeTravelRequest {
+            tick: Some(1),
+            why_tick: Some(1),
+            checkpoint_interval: Some(16),
+            include_events: false,
+            capture_state_snapshot: true,
+            redact_secret_values: true,
+            breakpoints: Vec::new(),
+            require_policy_equivalence: false,
+        };
+        let valid_report = NativeTimeTravelReport {
+            schema_version: NATIVE_TIME_TRAVEL_REPORT_SCHEMA.to_string(),
+            execution_kind: "native_time_travel".to_string(),
+            verification_scope: "guest_execution".to_string(),
+            capture_payload_sha256: sha.clone(),
+            policy_equivalence_certified: false,
+            state_snapshot_verified: true,
+            baseline: NativeReplayOutcome {
+                schema_version: NATIVE_REPLAY_OUTCOME_SCHEMA.to_string(),
+                replay_kind: "native_reexecution".to_string(),
+                verification_scope: "guest_execution".to_string(),
+                module_load_disabled: true,
+                matched: true,
+                divergences: Vec::new(),
+                captured_trace_id: "t".to_string(),
+                replay_trace_id: "t".to_string(),
+                captured_terminal_state: NativeReplayTerminalState::Completed,
+                replay_terminal_state: NativeReplayTerminalState::Completed,
+                terminal_state_match: true,
+                ir3_hash_match: Some(true),
+                ir4_witness_match: Some(true),
+                execution_value_match: Some(true),
+                instruction_count_match: Some(true),
+                console_match: true,
+                host_effects_match: true,
+                nondeterminism_trace_match: Some(true),
+                lane_match: Some(true),
+                exit_code_match: Some(true),
+                exception_value_match: None,
+                decisions_match: Some(true),
+                policy_comparison_note: "ok".to_string(),
+            },
+            ir3_hash: ir3,
+            selected_tick: 1,
+            total_ticks: 2,
+            why_tick: 1,
+            virtual_ts: 1,
+            checkpoint_interval: 16,
+            checkpoint_count: 1,
+            last_rerun_steps: 1,
+            cursor_state: serde_json::json!({"tick": 1}),
+            total_debugger_events: 2,
+            events_truncated: false,
+            events_at_tick: Vec::new(),
+            events: Vec::new(),
+            why_report: serde_json::json!({"verdict": "ok"}),
+            breakpoint_hits: Vec::new(),
+            state_snapshot: Some(serde_json::json!({"tick": 1})),
+            state_snapshot_unavailable_reason: None,
+            secret_values_redacted: 0,
+            note: "ok".to_string(),
+        };
+        valid_report
+            .validate_for_request(&sha, &valid_req)
+            .expect("valid time-travel report must pass");
+
+        // Wrong tick vs requested tick
+        let mut wrong_tick = valid_report.clone();
+        wrong_tick.selected_tick = 2;
+        assert!(wrong_tick.validate_for_request(&sha, &valid_req).is_err());
+
+        // Wrong why_tick vs requested why_tick
+        let mut wrong_why = valid_report.clone();
+        wrong_why.why_tick = 2;
+        assert!(wrong_why.validate_for_request(&sha, &valid_req).is_err());
+
+        // Unexpected breakpoint hit when no breakpoints were requested
+        let mut bogus_hit = valid_report.clone();
+        bogus_hit.breakpoint_hits.push(serde_json::json!({"id": 1}));
+        assert!(bogus_hit.validate_for_request(&sha, &valid_req).is_err());
+
+        // Invalid ir3_hash
+        let mut bad_ir3 = valid_report.clone();
+        bad_ir3.ir3_hash = "not-hex".to_string();
+        assert!(bad_ir3.validate_for_request(&sha, &valid_req).is_err());
+
+        // events_truncated true when include_events is false
+        let mut bad_trunc = valid_report.clone();
+        bad_trunc.events_truncated = true;
+        assert!(bad_trunc.validate_for_request(&sha, &valid_req).is_err());
+
+        // Missing unavailable reason when capture_state_snapshot=true produced None
+        let mut missing_reason = valid_report;
+        missing_reason.state_snapshot = None;
+        missing_reason.state_snapshot_verified = false;
+        assert!(
+            missing_reason
+                .validate_for_request(&sha, &valid_req)
+                .is_err()
+        );
     }
 }

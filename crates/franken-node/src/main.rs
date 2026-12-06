@@ -30936,7 +30936,9 @@ fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
     use std::io::{BufRead as _, Read as _};
 
     // Bound raw stdin consumption at the reader layer so an adversarial single
-    // line without newlines cannot allocate unbounded memory before checks run.
+    // line without newlines cannot allocate unbounded memory before checks run,
+    // and check byte limits before UTF-8 decoding so a multi-byte sequence cut
+    // by `take()` still reports the exact byte-limit error.
     let max_raw_bytes = ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
         .saturating_add(ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES.saturating_mul(2));
     let stdin = std::io::stdin();
@@ -30944,10 +30946,11 @@ fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
     let mut lines = Vec::new();
     let mut total_bytes = 0_usize;
     let mut raw_bytes = 0_usize;
+    let mut buf = Vec::new();
     loop {
-        let mut line = String::new();
+        buf.clear();
         let bytes = reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut buf)
             .context("failed reading native time-travel --robot command from stdin")?;
         if bytes == 0 {
             break;
@@ -30965,6 +30968,8 @@ fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
                 ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES
             );
         }
+        let line = String::from_utf8(std::mem::take(&mut buf))
+            .context("native time-travel --robot input must be valid UTF-8")?;
         let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
         total_bytes = total_bytes.saturating_add(trimmed.len());
         if total_bytes > ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES {
@@ -31086,6 +31091,23 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
                 "native time-travel --robot requires a verified native replay capture",
             );
         };
+        match capture.terminal_state() {
+            Ok(ops::native_replay::NativeReplayTerminalState::Completed) => {}
+            Ok(_) => {
+                return incident_fail(
+                    "incident.replay",
+                    args.json,
+                    "native time-travel --robot requires a completed native capture (failure-prefix captures carry no finalized nondeterminism cursor)",
+                );
+            }
+            Err(error) => {
+                return incident_fail(
+                    "incident.replay",
+                    args.json,
+                    anyhow::anyhow!("native replay capture terminal state invalid: {error}"),
+                );
+            }
+        }
         let lines = match read_bounded_native_robot_lines() {
             Ok(lines) => lines,
             Err(err) => return incident_fail("incident.replay", args.json, err),
