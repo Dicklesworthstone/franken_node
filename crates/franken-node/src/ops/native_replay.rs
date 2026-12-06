@@ -7256,6 +7256,16 @@ mod engine {
             }
         }
 
+        if let Some(array_buffer) = object
+            .get_mut("array_buffer")
+            .and_then(serde_json::Value::as_object_mut)
+            && array_buffer.get("label").is_some_and(json_label_is_secret)
+            && let Some(bytes) = array_buffer.get_mut("bytes")
+        {
+            *bytes = serde_json::Value::String("[redacted:secret]".to_string());
+            redacted = redacted.saturating_add(1);
+        }
+
         redacted
     }
 
@@ -13426,10 +13436,10 @@ box.public_label + ':' + (t1 >= 0);
                         >= 1
                 );
 
-                // Directly verify surgical redaction across all 6 IFC-labeled HeapObject wire slots
+                // Directly verify surgical redaction across all 7 IFC-labeled HeapObject wire slots
                 // (property_labels, derived_constructor_parent_label, ES2022 PrivateElement::Field,
-                // WeakRefTarget, RegExpStringIteratorSlots, and Symbol data+accessor property labels)
-                // while keeping Public peers intact.
+                // WeakRefTarget, RegExpStringIteratorSlots, Symbol data+accessor property labels,
+                // and ArrayBufferBacking) while keeping Public peers intact.
                 let mut wire_obj = serde_json::json!({
                     "properties": {
                         "secret_prop": "SECRET_PROP_VALUE",
@@ -13509,12 +13519,19 @@ box.public_label + ':' + (t1 >= 0);
                             "kind": "data",
                             "value": "Public"
                         }
-                    ]
+                    ],
+                    "array_buffer": {
+                        "bytes": [83, 69, 67, 82, 69, 84],
+                        "label": "Secret",
+                        "max_byte_length": null,
+                        "detached": false,
+                        "views": []
+                    }
                 });
                 let wire_redacted = redact_secret_heap_object_fields(
                     wire_obj.as_object_mut().expect("wire JSON object"),
                 );
-                assert_eq!(wire_redacted, 7, "all 7 secret slots must be redacted");
+                assert_eq!(wire_redacted, 8, "all 8 secret slots must be redacted");
                 let wire_text = serde_json::to_string(&wire_obj).expect("serialize wire object");
                 for secret_val in [
                     "SECRET_PROP_VALUE",
@@ -13524,6 +13541,7 @@ box.public_label + ':' + (t1 >= 0);
                     "SECRET_REGEX_SUBJECT",
                     "SECRET_SYM_DATA_VALUE",
                     "SECRET_SYM_GETTER",
+                    "[83,69,67,82,69,84]",
                 ] {
                     assert!(
                         !wire_text.contains(secret_val),
@@ -13534,6 +13552,29 @@ box.public_label + ':' + (t1 >= 0);
                 assert!(wire_text.contains("PUBLIC_PRIVATE_FIELD"));
                 assert!(wire_text.contains("PUBLIC_SYM_SETTER"));
                 assert!(wire_text.contains("PUBLIC_SYM_DATA_VALUE"));
+
+                // Public ArrayBufferBacking bytes must remain intact.
+                let mut public_ab = serde_json::json!({
+                    "array_buffer": {
+                        "bytes": [79, 75],
+                        "label": "Public",
+                        "max_byte_length": null,
+                        "detached": false,
+                        "views": []
+                    }
+                });
+                assert_eq!(
+                    redact_secret_heap_object_fields(
+                        public_ab
+                            .as_object_mut()
+                            .expect("public array buffer object")
+                    ),
+                    0
+                );
+                assert_eq!(
+                    public_ab["array_buffer"]["bytes"],
+                    serde_json::json!([79, 75])
+                );
             });
         }
 
