@@ -3188,8 +3188,8 @@ mod engine {
     use frankenengine_engine::security_epoch::SecurityEpoch;
     use frankenengine_engine::time_travel_debugger::{
         Breakpoint, DebuggerEvent, DebuggerEventKind, InterpreterStateSnapshot,
-        ReplayStateProducer, RobotRequest, RobotResponse, RobotResponsePayload, RobotSession,
-        SECRET_LABEL_LEVEL, TimeTravelDebugger,
+        ReplayStateProducer, RobotRequest, RobotResponse, RobotSession, SECRET_LABEL_LEVEL,
+        TimeTravelDebugger,
     };
     use frankenengine_extension_host::host_effect_journal::{
         HostEffectJournalAttemptRecord, HostEffectJournalEntry, HostEffectJournalError,
