@@ -3009,13 +3009,17 @@ fn const_string_read(mut node: Node<'_>) -> bool {
 /// A stored filename is a primitive value with a specific metadata origin,
 /// not an ordinary inferred string. Keep its declaration separately from the
 /// nested-call proof, and reuse the original lookup operand when capturing a
-/// later exact identifier load. General filename aliases remain opaque.
+/// later exact identifier load. Immutable aliases inherit that origin while
+/// keeping their own initialization and lexical-scope bounds.
 #[derive(Clone, Copy)]
 struct ResolvedFilenameValue<'tree> {
     call: Node<'tree>,
     argument: Node<'tree>,
+    /// The original metadata-producing declarator, never an alias declarator.
     declaration: Node<'tree>,
+    available_after: usize,
     scope_end: usize,
+    alias_depth: usize,
 }
 
 #[derive(Default)]
@@ -3051,7 +3055,8 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
                     node.child_by_field_name("value"),
                 )
                 && name.kind() == "identifier"
-                && let Some((call, argument)) = nested_require_resolution(value, source, loaders)
+                && (nested_require_resolution(value, source, loaders).is_some()
+                    || runtime_operand(value).kind() == "identifier")
             {
                 if candidates.len() >= MAX_SITES {
                     return Err(limit());
@@ -3059,12 +3064,9 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
                 candidates.push((
                     name.utf8_text(source.as_bytes()).unwrap_or(""),
                     name.id(),
-                    ResolvedFilenameValue {
-                        call,
-                        argument,
-                        declaration: node,
-                        scope_end: scope.end_byte(),
-                    },
+                    node,
+                    value,
+                    scope.end_byte(),
                 ));
             }
             if !erased
@@ -3098,12 +3100,44 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
                 }
                 if !cursor.goto_parent() {
                     let mut bindings = Self::default();
-                    for (name, declaration_name, value) in candidates {
+                    for (name, declaration_name, declaration, initializer, scope_end) in candidates
+                    {
                         // A second declaration, shadow, write or unclassified
                         // use invalidates the name throughout the module.
-                        if non_reads.get(name) == Some(&Some(declaration_name)) {
-                            bindings.values.insert(name, value);
+                        if non_reads.get(name) != Some(&Some(declaration_name)) {
+                            continue;
                         }
+                        let value = if let Some((call, argument)) =
+                            nested_require_resolution(initializer, source, loaders)
+                        {
+                            ResolvedFilenameValue {
+                                call,
+                                argument,
+                                declaration,
+                                available_after: declaration.end_byte(),
+                                scope_end,
+                                alias_depth: 0,
+                            }
+                        } else {
+                            // Process declarations in source order. An alias
+                            // must copy a proved, already initialized primitive
+                            // within the parent's scope; no fixed-point inference
+                            // may turn forward references or cycles into authority.
+                            let Some(origin) = bindings.get(initializer, declaration, source)
+                            else {
+                                continue;
+                            };
+                            if origin.alias_depth >= MAX_STRING_EXPRESSION_DEPTH {
+                                continue;
+                            }
+                            ResolvedFilenameValue {
+                                available_after: declaration.end_byte(),
+                                scope_end,
+                                alias_depth: origin.alias_depth + 1,
+                                ..origin
+                            }
+                        };
+                        bindings.values.insert(name, value);
                     }
                     return Ok(bindings);
                 }
@@ -3125,7 +3159,7 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
         let value = self
             .values
             .get(operand.utf8_text(source.as_bytes()).ok()?)?;
-        (call.start_byte() >= value.declaration.end_byte() && call.end_byte() <= value.scope_end)
+        (call.start_byte() >= value.available_after && call.end_byte() <= value.scope_end)
             .then_some(*value)
     }
 }
@@ -3935,8 +3969,9 @@ fn scan(
 /// must either nest it directly or separately prove an immutable declaration.
 /// The ordinary walk still visits the call independently, retaining metadata
 /// routes and checking loader bindings for mutation, shadowing and escape.
-/// Arbitrary returned strings, call/apply, expressions around the result and
-/// filename alias chains do not establish this origin.
+/// Arbitrary returned strings, call/apply and expressions around the result
+/// do not establish this origin. Filename aliases require the separate
+/// bounded immutable-binding proof above.
 fn nested_require_resolution<'tree>(
     operand: Node<'tree>,
     source: &str,
@@ -6616,7 +6651,7 @@ mod tests {
             "require(require.resolve('./dep.cjs',{paths:unknown}));",
             "require(require.resolve('./dep.cjs',{get paths(){return ['.'];}}));",
             "require(require.resolve.call(require,'./dep.cjs'));",
-            "const resolved=require.resolve('./dep.cjs'); const alias=resolved; require(alias);",
+            "const resolved=require.resolve('./dep.cjs'); let alias=resolved; require(alias);",
             "require.resolve=other; require(require.resolve('./dep.cjs'));",
             "const load=require; load.resolve=other; load(load.resolve('./dep.cjs'));",
             "const lookup=require.resolve; function shadow(lookup) {require(lookup('./dep.cjs'));}",
@@ -6938,13 +6973,179 @@ mod tests {
     }
 
     #[test]
+    fn stored_filename_aliases_retain_original_metadata_and_capsule_authority() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            "const filename=require.resolve('dual'); const first=filename; {const second=(first); require(second); require(second);} const data=require.resolve('./data.json'), selected=data; require(selected);",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/package.json",
+            r#"{"exports":{"require":"./entry.cjs","import":"./wrong.mjs"}}"#,
+        );
+        put(
+            root.path(),
+            "node_modules/dual/entry.cjs",
+            "const filename=require.resolve('./child.cjs'); const selected=filename; module.exports=require(selected);",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/child.cjs",
+            "module.exports=42;",
+        );
+        put(
+            root.path(),
+            "node_modules/dual/wrong.mjs",
+            "export default 0;",
+        );
+        put(root.path(), "data.json", r#"{"answer":43}"#);
+        let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(captured.report.fully_resolved, "{:?}", captured.report);
+        assert_eq!(
+            paths(&captured),
+            [
+                "app.cjs",
+                "data.json",
+                "node_modules/dual/child.cjs",
+                "node_modules/dual/entry.cjs",
+            ]
+        );
+        let aliased: Vec<_> = captured
+            .report
+            .edges
+            .iter()
+            .filter(|edge| edge.resolved_filename_binding.is_some())
+            .collect();
+        assert_eq!(aliased.len(), 4);
+        for edge in aliased {
+            let declaration = edge.resolved_filename_binding.as_ref().unwrap();
+            let lookup = edge.resolved_filename_request.as_ref().unwrap();
+            assert!(declaration.start_byte < lookup.start_byte);
+            assert_eq!(declaration.end_byte, lookup.end_byte);
+            assert!(declaration.end_byte < edge.site.start_byte);
+            assert!(!edge.dirname_request && !edge.normalized_dirname_request);
+            assert!(edge.commonjs_search.is_none());
+            assert!(captured.report.edges.iter().any(|metadata| {
+                metadata.kind == LoadKind::RequireResolve
+                    && metadata.importer == edge.importer
+                    && metadata.site == *lookup
+                    && metadata.target == edge.target
+                    && metadata.conditions == edge.conditions
+            }));
+        }
+        let encoded = capsule::encode(&captured).unwrap();
+        for path in ["app.cjs", "node_modules/dual/child.cjs"] {
+            put(
+                root.path(),
+                path,
+                "throw Error('live source must not be read');",
+            );
+        }
+        let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(replayed.report(), captured.report());
+    }
+
+    #[test]
+    fn stored_filename_aliases_preserve_metadata_recipes_and_typed_origins() {
+        for (entry, source, target) in [
+            (
+                "nested/app.cjs",
+                "const filename=require.resolve('./value.cjs',{paths:['missing','first','second']}); const alias=filename; require(alias);",
+                "first/value.cjs",
+            ),
+            (
+                "nested/app.cjs",
+                "const filename=require.resolve(__dirname + '/../dep.cjs'); const alias=filename; require(alias);",
+                "dep.cjs",
+            ),
+            (
+                "app.cts",
+                "const filename:string=(require.resolve('./dep.cjs') as string); const alias:string=(filename as string); const selected:string=<string>alias; require(selected);",
+                "dep.cjs",
+            ),
+            (
+                "app.mjs",
+                "import {createRequire} from 'node:module'; const load=createRequire(import.meta.url); const filename=load.resolve('./dep.cjs'); const alias=filename; load(alias);",
+                "dep.cjs",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), entry, source);
+            put(root.path(), "dep.cjs", "module.exports=42;");
+            put(root.path(), "first/value.cjs", "module.exports=43;");
+            put(root.path(), "second/value.cjs", "module.exports=99;");
+            let captured = capture(root.path(), entry, GraphOptions::default()).unwrap();
+            assert!(
+                captured.report.diagnostics.is_empty(),
+                "{source}: {:?}",
+                captured.report
+            );
+            let load = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.resolved_filename_binding.is_some())
+                .unwrap();
+            assert_eq!(load.state, EdgeState::Resolved, "{source}");
+            assert_eq!(load.target.as_ref().unwrap().path, target, "{source}");
+            assert!(load.commonjs_search.is_none());
+        }
+    }
+
+    #[test]
+    fn stored_filename_alias_inference_has_a_bounded_chain_depth() {
+        for depth in [MAX_STRING_EXPRESSION_DEPTH, MAX_STRING_EXPRESSION_DEPTH + 1] {
+            let root = tempfile::tempdir().unwrap();
+            let mut source = "const alias0=require.resolve('./dep.cjs');".to_owned();
+            for index in 1..=depth {
+                source.push_str(&format!("const alias{index}=alias{};", index - 1));
+            }
+            source.push_str(&format!("require(alias{depth});"));
+            put(root.path(), "app.cjs", &source);
+            put(root.path(), "dep.cjs", "module.exports=42;");
+            let captured = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let within_limit = depth == MAX_STRING_EXPRESSION_DEPTH;
+            assert_eq!(captured.report.fully_resolved, within_limit);
+            let load = captured
+                .report
+                .edges
+                .iter()
+                .find(|edge| edge.kind == LoadKind::Require)
+                .unwrap();
+            assert_eq!(load.resolved_filename_binding.is_some(), within_limit);
+            if within_limit {
+                assert_eq!(load.state, EdgeState::Resolved);
+                assert_eq!(load.target.as_ref().unwrap().path, "dep.cjs");
+            } else {
+                assert_eq!(load.state, EdgeState::NonLiteral);
+                assert!(load.target.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn stored_require_resolve_filenames_refuse_mutable_shadowed_or_unproved_bindings() {
         for source in [
             "let filename=require.resolve('./dep.cjs'); require(filename);",
             "var filename=require.resolve('./dep.cjs'); require(filename);",
             "const filename=require.resolve('./dep.cjs'); filename='./other.cjs'; require(filename);",
             "const filename=require.resolve('./dep.cjs'); filename++; require(filename);",
-            "const filename=require.resolve('./dep.cjs'); const alias=filename; require(alias);",
+            "const filename=require.resolve('./dep.cjs'); let alias=filename; require(alias);",
+            "const filename=require.resolve('./dep.cjs'); const alias=filename; alias='./other.cjs'; require(alias);",
+            "let filename=require.resolve('./dep.cjs'); const alias=filename; require(alias);",
+            "const filename=require.resolve('./dep.cjs'); const alias=filename; filename='./other.cjs'; require(alias);",
+            "const alias=filename; const filename=require.resolve('./dep.cjs'); require(alias);",
+            "const filename=require.resolve('./dep.cjs'); require(alias); const alias=filename;",
+            "{const filename=require.resolve('./dep.cjs');} const alias=filename; require(alias);",
+            "const filename=require.resolve('./dep.cjs'); {const alias=filename;} require(alias);",
+            "const filename=require.resolve('./dep.cjs'); {const alias=filename;} {const selected=alias; require(selected);}",
+            "const filename=require.resolve('./dep.cjs'); const alias=filename; function f(alias){return require(alias);}",
+            "const filename=require.resolve('./dep.cjs'); const alias=filename; const selected=alias; function f(filename){return require(selected);}",
+            "const filename=require.resolve('./dep.cjs'); const alias=flag?filename:'./other.cjs'; require(alias);",
+            "const filename=require.resolve('./dep.cjs'); const alias=filename+''; require(alias);",
+            "const filename=require.resolve('./dep.cjs'); const alias=(observe(),filename); require(alias);",
             "const [filename]=[require.resolve('./dep.cjs')]; require(filename);",
             "const filename=flag?require.resolve('./dep.cjs'):require.resolve('./other.cjs'); require(filename);",
             "const filename=(require.resolve('./dep.cjs'),'./other.cjs'); require(filename);",
