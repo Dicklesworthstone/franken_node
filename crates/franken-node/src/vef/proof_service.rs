@@ -2793,4 +2793,143 @@ mod tests {
             .expect_err("tampered Merkle inclusion path must fail");
         assert_eq!(tamper_err.code, error_codes::ERR_VEF_PROOF_VERIFY);
     }
+
+    #[test]
+    fn independent_sdk_verifies_product_generated_merkle_windows() {
+        use frankenengine_verifier_sdk::vef::{
+            VEF_SERVICE_PROOF_INPUT_SCHEMA, vef_input_commitment, verify_vef_service_proof,
+        };
+
+        let signing_key = SigningKey::from_bytes(&[0x5a_u8; 32]);
+        let mut service =
+            VefProofService::new(ProofServiceConfig::ed25519_merkle_signing(&signing_key));
+        for count in [1_usize, 2, 3, 5] {
+            let input = ProofInputEnvelope {
+                schema_version: PROOF_SERVICE_SCHEMA_VERSION.to_string(),
+                job_id: "job-sdk-vector".to_string(),
+                window_id: "window-sdk-vector".to_string(),
+                tier: WorkloadTier::Critical,
+                trace_id: "trace-é".to_string(),
+                receipt_start_index: 7,
+                receipt_end_index: 6 + count as u64,
+                checkpoint_id: None,
+                chain_head_hash: format!("sha256:{}", "aa".repeat(32)),
+                checkpoint_commitment_hash: None,
+                policy_hash: format!("sha256:{}", "bb".repeat(32)),
+                policy_predicates: vec![
+                    "deny:network".to_string(),
+                    "allow:fs".to_string(),
+                    "allow:fs".to_string(),
+                ],
+                receipt_hashes: (1..=count)
+                    .map(|index| format!("sha256:{}", format!("{:02x}", index * 0x11).repeat(32)))
+                    .collect(),
+                metadata: BTreeMap::from([
+                    ("10".to_string(), "ten".to_string()),
+                    ("2".to_string(), "two".to_string()),
+                    ("unicode".to_string(), "é".to_string()),
+                ]),
+            };
+            let expected = input.commitment_hash().expect("product input commitment");
+            let input_bytes = serde_json::to_vec(&input).expect("serialize retained request");
+            assert_eq!(
+                vef_input_commitment(&input_bytes).expect("independent input commitment"),
+                expected
+            );
+            let proof = service
+                .generate_proof(&input, None, 1_705_000_010_000)
+                .expect("generate actual product proof");
+            let transport = serde_json::to_vec(&serde_json::json!({
+                "schema_version": VEF_SERVICE_PROOF_INPUT_SCHEMA,
+                "service_input": input,
+                "service_output": proof,
+            }))
+            .expect("serialize product proof transport");
+            let verified =
+                verify_vef_service_proof(&transport, &signing_key.verifying_key(), &expected)
+                    .expect("independent SDK must verify the product's exact wire contract");
+            assert_eq!(verified.input_commitment_hash, expected);
+            assert_eq!(verified.receipt_count, count);
+            assert_eq!(verified.receipt_start_index, 7);
+            assert_eq!(verified.receipt_end_index, 6 + count as u64);
+            assert!(verified.signature_verified);
+            assert!(verified.receipt_inclusions_verified);
+            assert!(verified.expected_input_matched);
+            assert!(!verified.policy_compliance_verified);
+            assert!(!verified.execution_verified);
+            assert!(!verified.freshness_verified);
+
+            if count == 3 {
+                // Independently calculated SHA-256 vector, not values produced
+                // by either Rust implementation under test. It fixes struct
+                // field order, UTF-8 lengths, numeric-looking map-key order,
+                // predicate sorting/deduplication, and odd-leaf duplication.
+                assert_eq!(
+                    expected,
+                    "sha256:63da8ad81bb919d29647eb1c0803c3c9b5cabfbada7b3a17d0e29f292622db78"
+                );
+                assert_eq!(
+                    verified.merkle_root,
+                    "sha256:2bebb038e7575990f7a25f099633a2030f3f30c009c7f8436f1b829051f36272"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn independent_sdk_rejects_valid_proof_substitution_and_legacy_hash_backends() {
+        use frankenengine_verifier_sdk::vef::{
+            VEF_SERVICE_PROOF_INPUT_SCHEMA, VefServiceProofError, verify_vef_service_proof,
+        };
+
+        let (input, _window, _job) = sample_request();
+        let expected = input.commitment_hash().expect("retained original request");
+        let signing_key = SigningKey::from_bytes(&[0x5a_u8; 32]);
+        let trusted_key = signing_key.verifying_key();
+        let mut service =
+            VefProofService::new(ProofServiceConfig::ed25519_merkle_signing(&signing_key));
+        let mut other_input = input.clone();
+        other_input.job_id.push_str("-another-authentic-request");
+        let other_proof = service
+            .generate_proof(&other_input, None, 1_705_000_010_000)
+            .expect("a second genuinely signed product proof");
+        let other_expected = other_input.commitment_hash().expect("second commitment");
+        let swapped = serde_json::to_vec(&serde_json::json!({
+            "schema_version": VEF_SERVICE_PROOF_INPUT_SCHEMA,
+            "service_input": other_input,
+            "service_output": other_proof,
+        }))
+        .expect("serialize second proof");
+        assert_eq!(
+            verify_vef_service_proof(&swapped, &trusted_key, &expected).unwrap_err(),
+            VefServiceProofError::CommitmentMismatch
+        );
+        verify_vef_service_proof(&swapped, &trusted_key, &other_expected)
+            .expect("the proof is valid when it is actually the caller's intended request");
+        let foreign_key = SigningKey::from_bytes(&[0xa5_u8; 32]).verifying_key();
+        assert_eq!(
+            verify_vef_service_proof(&swapped, &foreign_key, &other_expected).unwrap_err(),
+            VefServiceProofError::SignerNotTrusted
+        );
+
+        let mut legacy = VefProofService::new(ProofServiceConfig::reference_attestation_defaults());
+        for backend in [
+            ProofBackendId::HashAttestationV1,
+            ProofBackendId::DoubleHashAttestationV1,
+        ] {
+            let proof = legacy
+                .generate_proof(&input, Some(backend), 1_705_000_010_000)
+                .expect("legacy reference proof");
+            let transport = serde_json::to_vec(&serde_json::json!({
+                "schema_version": VEF_SERVICE_PROOF_INPUT_SCHEMA,
+                "service_input": input,
+                "service_output": proof,
+            }))
+            .expect("serialize legacy proof");
+            assert_eq!(
+                verify_vef_service_proof(&transport, &trusted_key, &expected).unwrap_err(),
+                VefServiceProofError::BackendUnsupported
+            );
+        }
+    }
 }

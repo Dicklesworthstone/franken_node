@@ -47,6 +47,9 @@ use frankenengine_verifier_sdk::resolution::{
     ResolutionReceiptError, validate_expected_resolution_hash, verify_signed_resolution_receipt,
     verify_signed_resolution_receipt_with_expected_hash,
 };
+use frankenengine_verifier_sdk::vef::{
+    MAX_VEF_SERVICE_PROOF_BYTES, validate_expected_vef_commitment, verify_vef_service_proof,
+};
 use frankenengine_verifier_sdk::{
     FN_LTV_HYBRID_SURVIVED_ALGO_DEATH, LongTermVerificationEvidence, LongTermWitnessTrustAnchor,
     MAX_SIGNED_SESSION_POLICY_BYTES, SignedSessionPolicy, SignedSessionPolicyError,
@@ -68,7 +71,7 @@ const LTV_INPUT_SCHEMA: &str = "franken-verifier/ltv-evidence-input/v1";
 const LTV_WITNESS_ANCHOR_DOMAIN: &[u8] = b"franken-verifier/ltv-witness-anchor/v1:";
 const MAX_LTV_WITNESS_ANCHOR_BYTES: usize = 64 * 1024;
 const EXTRACT_USAGE: &str = "franken-verifier extract-archive-proof --trusted-key-hex HEX --expected-session-nonce UUID --expected-admission-sha256 HEX [--expected-archive-root-sha256 HEX] < archive.json > proof.json";
-const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|native-session-archive-proof|native-session-drain-archive|capsule|signed-bundle|signed-session|resolution-receipt|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--expected-drain-archive-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
+const USAGE: &str = "franken-verifier verify --format incident-bundle|native-session-forensics|native-session-cold-archive|native-session-archive-proof|native-session-drain-archive|capsule|signed-bundle|signed-session|resolution-receipt|vef-service-proof|publisher-source|publisher-source-trust|counterfactual-receipt|counterfactual-incident|counterfactual-promotion|ltv-evidence --trusted-key-hex HEX [--trusted-session-policy FILE] [--trusted-run-key-hex HEX [--trusted-runtime-key-hex HEX]] [--signature-hex HEX] [--trusted-incident-key-hex HEX --expected-baseline-integrity-hash HEX] [--trusted-revocation-key-hex HEX --evaluation-time RFC3339 --max-revocation-age-secs SECONDS [--trusted-provenance-key-hex HEX]] [--expected-manifest-sha256 sha256:HEX [--expected-source-artifact-sha256 sha256:HEX] [--expected-graph-input-hash sha256:HEX]] [--expected-resolution-hash sha256:HEX] [--expected-input-commitment sha256:HEX] [--expected-session-nonce UUID --expected-admission-sha256 HEX] [--expected-archive-root-sha256 HEX] [--expected-drain-archive-sha256 HEX] [--graph-report FILE] [--timeline-from SEQUENCE] < artifact; fleet observations: franken-verifier verify --format fleet-quiescence-observations --trusted-fleet-policy FILE < artifact; committed fleet epoch: franken-verifier verify --format fleet-epoch-commit --trusted-fleet-policy FILE --trusted-coordinator-id ID --trusted-coordinator-key-hex HEX < artifact";
 
 #[derive(Debug)]
 struct PublisherTrustRequest {
@@ -92,6 +95,7 @@ struct Request {
     expected_archive_root: Option<String>,
     expected_drain_archive_sha256: Option<String>,
     expected_resolution_hash: Option<String>,
+    expected_vef_commitment: Option<String>,
     graph_report: Option<GraphReportRequest>,
     timeline_from: Option<std::num::NonZeroUsize>,
     session_policy: Option<SessionPolicyRequest>,
@@ -340,6 +344,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
     let mut expected_archive_root = None;
     let mut expected_drain_archive_sha256 = None;
     let mut expected_resolution_hash = None;
+    let mut expected_vef_commitment = None;
     let mut fleet_policy_path = None;
     let mut session_policy_path = None;
     let mut graph_report_path = None;
@@ -367,6 +372,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
             "--expected-archive-root-sha256" => &mut expected_archive_root,
             "--expected-drain-archive-sha256" => &mut expected_drain_archive_sha256,
             "--expected-resolution-hash" => &mut expected_resolution_hash,
+            "--expected-input-commitment" => &mut expected_vef_commitment,
             "--trusted-fleet-policy" => &mut fleet_policy_path,
             "--trusted-session-policy" => &mut session_policy_path,
             "--graph-report" => &mut graph_report_path,
@@ -394,6 +400,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
             | "signed-bundle"
             | "signed-session"
             | "resolution-receipt"
+            | "vef-service-proof"
             | "publisher-source"
             | "publisher-source-trust"
             | "counterfactual-receipt"
@@ -417,6 +424,14 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
             text.parse::<std::num::NonZeroUsize>().map_err(|_| usage())
         })
         .transpose()?;
+    match (format.as_str(), expected_vef_commitment.as_deref()) {
+        ("vef-service-proof", Some(commitment)) => {
+            validate_expected_vef_commitment(commitment)
+                .map_err(|error| failure(error.code(), "invalid expected VEF input commitment"))?;
+        }
+        ("vef-service-proof", None) | (_, Some(_)) => return Err(usage()),
+        (_, None) => {}
+    }
     if let Some(expected_hash) = &expected_resolution_hash {
         if format != "resolution-receipt" {
             return Err(failure(
@@ -761,6 +776,7 @@ fn arguments(args: &[String]) -> Result<Request, Failure> {
         expected_archive_root,
         expected_drain_archive_sha256,
         expected_resolution_hash,
+        expected_vef_commitment,
         graph_report,
         timeline_from,
         session_policy,
@@ -1261,6 +1277,23 @@ fn verify(request: &Request, bytes: &[u8]) -> Result<Value, Failure> {
                 "facts": verified,
             }))
         }
+        "vef-service-proof" => {
+            let expected = request.expected_vef_commitment.as_deref().ok_or_else(|| {
+                failure(
+                    "VEF_EXPECTED_COMMITMENT_INVALID",
+                    "expected VEF input is required",
+                )
+            })?;
+            let verified = verify_vef_service_proof(bytes, trusted_key, expected)
+                .map_err(|error| failure(error.code(), "VEF receipt-window verification failed"))?;
+            let mut facts = serde_json::to_value(&verified)
+                .map_err(|_| failure("OUTPUT_INVALID", "cannot encode verified VEF window"))?;
+            // Preserve exact u64 values across JavaScript and Python consumers.
+            facts["receipt_start_index"] = json!(verified.receipt_start_index.to_string());
+            facts["receipt_end_index"] = json!(verified.receipt_end_index.to_string());
+            facts["generated_at_millis"] = json!(verified.generated_at_millis.to_string());
+            Ok(json!({"scope": "authenticated_vef_receipt_window", "facts": facts}))
+        }
         "resolution-receipt" => {
             let receipt = match request.expected_resolution_hash.as_deref() {
                 Some(expected_hash) => verify_signed_resolution_receipt_with_expected_hash(
@@ -1678,6 +1711,7 @@ fn read_evidence(format: &str, input: &mut impl Read) -> Result<Vec<u8>, Failure
         "native-session-drain-archive" => MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES,
         "publisher-source" => MAX_PUBLISHER_SOURCE_INPUT_BYTES,
         "publisher-source-trust" => MAX_PUBLISHER_SOURCE_TRUST_INPUT_BYTES,
+        "vef-service-proof" => MAX_VEF_SERVICE_PROOF_BYTES,
         _ => MAX_INCIDENT_BUNDLE_BYTES,
     };
     let mut bytes = Vec::new();
@@ -1692,7 +1726,9 @@ fn read_evidence(format: &str, input: &mut impl Read) -> Result<Vec<u8>, Failure
     if bytes.len() > input_limit {
         return Err(failure(
             "INPUT_TOO_LARGE",
-            if format == "native-session-forensics" {
+            if format == "vef-service-proof" {
+                "VEF receipt-window evidence exceeds the 8 MiB input limit"
+            } else if format == "native-session-forensics" {
                 "native-session forensic evidence exceeds the 96 MiB input limit"
             } else if format == "native-session-drain-archive" {
                 "historical drain archive exceeds the 16 MiB input limit"
@@ -2373,6 +2409,7 @@ mod tests {
             expected_archive_root: None,
             expected_drain_archive_sha256: None,
             expected_resolution_hash: None,
+            expected_vef_commitment: None,
             graph_report: None,
             timeline_from: None,
             session_policy: None,
