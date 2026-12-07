@@ -1509,7 +1509,9 @@ fn verify_corpus_accepts_compatibility_report_kind() {
 
     // Fail-closed parity: a single `status == "error"` row must fail
     // `VCORPUS-REPORT-ZERO-ERRORED` even when overall/band/family floors,
-    // tracking, and ci_gate appear green.
+    // tracking, and ci_gate appear green. Update only `result_digest` here
+    // because `compute_compatibility_corpus_runtime_observations_digest`
+    // intentionally rejects non-pass/fail rows.
     let errored_file = temp.path().join("compatibility-report-errored.json");
     let mut errored_report = valid_compatibility_report();
     errored_report["per_test_results"][0]["status"] = serde_json::json!("error");
@@ -1523,7 +1525,13 @@ fn verify_corpus_accepts_compatibility_report_kind() {
             "investigation_status": "open"
         }
     ]);
-    refresh_compatibility_report_digest(&mut errored_report);
+    let errored_digest =
+        frankenengine_node::ops::close_condition::compute_compatibility_corpus_result_digest(
+            errored_report["per_test_results"]
+                .as_array()
+                .expect("errored per_test_results array"),
+        );
+    errored_report["corpus"]["result_digest"] = serde_json::json!(errored_digest);
     write_json_fixture(&errored_file, &errored_report);
     assert_verify_corpus_failed_invariant(
         &errored_file,
@@ -1551,6 +1559,33 @@ fn verify_corpus_accepts_compatibility_report_kind() {
             .iter()
             .any(|invariant| invariant["invariant_id"] == "VCORPUS-REPORT-ZERO-ERRORED"),
         "disguised errored row must still fail VCORPUS-REPORT-ZERO-ERRORED: {disguised_payload:#?}"
+    );
+
+    // Even with valid result + runtime-observation digests (only pass/fail rows),
+    // disguising a failed row as skipped in `totals` must trip
+    // `VCORPUS-REPORT-TOTAL-PARTITION` alone.
+    let misclassified_file = temp
+        .path()
+        .join("compatibility-report-misclassified-totals.json");
+    let mut misclassified_report = valid_compatibility_report();
+    misclassified_report["per_test_results"][0]["status"] = serde_json::json!("fail");
+    misclassified_report["totals"]["passed_test_cases"] = serde_json::json!(511);
+    misclassified_report["totals"]["failed_test_cases"] = serde_json::json!(0);
+    misclassified_report["totals"]["skipped_test_cases"] = serde_json::json!(1);
+    misclassified_report["totals"]["overall_pass_rate_pct"] = serde_json::json!(99.8);
+    misclassified_report["failing_tests_tracking"] = serde_json::json!([
+        {
+            "test_id": "compat-case-0000",
+            "investigation_bead_id": "bd-fail-check",
+            "investigation_status": "open"
+        }
+    ]);
+    refresh_compatibility_report_digest(&mut misclassified_report);
+    write_json_fixture(&misclassified_file, &misclassified_report);
+    assert_verify_corpus_failed_invariant(
+        &misclassified_file,
+        Some("compatibility-report"),
+        "VCORPUS-REPORT-TOTAL-PARTITION",
     );
 }
 
