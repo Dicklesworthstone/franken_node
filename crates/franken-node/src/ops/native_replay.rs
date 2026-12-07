@@ -284,7 +284,7 @@ impl NativeTimeTravelRobotRequest {
 pub fn read_bounded_native_robot_lines_from<R: std::io::Read>(
     input: R,
 ) -> Result<Vec<String>, String> {
-    use std::io::{BufRead as _, Read as _};
+    use std::io::BufRead as _;
 
     let max_raw_bytes = MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
         .saturating_add(MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES.saturating_mul(2));
