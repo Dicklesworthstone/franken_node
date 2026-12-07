@@ -278,6 +278,91 @@ impl NativeTimeTravelRobotRequest {
     }
 }
 
+/// Internal worker result retaining the verified baseline alongside the robot
+/// transcript. The supervising parent must authenticate this witness before
+/// releasing any response lines to its caller.
+#[cfg(feature = "engine")]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeTimeTravelRobotResult {
+    capture_payload_sha256: String,
+    baseline: NativeReplayOutcome,
+    responses: Vec<String>,
+}
+
+#[cfg(feature = "engine")]
+impl std::fmt::Debug for NativeTimeTravelRobotResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeTimeTravelRobotResult")
+            .field("capture_payload_sha256", &self.capture_payload_sha256)
+            .field("verification_scope", &self.baseline.verification_scope)
+            .field("baseline_matched", &self.baseline.matched)
+            .field("response_count", &self.responses.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
+impl NativeTimeTravelRobotResult {
+    fn validate_for_request(
+        &self,
+        expectation: &NativeReplayWorkerExpectation,
+        request: &NativeTimeTravelRobotRequest,
+    ) -> Result<(), String> {
+        request.validate()?;
+        let expected_scope = if request.require_policy_equivalence {
+            POLICY_EQUIVALENCE_SCOPE
+        } else {
+            "guest_execution"
+        };
+        expectation.validate_outcome(&self.baseline, expected_scope)?;
+        if self.capture_payload_sha256 != expectation.capture_payload_sha256
+            || !self.baseline.completed_guest_execution_matches()
+            || (request.require_policy_equivalence && !self.baseline.satisfies_policy_equivalence())
+        {
+            return Err(
+                "native time-travel robot worker did not certify this capture's requested baseline"
+                    .to_string(),
+            );
+        }
+
+        // Snapshot redaction replaces engine values with JSON markers, so
+        // validate the response envelope without deserializing private VM
+        // payloads into their original interpreter representation.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RobotResponseEnvelope {
+            ok: bool,
+            payload: Option<serde::de::IgnoredAny>,
+            error: Option<String>,
+        }
+
+        if self.responses.len() != request.lines.len()
+            || self.responses.iter().any(|line| {
+                if line.contains('\n') || line.contains('\r') {
+                    return true;
+                }
+                let Ok(response) = serde_json::from_str::<RobotResponseEnvelope>(line) else {
+                    return true;
+                };
+                if response.ok {
+                    response.payload.is_none() || response.error.is_some()
+                } else {
+                    response.payload.is_some()
+                        || !response.error.is_some_and(|error| !error.trim().is_empty())
+                }
+            })
+        {
+            return Err(
+                "native time-travel robot worker returned an invalid response transcript"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Read bounded NDJSON command lines for `incident replay --robot` from an
 /// arbitrary `Read` stream, enforcing raw/trimmed byte limits before UTF-8
 /// decoding so adversarial or split multi-byte streams cannot allocate
@@ -1774,7 +1859,7 @@ pub fn time_travel_robot(
     request: &NativeTimeTravelRobotRequest,
 ) -> Result<Vec<String>, String> {
     request.validate()?;
-    engine::time_travel_robot(capture, request)
+    engine::time_travel_robot(capture, request).map(|result| result.responses)
 }
 
 /// Supervised variant of [`time_travel_inspect`] sharing one owned-process
@@ -1841,7 +1926,7 @@ mod supervised {
         MAX_NATIVE_REPLAY_PAYLOAD_BYTES, MAX_NATIVE_REPLAY_TIMEOUT_MS, NativeCounterfactualOutcome,
         NativeCounterfactualRequest, NativeReplayCapture, NativeReplayOutcome,
         NativeReplayWorkerExpectation, NativeTimeTravelReport, NativeTimeTravelRequest,
-        NativeTimeTravelRobotRequest,
+        NativeTimeTravelRobotRequest, NativeTimeTravelRobotResult,
     };
     use crate::migration::smoke_supervisor::{StopReason, Stream, supervise_with_redirected_input};
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1899,7 +1984,7 @@ mod supervised {
         Replay(Box<NativeReplayOutcome>),
         Counterfactual(Box<NativeCounterfactualOutcome>),
         TimeTravelInspect(Box<NativeTimeTravelReport>),
-        TimeTravelRobot(Vec<String>),
+        TimeTravelRobot(Box<NativeTimeTravelRobotResult>),
     }
 
     #[derive(Serialize, Deserialize)]
@@ -2091,7 +2176,7 @@ mod supervised {
             Operation::TimeTravelRobot(request.clone()),
             timeout,
         )? {
-            WorkerOutcome::TimeTravelRobot(responses) => Ok(responses),
+            WorkerOutcome::TimeTravelRobot(result) => Ok(result.responses),
             _ => Err(
                 "native time-travel robot worker returned another operation's result".to_string(),
             ),
@@ -2301,19 +2386,8 @@ mod supervised {
                 expectation.validate_outcome(&report.baseline, completed_scope)?;
                 report.validate_for_request(&expectation.capture_payload_sha256, request)?;
             }
-            (Operation::TimeTravelRobot(request), WorkerOutcome::TimeTravelRobot(responses)) => {
-                if responses.len() != request.lines.len()
-                    || responses.iter().any(|line| {
-                        line.contains('\n')
-                            || line.contains('\r')
-                            || serde_json::from_str::<serde_json::Value>(line).is_err()
-                    })
-                {
-                    return Err(
-                        "native time-travel robot worker returned an invalid response transcript"
-                            .to_string(),
-                    );
-                }
+            (Operation::TimeTravelRobot(request), WorkerOutcome::TimeTravelRobot(result)) => {
+                result.validate_for_request(expectation, request)?;
             }
             _ => {
                 return Err("native replay worker returned another operation's result".to_string());
@@ -2375,8 +2449,8 @@ mod supervised {
             }
             Operation::TimeTravelRobot(robot_request) => {
                 robot_request.validate()?;
-                super::time_travel_robot(&request.capture, &robot_request)
-                    .map(WorkerOutcome::TimeTravelRobot)
+                super::engine::time_travel_robot(&request.capture, &robot_request)
+                    .map(|result| WorkerOutcome::TimeTravelRobot(Box::new(result)))
             }
         };
         let response = Response {
@@ -2503,6 +2577,26 @@ mod supervised {
                 exception_value_match: None,
                 decisions_match: Some(true),
                 policy_comparison_note: "protocol acceptance fixture".to_string(),
+            }
+        }
+
+        fn time_travel_robot_protocol_result(
+            require_policy_equivalence: bool,
+        ) -> NativeTimeTravelRobotResult {
+            let mut baseline = completed_replay_outcome();
+            baseline.module_load_disabled = false;
+            if require_policy_equivalence {
+                baseline = baseline.into_policy_equivalence_outcome();
+            }
+            NativeTimeTravelRobotResult {
+                capture_payload_sha256: REQUEST_DIGEST.to_string(),
+                baseline,
+                // This fixture verifies the parent protocol only and makes no
+                // assertion that an interpreter snapshot was reconstructed.
+                responses: vec![
+                    r#"{"ok":false,"error":"fixture deliberately supplies no snapshot"}"#
+                        .to_string(),
+                ],
             }
         }
 
@@ -2684,6 +2778,167 @@ mod supervised {
             );
             assert_eq!(result.unwrap(), divergent);
             assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        }
+
+        #[test]
+        fn native_time_travel_robot_supervisor_requires_request_bound_completed_baseline() {
+            // Process-protocol fixtures exercise rejection at the actual parent
+            // boundary. Engine tests independently execute genuine captures.
+            let script = "printf '%s' \"$$\" > \"$2\"; /bin/cat \"$1\"";
+            for (require_policy_equivalence, decisions_match) in
+                [(false, true), (false, false), (true, true)]
+            {
+                let request = NativeTimeTravelRobotRequest {
+                    lines: vec![r#"{"cmd":"inspect","tick":0}"#.to_string()],
+                    checkpoint_interval: None,
+                    redact_secret_values: true,
+                    require_policy_equivalence,
+                };
+                let mut expected = time_travel_robot_protocol_result(require_policy_equivalence);
+                expected.baseline.decisions_match = Some(decisions_match);
+                let mut response = refusal_response();
+                response.outcome = Ok(WorkerOutcome::TimeTravelRobot(Box::new(expected.clone())));
+                let frame = encode_frame(&response).unwrap();
+                let (outcome, pid) = shell_fixture_operation(
+                    script,
+                    &frame,
+                    Duration::from_secs(2),
+                    &Operation::TimeTravelRobot(request),
+                );
+                let WorkerOutcome::TimeTravelRobot(accepted) = outcome.unwrap() else {
+                    panic!("wrong robot result variant");
+                };
+                assert_eq!(accepted.responses, expected.responses);
+                assert_eq!(accepted.baseline, expected.baseline);
+                assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+            }
+
+            let request = NativeTimeTravelRobotRequest {
+                lines: vec![r#"{"cmd":"inspect","tick":0}"#.to_string()],
+                checkpoint_interval: None,
+                redact_secret_values: true,
+                require_policy_equivalence: true,
+            };
+            for invalid in [
+                "capture-digest",
+                "capture-trace",
+                "replay-trace",
+                "scope",
+                "module-authority",
+                "missing-witness",
+                "policy-decisions",
+                "divergent-baseline",
+                "empty-divergent-baseline",
+                "response-count",
+                "embedded-newline",
+                "invalid-json",
+                "bare-json",
+                "success-without-payload",
+                "success-with-error",
+                "refusal-with-payload",
+                "empty-refusal",
+            ] {
+                let mut expected = time_travel_robot_protocol_result(true);
+                let mut requested = request.clone();
+                match invalid {
+                    "capture-digest" => expected.capture_payload_sha256 = "0".repeat(64),
+                    "capture-trace" => expected.baseline.captured_trace_id.push_str("-other"),
+                    "replay-trace" => expected.baseline.replay_trace_id.push_str("-other"),
+                    "scope" => expected.baseline.verification_scope = "guest_execution".into(),
+                    "module-authority" => expected.baseline.module_load_disabled = true,
+                    "missing-witness" => expected.baseline.execution_value_match = None,
+                    "policy-decisions" => expected.baseline.decisions_match = Some(false),
+                    "divergent-baseline" | "empty-divergent-baseline" => {
+                        // This is a consistent negative replay outcome, valid
+                        // for ordinary replay but ineligible for time travel.
+                        expected.baseline.matched = false;
+                        expected.baseline.host_effects_match = false;
+                        expected
+                            .baseline
+                            .divergences
+                            .push("host effects diverged".into());
+                        if invalid == "empty-divergent-baseline" {
+                            expected.responses.clear();
+                            requested.lines.clear();
+                        }
+                    }
+                    "response-count" => expected.responses.clear(),
+                    "embedded-newline" => expected.responses[0].push('\n'),
+                    "invalid-json" => expected.responses[0] = "{".into(),
+                    "bare-json" => expected.responses[0] = "true".into(),
+                    "success-without-payload" => expected.responses[0] = r#"{"ok":true}"#.into(),
+                    "success-with-error" => {
+                        expected.responses[0] =
+                            r#"{"ok":true,"payload":{},"error":"contradiction"}"#.into();
+                    }
+                    "refusal-with-payload" => {
+                        expected.responses[0] =
+                            r#"{"ok":false,"payload":{},"error":"contradiction"}"#.into();
+                    }
+                    "empty-refusal" => expected.responses[0] = r#"{"ok":false,"error":" "}"#.into(),
+                    _ => unreachable!(),
+                }
+                let mut response = refusal_response();
+                response.outcome = Ok(WorkerOutcome::TimeTravelRobot(Box::new(expected)));
+                let (outcome, pid) = shell_fixture_operation(
+                    script,
+                    &encode_frame(&response).unwrap(),
+                    Duration::from_secs(2),
+                    &Operation::TimeTravelRobot(requested),
+                );
+                assert!(outcome.is_err(), "accepted invalid robot result: {invalid}");
+                assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+            }
+        }
+
+        #[test]
+        fn native_time_travel_robot_supervisor_refuses_unwitnessed_transcript() {
+            let request = NativeTimeTravelRobotRequest {
+                lines: vec![r#"{"cmd":"state"}"#.to_string()],
+                checkpoint_interval: None,
+                redact_secret_values: true,
+                require_policy_equivalence: false,
+            };
+            let mut response = refusal_response();
+            response.outcome = Ok(WorkerOutcome::TimeTravelRobot(Box::new(
+                time_travel_robot_protocol_result(false),
+            )));
+            let mut unwitnessed = serde_json::to_value(&response).unwrap();
+            assert_eq!(unwitnessed["outcome"]["Ok"]["kind"], "time_travel_robot");
+            // The old child protocol returned only response strings, so valid
+            // JSON could reach the caller without any baseline witness.
+            unwitnessed["outcome"]["Ok"]["outcome"] = serde_json::json!([
+                r#"{"ok":false,"error":"fixture deliberately supplies no snapshot"}"#
+            ]);
+            let (outcome, pid) = shell_fixture_operation(
+                "printf '%s' \"$$\" > \"$2\"; /bin/cat \"$1\"",
+                &encode_frame(&unwitnessed).unwrap(),
+                Duration::from_secs(2),
+                &Operation::TimeTravelRobot(request),
+            );
+            assert!(
+                outcome
+                    .unwrap_err()
+                    .contains("invalid native replay protocol JSON")
+            );
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        }
+
+        #[test]
+        fn native_time_travel_robot_worker_diagnostics_omit_private_responses() {
+            let mut result = time_travel_robot_protocol_result(false);
+            result.responses[0] =
+                r#"{"ok":true,"payload":{"private":"private-robot-register-value"}}"#.into();
+            let diagnostic = format!(
+                "{:?}",
+                WorkerOutcome::TimeTravelRobot(Box::new(result.clone()))
+            );
+            assert!(!diagnostic.contains("private-robot-register-value"));
+            assert!(
+                serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("private-robot-register-value")
+            );
         }
 
         #[test]
@@ -7749,6 +8004,18 @@ mod engine {
             }
         }
 
+        fn for_result(result: &NativeTimeTravelRobotResult, limit: usize) -> Result<Self, String> {
+            let mut budget = Self::new(limit);
+            // The result includes the transcript delimiters and all baseline
+            // strings. Count those too: a fixed envelope allowance cannot
+            // bound capture-derived trace identities or comparison notes.
+            budget.encoded_bytes = 0;
+            budget.lines = result.responses.len();
+            serde_json::to_writer(&mut budget, result)
+                .map_err(|error| format!("bound native time-travel robot witness: {error}"))?;
+            Ok(budget)
+        }
+
         fn reserve_line(&mut self, line: &str) -> Result<(), String> {
             if self.lines > 0 {
                 self.write_all(b",")
@@ -7967,7 +8234,7 @@ mod engine {
     pub(super) fn time_travel_robot(
         capture: &NativeReplayCapture,
         request: &NativeTimeTravelRobotRequest,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<NativeTimeTravelRobotResult, String> {
         request.validate()?;
         let capture = capture.clone();
         let request = request.clone();
@@ -7975,7 +8242,7 @@ mod engine {
             .name("native-time-travel-robot".to_string())
             .stack_size(REPLAY_STACK_BYTES)
             .spawn(move || {
-                let (payload, _baseline) =
+                let (payload, baseline) =
                     verify_completed_baseline(&capture, request.require_policy_equivalence)?;
                 let CapturedAttempt::Completed(expected) = &payload.expected else {
                     unreachable!("verify_completed_baseline enforces Completed")
@@ -7994,11 +8261,18 @@ mod engine {
                 let prepared_core = PreparedTimeTravelCore::prepare(&payload, expected);
                 let mut session = RobotSession::new(debugger);
                 let mut cached_inspection_lines: BTreeMap<u64, String> = BTreeMap::new();
-                let mut responses = Vec::with_capacity(request.lines.len());
-                // Reserve room for the request-bound worker envelope; refuse
-                // before retaining an oversized transcript or snapshot cache.
-                let mut response_budget =
-                    RobotResponseBudget::new(MAX_NATIVE_TIME_TRAVEL_RESPONSE_BYTES - 4096);
+                let mut result = NativeTimeTravelRobotResult {
+                    capture_payload_sha256: capture.payload_sha256,
+                    baseline,
+                    responses: Vec::with_capacity(request.lines.len()),
+                };
+                // Bound the complete internal result, including its baseline,
+                // and reserve room for the fixed request-bound worker envelope.
+                // Refuse before retaining an oversized transcript or cache.
+                let mut response_budget = RobotResponseBudget::for_result(
+                    &result,
+                    MAX_NATIVE_TIME_TRAVEL_RESPONSE_BYTES - 4096,
+                )?;
 
                 for line in &request.lines {
                     let response_line = if let Ok(RobotRequest::Inspect { tick }) =
@@ -8061,10 +8335,10 @@ mod engine {
                             .entry(resolved_tick)
                             .or_insert_with(|| response_line.clone());
                     }
-                    responses.push(response_line);
+                    result.responses.push(response_line);
                 }
 
-                Ok(responses)
+                Ok(result)
             })
             .map_err(|error| format!("start native time-travel robot worker: {error}"))?
             .join()
@@ -8081,6 +8355,7 @@ mod engine {
         use frankenengine_extension_host::process_spawn::{NativeProcessSpawn, ProcessSpawnPolicy};
 
         use super::*;
+        use crate::ops::native_replay::time_travel_robot;
 
         fn on_native_stack(test: impl FnOnce() + Send + 'static) {
             std::thread::Builder::new()
@@ -13373,6 +13648,50 @@ mod engine {
                 serde_json::to_vec(&Vec::<String>::new()).unwrap().len()
             );
             assert!(empty.reserve_line("").is_err());
+        }
+
+        #[test]
+        fn native_time_travel_robot_result_retains_verified_baseline_and_bounds_metadata() {
+            on_native_stack(|| {
+                let capture = record_environment("6 * 7;", BTreeMap::new())
+                    .expect("record deterministic program");
+                let request = NativeTimeTravelRobotRequest {
+                    lines: vec![r#"{"cmd":"state"}"#.to_string()],
+                    checkpoint_interval: None,
+                    redact_secret_values: true,
+                    require_policy_equivalence: false,
+                };
+                let mut result = super::time_travel_robot(&capture, &request)
+                    .expect("execute robot session with its baseline witness");
+                assert_eq!(result.capture_payload_sha256, capture.payload_sha256);
+                assert!(result.baseline.completed_guest_execution_matches());
+                assert_eq!(result.responses.len(), request.lines.len());
+                let response: serde_json::Value =
+                    serde_json::from_str(&result.responses[0]).unwrap();
+                assert_eq!(response["ok"], true);
+
+                // Grow metadata solely to exercise byte accounting. These
+                // modified identities are never offered as replay evidence.
+                let long_identity = "trace:\"\\\n".repeat(1024);
+                result.baseline.captured_trace_id = long_identity.clone();
+                result.baseline.replay_trace_id = long_identity;
+                let complete_bytes = serde_json::to_vec(&result).unwrap().len();
+                let line = result.responses.pop().unwrap();
+                let metadata_bytes = serde_json::to_vec(&result).unwrap().len();
+                assert!(metadata_bytes > 4096);
+
+                let mut exact = RobotResponseBudget::for_result(&result, complete_bytes)
+                    .expect("metadata fits full result budget");
+                assert_eq!(exact.encoded_bytes, metadata_bytes);
+                exact.reserve_line(&line).unwrap();
+                assert_eq!(exact.encoded_bytes, complete_bytes);
+                assert!(exact.reserve_line(&line).is_err());
+
+                let mut one_byte_short =
+                    RobotResponseBudget::for_result(&result, complete_bytes - 1).unwrap();
+                assert!(one_byte_short.reserve_line(&line).is_err());
+                assert!(RobotResponseBudget::for_result(&result, metadata_bytes - 1).is_err());
+            });
         }
 
         #[test]
