@@ -78,6 +78,7 @@ pub const MAX_NATIVE_TIME_TRAVEL_EVENTS: usize = 4_096;
 pub const MAX_NATIVE_TIME_TRAVEL_BREAKPOINTS: usize = 64;
 pub const MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES: usize = 512;
 pub const MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES: usize = 256 * 1024;
+pub const MAX_NATIVE_TIME_TRAVEL_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_NATIVE_TIME_TRAVEL_CHECKPOINT_INTERVAL: u64 = 65_536;
 pub const DEFAULT_NATIVE_TIME_TRAVEL_CHECKPOINT_INTERVAL: u64 = 64;
 
@@ -1860,7 +1861,7 @@ mod supervised {
         + super::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
         + 4096;
     // Time-travel responses can include one or more full VM heap snapshots.
-    const TIME_TRAVEL_RESPONSE_BODY_LIMIT: usize = 32 * 1024 * 1024;
+    const TIME_TRAVEL_RESPONSE_BODY_LIMIT: usize = super::MAX_NATIVE_TIME_TRAVEL_RESPONSE_BYTES;
     const DIAGNOSTIC_LIMIT: usize = 64 * 1024;
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -3239,9 +3240,8 @@ mod engine {
     use frankenengine_engine::runtime_config::RuntimeConfig;
     use frankenengine_engine::security_epoch::SecurityEpoch;
     use frankenengine_engine::time_travel_debugger::{
-        Breakpoint, DebuggerEvent, DebuggerEventKind, InterpreterStateSnapshot,
-        ReplayStateProducer, RobotRequest, RobotResponse, RobotSession, SECRET_LABEL_LEVEL,
-        TimeTravelDebugger,
+        Breakpoint, DebuggerEvent, DebuggerEventKind, InterpreterStateSnapshot, RobotRequest,
+        RobotResponse, RobotSession, SECRET_LABEL_LEVEL, TimeTravelDebugger,
     };
     use frankenengine_extension_host::host_effect_journal::{
         HostEffectJournalAttemptRecord, HostEffectJournalEntry, HostEffectJournalError,
@@ -7440,7 +7440,6 @@ mod engine {
         clock_epoch_ms: Option<i64>,
         host_effect_transcript: Vec<(HostIoRequest, HostIoOutcome)>,
         use_regenerating_recorder: bool,
-        preserve_runtime_module_loads: bool,
         process: Option<CapturedProcessReplay>,
         host_io_exception_provenance: HostIoExceptionProvenance,
     }
@@ -7544,6 +7543,9 @@ mod engine {
             config.process_argv = payload.process_argv.clone();
             config.process_shape_read_allowed =
                 payload.ambient_authority == AmbientAuthorityGrant::TrustedProcessShape;
+            // Match orchestrated execution: generated functions may only use
+            // capabilities already granted to the captured caller.
+            config.restrict_codegen_to_caller_grants = true;
             if payload.orchestrator.auto_size_register_window {
                 let widest_frame = lowering_output
                     .ir3
@@ -7570,26 +7572,9 @@ mod engine {
                 host_effect_transcript: payload.host_effect_transcript.clone(),
                 use_regenerating_recorder: payload.capability_ceiling.is_some()
                     && payload.process.is_none(),
-                preserve_runtime_module_loads,
                 process: payload.process.clone(),
                 host_io_exception_provenance: payload.host_io_exception_provenance,
             })
-        }
-
-        fn pure_replay_state_producer(&self) -> Option<ReplayStateProducer> {
-            if self.host_effect_transcript.is_empty()
-                && self.process.is_none()
-                && self.clock_epoch_ms.is_none()
-                && !self.preserve_runtime_module_loads
-            {
-                Some(ReplayStateProducer::new(
-                    self.ir3.clone(),
-                    self.config.clone(),
-                    self.expected_trace.clone(),
-                ))
-            } else {
-                None
-            }
         }
 
         fn snapshot_at(&self, tick: u64) -> Result<InterpreterStateSnapshot, String> {
@@ -7706,6 +7691,73 @@ mod engine {
                     "interpreter state unavailable at tick {tick}: no instruction boundary landed exactly on that nondeterminism tick"
                 )),
             }
+        }
+    }
+
+    fn checked_robot_inspection_response(
+        prepared: &PreparedTimeTravelCore,
+        tick: u64,
+        redact_secret_values: bool,
+    ) -> Result<String, String> {
+        // A matching nondeterminism tape alone is insufficient: deterministic
+        // programs have an empty tape even if reconstruction throws or produces
+        // different output. Use the same completed-execution, host-effect and
+        // output checks as non-robot inspection before publishing any snapshot.
+        match prepared.snapshot_at(tick) {
+            Ok(snapshot) => format_robot_inspection_response(tick, &snapshot, redact_secret_values),
+            Err(error) => serde_json::to_string(&RobotResponse {
+                ok: false,
+                payload: None,
+                error: Some(error),
+            })
+            .map_err(|error| format!("serialize robot inspection failure: {error}")),
+        }
+    }
+
+    /// Count the actual outer JSON string encoding without allocating a second
+    /// escaped copy. The wire protocol carries response lines as JSON strings;
+    /// counting raw line bytes would undercount quotes and control escapes.
+    struct RobotResponseBudget {
+        encoded_bytes: usize,
+        lines: usize,
+        limit: usize,
+    }
+
+    impl Write for RobotResponseBudget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.encoded_bytes) {
+                return Err(std::io::Error::other(
+                    "native time-travel robot output exceeds its byte limit",
+                ));
+            }
+            self.encoded_bytes += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RobotResponseBudget {
+        fn new(limit: usize) -> Self {
+            Self {
+                // The empty transcript already contains its array delimiters.
+                encoded_bytes: 2,
+                lines: 0,
+                limit,
+            }
+        }
+
+        fn reserve_line(&mut self, line: &str) -> Result<(), String> {
+            if self.lines > 0 {
+                self.write_all(b",")
+                    .map_err(|error| format!("bound native time-travel robot output: {error}"))?;
+            }
+            serde_json::to_writer(&mut *self, line)
+                .map_err(|error| format!("bound native time-travel robot output: {error}"))?;
+            self.lines += 1;
+            Ok(())
         }
     }
 
@@ -7940,16 +7992,13 @@ mod engine {
                 .map_err(|error| format!("initialize native time-travel robot cursor: {error}"))?;
                 let debugger = TimeTravelDebugger::new(cursor, build_debugger_events(expected));
                 let prepared_core = PreparedTimeTravelCore::prepare(&payload, expected);
-                let pure_producer = prepared_core
-                    .as_ref()
-                    .ok()
-                    .and_then(PreparedTimeTravelCore::pure_replay_state_producer);
-                let mut session = match pure_producer {
-                    Some(producer) => RobotSession::new_with_producer(debugger, producer),
-                    None => RobotSession::new(debugger),
-                };
+                let mut session = RobotSession::new(debugger);
                 let mut cached_inspection_lines: BTreeMap<u64, String> = BTreeMap::new();
                 let mut responses = Vec::with_capacity(request.lines.len());
+                // Reserve room for the request-bound worker envelope; refuse
+                // before retaining an oversized transcript or snapshot cache.
+                let mut response_budget =
+                    RobotResponseBudget::new(MAX_NATIVE_TIME_TRAVEL_RESPONSE_BYTES - 4096);
 
                 for line in &request.lines {
                     let response_line = if let Ok(RobotRequest::Inspect { tick }) =
@@ -7971,41 +8020,12 @@ mod engine {
                             })?
                         } else if let Some(cached) = cached_inspection_lines.get(&resolved_tick) {
                             cached.clone()
-                        } else if session
-                            .debugger()
-                            .interpreter_state_at_tick(resolved_tick)
-                            .is_some()
-                        {
-                            let raw = session.handle_line(line);
-                            redact_robot_response_line(&raw, request.redact_secret_values)?
                         } else if let Ok(prepared) = &prepared_core {
-                            if prepared.pure_replay_state_producer().is_some() {
-                                let raw = session.handle_line(line);
-                                redact_robot_response_line(&raw, request.redact_secret_values)?
-                            } else {
-                                match prepared.snapshot_at(resolved_tick) {
-                                    Ok(snapshot) => {
-                                        let formatted = format_robot_inspection_response(
-                                            resolved_tick,
-                                            &snapshot,
-                                            request.redact_secret_values,
-                                        )?;
-                                        cached_inspection_lines
-                                            .insert(resolved_tick, formatted.clone());
-                                        formatted
-                                    }
-                                    Err(error) => {
-                                        let response = RobotResponse {
-                                            ok: false,
-                                            payload: None,
-                                            error: Some(error),
-                                        };
-                                        serde_json::to_string(&response).map_err(|ser_err| {
-                                            format!("serialize robot inspection failure: {ser_err}")
-                                        })?
-                                    }
-                                }
-                            }
+                            checked_robot_inspection_response(
+                                prepared,
+                                resolved_tick,
+                                request.redact_secret_values,
+                            )?
                         } else {
                             let reason = prepared_core
                                 .as_ref()
@@ -8029,6 +8049,18 @@ mod engine {
                         let raw = session.handle_line(line);
                         redact_robot_response_line(&raw, request.redact_secret_values)?
                     };
+                    response_budget.reserve_line(&response_line)?;
+                    if let Ok(RobotRequest::Inspect { tick }) =
+                        serde_json::from_str::<RobotRequest>(line)
+                    {
+                        let resolved_tick =
+                            tick.unwrap_or_else(|| session.debugger().cursor().current_tick());
+                        // Only cache responses already admitted to the bounded
+                        // transcript. Deterministic refusals are cacheable too.
+                        cached_inspection_lines
+                            .entry(resolved_tick)
+                            .or_insert_with(|| response_line.clone());
+                    }
                     responses.push(response_line);
                 }
 
@@ -13211,6 +13243,136 @@ mod engine {
                     "{error}"
                 );
             });
+        }
+
+        #[test]
+        fn native_time_travel_robot_checks_completed_execution_for_empty_nondeterminism_tapes() {
+            use frankenengine_engine::time_travel_debugger::ReplayStateProducer;
+
+            on_native_stack(|| {
+                let capture = record_environment(
+                    "const answer = 6 * 7; console.log('answer:' + answer); answer;",
+                    BTreeMap::new(),
+                )
+                .expect("record deterministic program");
+                let (payload, baseline) = verify_completed_baseline(&capture, false)
+                    .expect("verify original completed execution");
+                assert!(baseline.completed_guest_execution_matches());
+                let CapturedAttempt::Completed(expected) = &payload.expected else {
+                    panic!("deterministic original must complete");
+                };
+                assert_eq!(expected.execution_value, "42");
+                assert_eq!(expected.console_output.len(), 1);
+                assert!(expected.instructions_executed > 0);
+                assert!(expected.nondeterminism_trace.events.is_empty());
+                assert!(payload.host_effect_transcript.is_empty());
+
+                let request = NativeTimeTravelRobotRequest {
+                    lines: vec![
+                        r#"{"cmd":"state"}"#.to_string(),
+                        r#"{"cmd":"inspect","tick":0}"#.to_string(),
+                        r#"{"cmd":"inspect","tick":0}"#.to_string(),
+                        r#"{"cmd":"goto","tick":0}"#.to_string(),
+                        r#"{"cmd":"inspect"}"#.to_string(),
+                        r#"{"cmd":"inspect","tick":1}"#.to_string(),
+                    ],
+                    checkpoint_interval: None,
+                    redact_secret_values: true,
+                    require_policy_equivalence: false,
+                };
+                let responses = time_travel_robot(&capture, &request)
+                    .expect("inspect genuine deterministic capture");
+                assert_eq!(responses.len(), request.lines.len());
+                let state: serde_json::Value = serde_json::from_str(&responses[0]).unwrap();
+                assert_eq!(state["ok"], true);
+                assert_eq!(responses[1], responses[2], "cached inspection is identical");
+                assert_eq!(
+                    responses[1], responses[4],
+                    "inspection without a tick uses the current cursor"
+                );
+                let success: serde_json::Value = serde_json::from_str(&responses[1]).unwrap();
+                assert_eq!(success["ok"], true);
+                assert_eq!(success["payload"]["kind"], "inspection");
+                assert_eq!(success["payload"]["tick"], 0);
+                let out_of_range: serde_json::Value = serde_json::from_str(&responses[5]).unwrap();
+                assert_eq!(out_of_range["ok"], false);
+
+                // Inject faults only into the second reconstruction, after the
+                // original capture has passed baseline verification. Each
+                // variant still has the same empty nondeterminism tape; none
+                // may publish a snapshot on the strength of that tape alone.
+                for fault in [
+                    "execution_failure",
+                    "value",
+                    "instructions",
+                    "console",
+                    "exit",
+                ] {
+                    let mut prepared = PreparedTimeTravelCore::prepare(&payload, expected)
+                        .expect("prepare original reconstruction");
+                    assert!(prepared.config.restrict_codegen_to_caller_grants);
+                    match fault {
+                        "execution_failure" => {
+                            prepared.config.instruction_budget = 0;
+                            // The engine's trace-only producer accepts the
+                            // pre-instruction snapshot despite the subsequent
+                            // budget failure. Product inspection must require
+                            // the original completed execution as well.
+                            let trace_only = ReplayStateProducer::new(
+                                prepared.ir3.clone(),
+                                prepared.config.clone(),
+                                prepared.expected_trace.clone(),
+                            );
+                            assert!(trace_only.snapshot_at(0).is_ok());
+                        }
+                        "value" => prepared.expected_execution_value = "999".to_string(),
+                        "instructions" => prepared.expected_instructions_executed += 1,
+                        "console" => prepared.expected_console_output.clear(),
+                        "exit" => prepared.expected_exit_code = Some(17),
+                        _ => unreachable!(),
+                    }
+                    let line = checked_robot_inspection_response(&prepared, 0, true)
+                        .expect("typed reconstruction refusal");
+                    let rejected: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(rejected["ok"], false, "{fault}: {line}");
+                    assert!(rejected["payload"].is_null(), "{fault}: {line}");
+                    assert!(
+                        rejected["error"]
+                            .as_str()
+                            .is_some_and(|error| error.contains("offline state reconstruction")),
+                        "{fault}: {line}"
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn native_time_travel_robot_output_budget_counts_escaped_lines_and_cached_replies() {
+            let line = r#"{"ok":true,"payload":{"text":"quoted\\\"value"}}"#;
+            // Independently serialize arrays to establish exact wire costs,
+            // including the outer JSON escaping, commas and array delimiters.
+            let one_line = serde_json::to_vec(&[line]).unwrap();
+            let two_lines = serde_json::to_vec(&[line, line]).unwrap();
+            let mut exact = RobotResponseBudget::new(two_lines.len());
+            exact.reserve_line(line).unwrap();
+            assert_eq!(exact.encoded_bytes, one_line.len());
+            exact.reserve_line(line).unwrap();
+            assert_eq!(exact.encoded_bytes, two_lines.len());
+            assert!(exact.encoded_bytes > line.len() * 2);
+            assert!(exact.reserve_line(line).is_err());
+
+            let mut one_byte_short = RobotResponseBudget::new(two_lines.len() - 1);
+            one_byte_short.reserve_line(line).unwrap();
+            assert!(one_byte_short.reserve_line(line).is_err());
+            let mut raw_only = RobotResponseBudget::new(line.len());
+            assert!(raw_only.reserve_line(line).is_err());
+
+            let mut empty = RobotResponseBudget::new(2);
+            assert_eq!(
+                empty.encoded_bytes,
+                serde_json::to_vec(&Vec::<String>::new()).unwrap().len()
+            );
+            assert!(empty.reserve_line("").is_err());
         }
 
         #[test]
