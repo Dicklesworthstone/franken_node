@@ -1138,18 +1138,38 @@ fn validate_l1_corpus_declared_sub_floors(
     let mut findings = Vec::new();
     let mut family_counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut band_counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut missing_family_rows: u64 = 0;
+    let mut missing_band_rows: u64 = 0;
     for row in rows {
         let passed = u64::from(get_str(row, &["status"]) == Some("pass"));
-        if check_families && let Some(family) = get_str(row, &["api_family"]) {
-            let entry = family_counts.entry(family.to_string()).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = entry.1.saturating_add(passed);
+        if check_families {
+            if let Some(family) = get_str(row, &["api_family"]).filter(|s| !s.is_empty()) {
+                let entry = family_counts.entry(family.to_string()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = entry.1.saturating_add(passed);
+            } else {
+                missing_family_rows = missing_family_rows.saturating_add(1);
+            }
         }
-        if check_bands && let Some(band) = get_str(row, &["band"]) {
-            let entry = band_counts.entry(band.to_string()).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = entry.1.saturating_add(passed);
+        if check_bands {
+            if let Some(band) = get_str(row, &["band"]).filter(|s| !s.is_empty()) {
+                let entry = band_counts.entry(band.to_string()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = entry.1.saturating_add(passed);
+            } else {
+                missing_band_rows = missing_band_rows.saturating_add(1);
+            }
         }
+    }
+    if missing_family_rows > 0 {
+        findings.push(format!(
+            "compatibility corpus has {missing_family_rows} row(s) missing non-empty `api_family` while per_family_pass_rate_min_pct is declared"
+        ));
+    }
+    if missing_band_rows > 0 {
+        findings.push(format!(
+            "compatibility corpus has {missing_band_rows} row(s) missing non-empty `band` while band_pass_rate_min_pct is declared"
+        ));
     }
 
     if check_families {
@@ -3972,6 +3992,42 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
                 .iter()
                 .any(|f| f.contains("family `crypto` pass rate 75.00% is below required 80.00%")),
             "family floor violation must fail closed: {family_findings:?}"
+        );
+
+        // Missing/empty api_family or band rows must fail closed rather than dodging sub-floors.
+        let unlabeled_doc = serde_json::json!({
+            "thresholds": {
+                "overall_pass_rate_min_pct": 95.0,
+                "per_family_pass_rate_min_pct": 80.0,
+                "band_pass_rate_min_pct": {
+                    "core": 99.0,
+                    "high-value": 95.0,
+                    "edge": 90.0
+                }
+            },
+            "per_test_results": [
+                { "test_id": "tc::ok::1", "api_family": "fs", "band": "core", "status": "pass" },
+                { "test_id": "tc::ok::2", "api_family": "url", "band": "edge", "status": "pass" },
+                { "test_id": "tc::ok::3", "api_family": "http", "band": "high-value", "status": "pass" },
+                { "test_id": "tc::bad::1", "api_family": "", "band": null, "status": "fail" }
+            ],
+        });
+        let unlabeled_thresholds =
+            super::super::compat_corpus_run::CorpusThresholds::from_report(Some(&unlabeled_doc))
+                .expect("valid thresholds");
+        let unlabeled_findings =
+            validate_l1_corpus_declared_sub_floors(&unlabeled_doc, &unlabeled_thresholds);
+        assert!(
+            unlabeled_findings
+                .iter()
+                .any(|f| f.contains("missing non-empty `api_family`")),
+            "empty api_family must fail closed: {unlabeled_findings:?}"
+        );
+        assert!(
+            unlabeled_findings
+                .iter()
+                .any(|f| f.contains("missing non-empty `band`")),
+            "null band must fail closed: {unlabeled_findings:?}"
         );
 
         // Minimal synthetic fixture declaring ONLY overall_pass_rate_min_pct must emit no sub-floor findings.
