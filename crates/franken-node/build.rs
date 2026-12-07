@@ -1,6 +1,7 @@
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const SOURCE_GIT_SHA: &str = "FRANKEN_NODE_SOURCE_GIT_SHA";
 
@@ -89,9 +90,53 @@ fn repository_revision(repository: &Path) -> Result<Option<String>, String> {
     Ok(Some(revision))
 }
 
+fn linker_supports_pack_relative_relocs() -> bool {
+    let Ok(mut child) = Command::new("cc")
+        .args([
+            "-x",
+            "c",
+            "-",
+            "-Wl,-z,pack-relative-relocs",
+            "-o",
+            "/dev/null",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"int main(void){return 0;}\n");
+    }
+    child.wait().is_ok_and(|status| status.success())
+}
+
+fn configure_linux_gnu_relr_packing() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let host = env::var("HOST").unwrap_or_default();
+    let target = env::var("TARGET").unwrap_or_default();
+    if target_os == "linux"
+        && target_env == "gnu"
+        && matches!(target_arch.as_str(), "x86_64" | "aarch64")
+        && !host.is_empty()
+        && host == target
+        && linker_supports_pack_relative_relocs()
+    {
+        // Pack R_*_RELATIVE relocations into compact DT_RELR bitmaps (~30 KB
+        // vs ~1.84 MB .rela.dyn), reducing dual-process startup relocation work
+        // while keeping PIE/ASLR/RELRO intact.
+        println!("cargo:rustc-link-arg-bin=franken-node=-Wl,-z,pack-relative-relocs");
+    }
+}
+
 fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={SOURCE_GIT_SHA}");
+    configure_linux_gnu_relr_packing();
 
     let declared = match env::var(SOURCE_GIT_SHA) {
         Ok(value) => {

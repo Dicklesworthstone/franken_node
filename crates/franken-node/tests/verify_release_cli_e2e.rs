@@ -1506,6 +1506,52 @@ fn verify_corpus_accepts_compatibility_report_kind() {
                 && event["validation_kind"] == "compatibility-report"),
         "compatibility-report validation should emit coverage summary: {payload:#?}"
     );
+
+    // Fail-closed parity: a single `status == "error"` row must fail
+    // `VCORPUS-REPORT-ZERO-ERRORED` even when overall/band/family floors,
+    // tracking, and ci_gate appear green.
+    let errored_file = temp.path().join("compatibility-report-errored.json");
+    let mut errored_report = valid_compatibility_report();
+    errored_report["per_test_results"][0]["status"] = serde_json::json!("error");
+    errored_report["totals"]["passed_test_cases"] = serde_json::json!(511);
+    errored_report["totals"]["errored_test_cases"] = serde_json::json!(1);
+    errored_report["totals"]["overall_pass_rate_pct"] = serde_json::json!(99.8);
+    errored_report["failing_tests_tracking"] = serde_json::json!([
+        {
+            "test_id": "compat-case-0000",
+            "investigation_bead_id": "bd-errored-check",
+            "investigation_status": "open"
+        }
+    ]);
+    refresh_compatibility_report_digest(&mut errored_report);
+    write_json_fixture(&errored_file, &errored_report);
+    assert_verify_corpus_failed_invariant(
+        &errored_file,
+        Some("compatibility-report"),
+        "VCORPUS-REPORT-ZERO-ERRORED",
+    );
+
+    // Tampering totals to disguise an errored row as a failed row must trip
+    // both `VCORPUS-REPORT-TOTAL-PARTITION` and `VCORPUS-REPORT-ZERO-ERRORED`.
+    let disguised_file = temp
+        .path()
+        .join("compatibility-report-disguised-error.json");
+    errored_report["totals"]["failed_test_cases"] = serde_json::json!(1);
+    errored_report["totals"]["errored_test_cases"] = serde_json::json!(0);
+    write_json_fixture(&disguised_file, &errored_report);
+    let disguised_payload = assert_verify_corpus_failed_invariant(
+        &disguised_file,
+        Some("compatibility-report"),
+        "VCORPUS-REPORT-TOTAL-PARTITION",
+    );
+    assert!(
+        disguised_payload["details"]["failed_invariants"]
+            .as_array()
+            .expect("failed invariants array")
+            .iter()
+            .any(|invariant| invariant["invariant_id"] == "VCORPUS-REPORT-ZERO-ERRORED"),
+        "disguised errored row must still fail VCORPUS-REPORT-ZERO-ERRORED: {disguised_payload:#?}"
+    );
 }
 
 #[test]

@@ -43740,20 +43740,10 @@ fn validate_compatibility_report(
         "keep totals.total_test_cases equal to per_test_results.length",
     ));
 
-    let passed_total = verify_corpus_usize(&totals, "passed_test_cases").unwrap_or(0);
-    let failed_total = verify_corpus_usize(&totals, "failed_test_cases").unwrap_or(0);
-    let errored_total = verify_corpus_usize(&totals, "errored_test_cases").unwrap_or(0);
-    let skipped_total = verify_corpus_usize(&totals, "skipped_test_cases").unwrap_or(0);
-    let partition_total = passed_total
-        .saturating_add(failed_total)
-        .saturating_add(errored_total)
-        .saturating_add(skipped_total);
-    invariants.push(verify_corpus_invariant(
-        "VCORPUS-REPORT-TOTAL-PARTITION",
-        total == Some(partition_total),
-        format!("total_test_cases={total:?} partition_total={partition_total}"),
-        "keep passed/failed/errored/skipped counts partitioned exactly",
-    ));
+    let passed_total = verify_corpus_usize(&totals, "passed_test_cases");
+    let failed_total = verify_corpus_usize(&totals, "failed_test_cases");
+    let errored_total = verify_corpus_usize(&totals, "errored_test_cases");
+    let skipped_total = verify_corpus_usize(&totals, "skipped_test_cases");
 
     let required_families = verify_corpus_set(VERIFY_CORPUS_REQUIRED_API_FAMILIES);
     let required_bands = verify_corpus_set(VERIFY_CORPUS_REQUIRED_REPORT_BANDS);
@@ -43766,6 +43756,9 @@ fn validate_compatibility_report(
     let mut seen_ids = BTreeSet::new();
     let mut row_shape_errors = 0usize;
     let mut passed_rows = 0usize;
+    let mut failed_rows = 0usize;
+    let mut errored_rows = 0usize;
+    let mut skipped_rows = 0usize;
     let mut failed_or_error_ids = BTreeSet::new();
     let mut family_breakdown = BTreeMap::<String, (usize, usize)>::new();
     let mut band_breakdown = BTreeMap::<String, (usize, usize)>::new();
@@ -43807,11 +43800,18 @@ fn validate_compatibility_report(
         observed_families.insert(family.to_string());
         observed_bands.insert(band.to_string());
         observed_risk_bands.insert(risk_band.to_string());
-        if status == "pass" {
-            passed_rows = passed_rows.saturating_add(1);
-        }
-        if status == "fail" || status == "error" {
-            failed_or_error_ids.insert(id.to_string());
+        match status {
+            "pass" => passed_rows = passed_rows.saturating_add(1),
+            "fail" => {
+                failed_rows = failed_rows.saturating_add(1);
+                failed_or_error_ids.insert(id.to_string());
+            }
+            "error" => {
+                errored_rows = errored_rows.saturating_add(1);
+                failed_or_error_ids.insert(id.to_string());
+            }
+            "skip" => skipped_rows = skipped_rows.saturating_add(1),
+            _ => {}
         }
 
         let family_entry = family_breakdown.entry(family.to_string()).or_insert((0, 0));
@@ -43825,6 +43825,32 @@ fn validate_compatibility_report(
             band_entry.1 = band_entry.1.saturating_add(1);
         }
     }
+
+    let partition_total = passed_total
+        .unwrap_or(0)
+        .saturating_add(failed_total.unwrap_or(0))
+        .saturating_add(errored_total.unwrap_or(0))
+        .saturating_add(skipped_total.unwrap_or(0));
+    let status_counts_match_rows = passed_total == Some(passed_rows)
+        && failed_total == Some(failed_rows)
+        && errored_total == Some(errored_rows)
+        && skipped_total == Some(skipped_rows);
+    invariants.push(verify_corpus_invariant(
+        "VCORPUS-REPORT-TOTAL-PARTITION",
+        total == Some(partition_total) && status_counts_match_rows,
+        format!(
+            "total_test_cases={total:?} partition_total={partition_total} declared=({passed_total:?},{failed_total:?},{errored_total:?},{skipped_total:?}) recomputed=({passed_rows},{failed_rows},{errored_rows},{skipped_rows})"
+        ),
+        "keep passed/failed/errored/skipped counts partitioned and synchronized with per_test_results",
+    ));
+
+    let errored_count = errored_rows.max(errored_total.unwrap_or(0));
+    invariants.push(verify_corpus_invariant(
+        "VCORPUS-REPORT-ZERO-ERRORED",
+        errored_count == 0,
+        format!("errored_rows={errored_rows} declared_errored_test_cases={errored_total:?}"),
+        "resolve all errored compatibility test cases before release",
+    ));
 
     invariants.push(verify_corpus_invariant(
         "VCORPUS-REPORT-UNIQUE-IDS",
@@ -43934,7 +43960,7 @@ fn validate_compatibility_report(
         "fix or track failing cases until every API family meets the configured floor",
     ));
 
-    let low_bands = thresholds
+    let mut low_bands = thresholds
         .band_pass_rate_min_pct
         .iter()
         .filter_map(|(band, threshold)| {
@@ -43944,6 +43970,14 @@ fn validate_compatibility_report(
                 .then(|| format!("{band}:{passed}/{total} required {threshold}%"))
         })
         .collect::<Vec<_>>();
+    low_bands.extend(
+        band_breakdown
+            .iter()
+            .filter(|(band, _)| !thresholds.band_pass_rate_min_pct.contains_key(*band))
+            .map(|(band, (total, passed))| {
+                format!("{band}:{passed}/{total} missing required band threshold")
+            }),
+    );
     invariants.push(verify_corpus_invariant(
         "VCORPUS-REPORT-BAND-THRESHOLDS",
         low_bands.is_empty(),
