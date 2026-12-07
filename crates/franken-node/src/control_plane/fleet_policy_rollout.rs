@@ -172,13 +172,13 @@ impl RolloutExecution<'_> {
             feature = "asupersync-transport",
             feature = "fleet-control-plane-server"
         ))]
-        if let Some(cx) = &self.rollout.cx {
-            if let Err(error) = cx.checkpoint() {
-                self.cancelled.set(true);
-                return Err(FleetTransportError::stale_state(format!(
-                    "fleet policy rollout cancelled at its control checkpoint: {error}; retained holds and committed actions remain in force; retry the same rollout ID to reconcile"
-                )));
-            }
+        if let Some(cx) = &self.rollout.cx
+            && let Err(error) = cx.checkpoint()
+        {
+            self.cancelled.set(true);
+            return Err(FleetTransportError::stale_state(format!(
+                "fleet policy rollout cancelled at its control checkpoint: {error}; retained holds and committed actions remain in force; retry the same rollout ID to reconcile"
+            )));
         }
         if requested {
             self.cancelled.set(true);
