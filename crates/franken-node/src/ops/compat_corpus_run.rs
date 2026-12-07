@@ -3264,9 +3264,12 @@ pub fn build_corpus_results_document_with_references(
             )),
             None => Some(format!("{band} missing < {floor:.2}%")),
         })
-        .chain(band_breakdown.iter().filter_map(|(band, (t, _))| {
-            (!band_floors.contains_key(band)).then(|| format!("{band} undeclared ({t} rows)"))
-        }))
+        .chain(
+            band_breakdown
+                .iter()
+                .filter(|(band, _)| !band_floors.contains_key(*band))
+                .map(|(band, (t, _))| format!("{band} undeclared ({t} rows)")),
+        )
         .collect();
     failing_bands.sort();
     let release_blocked_reason = if release_blocked {
