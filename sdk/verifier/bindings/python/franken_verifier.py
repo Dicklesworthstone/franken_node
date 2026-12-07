@@ -33,10 +33,11 @@ MAX_FLEET_QUIESCENCE_INPUT_BYTES = 8 * 1024 * 1024
 MAX_FLEET_QUIESCENCE_POLICY_BYTES = 1024 * 1024
 MAX_SIGNED_SESSION_POLICY_BYTES = 256 * 1024
 MAX_SOURCE_GRAPH_REPORT_BYTES = 32 * 1024 * 1024
+MAX_VEF_SERVICE_PROOF_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 + 1
 EvidenceFormat = Literal[
     "incident-bundle", "native-session-forensics", "native-session-cold-archive", "native-session-archive-proof", "native-session-drain-archive", "capsule", "signed-bundle", "signed-session", "resolution-receipt",
-    "publisher-source", "publisher-source-trust", "counterfactual-receipt", "counterfactual-incident",
+    "vef-service-proof", "publisher-source", "publisher-source-trust", "counterfactual-receipt", "counterfactual-incident",
     "counterfactual-promotion", "ltv-evidence",
     "fleet-quiescence-observations", "fleet-epoch-commit",
 ]
@@ -50,6 +51,7 @@ _SCOPES = {
     "signed-bundle": "authenticated_sdk_replay_bundle",
     "signed-session": "authenticated_verification_session",
     "resolution-receipt": "authenticated_resolution_decision",
+    "vef-service-proof": "authenticated_vef_receipt_window",
     "publisher-source": "authenticated_publisher_source_content",
     "publisher-source-trust": "authenticated_publisher_source_trust",
     "counterfactual-receipt": "authenticated_counterfactual_receipt",
@@ -72,7 +74,8 @@ class Verification(TypedDict):
                    "authenticated_historical_released_drains",
                    "authenticated_capsule_content", "authenticated_sdk_replay_bundle",
                    "authenticated_verification_session",
-                   "authenticated_resolution_decision", "authenticated_publisher_source_content",
+                   "authenticated_resolution_decision", "authenticated_vef_receipt_window",
+                   "authenticated_publisher_source_content",
                    "authenticated_publisher_source_trust",
                    "authenticated_counterfactual_receipt", "authenticated_counterfactual_incident",
                    "authenticated_counterfactual_promotion",
@@ -96,6 +99,26 @@ class SignedSessionFacts(_SignedSessionPolicyBinding):
     step_count: int
     transcript_hash: str
     signer_public_key_hex: str
+
+
+class VefServiceProofFacts(TypedDict):
+    """Authenticated pinned receipt hashes; no policy, execution or freshness proof."""
+
+    input_commitment_hash: str
+    merkle_root: str
+    policy_hash: str
+    chain_head_hash: str
+    signer_public_key_hex: str
+    receipt_count: int
+    receipt_start_index: str
+    receipt_end_index: str
+    generated_at_millis: str
+    signature_verified: Literal[True]
+    receipt_inclusions_verified: Literal[True]
+    expected_input_matched: Literal[True]
+    policy_compliance_verified: Literal[False]
+    execution_verified: Literal[False]
+    freshness_verified: Literal[False]
 
 
 class FleetQuiescenceFacts(TypedDict):
@@ -1566,12 +1589,44 @@ def _timeline_matches(page: Any, first: int, total: int, data: bytes) -> bool:
         return False
 
 
+def _vef_service_proof_valid(facts: Any, anchor: str) -> bool:
+    if not isinstance(facts, dict) or set(facts) != {
+        "input_commitment_hash", "merkle_root", "policy_hash", "chain_head_hash",
+        "signer_public_key_hex", "receipt_count", "receipt_start_index", "receipt_end_index",
+        "generated_at_millis", "signature_verified", "receipt_inclusions_verified",
+        "expected_input_matched", "policy_compliance_verified", "execution_verified",
+        "freshness_verified",
+    }:
+        return False
+    return (
+        facts["signer_public_key_hex"] == anchor
+        and all(_digest(facts[key]) for key in ("input_commitment_hash", "merkle_root"))
+        and all(isinstance(facts[key], str)
+                and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", facts[key]) is not None
+                for key in ("policy_hash", "chain_head_hash"))
+        and type(facts["receipt_count"]) is int and 1 <= facts["receipt_count"] <= 4096
+        and all(isinstance(facts[key], str)
+                and re.fullmatch(r"0|[1-9][0-9]{0,19}", facts[key]) is not None
+                and int(facts[key]) <= 2**64 - 1
+                for key in ("receipt_start_index", "receipt_end_index", "generated_at_millis"))
+        and int(facts["receipt_end_index"]) - int(facts["receipt_start_index"]) + 1 == facts["receipt_count"]
+        and facts["signature_verified"] is True
+        and facts["receipt_inclusions_verified"] is True
+        and facts["expected_input_matched"] is True
+        and facts["policy_compliance_verified"] is False
+        and facts["execution_verified"] is False
+        and facts["freshness_verified"] is False
+    )
+
+
 def _facts_valid(facts: Any, format: str, anchor: str, run_anchor: str | None,
                  runtime_anchor: str | None, revocation_anchor: str | None = None,
                  provenance_anchor: str | None = None, evaluation_time: str | None = None,
                  max_age: str | None = None, incident_anchor: str | None = None,
                  expected_baseline: str | None = None, graph_report_requested: bool = False,
                  archive_admission_requested: bool = False, timeline_requested: bool = False) -> bool:
+    if format == "vef-service-proof":
+        return _vef_service_proof_valid(facts, anchor)
     if format == "native-session-forensics":
         return _native_session_valid(facts, anchor, graph_report_requested, timeline_requested)
     if format == "native-session-cold-archive":
@@ -1792,6 +1847,7 @@ def verify_artifact(
     expected_source_artifact_sha256: str | None = None,
     expected_graph_input_hash: str | None = None,
     expected_resolution_hash: str | None = None,
+    expected_input_commitment: str | None = None,
     graph_report: str | os.PathLike[str] | None = None,
     timeline_from: int | None = None,
     expected_session_nonce: str | None = None,
@@ -1821,6 +1877,10 @@ def verify_artifact(
     independently approved ``canonical_hash`` (including ``sha256:``), not the
     transport or module-graph hash. It prevents substitution by another valid
     receipt from the same authority; it does not establish current freshness.
+    ``vef-service-proof`` requires ``expected_input_commitment``: the canonical
+    ``sha256:`` commitment retained from the caller's original VEF request,
+    never taken from the candidate proof. The signer and each receipt inclusion
+    are authenticated, but policy compliance, execution and freshness are not.
     ``native-session-drain-archive`` authenticates retained, released drains,
     including their original census and terminal signatures. It never proves
     current quiescence, complete history or retention of the latest generation.
@@ -1908,6 +1968,7 @@ def verify_artifact(
                    MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES if format == "native-session-cold-archive" else
                    MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES if format == "native-session-archive-proof" else
                    MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES if format == "native-session-drain-archive" else
+                   MAX_VEF_SERVICE_PROOF_BYTES if format == "vef-service-proof" else
                    MAX_FLEET_QUIESCENCE_INPUT_BYTES if format in ("fleet-quiescence-observations", "fleet-epoch-commit") else MAX_INPUT_BYTES)
     if len(data) > input_limit:
         raise VerifierError("INPUT_TOO_LARGE", f"evidence exceeds {input_limit // (1024 * 1024)} MiB")
@@ -1981,6 +2042,9 @@ def verify_artifact(
         except (TypeError, ValueError, UnicodeError) as error:
             raise VerifierError("GRAPH_REPORT_INVALID", "graph_report must be a report file path") from error
     expected_identity = (expected_manifest_sha256, expected_source_artifact_sha256, expected_graph_input_hash)
+    if (format == "vef-service-proof" and not _digest(expected_input_commitment)
+            or format != "vef-service-proof" and expected_input_commitment is not None):
+        raise VerifierError("VEF_EXPECTED_COMMITMENT_INVALID", "vef-service-proof requires an independently retained canonical SHA-256 input commitment")
     if expected_resolution_hash is not None and (
         format != "resolution-receipt" or not _digest(expected_resolution_hash)
     ):
@@ -2059,6 +2123,8 @@ def verify_artifact(
         args.extend(["--timeline-from", str(timeline_from)])
     if expected_resolution_hash is not None:
         args.extend(["--expected-resolution-hash", expected_resolution_hash])
+    if expected_input_commitment is not None:
+        args.extend(["--expected-input-commitment", expected_input_commitment])
     if graph_report_path is not None:
         args.extend(["--graph-report", graph_report_path])
     if expected_session_nonce is not None:
@@ -2147,4 +2213,6 @@ def verify_artifact(
             raise VerifierError("EXPECTED_NATIVE_IDENTITY_MISMATCH", "authenticated native-session evidence does not match the expected admission")
     if expected_resolution_hash is not None and result["facts"]["canonical_hash"] != expected_resolution_hash:
         raise VerifierError("EXPECTED_RESOLUTION_IDENTITY_MISMATCH", "authenticated resolution receipt does not match the expected decision")
+    if expected_input_commitment is not None and result["facts"]["input_commitment_hash"] != expected_input_commitment:
+        raise VerifierError("VEF_COMMITMENT_MISMATCH", "authenticated VEF window does not match the expected input")
     return result

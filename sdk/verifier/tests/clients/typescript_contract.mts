@@ -16,6 +16,7 @@ export async function audit(data: Uint8Array, anchor: string, executable: string
     if (verified.format === "capsule") return verified.facts.capsule_id;
     if (verified.format === "signed-session") return verified.facts.session_id;
     if (verified.format === "resolution-receipt") return verified.facts.receipt_id;
+    if (verified.format === "vef-service-proof") return verified.facts.input_commitment_hash;
     if (verified.format === "publisher-source") return verified.facts.package_name;
     if (verified.format === "publisher-source-trust") return verified.facts.source.package_name;
     if (verified.format === "counterfactual-receipt") return verified.facts.baseline_integrity_hash;
@@ -27,6 +28,31 @@ export async function audit(data: Uint8Array, anchor: string, executable: string
     if (error instanceof VerifierError) return error.code;
     throw error;
   }
+}
+
+export async function auditVefReceiptWindow(
+  data: Uint8Array, anchor: string, expectedInputCommitment: string, executable: string,
+): Promise<string> {
+  const verified = await verifyArtifact(data, anchor, {
+    verifier: executable, format: "vef-service-proof", expectedInputCommitment,
+  });
+  const matched: true = verified.facts.expected_input_matched;
+  const signature: true = verified.facts.signature_verified;
+  const execution: false = verified.facts.execution_verified;
+  const compliance: false = verified.facts.policy_compliance_verified;
+  const freshness: false = verified.facts.freshness_verified;
+  const end: string = verified.facts.receipt_end_index;
+  if (!matched || !signature || execution || compliance || freshness) throw new Error("incorrect VEF proof scope");
+  return `${verified.facts.input_commitment_hash}:${end}`;
+}
+
+export async function refuseVefTrustSubstitutions(data: Uint8Array, anchor: string, pin: string, executable: string): Promise<void> {
+  // @ts-expect-error A trusted signer does not replace the mandatory caller-owned request pin.
+  await verifyArtifact(data, anchor, { verifier: executable, format: "vef-service-proof" });
+  // @ts-expect-error The input commitment is not meaningful for a different signed format.
+  await verifyArtifact(data, anchor, { verifier: executable, format: "signed-session", expectedInputCommitment: pin });
+  // @ts-expect-error A candidate must not supply its own trusted signer.
+  await verifyArtifact(data, null, { verifier: executable, format: "vef-service-proof", expectedInputCommitment: pin });
 }
 
 export async function auditFleetObservations(

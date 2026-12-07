@@ -50,7 +50,11 @@ mod native_builtin_execution {
         baseline_interpreter::LaneChoice,
         capability::RuntimeCapability,
         execution_orchestrator::{ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig},
-        module_resolver::{CapabilityPolicyHook, ModuleResolver, ResolutionContext},
+        module_compatibility_matrix::CompatibilityMode,
+        module_resolver::{
+            CapabilityPolicyHook, ImportStyle, ModuleRequest, ModuleResolver, ResolutionContext,
+            ResolutionErrorCode,
+        },
         runtime_config::RuntimeConfig,
     };
     use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +126,224 @@ mod native_builtin_execution {
             .into_iter()
             .map(|entry| entry.message)
             .collect())
+    }
+
+    #[test]
+    fn frozen_resolved_filename_aliases_execute_node_identically_and_replay_offline() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            (
+                "app.cjs",
+                r#"
+const filename = require.resolve('selected');
+const first = filename;
+const second = (first);
+const value = require(second);
+console.log(value.answer, value === require(first));
+const jsonPath = require.resolve('./data.json');
+const jsonAlias = jsonPath;
+console.log(require(jsonAlias).answer);
+"#,
+            ),
+            (
+                "node_modules/selected/package.json",
+                r#"{"exports":{"require":"./entry.cjs","import":"./wrong.mjs"}}"#,
+            ),
+            (
+                "node_modules/selected/entry.cjs",
+                "const filename=require.resolve('./child.cjs'); const selected=filename; module.exports=require(selected);",
+            ),
+            (
+                "node_modules/selected/child.cjs",
+                "module.exports={answer:42};",
+            ),
+            (
+                "node_modules/selected/wrong.mjs",
+                "throw Error('wrong conditions');",
+            ),
+            ("data.json", r#"{"answer":43}"#),
+        ] {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let reference = std::process::Command::new("node")
+            .current_dir(root.path())
+            .arg("app.cjs")
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
+            .output()
+            .expect("Node is required for the resolved-filename alias oracle");
+        assert!(
+            reference.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        let expected: Vec<_> = String::from_utf8(reference.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(expected, ["42 true", "43"]);
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(graph.report().fully_resolved, "{:?}", graph.report());
+        assert_eq!(graph.report().modules.len(), 4);
+        let pin = graph.report().input_hash.clone();
+        let sealed = capsule::encode(&graph).unwrap();
+        let live = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            assert_eq!(
+                execute_with_capabilities(
+                    live.clone(),
+                    root.path(),
+                    true,
+                    lane,
+                    &[RuntimeCapability::ModuleLoad]
+                )
+                .unwrap(),
+                expected,
+                "immutable filename aliases must preserve Node behavior in {lane:?}"
+            );
+        }
+        for name in [
+            "app.cjs",
+            "node_modules/selected/entry.cjs",
+            "node_modules/selected/child.cjs",
+        ] {
+            std::fs::write(
+                root.path().join(name),
+                "throw Error('live replacement must not execute');",
+            )
+            .unwrap();
+        }
+        std::fs::write(root.path().join("data.json"), r#"{"answer":9000}"#).unwrap();
+        std::fs::write(
+            root.path().join("node_modules/selected/package.json"),
+            r#"{"exports":"./missing.cjs"}"#,
+        )
+        .unwrap();
+        let replayed = capsule::replay(sealed.bytes(), sealed.digest()).unwrap();
+        let resolver = Arc::new(CapturedEngineResolver::new(replayed, &pin).ok().unwrap());
+        let relocated = tempfile::tempdir().unwrap();
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            assert_eq!(
+                execute_with_capabilities(
+                    resolver.clone(),
+                    relocated.path(),
+                    true,
+                    lane,
+                    &[RuntimeCapability::ModuleLoad]
+                )
+                .unwrap(),
+                expected,
+                "capsule aliases must relocate without ambient sources in {lane:?}"
+            );
+        }
+        assert!(!relocated.path().join("app.cjs").exists());
+        assert!(!relocated.path().join("node_modules").exists());
+    }
+
+    #[test]
+    fn resolved_filename_aliases_keep_importer_style_and_policy_checks_after_cache_hits() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            (
+                "app.cjs",
+                "const filename=require.resolve('./dep.cjs'); const alias=filename; require(alias); require.resolve('./shared.cjs'); require.resolve('./metadata.cjs');",
+            ),
+            (
+                "dep.cjs",
+                "const filename=require.resolve('./shared.cjs'); const alias=filename; module.exports=require(alias);",
+            ),
+            ("shared.cjs", "module.exports=42;"),
+            ("metadata.cjs", "require('must-not-be-captured');"),
+        ] {
+            std::fs::write(root.path().join(name), contents).unwrap();
+        }
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(graph.report().fully_resolved, "{:?}", graph.report());
+        let pin = graph.report().input_hash.clone();
+        let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).ok().unwrap());
+        let relocated = tempfile::tempdir().unwrap();
+        let installed = resolver
+            .execution_resolver(
+                relocated.path(),
+                Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                    RuntimeCapability::ModuleLoad,
+                ]))),
+            )
+            .unwrap();
+        let context = ResolutionContext::new("alias-cache", "alias-decision", "alias-policy");
+        let entry = resolver.entry_request().specifier;
+        let request = |importer: &str, specifier: String| {
+            ModuleRequest::new(specifier, ImportStyle::Require)
+                .with_referrer(importer)
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
+        let filename = relocated
+            .path()
+            .join("dep.cjs")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let load = request(&entry, filename.clone());
+        let metadata = installed
+            .resolve_metadata(&request(&entry, "./dep.cjs".to_owned()), &context)
+            .unwrap();
+        let first = installed.resolve_shared(&load, &context).unwrap();
+        let repeated = installed.resolve_shared(&load, &context).unwrap();
+        assert!(Arc::ptr_eq(&first.module.record, &repeated.module.record));
+        assert_eq!(first.module.record.id, metadata.module.metadata.id);
+        let child_filename = relocated
+            .path()
+            .join("shared.cjs")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let child = installed
+            .resolve_shared(
+                &request(&first.module.record.id, child_filename.clone()),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(child.module.record.source, "module.exports=42;");
+        // A warm source cache cannot lend the child's route to its parent,
+        // convert metadata into load authority or relax exact filename spelling.
+        for invalid in [
+            request(&entry, child_filename),
+            request(&entry, "./dep.cjs".to_owned()),
+            request(&first.module.record.id, filename.clone()),
+            request(&entry, format!("{}/./dep.cjs", relocated.path().display())),
+            request(
+                &entry,
+                relocated
+                    .path()
+                    .join("metadata.cjs")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            ModuleRequest {
+                style: ImportStyle::Import,
+                ..load.clone()
+            },
+        ] {
+            assert!(
+                installed.resolve_shared(&invalid, &context).is_err(),
+                "uncaptured importer/style/spelling: {invalid:?}"
+            );
+        }
+        let denied = resolver
+            .execution_resolver(
+                relocated.path(),
+                Arc::new(CapabilityPolicyHook::new(BTreeSet::new())),
+            )
+            .unwrap();
+        assert_eq!(
+            denied.resolve_shared(&load, &context).unwrap_err().code,
+            ResolutionErrorCode::PolicyDenied
+        );
+        assert!(!relocated.path().join("dep.cjs").exists());
     }
 
     #[test]

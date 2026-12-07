@@ -74,6 +74,7 @@ pub mod migration_throughput;
 pub mod native_session;
 pub mod publisher_source;
 pub mod resolution;
+pub mod vef;
 
 /// SDK version string for compatibility checks.
 /// INV-CAPSULE-VERSIONED-API: every API surface carries a version identifier.
