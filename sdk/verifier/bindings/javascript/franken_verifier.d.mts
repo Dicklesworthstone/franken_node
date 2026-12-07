@@ -1,8 +1,8 @@
-export type EvidenceFormat = "incident-bundle" | "native-session-forensics" | "native-session-cold-archive" | "native-session-archive-proof" | "native-session-drain-archive" | "capsule" | "signed-bundle" | "signed-session" | "resolution-receipt" | "publisher-source" | "publisher-source-trust" | "counterfactual-receipt" | "counterfactual-incident" | "counterfactual-promotion" | "ltv-evidence" | "fleet-quiescence-observations" | "fleet-epoch-commit";
+export type EvidenceFormat = "incident-bundle" | "native-session-forensics" | "native-session-cold-archive" | "native-session-archive-proof" | "native-session-drain-archive" | "capsule" | "signed-bundle" | "signed-session" | "resolution-receipt" | "vef-service-proof" | "publisher-source" | "publisher-source-trust" | "counterfactual-receipt" | "counterfactual-incident" | "counterfactual-promotion" | "ltv-evidence" | "fleet-quiescence-observations" | "fleet-epoch-commit";
 export interface VerifierOptions {
   /** Trusted SDK executable, installed separately; never supplied by evidence. */
   verifier: string;
-  format?: Exclude<EvidenceFormat, "fleet-quiescence-observations" | "fleet-epoch-commit" | "counterfactual-incident" | "counterfactual-promotion">;
+  format?: Exclude<EvidenceFormat, "fleet-quiescence-observations" | "fleet-epoch-commit" | "counterfactual-incident" | "counterfactual-promotion" | "vef-service-proof">;
   /** Independent original receipt authority, only for incident verification formats. Missing proof fails. */
   trustedRunPublicKeyHex?: string;
   /** Independent exact workflow policy file; signed-session only. Does not establish freshness or re-execute steps. */
@@ -40,6 +40,34 @@ export interface VerifierOptions {
   /** Required detached signature for signed-bundle, publisher-source formats, and counterfactual-receipt. */
   signatureHex?: string;
   timeoutMs?: number;
+}
+/** One VEF receipt window pinned to the caller's original request. */
+export interface VefServiceProofOptions {
+  /** Trusted SDK executable, installed separately from the evidence. */
+  verifier: string;
+  format: "vef-service-proof";
+  /** Independently retained sha256: input commitment; never read from the candidate. */
+  expectedInputCommitment: string;
+  timeoutMs?: number;
+}
+/** Authenticated receipt inclusions; no policy, execution or freshness proof. */
+export interface VefServiceProofFacts {
+  input_commitment_hash: string;
+  merkle_root: string;
+  policy_hash: string;
+  chain_head_hash: string;
+  signer_public_key_hex: string;
+  receipt_count: number;
+  /** Exact canonical decimal u64 values; never rounded to JavaScript numbers. */
+  receipt_start_index: string;
+  receipt_end_index: string;
+  generated_at_millis: string;
+  signature_verified: true;
+  receipt_inclusions_verified: true;
+  expected_input_matched: true;
+  policy_compliance_verified: false;
+  execution_verified: false;
+  freshness_verified: false;
 }
 /** A signed counterfactual tied to one independently authenticated incident. */
 export interface CounterfactualIncidentOptions extends Omit<VerifierOptions, "format" | "signatureHex" | "timelineFrom"> {
@@ -521,6 +549,7 @@ export type Verification = {
   | { format: "signed-bundle"; scope: "authenticated_sdk_replay_bundle"; facts: SignedBundleFacts }
   | { format: "signed-session"; scope: "authenticated_verification_session"; facts: SignedSessionFacts }
   | { format: "resolution-receipt"; scope: "authenticated_resolution_decision"; facts: ResolutionReceiptFacts }
+  | { format: "vef-service-proof"; scope: "authenticated_vef_receipt_window"; facts: VefServiceProofFacts }
   | { format: "publisher-source"; scope: "authenticated_publisher_source_content"; facts: PublisherSourceFacts }
   | { format: "publisher-source-trust"; scope: "authenticated_publisher_source_trust"; facts: PublisherSourceTrustFacts }
   | { format: "counterfactual-receipt"; scope: "authenticated_counterfactual_receipt"; facts: CounterfactualReceiptFacts }
@@ -545,7 +574,9 @@ export const MAX_FLEET_QUIESCENCE_INPUT_BYTES: number;
 export const MAX_FLEET_QUIESCENCE_POLICY_BYTES: number;
 export const MAX_SIGNED_SESSION_POLICY_BYTES: number;
 export const MAX_SOURCE_GRAPH_REPORT_BYTES: number;
+export const MAX_VEF_SERVICE_PROOF_BYTES: number;
 export function verifyArtifact(data: Uint8Array, trustedPublicKeyHex: string, options: VerifierOptions): Promise<Verification>;
+export function verifyArtifact(data: Uint8Array, trustedPublicKeyHex: string, options: VefServiceProofOptions): Promise<Extract<Verification, { format: "vef-service-proof" }>>;
 export function verifyArtifact(data: Uint8Array, trustedPublicKeyHex: string, options: CounterfactualIncidentOptions): Promise<Verification>;
 export function verifyArtifact(data: Uint8Array, trustedPublicKeyHex: string, options: CounterfactualPromotionOptions): Promise<Verification>;
 export function verifyArtifact(data: Uint8Array, trustedPublicKeyHex: null, options: FleetQuiescenceOptions): Promise<Verification>;

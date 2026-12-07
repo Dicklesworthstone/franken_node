@@ -15,6 +15,7 @@ export const MAX_FLEET_QUIESCENCE_INPUT_BYTES = 8 * 1024 * 1024;
 export const MAX_FLEET_QUIESCENCE_POLICY_BYTES = 1024 * 1024;
 export const MAX_SIGNED_SESSION_POLICY_BYTES = 256 * 1024;
 export const MAX_SOURCE_GRAPH_REPORT_BYTES = 32 * 1024 * 1024;
+export const MAX_VEF_SERVICE_PROOF_BYTES = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024 + 1;
 const SCOPES = Object.freeze({
   "incident-bundle": "authenticated_recorded_incident",
@@ -26,6 +27,7 @@ const SCOPES = Object.freeze({
   "signed-bundle": "authenticated_sdk_replay_bundle",
   "signed-session": "authenticated_verification_session",
   "resolution-receipt": "authenticated_resolution_decision",
+  "vef-service-proof": "authenticated_vef_receipt_window",
   "publisher-source": "authenticated_publisher_source_content",
   "publisher-source-trust": "authenticated_publisher_source_trust",
   "counterfactual-receipt": "authenticated_counterfactual_receipt",
@@ -882,9 +884,29 @@ function timelineMatches(page, first, total, bytes) {
   }
 }
 
+function vefServiceProofValid(facts, anchor) {
+  return keys(facts, ["input_commitment_hash", "merkle_root", "policy_hash", "chain_head_hash",
+    "signer_public_key_hex", "receipt_count", "receipt_start_index", "receipt_end_index",
+    "generated_at_millis", "signature_verified", "receipt_inclusions_verified",
+    "expected_input_matched", "policy_compliance_verified", "execution_verified", "freshness_verified"])
+    && facts.signer_public_key_hex === anchor
+    && ["input_commitment_hash", "merkle_root"].every((key) => digest(facts[key]))
+    && ["policy_hash", "chain_head_hash"].every((key) => typeof facts[key] === "string"
+      && facts[key].length === 71 && /^sha256:[0-9a-fA-F]{64}$/u.test(facts[key]))
+    && count(facts.receipt_count) && facts.receipt_count >= 1 && facts.receipt_count <= 4096
+    && ["receipt_start_index", "receipt_end_index", "generated_at_millis"].every((key) =>
+      typeof facts[key] === "string" && facts[key] === facts[key].trim()
+      && /^(0|[1-9][0-9]{0,19})$/u.test(facts[key]) && BigInt(facts[key]) <= 18_446_744_073_709_551_615n)
+    && BigInt(facts.receipt_end_index) - BigInt(facts.receipt_start_index) + 1n === BigInt(facts.receipt_count)
+    && facts.signature_verified === true && facts.receipt_inclusions_verified === true
+    && facts.expected_input_matched === true && facts.policy_compliance_verified === false
+    && facts.execution_verified === false && facts.freshness_verified === false;
+}
+
 function factsValid(facts, format, anchor, runAnchor, runtimeAnchor,
   revocationAnchor, provenanceAnchor, evaluationTime, maxAge, incidentAnchor, expectedBaseline,
   graphReportRequested = false, archiveAdmissionRequested = false, timelineRequested = false) {
+  if (format === "vef-service-proof") return vefServiceProofValid(facts, anchor);
   if (format === "native-session-forensics") return nativeSessionValid(facts, anchor, graphReportRequested, timelineRequested);
   if (format === "native-session-cold-archive") return nativeArchiveValid(facts, anchor, archiveAdmissionRequested);
   if (format === "native-session-archive-proof") return nativeArchiveProofValid(facts, anchor);
@@ -1073,7 +1095,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     trustedRevocationPublicKeyHex, trustedProvenancePublicKeyHex, evaluationTime, maxRevocationAgeSecs,
     expectedManifestSha256, expectedSourceArtifactSha256, expectedGraphInputHash, graphReport,
     expectedSessionNonce, expectedAdmissionSha256, expectedArchiveRootSha256, expectedDrainArchiveSha256,
-    expectedResolutionHash, timelineFrom,
+    expectedResolutionHash, expectedInputCommitment, timelineFrom,
     signatureHex, timeoutMs = 10_000 } = options ?? {};
   if (!(data instanceof Uint8Array)) throw new VerifierError("INPUT_INVALID", "data must contain the original bytes");
   if (typeof format !== "string" || !Object.hasOwn(SCOPES, format)) throw new VerifierError("UNSUPPORTED_FORMAT", "unsupported evidence format");
@@ -1085,6 +1107,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     : format === "native-session-cold-archive" ? MAX_NATIVE_SESSION_COLD_ARCHIVE_BYTES
     : format === "native-session-archive-proof" ? MAX_NATIVE_SESSION_ARCHIVE_PROOF_BYTES
     : format === "native-session-drain-archive" ? MAX_NATIVE_SESSION_DRAIN_ARCHIVE_BYTES
+    : format === "vef-service-proof" ? MAX_VEF_SERVICE_PROOF_BYTES
     : ["fleet-quiescence-observations", "fleet-epoch-commit"].includes(format) ? MAX_FLEET_QUIESCENCE_INPUT_BYTES : MAX_INPUT_BYTES;
   if (data.byteLength > inputLimit) throw new VerifierError("INPUT_TOO_LARGE", `evidence exceeds ${inputLimit / (1024 * 1024)} MiB`);
   // Retain the invocation's bytes before policy I/O yields to the caller,
@@ -1153,6 +1176,10 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
     }
   }
   const expectedIdentity = [expectedManifestSha256, expectedSourceArtifactSha256, expectedGraphInputHash];
+  if ((format === "vef-service-proof" && !digest(expectedInputCommitment))
+      || (format !== "vef-service-proof" && expectedInputCommitment !== undefined)) {
+    throw new VerifierError("VEF_EXPECTED_COMMITMENT_INVALID", "vef-service-proof requires an independently retained canonical SHA-256 input commitment");
+  }
   if (expectedResolutionHash !== undefined
       && (format !== "resolution-receipt" || !digest(expectedResolutionHash))) {
     throw new VerifierError("EXPECTED_RESOLUTION_IDENTITY_INVALID", "a resolution decision pin requires resolution-receipt and a canonical SHA-256 receipt commitment");
@@ -1210,6 +1237,7 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
   if (expectedGraphInputHash !== undefined) args.push("--expected-graph-input-hash", expectedGraphInputHash);
   if (timelineFrom !== undefined) args.push("--timeline-from", String(timelineFrom));
   if (expectedResolutionHash !== undefined) args.push("--expected-resolution-hash", expectedResolutionHash);
+  if (expectedInputCommitment !== undefined) args.push("--expected-input-commitment", expectedInputCommitment);
   if (graphReport !== undefined) args.push("--graph-report", graphReport);
   if (expectedSessionNonce !== undefined) args.push("--expected-session-nonce", expectedSessionNonce,
     "--expected-admission-sha256", expectedAdmissionSha256);
@@ -1280,6 +1308,9 @@ export async function verifyArtifact(data, trustedPublicKeyHex, options) {
       }
       if (expectedResolutionHash !== undefined && result.facts.canonical_hash !== expectedResolutionHash) {
         return reject(new VerifierError("EXPECTED_RESOLUTION_IDENTITY_MISMATCH", "authenticated resolution receipt does not match the expected decision"));
+      }
+      if (expectedInputCommitment !== undefined && result.facts.input_commitment_hash !== expectedInputCommitment) {
+        return reject(new VerifierError("VEF_COMMITMENT_MISMATCH", "authenticated VEF window does not match the expected input"));
       }
       if (["native-session-cold-archive", "native-session-drain-archive"].includes(format)) {
         if (result.facts.archive_sha256 !== result.artifact_sha256) {

@@ -68,6 +68,10 @@ indices and the signed generation time are decimal strings in CLI output so
 consumers retain exact `u64` values. Errors use stable codes and never echo
 receipt metadata, predicate contents, or other private input.
 
+The [Python, JavaScript and TypeScript bindings](bindings/VEF_RECEIPTS.md) expose
+the same verification path, require the caller's input commitment, and preserve
+the exact decimal receipt indices and generation time.
+
 ## What is established
 
 Verification checks the full request commitment, receipt count and bounds,
