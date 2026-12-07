@@ -982,6 +982,146 @@ class TestCorpusBinding:
         errors = mod.validate_l1_corpus_binding(payload, corpus_path)
         assert any("does not match declared total_test_cases" in e for e in errors)
 
+    def test_hidden_errored_row_in_per_test_results_fails_closed(self, tmp_path):
+        from scripts.check_compatibility_corpus_pass_gate import compute_result_digest
+
+        payload = green_payload("l1_product")
+
+        def mutate(document):
+            document["per_test_results"][0]["status"] = "error"
+            document["totals"]["passed_test_cases"] = 19
+            document["totals"]["failed_test_cases"] = 1
+            document["totals"]["errored_test_cases"] = 0
+            document["corpus"]["result_digest"] = compute_result_digest(
+                document["per_test_results"]
+            )
+
+        corpus_path = self._write_corpus(
+            tmp_path, payload["evidence"]["proof_carrying_effects"], mutate
+        )
+        errors = mod.validate_l1_corpus_binding(payload, corpus_path)
+        assert any("declared errored_test_cases 0 does not match the 1 errors" in e for e in errors)
+        assert any("1 errored test cases" in e for e in errors)
+
+    def test_declared_band_floor_shortfall_fails_closed_even_when_overall_passes(self, tmp_path):
+        from scripts.check_compatibility_corpus_pass_gate import (
+            compute_result_digest,
+            compute_runtime_observations_digest,
+        )
+
+        payload = green_payload("l1_product")
+
+        def mutate(document):
+            rows = []
+            for idx in range(50):
+                rows.append(
+                    {
+                        "test_id": f"tc::fs::{idx:04d}",
+                        "api_family": "fs",
+                        "band": "core",
+                        "risk_band": "critical",
+                        "status": "pass" if idx < 49 else "fail",
+                    }
+                )
+            for idx in range(5):
+                rows.append(
+                    {
+                        "test_id": f"tc::http::{idx:04d}",
+                        "api_family": "http",
+                        "band": "high-value",
+                        "risk_band": "high",
+                        "status": "pass",
+                    }
+                )
+            for idx in range(5):
+                rows.append(
+                    {
+                        "test_id": f"tc::url::{idx:04d}",
+                        "api_family": "url",
+                        "band": "edge",
+                        "risk_band": "low",
+                        "status": "pass",
+                    }
+                )
+            document["per_test_results"] = rows
+            document["totals"] = {
+                "total_test_cases": 60,
+                "passed_test_cases": 59,
+                "failed_test_cases": 1,
+                "errored_test_cases": 0,
+                "skipped_test_cases": 0,
+            }
+            document["thresholds"] = {
+                "overall_pass_rate_min_pct": 95.0,
+                "per_family_pass_rate_min_pct": 80.0,
+                "band_pass_rate_min_pct": {
+                    "core": 99.0,
+                    "high-value": 95.0,
+                    "edge": 90.0,
+                },
+            }
+            document["corpus"]["result_digest"] = compute_result_digest(rows)
+            bind_runtime_observations(document)
+            document["corpus"]["runtime_observations_digest"] = (
+                compute_runtime_observations_digest(document)
+            )
+
+        corpus_path = self._write_corpus(
+            tmp_path, payload["evidence"]["proof_carrying_effects"], mutate
+        )
+        errors = mod.validate_l1_corpus_binding(payload, corpus_path)
+        assert any("band `core` pass rate 98.00% is below required 99.00%" in e for e in errors)
+
+    def test_declared_family_floor_and_undeclared_band_and_ci_gate_fail_closed(self, tmp_path):
+        from scripts.check_compatibility_corpus_pass_gate import (
+            compute_result_digest,
+            compute_runtime_observations_digest,
+        )
+
+        payload = green_payload("l1_product")
+
+        def mutate_unlabeled_and_undeclared(document):
+            rows = [
+                {"test_id": "tc::fs::0000", "api_family": "fs", "band": "core", "risk_band": "critical", "status": "pass"},
+                {"test_id": "tc::http::0000", "api_family": "http", "band": "high-value", "risk_band": "high", "status": "pass"},
+                {"test_id": "tc::url::0000", "api_family": "url", "band": "edge", "risk_band": "low", "status": "pass"},
+                {"test_id": "tc::bad::0000", "api_family": "", "band": "custom", "risk_band": "low", "status": "pass"},
+            ]
+            document["per_test_results"] = rows
+            document["totals"] = {
+                "total_test_cases": 4,
+                "passed_test_cases": 4,
+                "failed_test_cases": 0,
+                "errored_test_cases": 0,
+                "skipped_test_cases": 0,
+            }
+            document["thresholds"] = {
+                "overall_pass_rate_min_pct": 95.0,
+                "per_family_pass_rate_min_pct": 80.0,
+                "band_pass_rate_min_pct": {"core": 99.0, "high-value": 95.0, "edge": 90.0},
+            }
+            document["corpus"]["result_digest"] = compute_result_digest(rows)
+            bind_runtime_observations(document)
+            document["corpus"]["runtime_observations_digest"] = (
+                compute_runtime_observations_digest(document)
+            )
+
+        corpus_path = self._write_corpus(
+            tmp_path, payload["evidence"]["proof_carrying_effects"], mutate_unlabeled_and_undeclared
+        )
+        errors = mod.validate_l1_corpus_binding(payload, corpus_path)
+        assert any("missing non-empty `api_family`" in e for e in errors)
+        assert any("undeclared band `custom`" in e for e in errors)
+
+        def mutate_ci_gate_blocked(document):
+            document["ci_gate"] = {"threshold_met": False, "release_blocked": True}
+
+        corpus_path2 = self._write_corpus(
+            tmp_path, payload["evidence"]["proof_carrying_effects"], mutate_ci_gate_blocked
+        )
+        errors2 = mod.validate_l1_corpus_binding(payload, corpus_path2)
+        assert any("ci_gate reports threshold_met=false or release_blocked=true" in e for e in errors2)
+
 
 class TestReleaseEvidenceBinding:
     def test_release_mode_accepts_fresh_source_bound_evidence(self, tmp_path):

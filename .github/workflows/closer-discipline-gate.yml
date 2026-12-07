@@ -17,7 +17,7 @@ on:
       - 'scripts/check_close_reason_quality.py'
       - '.github/workflows/closer-discipline-gate.yml'
   push:
-    branches: [main, master]
+    branches: [main]
     paths:
       - '.beads/issues.jsonl'
 

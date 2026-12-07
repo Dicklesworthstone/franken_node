@@ -17,7 +17,7 @@ on:
       - 'docs/dev/profiling.md'
       - 'scripts/check_release_perf_profile.py'
   push:
-    branches: [main, master]
+    branches: [main]
     paths:
       - 'Cargo.toml'
       - 'tests/artifacts/perf/**'

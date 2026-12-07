@@ -1034,10 +1034,9 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
     // authored/synthesized (or absent) provenance, or whose `result_digest`
     // does not recompute from `per_test_results`, is refused — synthesized
     // totals can no longer be consumed as if real.
-    blocking_findings.extend(validate_l1_corpus_provenance(
-        &data,
-        corpus_provenance.as_deref(),
-    ));
+    let provenance_findings = validate_l1_corpus_provenance(&data, corpus_provenance.as_deref());
+    let provenance_ok = provenance_findings.is_empty();
+    blocking_findings.extend(provenance_findings);
 
     if total_test_cases == 0 {
         blocking_findings.push("compatibility corpus has zero test cases".to_string());
@@ -1054,10 +1053,14 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
             "compatibility corpus has {errored_test_cases} errored test cases"
         ));
     }
-    let sub_floor_findings = validate_l1_corpus_declared_sub_floors(&data, &thresholds);
+    let sub_floor_findings = if thresholds_valid {
+        validate_l1_corpus_declared_sub_floors(&data, &thresholds)
+    } else {
+        Vec::new()
+    };
     let ci_gate_blocked = get_bool(&data, &["ci_gate", "threshold_met"]) == Some(false)
         || get_bool(&data, &["ci_gate", "release_blocked"]) == Some(true);
-    let sub_floors_ok = sub_floor_findings.is_empty();
+    let sub_floors_ok = thresholds_valid && sub_floor_findings.is_empty();
     blocking_findings.extend(sub_floor_findings);
     if ci_gate_blocked
         && measured_rate >= required_pass_rate_pct
@@ -1069,7 +1072,8 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
                 .to_string(),
         );
     }
-    let corpus_meets_floors = thresholds_valid
+    let corpus_meets_floors = provenance_ok
+        && thresholds_valid
         && total_test_cases > 0
         && measured_rate >= required_pass_rate_pct
         && errored_test_cases == 0
@@ -1185,6 +1189,13 @@ fn validate_l1_corpus_declared_sub_floors(
     }
 
     if check_bands {
+        for (band, &(total, _)) in &band_counts {
+            if !thresholds.band_pass_rate_min_pct.contains_key(band) {
+                findings.push(format!(
+                    "compatibility corpus has {total} row(s) with undeclared band `{band}` while band_pass_rate_min_pct is declared"
+                ));
+            }
+        }
         for (band, floor) in &thresholds.band_pass_rate_min_pct {
             match band_counts.get(band) {
                 Some(&(total, passed)) if total > 0 => {
@@ -1208,10 +1219,10 @@ fn validate_l1_corpus_declared_sub_floors(
 }
 
 /// Evaluate whether a compatibility-corpus results JSON artifact satisfies its
-/// L1 pass-rate floors (overall, declared per-family/band sub-floors, zero
-/// errored cases, and non-blocked `ci_gate`), so evidence producers like
-/// `ops proof-carrying-evidence --merge-corpus --merge-l1-verdict` never stamp
-/// a RED corpus as L1 GREEN.
+/// L1 pass-rate floors (provenance, overall, declared per-family/band
+/// sub-floors, zero errored cases, and non-blocked `ci_gate`), so evidence
+/// producers like `ops proof-carrying-evidence --merge-corpus --merge-l1-verdict`
+/// never stamp a RED corpus as L1 GREEN.
 pub fn corpus_meets_l1_floors(corpus_path: &Path) -> Result<bool> {
     let data = read_json_value(corpus_path).map_err(anyhow::Error::msg)?;
     let thresholds = super::compat_corpus_run::CorpusThresholds::from_report(Some(&data))?;
@@ -1231,6 +1242,32 @@ pub fn corpus_meets_l1_floors(corpus_path: &Path) -> Result<bool> {
         && errored_test_cases == 0
         && sub_floors_ok
         && !ci_gate_blocked)
+}
+
+/// Determine the honest `"GREEN"` or `"RED"` verdict to record when merging
+/// proof-carrying and lockstep evidence into `verdict_path`.
+///
+/// When `--merge-corpus` is supplied, the verdict is derived directly from
+/// [`corpus_meets_l1_floors`]. When `--merge-corpus` is omitted, an existing
+/// non-GREEN verdict artifact is preserved as `"RED"` rather than silently
+/// promoted to `"GREEN"` without corpus evidence.
+pub fn resolve_l1_merge_verdict(
+    merge_corpus: Option<&Path>,
+    verdict_path: &Path,
+) -> Result<&'static str> {
+    if let Some(corpus) = merge_corpus {
+        return Ok(if corpus_meets_l1_floors(corpus)? {
+            "GREEN"
+        } else {
+            "RED"
+        });
+    }
+    let data = read_json_value(verdict_path).map_err(anyhow::Error::msg)?;
+    if get_str(&data, &["verdict"]) == Some("GREEN") {
+        Ok("GREEN")
+    } else {
+        Ok("RED")
+    }
 }
 
 /// bd-ihusm: refuse a corpus that does not attest a genuine oracle run or
@@ -1289,7 +1326,12 @@ fn validate_l1_corpus_provenance(data: &Value, provenance: Option<&str>) -> Vec<
                 .iter()
                 .filter(|row| get_str(row, &["status"]) == Some("pass"))
                 .count() as u64;
+            let recomputed_errored = per_test_results
+                .iter()
+                .filter(|row| get_str(row, &["status"]) == Some("error"))
+                .count() as u64;
             let declared_passed = get_u64(data, &["totals", "passed_test_cases"]).unwrap_or(0);
+            let declared_errored = get_u64(data, &["totals", "errored_test_cases"]).unwrap_or(0);
             let declared_total = get_u64(data, &["totals", "total_test_cases"]).unwrap_or(0);
             if per_test_results.len() as u64 != declared_total {
                 findings.push(format!(
@@ -1302,6 +1344,12 @@ fn validate_l1_corpus_provenance(data: &Value, provenance: Option<&str>) -> Vec<
                 findings.push(format!(
                     "compatibility corpus declared passed_test_cases {declared_passed} does not \
                      match the {recomputed_passed} passes in per_test_results"
+                ));
+            }
+            if recomputed_errored != declared_errored {
+                findings.push(format!(
+                    "compatibility corpus declared errored_test_cases {declared_errored} does not \
+                     match the {recomputed_errored} errors in per_test_results"
                 ));
             }
         }
@@ -1509,12 +1557,19 @@ fn validate_l1_verdict_artifact(
             } else {
                 findings.push(
                     "L1 verdict artifact declares GREEN while compatibility corpus fails \
-                     declared band/family floors or ci_gate release bar"
+                     provenance, declared band/family floors, or ci_gate release bar"
                         .to_string(),
                 );
             }
         }
-        Some("GREEN" | "RED" | "YELLOW") => {}
+        Some("GREEN") => {}
+        Some("RED" | "YELLOW") if !corpus_meets_floors => {}
+        Some(other @ ("RED" | "YELLOW")) => {
+            findings.push(format!(
+                "L1 verdict artifact declares {other} while compatibility corpus meets floors \
+                 (expected GREEN)"
+            ));
+        }
         other => {
             findings.push(format!(
                 "L1 verdict artifact declares verdict {other:?}, expected GREEN, YELLOW, or RED"
@@ -4028,6 +4083,103 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
                 .iter()
                 .any(|f| f.contains("missing non-empty `band`")),
             "null band must fail closed: {unlabeled_findings:?}"
+        );
+
+        // Undeclared band names must fail closed rather than dodging declared band floors.
+        let bogus_band_doc = serde_json::json!({
+            "thresholds": {
+                "overall_pass_rate_min_pct": 95.0,
+                "band_pass_rate_min_pct": {
+                    "core": 99.0,
+                    "high-value": 95.0,
+                    "edge": 90.0
+                }
+            },
+            "per_test_results": [
+                { "test_id": "tc::ok::1", "api_family": "fs", "band": "core", "status": "pass" },
+                { "test_id": "tc::ok::2", "api_family": "url", "band": "edge", "status": "pass" },
+                { "test_id": "tc::ok::3", "api_family": "http", "band": "high-value", "status": "pass" },
+                { "test_id": "tc::bad::2", "api_family": "fs", "band": "custom", "status": "fail" }
+            ],
+        });
+        let bogus_band_thresholds =
+            super::super::compat_corpus_run::CorpusThresholds::from_report(Some(&bogus_band_doc))
+                .expect("valid thresholds");
+        let bogus_band_findings =
+            validate_l1_corpus_declared_sub_floors(&bogus_band_doc, &bogus_band_thresholds);
+        assert!(
+            bogus_band_findings
+                .iter()
+                .any(|f| f.contains("undeclared band `custom`")),
+            "undeclared band must fail closed: {bogus_band_findings:?}"
+        );
+
+        // Tampered totals.errored_test_cases = 0 with status="error" rows must fail closed.
+        let hidden_err_rows = vec![
+            serde_json::json!({ "test_id": "tc::fs::0001", "api_family": "fs", "band": "core", "status": "pass" }),
+            serde_json::json!({ "test_id": "tc::fs::0002", "api_family": "fs", "band": "core", "status": "error" }),
+        ];
+        let hidden_err_doc = serde_json::json!({
+            "corpus": {
+                "provenance": COMPATIBILITY_CORPUS_ONLINE_PROVENANCE,
+                "result_digest": compute_compatibility_corpus_result_digest(&hidden_err_rows),
+            },
+            "totals": {
+                "total_test_cases": 2,
+                "passed_test_cases": 1,
+                "errored_test_cases": 0,
+            },
+            "per_test_results": hidden_err_rows,
+        });
+        let hidden_err_findings = validate_l1_corpus_provenance(
+            &hidden_err_doc,
+            Some(COMPATIBILITY_CORPUS_ONLINE_PROVENANCE),
+        );
+        assert!(
+            hidden_err_findings
+                .iter()
+                .any(|f| f.contains("declared errored_test_cases 0 does not match the 1 errors")),
+            "hidden errored row must fail closed: {hidden_err_findings:?}"
+        );
+
+        // When corpus_meets_floors is true, a RED or YELLOW L1 verdict artifact must fail closed.
+        let oracle_dir = tmp.path().join("artifacts/oracle");
+        fs::create_dir_all(&oracle_dir).expect("create artifacts/oracle");
+        let l1_verdict_path = oracle_dir.join("l1_product_verdict.json");
+        for stale in ["RED", "YELLOW"] {
+            fs::write(
+                &l1_verdict_path,
+                serde_json::json!({ "verdict": stale, "evidence": {} }).to_string(),
+            )
+            .expect("write non-GREEN l1 verdict");
+            let verdict_findings =
+                validate_l1_verdict_artifact(tmp.path(), &serde_json::json!({}), 99.5, 95.0, true);
+            assert!(
+                verdict_findings.iter().any(|f| f.contains(&format!(
+                    "L1 verdict artifact declares {stale} while compatibility corpus meets floors"
+                ))),
+                "{stale} verdict must block GREEN when corpus meets floors: {verdict_findings:?}"
+            );
+        }
+
+        // resolve_l1_merge_verdict must preserve honest RED when --merge-corpus is omitted.
+        fs::write(
+            &l1_verdict_path,
+            serde_json::json!({ "verdict": "RED" }).to_string(),
+        )
+        .expect("write RED l1 verdict");
+        assert_eq!(
+            resolve_l1_merge_verdict(None, &l1_verdict_path).expect("preserve RED"),
+            "RED"
+        );
+        fs::write(
+            &l1_verdict_path,
+            serde_json::json!({ "verdict": "GREEN" }).to_string(),
+        )
+        .expect("write GREEN l1 verdict");
+        assert_eq!(
+            resolve_l1_merge_verdict(None, &l1_verdict_path).expect("keep existing GREEN"),
+            "GREEN"
         );
 
         // Minimal synthetic fixture declaring ONLY overall_pass_rate_min_pct must emit no sub-floor findings.

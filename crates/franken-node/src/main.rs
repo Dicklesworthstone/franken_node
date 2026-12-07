@@ -13140,6 +13140,13 @@ fn handle_ops_proof_carrying_evidence(args: &OpsProofCarryingEvidenceArgs) -> Re
     } else {
         None
     };
+    let l1_verdict = match args.merge_l1_verdict.as_deref() {
+        Some(verdict_path) => Some(ops::close_condition::resolve_l1_merge_verdict(
+            args.merge_corpus.as_deref(),
+            verdict_path,
+        )?),
+        None => None,
+    };
     if let Some(out) = args.out.as_deref() {
         if let Some(parent) = out.parent()
             && !parent.as_os_str().is_empty()
@@ -13157,13 +13164,11 @@ fn handle_ops_proof_carrying_evidence(args: &OpsProofCarryingEvidenceArgs) -> Re
     if let Some(corpus) = args.merge_corpus.as_deref() {
         merge_into_corpus_results(corpus, &evidence)?;
     }
-    if let (Some(verdict_path), Some(lockstep)) =
-        (args.merge_l1_verdict.as_deref(), lockstep_evidence.as_ref())
-    {
-        let verdict = match args.merge_corpus.as_deref() {
-            Some(corpus) if !ops::close_condition::corpus_meets_l1_floors(corpus)? => "RED",
-            _ => "GREEN",
-        };
+    if let (Some(verdict_path), Some(lockstep), Some(verdict)) = (
+        args.merge_l1_verdict.as_deref(),
+        lockstep_evidence.as_ref(),
+        l1_verdict,
+    ) {
         merge_into_l1_verdict_with_verdict(verdict_path, &evidence, lockstep, verdict)?;
     }
     if args.json {

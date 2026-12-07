@@ -797,7 +797,8 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
     declared_total = int(totals.get("total_test_cases", 0)) if isinstance(totals, dict) else 0
     declared_passed = int(totals.get("passed_test_cases", 0)) if isinstance(totals, dict) else 0
     errored = int(totals.get("errored_test_cases", 0)) if isinstance(totals, dict) else 0
-    recomputed_passed = sum(1 for row in per_tests if row.get("status") == "pass")
+    recomputed_passed = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "pass")
+    recomputed_errored = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "error")
     if len(per_tests) != declared_total:
         errors.append(
             f"L1 compatibility corpus per_test_results count {len(per_tests)} does not match "
@@ -808,20 +809,138 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
             f"L1 compatibility corpus declared passed_test_cases {declared_passed} does not "
             f"match the {recomputed_passed} passes in per_test_results"
         )
-    if errored > 0:
-        errors.append(f"L1 compatibility corpus has {errored} errored test cases")
+    if recomputed_errored != errored:
+        errors.append(
+            f"L1 compatibility corpus declared errored_test_cases {errored} does not "
+            f"match the {recomputed_errored} errors in per_test_results"
+        )
+    effective_errored = max(errored, recomputed_errored)
+    if effective_errored > 0:
+        errors.append(f"L1 compatibility corpus has {effective_errored} errored test cases")
 
     try:
-        required_pct, _, _ = effective_thresholds(corpus)
+        required_pct, family_floor, band_floors = effective_thresholds(corpus)
     except ValueError as error:
         errors.append(f"L1 compatibility corpus has invalid thresholds: {error}")
         return errors
-    if not meets_percentage(recomputed_passed, len(per_tests), required_pct):
+    overall_ok = meets_percentage(recomputed_passed, len(per_tests), required_pct)
+    if not overall_ok:
         measured_pct = (100.0 * recomputed_passed / len(per_tests)) if per_tests else 0.0
         errors.append(
             f"L1 compatibility corpus pass rate {measured_pct:.2f}% "
             f"({recomputed_passed}/{len(per_tests)}) is below required {required_pct:.2f}%"
         )
+
+    sub_floor_errors = _validate_l1_corpus_declared_sub_floors(
+        corpus, per_tests, family_floor, band_floors
+    )
+    errors.extend(sub_floor_errors)
+
+    ci_gate = corpus.get("ci_gate")
+    ci_gate_blocked = isinstance(ci_gate, dict) and (
+        ci_gate.get("threshold_met") is False or ci_gate.get("release_blocked") is True
+    )
+    if ci_gate_blocked and overall_ok and effective_errored == 0 and not sub_floor_errors:
+        errors.append(
+            "L1 compatibility corpus ci_gate reports threshold_met=false or release_blocked=true"
+        )
+    return errors
+
+
+def _validate_l1_corpus_declared_sub_floors(
+    corpus: dict,
+    per_tests: list,
+    family_floor: float,
+    band_floors: dict[str, float],
+) -> list[str]:
+    """Mirror `ops/close_condition.rs::validate_l1_corpus_declared_sub_floors`."""
+    from scripts.check_compatibility_corpus_pass_gate import meets_percentage
+
+    raw_thresholds = corpus.get("thresholds")
+    if not isinstance(raw_thresholds, dict):
+        return []
+    check_families = "per_family_pass_rate_min_pct" in raw_thresholds
+    check_bands = "band_pass_rate_min_pct" in raw_thresholds
+    if not check_families and not check_bands:
+        return []
+
+    errors: list[str] = []
+    family_counts: dict[str, list[int]] = {}
+    band_counts: dict[str, list[int]] = {}
+    missing_family_rows = 0
+    missing_band_rows = 0
+
+    for row in per_tests:
+        if not isinstance(row, dict):
+            if check_families:
+                missing_family_rows += 1
+            if check_bands:
+                missing_band_rows += 1
+            continue
+        passed = 1 if row.get("status") == "pass" else 0
+        if check_families:
+            family = row.get("api_family")
+            if isinstance(family, str) and family:
+                counts = family_counts.setdefault(family, [0, 0])
+                counts[0] += 1
+                counts[1] += passed
+            else:
+                missing_family_rows += 1
+        if check_bands:
+            band = row.get("band")
+            if isinstance(band, str) and band:
+                counts = band_counts.setdefault(band, [0, 0])
+                counts[0] += 1
+                counts[1] += passed
+            else:
+                missing_band_rows += 1
+
+    if missing_family_rows > 0:
+        errors.append(
+            f"L1 compatibility corpus has {missing_family_rows} row(s) missing non-empty "
+            "`api_family` while per_family_pass_rate_min_pct is declared"
+        )
+    if missing_band_rows > 0:
+        errors.append(
+            f"L1 compatibility corpus has {missing_band_rows} row(s) missing non-empty "
+            "`band` while band_pass_rate_min_pct is declared"
+        )
+
+    if check_families:
+        for family in sorted(family_counts):
+            total, passed = family_counts[family]
+            if not meets_percentage(passed, total, family_floor):
+                rate = (100.0 * passed / total) if total else 0.0
+                errors.append(
+                    f"L1 compatibility corpus family `{family}` pass rate {rate:.2f}% "
+                    f"is below required {family_floor:.2f}% ({passed}/{total} passed)"
+                )
+
+    if check_bands:
+        for band in sorted(band_counts):
+            if band not in band_floors:
+                total, _ = band_counts[band]
+                errors.append(
+                    f"L1 compatibility corpus has {total} row(s) with undeclared band "
+                    f"`{band}` while band_pass_rate_min_pct is declared"
+                )
+        for band in sorted(band_floors):
+            floor = band_floors[band]
+            counts = band_counts.get(band)
+            if not counts or counts[0] == 0:
+                errors.append(
+                    f"L1 compatibility corpus band `{band}` has 0 test cases "
+                    f"(required >= {floor:.2f}%)"
+                )
+                continue
+            total, passed = counts
+            if not meets_percentage(passed, total, floor):
+                rate = 100.0 * passed / total
+                errors.append(
+                    f"L1 compatibility corpus band `{band}` pass rate {rate:.2f}% "
+                    f"is below required {floor:.2f}% ({passed}/{total} passed)"
+                )
+
     return errors
 
 
