@@ -1,8 +1,12 @@
 use ed25519_dalek::SigningKey;
 use frankenengine_node::ops::close_condition::{
+    COMPATIBILITY_CORPUS_ONLINE_PROVENANCE, COMPATIBILITY_RUNTIME_OBSERVATIONS_SCHEMA_VERSION,
     CloseConditionReceipt, CloseConditionSigningMaterial, OracleColor,
-    generate_close_condition_receipt,
+    compute_compatibility_corpus_result_digest,
+    compute_compatibility_corpus_runtime_observations_digest, generate_close_condition_receipt,
 };
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -158,23 +162,72 @@ frankenengine-extension-host = {{ path = "{extension_host_path}" }}
     // with v2 evidence carrying a genuine re-derivable receipt chain so these
     // regressions keep isolating the L2 path-gate behavior.
     // bd-ihusm: L1 also requires a genuine-oracle-run provenance plus a
-    // digest-bound per-test result set, so the GREEN baseline carries both.
+    // digest-bound per-test result set and runtime observations, so the GREEN
+    // baseline carries all of them.
+    let empty_digest = format!("sha256:{}", hex::encode(Sha256::digest([])));
     let per_test_results: Vec<serde_json::Value> = (0..100)
         .map(|index| {
+            let observation = serde_json::json!({
+                "stdout_digest": empty_digest.clone(),
+                "stderr_digest": empty_digest.clone(),
+                "stdout_bytes": 0,
+                "stderr_bytes": 0,
+                "stdout_truncated": false,
+                "stderr_truncated": false,
+                "exit_code": 0,
+                "termination_kind": "exited",
+                "timed_out": false,
+                "elapsed_ms": index + 1,
+            });
             serde_json::json!({
                 "test_id": format!("tc::fs::{index:04}"),
                 "api_family": "fs",
                 "band": "core",
                 "risk_band": "critical",
                 "status": if index < 98 { "pass" } else { "fail" },
+                "runtime_observations": {
+                    "bun": observation.clone(),
+                    "franken-engine-native": observation,
+                },
             })
         })
         .collect();
+    let result_digest = compute_compatibility_corpus_result_digest(&per_test_results);
+    let runtime_versions = BTreeMap::from([
+        ("bun".to_string(), "1.3.14-test".to_string()),
+        (
+            "franken-engine-native".to_string(),
+            "0.1.0-test".to_string(),
+        ),
+    ]);
+    let observations_digest = compute_compatibility_corpus_runtime_observations_digest(
+        &per_test_results,
+        COMPATIBILITY_RUNTIME_OBSERVATIONS_SCHEMA_VERSION,
+        &result_digest,
+        "dyad",
+        &runtime_versions,
+    )
+    .expect("fixture runtime observations digest");
     let corpus = serde_json::json!({
         "corpus": {
             "corpus_version": "compat-corpus-test",
-            "provenance": frankenengine_node::ops::close_condition::COMPATIBILITY_CORPUS_ONLINE_PROVENANCE,
-            "result_digest": frankenengine_node::ops::close_condition::compute_compatibility_corpus_result_digest(&per_test_results),
+            "provenance": COMPATIBILITY_CORPUS_ONLINE_PROVENANCE,
+            "result_digest": result_digest,
+            "runtime_observations_schema_version": COMPATIBILITY_RUNTIME_OBSERVATIONS_SCHEMA_VERSION,
+            "runtime_observations_digest": observations_digest,
+            "lockstep_topology": "dyad",
+            "reference_runtimes": [{
+                "runtime_id": "bun",
+                "runtime_name": "bun",
+                "version": "1.3.14-test",
+                "is_reference": true,
+            }],
+            "product_runtime": {
+                "runtime_id": "franken-engine-native",
+                "runtime_name": "franken-engine-native",
+                "version": "0.1.0-test",
+                "is_reference": false,
+            },
         },
         "proof_carrying_effects": l1_v2_proof_block(),
         "thresholds": { "overall_pass_rate_min_pct": 95.0 },
