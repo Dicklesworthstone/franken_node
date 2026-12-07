@@ -6,7 +6,12 @@
 //! Certified mode also requires independent signed epoch boundaries before
 //! publication and release, recovered by their original action prefixes.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -35,6 +40,18 @@ pub enum FleetPolicyRolloutPhase {
     Complete,
 }
 
+/// A request was sent but its result was not authenticated. Cancellation or a
+/// lost response cannot establish whether this mutation committed remotely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetPolicyRolloutPendingMutation {
+    Hold,
+    PublicationEpoch,
+    PolicyPublication,
+    ResumeEpoch,
+    Resume,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetPolicyRolloutReport {
     pub schema_version: String,
@@ -47,6 +64,10 @@ pub struct FleetPolicyRolloutReport {
     pub phase: FleetPolicyRolloutPhase,
     pub completed: bool,
     pub timed_out: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_mutation: Option<FleetPolicyRolloutPendingMutation>,
     pub elapsed_millis: u64,
     pub error: Option<String>,
     pub evidence: Option<FleetNativeSessionHoldEvidence>,
@@ -87,6 +108,109 @@ pub struct FleetPolicyRollout {
     policy_id: String,
     resume_id: String,
     require_certified_quiescence: bool,
+    cancellation_flag: Option<Arc<AtomicBool>>,
+    #[cfg(any(
+        feature = "asupersync-transport",
+        feature = "fleet-control-plane-server"
+    ))]
+    cx: Option<asupersync::Cx>,
+}
+
+/// Invocation-local observations keep concurrent/repeated callers from sharing
+/// a cancellation verdict or forgetting an uncertain mutation.
+struct RolloutExecution<'a> {
+    rollout: &'a FleetPolicyRollout,
+    cancelled: Cell<bool>,
+    pending_mutation: Cell<Option<FleetPolicyRolloutPendingMutation>>,
+}
+
+impl RolloutExecution<'_> {
+    fn operator_cancellation_requested(&self) -> bool {
+        let requested = self
+            .rollout
+            .cancellation_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        #[cfg(any(
+            feature = "asupersync-transport",
+            feature = "fleet-control-plane-server"
+        ))]
+        if requested
+            && let Some(cx) = &self.rollout.cx
+            && !cx.is_cancel_requested()
+        {
+            cx.cancel_with(
+                asupersync::types::CancelKind::User,
+                Some("fleet policy rollout interrupted"),
+            );
+        }
+        requested
+    }
+
+    fn cancellation_requested(&self) -> bool {
+        // Also bridge a signal observed while a synchronous request failed:
+        // no later checkpoint may run, but the caller's Cx still owns shutdown.
+        let requested = self.operator_cancellation_requested();
+        #[cfg(any(
+            feature = "asupersync-transport",
+            feature = "fleet-control-plane-server"
+        ))]
+        if self
+            .rollout
+            .cx
+            .as_ref()
+            .is_some_and(|cx| cx.is_cancel_requested())
+        {
+            return true;
+        }
+        requested
+    }
+
+    fn checkpoint(&self) -> Result<(), FleetTransportError> {
+        let requested = self.operator_cancellation_requested();
+        #[cfg(any(
+            feature = "asupersync-transport",
+            feature = "fleet-control-plane-server"
+        ))]
+        if let Some(cx) = &self.rollout.cx {
+            if let Err(error) = cx.checkpoint() {
+                self.cancelled.set(true);
+                return Err(FleetTransportError::stale_state(format!(
+                    "fleet policy rollout cancelled at its control checkpoint: {error}; retained holds and committed actions remain in force; retry the same rollout ID to reconcile"
+                )));
+            }
+        }
+        if requested {
+            self.cancelled.set(true);
+            return Err(FleetTransportError::stale_state(
+                "fleet policy rollout cancelled; retained holds and committed actions remain in force; retry the same rollout ID to reconcile",
+            ));
+        }
+        if Instant::now() >= self.rollout.deadline {
+            return Err(FleetTransportError::stale_state(
+                "fleet policy rollout deadline elapsed; retry the same ID, zone and policy to recover its durable stage",
+            ));
+        }
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), FleetTransportError> {
+        self.checkpoint()?;
+        let until = Instant::now()
+            .checked_add(self.rollout.poll_interval)
+            .unwrap_or(self.rollout.deadline)
+            .min(self.rollout.deadline);
+        loop {
+            self.checkpoint()?;
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(
+                remaining.min(crate::config::timeouts::FLEET_AGENT_POLL_SLEEP_SLICE),
+            );
+        }
+    }
 }
 
 impl FleetPolicyRollout {
@@ -136,7 +260,34 @@ impl FleetPolicyRollout {
             policy_id: format!("fleet-rollout-{identity}-policy"),
             resume_id: format!("fleet-rollout-{identity}-resume"),
             require_certified_quiescence: false,
+            cancellation_flag: None,
+            #[cfg(any(
+                feature = "asupersync-transport",
+                feature = "fleet-control-plane-server"
+            ))]
+            cx: None,
         })
+    }
+
+    /// Observe operator shutdown between effects and within bounded polling
+    /// slices. A synchronous request already in flight retains the transport's
+    /// existing deadline; cancellation does not claim to revoke that request.
+    #[must_use]
+    pub fn with_cancellation_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancellation_flag = Some(flag);
+        self
+    }
+
+    /// Retain the caller-owned control context, including cancellation and
+    /// budget. The runtime owner must remain alive until the report is sealed.
+    #[cfg(any(
+        feature = "asupersync-transport",
+        feature = "fleet-control-plane-server"
+    ))]
+    #[must_use]
+    pub fn with_cx(mut self, cx: asupersync::Cx) -> Self {
+        self.cx = Some(cx);
+        self
     }
 
     pub fn require_certified_quiescence(
@@ -168,6 +319,8 @@ impl FleetPolicyRollout {
             phase: FleetPolicyRolloutPhase::Holding,
             completed: false,
             timed_out: false,
+            cancelled: false,
+            pending_mutation: None,
             elapsed_millis: 0,
             error: None,
             evidence: None,
@@ -179,9 +332,20 @@ impl FleetPolicyRollout {
             resume_epoch: None,
             fleet_quiescence_certified: false,
         };
-        if let Err(error) = self.run_inner(transport, &mut report) {
+        let execution = RolloutExecution {
+            rollout: self,
+            cancelled: Cell::new(false),
+            pending_mutation: Cell::new(None),
+        };
+        if let Err(error) = self.run_inner(transport, &mut report, &execution) {
             report.error = Some(error.to_string());
         }
+        // An in-flight request may fail after cancellation was requested. Keep
+        // that original error and its unknown mutation, while acknowledging
+        // that the caller also requested shutdown before this report.
+        report.cancelled =
+            !report.completed && (execution.cancelled.get() || execution.cancellation_requested());
+        report.pending_mutation = execution.pending_mutation.get();
         report.timed_out = !report.completed && Instant::now() >= self.deadline;
         report.elapsed_millis =
             u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -198,24 +362,6 @@ impl FleetPolicyRollout {
             report.error = Some(error.to_string());
         }
         report
-    }
-
-    fn check_deadline(&self) -> Result<(), FleetTransportError> {
-        if Instant::now() >= self.deadline {
-            return Err(FleetTransportError::stale_state(
-                "fleet policy rollout deadline elapsed; retry the same ID, zone and policy to recover its durable stage",
-            ));
-        }
-        Ok(())
-    }
-
-    fn pause(&self) -> Result<(), FleetTransportError> {
-        self.check_deadline()?;
-        std::thread::sleep(
-            self.poll_interval
-                .min(self.deadline.saturating_duration_since(Instant::now())),
-        );
-        self.check_deadline()
     }
 
     fn guard(
@@ -304,14 +450,18 @@ impl FleetPolicyRollout {
         stage: RolloutEpochStage,
         required: &mut BTreeSet<(String, String)>,
         publication: Option<&FleetCertifiedEpochBoundary>,
+        execution: &RolloutExecution<'_>,
     ) -> Result<Option<FleetCertifiedEpochBoundary>, FleetTransportError> {
         if !self.require_certified_quiescence {
             return Ok(None);
         }
-        self.check_deadline()?;
         let operation = self.epoch_operation(&state.actions, stage)?;
+        execution.checkpoint()?;
+        execution.pending_mutation.set(Some(match stage {
+            RolloutEpochStage::Publication => FleetPolicyRolloutPendingMutation::PublicationEpoch,
+            RolloutEpochStage::Resume => FleetPolicyRolloutPendingMutation::ResumeEpoch,
+        }));
         let boundary = transport.certify_maintenance_epoch(&operation)?;
-        self.check_deadline()?;
         boundary.validate_for_operation(&operation)?;
         if matches!(stage, RolloutEpochStage::Resume)
             && publication.is_none_or(|publication| {
@@ -329,6 +479,9 @@ impl FleetPolicyRollout {
                 .iter()
                 .map(|node| (node.zone_id.clone(), node.node_id.clone())),
         );
+        // Record a validated committed response before the next cancellation
+        // checkpoint. An interruption cannot erase the boundary we received.
+        execution.pending_mutation.set(None);
         Ok(Some(boundary))
     }
 
@@ -390,10 +543,11 @@ impl FleetPolicyRollout {
         transport: &impl FleetTransport,
         retained: &mut Vec<FleetActionRecord>,
         required: &mut BTreeSet<(String, String)>,
+        execution: &RolloutExecution<'_>,
     ) -> Result<FleetSharedState, FleetTransportError> {
-        self.check_deadline()?;
+        execution.checkpoint()?;
         let state = transport.read_shared_state()?;
-        self.check_deadline()?;
+        execution.checkpoint()?;
         if !state.actions.starts_with(retained) {
             return Err(FleetTransportError::stale_state(
                 "rollout lost or rewrote a retained action; refusing further transitions, retry the same rollout ID to inspect durable state",
@@ -438,7 +592,9 @@ impl FleetPolicyRollout {
         &self,
         transport: &mut impl FleetTransport,
         report: &mut FleetPolicyRolloutReport,
+        execution: &RolloutExecution<'_>,
     ) -> Result<(), FleetTransportError> {
+        execution.checkpoint()?;
         if self.require_certified_quiescence && !transport.supports_certified_maintenance() {
             return Err(FleetTransportError::not_initialized(
                 "certified policy rollout requires a transport with enrolled coordinator and supervisor epoch authority",
@@ -447,7 +603,7 @@ impl FleetPolicyRollout {
         transport.set_operation_deadline(Some(self.deadline))?;
         let mut retained = Vec::new();
         let mut required = BTreeSet::new();
-        let mut state = self.observe(transport, &mut retained, &mut required)?;
+        let mut state = self.observe(transport, &mut retained, &mut required, execution)?;
         let hold = self.immutable_action(
             &state,
             &self.hold_id,
@@ -513,12 +669,16 @@ impl FleetPolicyRollout {
             validate_fleet_policy_publication(&policy, &state.actions)?;
         }
         if !had_hold {
-            self.check_deadline()?;
+            execution.checkpoint()?;
+            execution
+                .pending_mutation
+                .set(Some(FleetPolicyRolloutPendingMutation::Hold));
             transport.publish_action(&hold)?;
+            execution.pending_mutation.set(None);
             // Ordinary hold admission may follow another writer's append.
             // Retain the previous prefix and require our exact immutable
             // record, without assuming its position in the new suffix.
-            state = self.observe(transport, &mut retained, &mut required)?;
+            state = self.observe(transport, &mut retained, &mut required, execution)?;
             if !state.actions.contains(&hold) {
                 return Err(FleetTransportError::stale_state(
                     "published rollout hold is missing from the authoritative action log",
@@ -537,14 +697,17 @@ impl FleetPolicyRollout {
                 RolloutEpochStage::Publication,
                 &mut required,
                 None,
+                execution,
             )?;
-            self.check_deadline()?;
-            let receipt = transport.publish_policy_with_maintenance_guard(
-                &GuardedFleetPolicyPublication {
-                    action: policy.clone(),
-                    guard: self.guard(&state, &required, report.publication_epoch.as_ref())?,
-                },
-            )?;
+            let request = GuardedFleetPolicyPublication {
+                action: policy.clone(),
+                guard: self.guard(&state, &required, report.publication_epoch.as_ref())?,
+            };
+            execution.checkpoint()?;
+            execution
+                .pending_mutation
+                .set(Some(FleetPolicyRolloutPendingMutation::PolicyPublication));
+            let receipt = transport.publish_policy_with_maintenance_guard(&request)?;
             self.validate_publication_receipt(
                 &receipt,
                 &policy,
@@ -558,6 +721,7 @@ impl FleetPolicyRollout {
                     .map(|node| (node.zone_id.clone(), node.node_id.clone())),
             );
             report.guarded_publication = Some(receipt);
+            execution.pending_mutation.set(None);
         }
         while report.guarded_publication.is_none() {
             let evidence = fleet_native_session_hold_evidence(
@@ -578,14 +742,17 @@ impl FleetPolicyRollout {
                     RolloutEpochStage::Publication,
                     &mut required,
                     None,
+                    execution,
                 )?;
-                self.check_deadline()?;
-                let receipt = transport.publish_policy_with_maintenance_guard(
-                    &GuardedFleetPolicyPublication {
-                        action: policy.clone(),
-                        guard: self.guard(&state, &required, report.publication_epoch.as_ref())?,
-                    },
-                )?;
+                let request = GuardedFleetPolicyPublication {
+                    action: policy.clone(),
+                    guard: self.guard(&state, &required, report.publication_epoch.as_ref())?,
+                };
+                execution.checkpoint()?;
+                execution
+                    .pending_mutation
+                    .set(Some(FleetPolicyRolloutPendingMutation::PolicyPublication));
+                let receipt = transport.publish_policy_with_maintenance_guard(&request)?;
                 self.validate_publication_receipt(
                     &receipt,
                     &policy,
@@ -599,12 +766,13 @@ impl FleetPolicyRollout {
                         .map(|node| (node.zone_id.clone(), node.node_id.clone())),
                 );
                 report.guarded_publication = Some(receipt);
+                execution.pending_mutation.set(None);
                 retained.push(policy.clone());
                 report.phase = FleetPolicyRolloutPhase::Applying;
             } else {
-                self.pause()?;
+                execution.pause()?;
             }
-            state = self.observe(transport, &mut retained, &mut required)?;
+            state = self.observe(transport, &mut retained, &mut required, execution)?;
         }
 
         if had_resume {
@@ -615,16 +783,19 @@ impl FleetPolicyRollout {
                 RolloutEpochStage::Resume,
                 &mut required,
                 report.publication_epoch.as_ref(),
+                execution,
             )?;
-            self.check_deadline()?;
-            let receipt = transport.resume_native_sessions_with_maintenance_guard(
-                &GuardedFleetNativeSessionResume {
-                    action: resume.clone(),
-                    policy_action: policy.clone(),
-                    guard: self.guard(&state, &required, report.resume_epoch.as_ref())?,
-                    expires_at: self.expires_at,
-                },
-            )?;
+            let request = GuardedFleetNativeSessionResume {
+                action: resume.clone(),
+                policy_action: policy.clone(),
+                guard: self.guard(&state, &required, report.resume_epoch.as_ref())?,
+                expires_at: self.expires_at,
+            };
+            execution.checkpoint()?;
+            execution
+                .pending_mutation
+                .set(Some(FleetPolicyRolloutPendingMutation::Resume));
+            let receipt = transport.resume_native_sessions_with_maintenance_guard(&request)?;
             self.validate_resume_receipt(&receipt, &resume, &policy, report.resume_epoch.as_ref())?;
             required.extend(
                 receipt
@@ -634,6 +805,7 @@ impl FleetPolicyRollout {
                     .map(|node| (node.zone_id.clone(), node.node_id.clone())),
             );
             report.guarded_resume = Some(receipt);
+            execution.pending_mutation.set(None);
         }
         while report.guarded_resume.is_none() {
             let evidence = fleet_native_session_hold_evidence(
@@ -654,16 +826,19 @@ impl FleetPolicyRollout {
                     RolloutEpochStage::Resume,
                     &mut required,
                     report.publication_epoch.as_ref(),
+                    execution,
                 )?;
-                self.check_deadline()?;
-                let receipt = transport.resume_native_sessions_with_maintenance_guard(
-                    &GuardedFleetNativeSessionResume {
-                        action: resume.clone(),
-                        policy_action: policy.clone(),
-                        guard: self.guard(&state, &required, report.resume_epoch.as_ref())?,
-                        expires_at: self.expires_at,
-                    },
-                )?;
+                let request = GuardedFleetNativeSessionResume {
+                    action: resume.clone(),
+                    policy_action: policy.clone(),
+                    guard: self.guard(&state, &required, report.resume_epoch.as_ref())?,
+                    expires_at: self.expires_at,
+                };
+                execution.checkpoint()?;
+                execution
+                    .pending_mutation
+                    .set(Some(FleetPolicyRolloutPendingMutation::Resume));
+                let receipt = transport.resume_native_sessions_with_maintenance_guard(&request)?;
                 self.validate_resume_receipt(
                     &receipt,
                     &resume,
@@ -678,12 +853,13 @@ impl FleetPolicyRollout {
                         .map(|node| (node.zone_id.clone(), node.node_id.clone())),
                 );
                 report.guarded_resume = Some(receipt);
+                execution.pending_mutation.set(None);
                 retained.push(resume.clone());
                 report.phase = FleetPolicyRolloutPhase::Resuming;
             } else {
-                self.pause()?;
+                execution.pause()?;
             }
-            state = self.observe(transport, &mut retained, &mut required)?;
+            state = self.observe(transport, &mut retained, &mut required, execution)?;
         }
         loop {
             let evidence = fleet_native_session_hold_evidence(
@@ -696,14 +872,14 @@ impl FleetPolicyRollout {
             )?;
             let complete = evidence.complete;
             report.evidence = Some(evidence);
-            self.check_deadline()?;
+            execution.checkpoint()?;
             if complete {
                 report.phase = FleetPolicyRolloutPhase::Complete;
                 report.completed = true;
                 return Ok(());
             }
-            self.pause()?;
-            state = self.observe(transport, &mut retained, &mut required)?;
+            execution.pause()?;
+            state = self.observe(transport, &mut retained, &mut required, execution)?;
         }
     }
 }

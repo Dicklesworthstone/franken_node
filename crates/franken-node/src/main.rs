@@ -37538,6 +37538,16 @@ fn run_fleet_policy_rollout(args: &cli::FleetPolicyRolloutArgs) -> Result<()> {
     // Resolve signing credentials before publishing any action. The operation
     // budget is created before connecting and shared by all subsequent calls.
     let signing_material = load_fleet_signing_material()?;
+    let shutdown_requested = install_fleet_agent_shutdown_flag()?;
+    #[cfg(any(
+        feature = "asupersync-transport",
+        feature = "fleet-control-plane-server"
+    ))]
+    let control_runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .map_err(|error| {
+            anyhow::anyhow!("failed building fleet rollout control runtime: {error}")
+        })?;
     let rollout = FleetPolicyRollout::new(
         &args.id,
         &args.zone,
@@ -37545,7 +37555,14 @@ fn run_fleet_policy_rollout(args: &cli::FleetPolicyRolloutArgs) -> Result<()> {
         Duration::from_secs(args.timeout_seconds),
         Duration::from_millis(args.poll_interval_ms),
     )?
-    .require_certified_quiescence(args.require_certified_quiescence)?;
+    .require_certified_quiescence(args.require_certified_quiescence)?
+    .with_cancellation_flag(shutdown_requested);
+    #[cfg(any(
+        feature = "asupersync-transport",
+        feature = "fleet-control-plane-server"
+    ))]
+    let rollout =
+        rollout.with_cx(control_runtime.request_cx_with_budget(asupersync::Budget::INFINITE));
     let (_, state_dir, mut transport) =
         open_fleet_transport_with_deadline(Path::new("."), Some(rollout.deadline()))?;
     let kind = transport.kind();
@@ -37577,12 +37594,13 @@ fn run_fleet_policy_rollout(args: &cli::FleetPolicyRolloutArgs) -> Result<()> {
         }
     } else {
         println!(
-            "fleet policy rollout: id={} zone={} revision={} phase={:?} completed={} transport={}",
+            "fleet policy rollout: id={} zone={} revision={} phase={:?} completed={} cancelled={} transport={}",
             args.id,
             args.zone,
             revision,
             outcome.phase,
             outcome.completed,
+            outcome.cancelled,
             kind.label(),
         );
         println!(
@@ -37593,6 +37611,11 @@ fn run_fleet_policy_rollout(args: &cli::FleetPolicyRolloutArgs) -> Result<()> {
             outcome.guarded_resume.is_some(),
             outcome.certified_boundaries_complete,
         );
+        if let Some(pending) = outcome.pending_mutation {
+            println!(
+                "  unconfirmed_mutation={pending:?}; retry the same rollout ID to recover the committed outcome before starting another operation"
+            );
+        }
         if let Some(evidence) = &outcome.evidence {
             println!(
                 "  observed_nodes={} checkpoint_complete={} admission_resumed={}",
@@ -37726,7 +37749,7 @@ fn install_fleet_agent_shutdown_flag() -> Result<std::sync::Arc<std::sync::atomi
     ctrlc::set_handler(move || {
         handler_flag.store(true, Ordering::SeqCst);
     })
-    .map_err(|err| anyhow::anyhow!("failed installing fleet agent signal handler: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("failed installing fleet control signal handler: {err}"))?;
     Ok(shutdown_requested)
 }
 

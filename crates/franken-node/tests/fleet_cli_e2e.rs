@@ -10107,6 +10107,137 @@ fn fleet_policy_rollout_refuses_missing_signer_before_hold_and_emits_one_signed_
 }
 
 #[test]
+#[cfg(all(feature = "engine", feature = "external-commands", unix))]
+fn fleet_policy_rollout_sigint_preserves_hold_and_emits_one_signed_cancellation_report() {
+    struct RolloutChild(Option<Child>);
+    impl Drop for RolloutChild {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let project = tempdir().expect("interruptible rollout project");
+    let fleet_dir = project.path().join("fleet-state");
+    let config_home = project.path().join("isolated-config");
+    std::fs::write(
+        project.path().join("policy.json"),
+        r#"{"block_private_network":true}"#,
+    )
+    .unwrap();
+    let (key_path, key) = write_test_signing_key(project.path(), "keys/rollout.key", 101);
+    let observer = seed_durable_transport(&fleet_dir);
+    let mut command = franken_node_command();
+    command
+        .current_dir(project.path())
+        .args([
+            "fleet",
+            "policy",
+            "rollout",
+            "--id",
+            "interrupted-rollout-42",
+            "--zone",
+            "east",
+            "--file",
+            "policy.json",
+            "--revision",
+            "1",
+            "--timeout-seconds",
+            "30",
+            "--poll-interval-ms",
+            "5000",
+            "--json",
+        ])
+        .env("FRANKEN_NODE_FLEET_STATE_DIR", &fleet_dir)
+        .env(
+            "XDG_STATE_HOME",
+            runtime_state_home_for_fleet(project.path(), &fleet_dir),
+        )
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("FRANKEN_NODE_PROFILE")
+        .env(
+            "FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH",
+            &key_path,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = RolloutChild(Some(command.spawn().expect("spawn rollout")));
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if observer
+            .list_actions()
+            .unwrap()
+            .iter()
+            .any(|action| matches!(&action.action, FleetAction::NativeSessionHold { .. }))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "rollout did not publish its hold"
+        );
+        assert!(
+            child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "rollout exited before hold"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The signal handler is installed before publication. An active five-second
+    // poll must observe cancellation without waiting for that poll to finish.
+    let pid = i32::try_from(child.0.as_ref().unwrap().id()).unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).expect("positive owned child pid");
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("interrupt rollout");
+    let cancellation_deadline = Instant::now() + Duration::from_secs(3);
+    while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < cancellation_deadline,
+            "rollout ignored cancellation during poll"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.0.take().unwrap().wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        output.status.code().is_some(),
+        "must exit with a signed result, not by SIGINT"
+    );
+    let report = json_stdout(&output, "signed rollout cancellation");
+    assert_eq!(
+        report["schema_version"],
+        "franken-node/fleet-policy-rollout-cli/v1"
+    );
+    assert_eq!(report["ok"], false);
+    let rollout = &report["receipt"]["payload"]["rollout"];
+    assert_eq!(rollout["cancelled"], true);
+    assert_eq!(rollout["timed_out"], false);
+    assert_eq!(rollout["completed"], false);
+    assert_eq!(rollout["phase"], "holding");
+    assert!(rollout["guarded_publication"].is_null());
+    assert!(rollout["guarded_resume"].is_null());
+    assert!(rollout["pending_mutation"].is_null());
+    assert_rollout_receipt_signature(&report, &key);
+    let actions = observer.list_actions().unwrap();
+    assert_eq!(
+        actions.len(),
+        1,
+        "cancellation cannot publish or resume policy"
+    );
+    assert_eq!(
+        actions[0].action_id,
+        rollout["hold_action_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        frankenengine_node::control_plane::fleet_transport::fleet_native_session_holds(
+            &actions, "east"
+        )
+        .unwrap(),
+        std::collections::BTreeSet::from([actions[0].action_id.clone()]),
+    );
+}
+
+#[test]
 #[cfg(all(feature = "engine", unix))]
 fn fleet_policy_rollout_cli_waits_for_real_agent_and_preserves_another_owner() {
     let fixture = MaintenanceCliFixture::new();

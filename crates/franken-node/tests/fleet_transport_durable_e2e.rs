@@ -15,6 +15,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use chrono::{DateTime, Utc};
 use frankenengine_node::capacity_defaults::aliases::{MAX_ACTION_LOG_ENTRIES, MAX_NODES_CAP};
+use frankenengine_node::control_plane::fleet_policy_rollout::FleetPolicyRolloutPendingMutation;
 use frankenengine_node::control_plane::fleet_transport::{
     FLEET_GUARDED_POLICY_RECEIPT_SCHEMA, FLEET_SHARED_STATE_SCHEMA, FileFleetTransport,
     FleetAction, FleetActionRecord, FleetGuardedPolicyObservationScope, FleetGuardedPolicyReceipt,
@@ -5226,11 +5227,27 @@ struct RolloutAgentTransport {
     inner: std::cell::RefCell<DurableFleetTransport>,
     acknowledge: bool,
     stop_after_policy: bool,
+    lose_hold_reply: bool,
     lose_policy_reply: bool,
     lose_resume_reply: bool,
     interleave_hold: bool,
     hide_node_after_hold: bool,
     truncate_after_hold: bool,
+    cancel_after_mutation: Option<(
+        FleetPolicyRolloutPendingMutation,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    held_observed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl RolloutAgentTransport {
+    fn observe_committed_mutation(&self, mutation: FleetPolicyRolloutPendingMutation) {
+        if let Some((selected, flag)) = &self.cancel_after_mutation
+            && *selected == mutation
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl FleetTransport for RolloutAgentTransport {
@@ -5254,7 +5271,14 @@ impl FleetTransport for RolloutAgentTransport {
             }
             self.inner.borrow_mut().publish_action(&concurrent)?;
         }
-        self.inner.borrow_mut().publish_action(action)
+        self.inner.borrow_mut().publish_action(action)?;
+        self.observe_committed_mutation(FleetPolicyRolloutPendingMutation::Hold);
+        if std::mem::take(&mut self.lose_hold_reply) {
+            return Err(FleetTransportError::io(
+                "simulated lost committed hold response",
+            ));
+        }
+        Ok(())
     }
     fn publish_policy_with_maintenance_guard(
         &mut self,
@@ -5264,6 +5288,7 @@ impl FleetTransport for RolloutAgentTransport {
             .inner
             .borrow_mut()
             .publish_policy_with_maintenance_guard(request)?;
+        self.observe_committed_mutation(FleetPolicyRolloutPendingMutation::PolicyPublication);
         if std::mem::take(&mut self.lose_policy_reply) {
             return Err(FleetTransportError::io(
                 "simulated lost committed policy response",
@@ -5282,6 +5307,7 @@ impl FleetTransport for RolloutAgentTransport {
             .inner
             .borrow_mut()
             .resume_native_sessions_with_maintenance_guard(request)?;
+        self.observe_committed_mutation(FleetPolicyRolloutPendingMutation::Resume);
         if std::mem::take(&mut self.lose_resume_reply) {
             return Err(FleetTransportError::io(
                 "simulated lost committed resume response",
@@ -5315,6 +5341,9 @@ impl FleetTransport for RolloutAgentTransport {
             action.action_id.starts_with("fleet-rollout-")
                 && matches!(&action.action, FleetAction::NativeSessionHold { .. })
         });
+        if has_rollout_hold && let Some(observed) = &self.held_observed {
+            observed.store(true, std::sync::atomic::Ordering::Release);
+        }
         if has_rollout_hold && self.hide_node_after_hold {
             state.nodes.retain(|node| node.node_id != "node-a");
         }
@@ -5356,12 +5385,262 @@ fn rollout_agent(inner: DurableFleetTransport) -> RolloutAgentTransport {
         inner: std::cell::RefCell::new(inner),
         acknowledge: true,
         stop_after_policy: false,
+        lose_hold_reply: false,
         lose_policy_reply: false,
         lose_resume_reply: false,
         interleave_hold: false,
         hide_node_after_hold: false,
         truncate_after_hold: false,
+        cancel_after_mutation: None,
+        held_observed: None,
     }
+}
+
+#[test]
+fn policy_rollout_cancellation_preserves_committed_stages_and_recovers_after_restart() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    for stage in [
+        None,
+        Some(FleetPolicyRolloutPendingMutation::Hold),
+        Some(FleetPolicyRolloutPendingMutation::PolicyPublication),
+        Some(FleetPolicyRolloutPendingMutation::Resume),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut state, _) = maintenance_state();
+        acknowledge_maintenance(&mut state, Utc::now());
+        let inner = seed_guarded_policy_transport(temp.path(), &state);
+        let mut transport = rollout_agent(inner);
+        let flag = Arc::new(AtomicBool::new(stage.is_none()));
+        transport.cancel_after_mutation = stage.map(|stage| (stage, Arc::clone(&flag)));
+        let report = rollout_operation("cancelled-42", 1, Duration::from_secs(30))
+            .with_cancellation_flag(flag)
+            .run(&mut transport);
+        assert!(report.cancelled, "{stage:?}: {report:?}");
+        assert!(!report.completed);
+        assert!(!report.timed_out);
+        assert_eq!(report.pending_mutation, None);
+        let committed = match stage {
+            None => 0,
+            Some(FleetPolicyRolloutPendingMutation::Hold) => 1,
+            Some(FleetPolicyRolloutPendingMutation::PolicyPublication) => 2,
+            Some(FleetPolicyRolloutPendingMutation::Resume) => 3,
+            _ => unreachable!("only action mutations are selected"),
+        };
+        let actions = transport.list_actions().unwrap();
+        assert_eq!(actions.len(), state.actions.len() + committed);
+        assert_eq!(report.guarded_publication.is_some(), committed >= 2);
+        assert_eq!(report.guarded_resume.is_some(), committed == 3);
+        let holds = fleet_native_session_holds(&actions, "zone-a").unwrap();
+        assert!(holds.contains("hold-a") && holds.contains("hold-b"));
+        assert_eq!(
+            holds.contains(&report.hold_action_id),
+            (1..3).contains(&committed)
+        );
+
+        // A fresh invocation recovers the same durable actions. Cancellation
+        // never fabricates a compensating resume or removes another owner.
+        drop(transport);
+        let mut inner = DurableFleetTransport::new(temp.path()).unwrap();
+        inner.initialize().unwrap();
+        let mut transport = rollout_agent(inner);
+        let recovered =
+            rollout_operation("cancelled-42", 1, Duration::from_secs(30)).run(&mut transport);
+        assert!(recovered.completed, "{recovered:?}");
+        assert!(!recovered.cancelled);
+        assert_eq!(recovered.pending_mutation, None);
+        assert_eq!(
+            transport.list_actions().unwrap().len(),
+            state.actions.len() + 3
+        );
+        assert_eq!(
+            recovered.guarded_publication.unwrap().already_published,
+            committed >= 2,
+        );
+        assert_eq!(
+            recovered.guarded_resume.unwrap().already_resumed,
+            committed == 3
+        );
+    }
+}
+
+#[test]
+fn policy_rollout_cancellation_retains_unknown_commits_when_the_response_is_lost() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    for stage in [
+        FleetPolicyRolloutPendingMutation::Hold,
+        FleetPolicyRolloutPendingMutation::PolicyPublication,
+        FleetPolicyRolloutPendingMutation::Resume,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut state, _) = maintenance_state();
+        acknowledge_maintenance(&mut state, Utc::now());
+        let inner = seed_guarded_policy_transport(temp.path(), &state);
+        let mut transport = rollout_agent(inner);
+        let flag = Arc::new(AtomicBool::new(false));
+        transport.cancel_after_mutation = Some((stage, Arc::clone(&flag)));
+        transport.lose_hold_reply = stage == FleetPolicyRolloutPendingMutation::Hold;
+        transport.lose_policy_reply = stage == FleetPolicyRolloutPendingMutation::PolicyPublication;
+        transport.lose_resume_reply = stage == FleetPolicyRolloutPendingMutation::Resume;
+        let report = rollout_operation("unknown-cancel-42", 1, Duration::from_secs(30))
+            .with_cancellation_flag(flag)
+            .run(&mut transport);
+        assert!(report.cancelled, "{report:?}");
+        assert!(!report.completed);
+        assert_eq!(report.pending_mutation, Some(stage));
+        assert!(report.error.unwrap().contains("simulated lost committed"));
+        assert!(report.guarded_resume.is_none());
+        assert_eq!(
+            report.guarded_publication.is_some(),
+            stage == FleetPolicyRolloutPendingMutation::Resume,
+        );
+        let actions = transport.list_actions().unwrap();
+        assert_eq!(
+            fleet_native_session_holds(&actions, "zone-a")
+                .unwrap()
+                .contains(&report.hold_action_id),
+            stage != FleetPolicyRolloutPendingMutation::Resume,
+        );
+        drop(transport);
+        let mut inner = DurableFleetTransport::new(temp.path()).unwrap();
+        inner.initialize().unwrap();
+        let mut transport = rollout_agent(inner);
+        let recovered =
+            rollout_operation("unknown-cancel-42", 1, Duration::from_secs(30)).run(&mut transport);
+        assert!(recovered.completed, "{recovered:?}");
+        assert_eq!(recovered.pending_mutation, None);
+        assert_eq!(
+            recovered.guarded_publication.unwrap().already_published,
+            stage != FleetPolicyRolloutPendingMutation::Hold,
+        );
+        assert_eq!(
+            recovered.guarded_resume.unwrap().already_resumed,
+            stage == FleetPolicyRolloutPendingMutation::Resume,
+        );
+        assert_eq!(
+            transport.list_actions().unwrap().len(),
+            state.actions.len() + 3
+        );
+    }
+}
+
+#[cfg(any(
+    feature = "asupersync-transport",
+    feature = "fleet-control-plane-server"
+))]
+#[test]
+fn policy_rollout_observes_caller_cx_and_bridges_operator_cancellation() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    for (before_hold, lose_reply) in [(true, false), (false, false), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut state, _) = maintenance_state();
+        acknowledge_maintenance(&mut state, Utc::now());
+        let inner = seed_guarded_policy_transport(temp.path(), &state);
+        let mut transport = rollout_agent(inner);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let flag = Arc::new(AtomicBool::new(false));
+        if before_hold {
+            cx.cancel_with(
+                asupersync::types::CancelKind::ParentCancelled,
+                Some("test parent stopped"),
+            );
+        } else {
+            transport.cancel_after_mutation = Some((
+                FleetPolicyRolloutPendingMutation::PolicyPublication,
+                Arc::clone(&flag),
+            ));
+        }
+        transport.lose_policy_reply = lose_reply;
+        let report = rollout_operation("cx-cancel-42", 1, Duration::from_secs(30))
+            .with_cancellation_flag(flag)
+            .with_cx(cx.clone())
+            .run(&mut transport);
+        assert!(report.cancelled, "{report:?}");
+        assert!(!report.completed);
+        assert_eq!(
+            report.pending_mutation,
+            lose_reply.then_some(FleetPolicyRolloutPendingMutation::PolicyPublication),
+        );
+        assert!(
+            cx.is_cancel_requested(),
+            "operator stop must enter the caller's Cx"
+        );
+        assert_eq!(
+            transport.list_actions().unwrap().len(),
+            state.actions.len() + if before_hold { 0 } else { 2 },
+        );
+        assert!(report.guarded_resume.is_none());
+        assert_eq!(
+            report.guarded_publication.is_some(),
+            !before_hold && !lose_reply
+        );
+    }
+}
+
+#[test]
+fn policy_rollout_cancellation_interrupts_long_poll_without_releasing_the_hold() {
+    use frankenengine_node::control_plane::fleet_policy_rollout::FleetPolicyRollout;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut state, _) = maintenance_state();
+    acknowledge_maintenance(&mut state, Utc::now());
+    let inner = seed_guarded_policy_transport(temp.path(), &state);
+    let mut transport = rollout_agent(inner);
+    transport.acknowledge = false;
+    let flag = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
+    transport.held_observed = Some(Arc::clone(&held));
+    let operation = FleetPolicyRollout::new(
+        "poll-cancel-42",
+        "zone-a",
+        rollout_artifact(1),
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .with_cancellation_flag(Arc::clone(&flag));
+    let (report, since_cancel) = std::thread::scope(|scope| {
+        let canceller = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !held.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "rollout did not reach its held wait"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            flag.store(true, Ordering::Release);
+            sent
+        });
+        let report = operation.run(&mut transport);
+        let sent = canceller.join().unwrap();
+        (report, sent.elapsed())
+    });
+    assert!(report.cancelled, "{report:?}");
+    assert!(!report.timed_out);
+    assert!(since_cancel < Duration::from_secs(3), "{since_cancel:?}");
+    assert!(report.guarded_publication.is_none());
+    assert!(report.guarded_resume.is_none());
+    assert_eq!(report.pending_mutation, None);
+    let actions = transport.list_actions().unwrap();
+    assert_eq!(actions.len(), state.actions.len() + 1);
+    assert!(
+        fleet_native_session_holds(&actions, "zone-a")
+            .unwrap()
+            .contains(&report.hold_action_id)
+    );
 }
 
 #[test]
@@ -6689,6 +6968,7 @@ mod certified_rollout_workflow_tests {
         supervisor_keys: BTreeMap<(String, String), SigningKey>,
         roots: BTreeMap<(String, String), VerifyingKey>,
         lose_epoch_reply: Cell<Option<u64>>,
+        cancel_after_epoch: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
         lose_policy_reply: bool,
         lose_resume_reply: bool,
         change_population_after_epoch: Cell<bool>,
@@ -6736,6 +7016,7 @@ mod certified_rollout_workflow_tests {
                 supervisor_keys,
                 roots,
                 lose_epoch_reply: Cell::new(None),
+                cancel_after_epoch: None,
                 lose_policy_reply: false,
                 lose_resume_reply: false,
                 change_population_after_epoch: Cell::new(false),
@@ -6865,6 +7146,11 @@ mod certified_rollout_workflow_tests {
                 commit_proof,
             };
             boundary.validate_for_operation(operation)?;
+            if let Some((epoch, flag)) = &self.cancel_after_epoch
+                && *epoch == boundary.certificate.committed_epoch
+            {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
             if self.lose_epoch_reply.get() == Some(boundary.certificate.committed_epoch) {
                 self.lose_epoch_reply.set(None);
                 return Err(FleetTransportError::io(
@@ -6992,6 +7278,87 @@ mod certified_rollout_workflow_tests {
             MAX_GUARDED_POLICY_STALE_AFTER
         );
         assert_eq!(resume.evidence.stale_after, MAX_GUARDED_POLICY_STALE_AFTER);
+    }
+
+    #[test]
+    fn certified_rollout_cancellation_preserves_confirmed_and_unknown_epoch_commits() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        for epoch in [1, 2] {
+            for lose_reply in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut transport = CertifiedAgentTransport::open(directory.path());
+                let flag = Arc::new(AtomicBool::new(false));
+                transport.cancel_after_epoch = Some((epoch, Arc::clone(&flag)));
+                if lose_reply {
+                    transport.lose_epoch_reply.set(Some(epoch));
+                }
+                let first = operation("cancel-certified-release", 20)
+                    .with_cancellation_flag(flag)
+                    .run(&mut transport);
+                assert!(first.cancelled, "{first:?}");
+                assert!(!first.completed);
+                assert!(!first.timed_out);
+                assert!(!first.certified_boundaries_complete);
+                assert!(first.guarded_resume.is_none());
+                assert_eq!(first.guarded_publication.is_some(), epoch == 2);
+                let boundary = if epoch == 1 {
+                    &first.publication_epoch
+                } else {
+                    &first.resume_epoch
+                };
+                assert_eq!(boundary.is_some(), !lose_reply);
+                if let Some(boundary) = boundary {
+                    assert_eq!(boundary.certificate.committed_epoch, epoch);
+                }
+                assert_eq!(
+                    first.pending_mutation,
+                    lose_reply.then_some(if epoch == 1 {
+                        FleetPolicyRolloutPendingMutation::PublicationEpoch
+                    } else {
+                        FleetPolicyRolloutPendingMutation::ResumeEpoch
+                    }),
+                );
+                let actions = transport.list_actions().unwrap();
+                assert_eq!(actions.len(), if epoch == 1 { 2 } else { 3 });
+                assert_eq!(
+                    fleet_native_session_holds(&actions, "zone-a").unwrap(),
+                    BTreeSet::from(["independent-owner".to_owned(), first.hold_action_id.clone()]),
+                );
+                assert_eq!(
+                    transport
+                        .inner
+                        .borrow()
+                        .current_fleet_epoch(&transport.epoch_key)
+                        .unwrap(),
+                    epoch,
+                );
+                drop(transport);
+
+                let mut transport = CertifiedAgentTransport::open(directory.path());
+                let recovered = operation("cancel-certified-release", 40).run(&mut transport);
+                assert_completed_boundaries(&recovered);
+                assert!(!recovered.cancelled);
+                assert_eq!(recovered.pending_mutation, None);
+                assert!(
+                    recovered
+                        .publication_epoch
+                        .as_ref()
+                        .unwrap()
+                        .already_committed
+                );
+                assert_eq!(
+                    recovered.resume_epoch.as_ref().unwrap().already_committed,
+                    epoch == 2
+                );
+                assert_eq!(transport.list_actions().unwrap().len(), 4);
+                assert_eq!(
+                    fleet_native_session_holds(&transport.list_actions().unwrap(), "zone-a")
+                        .unwrap(),
+                    BTreeSet::from(["independent-owner".to_owned()]),
+                );
+            }
+        }
     }
 
     #[test]
