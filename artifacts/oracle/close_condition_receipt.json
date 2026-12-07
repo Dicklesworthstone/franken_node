@@ -1,25 +1,29 @@
 {
   "schema_version": "oracle-close-condition-receipt/v1",
   "receipt_path": "artifacts/oracle/close_condition_receipt.json",
-  "generated_at_utc": "2026-08-24T13:13:13.887824987+00:00",
+  "generated_at_utc": "2026-12-07T04:32:32.911732957+00:00",
+  "source_revision": {
+    "schema_version": "franken-node/source-revision/v1",
+    "franken_node_commit": "f478d21b0ba1b71a78c517eb8cf86c50e920ed45",
+    "franken_engine_commit": "4f96637f878294df43c50db262c102ed2d831b3b"
+  },
   "L1_product_oracle": {
     "verdict": "RED",
     "source_path": "artifacts/13/compatibility_corpus_results.json",
     "corpus_version": "compat-corpus-v2-7b86e9d21758c6d06b8ae0cbc4d79c1b",
     "corpus_provenance": "lockstep-oracle-run",
     "total_test_cases": 560,
-    "passed_test_cases": 382,
-    "failed_test_cases": 178,
+    "passed_test_cases": 545,
+    "failed_test_cases": 15,
     "errored_test_cases": 0,
     "skipped_test_cases": 0,
-    "pass_rate_pct": 68.21,
+    "pass_rate_pct": 97.32,
     "required_pass_rate_pct": 95.0,
     "blocking_findings": [
-      "compatibility corpus pass rate 68.21% is below required 95.00%",
-      "public corpus_pass observed_pct 86.43 does not match L1 corpus pass rate 68.21"
+      "compatibility corpus band `core` pass rate 98.03% is below required 99.00% (249/254 passed)"
     ],
-    "node_canonical_observation_passes": 382,
-    "child_process_native_eval_aborts": 30
+    "node_canonical_observation_passes": 545,
+    "child_process_native_eval_aborts": 0
   },
   "L2_engine_boundary_oracle": {
     "verdict": "GREEN",
@@ -56,6 +60,26 @@
                   "valid": true
                 }
               ]
+            },
+            {
+              "path": "tools/egress-validation/Cargo.toml",
+              "engine_deps": [
+                {
+                  "crate": "frankenengine-extension-host",
+                  "path": "../../../franken_engine/crates/franken-extension-host",
+                  "valid": true
+                }
+              ]
+            },
+            {
+              "path": "tools/module-graph/engine-bridge/Cargo.toml",
+              "engine_deps": [
+                {
+                  "crate": "frankenengine-engine",
+                  "path": "../../../../franken_engine/crates/franken-engine",
+                  "valid": true
+                }
+              ]
             }
           ],
           "violations": []
@@ -65,7 +89,7 @@
         "id": "SPLIT-NO-INTERNALS",
         "status": "GREEN",
         "details": {
-          "files_scanned": 799,
+          "files_scanned": 923,
           "violations": []
         }
       },
@@ -113,16 +137,16 @@
     "algorithm": "SHA-256",
     "canonicalization": "lexicographically-sorted-json-keys/no-whitespace",
     "hash_scope": "close_condition_receipt_v1_len_prefixed_core",
-    "sha256": "sha256:fc3bd430248ac9605d6303b208161acb2d45e4a7d501f14a4f8381e002881efc",
+    "sha256": "sha256:d8f1399318984c44a6a7e67efa8466c01c52485c8821b364eedeb6fe4b670178",
     "signature": {
       "algorithm": "ed25519",
-      "public_key_hex": "97196fa9a84d1ec773b6ffdbe2e5c03c70365b5f206fc416808b00f28bf61350",
-      "key_id": "a7d9577340a3410d",
-      "key_source": "default",
+      "public_key_hex": "a9c98eb07436bfcbec6560832cba52f61543e11a32659788f8a83b5c0cc8101d",
+      "key_id": "bd5af64745656a7f",
+      "key_source": "cli",
       "signing_identity": "oracle-close-condition",
       "trust_scope": "oracle_close_condition",
-      "signed_payload_sha256": "fc3bd430248ac9605d6303b208161acb2d45e4a7d501f14a4f8381e002881efc",
-      "signature_hex": "c950b8b7fdd721aa99034c6b0feb1cf1eabf93bdf3bd5ada35e1776c0d52c0f5a44597a244d972cd729d5196e4b9ee48d01f5c54e6f83a865ead30ef96fbf903"
+      "signed_payload_sha256": "d8f1399318984c44a6a7e67efa8466c01c52485c8821b364eedeb6fe4b670178",
+      "signature_hex": "3e38da6a05775f95ae9b5084d25f54dc5199d5bdfb91ca0ab6e03633673599b6afabbafcc1c19e11d057b9ee240da1cd8bab8f402ca48557b86fec5859914f04"
     }
   }
 }
