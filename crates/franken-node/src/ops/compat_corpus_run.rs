@@ -3202,8 +3202,11 @@ pub fn build_corpus_results_document_with_references(
             .map(|(t, p)| unrounded_pass_rate_pct(*p as u64, *t as u64))
             .unwrap_or(-1.0)
             >= *floor
-    });
-    let threshold_met = unrounded_pass_rate_pct(passed as u64, total as u64) >= overall_min
+    }) && band_breakdown
+        .keys()
+        .all(|band| band_floors.contains_key(band));
+    let threshold_met = total > 0
+        && unrounded_pass_rate_pct(passed as u64, total as u64) >= overall_min
         && families_ok
         && bands_ok;
 
@@ -3261,6 +3264,9 @@ pub fn build_corpus_results_document_with_references(
             )),
             None => Some(format!("{band} missing < {floor:.2}%")),
         })
+        .chain(band_breakdown.iter().filter_map(|(band, (t, _))| {
+            (!band_floors.contains_key(band)).then(|| format!("{band} undeclared ({t} rows)"))
+        }))
         .collect();
     failing_bands.sort();
     let release_blocked_reason = if release_blocked {

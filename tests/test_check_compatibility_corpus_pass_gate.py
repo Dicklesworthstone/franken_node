@@ -510,6 +510,44 @@ class TestSyntheticReportGate(unittest.TestCase):
         self.assertFalse(result["overall_pass"])
         self.assertFalse(named_check(result, "gate: overall threshold >=95 met")["pass"])
 
+    def test_errored_row_and_tampered_totals_fail_closed(self):
+        report = passing_report()
+        # Flip one edge-band row to status="error": overall (99.9%), family, and band
+        # pass rates still exceed every floor, yet errored > 0 must block release.
+        edge_row = next(r for r in report["per_test_results"] if r["band"] == "edge")
+        edge_row["status"] = "error"
+        report["totals"].update(
+            passed_test_cases=999,
+            failed_test_cases=0,
+            errored_test_cases=1,
+            overall_pass_rate_pct=99.9,
+        )
+        report["corpus"]["result_digest"] = mod.compute_result_digest(
+            report["per_test_results"]
+        )
+        report["failing_tests_tracking"] = [
+            {
+                "test_id": edge_row["test_id"],
+                "investigation_bead_id": "bd-synthetic-error",
+                "investigation_status": "open",
+            }
+        ]
+        gate_eval = mod.evaluate_gate(report)
+        self.assertFalse(gate_eval["threshold_met"])
+        self.assertTrue(gate_eval["release_blocked"])
+        self.assertEqual(gate_eval["errored_count"], 1)
+
+        # Even if totals tries to hide the error row as failed_test_cases=1,
+        # errored_test_cases=0, check_report must fail both status-count parity
+        # and zero-errored checks.
+        report["totals"].update(failed_test_cases=1, errored_test_cases=0)
+        result = self.run_report(report)
+        self.assertFalse(result["overall_pass"])
+        self.assertFalse(
+            named_check(result, "totals: status counts match per_test_results")["pass"]
+        )
+        self.assertFalse(named_check(result, "gate: zero errored test cases")["pass"])
+
     def test_runtime_observation_tamper_fails_closed(self):
         report = passing_report()
         report["per_test_results"][0]["runtime_observations"]["bun"][

@@ -798,7 +798,9 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
     declared_passed = int(totals.get("passed_test_cases", 0)) if isinstance(totals, dict) else 0
     errored = int(totals.get("errored_test_cases", 0)) if isinstance(totals, dict) else 0
     recomputed_passed = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "pass")
+    recomputed_failed = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "fail")
     recomputed_errored = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "error")
+    recomputed_skipped = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "skip")
     if len(per_tests) != declared_total:
         errors.append(
             f"L1 compatibility corpus per_test_results count {len(per_tests)} does not match "
@@ -809,11 +811,25 @@ def _validate_l1_corpus_pass_rate(corpus: dict) -> list[str]:
             f"L1 compatibility corpus declared passed_test_cases {declared_passed} does not "
             f"match the {recomputed_passed} passes in per_test_results"
         )
+    if isinstance(totals, dict) and totals.get("failed_test_cases") is not None:
+        declared_failed = int(totals.get("failed_test_cases", 0))
+        if recomputed_failed != declared_failed:
+            errors.append(
+                f"L1 compatibility corpus declared failed_test_cases {declared_failed} does not "
+                f"match the {recomputed_failed} failures in per_test_results"
+            )
     if recomputed_errored != errored:
         errors.append(
             f"L1 compatibility corpus declared errored_test_cases {errored} does not "
             f"match the {recomputed_errored} errors in per_test_results"
         )
+    if isinstance(totals, dict) and totals.get("skipped_test_cases") is not None:
+        declared_skipped = int(totals.get("skipped_test_cases", 0))
+        if recomputed_skipped != declared_skipped:
+            errors.append(
+                f"L1 compatibility corpus declared skipped_test_cases {declared_skipped} does not "
+                f"match the {recomputed_skipped} skips in per_test_results"
+            )
     effective_errored = max(errored, recomputed_errored)
     if effective_errored > 0:
         errors.append(f"L1 compatibility corpus has {effective_errored} errored test cases")

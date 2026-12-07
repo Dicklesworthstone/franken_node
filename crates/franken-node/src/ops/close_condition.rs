@@ -1326,9 +1326,17 @@ fn validate_l1_corpus_provenance(data: &Value, provenance: Option<&str>) -> Vec<
                 .iter()
                 .filter(|row| get_str(row, &["status"]) == Some("pass"))
                 .count() as u64;
+            let recomputed_failed = per_test_results
+                .iter()
+                .filter(|row| get_str(row, &["status"]) == Some("fail"))
+                .count() as u64;
             let recomputed_errored = per_test_results
                 .iter()
                 .filter(|row| get_str(row, &["status"]) == Some("error"))
+                .count() as u64;
+            let recomputed_skipped = per_test_results
+                .iter()
+                .filter(|row| get_str(row, &["status"]) == Some("skip"))
                 .count() as u64;
             let declared_passed = get_u64(data, &["totals", "passed_test_cases"]).unwrap_or(0);
             let declared_errored = get_u64(data, &["totals", "errored_test_cases"]).unwrap_or(0);
@@ -1346,10 +1354,26 @@ fn validate_l1_corpus_provenance(data: &Value, provenance: Option<&str>) -> Vec<
                      match the {recomputed_passed} passes in per_test_results"
                 ));
             }
+            if let Some(declared_failed) = get_u64(data, &["totals", "failed_test_cases"])
+                && recomputed_failed != declared_failed
+            {
+                findings.push(format!(
+                    "compatibility corpus declared failed_test_cases {declared_failed} does not \
+                     match the {recomputed_failed} failures in per_test_results"
+                ));
+            }
             if recomputed_errored != declared_errored {
                 findings.push(format!(
                     "compatibility corpus declared errored_test_cases {declared_errored} does not \
                      match the {recomputed_errored} errors in per_test_results"
+                ));
+            }
+            if let Some(declared_skipped) = get_u64(data, &["totals", "skipped_test_cases"])
+                && recomputed_skipped != declared_skipped
+            {
+                findings.push(format!(
+                    "compatibility corpus declared skipped_test_cases {declared_skipped} does not \
+                     match the {recomputed_skipped} skips in per_test_results"
                 ));
             }
         }
@@ -4127,6 +4151,7 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
             "totals": {
                 "total_test_cases": 2,
                 "passed_test_cases": 1,
+                "failed_test_cases": 1,
                 "errored_test_cases": 0,
             },
             "per_test_results": hidden_err_rows,
@@ -4140,6 +4165,12 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
                 .iter()
                 .any(|f| f.contains("declared errored_test_cases 0 does not match the 1 errors")),
             "hidden errored row must fail closed: {hidden_err_findings:?}"
+        );
+        assert!(
+            hidden_err_findings
+                .iter()
+                .any(|f| f.contains("declared failed_test_cases 1 does not match the 0 failures")),
+            "tampered failed_test_cases must fail closed: {hidden_err_findings:?}"
         );
 
         // When corpus_meets_floors is true, a RED or YELLOW L1 verdict artifact must fail closed.

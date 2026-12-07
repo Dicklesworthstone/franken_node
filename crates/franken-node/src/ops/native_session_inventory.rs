@@ -2183,10 +2183,28 @@ fn retain_pre_spawn_artifacts_with_root(
     let receipt_bytes = bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)?;
     let admission_sha256 = receipt.admission_sha256.clone();
 
+    // Validate `session-admission-records/` directory and capacity BEFORE
+    // spawning Phase 1 threads so a capacity refusal fails fast without
+    // creating throwaway temp files and so all 5 `fsync`s fire together in one
+    // coalesced ext4 jbd2 commit instead of splitting the admission record into
+    // a trailing serial barrier.
+    ensure_runtime_evidence_directory(&record_dir, true)?;
+    let record_exists = validate_private_path_if_present(&record_path)?;
+    check_admission_record_capacity(
+        &record_dir,
+        usize::from(!record_exists),
+        if record_exists {
+            0
+        } else {
+            admission_json.len()
+        },
+        MAX_STORED_SESSIONS,
+        MAX_RETAINED_ADMISSION_BYTES,
+    )?;
+
     // Phase 1: Stage and `fsync` all pre-spawn temp files concurrently so ext4
-    // jbd2 coalesces up to 5 file `fsync`s into one journal commit and overlaps
-    // `check_admission_record_capacity` with disk flush. No final path is
-    // published yet.
+    // jbd2 coalesces up to 5 file `fsync`s into one journal commit. No final
+    // path is published yet.
     let (capture_stage, receipt_stage, journal_stage, lease_stage, record_stage) =
         std::thread::scope(|scope| {
             let capture_handle = deferred_capture_bytes.map(|capture_bytes| {
@@ -2208,14 +2226,13 @@ fn retain_pre_spawn_artifacts_with_root(
                 })
             });
 
-            let receipt_handle = scope.spawn(|| -> Result<(tempfile::NamedTempFile, bool)> {
-                let created_dir =
-                    ensure_runtime_evidence_directory_with_status(&receipt_dir, true)?;
+            let receipt_handle = scope.spawn(|| -> Result<tempfile::NamedTempFile> {
+                ensure_runtime_evidence_directory(&receipt_dir, true)?;
                 let mut staged = tempfile::NamedTempFile::new_in(&receipt_dir)
                     .context("stage private native-session admission receipt")?;
                 staged.write_all(receipt_bytes.as_bytes())?;
                 staged.as_file().sync_all()?;
-                Ok((staged, created_dir))
+                Ok(staged)
             });
 
             let journal_handle = if stage_journal {
@@ -2249,26 +2266,16 @@ fn retain_pre_spawn_artifacts_with_root(
                 })
             };
 
-            let record_result = (|| -> Result<(Option<tempfile::NamedTempFile>, bool)> {
-                let created_dir = ensure_runtime_evidence_directory_with_status(&record_dir, true)?;
-                let exists = validate_private_path_if_present(&record_path)?;
-                check_admission_record_capacity(
-                    &record_dir,
-                    usize::from(!exists),
-                    if exists { 0 } else { admission_json.len() },
-                    MAX_STORED_SESSIONS,
-                    MAX_RETAINED_ADMISSION_BYTES,
-                )?;
-                let staged = if exists {
-                    None
+            let record_result = (|| -> Result<Option<tempfile::NamedTempFile>> {
+                if record_exists {
+                    Ok(None)
                 } else {
                     let mut staged = tempfile::NamedTempFile::new_in(&record_dir)
                         .context("stage private native-session admission record")?;
                     staged.write_all(admission_json.as_bytes())?;
                     staged.as_file().sync_all()?;
-                    Some(staged)
-                };
-                Ok((staged, created_dir))
+                    Ok(Some(staged))
+                }
             })();
 
             let capture_result = capture_handle.map(|handle| {
@@ -2297,10 +2304,10 @@ fn retain_pre_spawn_artifacts_with_root(
         });
 
     let capture_staged = capture_stage.transpose()?;
-    let (receipt_staged, _) = receipt_stage?;
+    let receipt_staged = receipt_stage?;
     let journal_staged = journal_stage.transpose()?;
     let lease_staged = lease_stage?;
-    let (record_staged, _) = record_stage?;
+    let record_staged = record_stage?;
 
     // Phase 2: Publish in strict causal order:
     //   1. identity capture (when deferred)
@@ -3412,6 +3419,7 @@ pub(crate) struct NativeSessionInventoryGuard {
     finished: bool,
     supervisor_lease: Option<supervisor_lease::SupervisorLease>,
     cached_root: Option<CachedOutcomeSigningContext>,
+    prepared_outcome: Option<NativeSessionOutcome>,
     #[cfg(unix)]
     post_admit_usage: Option<(DatabaseStateFingerprint, usize, usize)>,
 }
@@ -3440,6 +3448,15 @@ impl DeferredNativeSessionFinalizer {
             kind,
             effects,
         }
+    }
+
+    /// Sign, write, and durably `fsync` the `session-outcomes/` receipt while
+    /// keeping the supervisor lease live and `native-sessions.db` pending.
+    /// Callers can invoke this concurrently with project receipt, run-ledger,
+    /// and evidence-ledger persistence so ext4 jbd2 coalesces the independent
+    /// file/directory barriers without retiring session authority early.
+    pub fn prepare_outcome_receipt(&mut self) {
+        self.guard.prepare_outcome_receipt(self.kind, &self.effects);
     }
 
     pub fn finalize(mut self) {
@@ -3963,6 +3980,7 @@ impl NativeSessionInventoryGuard {
                 #[cfg(unix)]
                 capture_identity,
             }),
+            prepared_outcome: None,
             #[cfg(unix)]
             post_admit_usage,
         };
@@ -4017,6 +4035,39 @@ impl NativeSessionInventoryGuard {
         self.containment_empty_observed = true;
     }
 
+    pub(crate) fn prepare_outcome_receipt(
+        &mut self,
+        kind: NativeSessionOutcomeKind,
+        effects: &NativeSessionEffectObservation,
+    ) {
+        if self.finished || self.prepared_outcome.is_some() {
+            return;
+        }
+        let outcome = NativeSessionOutcome {
+            observed_at: Utc::now(),
+            kind,
+            process: self.process,
+            containment_empty_observed: self.containment_empty_observed,
+            effects: effects.clone(),
+            panic_evidence: None,
+        };
+        match retain_outcome_receipt_with_cached_root(
+            &self.protected_root,
+            &self.admission,
+            &outcome,
+            self.cached_root.as_ref(),
+        ) {
+            Ok(()) => {
+                self.prepared_outcome = Some(outcome);
+            }
+            Err(error) => {
+                // Leave `prepared_outcome` empty so `finish` retries on finalization.
+                tracing::warn!(session_nonce = %self.session_nonce, %error,
+                    "deferred native-session outcome receipt preparation failed; will retry on finalize");
+            }
+        }
+    }
+
     pub(crate) fn finish(
         &mut self,
         kind: NativeSessionOutcomeKind,
@@ -4025,15 +4076,35 @@ impl NativeSessionInventoryGuard {
         if self.finished {
             return;
         }
-        let outcome = NativeSessionOutcome {
-            observed_at: Utc::now(),
-            kind,
-            process: self.process,
-            containment_empty_observed: self.containment_empty_observed,
-            effects,
-            panic_evidence: None,
+        let prepared = self.prepared_outcome.take();
+        let (outcome, receipt_already_retained) = match prepared {
+            Some(prepared)
+                if prepared.kind == kind
+                    && prepared.effects == effects
+                    && prepared.process == self.process
+                    && prepared.containment_empty_observed == self.containment_empty_observed
+                    && prepared.panic_evidence.is_none() =>
+            {
+                (prepared, true)
+            }
+            _ => (
+                NativeSessionOutcome {
+                    observed_at: Utc::now(),
+                    kind,
+                    process: self.process,
+                    containment_empty_observed: self.containment_empty_observed,
+                    effects,
+                    panic_evidence: None,
+                },
+                false,
+            ),
         };
-        if let Err(error) = self.persist_outcome(&outcome) {
+        let persist_result = if receipt_already_retained {
+            self.persist_outcome_in_inventory(&outcome)
+        } else {
+            self.persist_outcome(&outcome)
+        };
+        if let Err(error) = persist_result {
             // Preserve execution error/panic/success. The durable admission
             // remains pending and cannot falsely clear the missing outcome.
             tracing::warn!(session_nonce = %self.session_nonce, %error,
@@ -4061,6 +4132,7 @@ impl NativeSessionInventoryGuard {
         if self.finished {
             bail!("native-session panic outcome was already finalized");
         }
+        self.prepared_outcome = None;
         let mut outcome = NativeSessionOutcome {
             observed_at: Utc::now(),
             kind: NativeSessionOutcomeKind::Panicked,
@@ -4102,6 +4174,10 @@ impl NativeSessionInventoryGuard {
             outcome,
             self.cached_root.as_ref(),
         )?;
+        self.persist_outcome_in_inventory(outcome)
+    }
+
+    fn persist_outcome_in_inventory(&self, outcome: &NativeSessionOutcome) -> Result<()> {
         let write_lock = lock_inventory_file(&self.protected_root, false)?;
         let reuse_connection = self.database_identity.is_some()
             && lock_file_identity(write_lock.as_ref()) == self.database_identity;
@@ -19321,5 +19397,85 @@ mod tests {
         );
         drop(tx_mut);
         guard.finished = true;
+    }
+
+    #[test]
+    fn deferred_finalizer_prepare_outcome_receipt_retains_signed_receipt_while_keeping_lease_live()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let admission = fixture(&root, 93);
+        let mut guard = NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
+        guard.worker_started();
+        guard.worker_reaped();
+        let mut finalizer = DeferredNativeSessionFinalizer::new(
+            guard,
+            NativeSessionOutcomeKind::Completed,
+            clean_compaction_ledger_observation(),
+        );
+
+        let root_key =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap();
+        let verifying_key = root_key.verifying_key();
+        let admission_receipt = read_admission_receipt(&root, &admission, &verifying_key)
+            .unwrap()
+            .expect("admission receipt must exist");
+        let binding = supervisor_lease::Binding {
+            session_nonce: &admission.session_nonce,
+            product_root_key_id: &admission.product_root_key_id,
+            admission_sha256: &admission_receipt.admission_sha256,
+        };
+
+        // Preparing the outcome receipt signs and persists `session-outcomes/`
+        // on disk, but MUST keep both the supervisor lease live and the SQLite
+        // inventory row pending until `finalize()` completes.
+        finalizer.prepare_outcome_receipt();
+        let first_receipt = read_outcome_receipt(&root, &admission, &verifying_key)
+            .unwrap()
+            .expect("prepared outcome receipt must be retained and signature-verified");
+        // Second call must be idempotent and preserve the exact signed receipt.
+        finalizer.prepare_outcome_receipt();
+        let second_receipt = read_outcome_receipt(&root, &admission, &verifying_key)
+            .unwrap()
+            .expect("idempotent prepare must keep the retained receipt");
+        assert_eq!(
+            first_receipt.outcome.observed_at,
+            second_receipt.outcome.observed_at
+        );
+        #[cfg(unix)]
+        assert!(
+            matches!(
+                supervisor_lease::probe(&root, &binding, &verifying_key).unwrap(),
+                supervisor_lease::Probe::Live
+            ),
+            "supervisor lease must remain live until finalize() retires authority"
+        );
+        let records_before = read_records(&open_inventory(&root, false).unwrap().unwrap()).unwrap();
+        assert_eq!(records_before.len(), 1);
+        assert!(
+            records_before[0].outcome.is_none(),
+            "native-sessions.db row must remain pending until finalize()"
+        );
+
+        // Finalizing commits the exact prepared outcome (matching `observed_at`)
+        // to `native-sessions.db` and releases the supervisor lease.
+        finalizer.finalize();
+        let records_after = read_records(&open_inventory(&root, false).unwrap().unwrap()).unwrap();
+        assert_eq!(records_after.len(), 1);
+        let committed = records_after[0]
+            .outcome
+            .as_ref()
+            .expect("finalized outcome must be committed in native-sessions.db");
+        assert_eq!(committed.observed_at, first_receipt.outcome.observed_at);
+        assert_eq!(committed.kind, NativeSessionOutcomeKind::Completed);
+        #[cfg(unix)]
+        assert!(
+            !matches!(
+                supervisor_lease::probe(&root, &binding, &verifying_key).unwrap(),
+                supervisor_lease::Probe::Live
+            ),
+            "supervisor lease must be released once finalize() completes"
+        );
     }
 }

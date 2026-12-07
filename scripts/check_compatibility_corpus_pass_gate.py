@@ -699,32 +699,53 @@ def effective_thresholds(data: dict) -> tuple[float, float, dict[str, float]]:
 
 def evaluate_gate(data: dict) -> dict:
     per_tests = data.get("per_test_results", [])
+    totals = data.get("totals", {})
     prev = data.get("previous_release", {})
     overall_threshold, family_floor, band_thresholds = effective_thresholds(data)
 
     total = len(per_tests)
-    passed = sum(1 for r in per_tests if r.get("status") == "pass")
+    passed = sum(1 for r in per_tests if isinstance(r, dict) and r.get("status") == "pass")
+    recomputed_errored = sum(
+        1 for r in per_tests if isinstance(r, dict) and r.get("status") == "error"
+    )
+    declared_errored = (
+        int(totals.get("errored_test_cases", 0))
+        if isinstance(totals, dict) and totals.get("errored_test_cases") is not None
+        else 0
+    )
+    errored_count = max(recomputed_errored, declared_errored)
     current_rate = pass_rate(passed, total)
     prev_rate = float(prev.get("overall_pass_rate_pct", 0.0))
 
     family_breakdown = aggregate_by_key(per_tests, "api_family")
     band_breakdown = aggregate_by_key(per_tests, "band")
 
-    overall_met = meets_percentage(passed, total, overall_threshold)
+    overall_met = total > 0 and meets_percentage(passed, total, overall_threshold)
     low_families = [family for family, counts in family_breakdown.items()
                     if not meets_percentage(counts["passed"], counts["total"], family_floor)]
     low_bands = [band for band, threshold in band_thresholds.items()
                  if band not in band_breakdown or not meets_percentage(
                      band_breakdown[band]["passed"], band_breakdown[band]["total"], threshold)]
-    threshold_met = overall_met and not low_families and not low_bands
+    undeclared_bands = sorted(
+        band for band in band_breakdown if band not in band_thresholds
+    )
+    threshold_met = (
+        overall_met
+        and errored_count == 0
+        and not low_families
+        and not low_bands
+        and not undeclared_bands
+    )
     regression = current_rate < prev_rate
 
     return {
         "current_rate": current_rate,
         "previous_rate": prev_rate,
         "overall_met": overall_met,
+        "errored_count": errored_count,
         "low_families": low_families,
         "low_bands": low_bands,
+        "undeclared_bands": undeclared_bands,
         "overall_threshold": overall_threshold,
         "family_floor": family_floor,
         "band_thresholds": band_thresholds,
@@ -772,7 +793,26 @@ def check_report(data: dict | None, minimum_cases: int = DEFAULT_MIN_CASES) -> l
         "detail": f"total={total} partition={passed + failed + errored + skipped}",
     })
 
-    recomputed_overall = pass_rate(sum(1 for r in per_tests if r.get("status") == "pass"), len(per_tests))
+    recomputed_passed = sum(1 for r in per_tests if isinstance(r, dict) and r.get("status") == "pass")
+    recomputed_failed = sum(1 for r in per_tests if isinstance(r, dict) and r.get("status") == "fail")
+    recomputed_errored = sum(1 for r in per_tests if isinstance(r, dict) and r.get("status") == "error")
+    recomputed_skipped = sum(1 for r in per_tests if isinstance(r, dict) and r.get("status") == "skip")
+    status_counts_match = (
+        passed == recomputed_passed
+        and failed == recomputed_failed
+        and errored == recomputed_errored
+        and skipped == recomputed_skipped
+    )
+    checks.append({
+        "check": "totals: status counts match per_test_results",
+        "pass": status_counts_match,
+        "detail": (
+            f"declared=({passed},{failed},{errored},{skipped}) "
+            f"computed=({recomputed_passed},{recomputed_failed},{recomputed_errored},{recomputed_skipped})"
+        ),
+    })
+
+    recomputed_overall = pass_rate(recomputed_passed, len(per_tests))
     reported_overall = float(totals.get("overall_pass_rate_pct", -1.0))
     checks.append({
         "check": "totals: overall pass rate matches recomputation",
@@ -868,6 +908,12 @@ def check_report(data: dict | None, minimum_cases: int = DEFAULT_MIN_CASES) -> l
         "check": "gate: overall threshold >=95 met",
         "pass": gate_eval["overall_met"],
         "detail": f"current={gate_eval['current_rate']} threshold={gate_eval['overall_threshold']}",
+    })
+
+    checks.append({
+        "check": "gate: zero errored test cases",
+        "pass": gate_eval["errored_count"] == 0,
+        "detail": f"errored={gate_eval['errored_count']}",
     })
 
     low_families = gate_eval["low_families"]

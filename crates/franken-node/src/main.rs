@@ -15310,11 +15310,11 @@ impl Drop for PrewarmedEvidenceWorker {
 fn with_run_evidence_persistence<W, F, R>(
     evidence_worker: W,
     session_finalizer: F,
-    persist: impl FnOnce(&mut W) -> R,
+    persist: impl FnOnce(&mut W, &mut F) -> R,
 ) -> R {
-    let _session_finalizer = session_finalizer;
+    let mut session_finalizer = session_finalizer;
     let mut evidence_worker = evidence_worker;
-    persist(&mut evidence_worker)
+    persist(&mut evidence_worker, &mut session_finalizer)
 }
 
 #[cfg(test)]
@@ -15387,7 +15387,7 @@ mod run_evidence_persistence_tests {
         let (returned_tx, returned_rx) = sync_channel(1);
         let owner = std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                with_run_evidence_persistence(Some(consumer), finalizer, |_| {
+                with_run_evidence_persistence(Some(consumer), finalizer, |_, _| {
                     persisted_tx.send(()).expect("announce persistence exit");
                     match exit {
                         PersistenceExit::Success => Ok(()),
@@ -52271,117 +52271,147 @@ fn main() -> Result<()> {
                     }
                 }
             };
-            let persist_run = |evidence_worker: &mut Option<PrewarmedEvidenceWorker>| {
-                let ssrf_violations = extract_ssrf_violations(&dispatch);
-                let auto_quarantined_extensions = maybe_auto_quarantine_run_dependencies(
-                    &project_root,
-                    &resolved.config,
-                    &preflight,
-                    ssrf_violations.len(),
-                    now_unix_secs(),
-                )?;
-                // bd-fp1je: a Sentinel escalation drives product-side enforcement
-                // (run-subject auto-quarantine + trust-card risk bump) per the
-                // resolved profile's `trust.quarantine_on_high_risk`.
-                let sentinel_enforcement = maybe_enforce_sentinel_escalation(
-                    &project_paths,
-                    &resolved.config,
-                    resolved.selected_profile,
-                    &policy,
-                    &app_path,
-                    registry_artifact
-                        .as_deref()
-                        .zip(publisher_public_key.as_deref()),
-                    &preflight,
-                    &dispatch,
-                    now_unix_secs(),
-                )?;
-                let mut receipt = build_run_execution_receipt(
-                    &app_path,
-                    &policy,
-                    resolved.selected_profile,
-                    &preflight,
-                    &dispatch,
-                    ssrf_violations,
-                    auto_quarantined_extensions,
-                    sentinel_enforcement,
-                    None,
-                    compat_preflight_report,
-                    execution_error.as_ref(),
-                )?;
-                // bd-reality-20260923-26n9r.8: the receipt names the incident a
-                // tripped control is captured as, and its hash commits to it.
-                if let Some(capture) = planned_run_incident_capture(&receipt, &dispatch) {
-                    receipt.core.incident_capture = Some(capture);
-                    receipt.receipt_hash = compute_run_execution_receipt_hash(&receipt.core)?;
-                }
-                let planned_receipt_path =
-                    planned_run_execution_receipt_path(&project_root, &receipt)?;
-                let receipt_signing = load_receipt_signing_material(None);
-                let receipt_limit = configured_run_receipt_limit(&resolved.config);
-                // Persist the three project evidence stores concurrently. Keep
-                // native-session authority live until they and incident capture
-                // finish: compaction must not retire the admission or runtime
-                // identity while a consumer is still publishing its evidence.
-                let mut evidence_submitted = false;
-                let mut evidence_fallback_error: Option<anyhow::Error> = None;
-                let mut evidence_signing_present = false;
-                match &receipt_signing {
-                    Ok(Some(signing)) => {
-                        evidence_signing_present = true;
-                        let decision_kind = match native_containment_action(
-                            &dispatch.runtime,
-                            dispatch.exit_code,
-                        ) {
-                            Some("Quarantine") => {
-                                observability::evidence_ledger::DecisionKind::Quarantine
-                            }
-                            Some(_) => observability::evidence_ledger::DecisionKind::Escalate,
-                            None if receipt.core.execution_failure.is_some() => {
-                                observability::evidence_ledger::DecisionKind::Deny
-                            }
-                            None => observability::evidence_ledger::DecisionKind::Admit,
-                        };
-                        match build_run_decision_evidence_payload(
-                            &receipt,
-                            &planned_receipt_path,
-                            &dispatch,
-                        ) {
-                            Ok(payload) => {
-                                let job = RunEvidenceAppendJob {
-                                    decision_id: receipt.core.receipt_id.clone(),
-                                    decision_kind,
-                                    trace_id: trace_id.clone(),
-                                    payload,
-                                    signing_key: signing.signing_key.clone(),
-                                };
-                                if let Some(worker) = evidence_worker.as_mut() {
-                                    evidence_submitted = worker.submit(job);
+            #[cfg(feature = "engine")]
+            type SessionFinalizerSlot =
+                Option<ops::native_session_inventory::DeferredNativeSessionFinalizer>;
+            #[cfg(not(feature = "engine"))]
+            type SessionFinalizerSlot = Option<()>;
+            let persist_run =
+                |evidence_worker: &mut Option<PrewarmedEvidenceWorker>,
+                 session_finalizer: &mut SessionFinalizerSlot| {
+                    let ssrf_violations = extract_ssrf_violations(&dispatch);
+                    let auto_quarantined_extensions = maybe_auto_quarantine_run_dependencies(
+                        &project_root,
+                        &resolved.config,
+                        &preflight,
+                        ssrf_violations.len(),
+                        now_unix_secs(),
+                    )?;
+                    // bd-fp1je: a Sentinel escalation drives product-side enforcement
+                    // (run-subject auto-quarantine + trust-card risk bump) per the
+                    // resolved profile's `trust.quarantine_on_high_risk`.
+                    let sentinel_enforcement = maybe_enforce_sentinel_escalation(
+                        &project_paths,
+                        &resolved.config,
+                        resolved.selected_profile,
+                        &policy,
+                        &app_path,
+                        registry_artifact
+                            .as_deref()
+                            .zip(publisher_public_key.as_deref()),
+                        &preflight,
+                        &dispatch,
+                        now_unix_secs(),
+                    )?;
+                    let mut receipt = build_run_execution_receipt(
+                        &app_path,
+                        &policy,
+                        resolved.selected_profile,
+                        &preflight,
+                        &dispatch,
+                        ssrf_violations,
+                        auto_quarantined_extensions,
+                        sentinel_enforcement,
+                        None,
+                        compat_preflight_report,
+                        execution_error.as_ref(),
+                    )?;
+                    // bd-reality-20260923-26n9r.8: the receipt names the incident a
+                    // tripped control is captured as, and its hash commits to it.
+                    if let Some(capture) = planned_run_incident_capture(&receipt, &dispatch) {
+                        receipt.core.incident_capture = Some(capture);
+                        receipt.receipt_hash = compute_run_execution_receipt_hash(&receipt.core)?;
+                    }
+                    let planned_receipt_path =
+                        planned_run_execution_receipt_path(&project_root, &receipt)?;
+                    let receipt_signing = load_receipt_signing_material(None);
+                    let receipt_limit = configured_run_receipt_limit(&resolved.config);
+                    // Persist the three project evidence stores concurrently. Keep
+                    // native-session authority live until they and incident capture
+                    // finish: compaction must not retire the admission or runtime
+                    // identity while a consumer is still publishing its evidence.
+                    let mut evidence_submitted = false;
+                    let mut evidence_fallback_error: Option<anyhow::Error> = None;
+                    let mut evidence_signing_present = false;
+                    match &receipt_signing {
+                        Ok(Some(signing)) => {
+                            evidence_signing_present = true;
+                            let decision_kind = match native_containment_action(
+                                &dispatch.runtime,
+                                dispatch.exit_code,
+                            ) {
+                                Some("Quarantine") => {
+                                    observability::evidence_ledger::DecisionKind::Quarantine
+                                }
+                                Some(_) => observability::evidence_ledger::DecisionKind::Escalate,
+                                None if receipt.core.execution_failure.is_some() => {
+                                    observability::evidence_ledger::DecisionKind::Deny
+                                }
+                                None => observability::evidence_ledger::DecisionKind::Admit,
+                            };
+                            match build_run_decision_evidence_payload(
+                                &receipt,
+                                &planned_receipt_path,
+                                &dispatch,
+                            ) {
+                                Ok(payload) => {
+                                    let job = RunEvidenceAppendJob {
+                                        decision_id: receipt.core.receipt_id.clone(),
+                                        decision_kind,
+                                        trace_id: trace_id.clone(),
+                                        payload,
+                                        signing_key: signing.signing_key.clone(),
+                                    };
+                                    if let Some(worker) = evidence_worker.as_mut() {
+                                        evidence_submitted = worker.submit(job);
+                                    }
+                                }
+                                Err(err) => {
+                                    evidence_fallback_error = Some(err);
                                 }
                             }
-                            Err(err) => {
-                                evidence_fallback_error = Some(err);
-                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            evidence_fallback_error = Some(anyhow::anyhow!("{err:#}"));
                         }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        evidence_fallback_error = Some(anyhow::anyhow!("{err:#}"));
-                    }
-                }
-                let (receipt_result, persisted_ledger, evidence_append_result) =
-                    std::thread::scope(|scope| {
-                        let receipt_handle = scope.spawn(|| {
-                            persist_run_execution_receipt(&project_root, &receipt, receipt_limit)
-                        });
-                        let ledger_handle = scope.spawn(|| {
-                            if dispatch.host_effect_ledger.is_none() {
-                                Ok(None)
+                    let (receipt_result, persisted_ledger, evidence_append_result) =
+                        std::thread::scope(|scope| {
+                            let receipt_handle = scope.spawn(|| {
+                                persist_run_execution_receipt(
+                                    &project_root,
+                                    &receipt,
+                                    receipt_limit,
+                                )
+                            });
+                            let ledger_handle = scope.spawn(|| {
+                                if dispatch.host_effect_ledger.is_none() {
+                                    Ok(None)
+                                } else {
+                                    match &receipt_signing {
+                                        Ok(signing) => persist_run_host_effect_ledger_with_signing(
+                                            &project_root,
+                                            &policy,
+                                            &receipt,
+                                            &planned_receipt_path,
+                                            &dispatch,
+                                            &trace_id,
+                                            signing.as_ref(),
+                                        ),
+                                        Err(err) => Err(anyhow::anyhow!("{err:#}")),
+                                    }
+                                }
+                            });
+                            let fallback_evidence_handle = if evidence_submitted
+                                || !evidence_signing_present
+                                || evidence_fallback_error.is_some()
+                            {
+                                None
                             } else {
-                                match &receipt_signing {
-                                    Ok(signing) => persist_run_host_effect_ledger_with_signing(
+                                Some(scope.spawn(|| match &receipt_signing {
+                                    Ok(signing) => append_run_evidence_entry_with_signing(
                                         &project_root,
-                                        &policy,
                                         &receipt,
                                         &planned_receipt_path,
                                         &dispatch,
@@ -52389,104 +52419,100 @@ fn main() -> Result<()> {
                                         signing.as_ref(),
                                     ),
                                     Err(err) => Err(anyhow::anyhow!("{err:#}")),
-                                }
-                            }
-                        });
-                        let fallback_evidence_handle = if evidence_submitted
-                            || !evidence_signing_present
-                            || evidence_fallback_error.is_some()
-                        {
-                            None
-                        } else {
-                            Some(scope.spawn(|| match &receipt_signing {
-                                Ok(signing) => append_run_evidence_entry_with_signing(
-                                    &project_root,
-                                    &receipt,
-                                    &planned_receipt_path,
-                                    &dispatch,
-                                    &trace_id,
-                                    signing.as_ref(),
-                                ),
-                                Err(err) => Err(anyhow::anyhow!("{err:#}")),
-                            }))
-                        };
+                                }))
+                            };
 
-                        let receipt_result = receipt_handle.join().unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!(
-                                "run execution receipt persistence panicked"
-                            ))
-                        });
-                        let persisted_ledger = ledger_handle.join().unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!(
-                                "run host-effect ledger persistence panicked"
-                            ))
-                        });
-                        let evidence_append_result = if let Some(err) = evidence_fallback_error {
-                            Err(err)
-                        } else if !evidence_signing_present {
-                            Ok(None)
-                        } else if evidence_submitted {
-                            match evidence_worker.take() {
-                                Some(worker) => worker.finish(),
-                                None => Err(anyhow::anyhow!(
-                                    "prewarmed evidence worker missing after submit"
-                                )),
+                            // Overlap signing and `fsync`ing the `session-outcomes/`
+                            // receipt on the main thread with the three project-level
+                            // persistence streams. The supervisor lease remains live
+                            // and `native-sessions.db` stays pending until
+                            // `with_run_evidence_persistence` drops `session_finalizer`
+                            // after every consumer and incident capture finishes.
+                            #[cfg(feature = "engine")]
+                            if let Some(finalizer) = session_finalizer.as_mut() {
+                                finalizer.prepare_outcome_receipt();
                             }
-                        } else if let Some(handle) = fallback_evidence_handle {
-                            handle.join().unwrap_or_else(|_| {
-                                Err(anyhow::anyhow!("evidence ledger append panicked"))
-                            })
-                        } else {
-                            Ok(None)
-                        };
-                        (receipt_result, persisted_ledger, evidence_append_result)
-                    });
-                let receipt_path = receipt_result?;
-                // Explicit replay capture and publisher-approved source must
-                // be durably bound to a signed record before command success.
-                if dispatch.native_replay.is_some() {
-                    persisted_ledger
-                        .context("failed persisting requested native replay capture")?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "requested native replay capture has no signed run record"
-                            )
-                        })?;
-                } else if receipt
-                    .core
-                    .native_module_graph
-                    .as_ref()
-                    .is_some_and(|graph| graph.publisher_artifact.is_some())
-                {
-                    persisted_ledger
-                        .context("failed persisting publisher-approved native run record")?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "publisher-approved native run has no signed run record"
-                            )
-                        })?;
-                } else if let Err(err) = persisted_ledger
-                    && !console_only
-                {
-                    eprintln!("warning: run host-effect ledger was not persisted: {err:#}");
-                }
-                // Capture only finalized evidence; a capture failure is reported
-                // without rewriting the attempt's own exit semantics.
-                let captured_incident = match maybe_capture_run_incident(&project_root, &receipt) {
-                    Ok(incident) => incident,
-                    Err(err) => {
-                        eprintln!("warning: automatic incident capture failed: {err:#}");
-                        None
+                            #[cfg(not(feature = "engine"))]
+                            let _ = session_finalizer;
+
+                            let receipt_result = receipt_handle.join().unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!(
+                                    "run execution receipt persistence panicked"
+                                ))
+                            });
+                            let persisted_ledger = ledger_handle.join().unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!(
+                                    "run host-effect ledger persistence panicked"
+                                ))
+                            });
+                            let evidence_append_result = if let Some(err) = evidence_fallback_error
+                            {
+                                Err(err)
+                            } else if !evidence_signing_present {
+                                Ok(None)
+                            } else if evidence_submitted {
+                                match evidence_worker.take() {
+                                    Some(worker) => worker.finish(),
+                                    None => Err(anyhow::anyhow!(
+                                        "prewarmed evidence worker missing after submit"
+                                    )),
+                                }
+                            } else if let Some(handle) = fallback_evidence_handle {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!("evidence ledger append panicked"))
+                                })
+                            } else {
+                                Ok(None)
+                            };
+                            (receipt_result, persisted_ledger, evidence_append_result)
+                        });
+                    let receipt_path = receipt_result?;
+                    // Explicit replay capture and publisher-approved source must
+                    // be durably bound to a signed record before command success.
+                    if dispatch.native_replay.is_some() {
+                        persisted_ledger
+                            .context("failed persisting requested native replay capture")?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "requested native replay capture has no signed run record"
+                                )
+                            })?;
+                    } else if receipt
+                        .core
+                        .native_module_graph
+                        .as_ref()
+                        .is_some_and(|graph| graph.publisher_artifact.is_some())
+                    {
+                        persisted_ledger
+                            .context("failed persisting publisher-approved native run record")?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "publisher-approved native run has no signed run record"
+                                )
+                            })?;
+                    } else if let Err(err) = persisted_ledger
+                        && !console_only
+                    {
+                        eprintln!("warning: run host-effect ledger was not persisted: {err:#}");
                     }
+                    // Capture only finalized evidence; a capture failure is reported
+                    // without rewriting the attempt's own exit semantics.
+                    let captured_incident =
+                        match maybe_capture_run_incident(&project_root, &receipt) {
+                            Ok(incident) => incident,
+                            Err(err) => {
+                                eprintln!("warning: automatic incident capture failed: {err:#}");
+                                None
+                            }
+                        };
+                    // Likewise a ledger append failure is reported, not fatal.
+                    if let Err(err) = evidence_append_result
+                        && !structured_logs_jsonl
+                    {
+                        eprintln!("warning: evidence ledger append failed: {err:#}");
+                    }
+                    Ok((receipt, receipt_path, captured_incident))
                 };
-                // Likewise a ledger append failure is reported, not fatal.
-                if let Err(err) = evidence_append_result
-                    && !structured_logs_jsonl
-                {
-                    eprintln!("warning: evidence ledger append failed: {err:#}");
-                }
-                Ok((receipt, receipt_path, captured_incident))
-            };
             let persisted_run: Result<_> =
                 with_run_evidence_persistence(evidence_worker, session_finalizer, persist_run);
             let (receipt, receipt_path, captured_incident) = match persisted_run {
