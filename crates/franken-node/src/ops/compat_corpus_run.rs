@@ -3251,11 +3251,25 @@ pub fn build_corpus_results_document_with_references(
         .map(|(family, (t, p))| format!("{family} {:.2}%", pass_rate_pct(*p, *t)))
         .collect();
     failing_families.sort();
+    let mut failing_bands: Vec<String> = band_floors
+        .iter()
+        .filter_map(|(band, floor)| match band_breakdown.get(band) {
+            Some((t, p)) if unrounded_pass_rate_pct(*p as u64, *t as u64) >= *floor => None,
+            Some((t, p)) => Some(format!(
+                "{band} {:.2}% < {floor:.2}%",
+                pass_rate_pct(*p, *t)
+            )),
+            None => Some(format!("{band} missing < {floor:.2}%")),
+        })
+        .collect();
+    failing_bands.sort();
     let release_blocked_reason = if release_blocked {
         Some(format!(
             "genuine lockstep-oracle-run measured {overall_rate:.2}% overall \
-             (required {overall_min:.2}%); families below the {family_floor:.0}% floor: [{}]",
-            failing_families.join(", ")
+             (required {overall_min:.2}%); families below the {family_floor:.0}% floor: [{}]; \
+             bands below floor: [{}]",
+            failing_families.join(", "),
+            failing_bands.join(", ")
         ))
     } else {
         None

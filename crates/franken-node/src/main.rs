@@ -13127,8 +13127,8 @@ fn run_execution_receipts_root(project_root: &Path) -> Result<PathBuf> {
 #[cfg(feature = "engine")]
 fn handle_ops_proof_carrying_evidence(args: &OpsProofCarryingEvidenceArgs) -> Result<()> {
     use ops::proof_carrying_evidence::{
-        merge_into_corpus_results, merge_into_l1_verdict, produce_lockstep_verdict_evidence,
-        produce_proof_carrying_effects_evidence,
+        merge_into_corpus_results, merge_into_l1_verdict_with_verdict,
+        produce_lockstep_verdict_evidence, produce_proof_carrying_effects_evidence,
     };
 
     let evidence = produce_proof_carrying_effects_evidence()?;
@@ -13160,7 +13160,11 @@ fn handle_ops_proof_carrying_evidence(args: &OpsProofCarryingEvidenceArgs) -> Re
     if let (Some(verdict_path), Some(lockstep)) =
         (args.merge_l1_verdict.as_deref(), lockstep_evidence.as_ref())
     {
-        merge_into_l1_verdict(verdict_path, &evidence, lockstep)?;
+        let verdict = match args.merge_corpus.as_deref() {
+            Some(corpus) if !ops::close_condition::corpus_meets_l1_floors(corpus)? => "RED",
+            _ => "GREEN",
+        };
+        merge_into_l1_verdict_with_verdict(verdict_path, &evidence, lockstep, verdict)?;
     }
     if args.json {
         if let Some(lockstep) = lockstep_evidence.as_ref() {

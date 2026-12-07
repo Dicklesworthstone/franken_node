@@ -480,6 +480,23 @@ pub fn merge_into_l1_verdict(
     proof_evidence: &ProofCarryingEffectsEvidence,
     lockstep_evidence: &LockstepVerdictEvidence,
 ) -> Result<()> {
+    merge_into_l1_verdict_with_verdict(verdict_path, proof_evidence, lockstep_evidence, "GREEN")
+}
+
+/// Merge both produced L1 evidence blocks into the L1 product verdict artifact
+/// with an explicit `"GREEN"` or `"RED"` verdict. Callers pairing `--merge-corpus`
+/// with `--merge-l1-verdict` pass `"RED"` whenever the bound compatibility corpus
+/// fails its overall, band, family, or `ci_gate` thresholds so regenerating
+/// proof-carrying evidence never falsely marks a RED corpus GREEN.
+pub fn merge_into_l1_verdict_with_verdict(
+    verdict_path: &Path,
+    proof_evidence: &ProofCarryingEffectsEvidence,
+    lockstep_evidence: &LockstepVerdictEvidence,
+    verdict: &str,
+) -> Result<()> {
+    if !matches!(verdict, "GREEN" | "RED") {
+        bail!("L1 verdict must be GREEN or RED, got `{verdict}`");
+    }
     if lockstep_evidence.oracle_verdict != "pass" {
         bail!(
             "refusing to merge a non-pass lockstep verdict ({}) into {}",
@@ -499,7 +516,7 @@ pub fn merge_into_l1_verdict(
     };
     object.insert(
         "verdict".to_string(),
-        serde_json::Value::String("GREEN".to_string()),
+        serde_json::Value::String(verdict.to_string()),
     );
     object.insert(
         "timestamp".to_string(),
@@ -816,5 +833,46 @@ mod tests {
         )
         .expect_err("non-object artifact must refuse");
         assert!(err.to_string().contains("must be a JSON object"));
+    }
+
+    #[test]
+    fn merge_l1_verdict_with_verdict_preserves_honest_red_and_rejects_invalid() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let verdict_path = dir.path().join("l1_product_verdict.json");
+        std::fs::write(
+            &verdict_path,
+            r#"{"dimension": "l1_product", "verdict": "GREEN", "owner_track": "10.2", "evidence": {}}"#,
+        )
+        .expect("write verdict fixture");
+
+        merge_into_l1_verdict_with_verdict(
+            &verdict_path,
+            &sample_evidence(),
+            &sample_lockstep_evidence(),
+            "RED",
+        )
+        .expect("honest RED merge must succeed");
+        let merged: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&verdict_path).expect("read merged verdict"),
+        )
+        .expect("parse merged verdict");
+        assert_eq!(merged["verdict"], "RED");
+        assert_eq!(
+            merged["evidence"][PROOF_CARRYING_EFFECTS_KEY]["schema_version"],
+            crate::schema_versions::L1_PROOF_CARRYING_EFFECTS_V2
+        );
+        assert_eq!(
+            merged["evidence"][LOCKSTEP_VERDICT_KEY]["oracle_verdict"],
+            "pass"
+        );
+
+        let err = merge_into_l1_verdict_with_verdict(
+            &verdict_path,
+            &sample_evidence(),
+            &sample_lockstep_evidence(),
+            "YELLOW",
+        )
+        .expect_err("non-GREEN/RED verdict must be refused");
+        assert!(err.to_string().contains("must be GREEN or RED"));
     }
 }

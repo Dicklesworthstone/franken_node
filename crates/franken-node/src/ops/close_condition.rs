@@ -1018,8 +1018,10 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
     let errored_test_cases = get_u64(&data, &["totals", "errored_test_cases"]).unwrap_or(0);
     let skipped_test_cases = get_u64(&data, &["totals", "skipped_test_cases"]).unwrap_or(0);
     let pass_rate_pct = get_f64(&data, &["totals", "overall_pass_rate_pct"]).unwrap_or(0.0);
+    let mut thresholds_valid = true;
     let thresholds = super::compat_corpus_run::CorpusThresholds::from_report(Some(&data))
         .unwrap_or_else(|error| {
+            thresholds_valid = false;
             blocking_findings.push(format!("invalid compatibility corpus thresholds: {error}"));
             Default::default()
         });
@@ -1052,17 +1054,40 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
             "compatibility corpus has {errored_test_cases} errored test cases"
         ));
     }
+    let sub_floor_findings = validate_l1_corpus_declared_sub_floors(&data, &thresholds);
+    let ci_gate_blocked = get_bool(&data, &["ci_gate", "threshold_met"]) == Some(false)
+        || get_bool(&data, &["ci_gate", "release_blocked"]) == Some(true);
+    let sub_floors_ok = sub_floor_findings.is_empty();
+    blocking_findings.extend(sub_floor_findings);
+    if ci_gate_blocked
+        && measured_rate >= required_pass_rate_pct
+        && errored_test_cases == 0
+        && sub_floors_ok
+    {
+        blocking_findings.push(
+            "compatibility corpus ci_gate reports threshold_met=false or release_blocked=true"
+                .to_string(),
+        );
+    }
+    let corpus_meets_floors = thresholds_valid
+        && total_test_cases > 0
+        && measured_rate >= required_pass_rate_pct
+        && errored_test_cases == 0
+        && sub_floors_ok
+        && !ci_gate_blocked;
     blocking_findings.extend(validate_l1_proof_carrying_effects(&data));
     blocking_findings.extend(validate_l1_verdict_artifact(
         root,
         &data,
         measured_rate,
         required_pass_rate_pct,
+        corpus_meets_floors,
     ));
     blocking_findings.extend(validate_public_corpus_pass_artifact(
         root,
         measured_rate,
         required_pass_rate_pct,
+        corpus_meets_floors,
     ));
 
     L1ProductOracle {
@@ -1086,6 +1111,106 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
         node_canonical_unscored_fail_ids: node_canonical_unscored_fail_ids(&data),
         child_process_native_eval_aborts: count_child_process_native_eval_aborts(&data),
     }
+}
+
+/// Re-derive per-family and per-band pass rates from `per_test_results`
+/// whenever the corpus artifact declares `per_family_pass_rate_min_pct` or
+/// `band_pass_rate_min_pct` under `thresholds`. This prevents a corpus that
+/// meets the 95% overall floor while missing a charter band floor (such as
+/// `core >= 99.0%`) or family floor (`>= 80.0%`) from slipping past L1 or
+/// flagging an honest RED `corpus_pass.json` as inconsistent.
+fn validate_l1_corpus_declared_sub_floors(
+    data: &Value,
+    thresholds: &super::compat_corpus_run::CorpusThresholds,
+) -> Vec<String> {
+    let check_families = get_value(data, &["thresholds", "per_family_pass_rate_min_pct"]).is_some();
+    let check_bands = get_value(data, &["thresholds", "band_pass_rate_min_pct"]).is_some();
+    if !check_families && !check_bands {
+        return Vec::new();
+    }
+    let Some(rows) = data.get("per_test_results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if rows.is_empty() {
+        return Vec::new();
+    }
+
+    let mut findings = Vec::new();
+    let mut family_counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut band_counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for row in rows {
+        let passed = u64::from(get_str(row, &["status"]) == Some("pass"));
+        if check_families && let Some(family) = get_str(row, &["api_family"]) {
+            let entry = family_counts.entry(family.to_string()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(passed);
+        }
+        if check_bands && let Some(band) = get_str(row, &["band"]) {
+            let entry = band_counts.entry(band.to_string()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(passed);
+        }
+    }
+
+    if check_families {
+        let family_floor = thresholds.per_family_pass_rate_min_pct;
+        for (family, (total, passed)) in &family_counts {
+            let rate = super::compat_corpus_run::unrounded_pass_rate_pct(*passed, *total);
+            if rate < family_floor {
+                findings.push(format!(
+                    "compatibility corpus family `{family}` pass rate {rate:.2}% is below required {family_floor:.2}% ({passed}/{total} passed)"
+                ));
+            }
+        }
+    }
+
+    if check_bands {
+        for (band, floor) in &thresholds.band_pass_rate_min_pct {
+            match band_counts.get(band) {
+                Some(&(total, passed)) if total > 0 => {
+                    let rate = super::compat_corpus_run::unrounded_pass_rate_pct(passed, total);
+                    if rate < *floor {
+                        findings.push(format!(
+                            "compatibility corpus band `{band}` pass rate {rate:.2}% is below required {floor:.2}% ({passed}/{total} passed)"
+                        ));
+                    }
+                }
+                _ => {
+                    findings.push(format!(
+                        "compatibility corpus band `{band}` has 0 test cases (required >= {floor:.2}%)"
+                    ));
+                }
+            }
+        }
+    }
+
+    findings
+}
+
+/// Evaluate whether a compatibility-corpus results JSON artifact satisfies its
+/// L1 pass-rate floors (overall, declared per-family/band sub-floors, zero
+/// errored cases, and non-blocked `ci_gate`), so evidence producers like
+/// `ops proof-carrying-evidence --merge-corpus --merge-l1-verdict` never stamp
+/// a RED corpus as L1 GREEN.
+pub fn corpus_meets_l1_floors(corpus_path: &Path) -> Result<bool> {
+    let data = read_json_value(corpus_path).map_err(anyhow::Error::msg)?;
+    let thresholds = super::compat_corpus_run::CorpusThresholds::from_report(Some(&data))?;
+    let corpus_provenance = get_str(&data, &["corpus", "provenance"]);
+    let provenance_ok = validate_l1_corpus_provenance(&data, corpus_provenance).is_empty();
+    let total_test_cases = get_u64(&data, &["totals", "total_test_cases"]).unwrap_or(0);
+    let passed_test_cases = get_u64(&data, &["totals", "passed_test_cases"]).unwrap_or(0);
+    let errored_test_cases = get_u64(&data, &["totals", "errored_test_cases"]).unwrap_or(0);
+    let measured_rate =
+        super::compat_corpus_run::unrounded_pass_rate_pct(passed_test_cases, total_test_cases);
+    let sub_floors_ok = validate_l1_corpus_declared_sub_floors(&data, &thresholds).is_empty();
+    let ci_gate_blocked = get_bool(&data, &["ci_gate", "threshold_met"]) == Some(false)
+        || get_bool(&data, &["ci_gate", "release_blocked"]) == Some(true);
+    Ok(provenance_ok
+        && total_test_cases > 0
+        && measured_rate >= thresholds.overall_pass_rate_min_pct
+        && errored_test_cases == 0
+        && sub_floors_ok
+        && !ci_gate_blocked)
 }
 
 /// bd-ihusm: refuse a corpus that does not attest a genuine oracle run or
@@ -1341,6 +1466,7 @@ fn validate_l1_verdict_artifact(
     corpus_data: &Value,
     pass_rate_pct: f64,
     required_pass_rate_pct: f64,
+    corpus_meets_floors: bool,
 ) -> Vec<String> {
     let path = root.join(L1_PRODUCT_VERDICT_PATH);
     let data = match read_json_value(&path) {
@@ -1353,13 +1479,20 @@ fn validate_l1_verdict_artifact(
     let mut findings = Vec::new();
 
     let declared_verdict = get_str(&data, &["verdict"]);
-    let corpus_meets_floor = pass_rate_pct >= required_pass_rate_pct;
     match declared_verdict {
-        Some("GREEN") if !corpus_meets_floor => {
-            findings.push(format!(
-                "L1 verdict artifact declares GREEN while compatibility corpus pass rate \
-                 {pass_rate_pct:.2}% is below required {required_pass_rate_pct:.2}%"
-            ));
+        Some("GREEN") if !corpus_meets_floors => {
+            if pass_rate_pct < required_pass_rate_pct {
+                findings.push(format!(
+                    "L1 verdict artifact declares GREEN while compatibility corpus pass rate \
+                     {pass_rate_pct:.2}% is below required {required_pass_rate_pct:.2}%"
+                ));
+            } else {
+                findings.push(
+                    "L1 verdict artifact declares GREEN while compatibility corpus fails \
+                     declared band/family floors or ci_gate release bar"
+                        .to_string(),
+                );
+            }
         }
         Some("GREEN" | "RED" | "YELLOW") => {}
         other => {
@@ -1438,6 +1571,7 @@ fn validate_public_corpus_pass_artifact(
     root: &Path,
     pass_rate_pct: f64,
     required_pass_rate_pct: f64,
+    corpus_meets_floors: bool,
 ) -> Vec<String> {
     let path = root.join(PUBLIC_CORPUS_PASS_PATH);
     let data = match read_json_value(&path) {
@@ -1487,11 +1621,7 @@ fn validate_public_corpus_pass_artifact(
             ));
         }
         Some(observed_pct) => {
-            let expected = if pass_rate_pct >= required_pass_rate_pct {
-                "GREEN"
-            } else {
-                "RED"
-            };
+            let expected = if corpus_meets_floors { "GREEN" } else { "RED" };
             if !declared.eq_ignore_ascii_case(expected) && !declared.eq_ignore_ascii_case("pending")
             {
                 findings.push(format!(
@@ -2029,6 +2159,10 @@ fn get_f64(value: &Value, path: &[&str]) -> Option<f64> {
 
 fn get_str<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
     get_value(value, path).and_then(Value::as_str)
+}
+
+fn get_bool(value: &Value, path: &[&str]) -> Option<bool> {
+    get_value(value, path).and_then(Value::as_bool)
 }
 
 fn collect_files_named(
@@ -3700,6 +3834,156 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
                 "../franken_engine/crates/franken-extension-host"
             ),
             "Legitimate extension host path should be allowed"
+        );
+    }
+
+    #[test]
+    fn l1_close_condition_enforces_declared_band_and_family_floors() {
+        let mut rows = Vec::new();
+        // 100 core rows: 98 pass / 2 fail => 98.00% (< 99.00% core floor)
+        for idx in 0..100 {
+            rows.push(serde_json::json!({
+                "test_id": format!("tc::fs::{idx:04}"),
+                "api_family": "fs",
+                "band": "core",
+                "risk_band": "critical",
+                "status": if idx < 98 { "pass" } else { "fail" },
+            }));
+        }
+        // 10 edge rows: 10 pass (100% >= 90%)
+        for idx in 0..10 {
+            rows.push(serde_json::json!({
+                "test_id": format!("tc::url::{idx:04}"),
+                "api_family": "url",
+                "band": "edge",
+                "risk_band": "low",
+                "status": "pass",
+            }));
+        }
+        // 10 high-value rows: 10 pass (100% >= 95%)
+        for idx in 0..10 {
+            rows.push(serde_json::json!({
+                "test_id": format!("tc::http::{idx:04}"),
+                "api_family": "http",
+                "band": "high-value",
+                "risk_band": "medium",
+                "status": "pass",
+            }));
+        }
+        let doc = serde_json::json!({
+            "thresholds": {
+                "overall_pass_rate_min_pct": 95.0,
+                "per_family_pass_rate_min_pct": 80.0,
+                "band_pass_rate_min_pct": {
+                    "core": 99.0,
+                    "high-value": 95.0,
+                    "edge": 90.0
+                }
+            },
+            "per_test_results": rows,
+        });
+        let thresholds = super::super::compat_corpus_run::CorpusThresholds::from_report(Some(&doc))
+            .expect("valid thresholds");
+        let findings = validate_l1_corpus_declared_sub_floors(&doc, &thresholds);
+        assert_eq!(
+            findings.len(),
+            1,
+            "expected only core band finding: {findings:?}"
+        );
+        assert!(
+            findings[0].contains("band `core` pass rate 98.00% is below required 99.00%"),
+            "unexpected finding: {}",
+            findings[0]
+        );
+
+        // Public corpus_pass.json declaring honest RED must produce ZERO findings
+        // when corpus_meets_floors is false even though overall 98.33% >= 95.0%.
+        let tmp = TempDir::new().expect("tempdir");
+        let pub_dir = tmp.path().join("artifacts/compat");
+        fs::create_dir_all(&pub_dir).expect("create artifacts/compat");
+        let pub_path = pub_dir.join("corpus_pass.json");
+        fs::write(
+            &pub_path,
+            serde_json::json!({
+                "verdict": "RED",
+                "metric": { "observed_pct": 98.33, "passed": false },
+                "notes": []
+            })
+            .to_string(),
+        )
+        .expect("write honest RED corpus_pass");
+        let red_findings = validate_public_corpus_pass_artifact(tmp.path(), 98.33, 95.0, false);
+        assert!(
+            red_findings.is_empty(),
+            "honest RED corpus_pass must not trigger mismatch: {red_findings:?}"
+        );
+
+        // Dishonest GREEN corpus_pass.json must be rejected when band floors fail.
+        fs::write(
+            &pub_path,
+            serde_json::json!({
+                "verdict": "GREEN",
+                "metric": { "observed_pct": 98.33, "passed": true },
+                "notes": []
+            })
+            .to_string(),
+        )
+        .expect("write dishonest GREEN corpus_pass");
+        let green_findings = validate_public_corpus_pass_artifact(tmp.path(), 98.33, 95.0, false);
+        assert!(
+            green_findings.iter().any(|f| f.contains("expected RED")),
+            "dishonest GREEN corpus_pass must fail closed: {green_findings:?}"
+        );
+
+        // Family below 80% floor must also fail even if overall >= 95%.
+        let mut family_rows = Vec::new();
+        for idx in 0..100 {
+            family_rows.push(serde_json::json!({
+                "test_id": format!("tc::fs::{idx:04}"),
+                "api_family": "fs",
+                "band": "core",
+                "risk_band": "low",
+                "status": "pass",
+            }));
+        }
+        for idx in 0..4 {
+            family_rows.push(serde_json::json!({
+                "test_id": format!("tc::crypto::{idx:04}"),
+                "api_family": "crypto",
+                "band": "high-value",
+                "risk_band": "high",
+                "status": if idx < 3 { "pass" } else { "fail" },
+            }));
+        }
+        let family_doc = serde_json::json!({
+            "thresholds": {
+                "overall_pass_rate_min_pct": 95.0,
+                "per_family_pass_rate_min_pct": 80.0
+            },
+            "per_test_results": family_rows,
+        });
+        let family_thresholds =
+            super::super::compat_corpus_run::CorpusThresholds::from_report(Some(&family_doc))
+                .expect("valid family thresholds");
+        let family_findings =
+            validate_l1_corpus_declared_sub_floors(&family_doc, &family_thresholds);
+        assert!(
+            family_findings
+                .iter()
+                .any(|f| f.contains("family `crypto` pass rate 75.00% is below required 80.00%")),
+            "family floor violation must fail closed: {family_findings:?}"
+        );
+
+        // Minimal synthetic fixture declaring ONLY overall_pass_rate_min_pct must emit no sub-floor findings.
+        let minimal_doc = serde_json::json!({
+            "thresholds": { "overall_pass_rate_min_pct": 95.0 },
+            "per_test_results": rows,
+        });
+        let minimal_thresholds =
+            super::super::compat_corpus_run::CorpusThresholds::from_report(Some(&minimal_doc))
+                .expect("valid minimal thresholds");
+        assert!(
+            validate_l1_corpus_declared_sub_floors(&minimal_doc, &minimal_thresholds).is_empty()
         );
     }
 }
