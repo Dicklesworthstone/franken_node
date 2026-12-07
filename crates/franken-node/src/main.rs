@@ -30932,17 +30932,16 @@ fn build_incident_time_travel_report(
     Ok(navigator.build_report(ttr_replay.verdict, inspect_steps))
 }
 
-fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
+fn read_bounded_native_robot_lines_from<R: std::io::Read>(input: R) -> Result<Vec<String>> {
     use std::io::{BufRead as _, Read as _};
 
     // Bound raw stdin consumption at the reader layer so an adversarial single
     // line without newlines cannot allocate unbounded memory before checks run,
-    // and check byte limits before UTF-8 decoding so a multi-byte sequence cut
-    // by `take()` still reports the exact byte-limit error.
+    // and check both raw and trimmed byte limits before UTF-8 decoding so an
+    // oversized or split multi-byte sequence always reports the byte-limit error.
     let max_raw_bytes = ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
         .saturating_add(ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES.saturating_mul(2));
-    let stdin = std::io::stdin();
-    let mut reader = std::io::BufReader::new(stdin.lock().take(max_raw_bytes as u64 + 1));
+    let mut reader = std::io::BufReader::new(input.take(max_raw_bytes as u64 + 1));
     let mut lines = Vec::new();
     let mut total_bytes = 0_usize;
     let mut raw_bytes = 0_usize;
@@ -30968,19 +30967,26 @@ fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
                 ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES
             );
         }
-        let line = String::from_utf8(std::mem::take(&mut buf))
-            .context("native time-travel --robot input must be valid UTF-8")?;
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-        total_bytes = total_bytes.saturating_add(trimmed.len());
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        total_bytes = total_bytes.saturating_add(buf.len());
         if total_bytes > ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES {
             anyhow::bail!(
                 "native time-travel --robot input exceeds maximum of {} bytes",
                 ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES
             );
         }
+        let trimmed = String::from_utf8(std::mem::take(&mut buf))
+            .context("native time-travel --robot input must be valid UTF-8")?;
         lines.push(trimmed);
     }
     Ok(lines)
+}
+
+fn read_bounded_native_robot_lines() -> Result<Vec<String>> {
+    let stdin = std::io::stdin();
+    read_bounded_native_robot_lines_from(stdin.lock())
 }
 
 fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> {
@@ -31161,9 +31167,13 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
         && (args.inspect_steps || args.native_tick.is_some())
         && summary.matched
     {
-        let capture = summary.native_replay_capture.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("authenticated native replay capture missing after --execute")
-        })?;
+        let Some(capture) = summary.native_replay_capture.as_ref() else {
+            return incident_fail(
+                "incident.replay",
+                args.json,
+                "authenticated native replay capture missing after --execute",
+            );
+        };
         match capture.terminal_state() {
             Ok(ops::native_replay::NativeReplayTerminalState::Completed) => {
                 let tt_request = ops::native_replay::NativeTimeTravelRequest {
@@ -31183,7 +31193,18 @@ fn handle_incident_replay_command(args: &cli::IncidentReplayArgs) -> Result<()> 
                         &tt_request,
                         timeout,
                     ) {
-                        Ok(report) => Some(serde_json::to_value(report)?),
+                        Ok(report) => match serde_json::to_value(report) {
+                            Ok(value) => Some(value),
+                            Err(error) => {
+                                return incident_fail(
+                                    "incident.replay",
+                                    args.json,
+                                    anyhow::anyhow!(
+                                        "failed serializing native time-travel report: {error}"
+                                    ),
+                                );
+                            }
+                        },
                         Err(error) => {
                             return incident_fail(
                                 "incident.replay",
@@ -60289,5 +60310,61 @@ mod time_math_wraparound_tests {
         let blocked_rationale = run_preflight_rationale(&blocked);
         assert!(blocked_rationale.len() <= max_bytes);
         assert!(!blocked_rationale.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn native_robot_stdin_reader_enforces_byte_line_and_utf8_bounds() {
+        let max_bytes = ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_INPUT_BYTES;
+        let max_lines = ops::native_replay::MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES;
+
+        // 1. Valid LF and CRLF lines preserve exact UTF-8 payloads without trailing line endings.
+        let parsed = read_bounded_native_robot_lines_from(
+            b"{\"cmd\":\"state\"}\r\n{\"cmd\":\"step\"}\n".as_slice(),
+        )
+        .expect("valid robot commands must parse");
+        assert_eq!(parsed, vec!["{\"cmd\":\"state\"}", "{\"cmd\":\"step\"}"]);
+
+        // 2. Exact byte ceiling is admitted.
+        let exact = vec![b'a'; max_bytes];
+        let exact_lines = read_bounded_native_robot_lines_from(exact.as_slice())
+            .expect("exact byte limit must be accepted");
+        assert_eq!(exact_lines.len(), 1);
+        assert_eq!(exact_lines[0].len(), max_bytes);
+
+        // 3. Oversized line with invalid/split trailing UTF-8 reports the byte-limit error, not UTF-8.
+        let mut over_with_bad_utf8 = vec![b'a'; max_bytes];
+        over_with_bad_utf8.extend_from_slice(&[0xE2, 0x82]); // incomplete 3-byte UTF-8 sequence
+        let err = read_bounded_native_robot_lines_from(over_with_bad_utf8.as_slice())
+            .expect_err("oversized input must fail with byte-limit error");
+        assert!(
+            err.to_string().contains("exceeds maximum of"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4. Oversized raw stream cut by take() across a multi-byte UTF-8 sequence still reports byte-limit.
+        let huge_utf8 = "€".repeat(max_bytes);
+        let err = read_bounded_native_robot_lines_from(huge_utf8.as_bytes())
+            .expect_err("huge multi-byte UTF-8 stream must fail with byte-limit error");
+        assert!(
+            err.to_string().contains("exceeds maximum of"),
+            "unexpected error: {err:#}"
+        );
+
+        // 5. Exceeding the line cap fails closed with the line-limit error.
+        let too_many_lines = vec![b'\n'; max_lines + 1];
+        let err = read_bounded_native_robot_lines_from(too_many_lines.as_slice())
+            .expect_err("line cap overflow must fail");
+        assert!(
+            err.to_string().contains("command lines"),
+            "unexpected error: {err:#}"
+        );
+
+        // 6. Invalid UTF-8 within bounds reports the exact UTF-8 error.
+        let err = read_bounded_native_robot_lines_from(b"{\"cmd\":\xff}\n".as_slice())
+            .expect_err("invalid UTF-8 within bounds must fail");
+        assert!(
+            err.to_string().contains("valid UTF-8"),
+            "unexpected error: {err:#}"
+        );
     }
 }
