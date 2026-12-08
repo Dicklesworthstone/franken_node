@@ -60,4 +60,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lockstep-runner-release-gate
-          path: /tmp/lockstep_runner_release_gate.json
+          path: |
+            /tmp/lockstep_runner_release_gate.json
+            /tmp/lockstep_validation_gate.json

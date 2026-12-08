@@ -1620,8 +1620,61 @@ pub fn assert_timed_out_connection_join_does_not_detach_worker_for_tests() {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+fn create_test_socket_tempdir_in(preferred_root: &Path) -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Keep `<dir>/<socket-name>.sock\0` below both Linux (108 B) and
+        // macOS (104 B) `sockaddr_un.sun_path` limits even when RCH or CI
+        // supplies a deep `TMPDIR`.
+        const PREFIX: &str = "fn-tb-";
+        const RANDOM_BYTES: usize = 6;
+        const MAX_TEST_SOCKET_NAME_BYTES: usize = 36;
+        const MAX_UNIX_SOCKET_PATH_BYTES: usize = 104;
+
+        let canonical_preferred = preferred_root
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_absolute() && path.to_str().is_some());
+        let chosen_root = match canonical_preferred.as_deref() {
+            Some(path) => {
+                let projected_bytes = path.as_os_str().as_bytes().len().saturating_add(
+                    1 + PREFIX.len() + RANDOM_BYTES + 1 + MAX_TEST_SOCKET_NAME_BYTES + 1,
+                );
+                if projected_bytes < MAX_UNIX_SOCKET_PATH_BYTES {
+                    path
+                } else {
+                    Path::new("/tmp")
+                }
+            }
+            None => Path::new("/tmp"),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder
+            .prefix(PREFIX)
+            .rand_bytes(RANDOM_BYTES)
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        builder
+            .tempdir_in(chosen_root)
+            .expect("create short test socket tempdir")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = preferred_root;
+        tempfile::TempDir::new().expect("tempdir")
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn create_test_socket_tempdir() -> tempfile::TempDir {
+    create_test_socket_tempdir_in(&std::env::temp_dir())
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn assert_socket_lock_blocks_stale_cleanup_impl() {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let tmp = create_test_socket_tempdir();
     let socket_path = tmp.path().join("locked.sock");
     let socket_path_str = socket_path.to_str().expect("socket path should be utf8");
     std::fs::write(&socket_path, b"stale").expect("write stale socket marker");
@@ -1654,7 +1707,7 @@ pub fn assert_socket_lock_blocks_stale_cleanup_for_tests() {
 fn assert_slowloris_partial_fragments_exceed_cap_after_timeout_shed_impl() {
     use std::io::Write;
 
-    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let tmp = create_test_socket_tempdir();
     let sock = tmp.path().join("test_slowloris.sock");
     let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
     let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2000,7 +2053,7 @@ mod tests {
 
     #[test]
     fn start_returns_handle_with_running_state() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_start.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2017,7 +2070,7 @@ mod tests {
 
     #[test]
     fn start_twice_fails() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_double_start.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2030,7 +2083,7 @@ mod tests {
 
     #[test]
     fn handle_stop_transitions_to_draining() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_drain.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2054,7 +2107,7 @@ mod tests {
 
     #[test]
     fn handle_snapshot_reflects_idle_state() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_snap.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2088,7 +2141,7 @@ mod tests {
 
     #[test]
     fn runtime_report_contains_bridge_id() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_report_id.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2306,7 +2359,7 @@ mod tests {
 
     #[test]
     fn drain_timeout_reports_failure() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_drain_timeout.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2648,7 +2701,7 @@ mod tests {
 
     #[test]
     fn socket_cleaned_up_after_normal_shutdown() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_socket_cleanup.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2665,7 +2718,7 @@ mod tests {
 
     #[test]
     fn socket_cleaned_up_after_engine_exit_failure() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_socket_engine_fail.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2686,7 +2739,7 @@ mod tests {
 
     #[test]
     fn socket_cleaned_up_after_engine_signal_kill() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_socket_signal_kill.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2704,7 +2757,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_e2e_single.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let adapter_ref = Arc::clone(&adapter);
@@ -2755,7 +2808,7 @@ mod tests {
     fn stop_and_join_completes_with_idle_open_client() {
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_idle_open_client.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2801,7 +2854,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_e2e_multi.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2852,7 +2905,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_multi_conn.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2900,7 +2953,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_oversized.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2939,7 +2992,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_partial_write.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -2982,7 +3035,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_binary_garbage.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3031,7 +3084,7 @@ mod tests {
 
     #[test]
     fn stop_and_join_convenience_method() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_stop_join.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3053,7 +3106,7 @@ mod tests {
 
     #[test]
     fn engine_exit_code_mapped_to_shutdown_reason() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_exit_code.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3077,7 +3130,7 @@ mod tests {
 
     #[test]
     fn lifecycle_transitions_are_recorded_in_events() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_transitions.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3112,7 +3165,7 @@ mod tests {
 
     #[test]
     fn structured_events_contain_required_fields() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_fields.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3140,7 +3193,7 @@ mod tests {
 
     #[test]
     fn events_have_debug_representation() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_debug.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3168,7 +3221,7 @@ mod tests {
     fn no_orphan_workers_after_stop_and_join() {
         // Verify that after stop_and_join, both worker handles are consumed
         // (the handle is moved into join, so if join returns, handles are joined)
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_no_orphans.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3201,7 +3254,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_burst.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3244,7 +3297,7 @@ mod tests {
 
     #[test]
     fn bridge_id_is_unique_per_instance() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock1 = tmp.path().join("test_id1.sock");
         let sock2 = tmp.path().join("test_id2.sock");
         let a1 = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
@@ -3261,7 +3314,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_conn_id.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3299,7 +3352,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_key_format.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let adapter_ref = Arc::clone(&adapter);
@@ -3419,7 +3472,7 @@ mod tests {
 
     #[test]
     fn stale_socket_cleanup_before_start() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("test_stale.sock");
 
         // Create a stale socket file
@@ -3446,7 +3499,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("perf_steady.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3497,7 +3550,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("perf_burst.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3567,7 +3620,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("perf_drain.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3611,7 +3664,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("perf_depth.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -3724,7 +3777,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let sock = tmp.path().join("perf_multi_conn.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter);
@@ -4321,7 +4374,7 @@ mod tests {
 
     #[test]
     fn socket_lock_prevents_concurrent_access() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let socket_path = tmp.path().join("test_lock.sock");
         let socket_path_str = socket_path.to_str().expect("utf8");
 
@@ -4352,7 +4405,7 @@ mod tests {
 
     #[test]
     fn socket_lock_different_paths_no_conflict() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tmp = create_test_socket_tempdir();
         let socket_path1 = tmp.path().join("test1.sock");
         let socket_path2 = tmp.path().join("test2.sock");
 
@@ -4365,6 +4418,61 @@ mod tests {
         // Both guards can coexist
         drop(_guard1);
         drop(_guard2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_socket_tempdir_fits_within_sun_len_under_long_tmpdir() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let short_root = tempfile::Builder::new()
+            .prefix("fn-tbt-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("create short test root");
+        let long_root = short_root.path().join("long-rch-tmpdir-".repeat(6));
+        std::fs::create_dir(&long_root).expect("create long preferred temporary root");
+        let non_utf8_root = short_root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"non-utf8-\xff"));
+        assert!(non_utf8_root.to_str().is_none());
+
+        for preferred_root in [
+            short_root.path(),
+            long_root.as_path(),
+            non_utf8_root.as_path(),
+        ] {
+            let directory = create_test_socket_tempdir_in(preferred_root);
+            let expected_parent = if preferred_root == short_root.path() {
+                short_root
+                    .path()
+                    .canonicalize()
+                    .expect("canonical short root")
+            } else {
+                PathBuf::from("/tmp")
+            };
+            assert_eq!(directory.path().parent(), Some(expected_parent.as_path()));
+            assert_eq!(
+                directory
+                    .path()
+                    .metadata()
+                    .expect("inspect test socket directory")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            let sock = directory.path().join("test_socket_signal_kill.sock");
+            let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
+            let handle = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter)
+                .start()
+                .expect("telemetry bridge must bind even under long TMPDIR");
+            let report = handle
+                .stop_and_join(ShutdownReason::Requested)
+                .expect("stop_and_join");
+            assert!(report.drain_completed);
+        }
     }
 
     #[test]

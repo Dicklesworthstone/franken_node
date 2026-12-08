@@ -2705,7 +2705,12 @@ mod tests {
 
     #[test]
     fn special_files_cannot_block_capture() {
-        let project = fixture();
+        // RCH/CI TMPDIR can exceed sockaddr_un's SUN_LEN before the capture
+        // path sees the socket; anchor the temporary project under `/tmp`.
+        let project = tempfile::Builder::new()
+            .prefix("fn-vs-")
+            .tempdir_in("/tmp")
+            .expect("project");
         let _listener =
             std::os::unix::net::UnixListener::bind(project.path().join("socket")).unwrap();
         assert!(

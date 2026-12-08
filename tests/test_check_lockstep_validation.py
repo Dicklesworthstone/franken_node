@@ -430,6 +430,90 @@ class TestExecutableLockstepPrimitives(unittest.TestCase):
             self.assertTrue(any("undersized corpus" in r for r in report["blocking_reasons"]))
             self.assertTrue(any("result_digest integrity mismatch" in r for r in report["blocking_reasons"]))
 
+    def test_corpus_gate_enforces_zero_errored_totals_parity_and_declared_bands(self):
+        def make_doc(rows: list[dict], totals: dict | None = None) -> dict:
+            if totals is None:
+                totals = {
+                    "total_test_cases": len(rows),
+                    "passed_test_cases": sum(1 for r in rows if r.get("status") == "pass"),
+                    "failed_test_cases": sum(1 for r in rows if r.get("status") == "fail"),
+                    "errored_test_cases": sum(1 for r in rows if r.get("status") == "error"),
+                    "skipped_test_cases": sum(1 for r in rows if r.get("status") == "skip"),
+                }
+            return {
+                "corpus": {
+                    "provenance": "lockstep-oracle-run",
+                    "result_digest": clv.compute_corpus_result_digest(rows),
+                    "reference_runtimes": [{"runtime_id": "node"}, {"runtime_id": "bun"}],
+                    "product_runtime": {"runtime_id": "franken-engine-native"},
+                },
+                "totals": totals,
+                "per_test_results": rows,
+            }
+
+        def base_rows() -> list[dict]:
+            rows: list[dict] = []
+            for idx in range(20):
+                rows.append({"test_id": f"tc::fs::{idx:04d}", "api_family": "fs", "band": "core", "status": "pass"})
+            for idx in range(20):
+                rows.append({"test_id": f"tc::http::{idx:04d}", "api_family": "http", "band": "high-value", "status": "pass"})
+            for idx in range(20):
+                rows.append({"test_id": f"tc::zlib::{idx:04d}", "api_family": "zlib", "band": "edge", "status": "pass"})
+            return rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus_file = Path(tmp) / "corpus.json"
+
+            # Control: clean corpus passes
+            corpus_file.write_text(json.dumps(make_doc(base_rows())), encoding="utf-8")
+            clean = clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60)
+            self.assertTrue(clean["passed"], clean["blocking_reasons"])
+            self.assertEqual(clean["errored_cases"], 0)
+
+            # 1. Single errored row in edge band (overall 98.33%, edge 95% >= 90%) MUST fail closed
+            errored_rows = base_rows()
+            errored_rows[-1]["status"] = "error"
+            corpus_file.write_text(json.dumps(make_doc(errored_rows)), encoding="utf-8")
+            rep_err = clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60)
+            self.assertFalse(rep_err["passed"])
+            self.assertEqual(rep_err["errored_cases"], 1)
+            self.assertTrue(any("errored test case" in r for r in rep_err["blocking_reasons"]))
+
+            # 2. Tampered totals (claiming 0 failed when 1 failed) MUST fail closed
+            failed_rows = base_rows()
+            failed_rows[-1]["status"] = "fail"
+            bad_totals = {
+                "total_test_cases": 60,
+                "passed_test_cases": 60,
+                "failed_test_cases": 0,
+                "errored_test_cases": 0,
+                "skipped_test_cases": 0,
+            }
+            corpus_file.write_text(json.dumps(make_doc(failed_rows, totals=bad_totals)), encoding="utf-8")
+            rep_tot = clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60)
+            self.assertFalse(rep_tot["passed"])
+            self.assertTrue(any("totals.passed_test_cases mismatch" in r for r in rep_tot["blocking_reasons"]))
+            self.assertTrue(any("totals.failed_test_cases mismatch" in r for r in rep_tot["blocking_reasons"]))
+
+            # 3. Undeclared band MUST fail closed even when all rows pass
+            undeclared_rows = base_rows() + [
+                {"test_id": "tc::zlib::9999", "api_family": "zlib", "band": "rogue", "status": "pass"}
+            ]
+            corpus_file.write_text(json.dumps(make_doc(undeclared_rows)), encoding="utf-8")
+            rep_band = clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60)
+            self.assertFalse(rep_band["passed"])
+            self.assertTrue(any("undeclared band" in r for r in rep_band["blocking_reasons"]))
+
+            # 4. Missing/empty api_family or band MUST fail closed
+            missing_rows = base_rows()
+            missing_rows[0]["api_family"] = ""
+            missing_rows[-1]["band"] = "   "
+            corpus_file.write_text(json.dumps(make_doc(missing_rows)), encoding="utf-8")
+            rep_missing = clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60)
+            self.assertFalse(rep_missing["passed"])
+            self.assertTrue(any("missing or empty api_family" in r for r in rep_missing["blocking_reasons"]))
+            self.assertTrue(any("missing or empty band" in r for r in rep_missing["blocking_reasons"]))
+
     def test_missing_runtime_fails_closed(self):
         report = clv.run_live_lockstep_fixtures(
             [{"case_id": "c1", "family": "core", "source": "console.log(1);"}],

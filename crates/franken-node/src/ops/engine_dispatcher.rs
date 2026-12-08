@@ -28139,8 +28139,9 @@ exec "$2" pinned-worker-image"#,
 
     #[test]
     fn spawn_failure_stops_telemetry_bridge_before_returning_error() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let sock = tmp.path().join("spawn_failure_cleanup.sock");
+        let tmp = create_telemetry_socket_directory(&std::env::temp_dir())
+            .expect("create telemetry tempdir");
+        let sock = tmp.path().join(TELEMETRY_SOCKET_FILE_NAME);
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let handle = TelemetryBridge::new(sock.to_str().expect("utf8"), adapter)
             .start()
@@ -29367,8 +29368,9 @@ exec "$2" pinned-worker-image"#,
         // reports to inject malicious data, cause parsing errors, or leak information
 
         // Create mock telemetry bridge for testing
-        let bridge_tmp = tempfile::TempDir::new().expect("tempdir");
-        let bridge_socket = bridge_tmp.path().join("telemetry_poison_test.sock");
+        let bridge_tmp = create_telemetry_socket_directory(&std::env::temp_dir())
+            .expect("create telemetry tempdir");
+        let bridge_socket = bridge_tmp.path().join(TELEMETRY_SOCKET_FILE_NAME);
         let bridge_adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let telemetry_bridge =
             TelemetryBridge::new(bridge_socket.to_str().expect("utf8"), bridge_adapter);
@@ -30527,8 +30529,9 @@ exec "$2" pinned-worker-image"#,
 
         with_default(subscriber, || {
             // Create a mock telemetry handle
-            let temp_dir = tempfile::tempdir().expect("create temp dir");
-            let socket_path = temp_dir.path().join("test.sock");
+            let socket_dir = create_telemetry_socket_directory(&std::env::temp_dir())
+                .expect("create telemetry tempdir");
+            let socket_path = socket_dir.path().join(TELEMETRY_SOCKET_FILE_NAME);
             let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
             let bridge = TelemetryBridge::new(socket_path.to_str().unwrap(), adapter);
             let handle = bridge.start().expect("start telemetry bridge");
@@ -30600,7 +30603,9 @@ exec "$2" pinned-worker-image"#,
             let config = Config::default();
 
             // Create mock telemetry handle
-            let socket_path = temp_dir.path().join("test.sock");
+            let socket_dir = create_telemetry_socket_directory(&std::env::temp_dir())
+                .expect("create telemetry tempdir");
+            let socket_path = socket_dir.path().join(TELEMETRY_SOCKET_FILE_NAME);
             let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
             let bridge = TelemetryBridge::new(socket_path.to_str().unwrap(), adapter);
             let handle = bridge.start().expect("start telemetry bridge");
@@ -30651,7 +30656,9 @@ exec "$2" pinned-worker-image"#,
         )
         .expect("write process-shape fixture");
         let config = Config::for_profile(Profile::LegacyRisky);
-        let socket_path = temp_dir.path().join("process-shape.sock");
+        let socket_dir = create_telemetry_socket_directory(&std::env::temp_dir())
+            .expect("create telemetry tempdir");
+        let socket_path = socket_dir.path().join(TELEMETRY_SOCKET_FILE_NAME);
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(socket_path.to_str().expect("utf8"), adapter);
         let handle = bridge.start().expect("start telemetry bridge");
@@ -30674,7 +30681,9 @@ exec "$2" pinned-worker-image"#,
         std::fs::write(&app, "console.log(process.platform);\n")
             .expect("write process-shape fixture");
         let config = Config::for_profile(Profile::Balanced);
-        let socket_path = temp_dir.path().join("process-shape-spoof.sock");
+        let socket_dir = create_telemetry_socket_directory(&std::env::temp_dir())
+            .expect("create telemetry tempdir");
+        let socket_path = socket_dir.path().join(TELEMETRY_SOCKET_FILE_NAME);
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(socket_path.to_str().expect("utf8"), adapter);
         let handle = bridge.start().expect("start telemetry bridge");
@@ -30704,7 +30713,9 @@ exec "$2" pinned-worker-image"#,
             std::fs::write(&app, "console.log(process.pid);\n")
                 .expect("write denied process-shape fixture");
             let config = Config::for_profile(profile);
-            let socket_path = temp_dir.path().join("process-shape-denied.sock");
+            let socket_dir = create_telemetry_socket_directory(&std::env::temp_dir())
+                .expect("create telemetry tempdir");
+            let socket_path = socket_dir.path().join(TELEMETRY_SOCKET_FILE_NAME);
             let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
             let bridge = TelemetryBridge::new(socket_path.to_str().expect("utf8"), adapter);
             let handle = bridge.start().expect("start telemetry bridge");
@@ -30736,7 +30747,9 @@ exec "$2" pinned-worker-image"#,
             let app = temp_dir.path().join(format!("process_shape_{label}.js"));
             std::fs::write(&app, source).expect("write process-shape attack fixture");
             let config = Config::for_profile(Profile::LegacyRisky);
-            let socket_path = temp_dir.path().join(format!("process-shape-{label}.sock"));
+            let socket_dir = create_telemetry_socket_directory(&std::env::temp_dir())
+                .expect("create telemetry tempdir");
+            let socket_path = socket_dir.path().join(TELEMETRY_SOCKET_FILE_NAME);
             let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
             let bridge = TelemetryBridge::new(socket_path.to_str().expect("utf8"), adapter);
             let handle = bridge.start().expect("start telemetry bridge");
@@ -30788,7 +30801,9 @@ exec "$2" pinned-worker-image"#,
         // legacy-risky grants both fs_read and fs_write so both effects execute.
         let config = Config::for_profile(Profile::LegacyRisky);
 
-        let socket_path = temp_dir.path().join("t.sock");
+        let socket_dir = create_telemetry_socket_directory(&std::env::temp_dir())
+            .expect("create telemetry tempdir");
+        let socket_path = socket_dir.path().join(TELEMETRY_SOCKET_FILE_NAME);
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
         let bridge = TelemetryBridge::new(socket_path.to_str().expect("utf8"), adapter);
         let handle = bridge.start().expect("start telemetry bridge");

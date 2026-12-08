@@ -72,7 +72,7 @@ jobs:
             --no-artifacts \
             --json > artifacts/tnr/reproduction_plan_gate.json
 
-      - name: Run master mock-free reproduction e2e
+      - name: Run primary mock-free reproduction e2e
         run: |
           python3 scripts/reproduce.py --skip-install --json > artifacts/tnr/reproduction_report.stdout.json
           cp reproduction_report.json artifacts/tnr/reproduction_report.json

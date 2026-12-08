@@ -850,12 +850,35 @@ def evaluate_corpus_artifact(
     unreceipted_failures: list[str] = []
     receipted_failures: list[str] = []
     passed_count = 0
+    failed_count = 0
+    errored_count = 0
+    skipped_count = 0
+    unknown_status_count = 0
+    missing_family_count = 0
+    missing_band_count = 0
+    undeclared_bands: set[str] = set()
 
     for row in per_test:
+        if not isinstance(row, dict):
+            unknown_status_count += 1
+            missing_family_count += 1
+            missing_band_count += 1
+            continue
         case_id = str(row.get("test_id") or "")
-        family = str(row.get("api_family") or "unknown")
-        band = str(row.get("band") or "unknown")
-        status = str(row.get("status") or "fail")
+        raw_family = row.get("api_family")
+        family = raw_family.strip() if isinstance(raw_family, str) else ""
+        if not family:
+            missing_family_count += 1
+            family = "unknown"
+        raw_band = row.get("band")
+        band = raw_band.strip() if isinstance(raw_band, str) else ""
+        if not band:
+            missing_band_count += 1
+            band = "unknown"
+        elif band not in band_thresholds:
+            undeclared_bands.add(band)
+        raw_status = row.get("status")
+        status = raw_status if isinstance(raw_status, str) else ""
         fam_entry = family_totals.setdefault(family, {"total": 0, "passed": 0})
         fam_entry["total"] += 1
         band_entry = band_totals.setdefault(band, {"total": 0, "passed": 0})
@@ -884,16 +907,24 @@ def evaluate_corpus_artifact(
             fam_entry["passed"] += 1
             band_entry["passed"] += 1
         else:
+            if status == "fail":
+                failed_count += 1
+            elif status == "error":
+                errored_count += 1
+            elif status == "skip":
+                skipped_count += 1
+            else:
+                unknown_status_count += 1
             receipt = receipts_by_case.get(case_id)
             row_div_sha = f"sha256:{hashlib.sha256(f'{case_id}:{family}:{status}'.encode('utf-8')).hexdigest()}"
             ok_rec, rec_detail = verify_divergence_receipt(
                 receipt,
                 case_id=case_id,
                 family=family,
-                divergence_sha256=receipt.get("divergence_sha256", row_div_sha) if isinstance(receipt, dict) else row_div_sha,
+                divergence_sha256=row_div_sha,
                 now_utc=now_utc,
             )
-            if ok_rec and isinstance(receipt, dict) and receipt.get("divergence_sha256") == row_div_sha:
+            if ok_rec:
                 receipted_failures.append(case_id)
                 logger.emit(
                     "receipt_verified",
@@ -906,6 +937,58 @@ def evaluate_corpus_artifact(
                 unreceipted_failures.append(case_id)
 
     total_cases = len(per_test)
+    if errored_count > 0:
+        blocking_reasons.append(f"corpus contains {errored_count} errored test case(s)")
+    if unknown_status_count > 0:
+        blocking_reasons.append(f"corpus contains {unknown_status_count} test case(s) with unsupported status")
+    if missing_family_count > 0:
+        blocking_reasons.append(f"corpus contains {missing_family_count} test case(s) with missing or empty api_family")
+    if missing_band_count > 0:
+        blocking_reasons.append(f"corpus contains {missing_band_count} test case(s) with missing or empty band")
+    if undeclared_bands:
+        blocking_reasons.append(
+            f"corpus contains undeclared band(s) outside thresholds: {sorted(undeclared_bands)}"
+        )
+
+    declared_totals = data.get("totals")
+    if declared_totals is not None:
+        if not isinstance(declared_totals, dict):
+            blocking_reasons.append("corpus totals must be a JSON object")
+        else:
+            expected_totals = {
+                "total_test_cases": total_cases,
+                "passed_test_cases": passed_count,
+                "failed_test_cases": failed_count,
+                "errored_test_cases": errored_count,
+                "skipped_test_cases": skipped_count,
+            }
+            parsed_totals: dict[str, int] = {}
+            for key, expected in expected_totals.items():
+                raw_val = declared_totals.get(key)
+                if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+                    blocking_reasons.append(f"corpus totals.{key} must be an integer (got {raw_val!r})")
+                else:
+                    parsed_totals[key] = raw_val
+                    if raw_val != expected:
+                        blocking_reasons.append(
+                            f"corpus totals.{key} mismatch (declared={raw_val}, recomputed={expected})"
+                        )
+            if len(parsed_totals) == len(expected_totals):
+                partition_sum = (
+                    parsed_totals["passed_test_cases"]
+                    + parsed_totals["failed_test_cases"]
+                    + parsed_totals["errored_test_cases"]
+                    + parsed_totals["skipped_test_cases"]
+                )
+                if partition_sum != parsed_totals["total_test_cases"]:
+                    blocking_reasons.append(
+                        f"corpus totals partition mismatch (sum={partition_sum}, total={parsed_totals['total_test_cases']})"
+                    )
+                if parsed_totals["errored_test_cases"] != 0 and errored_count == 0:
+                    blocking_reasons.append(
+                        f"corpus declares {parsed_totals['errored_test_cases']} errored test case(s)"
+                    )
+
     overall_pct = round((passed_count / total_cases) * 100.0, 2) if total_cases else 0.0
     per_family_scores = {
         fam: {
@@ -978,6 +1061,9 @@ def evaluate_corpus_artifact(
             "result_digest": recomputed_digest,
             "total_cases": total_cases,
             "passed_cases": passed_count,
+            "failed_cases": failed_count,
+            "errored_cases": errored_count,
+            "skipped_cases": skipped_count,
             "overall_pass_rate_pct": overall_pct,
             "policy_target_cases": POLICY_TARGET_CORPUS_CASES,
             "policy_target_gap_cases": max(0, POLICY_TARGET_CORPUS_CASES - total_cases),
