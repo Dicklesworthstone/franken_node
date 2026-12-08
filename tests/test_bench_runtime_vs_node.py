@@ -265,3 +265,27 @@ def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
     assert report["workloads"]["require_pkg"]["node_stdout"].startswith("fnv1a:")
     if "signature" in report:
         assert bench.verify_report_ed25519(report) is True
+
+
+def test_franken_engine_commit_override_and_rejection(tmp_path):
+    assert bench._validate_git_sha(None) is None
+    assert bench._validate_git_sha("A" * 40) == "a" * 40
+    with pytest.raises(ValueError):
+        bench._validate_git_sha("not-a-40-hex-sha")
+
+    fake = tmp_path / "franken-node"
+    fake.write_text("#!/bin/sh\necho fake-0.2.0\n", encoding="utf-8")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    result = run_script(
+        "--bin",
+        str(fake),
+        "--runs",
+        "3",
+        "--franken-engine-commit",
+        "invalid-sha",
+        "--json",
+    )
+    report = json.loads(result.stdout)
+    assert result.returncode == 2
+    assert report["verdict"] == "ERROR"
+    assert "40-char" in report["detail"]

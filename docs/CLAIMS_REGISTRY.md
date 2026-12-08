@@ -551,27 +551,29 @@ Each claim entry uses this structure:
   30-run + 5-warmup randomized interleaved triad report); `perf/budgets.toml`
 - **Verification command**:
   `python3 scripts/bench_runtime_vs_node.py --bin target/release/franken-node --require-bun --runs 30 --warmup 5 --json`
-- **Last verified**: 2026-11-24T06:09:03Z (release binary `sha256:3ccb93081e810b18ff9b90624b09cb6286fd034173e0d00c8246df1afbfa58ee`, `franken_node` `eb0367859`, `franken_engine` `0793adbdc`, `node v26.3.0`, `bun 1.4.5`)
-- **Status**: pending (measured RED on HC-003: `verdict=FAIL`, `ratio_ceiling=1.10` untouched; `ci_dev <= 200.0 ms` cold-start budget `PASS` with `early_warning=false` at `hello` `p50=53.884 ms`, `p99=70.034 ms`, `cold_first=57.764 ms`, `rss_p50=43564 KiB` vs Node `44950 KiB`)
+- **Last verified**: 2026-12-08T01:03:18Z (release binary `sha256:63d3e6a98a331faaee9d8d62b58e5cd72cf4d2c1b2530a1384beec2c130631d3`, `franken_node` `1b70d7658`, `franken_engine` `fe72bd1b7`, `node v26.3.0`, `bun 1.4.5`)
+- **Status**: pending (measured RED on HC-003: `verdict=FAIL`, `ratio_ceiling=1.10` untouched; `ci_dev <= 200.0 ms` cold-start budget `PASS` with `early_warning=false` at `hello` `p50=45.206 ms`, `p99=56.7 ms`, `cold_first=62.922 ms`, `rss_p50=42768 KiB` vs Node `42100 KiB`)
 - **Notes**: Measured in a single randomized interleaved invocation across all
   6 workloads (`hello`, `json_roundtrip`, `compute_loop`, `fs_read`,
   `require_pkg`, `loopback_http`, all 6 passing byte-identical stdout equality
   across `node`, `bun`, and `franken-node`; ThinLTO + `mimalloc` `no_thp` +
-  `PRAGMA wal_checkpoint(TRUNCATE)` + instant supervisor wakeup + syscall/SQLite
-  trimming vs `de5420dce` baseline): `hello` 1.91× node (`53.9 ms` vs `28.2 ms`,
-  `bun` `18.3 ms`; down `3.32×` from `179.1 ms`), `loopback_http` 1.57×
-  (`61.4 ms` vs `39.0 ms`, `bun` `40.5 ms`; down `3.49×` from `214.0 ms`),
-  `require_pkg` 2.30× (`73.9 ms` vs `32.1 ms`, `bun` `24.0 ms`; down `3.08×`
-  from `227.6 ms`), `compute_loop` 4.97× (`311.5 ms` vs `62.6 ms`, `bun`
-  `55.1 ms`; down `2.26×` from `702.7 ms`), `fs_read` 15.02× (`492.1 ms` vs
-  `32.8 ms`, `bun` `29.0 ms`; down `1.64×` from `806.2 ms`), `json_roundtrip`
-  15.14× (`957.2 ms` vs `63.2 ms`, `bun` `43.0 ms`; down `1.18×` from
-  `1125.3 ms`), with exact binomial order-statistic 95% CIs on
-  `p50`/`p95`/`p99` and `os.wait4` `ru_maxrss` KiB (lower RSS than Node on
-  `hello`, `loopback_http`, `require_pkg`, and `compute_loop`). Remaining
+  `DT_RELR` packed relative relocations + pre-/post-spawn `fsync` coalescing +
+  Wave 17–19 `franken_engine@fe72bd1b7` interpreter/JSON fast paths):
+  `hello` 1.51× node (`45.2 ms` vs `29.9 ms`, `bun` `17.8 ms`; down from
+  `53.9 ms` / `1.91×` on `0793adbdc`), `loopback_http` 1.33× (`51.0 ms` vs
+  `38.4 ms`, `bun` `40.7 ms`; down from `61.4 ms` / `1.57×`), `require_pkg`
+  1.78× (`56.3 ms` vs `31.7 ms`, `bun` `18.8 ms`; down from `73.9 ms` /
+  `2.30×`), `compute_loop` 1.51× (`95.7 ms` vs `63.3 ms`, `bun` `52.3 ms`;
+  down `3.26×` from `311.5 ms` / `4.97×`), `json_roundtrip` 2.70× (`173.0 ms`
+  vs `64.1 ms`, `bun` `39.9 ms`; down `5.53×` from `957.2 ms` / `15.14×`),
+  `fs_read` 22.45× (`877.1 ms` vs `39.1 ms`, `bun` `29.3 ms`; slower than
+  `492.1 ms` on `0793adbdc` due to sibling `bd-sq3lm` regression, down `9.18×`
+  from `8,054.4 ms` peak on `9570b248d`), with exact binomial order-statistic
+  95% CIs on `p50`/`p95`/`p99` and `os.wait4` `ru_maxrss` KiB (lower RSS than
+  Node on `loopback_http`, `require_pkg`, and `compute_loop`). Remaining
   compute/JSON/FS gap is sibling `franken_engine` interpreter dispatch +
   `bd-sq3lm` (`CellAliasGraph::reachable_for_mutation`). Tracked by
-  `bd-reality-20260923-26n9r.10` / `.36` / `.37` / `bd-sq3lm`.
+  `bd-reality-20260923-26n9r.10` / `.36` / `.37` / `.44` / `.45` / `bd-sq3lm`.
 
 ## Update Cadence
 

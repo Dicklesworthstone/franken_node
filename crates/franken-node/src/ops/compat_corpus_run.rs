@@ -1938,6 +1938,51 @@ fn run_leg(mut command: Command, timeout: Duration) -> Result<LegCapture> {
 }
 
 #[cfg(all(feature = "engine", target_os = "linux"))]
+fn create_corpus_authority_socket_directory(preferred_root: &Path) -> Result<tempfile::TempDir> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Keep `<dir>/process-authority-<32-hex>.sock\0` below both Linux (108 B)
+    // and macOS (104 B) `sockaddr_un.sun_path` limits. RCH and containerized CI
+    // runners routinely supply a `TMPDIR` whose prefix alone exceeds `SUN_LEN`.
+    const PREFIX: &str = "fn-pa-";
+    const RANDOM_BYTES: usize = 12;
+    const SOCKET_NAME_BYTES: usize = "process-authority-".len() + 32 + ".sock".len();
+    const MAX_UNIX_SOCKET_PATH_BYTES: usize = 104;
+
+    let canonical_preferred = preferred_root
+        .canonicalize()
+        .ok()
+        .filter(|path| path.is_absolute() && path.to_str().is_some());
+    let chosen_root = match canonical_preferred.as_deref() {
+        Some(path) => {
+            let projected_bytes = path
+                .as_os_str()
+                .as_bytes()
+                .len()
+                .saturating_add(1 + PREFIX.len() + RANDOM_BYTES + 1 + SOCKET_NAME_BYTES + 1);
+            if projected_bytes < MAX_UNIX_SOCKET_PATH_BYTES {
+                path
+            } else {
+                Path::new("/tmp")
+            }
+        }
+        None => Path::new("/tmp"),
+    };
+
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix(PREFIX)
+        .rand_bytes(RANDOM_BYTES)
+        .permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir_in(chosen_root).with_context(|| {
+        format!(
+            "create corpus authority socket directory under {}",
+            chosen_root.display()
+        )
+    })
+}
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
 fn run_leg_with_process_authority(
     mut command: Command,
     timeout: Duration,
@@ -2341,13 +2386,8 @@ pub fn run_corpus(
                     // operator-selected 600-second case bound cannot consume
                     // most of the deliberately capped 15-minute token TTL in
                     // the independent Bun leg.
-                    let socket_directory = tempfile::TempDir::new()
-                        .context("create corpus authority socket directory")?;
-                    std::fs::set_permissions(
-                        socket_directory.path(),
-                        std::fs::Permissions::from_mode(0o700),
-                    )
-                    .context("secure corpus authority socket directory")?;
+                    let socket_directory =
+                        create_corpus_authority_socket_directory(&std::env::temp_dir())?;
                     let canonical_socket_directory = socket_directory
                         .path()
                         .canonicalize()
@@ -4459,7 +4499,10 @@ mod snapshot_staging_tests {
     fn snapshot_refuses_nonregular_case_and_support_inputs() {
         use std::os::unix::net::UnixListener;
 
-        let case_corpus = tempfile::TempDir::new().expect("case corpus tempdir");
+        let case_corpus = tempfile::Builder::new()
+            .prefix("fn-ccr-")
+            .tempdir_in("/tmp")
+            .expect("case corpus tempdir");
         let case_family = case_corpus.path().join("stream");
         std::fs::create_dir_all(&case_family).expect("create case family");
         let case_socket = case_family.join("case.mjs");
@@ -4469,7 +4512,10 @@ mod snapshot_staging_tests {
             capture_corpus(case_corpus.path()).expect_err("nonregular case input must refuse");
         assert!(error.to_string().contains("missing or unsafe"));
 
-        let support_corpus = tempfile::TempDir::new().expect("support corpus tempdir");
+        let support_corpus = tempfile::Builder::new()
+            .prefix("fn-ccr-")
+            .tempdir_in("/tmp")
+            .expect("support corpus tempdir");
         let support_family = support_corpus.path().join("stream");
         std::fs::create_dir_all(&support_family).expect("create support family");
         let support_case = support_family.join("case.mjs");
@@ -4480,6 +4526,60 @@ mod snapshot_staging_tests {
         let error = capture_corpus(support_corpus.path())
             .expect_err("nonregular support input must refuse");
         assert!(error.to_string().contains("not a regular non-symlink file"));
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn corpus_authority_socket_directory_binds_with_long_tmpdir_and_owner_only_permissions() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let short_root = tempfile::Builder::new()
+            .prefix("fn-pa-t-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("create short test root");
+        let long_root = short_root.path().join("long-rch-tmpdir-".repeat(6));
+        std::fs::create_dir(&long_root).expect("create long preferred temporary root");
+        let non_utf8_root = short_root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"non-utf8-\xff"));
+        assert!(non_utf8_root.to_str().is_none());
+
+        let pubkey_hex = "11".repeat(32);
+        for preferred_root in [
+            short_root.path(),
+            long_root.as_path(),
+            non_utf8_root.as_path(),
+        ] {
+            let directory = create_corpus_authority_socket_directory(preferred_root)
+                .expect("create private corpus authority socket directory");
+            let expected_parent = if preferred_root == short_root.path() {
+                short_root
+                    .path()
+                    .canonicalize()
+                    .expect("canonical short root")
+            } else {
+                PathBuf::from("/tmp")
+            };
+            assert_eq!(directory.path().parent(), Some(expected_parent.as_path()));
+            assert_eq!(
+                directory
+                    .path()
+                    .metadata()
+                    .expect("inspect corpus authority socket directory")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            let canonical_dir = directory
+                .path()
+                .canonicalize()
+                .expect("canonicalize corpus authority socket directory");
+            let _server =
+                InternalCorpusProcessAuthorityServer::bind(&canonical_dir, pubkey_hex.clone())
+                    .expect("process-authority Unix socket must bind even under long TMPDIR");
+        }
     }
 }
 

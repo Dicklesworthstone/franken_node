@@ -35,6 +35,7 @@ import math
 import os
 import platform
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -456,11 +457,31 @@ def _git_head_sha(repo_dir: Path) -> str | None:
     return sha if completed.returncode == 0 and len(sha) == 40 else None
 
 
-def _host_fingerprint(binary: Path, node: str, bun: str | None = None) -> dict[str, Any]:
+def _validate_git_sha(value: str | None) -> str | None:
+    if value is None:
+        return None
+    trimmed = value.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{40}", trimmed) is None:
+        raise ValueError(f"expected 40-char lowercase hex git SHA, got {value!r}")
+    return trimmed
+
+
+def _host_fingerprint(
+    binary: Path,
+    node: str,
+    bun: str | None = None,
+    franken_engine_commit: str | None = None,
+) -> dict[str, Any]:
     def version_of(argv: list[str]) -> str:
         return subprocess.run(
             argv, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS
         ).stdout.strip()
+
+    explicit_engine_commit = _validate_git_sha(
+        franken_engine_commit
+        if franken_engine_commit is not None
+        else os.environ.get("FRANKEN_ENGINE_COMMIT")
+    )
 
     fp: dict[str, Any] = {
         "platform": platform.platform(),
@@ -472,7 +493,11 @@ def _host_fingerprint(binary: Path, node: str, bun: str | None = None) -> dict[s
         "franken_node_binary": str(binary),
         "franken_node_sha256": sha256_file(binary),
         "franken_node_commit": _git_head_sha(ROOT),
-        "franken_engine_commit": _git_head_sha(ROOT.parent / "franken_engine"),
+        "franken_engine_commit": (
+            explicit_engine_commit
+            if explicit_engine_commit is not None
+            else _git_head_sha(ROOT.parent / "franken_engine")
+        ),
     }
     return fp
 
@@ -820,6 +845,13 @@ def main() -> int:
     parser.add_argument(
         "--signing-key", help="optional 32-byte/64-hex Ed25519 key file used to sign the report"
     )
+    parser.add_argument(
+        "--franken-engine-commit",
+        help=(
+            "optional 40-hex git SHA of sibling franken_engine compiled into --bin "
+            "(defaults to $FRANKEN_ENGINE_COMMIT, then ../franken_engine HEAD)"
+        ),
+    )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--out", help="also write the report to this path")
     args = parser.parse_args()
@@ -872,8 +904,13 @@ def main() -> int:
         else:
             report["detail"] = f"incumbent runtime {args.bun!r} not found on PATH"
     else:
-        report["host"] = _host_fingerprint(binary, node, bun=bun)
         try:
+            report["host"] = _host_fingerprint(
+                binary,
+                node,
+                bun=bun,
+                franken_engine_commit=args.franken_engine_commit,
+            )
             measured, workspace_key = measure(binary, node, args.policy, runs, warmup, bun=bun)
             report.update(measured)
             report["verdict"] = overall_verdict(
@@ -887,7 +924,7 @@ def main() -> int:
                 sig = sign_report_ed25519(report, effective_key)
                 if sig is not None:
                     report["signature"] = sig
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             report["verdict"] = "ERROR"
             report["detail"] = str(exc)
 
