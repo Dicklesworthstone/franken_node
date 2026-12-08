@@ -4035,7 +4035,7 @@ impl NativeSessionInventoryGuard {
         self.containment_empty_observed = true;
     }
 
-    pub(crate) fn prepare_outcome_receipt(
+    fn prepare_outcome_receipt(
         &mut self,
         kind: NativeSessionOutcomeKind,
         effects: &NativeSessionEffectObservation,

@@ -43844,10 +43844,9 @@ fn validate_compatibility_report(
         "keep passed/failed/errored/skipped counts partitioned and synchronized with per_test_results",
     ));
 
-    let errored_count = errored_rows.max(errored_total.unwrap_or(0));
     invariants.push(verify_corpus_invariant(
         "VCORPUS-REPORT-ZERO-ERRORED",
-        errored_count == 0,
+        errored_rows == 0 && errored_total == Some(0),
         format!("errored_rows={errored_rows} declared_errored_test_cases={errored_total:?}"),
         "resolve all errored compatibility test cases before release",
     ));

@@ -90,8 +90,22 @@ fn repository_revision(repository: &Path) -> Result<Option<String>, String> {
     Ok(Some(revision))
 }
 
-fn linker_supports_pack_relative_relocs() -> bool {
-    let Ok(mut child) = Command::new("cc")
+fn configured_c_linker_driver(target: &str) -> String {
+    let target_env_key = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.to_ascii_uppercase().replace('-', "_")
+    );
+    println!("cargo:rerun-if-env-changed={target_env_key}");
+    println!("cargo:rerun-if-env-changed=CC");
+    env::var(&target_env_key)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| env::var("CC").ok().filter(|value| !value.trim().is_empty()))
+        .unwrap_or_else(|| "cc".to_owned())
+}
+
+fn linker_supports_pack_relative_relocs(driver: &str) -> bool {
+    let Ok(mut child) = Command::new(driver)
         .args([
             "-x",
             "c",
@@ -124,12 +138,14 @@ fn configure_linux_gnu_relr_packing() {
         && matches!(target_arch.as_str(), "x86_64" | "aarch64")
         && !host.is_empty()
         && host == target
-        && linker_supports_pack_relative_relocs()
     {
-        // Pack R_*_RELATIVE relocations into compact DT_RELR bitmaps (~30 KB
-        // vs ~1.84 MB .rela.dyn), reducing dual-process startup relocation work
-        // while keeping PIE/ASLR/RELRO intact.
-        println!("cargo:rustc-link-arg-bin=franken-node=-Wl,-z,pack-relative-relocs");
+        let driver = configured_c_linker_driver(&target);
+        if linker_supports_pack_relative_relocs(&driver) {
+            // Pack R_*_RELATIVE relocations into compact DT_RELR bitmaps (~30 KB
+            // vs ~1.84 MB .rela.dyn), reducing dual-process startup relocation work
+            // while keeping PIE/ASLR/RELRO intact.
+            println!("cargo:rustc-link-arg-bin=franken-node=-Wl,-z,pack-relative-relocs");
+        }
     }
 }
 
