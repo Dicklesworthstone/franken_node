@@ -1398,6 +1398,106 @@ mod tests {
     }
 
     #[test]
+    fn primary_runtime_validation_uses_installed_optional_evidence_for_smoke_and_lockstep() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        let consumer = app.join("node_modules/ordinary");
+        fs::create_dir_all(&consumer).unwrap();
+        let manifest = serde_json::json!({
+            "name":"app","engines":{"node":">=20"},"dependencies":{"ordinary":"1.0.0"}
+        });
+        let ordinary = serde_json::json!({
+            "name":"ordinary","version":"1.0.0","optionalDependencies":{"fsevents":"^2"}
+        });
+        fs::write(app.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(consumer.join("package.json"), ordinary.to_string()).unwrap();
+        let lock = serde_json::json!({
+            "lockfileVersion":3,"packages":{
+                "":manifest,"node_modules/ordinary":ordinary,
+                "node_modules/fsevents":{"version":"2.3.3","optional":true,"hasInstallScript":true}
+            }
+        });
+        fs::write(app.join("package-lock.json"), lock.to_string()).unwrap();
+
+        let static_validation = run_validate(
+            root.path(),
+            MigrationValidationOptions { static_only: true, ..Default::default() },
+        ).unwrap();
+        let metadata = static_validation.dependency_admission.as_ref().unwrap();
+        assert!(!static_validation.is_pass() && metadata.requires_review());
+        assert!(!metadata.installation_checked);
+
+        for require_lockstep_validation in [true, false] {
+            let options = MigrationValidationOptions { require_lockstep_validation, ..Default::default() };
+            let report = run_one_command_report(root.path(), options).unwrap();
+            assert_eq!(report.audit.dependency_admission.as_ref(), Some(metadata));
+            let validation = report.validation;
+            assert!(validation.blocking_findings.is_empty(), "{validation:#?}");
+            let installed = validation.dependency_admission.as_ref().unwrap();
+            assert!(installed.installation_checked && !installed.requires_review());
+            assert!(installed.inputs.iter().any(|input| input.path == "app/node_modules/ordinary/package.json"));
+            assert_eq!(installed.omitted_optional_dependencies.len(), 1);
+            let omitted = &installed.omitted_optional_dependencies[0];
+            assert_eq!(omitted.package_path, "app/node_modules/fsevents");
+            assert_eq!(omitted.findings, metadata.findings);
+            // Even without a runtime binary the report identifies the reached
+            // execution policy. No inventory can satisfy required lockstep.
+            let expected = if require_lockstep_validation {
+                "required lockstep has no captured test inventory"
+            } else {
+                "no runnable JavaScript/TypeScript target app entrypoint"
+            };
+            assert!(
+                validation.checks.iter().any(|check| check.id == "mig-validate-005"
+                    && !check.passed && check.message.contains(expected)), "{validation:#?}"
+            );
+            assert!(!validation.is_pass() && !validation.lockstep_performed);
+            assert!(validation.runtime_smoke.is_none() && validation.test_suite.is_none());
+        }
+    }
+
+    #[test]
+    fn primary_runtime_validation_keeps_required_routes_and_unrelated_static_blockers() {
+        for state in ["required", "risky-build", "present"] {
+            let root = omitted_optional_project();
+            let manifest_path = root.path().join("package.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+            match state {
+                "required" => {
+                    let request = manifest.as_object_mut().unwrap().remove("optionalDependencies").unwrap();
+                    manifest["dependencies"] = request;
+                }
+                "risky-build" => {
+                    manifest["scripts"] = serde_json::json!({"build":"curl https://example.invalid/build"});
+                }
+                _ => fs::create_dir_all(root.path().join("node_modules/fsevents")).unwrap(),
+            }
+            fs::write(&manifest_path, manifest.to_string()).unwrap();
+            let lock_path = root.path().join("package-lock.json");
+            let mut lock: serde_json::Value =
+                serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+            lock["packages"][""] = manifest;
+            fs::write(lock_path, lock.to_string()).unwrap();
+
+            let validation = run_validate(root.path(), MigrationValidationOptions::default()).unwrap();
+            assert!(!validation.is_pass() && !validation.blocking_findings.is_empty(), "{state}: {validation:#?}");
+            assert!(
+                validation.checks.iter().any(|check| check.id == "mig-validate-005"
+                    && check.message.contains("skipped because static validation checks failed")),
+                "{state}: {validation:#?}"
+            );
+            if state == "required" {
+                assert!(validation.dependency_admission.as_ref().unwrap().findings.iter()
+                    .any(|finding| finding.code == "missing_installed_dependency"), "{validation:#?}");
+            } else if state == "risky-build" {
+                assert!(validation.checks.iter().any(|check| check.id == "mig-validate-003" && !check.passed));
+            }
+            assert!(validation.test_suite.is_none() && validation.runtime_smoke.is_none());
+        }
+    }
+
+    #[test]
     fn primary_validation_blocks_transitive_risk_and_incomplete_graphs_before_smoke_or_suite() {
         let cases = [
             (
@@ -1429,6 +1529,10 @@ mod tests {
         ];
         for (code, lock) in cases {
             let root = project();
+            if code == "native_addon" {
+                let present = root.path().join("node_modules/ordinary/node_modules/sharp");
+                fs::create_dir_all(present).unwrap();
+            }
             let original = source(root.path());
             fs::write(root.path().join("package-lock.json"), lock).unwrap();
             let audit = run_audit(root.path()).unwrap();

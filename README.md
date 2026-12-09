@@ -1094,7 +1094,8 @@ Selectors for one package must be disjoint, and each original request must match
 at most one rule; ambiguous overlaps require review even when one rule is a
 literal no-op. At most 64 sibling selectors per package are admitted.
 
-Checked execution can also accept platform-omitted optional dependencies from
+Runtime-backed `migrate validate`, the validation section of `migrate-report`,
+and checked rewrites can accept platform-omitted optional dependencies from
 npm v2/v3 lockfiles. Only native-addon and install-script findings on exact,
 nonlinked pins marked `optional: true` can be resolved this way: a no-follow
 filesystem check must prove each installation directory absent, the complete
@@ -1102,9 +1103,11 @@ staged dependency inventory must still pass, and the absence is checked again.
 The report retains the original findings under `omitted_optional_dependencies`.
 A missing required dependency, a present package (including an empty directory
 or dangling link), an unproved pin, and every other metadata finding still
-require review. Ordinary `migrate audit` and `migrate validate` keep their conservative
-metadata findings; the exception belongs to the captured installed tree
-used by checked execution and does not attest to prior install-script safety.
+require review. `migrate audit`, the audit section of `migrate-report`, and
+`migrate validate --static-only` retain the metadata findings. Before executing
+a suite or smoke command, runtime validation recaptures the installation and
+checks its metadata against the original audited hashes. Required lockstep
+still needs a nonempty test inventory.
 
 Ancestor-scoped rules such as `"parent": {"vulnerable": "npm:@maintained/fork@^2"}`
 also apply through logical dependency edges, so a descendant can be hoisted into

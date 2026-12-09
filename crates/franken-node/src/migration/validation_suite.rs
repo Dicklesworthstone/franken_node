@@ -529,14 +529,13 @@ impl Snapshot {
         snapshot
     }
 
-    fn with_dependency_inputs<T>(
+    /// The temporary directory owns the exact bytes used for both assessments.
+    fn staged_dependency_assessment(
         &self,
         expected: &[MetadataInput],
         deadline: Instant,
-        execute: impl FnOnce(&Path) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(tempfile::TempDir, dependency_admission::DependencyAdmission)> {
         budget(deadline)?;
-        let control = ExecutionControl::admit(&[self])?;
         // Reuse the authoritative workspace/lockfile inspector on immutable
         // captured bytes. Checking only the expected paths would miss a newly
         // added lockfile, glob-matched workspace or native-build marker.
@@ -562,6 +561,17 @@ impl Snapshot {
         let installed = dependency_admission::inspect_for_execution(&staged, deadline).context(
             "captured installation could not be assessed; no runtime was resolved or executed",
         )?;
+        Ok((temporary, installed))
+    }
+
+    fn with_dependency_inputs<T>(
+        &self,
+        expected: &[MetadataInput],
+        deadline: Instant,
+        execute: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let control = ExecutionControl::admit(&[self])?;
+        let (temporary, installed) = self.staged_dependency_assessment(expected, deadline)?;
         ensure!(
             !installed.requires_review(),
             "captured installation requires review; no runtime was resolved or executed: {}",
@@ -578,7 +588,7 @@ impl Snapshot {
         );
         budget(deadline)?;
         control.enforce()?;
-        execute(&staged)
+        execute(&temporary.path().join("project"))
     }
 
     fn stage(&self, destination: &Path, deadline: Instant) -> Result<()> {
@@ -1024,6 +1034,18 @@ pub fn run_if_present(project: &Path) -> Result<Option<SuiteReport>> {
         || Ok(crate::resolve_product_cli_executable()?),
         || FailureArchive::from_environment([project, project]),
     )
+}
+
+/// Inspect a private capture without resolving or launching a runtime. The
+/// execution paths capture and check their own inputs again before dispatch.
+pub(super) fn inspect_captured_dependency_inputs(
+    project: &Path,
+    expected: &[MetadataInput],
+    deadline: Instant,
+) -> Result<dependency_admission::DependencyAdmission> {
+    let snapshot = Snapshot::capture(project, deadline)?;
+    let (_temporary, installed) = snapshot.staged_dependency_assessment(expected, deadline)?;
+    Ok(installed)
 }
 
 /// Validate the selected project using exactly the npm metadata admitted by
@@ -1847,6 +1869,51 @@ mod tests {
                 assert!(!project.path().join(".franken-node").exists());
             }
         }
+    }
+
+    #[test]
+    fn runtime_optional_assessment_cannot_authorize_a_later_installation() {
+        let project = fixture();
+        write(
+            project.path(),
+            "package.json",
+            r#"{"name":"app","optionalDependencies":{"bcrypt":"1"}}"#,
+        );
+        write(
+            project.path(),
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{
+                "node_modules/bcrypt":{"version":"1.0.0","optional":true,"hasInstallScript":true}
+            }}"#,
+        );
+        let deadline = Instant::now() + TOTAL_TIMEOUT;
+        let metadata = dependency_admission::inspect(project.path(), deadline).unwrap();
+        assert!(metadata.requires_review());
+        let expected = &metadata.inputs;
+        let observed = inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap();
+        assert!(observed.installation_checked && !observed.requires_review());
+        assert_eq!(observed.omitted_optional_dependencies.len(), 1);
+
+        write(
+            project.path(),
+            "node_modules/bcrypt/package.json",
+            r#"{"name":"bcrypt","version":"1.0.0"}"#,
+        );
+        let snapshot = Snapshot::capture(project.path(), deadline).unwrap();
+        let result = snapshot.with_dependency_inputs(expected, deadline, |_| -> Result<()> {
+            panic!("an earlier omission cannot approve different installed bytes");
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("captured installation requires review") && error.contains("native_addon"),
+            "{error}"
+        );
+        let changed = inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap();
+        assert!(changed.requires_review() && changed.omitted_optional_dependencies.is_empty());
+
+        write(project.path(), "package-lock.json", r#"{"lockfileVersion":3,"packages":{}}"#);
+        let error = inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap_err();
+        assert!(error.to_string().contains("dependency metadata changed after audit"), "{error:#}");
     }
 
     #[test]

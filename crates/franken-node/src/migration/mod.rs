@@ -829,13 +829,26 @@ fn ensure_migration_project_path(project_path: &Path, operation: &str) -> anyhow
 }
 
 pub fn run_audit(project_path: &Path) -> anyhow::Result<MigrationAuditReport> {
-    run_audit_with_staged_installation(project_path, None)
+    collect_project_audit(project_path, None)?.into_report(project_path)
 }
 
-fn run_audit_with_staged_installation(
+/// Keep the source findings independent of the dependency evidence until the
+/// inspection scope is known. Only the dependency report can settle its own
+/// findings, and only after an installation was captured and assessed.
+#[derive(Clone)]
+struct ProjectAudit {
+    summary: MigrationAuditSummary,
+    findings: Vec<MigrationAuditFinding>,
+    #[cfg(target_os = "linux")]
+    dependency_admission: Option<dependency_admission::DependencyAdmission>,
+    #[cfg(target_os = "linux")]
+    dependency_admission_error: Option<String>,
+}
+
+fn collect_project_audit(
     project_path: &Path,
     staged_deadline: Option<std::time::Instant>,
-) -> anyhow::Result<MigrationAuditReport> {
+) -> anyhow::Result<ProjectAudit> {
     ensure_migration_project_path(project_path, "audit")?;
     #[cfg(not(target_os = "linux"))]
     let _ = staged_deadline;
@@ -896,12 +909,7 @@ fn run_audit_with_staged_installation(
     } else {
         audit_project_dependencies(project_path, &mut findings, staged_deadline)?
     };
-    sort_and_assign_ids(&mut findings);
-
-    Ok(MigrationAuditReport {
-        schema_version: "1.0.0".to_string(),
-        project_path: project_path.to_string_lossy().replace('\\', "/"),
-        generated_at_utc: chrono::Utc::now().to_rfc3339(),
+    Ok(ProjectAudit {
         summary,
         findings,
         #[cfg(target_os = "linux")]
@@ -911,11 +919,29 @@ fn run_audit_with_staged_installation(
     })
 }
 
-/// Ordinary audit and validation retain their conservative metadata contract.
-/// Only the internal checked-rewrite path supplies a private-stage deadline to
-/// inspect installed content. Neither mode executes a package manager, lifecycle
-/// hook or runtime. Capture errors remain actionable audit findings; only a
-/// report-size limit aborts instead of returning an incomplete inventory.
+impl ProjectAudit {
+    fn into_report(mut self, project_path: &Path) -> anyhow::Result<MigrationAuditReport> {
+        #[cfg(target_os = "linux")]
+        if let Some(report) = &self.dependency_admission {
+            append_dependency_findings(&mut self.findings, report)?;
+        }
+        sort_and_assign_ids(&mut self.findings);
+        Ok(MigrationAuditReport {
+            schema_version: "1.0.0".to_string(),
+            project_path: project_path.to_string_lossy().replace('\\', "/"),
+            generated_at_utc: chrono::Utc::now().to_rfc3339(),
+            summary: self.summary,
+            findings: self.findings,
+            #[cfg(target_os = "linux")]
+            dependency_admission: self.dependency_admission,
+            #[cfg(target_os = "linux")]
+            dependency_admission_error: self.dependency_admission_error,
+        })
+    }
+}
+
+/// A checked-rewrite caller can supply the deadline of an already private
+/// stage. Ordinary audits use metadata only. Neither mode runs package code.
 #[cfg(target_os = "linux")]
 fn audit_project_dependencies(
     project_path: &Path,
@@ -944,60 +970,12 @@ fn audit_project_dependencies(
             )?
         };
         let prefix = relative_display(&project, package_root);
-        if !prefix.is_empty() {
-            for input in &mut report.inputs {
-                input.path = format!("{prefix}/{}", input.path);
-            }
-            for finding in &mut report.findings {
-                finding.source = format!("{prefix}/{}", finding.source);
-                if let Some(path) = &mut finding.package_path {
-                    *path = format!("{prefix}/{path}");
-                }
-            }
-            for omitted in &mut report.omitted_optional_dependencies {
-                omitted.package_path = format!("{prefix}/{}", omitted.package_path);
-                omitted.absent_path = format!("{prefix}/{}", omitted.absent_path);
-                for finding in &mut omitted.findings {
-                    finding.source = format!("{prefix}/{}", finding.source);
-                    if let Some(path) = &mut finding.package_path {
-                        *path = format!("{prefix}/{path}");
-                    }
-                }
-            }
-        }
+        prefix_dependency_paths(&mut report, &prefix);
         Ok(report)
     })();
 
     match inspection {
-        Ok(report) => {
-            anyhow::ensure!(
-                report.findings.len() <= MAX_TOTAL_FINDINGS.saturating_sub(findings.len()),
-                "combined migration audit exceeds its complete-report finding limit; select a smaller project"
-            );
-            for finding in &report.findings {
-                findings.push(MigrationAuditFinding {
-                    id: String::new(),
-                    category: MigrationCategory::Dependencies,
-                    severity: MigrationSeverity::High,
-                    message: format!(
-                        "npm dependency review [{}]: package={} installed_as={} location={} version_or_request={}; {}",
-                        finding.code,
-                        finding.package,
-                        finding.installed_as,
-                        finding.package_path.as_deref().unwrap_or("(declaration)"),
-                        finding.version.as_deref().unwrap_or("(unrecorded)"),
-                        finding.detail
-                    ),
-                    path: Some(
-                        finding.source.split('#').next().unwrap_or(&finding.source).to_owned()
-                    ),
-                    recommendation: Some(
-                        "Resolve the named npm declaration, pin, workspace or lifecycle issue and rerun migrate audit; no package installation was performed. Non-npm lockfiles and installed-content authenticity are outside this metadata assessment.".into()
-                    ),
-                });
-            }
-            Ok((Some(report), None))
-        }
+        Ok(report) => Ok((Some(report), None)),
         Err(error) => {
             let error = format!("{error:#}");
             push_audit_finding(findings, MigrationAuditFinding {
@@ -1013,6 +991,65 @@ fn audit_project_dependencies(
             Ok((None, Some(error)))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn prefix_dependency_paths(report: &mut dependency_admission::DependencyAdmission, prefix: &str) {
+    if !prefix.is_empty() {
+        for input in &mut report.inputs {
+            input.path = format!("{prefix}/{}", input.path);
+        }
+        for finding in &mut report.findings {
+            finding.source = format!("{prefix}/{}", finding.source);
+            if let Some(path) = &mut finding.package_path {
+                *path = format!("{prefix}/{path}");
+            }
+        }
+        for omitted in &mut report.omitted_optional_dependencies {
+            omitted.package_path = format!("{prefix}/{}", omitted.package_path);
+            omitted.absent_path = format!("{prefix}/{}", omitted.absent_path);
+            for finding in &mut omitted.findings {
+                finding.source = format!("{prefix}/{}", finding.source);
+                if let Some(path) = &mut finding.package_path {
+                    *path = format!("{prefix}/{path}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn append_dependency_findings(
+    findings: &mut Vec<MigrationAuditFinding>,
+    report: &dependency_admission::DependencyAdmission,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        report.findings.len() <= MAX_TOTAL_FINDINGS.saturating_sub(findings.len()),
+        "combined migration audit exceeds its complete-report finding limit; select a smaller project"
+    );
+    for finding in &report.findings {
+        findings.push(MigrationAuditFinding {
+            id: String::new(),
+            category: MigrationCategory::Dependencies,
+            severity: MigrationSeverity::High,
+            message: format!(
+                "npm dependency review [{}]: package={} installed_as={} location={} version_or_request={}; {}",
+                finding.code,
+                finding.package,
+                finding.installed_as,
+                finding.package_path.as_deref().unwrap_or("(declaration)"),
+                finding.version.as_deref().unwrap_or("(unrecorded)"),
+                finding.detail
+            ),
+            path: Some(
+                finding.source.split('#').next().unwrap_or(&finding.source).to_owned()
+            ),
+            recommendation: Some(
+                "Resolve the named npm declaration, pin, workspace or lifecycle issue and rerun migrate audit; no package installation was performed. Non-npm lockfiles and installed-content authenticity are outside this metadata assessment.".into()
+            ),
+        });
+    }
+    Ok(())
 }
 
 pub fn render_audit_report(
@@ -3340,6 +3377,21 @@ fn select_admitted_runtime_project(
     project_path: &Path,
     audit: &MigrationAuditReport,
 ) -> anyhow::Result<(PathBuf, Vec<dependency_admission::MetadataInput>)> {
+    let admission = audit.dependency_admission.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("runtime validation requires complete audited dependency metadata")
+    })?;
+    anyhow::ensure!(
+        audit.dependency_admission_error.is_none() && !admission.requires_review(),
+        "runtime validation dependency metadata requires review"
+    );
+    audited_runtime_project(project_path, admission)
+}
+
+#[cfg(target_os = "linux")]
+fn audited_runtime_project(
+    project_path: &Path,
+    admission: &dependency_admission::DependencyAdmission,
+) -> anyhow::Result<(PathBuf, Vec<dependency_admission::MetadataInput>)> {
     let project = project_path.canonicalize()?;
     let manifest = select_smoke_package_manifest(&project)?;
     let manifest =
@@ -3349,13 +3401,6 @@ fn select_admitted_runtime_project(
         .ok_or_else(|| anyhow::anyhow!("runtime validation package has no parent directory"))?
         .to_path_buf();
     let prefix = package_root.strip_prefix(&project)?;
-    let admission = audit.dependency_admission.as_ref().ok_or_else(|| {
-        anyhow::anyhow!("runtime validation requires complete audited dependency metadata")
-    })?;
-    anyhow::ensure!(
-        audit.dependency_admission_error.is_none() && !admission.requires_review(),
-        "runtime validation dependency metadata requires review"
-    );
     let inputs =
         admission
             .inputs
@@ -3380,6 +3425,54 @@ fn select_admitted_runtime_project(
     Ok((package_root, inputs))
 }
 
+
+/// The original metadata hashes remain the authority for the subsequent runtime
+/// capture. Installed-only manifests in the report describe this assessment and
+/// must never replace the original list of audited inputs.
+#[cfg(target_os = "linux")]
+fn assess_runtime_omissions(
+    project_path: &Path,
+    audit: &mut ProjectAudit,
+) -> Option<(PathBuf, Vec<dependency_admission::MetadataInput>)> {
+    let metadata = audit.dependency_admission.as_ref()?;
+    // This only decides whether another capture is worth attempting. The
+    // inspector checks the lock pin, installed routes and physical absence.
+    if audit.dependency_admission_error.is_some()
+        || audit.findings.iter().any(|finding| finding.severity == MigrationSeverity::High)
+        || metadata.findings.is_empty()
+        || metadata.findings.len() > MAX_TOTAL_FINDINGS.saturating_sub(audit.findings.len())
+        || !metadata.findings.iter().all(|finding| {
+            finding.package_path.is_some()
+                && matches!(finding.code.as_str(), "native_addon" | "install_script")
+        })
+    {
+        return None;
+    }
+    let assessment = (|| -> anyhow::Result<_> {
+        let project = project_path.canonicalize()?;
+        let (root, expected) = audited_runtime_project(&project, metadata)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut installed =
+            validation_suite::inspect_captured_dependency_inputs(&root, &expected, deadline)?;
+        prefix_dependency_paths(&mut installed, &relative_display(&project, &root));
+        Ok((root, expected, installed))
+    })();
+    match assessment {
+        Ok((root, expected, installed))
+            if installed.installation_checked && !installed.omitted_optional_dependencies.is_empty() =>
+        {
+            audit.dependency_admission = Some(installed);
+            Some((root, expected))
+        }
+        Err(error) => {
+            audit.dependency_admission_error =
+                Some(format!("runtime installation capture failed: {error:#}"));
+            None
+        }
+        Ok(_) => None,
+    }
+}
+
 pub fn run_validate(
     project_path: &Path,
     options: MigrationValidationOptions<'_>,
@@ -3393,7 +3486,7 @@ pub fn run_validate_with_npm_script_hooks(
     options: MigrationValidationOptions<'_>,
     include_hooks: bool,
 ) -> anyhow::Result<MigrationValidateReport> {
-    let audit = run_audit(project_path)?;
+    let audit = collect_project_audit(project_path, None)?;
     validate_with_audit(project_path, options, audit, include_hooks)
 }
 
@@ -3406,7 +3499,7 @@ pub fn run_validate_staged(
     project_path: &Path,
     deadline: std::time::Instant,
 ) -> anyhow::Result<MigrationValidateReport> {
-    let audit = run_audit_with_staged_installation(project_path, Some(deadline))?;
+    let audit = collect_project_audit(project_path, Some(deadline))?;
     validate_with_audit(
         project_path,
         MigrationValidationOptions {
@@ -3421,9 +3514,25 @@ pub fn run_validate_staged(
 fn validate_with_audit(
     project_path: &Path,
     options: MigrationValidationOptions<'_>,
-    audit: MigrationAuditReport,
+    audit: ProjectAudit,
     include_hooks: bool,
 ) -> anyhow::Result<MigrationValidateReport> {
+    #[cfg(target_os = "linux")]
+    let (audit, assessed_project) = {
+        let mut audit = audit;
+        let project = if options.static_only {
+            None
+        } else {
+            assess_runtime_omissions(project_path, &mut audit)
+        };
+        (audit, project)
+    };
+    let audit = audit.into_report(project_path)?;
+    #[cfg(target_os = "linux")]
+    let select_project = || match assessed_project {
+        Some(project) => Ok(project),
+        None => select_admitted_runtime_project(project_path, &audit),
+    };
     let blocking_findings = audit
         .findings
         .iter()
@@ -3505,7 +3614,7 @@ fn validate_with_audit(
             });
         } else if options.require_lockstep_validation {
             #[cfg(target_os = "linux")]
-            match select_admitted_runtime_project(project_path, &audit).and_then(|(root, inputs)| {
+            match select_project().and_then(|(root, inputs)| {
                 validation_suite::run_product_if_present_with_dependency_inputs(
                     &root,
                     &inputs,
@@ -3559,7 +3668,7 @@ fn validate_with_audit(
             });
         } else {
             #[cfg(target_os = "linux")]
-            match select_admitted_runtime_project(project_path, &audit).and_then(
+            match select_project().and_then(
                 |(root, inputs)| {
                     validation_suite::run_if_present_with_dependency_inputs(&root, &inputs)
                         .map(|suite| (root, inputs, suite))
@@ -3691,10 +3800,11 @@ pub fn run_one_command_report_with_npm_script_hooks(
 ) -> anyhow::Result<OneCommandMigrationReport> {
     let mut scanner = builtin_inventory::Scanner::default();
     let rewrite_suggestions = run_rewrite_with_inventory(project_path, false, Some(&mut scanner))?;
-    // Audit immediately before validation. Both sections use the same findings,
-    // and runtime execution still binds the audited metadata to captured input.
-    let audit = run_audit(project_path)?;
-    let validation = validate_with_audit(project_path, options, audit.clone(), include_hooks)?;
+    // Both sections start from one audit. The diagnostic section retains all
+    // metadata findings even if runtime validation proves an optional omission.
+    let project = collect_project_audit(project_path, None)?;
+    let audit = project.clone().into_report(project_path)?;
+    let validation = validate_with_audit(project_path, options, project, include_hooks)?;
     Ok(build_one_command_report(
         project_path,
         audit,
