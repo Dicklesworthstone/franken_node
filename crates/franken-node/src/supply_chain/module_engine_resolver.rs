@@ -7580,6 +7580,58 @@ export enum Label { Ready = 'ready', Done = 'done' }
     }
 
     #[test]
+    fn captured_branch_selected_package_loads_match_node_after_source_retirement() {
+        use frankenengine_engine::baseline_interpreter::LaneChoice;
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "app.cjs", "require('platform-kit');");
+            put(root.path(), "node_modules/platform-kit/package.json", r#"{"main":"index.cjs"}"#);
+            put(root.path(), "node_modules/platform-kit/index.cjs", r#"
+function common(mode) {
+    let request;
+    if (mode) { request = './fast.cjs'; } else { request = './portable.cjs'; }
+    return require(request);
+}
+function moduleFor(mode) {
+    let entry;
+    if (mode) entry = './fast.mjs'; else entry = './portable.mjs';
+    return import(entry);
+}
+console.log(common(true).name, common(false).name, common(true) === common(true));
+moduleFor(false).then(function(portable) {
+    console.log(portable.default);
+    return moduleFor(true);
+}).then(function(fast) { console.log(fast.default); });
+"#);
+            for name in ["fast", "portable"] {
+                put(root.path(), &format!("node_modules/platform-kit/{name}.cjs"),
+                    &format!("module.exports={{name:'{name}'}};"));
+                put(root.path(), &format!("node_modules/platform-kit/{name}.mjs"),
+                    &format!("export default '{name}-esm';"));
+            }
+            let reference = node_reference_output(root.path(), "app.cjs");
+            assert_eq!(reference, "fast portable true\nportable-esm\nfast-esm\n");
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(graph.report().fully_resolved);
+            assert_eq!(graph.report().modules.len(), 6);
+            let encoded = capsule::encode(&graph).unwrap();
+            std::fs::rename(root.path().join("node_modules"), root.path().join("retired_modules")).unwrap();
+            put(root.path(), "app.cjs", "throw Error('live entry reopened');");
+            let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+            assert_eq!(replayed.report(), graph.report());
+            let result = execute_module_graph_with_policy_for_test(
+                root.path(), replayed, lane,
+                Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                    RuntimeCapability::ModuleLoad, RuntimeCapability::Timer,
+                ]))), || {},
+            ).expect("captured package executes after retirement");
+            assert_eq!(result.console_output.iter().map(|line| line.message.as_str()).collect::<Vec<_>>(),
+                       reference.lines().collect::<Vec<_>>(), "{lane:?}");
+        }
+    }
+
+    #[test]
     fn captured_module_dispatch_tables_match_node_for_npm_loads_and_metadata() {
         use frankenengine_engine::baseline_interpreter::LaneChoice;
 

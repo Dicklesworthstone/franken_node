@@ -2075,7 +2075,99 @@ struct ConstStringValue {
     alternatives: StringAlternatives,
     available_after: usize,
     scope_end: usize,
-    eager_reads_only: bool,
+    eager_scope: Option<usize>,
+}
+
+/// Every normal completion of this if/else chain assigns the same lexical
+/// binding. Its value is still undefined during evaluation of the condition,
+/// so later reads must run in the same invocation as the assignment.
+struct BranchStringBinding<'tree, 'source> {
+    spelling: &'source str,
+    declaration: Node<'tree>,
+    branch: Node<'tree>,
+    scope: Node<'tree>,
+    assignments: Vec<(Node<'tree>, Node<'tree>)>,
+}
+
+fn only_branch_child<'tree>(node: Node<'tree>, budget: &mut Budget) -> Option<Node<'tree>> {
+    let mut cursor = node.walk();
+    let mut result = None;
+    for child in node.named_children(&mut cursor) {
+        budget.ast_nodes += 1;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return None;
+        }
+        if child.kind() != "comment" && result.replace(child).is_some() {
+            return None;
+        }
+    }
+    result
+}
+
+fn branch_string_binding<'tree, 'source>(
+    statement: Node<'tree>,
+    source: &'source str,
+    budget: &mut Budget,
+) -> Option<BranchStringBinding<'tree, 'source>> {
+    let scope = statement.parent()?;
+    if !matches!(scope.kind(), "program" | "statement_block")
+        || statement.child_by_field_name("kind")?.kind() != "let"
+    {
+        return None;
+    }
+    let declarator = only_branch_child(statement, budget)?;
+    if declarator.kind() != "variable_declarator" || declarator.child_by_field_name("value").is_some() {
+        return None;
+    }
+    let declaration = declarator.child_by_field_name("name")?;
+    if declaration.kind() != "identifier" {
+        return None;
+    }
+    let spelling = declaration.utf8_text(source.as_bytes()).ok()?;
+    let mut branch = statement.next_named_sibling()?;
+    while branch.kind() == "comment" {
+        budget.ast_nodes += 1;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return None;
+        }
+        branch = branch.next_named_sibling()?;
+    }
+    if branch.kind() != "if_statement" {
+        return None;
+    }
+    let mut arm = branch;
+    let mut assignments = Vec::new();
+    loop {
+        let (mut body, next) = if arm.kind() == "if_statement" {
+            let alternative = arm.child_by_field_name("alternative")?;
+            if alternative.kind() != "else_clause" {
+                return None;
+            }
+            (arm.child_by_field_name("consequence")?, Some(only_branch_child(alternative, budget)?))
+        } else {
+            (arm, None)
+        };
+        if body.kind() == "statement_block" {
+            body = only_branch_child(body, budget)?;
+        }
+        if body.kind() != "expression_statement" || assignments.len() >= MAX_STRING_ALTERNATIVES {
+            return None;
+        }
+        let assignment = only_branch_child(body, budget)?;
+        if assignment.kind() != "assignment_expression" {
+            return None;
+        }
+        let left = assignment.child_by_field_name("left")?;
+        if left.kind() != "identifier" || left.utf8_text(source.as_bytes()).ok()? != spelling {
+            return None;
+        }
+        assignments.push((left, assignment.child_by_field_name("right")?));
+        match next {
+            Some(next) => arm = next,
+            None => break,
+        }
+    }
+    Some(BranchStringBinding { spelling, declaration, branch, scope, assignments })
 }
 
 /// Private object and dense array literals can hold finite module choices without becoming
@@ -2193,6 +2285,8 @@ impl<'source> ConstStringBindings<'source> {
         budget: &mut Budget,
     ) -> Result<Self> {
         let mut candidates = Vec::new();
+        let mut branch_candidates = Vec::new();
+        let mut branch_writes = BTreeSet::new();
         let mut functions = BTreeMap::new();
         let mut strict_module = strict_directive(root, source, budget)?;
         let mut parameter_count = 0_usize;
@@ -2300,6 +2394,15 @@ impl<'source> ConstStringBindings<'source> {
             let node = cursor.node();
             let erased = language.is_typescript()
                 && (*type_context.last().expect("root context") || erased_region(node));
+            if !erased && node.kind() == "lexical_declaration"
+                && let Some(candidate) = branch_string_binding(node, source, budget)
+            {
+                if branch_writes.len() + candidate.assignments.len() > MAX_SITES {
+                    return Err(limit());
+                }
+                branch_writes.extend(candidate.assignments.iter().map(|(left, _)| left.id()));
+                branch_candidates.push(candidate);
+            }
             if !erased
                 && node.kind() == "variable_declarator"
                 && let (Some(name), Some(value)) = (
@@ -2383,7 +2486,7 @@ impl<'source> ConstStringBindings<'source> {
                         function.valid = false;
                     }
                 }
-                if !const_string_read(node) {
+                if !const_string_read(node) && !branch_writes.contains(&node.id()) {
                     non_reads
                         .entry(spelling)
                         .and_modify(|id| *id = None)
@@ -2434,7 +2537,7 @@ impl<'source> ConstStringBindings<'source> {
                                     alternatives,
                                     available_after,
                                     scope_end,
-                                    eager_reads_only,
+                                    eager_scope: eager_reads_only.then(|| root.id()),
                                 },
                             );
                         }
@@ -2511,7 +2614,7 @@ impl<'source> ConstStringBindings<'source> {
                                         alternatives,
                                         available_after: function.body.start_byte(),
                                         scope_end: function.body.end_byte(),
-                                        eager_reads_only: false,
+                                        eager_scope: None,
                                     },
                                 ));
                             }
@@ -2528,6 +2631,29 @@ impl<'source> ConstStringBindings<'source> {
                         &bindings,
                         &mut inference_budget,
                     )?;
+                    for candidate in branch_candidates {
+                        if non_reads.get(candidate.spelling) != Some(&Some(candidate.declaration.id())) {
+                            continue;
+                        }
+                        let mut alternatives = BTreeSet::new();
+                        let complete = candidate.assignments.iter().all(|(_, value)| {
+                            let Some(strings) = finite_strings(
+                                *value, source, &bindings, &mut inference_budget, 0, None,
+                            ) else {
+                                return false;
+                            };
+                            alternatives.extend(strings);
+                            alternatives.len() <= MAX_STRING_ALTERNATIVES
+                        });
+                        if complete {
+                            bindings.values.insert(candidate.spelling, ConstStringValue {
+                                alternatives,
+                                available_after: candidate.branch.end_byte(),
+                                scope_end: candidate.scope.end_byte(),
+                                eager_scope: Some(candidate.scope.id()),
+                            });
+                        }
+                    }
                     // A local const may combine the proved parameter with a
                     // suffix or select an immutable table property. Retry only
                     // previously opaque declarations and
@@ -2558,7 +2684,7 @@ impl<'source> ConstStringBindings<'source> {
                                     alternatives,
                                     available_after,
                                     scope_end,
-                                    eager_reads_only,
+                                    eager_scope: eager_reads_only.then(|| root.id()),
                                 },
                             );
                         }
@@ -5678,16 +5804,20 @@ fn concatenate_strings(
     Some(result)
 }
 
-/// A direct top-level expression runs after preceding declarations. A textual
-/// read inside a closure, class field or other deferred context has no such
-/// guarantee. Walk only known eager syntax and charge each ancestor.
-fn eager_program_string_read(mut node: Node<'_>, budget: &mut FiniteStringBudget) -> Option<()> {
+/// Follow an eager read back to the block or program where its value was
+/// initialized. A closure or class field can run before a textually earlier
+/// assignment. Unknown ancestors cannot establish this execution order.
+fn eager_string_read(mut node: Node<'_>, scope: usize, budget: &mut FiniteStringBudget) -> Option<()> {
     loop {
         budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
         node = node.parent()?;
+        if node.id() == scope {
+            return Some(());
+        }
         match node.kind() {
-            "program" => return Some(()),
             "expression_statement"
+            | "await_expression"
+            | "return_statement"
             | "lexical_declaration"
             | "variable_declaration"
             | "variable_declarator"
@@ -5751,8 +5881,8 @@ fn finite_strings(
             if node.start_byte() < value.available_after || node.end_byte() > value.scope_end {
                 return None;
             }
-            if value.eager_reads_only {
-                eager_program_string_read(node, budget)?;
+            if let Some(scope) = value.eager_scope {
+                eager_string_read(node, scope, budget)?;
             }
             let mut alternatives = BTreeSet::new();
             for units in &value.alternatives {
@@ -9785,6 +9915,134 @@ locate('./asset.cjs');
                     .code,
                 "ERR_MODULE_REGISTRY_ROUTE"
             );
+        }
+    }
+
+    #[test]
+    fn branch_selected_requests_capture_all_exhaustive_choices() {
+        for (source, language, choices) in [
+            (
+                "function load(fast, small) { const prefix='./'; let name; if(fast){ name=prefix+'native'; } else if(small) name='./small'; else {name='./portable';} const file=name+'.cjs'; return require(file); }",
+                SourceLanguage::JavaScript,
+                vec!["./native.cjs", "./portable.cjs", "./small.cjs"],
+            ),
+            (
+                "let name: string; /* selection */ if(mode) name='./a.mjs'; else name='./b.mjs'; console.log((await import(name)).default);",
+                SourceLanguage::TypeScript,
+                vec!["./a.mjs", "./b.mjs"],
+            ),
+            (
+                "const choices={portable:'./portable',fast:'./fast'}; let name; if(mode) { name=choices.fast; } else { name=choices.portable; } require.resolve(name);",
+                SourceLanguage::JavaScript,
+                vec!["./fast", "./portable"],
+            ),
+        ] {
+            assert_eq!(
+                scan_source_requests(source, language),
+                choices.into_iter().map(|choice| Some(choice.to_owned())).collect::<Vec<_>>(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_selected_requests_refuse_partial_initialization_writes_and_early_reads() {
+        for source in [
+            "let name; if(mode) name='./a'; require(name);",
+            "let name; if(mode) name='./a'; else if(other) name='./b'; require(name);",
+            "let name; if(mode) name='./a'; else name=unknown; require(name);",
+            "let name; if(mode) { name='./a'; sideEffect(); } else name='./b'; require(name);",
+            "let name; if(mode) name='./a'; else other='./b'; require(name);",
+            "let name; if(mode) name='./a'; else name+='./b'; require(name);",
+            "let name; if(mode) name='./a'; else name='./b'; if(false) name='./hidden'; require(name);",
+            "let name; if(mode) name='./a'; else name='./b'; function mutate(){({name}=input);} require(name);",
+            "let name; if(mode) name='./a'; else name='./b'; for(name of input){} require(name);",
+            "let name; if(mode) name='./a'; else name='./b'; function shadow(name){} require(name);",
+            "let name; if(early()) name='./a'; else name='./b'; function early(){ return require(name || './hidden'); }",
+            "let name; if(early()) name='./a'; else name='./b'; class Early { field=require(name || './hidden'); }",
+            "let name; if(mode) name='./a'; else name='./b'; setTimeout(()=>require(name),0);",
+            "{let name; if(mode) name='./a'; else name='./b';} require(name);",
+            "var name; if(mode) name='./a'; else name='./b'; require(name);",
+            "let name; if(mode) name='./a'; else name='./b'; n\\u0061me='./hidden'; require(name);",
+        ] {
+            assert_eq!(scan_source_requests(source, SourceLanguage::JavaScript), [None], "{source}");
+        }
+        let mut source = "let name; ".to_owned();
+        for index in 0..MAX_STRING_ALTERNATIVES {
+            source.push_str(&format!("if(f{index}) name='./{index}'; else "));
+        }
+        source.push_str("name='./last'; require(name);");
+        assert_eq!(scan_source_requests(&source, SourceLanguage::JavaScript), [None]);
+    }
+
+    #[test]
+    fn branch_selected_requests_replay_both_node_routes_without_live_sources() {
+        use super::registry::{PinnedModuleRegistry, RequestStyle};
+
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "app.cjs", "require('adapter-kit');");
+        put(root.path(), "node_modules/adapter-kit/package.json", r#"{"main":"index.cjs"}"#);
+        put(root.path(), "node_modules/adapter-kit/index.cjs", r#"
+let request;
+if (process.argv[2] === 'fast') { request = './native.cjs'; }
+else { request = './portable.cjs'; }
+console.log(require(request));
+"#);
+        for name in ["native", "portable"] {
+            put(root.path(), &format!("node_modules/adapter-kit/{name}.cjs"),
+                &format!("module.exports='{name}';"));
+        }
+        for (mode, expected) in [("fast", "native"), ("small", "portable")] {
+            let output = std::process::Command::new("node")
+                .current_dir(root.path()).args(["app.cjs", mode])
+                .env_remove("NODE_OPTIONS").env_remove("NODE_PATH").output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), expected);
+        }
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        assert!(graph.report().fully_resolved, "{:?}", graph.report().diagnostics);
+        assert_eq!(graph.report().modules.len(), 4);
+        let pin = graph.report().input_hash.clone();
+        let encoded = super::capsule::encode(&graph).unwrap();
+        std::fs::rename(root.path().join("node_modules"), root.path().join("retired_modules")).unwrap();
+        put(root.path(), "app.cjs", "throw Error('live entry reopened');");
+        let replayed = super::capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(replayed.report(), graph.report());
+        let registry = PinnedModuleRegistry::new(replayed, &pin).unwrap();
+        let package = registry.lookup(Some(registry.entrypoint()), "adapter-kit", RequestStyle::Require).unwrap();
+        for name in ["native", "portable"] {
+            let request = format!("./{name}.cjs");
+            let target = registry.lookup(Some(package.id()), &request, RequestStyle::Require).unwrap();
+            assert_eq!(target.source(), format!("module.exports='{name}';"));
+        }
+        for (from, request, style) in [
+            (registry.entrypoint(), "./native.cjs", RequestStyle::Require),
+            (package.id(), "./native.cjs", RequestStyle::Import),
+            (package.id(), "./unknown.cjs", RequestStyle::Require),
+        ] {
+            assert_eq!(registry.lookup(Some(from), request, style).err().unwrap().code,
+                       "ERR_MODULE_REGISTRY_ROUTE");
+        }
+    }
+
+    #[test]
+    fn branch_selected_requests_keep_dynamic_scope_refusals() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "a.cjs", "module.exports='a';");
+        put(root.path(), "b.cjs", "module.exports='b';");
+        for (operation, code) in [
+            ("eval(source);", "DYNAMIC_CODE_OR_LOADER"),
+            ("with (settings) { observe(); }", "UNSUPPORTED_JAVASCRIPT_SURFACE"),
+        ] {
+            put(root.path(), "app.cjs", &format!(
+                "let name; if(flag) name='./a.cjs'; else name='./b.cjs'; {operation} require(name);"
+            ));
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{operation}");
+            assert!(graph.report().diagnostics.iter().any(|notice| notice.code == code));
+            let pin = graph.report().input_hash.clone();
+            assert_eq!(registry::PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
+                       "ERR_MODULE_REGISTRY_INCOMPLETE");
         }
     }
 
