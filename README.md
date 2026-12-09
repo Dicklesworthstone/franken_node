@@ -4379,8 +4379,16 @@ The planner accepts literal runtime invocations and declared `npm run` /
 For example, `npm test -- 'two words' && npm start -- --port 0` forwards
 each argument list to its respective script. Quoted operators, empty arguments
 and guest argument separators retain their argument boundaries; forwarded npm
-arguments reach the final command of the delegated script. Unsupported commands,
-shell expansion, other control operators, lifecycle hooks and delegation cycles
+arguments reach the final command of the delegated script. On Linux,
+`migrate validate --include-npm-script-hooks` and
+`migrate-report --include-npm-script-hooks` also plan the selected script's
+declared `pre<name>` and `post<name>` commands. The order is pre, main, post.
+Only the main script receives forwarded arguments. A delegated npm script gets
+its own pre/post sequence. Implicit hooks do not acquire hooks of their own.
+This explicitly selects npm's hook-enabled behavior for native smoke. No npm
+installation or ambient npm configuration is needed. Without the flag, a
+nonempty hook requires review. Unsupported commands, shell expansion, other
+control operators and delegation cycles
 refuse the complete plan before any command starts. Plans are bounded to 64
 runtime steps, 16 nested script delegations and 1,000 expanded tokens.
 

@@ -93,6 +93,59 @@ fn initialize_native_project(project: &Path, with_state: bool) {
 
 #[cfg(all(target_os = "linux", feature = "engine"))]
 #[test]
+fn npm_hooks_require_opt_in_and_produce_an_ordered_native_receipt() {
+    let project = TempDir::new().unwrap();
+    initialize_native_project(project.path(), false);
+    std::fs::write(project.path().join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"":{}}}"#).unwrap();
+    for entry in ["before", "main", "after"] {
+        std::fs::write(project.path().join(format!("{entry}.cjs")), format!("console.log('{entry}');\n")).unwrap();
+    }
+    let mut manifest = serde_json::json!({
+        "name":"hook-smoke","version":"1.0.0","engines":{"node":">=22"},
+        "scripts":{"smoke":"npm run unit -- 'two words'","preunit":"node before.cjs",
+                   "unit":"node main.cjs","postunit":"node after.cjs"}
+    });
+    let validate = |manifest: &serde_json::Value, opt_in: bool| {
+        std::fs::write(project.path().join("package.json"), manifest.to_string()).unwrap();
+        let mut command = franken_node_command();
+        command.current_dir(project.path()).args(["migrate", "validate", ".", "--json"])
+            .env("FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION", "false")
+            .env_remove("FRANKEN_NODE_ALLOW_DEGRADED_RUNTIME_FALLBACK");
+        if opt_in {
+            command.arg("--include-npm-script-hooks");
+        }
+        let output = native_smoke_supervisor::run_command_with_timeout(
+            &mut command, Duration::from_secs(120), Duration::from_secs(1),
+        ).unwrap();
+        (output.status.success(), parse_json_stdout(&output, "native lifecycle smoke"))
+    };
+    let (passed, report) = validate(&manifest, false);
+    assert!(!passed && report.get("runtime_smoke").is_none(), "{report}");
+    let (passed, report) = validate(&manifest, true);
+    assert!(passed, "{report}");
+    let receipt = &report["runtime_smoke"];
+    assert_eq!(receipt["schema_version"], "franken-node/migrate-validate-runtime-smoke/v2");
+    let steps = receipt["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    for (step, name) in steps.iter().zip(["before", "main", "after"]) {
+        assert!(step["target"].as_str().unwrap().ends_with(&format!("{name}.cjs")), "{step}");
+        assert_eq!(step["exit_code"], 0);
+        assert_eq!(step["native_receipt_sha256"].as_str().unwrap().len(), 64);
+    }
+    assert_eq!(steps[0]["arguments"], serde_json::json!([]));
+    assert_eq!(steps[1]["arguments"], serde_json::json!(["two words"]));
+    assert_eq!(steps[2]["arguments"], serde_json::json!([]));
+    manifest["scripts"]["postunit"] = serde_json::json!("echo unsupported");
+    let (passed, report) = validate(&manifest, true);
+    assert!(!passed && report.get("runtime_smoke").is_none(), "{report}");
+    assert!(report["checks"].as_array().unwrap().iter().any(|check| {
+        check["id"] == "mig-validate-005" && check["message"].as_str().unwrap().contains("scripts.postunit")
+    }), "{report}");
+    assert!(!project.path().join(".franken-node").exists());
+}
+
+#[cfg(all(target_os = "linux", feature = "engine"))]
+#[test]
 fn typed_project_smoke_validation_runs_native_manifest_script_and_fallback_entries() {
     for (extension, selector) in [
         ("ts", "main"),

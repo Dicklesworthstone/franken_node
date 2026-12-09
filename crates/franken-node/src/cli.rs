@@ -1694,6 +1694,11 @@ pub struct MigrateValidateArgs {
     #[arg(long)]
     pub static_only: bool,
 
+    /// Include declared npm pre/post scripts when native smoke is selected.
+    /// Each hook must resolve to bounded native steps. Requires Linux for sequences.
+    #[arg(long, conflicts_with_all = ["static_only", "bun_bin"])]
+    pub include_npm_script_hooks: bool,
+
     /// Execute every captured test under Node, Bun and this native binary,
     /// compare filesystem effects, and sign the live report for rollout.
     /// Requires a separately installed candidate validation public key.
@@ -1988,6 +1993,10 @@ pub struct MigrateReportArgs {
     /// satisfy the configured runtime lockstep requirement.
     #[arg(long)]
     pub static_only: bool,
+
+    /// Include declared npm pre/post scripts when validation selects native smoke.
+    #[arg(long, conflicts_with_all = ["static_only", "bun_bin"])]
+    pub include_npm_script_hooks: bool,
 
     /// Request Node/Bun/native validation using this trusted absolute Bun
     /// executable. Required validation otherwise discovers Bun on PATH.

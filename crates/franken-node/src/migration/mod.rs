@@ -1498,46 +1498,28 @@ fn runtime_smoke_result_check(
     }
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn execute_migration_runtime_smoke(
     project_path: &Path,
+    include_hooks: bool,
 ) -> anyhow::Result<MigrationRuntimeSmokeReceipt> {
-    execute_migration_runtime_smoke_guarded(project_path, None)
-}
-
-#[cfg(any(test, not(target_os = "linux")))]
-fn execute_migration_runtime_smoke_guarded(
-    project_path: &Path,
-    original_control: Option<&dyn Fn() -> anyhow::Result<()>>,
-) -> anyhow::Result<MigrationRuntimeSmokeReceipt> {
-    let plan = select_migration_runtime_smoke_plan(project_path)?;
+    let plan = select_migration_runtime_smoke_plan_with_hooks(project_path, include_hooks)?;
     // Validate the implementation the operator invoked, including renamed
     // binaries. Never try a different implementation after a native failure:
     // that would turn a policy denial or unsupported feature into a false PASS.
     let native_executable = crate::resolve_product_cli_executable().map_err(|err| {
         anyhow::anyhow!("failed locating native migration smoke executable: {err}")
     })?;
-    #[cfg(target_os = "linux")]
-    return execute_migration_runtime_smoke_plan_guarded(
-        &native_executable,
-        &plan,
-        original_control,
-        None,
-        Instant::now() + MIGRATION_VALIDATE_RUNTIME_TIMEOUT,
+    anyhow::ensure!(
+        plan.steps.len() == 1,
+        "sequential native smoke currently requires Linux process supervision"
     );
-    #[cfg(not(target_os = "linux"))]
-    {
-        anyhow::ensure!(
-            plan.steps.len() == 1,
-            "sequential native smoke currently requires Linux process supervision"
-        );
-        plan.check_script_guard()?;
-        execute_migration_runtime_smoke_with_target_guarded(
-            &native_executable,
-            &plan.resolve_step(&plan.steps[0])?,
-            original_control,
-        )
-    }
+    plan.check_script_guard()?;
+    execute_migration_runtime_smoke_with_target_guarded(
+        &native_executable,
+        &plan.resolve_step(&plan.steps[0])?,
+        None,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1962,7 +1944,7 @@ mod smoke_safe_mode_tests {
     }
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(test)]
 fn select_migration_runtime_smoke_target(
     project_path: &Path,
 ) -> anyhow::Result<MigrationRuntimeSmokeTarget> {
@@ -1974,8 +1956,16 @@ fn select_migration_runtime_smoke_target(
     plan.resolve_step(&plan.steps[0])
 }
 
+#[cfg(test)]
 fn select_migration_runtime_smoke_plan(
     project_path: &Path,
+) -> anyhow::Result<MigrationRuntimeSmokePlan> {
+    select_migration_runtime_smoke_plan_with_hooks(project_path, false)
+}
+
+fn select_migration_runtime_smoke_plan_with_hooks(
+    project_path: &Path,
+    include_hooks: bool,
 ) -> anyhow::Result<MigrationRuntimeSmokePlan> {
     let project_root = std::fs::canonicalize(project_path).map_err(|err| {
         anyhow::anyhow!(
@@ -2062,7 +2052,7 @@ fn select_migration_runtime_smoke_plan(
     };
 
     if let Some(script_name) = script {
-        let parsed = smoke_script::resolve(scripts, &script_name).map_err(|reason| {
+        let parsed = smoke_script::resolve(scripts, &script_name, include_hooks).map_err(|reason| {
             anyhow::anyhow!(
                 "runtime smoke cannot preserve scripts.{script_name}: {reason}; provide a direct native invocation or an explicit migration test inventory"
             )
@@ -3394,8 +3384,17 @@ pub fn run_validate(
     project_path: &Path,
     options: MigrationValidationOptions<'_>,
 ) -> anyhow::Result<MigrationValidateReport> {
+    run_validate_with_npm_script_hooks(project_path, options, false)
+}
+
+/// Permit declared pre/post commands only when validation selects native smoke.
+pub fn run_validate_with_npm_script_hooks(
+    project_path: &Path,
+    options: MigrationValidationOptions<'_>,
+    include_hooks: bool,
+) -> anyhow::Result<MigrationValidateReport> {
     let audit = run_audit(project_path)?;
-    validate_with_audit(project_path, options, audit)
+    validate_with_audit(project_path, options, audit, include_hooks)
 }
 
 /// The checked-rewrite caller owns an immutable captured stage. Its static
@@ -3415,6 +3414,7 @@ pub fn run_validate_staged(
             ..Default::default()
         },
         audit,
+        false,
     )
 }
 
@@ -3422,6 +3422,7 @@ fn validate_with_audit(
     project_path: &Path,
     options: MigrationValidationOptions<'_>,
     audit: MigrationAuditReport,
+    include_hooks: bool,
 ) -> anyhow::Result<MigrationValidateReport> {
     let blocking_findings = audit
         .findings
@@ -3583,7 +3584,9 @@ fn validate_with_audit(
                     let result = (|| {
                         // Plan every command before staging or launching any
                         // guest. Future targets retain original operator scopes.
-                        let original_plan = select_migration_runtime_smoke_plan(&root)?;
+                        let original_plan = select_migration_runtime_smoke_plan_with_hooks(
+                            &root, include_hooks,
+                        )?;
                         let original = crate::runtime::safe_mode::AdmittedSafeModeProject::capture(
                             &original_plan.project_root,
                         )?;
@@ -3597,7 +3600,9 @@ fn validate_with_audit(
                         };
                         control()?;
                         validation_suite::with_captured_dependency_inputs_until(&root, &inputs, |staged, deadline| {
-                            let plan = select_migration_runtime_smoke_plan(staged)?;
+                            let plan = select_migration_runtime_smoke_plan_with_hooks(
+                                staged, include_hooks,
+                            )?;
                             let executable = crate::resolve_product_cli_executable()
                                 .map_err(|error| anyhow::anyhow!("failed locating native migration smoke executable: {error}"))?;
                             execute_migration_runtime_smoke_plan_guarded(&executable, &plan,
@@ -3618,7 +3623,7 @@ fn validate_with_audit(
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let result = execute_migration_runtime_smoke(project_path);
+                let result = execute_migration_runtime_smoke(project_path, include_hooks);
                 runtime_smoke = result.as_ref().ok().cloned();
                 checks.push(runtime_smoke_result_check(result));
             }
@@ -3675,12 +3680,21 @@ pub fn run_one_command_report(
     project_path: &Path,
     options: MigrationValidationOptions<'_>,
 ) -> anyhow::Result<OneCommandMigrationReport> {
+    run_one_command_report_with_npm_script_hooks(project_path, options, false)
+}
+
+/// Use the same native smoke hook policy as the standalone validation command.
+pub fn run_one_command_report_with_npm_script_hooks(
+    project_path: &Path,
+    options: MigrationValidationOptions<'_>,
+    include_hooks: bool,
+) -> anyhow::Result<OneCommandMigrationReport> {
     let mut scanner = builtin_inventory::Scanner::default();
     let rewrite_suggestions = run_rewrite_with_inventory(project_path, false, Some(&mut scanner))?;
     // Audit immediately before validation. Both sections use the same findings,
     // and runtime execution still binds the audited metadata to captured input.
     let audit = run_audit(project_path)?;
-    let validation = validate_with_audit(project_path, options, audit.clone())?;
+    let validation = validate_with_audit(project_path, options, audit.clone(), include_hooks)?;
     Ok(build_one_command_report(
         project_path,
         audit,

@@ -10466,7 +10466,9 @@ fn handle_migrate_report(args: &MigrateReportArgs) -> Result<()> {
         bun_executable: args.bun_bin.as_deref(),
     };
     let report =
-        match migration::run_one_command_report(&args.project_path, options).with_context(|| {
+        match migration::run_one_command_report_with_npm_script_hooks(
+            &args.project_path, options, args.include_npm_script_hooks,
+        ).with_context(|| {
             format!(
                 "failed building migration report for {}",
                 args.project_path.display()
@@ -53091,7 +53093,9 @@ fn main() -> Result<()> {
                         || args.bun_bin.is_some(),
                     bun_executable: args.bun_bin.as_deref(),
                 };
-                let report = match migration::run_validate(&args.project_path, options)
+                let report = match migration::run_validate_with_npm_script_hooks(
+                    &args.project_path, options, args.include_npm_script_hooks,
+                )
                     .with_context(|| {
                         format!(
                             "failed running migration validate for {}",

@@ -22,12 +22,17 @@ pub(super) struct ScriptPlan {
     pub(super) steps: Vec<ScriptTarget>,
 }
 
-pub(super) fn resolve(scripts: Option<&Value>, initial: &str) -> Result<ScriptPlan, String> {
+pub(super) fn resolve(
+    scripts: Option<&Value>,
+    initial: &str,
+    include_hooks: bool,
+) -> Result<ScriptPlan, String> {
     let scripts = scripts
         .and_then(Value::as_object)
         .ok_or_else(|| "package scripts must be an object".to_owned())?;
     let mut planner = Planner {
         scripts,
+        include_hooks,
         chain: Vec::new(),
         steps: Vec::new(),
         remaining_tokens: MAX_SCRIPT_TOKENS,
@@ -41,6 +46,7 @@ pub(super) fn resolve(scripts: Option<&Value>, initial: &str) -> Result<ScriptPl
 
 struct Planner<'a> {
     scripts: &'a serde_json::Map<String, Value>,
+    include_hooks: bool,
     chain: Vec<String>,
     steps: Vec<ScriptTarget>,
     remaining_tokens: usize,
@@ -48,17 +54,22 @@ struct Planner<'a> {
 }
 
 impl Planner<'_> {
-    fn expand(
-        &mut self,
-        name: &str,
-        forwarded: Vec<PackageScriptShellToken>,
-    ) -> Result<(), String> {
+    fn enter(&mut self, name: &str) -> Result<(), String> {
         if self.chain.iter().any(|ancestor| ancestor == name) {
             return Err(format!("cyclic npm script delegation at scripts.{name}"));
         }
         if self.chain.len() == 16 {
             return Err("npm script delegation exceeds 16 scripts".into());
         }
+        self.chain.push(name.to_owned());
+        Ok(())
+    }
+
+    fn expand(
+        &mut self,
+        name: &str,
+        forwarded: Vec<PackageScriptShellToken>,
+    ) -> Result<(), String> {
         let command = self
             .scripts
             .get(name)
@@ -66,15 +77,43 @@ impl Planner<'_> {
             .ok_or_else(|| {
                 format!("runtime smoke requires scripts.{name} to be a string command")
             })?;
-        for hook in [format!("pre{name}"), format!("post{name}")] {
-            if self
-                .scripts
-                .get(&hook)
-                .is_some_and(|value| value.as_str().is_none_or(|text| !text.trim().is_empty()))
-            {
-                return Err(format!("scripts.{name} has lifecycle hook scripts.{hook}"));
-            }
+        self.enter(name)?;
+        self.expand_hook(name, &format!("pre{name}"))?;
+        self.expand_command(command, forwarded)?;
+        self.expand_hook(name, &format!("post{name}"))?;
+        self.chain.pop();
+        Ok(())
+    }
+
+    fn expand_hook(&mut self, event: &str, hook: &str) -> Result<(), String> {
+        let Some(value) = self.scripts.get(hook) else {
+            return Ok(());
+        };
+        let command = value.as_str().ok_or_else(|| {
+            format!("scripts.{event} has malformed lifecycle hook scripts.{hook}")
+        })?;
+        if command.trim().is_empty() {
+            return Ok(());
         }
+        if !self.include_hooks {
+            return Err(format!(
+                "scripts.{event} has lifecycle hook scripts.{hook}; use --include-npm-script-hooks for bounded native smoke"
+            ));
+        }
+        // npm runs each implicit hook body once, with no forwarded argv.
+        // Only an explicit npm command inside the body opens another lifecycle.
+        self.enter(hook)?;
+        self.expand_command(command, Vec::new())
+            .map_err(|error| format!("scripts.{hook}: {error}"))?;
+        self.chain.pop();
+        Ok(())
+    }
+
+    fn expand_command(
+        &mut self,
+        command: &str,
+        forwarded: Vec<PackageScriptShellToken>,
+    ) -> Result<(), String> {
         let forwarded_bytes = forwarded
             .iter()
             .try_fold(0_usize, |total, word| {
@@ -117,7 +156,6 @@ impl Planner<'_> {
             .last_mut()
             .expect("nonempty command")
             .extend(forwarded);
-        self.chain.push(name.to_owned());
         for words in segments {
             if words[0].unquoted != "npm" {
                 let (entry_path, arguments) = parse_migration_smoke_words(&words)?;
@@ -164,7 +202,6 @@ impl Planner<'_> {
             }
             self.expand(&target, arguments.collect())?;
         }
-        self.chain.pop();
         Ok(())
     }
 }
@@ -182,14 +219,14 @@ mod tests {
             "test:unit": "node spec.js"
         });
         let expected = ["inner", "outer arg", "", "--"];
-        let baseline = resolve(Some(&scripts), "test").unwrap();
+        let baseline = resolve(Some(&scripts), "test", false).unwrap();
         assert_eq!(baseline.steps[0].arguments, expected);
         assert_eq!(
             baseline.steps[0].label,
             "scripts.test -> scripts.verify -> scripts.test:unit"
         );
         scripts["test:unit"] = json!("franken-node run --console-only spec.js --");
-        let native = resolve(Some(&scripts), "test").unwrap();
+        let native = resolve(Some(&scripts), "test", false).unwrap();
         assert_eq!(native.steps[0].arguments, expected);
         assert_eq!(native.steps[0].entry_path, "spec.js");
     }
@@ -202,7 +239,7 @@ mod tests {
             "suite": "node suite.cjs",
             "start": "node app.mjs"
         });
-        let plan = resolve(Some(&scripts), "verify").unwrap();
+        let plan = resolve(Some(&scripts), "verify", false).unwrap();
         assert_eq!(plan.steps.len(), 3);
         assert_eq!(plan.steps[0].entry_path, "setup.cjs");
         assert!(plan.steps[0].arguments.is_empty());
@@ -210,6 +247,51 @@ mod tests {
         assert_eq!(plan.steps[1].arguments, ["unit", "two words", ""]);
         assert_eq!(plan.steps[2].entry_path, "app.mjs");
         assert_eq!(plan.steps[2].arguments, ["--port", "0"]);
+    }
+
+    #[test]
+    fn npm_lifecycle_runs_hook_bodies_once_and_forwards_only_to_the_main_event() {
+        let scripts = json!({
+            "smoke": "npm test -- 'two words' '' --",
+            "presmoke": "node record.cjs outer-before",
+            "prepresmoke": "this-command-must-not-run",
+            "postsmoke": "node record.cjs outer-after",
+            "pretest": "npm run setup",
+            "setup": "node record.cjs setup",
+            "postsetup": "node record.cjs setup-after",
+            "test": "node record.cjs unit",
+            "posttest": "node record.cjs test-after",
+        });
+        let plan = resolve(Some(&scripts), "smoke", true).unwrap();
+        let arguments: Vec<_> = plan.steps.iter().map(|step| step.arguments.as_slice()).collect();
+        assert_eq!(arguments, [
+            &["outer-before"][..], &["setup"][..], &["setup-after"][..],
+            &["unit", "two words", "", "--"][..], &["test-after"][..], &["outer-after"][..],
+        ]);
+        assert!(plan.steps.iter().all(|step| step.entry_path == "record.cjs"));
+        assert_eq!(
+            plan.steps[2].label,
+            "scripts.smoke -> scripts.test -> scripts.pretest -> scripts.setup -> scripts.postsetup"
+        );
+        assert!(resolve(Some(&scripts), "smoke", false).is_err());
+    }
+
+    #[test]
+    fn opted_in_hooks_share_the_step_budget_and_refuse_invalid_later_commands() {
+        for scripts in [
+            json!({"test":"node app.js","posttest":"node check.js && unknown-command"}),
+            json!({"test":"node app.js","pretest":"npm run test"}),
+            json!({"test":"node app.js","pretest":"npm run pretest"}),
+            json!({"test":"node app.js","posttest":false}),
+            json!({"test":"node app.js","posttest":"node check.js $VALUE"}),
+        ] {
+            assert!(resolve(Some(&scripts), "test", true).is_err(), "{scripts}");
+        }
+        let mut scripts = json!({"smoke":"", "unit":"node x.js", "preunit":"node y.js"});
+        scripts["smoke"] = json!(vec!["npm run unit"; MAX_SMOKE_STEPS / 2].join(" && "));
+        assert_eq!(resolve(Some(&scripts), "smoke", true).unwrap().steps.len(), MAX_SMOKE_STEPS);
+        scripts["postsmoke"] = json!("node extra.js");
+        assert!(resolve(Some(&scripts), "smoke", true).unwrap_err().contains("64 executable steps"));
     }
 
     #[test]
@@ -228,7 +310,7 @@ mod tests {
             json!({"test":"npm start", "start":"node app.js", "prestart":"node setup.js"}),
             json!({"test":"npm start --workspace=other", "start":"node app.js"}),
         ] {
-            assert!(resolve(Some(&scripts), "test").is_err(), "{scripts}");
+            assert!(resolve(Some(&scripts), "test", false).is_err(), "{scripts}");
         }
     }
 }
