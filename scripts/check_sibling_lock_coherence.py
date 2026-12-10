@@ -27,8 +27,11 @@ ENGINE_REF_FLAG_RE = re.compile(
 )
 
 MAX_CRATE_GENERATIONS = {
-    # 0.3.x (transitive fsqlite 0.1.19), 0.6.2 (sqlmodel 0.6.0 dev-deps only; zero normal edges),
-    # 0.7.0 (converged frankenengine-node + fastapi-rust 0.6.0). Must never sprawl to 4+.
+    # Active multi-generation debt (tracked by bd-reality-20260923-26n9r.52):
+    # - 0.3.x: published crates.io `fsqlite 0.1.19` normal dep (local frankensqlite diverged to async under 0.1.19)
+    # - 0.6.x: sibling `sqlmodel-core 0.6.0` normal dep (not yet bumped to asupersync 0.7.0)
+    # - 0.7.0: converged `frankenengine-node` + `fastapi-rust 0.6.0`
+    # Pass --strict-single-gen to enforce cardinality-1 across every crate below.
     "asupersync": 3,
     "fastapi-core": 1,
     "fastapi-http": 1,
@@ -36,6 +39,8 @@ MAX_CRATE_GENERATIONS = {
     "franken-decision": 3,
     "franken-evidence": 3,
     "fsqlite-error": 1,
+    "sqlmodel-core": 1,
+    "ftui-core": 1,
 }
 
 REQUIRED_MAIN_PUSH_WORKFLOWS = (
@@ -110,7 +115,9 @@ def check_siblings_tsv(siblings_tsv: Path, check_local_git: bool = True) -> list
     return checks
 
 
-def check_cargo_lock(cargo_lock: Path) -> list[dict[str, Any]]:
+def check_cargo_lock(
+    cargo_lock: Path, *, strict_single_gen: bool = False
+) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     if not cargo_lock.is_file():
         return [{"check": "cargo_lock_exists", "pass": False, "detail": f"missing {cargo_lock}"}]
@@ -171,14 +178,85 @@ def check_cargo_lock(cargo_lock: Path) -> list[dict[str, Any]]:
 
     for crate_name, max_gens in MAX_CRATE_GENERATIONS.items():
         vers = sorted(versions_by_name.get(crate_name, set()))
+        effective_max = 1 if strict_single_gen else max_gens
+        if not vers and crate_name in ("sqlmodel-core", "ftui-core"):
+            # Synthetic unit-test lockfiles may omit optional sibling crates.
+            continue
         checks.append(
             {
                 "check": f"cargo_lock:generation_bound:{crate_name}",
-                "pass": 1 <= len(vers) <= max_gens,
-                "detail": f"count={len(vers)} max={max_gens} versions={vers}",
+                "pass": 1 <= len(vers) <= effective_max,
+                "detail": (
+                    f"count={len(vers)} max={effective_max} "
+                    f"strict_single_gen={strict_single_gen} versions={vers}"
+                ),
             }
         )
     return checks
+
+
+def _trace_duplicate_crate_importers(
+    cargo_lock: Path, duplicate_crates: dict[str, list[str]]
+) -> dict[str, dict[str, list[str]]]:
+    """Return {crate_name: {version: sorted_importers}} for every duplicated crate."""
+    if not duplicate_crates or not cargo_lock.is_file():
+        return {}
+    parsed = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
+    importers: dict[str, dict[str, set[str]]] = {
+        crate: {ver: set() for ver in vers} for crate, vers in duplicate_crates.items()
+    }
+    for pkg in parsed.get("package", []):
+        pkg_name = pkg.get("name")
+        pkg_ver = pkg.get("version")
+        if not isinstance(pkg_name, str) or not isinstance(pkg_ver, str):
+            continue
+        pkg_label = f"{pkg_name} {pkg_ver}"
+        for dep in pkg.get("dependencies", []):
+            if not isinstance(dep, str):
+                continue
+            parts = dep.split()
+            if len(parts) >= 2 and parts[0] in importers and parts[1] in importers[parts[0]]:
+                importers[parts[0]][parts[1]].add(pkg_label)
+    return {
+        crate: {ver: sorted(srcs) for ver, srcs in ver_map.items()}
+        for crate, ver_map in importers.items()
+    }
+
+
+def _inspect_local_sibling_drift(
+    siblings_root: Path, repo_pins: dict[str, str]
+) -> dict[str, dict[str, Any]]:
+    """Compare local sibling checkout HEADs against pinned revisions (diagnostic)."""
+    drift: dict[str, dict[str, Any]] = {}
+    for repo, pinned in sorted(repo_pins.items()):
+        repo_dir = siblings_root / repo
+        if not (repo_dir / ".git").exists():
+            continue
+        head_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if head_proc.returncode != 0:
+            continue
+        head = head_proc.stdout.strip()
+        if head != pinned:
+            ahead_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-list", "--count", f"{pinned}..HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            ahead = int(ahead_proc.stdout.strip()) if ahead_proc.returncode == 0 and ahead_proc.stdout.strip().isdigit() else None
+            drift[repo] = {
+                "pinned": pinned,
+                "local_head": head,
+                "commits_ahead_of_pin": ahead,
+            }
+    return drift
 
 
 def check_workflows(workflows_dir: Path) -> list[dict[str, Any]]:
@@ -592,10 +670,11 @@ def run_checks(
     workflows_dir: Path = DEFAULT_WORKFLOWS_DIR,
     action_yml: Path = DEFAULT_ACTION_YML,
     check_local_git: bool = True,
+    strict_single_gen: bool = False,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     checks.extend(check_siblings_tsv(siblings_tsv, check_local_git=check_local_git))
-    checks.extend(check_cargo_lock(cargo_lock))
+    checks.extend(check_cargo_lock(cargo_lock, strict_single_gen=strict_single_gen))
     checks.extend(check_workflows(workflows_dir))
     engine_checks, canonical_engine_ref = check_engine_pin_coherence(
         workflows_dir=workflows_dir,
@@ -629,6 +708,10 @@ def run_checks(
             vers = sorted(versions_by_name.get(crate_name, set()))
             if len(vers) > 1:
                 duplicate_crates[crate_name] = vers
+    duplicate_crate_importers = _trace_duplicate_crate_importers(cargo_lock, duplicate_crates)
+    local_sibling_head_drift = (
+        _inspect_local_sibling_drift(ROOT.parent, repo_pins) if check_local_git else {}
+    )
 
     passing = sum(1 for c in checks if c["pass"])
     failing = len(checks) - passing
@@ -638,12 +721,15 @@ def run_checks(
         "schema_version": "franken-node/sibling-lock-coherence/v1",
         "bead_id": "bd-reality-20260923-26n9r.32",
         "gate": "sibling_lock_coherence",
+        "strict_single_gen": strict_single_gen,
         "overall_pass": overall,
         "verdict": "PASS" if overall else "FAIL",
         "locked_metadata_status": "coherent" if overall else "drift_detected",
         "failure_code": None if overall else f"ERR_SIBLING_LOCK_COHERENCE:{first_failed}",
         "repo_pins": repo_pins,
+        "local_sibling_head_drift": local_sibling_head_drift,
         "duplicate_crates": duplicate_crates,
+        "duplicate_crate_importers": duplicate_crate_importers,
         "summary": {
             "passing": passing,
             "failing": failing,
@@ -664,6 +750,11 @@ def main() -> int:
     parser.add_argument("--cargo-lock", type=Path, default=DEFAULT_CARGO_LOCK)
     parser.add_argument("--workflows-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--no-local-git", action="store_true")
+    parser.add_argument(
+        "--strict-single-gen",
+        action="store_true",
+        help="Enforce cardinality-1 across all tracked crates (fails closed on multi-gen Cargo.lock debt)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     parser.add_argument("--self-test", action="store_true", help="Run self-test")
     args = parser.parse_args()
@@ -687,6 +778,7 @@ def main() -> int:
         cargo_lock=args.cargo_lock,
         workflows_dir=args.workflows_dir,
         check_local_git=not args.no_local_git,
+        strict_single_gen=args.strict_single_gen,
     )
     if args.json:
         print(json.dumps(report, indent=2))

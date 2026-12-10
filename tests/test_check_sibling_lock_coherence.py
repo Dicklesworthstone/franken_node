@@ -502,6 +502,22 @@ dependencies = ["asupersync 0.7.0"]
         self.assertEqual(st.returncode, 0, st.stderr)
         self.assertTrue(json.loads(st.stdout)["self_test_passed"])
 
+    def test_strict_single_gen_catches_multi_gen_debt_and_traces_importers(self) -> None:
+        report = mod.run_checks(check_local_git=False, strict_single_gen=True)
+        # Current Cargo.lock carries 3-gen asupersync / franken-* debt, so strict
+        # cardinality-1 mode must fail closed and expose exact importers.
+        self.assertFalse(report["overall_pass"])
+        failed = {c["check"] for c in report["checks"] if not c["pass"]}
+        self.assertIn("cargo_lock:generation_bound:asupersync", failed)
+        self.assertIn("asupersync", report["duplicate_crate_importers"])
+        self.assertIn("0.6.2", report["duplicate_crate_importers"]["asupersync"])
+        self.assertTrue(
+            any(
+                pkg.startswith("sqlmodel-core ")
+                for pkg in report["duplicate_crate_importers"]["asupersync"]["0.6.2"]
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
