@@ -287,15 +287,21 @@ The gate is invoked:
 | **Release / default** | `--release-mode` or no flag | All required dimensions are GREEN. This is the ship gate. | Tag publication / `franken-node doctor close-condition` |
 
 Consistency mode exists so an honest RED corpus does not block every `src`
-PR. The committed artifact records 69.82%
-(`artifacts/13/compatibility_corpus_results.json`, 2026-08-26). An
-uncommitted same-protocol re-run on 2026-09-23 against engine 0dce0e734
-measured 87.32%, which is still RED. On 2026-09-25 one binary measured
-78.93% under the default `balanced` profile and 86.61% under
-`legacy-risky` (CLAIM-001 notes). Always read the current artifact rather
-than this prose. It does **not** waive the 95% floor for shipping.
-`--release-mode` remains fail-closed: L1 GREEN requires the measured
-compatibility corpus at or above 95%, plus proof-carrying effects and lockstep.
+change. The committed L1 artifact (`artifacts/13/compatibility_corpus_results.json`,
+2026-11-18, `legacy-risky` triad) measures **97.32% (545/560)** overall and
+stays **RED** because the `core` band is `249/254` (`98.03% < 99.00%`). The
+committed L2 artifact (`artifacts/oracle/l2_engine_boundary_verdict.json` and
+mirror `artifacts/oracle/l2_engine_verdict.json`, 2026-11-26) measures
+**78.58% (943/1,200)** on the stratified Test262 language slice and stays
+**RED**. Both `scripts/check_oracle_close_condition.py` and the Rust
+`ops/close_condition.rs` receipt generator consume both L1 and L2 verdict
+artifacts directly and fail closed to RED whenever either is RED, missing, or
+drifted. Always read the current artifacts rather than this prose. Consistency
+mode does **not** waive any floor for shipping. `--release-mode` remains
+fail-closed: L1 GREEN requires the measured compatibility corpus to meet all
+overall, band, and family floors plus proof-carrying effects and lockstep, and
+L2 GREEN requires both the static split contract and a passing L2 engine
+verdict artifact.
 
 Public charter metric: `artifacts/compat/corpus_pass.json` is bound to the
 same observed pass rate. `pending` / backfill notes / GREEN-while-below-floor

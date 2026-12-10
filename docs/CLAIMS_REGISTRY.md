@@ -532,10 +532,12 @@ Each claim entry uses this structure:
 - **Evidence artifact**: `artifacts/13/independent_replication_report.json`
 - **Verification command**:
   `python3 scripts/check_independent_replications_gate.py --json`
-- **Last verified**: 2026-11-11T00:00:00Z
+- **Last verified**: 2026-12-10T21:40:00Z
 - **Status**: pending (`independent_replications_passing=0` of required `2`;
-  `scripts/check_independent_replications_gate.py` rejects RFC 2606/6761
-  `example.org` placeholder URIs in `artifacts/13/independent_replication_report.json`)
+  fabricated Feb 2026 `example.org` placeholder rows and false `"PASS"` verdict
+  were purged from `artifacts/13/independent_replication_report.json` under
+  `bd-reality-20260923-26n9r.50`, and `scripts/check_independent_replications_gate.py`
+  fails closed on `0/2`)
 - **Notes**: Tracked by `bd-whxp` and `bd-reality-20260923-26n9r.16`. Remains
   `pending` until two real independent external replication campaigns publish
   non-placeholder signed evidence URIs and pass the gate.

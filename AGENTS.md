@@ -111,7 +111,7 @@ If any later section mentions legacy `dcg` paths like `src/main.rs` at repo root
 
 We only use **Cargo** in this project, NEVER any other package manager.
 
-- **Edition:** Rust 2024, with `nightly-2026-09-21` pinned in `rust-toolchain.toml`; use the same compiler for local tooling and remote RCH verification. The current published `fsqlite-pager 0.4.1` dependency enables `core_intrinsics` on x86_64; Rust 1.99 stable rejects it with E0554. Do not use `RUSTC_BOOTSTRAP` to bypass that requirement.
+- **Edition:** Rust 2024, with `nightly-2026-09-21` pinned in `rust-toolchain.toml`; use the same compiler for local tooling and remote RCH verification. The pinned published `fsqlite-pager 0.1.19` dependency enables `core_intrinsics` on x86_64; stable Rust rejects it with E0554. Do not use `RUSTC_BOOTSTRAP` to bypass that requirement.
 - **Dependency versions:** Explicit versions for stability
 - **Configuration:** Workspace at root `Cargo.toml`, with primary crate under `crates/franken-node/`
 - **Unsafe code:** Forbidden (`#![forbid(unsafe_code)]`)
@@ -366,9 +366,15 @@ CLI / config / profiles
 
 ## CI/CD Pipeline
 
-The checked-in CI for this repository is gate-oriented and path-scoped. Do **not** assume an old monolithic `check` / `coverage` / `dist` pipeline exists here; the authoritative source is the live set of workflow files under `.github/workflows/`.
+### STRICT POLICY: NO GITHUB ACTIONS — `/dsr` ONLY (ABSOLUTE)
 
-### Workflow Families
+**We NEVER use GitHub Actions for CI, releases, or ANYTHING ELSE in `franken_node`. We ONLY ever use `/dsr`.**
+
+- **GitHub Actions stays disabled (`enabled: false`) intentionally.** Do NOT enable GitHub Actions on `Dicklesworthstone/franken_node`, do NOT treat `actions/permissions: {"enabled": false}` or absent GitHub Actions runs as an outage/bug, and do NOT design CI, gating, or release workflows around GitHub Actions.
+- **All CI, build verification, and release automation runs via `/dsr`** (alongside local/RCH verification commands and `scripts/check_*.py` gates).
+- Any checked-in files under `.github/workflows/` are legacy static reference definitions only (still checked statically by scripts such as `scripts/check_sibling_lock_coherence.py`, never executed on GitHub Actions).
+
+### Legacy Workflow Reference Families (Static Only — Executed Locally / via `/dsr`, Never on GitHub Actions)
 
 | Workflow family | Examples in this repo | Purpose |
 |----------------|-----------------------|---------|
@@ -412,7 +418,7 @@ python3 scripts/<relevant-gate>.py --json
 
 ## Release Process
 
-Do **not** assume historical release automation details still apply here. This checkout currently exposes product packaging and release-adjacent surfaces through:
+**Releases use `/dsr` ONLY — NEVER GitHub Actions.** Do **not** rely on GitHub Actions workflows (such as `.github/workflows/dist.yml`) to cut or verify releases. This checkout exposes product packaging and release-adjacent surfaces through:
 
 - `Cargo.toml` versioning for the Rust workspace
 - `packaging/profiles.toml` for `local`, `dev`, and `enterprise` packaging defaults used by packaging/release tooling, not the current runtime config selector
@@ -421,7 +427,7 @@ Do **not** assume historical release automation details still apply here. This c
 
 ### Release Reality Check
 
-- Before editing release docs or automation, inspect the live `.github/workflows/` directory and current tags rather than assuming a `release-automation.yml` or `dist.yml` pipeline exists.
+- All release builds, packaging, and publishing run exclusively through **`/dsr`** — never through GitHub Actions.
 - Before changing installer or packaging behavior, reconcile the README, `packaging/profiles.toml`, CLI flags, and any release verification tests.
 - If a task requires publishing, keep `main` authoritative and sync `main:master` only because this repository still preserves `master` for legacy URL compatibility.
 

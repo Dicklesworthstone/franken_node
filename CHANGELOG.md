@@ -7,9 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Per-vector test data has its own log in [`vectors/CHANGELOG.md`](vectors/CHANGELOG.md).
 
-Scope window: 2026-04-25 through HEAD
-[`07d1e66af`](https://github.com/Dicklesworthstone/franken_node/commit/07d1e66afbe026718fc853b7f5bc55cbb74a5110)
-(2026-08-19), with the previous Unreleased cut ending 2026-05-16.
+Scope: tracks published GitHub Releases (`v0.1.0` on 2026-05-29 and `v0.2.0` on
+2026-10-04) plus ongoing `main` development (`Cargo.toml` workspace version
+`0.2.0`). Historical pre-`v0.2.0` Unreleased windows (2026-04-25 through
+2026-08-19) are preserved below for auditability.
 
 This file tracks the `frankenengine-node` Rust crate (binary
 `franken-node`) and its companion crates `franken-security-macros` and
@@ -20,9 +21,9 @@ tracker (`br-…` / `bd-…` IDs stored under `.beads/`).
 
 | Version | Kind | Date | Summary |
 |---------|------|------|---------|
-| `main` @ [`07d1e66af`](https://github.com/Dicklesworthstone/franken_node/commit/07d1e66afbe026718fc853b7f5bc55cbb74a5110) | Unreleased `main` tip (not a tag, not a Release) | 2026-08-19 | Current window: lockstep observations, host-effect ledger v2, janitor docs-reorg. |
-| [`v0.2.0`](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.2.0) | Published GitHub Release | 2026-10-04 | Everything on `main` since v0.1.0, plus the trust-registry anti-rollback fixes below; built against franken_engine v0.2.0. |
-| [`v0.1.0`](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.1.0) | Published GitHub Release | 2026-05-29 | Only GitHub Release in this repo. Tag points at [`08e1edf11`](https://github.com/Dicklesworthstone/franken_node/commit/08e1edf11f262693202d6466ba2392de9f3f3e4b). |
+| `main` (post-`v0.2.0`) | Unreleased `main` development (Cargo `0.2.0`, not a Release tag) | 2026-10-05 – present | Post-`v0.2.0` work: triad compat corpus (`97.32%`, RED on `core` band), live Test262 L2 slice (`78.58%`, RED), interleaved triad perf benchmarks, and reality-check gap closures. |
+| [`v0.2.0`](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.2.0) | Published GitHub Release | 2026-10-04 | Everything on `main` since `v0.1.0`, plus the trust-registry anti-rollback fixes below; built against `franken_engine v0.2.0`. |
+| [`v0.1.0`](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.1.0) | Published GitHub Release | 2026-05-29 | Initial GitHub Release in this repo. Tag points at [`08e1edf11`](https://github.com/Dicklesworthstone/franken_node/commit/08e1edf11f262693202d6466ba2392de9f3f3e4b). |
 
 ## [0.2.0] - 2026-10-04
 
@@ -76,18 +77,13 @@ Windows x86_64 MSVC.
   registry, so a rejected concurrent persist leaves the incident without a
   registry change.
 
-## [Unreleased]
+## [Historical Pre-v0.2.0 Windows]
 
-Two windows live under this heading. The **current window** is 2026-05-17
-through [`07d1e66af`](https://github.com/Dicklesworthstone/franken_node/commit/07d1e66afbe026718fc853b7f5bc55cbb74a5110)
-(2026-08-19): 1,303 non-merge commits after the previous changelog cut.
-Cargo remains `0.1.0`. The only GitHub Release in this repo is
-[`v0.1.0`](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.1.0)
-(published 2026-05-29; the `v0.1.0` tag points at
-[`08e1edf11`](https://github.com/Dicklesworthstone/franken_node/commit/08e1edf11f262693202d6466ba2392de9f3f3e4b)).
-There is no later tag and no later Release.
-
-The previous window (2026-04-25 through 2026-05-16) is preserved below it.
+The two historical pre-`v0.2.0` Unreleased windows (2026-05-17 through
+[`07d1e66af`](https://github.com/Dicklesworthstone/franken_node/commit/07d1e66afbe026718fc853b7f5bc55cbb74a5110)
+on 2026-08-19, and 2026-04-25 through 2026-05-16 below it) were subsequently
+shipped in `v0.2.0` (2026-10-04) and are preserved below verbatim for
+historical traceability.
 
 ### Delivered capability
 

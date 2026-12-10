@@ -394,9 +394,9 @@ them. The receipt records source inputs, not a successful build or qualification
 
 The Cargo workspace package is named `frankenengine-node`; the produced
 binary is named `franken-node`. `rust-toolchain.toml` selects
-`nightly-2026-09-21` with clippy and rustfmt. The current published
-`fsqlite-pager 0.4.1` dependency requires nightly intrinsics on x86_64;
-Rust 1.99 stable fails with E0554. This is a compiler requirement, not a
+`nightly-2026-09-21` with clippy and rustfmt. The pinned published
+`fsqlite-pager 0.1.19` dependency requires nightly intrinsics on x86_64;
+stable Rust fails with E0554. This is a compiler requirement, not a
 completed source-build qualification. The workspace uses Rust 2024 and
 forbids unsafe code.
 
@@ -4545,7 +4545,7 @@ Profile selection changes concrete behavior. The salient differences:
 | Allowlisted process metadata reads in native entrypoint code (`process.argv`, `process.platform`) | denied unless `runtime.allow_process_shape=true` | denied unless `runtime.allow_process_shape=true` | allowed unless `runtime.allow_process_shape=false` |
 | `process.env` reads | denied | denied | denied (no profile grants them yet) |
 | Pure builtins (JSON, Error, Number, `path` string operations) | allowed | allowed | allowed |
-| Compatibility corpus pass rate (560 cases, 2026-09-26, same binary, back to back) | 70.71%: the same as balanced except `http` 3/50, since strict grants no network egress | 78.93% (fs 2/50) | 86.61% |
+| Compatibility corpus pass rate (560 cases; committed `artifacts/13/compatibility_corpus_results.json` is `legacy-risky` on 2026-11-18; back-to-back 3-profile comparison was last measured 2026-09-26) | 70.71% (2026-09-26 snapshot; `http` 3/50 because `strict` denies network egress) | 78.93% (2026-09-26 snapshot; `fs` 2/50 because guest writes require `filesystem_write_roots`) | **97.32% (545/560, 2026-11-18 committed triad; RED because `core` is 249/254 = 98.03% < 99.0%)** (up from 86.61% on 2026-09-26) |
 | SSRF default | block | block | block |
 | Safe-mode auto-entry on crash-loop | after 3 validated native engine panics for one entrypoint in 60 s; a `deploy` policy can then roll back to a verified known-good release | same | same |
 | Camouflage severity threshold for risk bump (`trust scan --deep` release-history drift) | 0.50 | 0.67 | 0.90 (`trust observe` findings use the card's fixed 0.50) |
