@@ -139,11 +139,22 @@ impl CapturedEngineResolver {
         independent_graph_pin: &str,
         parser_options: ParserOptions,
     ) -> Result<Self, CaptureError> {
-        let validated = PinnedModuleRegistry::validate_source_closure(
+        let validated = match PinnedModuleRegistry::validate_source_closure(
             &graph,
             independent_graph_pin,
             native_builtin_provider,
-        )?;
+        ) {
+            Ok(validated) => validated,
+            Err(err) => {
+                if err.code == "ERR_MODULE_REGISTRY_INCOMPLETE"
+                    && let Some(parse_err) =
+                        Self::confirm_engine_parse_error(&graph, &parser_options)
+                {
+                    return Err(parse_err);
+                }
+                return Err(err);
+            }
+        };
         let mut preparer = SourcePreparer::with_parser_options(parser_options);
         preparer.precompute_parallel(&graph);
         let registry = PinnedModuleRegistry::new_with_validated_closure_and_kind_resolver(
@@ -154,6 +165,54 @@ impl CapturedEngineResolver {
         let mut resolver = Self::from_registry(registry);
         resolver.prepared_sources = preparer.finish();
         Ok(resolver)
+    }
+
+    /// When a sealed graph fails closure solely because tree-sitter flagged
+    /// `JAVASCRIPT_PARSE_ERROR` (with no unresolved edges or dynamic-loader
+    /// diagnostics), confirm the failure against the real sibling engine parser
+    /// so genuine ECMAScript syntax errors surface `ERR_MODULE_ENGINE_PARSE`
+    /// instead of masking them behind `ERR_MODULE_REGISTRY_INCOMPLETE`.
+    /// Never admits execution: if the engine parser accepts the source despite
+    /// the static graph error, returns `None` so closure still fails closed.
+    fn confirm_engine_parse_error(
+        graph: &CapturedModuleGraph,
+        parser_options: &ParserOptions,
+    ) -> Option<CaptureError> {
+        let report = graph.report();
+        if report.diagnostics.is_empty()
+            || !report
+                .diagnostics
+                .iter()
+                .all(|diag| diag.code == "JAVASCRIPT_PARSE_ERROR")
+            || !report
+                .edges
+                .iter()
+                .all(|edge| edge.state == super::EdgeState::Resolved)
+        {
+            return None;
+        }
+        for diag in &report.diagnostics {
+            let module = report.modules.iter().find(|m| m.id == diag.module)?;
+            if module.source_language != SourceLanguage::JavaScript {
+                continue;
+            }
+            let bytes = graph.source_bytes(&diag.module)?;
+            let source = std::str::from_utf8(bytes).ok()?;
+            let explicit = match module.format_hint.as_str() {
+                "module" => Some(ModuleKind::EsModule),
+                "commonjs" => Some(ModuleKind::CommonJs),
+                _ => None,
+            };
+            if let Err(parse_err) = detect_kind_with_options(source, explicit, parser_options)
+                && matches!(
+                    parse_err.code,
+                    "ERR_MODULE_ENGINE_PARSE" | "ERR_MODULE_ENGINE_PARSE_LIMIT"
+                )
+            {
+                return Some(parse_err);
+            }
+        }
+        None
     }
 
     /// Lightweight construction for best-effort non-frozen runtime attribution.
@@ -7586,8 +7645,15 @@ export enum Label { Ready = 'ready', Done = 'done' }
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
             let root = tempfile::tempdir().unwrap();
             put(root.path(), "app.cjs", "require('platform-kit');");
-            put(root.path(), "node_modules/platform-kit/package.json", r#"{"main":"index.cjs"}"#);
-            put(root.path(), "node_modules/platform-kit/index.cjs", r#"
+            put(
+                root.path(),
+                "node_modules/platform-kit/package.json",
+                r#"{"main":"index.cjs"}"#,
+            );
+            put(
+                root.path(),
+                "node_modules/platform-kit/index.cjs",
+                r#"
 function common(mode) {
     let request;
     if (mode) { request = './fast.cjs'; } else { request = './portable.cjs'; }
@@ -7603,12 +7669,19 @@ moduleFor(false).then(function(portable) {
     console.log(portable.default);
     return moduleFor(true);
 }).then(function(fast) { console.log(fast.default); });
-"#);
+"#,
+            );
             for name in ["fast", "portable"] {
-                put(root.path(), &format!("node_modules/platform-kit/{name}.cjs"),
-                    &format!("module.exports={{name:'{name}'}};"));
-                put(root.path(), &format!("node_modules/platform-kit/{name}.mjs"),
-                    &format!("export default '{name}-esm';"));
+                put(
+                    root.path(),
+                    &format!("node_modules/platform-kit/{name}.cjs"),
+                    &format!("module.exports={{name:'{name}'}};"),
+                );
+                put(
+                    root.path(),
+                    &format!("node_modules/platform-kit/{name}.mjs"),
+                    &format!("export default '{name}-esm';"),
+                );
             }
             let reference = node_reference_output(root.path(), "app.cjs");
             assert_eq!(reference, "fast portable true\nportable-esm\nfast-esm\n");
@@ -7616,18 +7689,38 @@ moduleFor(false).then(function(portable) {
             assert!(graph.report().fully_resolved);
             assert_eq!(graph.report().modules.len(), 6);
             let encoded = capsule::encode(&graph).unwrap();
-            std::fs::rename(root.path().join("node_modules"), root.path().join("retired_modules")).unwrap();
-            put(root.path(), "app.cjs", "throw Error('live entry reopened');");
+            std::fs::rename(
+                root.path().join("node_modules"),
+                root.path().join("retired_modules"),
+            )
+            .unwrap();
+            put(
+                root.path(),
+                "app.cjs",
+                "throw Error('live entry reopened');",
+            );
             let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
             assert_eq!(replayed.report(), graph.report());
             let result = execute_module_graph_with_policy_for_test(
-                root.path(), replayed, lane,
+                root.path(),
+                replayed,
+                lane,
                 Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
-                    RuntimeCapability::ModuleLoad, RuntimeCapability::Timer,
-                ]))), || {},
-            ).expect("captured package executes after retirement");
-            assert_eq!(result.console_output.iter().map(|line| line.message.as_str()).collect::<Vec<_>>(),
-                       reference.lines().collect::<Vec<_>>(), "{lane:?}");
+                    RuntimeCapability::ModuleLoad,
+                    RuntimeCapability::Timer,
+                ]))),
+                || {},
+            )
+            .expect("captured package executes after retirement");
+            assert_eq!(
+                result
+                    .console_output
+                    .iter()
+                    .map(|line| line.message.as_str())
+                    .collect::<Vec<_>>(),
+                reference.lines().collect::<Vec<_>>(),
+                "{lane:?}"
+            );
         }
     }
 
@@ -10159,5 +10252,44 @@ import('node:buffer').then(
                 format!("franken-engine/native-builtin/v1:{canonical}")
             );
         }
+    }
+
+    #[test]
+    fn confirmed_javascript_syntax_errors_surface_engine_parse_error_after_pin_validation() {
+        for source in ["var 123 = 1;", "var break = 1;", "const = 1;"] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "broken.js", source);
+            let graph = capture(root.path(), "broken.js", GraphOptions::default()).unwrap();
+            let pin = graph.report().input_hash.clone();
+
+            // Pin mismatch must still fail before engine parse confirmation.
+            let bad_pin = format!("sha256:{}", "0".repeat(64));
+            assert_eq!(
+                CapturedEngineResolver::new(graph.clone(), &bad_pin)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_PIN_MISMATCH",
+                "{source}"
+            );
+
+            // Confirmed syntax error must surface ERR_MODULE_ENGINE_PARSE rather than
+            // masking the SyntaxError behind ERR_MODULE_REGISTRY_INCOMPLETE.
+            assert_eq!(
+                CapturedEngineResolver::new(graph, &pin).err().unwrap().code,
+                "ERR_MODULE_ENGINE_PARSE",
+                "{source}"
+            );
+        }
+
+        // Dynamic code / loader refusal must remain ERR_MODULE_REGISTRY_INCOMPLETE.
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dyn.js", "eval('1+1');");
+        let graph = capture(root.path(), "dyn.js", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        assert_eq!(
+            CapturedEngineResolver::new(graph, &pin).err().unwrap().code,
+            "ERR_MODULE_REGISTRY_INCOMPLETE"
+        );
     }
 }

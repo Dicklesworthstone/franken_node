@@ -2116,7 +2116,9 @@ fn branch_string_binding<'tree, 'source>(
         return None;
     }
     let declarator = only_branch_child(statement, budget)?;
-    if declarator.kind() != "variable_declarator" || declarator.child_by_field_name("value").is_some() {
+    if declarator.kind() != "variable_declarator"
+        || declarator.child_by_field_name("value").is_some()
+    {
         return None;
     }
     let declaration = declarator.child_by_field_name("name")?;
@@ -2143,7 +2145,10 @@ fn branch_string_binding<'tree, 'source>(
             if alternative.kind() != "else_clause" {
                 return None;
             }
-            (arm.child_by_field_name("consequence")?, Some(only_branch_child(alternative, budget)?))
+            (
+                arm.child_by_field_name("consequence")?,
+                Some(only_branch_child(alternative, budget)?),
+            )
         } else {
             (arm, None)
         };
@@ -2167,7 +2172,13 @@ fn branch_string_binding<'tree, 'source>(
             None => break,
         }
     }
-    Some(BranchStringBinding { spelling, declaration, branch, scope, assignments })
+    Some(BranchStringBinding {
+        spelling,
+        declaration,
+        branch,
+        scope,
+        assignments,
+    })
 }
 
 /// Private object and dense array literals can hold finite module choices without becoming
@@ -2394,7 +2405,8 @@ impl<'source> ConstStringBindings<'source> {
             let node = cursor.node();
             let erased = language.is_typescript()
                 && (*type_context.last().expect("root context") || erased_region(node));
-            if !erased && node.kind() == "lexical_declaration"
+            if !erased
+                && node.kind() == "lexical_declaration"
                 && let Some(candidate) = branch_string_binding(node, source, budget)
             {
                 if branch_writes.len() + candidate.assignments.len() > MAX_SITES {
@@ -2632,13 +2644,20 @@ impl<'source> ConstStringBindings<'source> {
                         &mut inference_budget,
                     )?;
                     for candidate in branch_candidates {
-                        if non_reads.get(candidate.spelling) != Some(&Some(candidate.declaration.id())) {
+                        if non_reads.get(candidate.spelling)
+                            != Some(&Some(candidate.declaration.id()))
+                        {
                             continue;
                         }
                         let mut alternatives = BTreeSet::new();
                         let complete = candidate.assignments.iter().all(|(_, value)| {
                             let Some(strings) = finite_strings(
-                                *value, source, &bindings, &mut inference_budget, 0, None,
+                                *value,
+                                source,
+                                &bindings,
+                                &mut inference_budget,
+                                0,
+                                None,
                             ) else {
                                 return false;
                             };
@@ -2646,12 +2665,15 @@ impl<'source> ConstStringBindings<'source> {
                             alternatives.len() <= MAX_STRING_ALTERNATIVES
                         });
                         if complete {
-                            bindings.values.insert(candidate.spelling, ConstStringValue {
-                                alternatives,
-                                available_after: candidate.branch.end_byte(),
-                                scope_end: candidate.scope.end_byte(),
-                                eager_scope: Some(candidate.scope.id()),
-                            });
+                            bindings.values.insert(
+                                candidate.spelling,
+                                ConstStringValue {
+                                    alternatives,
+                                    available_after: candidate.branch.end_byte(),
+                                    scope_end: candidate.scope.end_byte(),
+                                    eager_scope: Some(candidate.scope.id()),
+                                },
+                            );
                         }
                     }
                     // A local const may combine the proved parameter with a
@@ -5197,6 +5219,8 @@ impl PassiveFunctionMethods {
                             || passive_method_use(method, source))
                     {
                         result.allowed.insert(node.id());
+                    } else if passive_function_inspection(node, source) {
+                        result.allowed.insert(node.id());
                     } else {
                         result.valid = false;
                     }
@@ -5236,6 +5260,68 @@ impl PassiveFunctionMethods {
             }
         }
     }
+}
+
+fn passive_function_inspection(node: Node<'_>, source: &str) -> bool {
+    // 1. `typeof Function` yields a primitive string without exposing or invoking Function.
+    if loader_typeof_probe(node) {
+        return true;
+    }
+    // 2. `expr instanceof Function` (RHS only) yields a boolean without invoking Function.
+    let mut cur = node;
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if wrapper_operand(parent).is_some_and(|operand| operand.id() == cur.id()) {
+            cur = parent;
+            continue;
+        }
+        if parent.kind() == "binary_expression"
+            && parent
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "instanceof")
+            && parent
+                .child_by_field_name("right")
+                .is_some_and(|right| right.id() == cur.id())
+        {
+            return true;
+        }
+        // 3. `typeof Function.prototype` or strict identity `===`/`!==` against `Function.prototype`.
+        // Loose equality (`==`/`!=`) is deliberately excluded because it can invoke coercion hooks.
+        if named_member(parent, "prototype", source)
+            && !passive_method_optional(parent)
+            && parent
+                .child_by_field_name("object")
+                .is_some_and(|object| object.id() == cur.id())
+        {
+            if loader_typeof_probe(parent) {
+                return true;
+            }
+            let mut proto = parent;
+            for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+                let Some(proto_parent) = proto.parent() else {
+                    return false;
+                };
+                if wrapper_operand(proto_parent).is_some_and(|operand| operand.id() == proto.id()) {
+                    proto = proto_parent;
+                    continue;
+                }
+                return proto_parent.kind() == "binary_expression"
+                    && proto_parent
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| matches!(op.kind(), "===" | "!=="))
+                    && (proto_parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left.id() == proto.id())
+                        || proto_parent
+                            .child_by_field_name("right")
+                            .is_some_and(|right| right.id() == proto.id()));
+            }
+        }
+        break;
+    }
+    false
 }
 
 fn passive_method_optional(node: Node<'_>) -> bool {
@@ -5807,7 +5893,11 @@ fn concatenate_strings(
 /// Follow an eager read back to the block or program where its value was
 /// initialized. A closure or class field can run before a textually earlier
 /// assignment. Unknown ancestors cannot establish this execution order.
-fn eager_string_read(mut node: Node<'_>, scope: usize, budget: &mut FiniteStringBudget) -> Option<()> {
+fn eager_string_read(
+    mut node: Node<'_>,
+    scope: usize,
+    budget: &mut FiniteStringBudget,
+) -> Option<()> {
     loop {
         budget.expression.nodes = budget.expression.nodes.checked_sub(1)?;
         node = node.parent()?;
@@ -9939,7 +10029,10 @@ locate('./asset.cjs');
         ] {
             assert_eq!(
                 scan_source_requests(source, language),
-                choices.into_iter().map(|choice| Some(choice.to_owned())).collect::<Vec<_>>(),
+                choices
+                    .into_iter()
+                    .map(|choice| Some(choice.to_owned()))
+                    .collect::<Vec<_>>(),
                 "{source}"
             );
         }
@@ -9965,14 +10058,21 @@ locate('./asset.cjs');
             "var name; if(mode) name='./a'; else name='./b'; require(name);",
             "let name; if(mode) name='./a'; else name='./b'; n\\u0061me='./hidden'; require(name);",
         ] {
-            assert_eq!(scan_source_requests(source, SourceLanguage::JavaScript), [None], "{source}");
+            assert_eq!(
+                scan_source_requests(source, SourceLanguage::JavaScript),
+                [None],
+                "{source}"
+            );
         }
         let mut source = "let name; ".to_owned();
         for index in 0..MAX_STRING_ALTERNATIVES {
             source.push_str(&format!("if(f{index}) name='./{index}'; else "));
         }
         source.push_str("name='./last'; require(name);");
-        assert_eq!(scan_source_requests(&source, SourceLanguage::JavaScript), [None]);
+        assert_eq!(
+            scan_source_requests(&source, SourceLanguage::JavaScript),
+            [None]
+        );
     }
 
     #[test]
@@ -9981,38 +10081,76 @@ locate('./asset.cjs');
 
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "app.cjs", "require('adapter-kit');");
-        put(root.path(), "node_modules/adapter-kit/package.json", r#"{"main":"index.cjs"}"#);
-        put(root.path(), "node_modules/adapter-kit/index.cjs", r#"
+        put(
+            root.path(),
+            "node_modules/adapter-kit/package.json",
+            r#"{"main":"index.cjs"}"#,
+        );
+        put(
+            root.path(),
+            "node_modules/adapter-kit/index.cjs",
+            r#"
 let request;
 if (process.argv[2] === 'fast') { request = './native.cjs'; }
 else { request = './portable.cjs'; }
 console.log(require(request));
-"#);
+"#,
+        );
         for name in ["native", "portable"] {
-            put(root.path(), &format!("node_modules/adapter-kit/{name}.cjs"),
-                &format!("module.exports='{name}';"));
+            put(
+                root.path(),
+                &format!("node_modules/adapter-kit/{name}.cjs"),
+                &format!("module.exports='{name}';"),
+            );
         }
         for (mode, expected) in [("fast", "native"), ("small", "portable")] {
             let output = std::process::Command::new("node")
-                .current_dir(root.path()).args(["app.cjs", mode])
-                .env_remove("NODE_OPTIONS").env_remove("NODE_PATH").output().unwrap();
+                .current_dir(root.path())
+                .args(["app.cjs", mode])
+                .env_remove("NODE_OPTIONS")
+                .env_remove("NODE_PATH")
+                .output()
+                .unwrap();
             assert!(output.status.success(), "{output:?}");
-            assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), expected);
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim_end(),
+                expected
+            );
         }
         let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
-        assert!(graph.report().fully_resolved, "{:?}", graph.report().diagnostics);
+        assert!(
+            graph.report().fully_resolved,
+            "{:?}",
+            graph.report().diagnostics
+        );
         assert_eq!(graph.report().modules.len(), 4);
         let pin = graph.report().input_hash.clone();
         let encoded = super::capsule::encode(&graph).unwrap();
-        std::fs::rename(root.path().join("node_modules"), root.path().join("retired_modules")).unwrap();
-        put(root.path(), "app.cjs", "throw Error('live entry reopened');");
+        std::fs::rename(
+            root.path().join("node_modules"),
+            root.path().join("retired_modules"),
+        )
+        .unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            "throw Error('live entry reopened');",
+        );
         let replayed = super::capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
         assert_eq!(replayed.report(), graph.report());
         let registry = PinnedModuleRegistry::new(replayed, &pin).unwrap();
-        let package = registry.lookup(Some(registry.entrypoint()), "adapter-kit", RequestStyle::Require).unwrap();
+        let package = registry
+            .lookup(
+                Some(registry.entrypoint()),
+                "adapter-kit",
+                RequestStyle::Require,
+            )
+            .unwrap();
         for name in ["native", "portable"] {
             let request = format!("./{name}.cjs");
-            let target = registry.lookup(Some(package.id()), &request, RequestStyle::Require).unwrap();
+            let target = registry
+                .lookup(Some(package.id()), &request, RequestStyle::Require)
+                .unwrap();
             assert_eq!(target.source(), format!("module.exports='{name}';"));
         }
         for (from, request, style) in [
@@ -10020,8 +10158,14 @@ console.log(require(request));
             (package.id(), "./native.cjs", RequestStyle::Import),
             (package.id(), "./unknown.cjs", RequestStyle::Require),
         ] {
-            assert_eq!(registry.lookup(Some(from), request, style).err().unwrap().code,
-                       "ERR_MODULE_REGISTRY_ROUTE");
+            assert_eq!(
+                registry
+                    .lookup(Some(from), request, style)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_ROUTE"
+            );
         }
     }
 
@@ -10032,17 +10176,35 @@ console.log(require(request));
         put(root.path(), "b.cjs", "module.exports='b';");
         for (operation, code) in [
             ("eval(source);", "DYNAMIC_CODE_OR_LOADER"),
-            ("with (settings) { observe(); }", "UNSUPPORTED_JAVASCRIPT_SURFACE"),
+            (
+                "with (settings) { observe(); }",
+                "UNSUPPORTED_JAVASCRIPT_SURFACE",
+            ),
         ] {
-            put(root.path(), "app.cjs", &format!(
-                "let name; if(flag) name='./a.cjs'; else name='./b.cjs'; {operation} require(name);"
-            ));
+            put(
+                root.path(),
+                "app.cjs",
+                &format!(
+                    "let name; if(flag) name='./a.cjs'; else name='./b.cjs'; {operation} require(name);"
+                ),
+            );
             let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             assert!(!graph.report().fully_resolved, "{operation}");
-            assert!(graph.report().diagnostics.iter().any(|notice| notice.code == code));
+            assert!(
+                graph
+                    .report()
+                    .diagnostics
+                    .iter()
+                    .any(|notice| notice.code == code)
+            );
             let pin = graph.report().input_hash.clone();
-            assert_eq!(registry::PinnedModuleRegistry::new(graph, &pin).err().unwrap().code,
-                       "ERR_MODULE_REGISTRY_INCOMPLETE");
+            assert_eq!(
+                registry::PinnedModuleRegistry::new(graph, &pin)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_INCOMPLETE"
+            );
         }
     }
 
@@ -13712,6 +13874,55 @@ else{module.exports=load('./library.cjs');}
                         .iter()
                         .any(|edge| edge.state == EdgeState::NonLiteral),
                 "method recognition must not hide an unproved loader: {source}",
+            );
+        }
+    }
+
+    #[test]
+    fn passive_function_inspections_admit_readonly_checks_and_reject_coercion_or_escape() {
+        for source in [
+            "console.log(typeof Function);",
+            "console.log(typeof (Function));",
+            "function f() {} console.log(f instanceof Function);",
+            "console.log(typeof Function.prototype);",
+            "function f() {} console.log(Object.getPrototypeOf(f) === Function.prototype);",
+            "function f() {} console.log(Function.prototype !== Object.getPrototypeOf(f));",
+        ] {
+            let (_, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed, "{source}");
+            assert!(
+                notices.is_empty(),
+                "passive read-only Function inspection should be admitted: {source}: {notices:?}"
+            );
+        }
+
+        for source in [
+            "function f() {} console.log(Object.getPrototypeOf(f) == Function.prototype);",
+            "function f() {} console.log(Object.getPrototypeOf(f) != Function.prototype);",
+            "console.log(Function instanceof Object);",
+            "const proto = Function.prototype; console.log(proto === Function.prototype);",
+            "console.log(Function.prototype.constructor === Function);",
+            "function shadowed(Function) { return typeof Function; }",
+            "const Function = 1; console.log(typeof Function);",
+        ] {
+            let (_, notices, _) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::TypeScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(
+                notices
+                    .iter()
+                    .any(|notice| notice.code == "DYNAMIC_CODE_OR_LOADER"),
+                "unsafe Function use must remain rejected: {source}: {notices:?}"
             );
         }
     }

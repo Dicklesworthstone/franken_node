@@ -9,7 +9,7 @@
       "readme_claim": "~3.8k e2e (badge + Testing section)"
     },
     "inline_tests_behind_inline_lane": {
-      "value": 25034,
+      "value": 25036,
       "kind": "count",
       "tolerance_pct": 30,
       "readme_claim": "~21k inline (badge + Testing section)"

@@ -11,11 +11,11 @@
     },
     {
       "claim_id": "inline_tests_behind_inline_lane",
-      "evidence_digest": "sha256:9b091a1838d135914588c5db35caeb40a7ed5d0c384513dafefefb06e2c78579",
+      "evidence_digest": "sha256:cac552f04fd1c738c41cc26fe5793cee78e8e143648f05098ae6edb21ce6e074",
       "kind": "count",
       "readme_claim": "~21k inline (badge + Testing section)",
-      "readme_value": 25034,
-      "recomputed_value": 25034,
+      "readme_value": 25036,
+      "recomputed_value": 25036,
       "tolerance_bp": 3000
     },
     {
@@ -64,12 +64,12 @@
       "tolerance_bp": 0
     }
   ],
-  "corpus_digest": "sha256:02c394ec8bf1f0a385df4a34e915a10710a785b88c0cfd975b5e3dbc9a7ef735",
+  "corpus_digest": "sha256:3b3dd7f8ce12eda32004ff42de2e6aaa74691b9dccfa965838932d367f95631f",
   "generated_at": "1970-01-01T00:00:00Z",
   "schema_version": "franken-node/honesty-manifest/v1",
   "signature": {
     "algorithm": "ed25519",
-    "signature_hex": "f9fca84df244b7edbae1142a42052ddedff51787cf799678b1a40236e8e28707b3aef804eccbdd6acc6648f4436d59496d429fd03ece2adad5021f1b314a6b09",
+    "signature_hex": "635473a478ca58c04313d83c5fe39da4711fffb12f333dd611c72814173c8cc2299713f35b890d6f2be1c3acba2fc84549a8423975b0c9920aaf200e15645906",
     "signer_key_id": "franken-node-honesty-manifest-harness-v1",
     "signer_public_key_hex": "4167956643ed517314715a1aaf53daafcc52baa05ef36cc4295a1a1a65f769fa"
   }

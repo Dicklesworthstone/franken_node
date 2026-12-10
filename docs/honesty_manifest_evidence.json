@@ -3814,7 +3814,7 @@
           "source": "crates/franken-node/src/supply_chain/module_engine_preparation.rs"
         },
         {
-          "count": 131,
+          "count": 132,
           "source": "crates/franken-node/src/supply_chain/module_engine_resolver.rs"
         },
         {
@@ -3850,7 +3850,7 @@
           "source": "crates/franken-node/src/supply_chain/module_resolution_graph.rs"
         },
         {
-          "count": 173,
+          "count": 174,
           "source": "crates/franken-node/src/supply_chain/module_source_graph.rs"
         },
         {
