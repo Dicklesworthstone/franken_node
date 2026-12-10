@@ -2,20 +2,20 @@
   "claims": [
     {
       "claim_id": "integration_tests_run_by_cargo_test",
-      "evidence_digest": "sha256:c9bfe3d75c89c60e214c940659a1311d931719d7063303680b51108dbd17dc0e",
+      "evidence_digest": "sha256:270d556aa912284792c07313f2cd0ee819ce33004f21ef67960077d31bd4014e",
       "kind": "count",
       "readme_claim": "~3.8k e2e (badge + Testing section)",
-      "readme_value": 3750,
-      "recomputed_value": 3756,
+      "readme_value": 4876,
+      "recomputed_value": 4876,
       "tolerance_bp": 3000
     },
     {
       "claim_id": "inline_tests_behind_inline_lane",
-      "evidence_digest": "sha256:69e5e3e1c09aeef10613b2f4b556b0f937c7142623ff2cfad432b5f986499a1c",
+      "evidence_digest": "sha256:9b091a1838d135914588c5db35caeb40a7ed5d0c384513dafefefb06e2c78579",
       "kind": "count",
       "readme_claim": "~21k inline (badge + Testing section)",
-      "readme_value": 21610,
-      "recomputed_value": 21621,
+      "readme_value": 25034,
+      "recomputed_value": 25034,
       "tolerance_bp": 3000
     },
     {
@@ -29,11 +29,11 @@
     },
     {
       "claim_id": "validators",
-      "evidence_digest": "sha256:7716103173dea522d76be15e4dde6132ae9ac0d62df76e748bf65f8b79f2330f",
+      "evidence_digest": "sha256:e542b021f7a11c9910c56bcf6c1a4b9790fda6d59783be5798a59a88b048b8e1",
       "kind": "count",
       "readme_claim": "430+ / ~436 scripts/check_*.py",
-      "readme_value": 437,
-      "recomputed_value": 437,
+      "readme_value": 444,
+      "recomputed_value": 444,
       "tolerance_bp": 2000
     },
     {
@@ -64,12 +64,12 @@
       "tolerance_bp": 0
     }
   ],
-  "corpus_digest": "sha256:89ddb94f6fef61e42bc15a9948c1c32bc873ec181a01ca0321102ae0f1f1e837",
+  "corpus_digest": "sha256:02c394ec8bf1f0a385df4a34e915a10710a785b88c0cfd975b5e3dbc9a7ef735",
   "generated_at": "1970-01-01T00:00:00Z",
   "schema_version": "franken-node/honesty-manifest/v1",
   "signature": {
     "algorithm": "ed25519",
-    "signature_hex": "386e48b781a0a499628c2afb24d9b6c6ddff5a7425d113115cb5f794ddb0685805b7c03239afcc848cf3607031dc8e1fd66426b753aab0cdb14498cf6158ec01",
+    "signature_hex": "f9fca84df244b7edbae1142a42052ddedff51787cf799678b1a40236e8e28707b3aef804eccbdd6acc6648f4436d59496d429fd03ece2adad5021f1b314a6b09",
     "signer_key_id": "franken-node-honesty-manifest-harness-v1",
     "signer_public_key_hex": "4167956643ed517314715a1aaf53daafcc52baa05ef36cc4295a1a1a65f769fa"
   }

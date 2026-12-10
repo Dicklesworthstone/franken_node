@@ -37,35 +37,45 @@ def _spec_text() -> str:
 
 
 class TestIndependentReplicationsGate(TestCase):
-    def test_repo_report_is_rejected_for_placeholder_evidence(self) -> None:
-        # The committed report's "replications" cite evidence on example.org
-        # (RFC 2606 documentation hosts): no independent replication exists.
+    def test_repo_report_fails_honestly_with_zero_replications(self) -> None:
+        # The committed report honestly records 0 submitted independent
+        # replications (after purging fabricated example.org placeholders under
+        # bd-reality-20260923-26n9r.50) and fails closed on the >=2 threshold.
         result = mod.run_checks()
         self.assertEqual(result["bead_id"], "bd-whxp")
         self.assertEqual(result["verdict"], "FAIL")
-        schema = next(
+        self.assertEqual(result["computed"]["independent_replications_passing"], 0)
+        threshold = next(
             check
             for check in result["checks"]
-            if check["check"] == "replication schema and claim result completeness"
+            if check["check"] == ">=2 independent passing replications"
         )
-        self.assertFalse(schema["pass"])
-        self.assertIn("placeholder host example.org", schema["detail"])
+        self.assertFalse(threshold["pass"])
+        self.assertIn("independent_passing=0 required=2", threshold["detail"])
 
     def test_placeholder_evidence_host_fails(self) -> None:
-        with TemporaryDirectory(prefix="bd-whxp-test-") as tmp:
-            root = Path(tmp)
-            spec_path = root / "spec.md"
-            report_path = root / "report.json"
-            spec_path.write_text(_spec_text(), encoding="utf-8")
-            mod.write_sample_evidence(root)
-            payload = mod.sample_report()
-            for replication in payload["replications"]:
-                replication["source_url"] = "https://replicator.example/report"
-            report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        for host in ("example.org", "replicator.example"):
+            with TemporaryDirectory(prefix="bd-whxp-test-") as tmp:
+                root = Path(tmp)
+                spec_path = root / "spec.md"
+                report_path = root / "report.json"
+                spec_path.write_text(_spec_text(), encoding="utf-8")
+                mod.write_sample_evidence(root)
+                payload = mod.sample_report()
+                for replication in payload["replications"]:
+                    replication["source_url"] = f"https://{host}/report"
+                report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-            result = mod.run_checks(spec_path=spec_path, report_path=report_path)
+                result = mod.run_checks(spec_path=spec_path, report_path=report_path)
 
-        self.assertEqual(result["verdict"], "FAIL")
+            self.assertEqual(result["verdict"], "FAIL")
+            schema = next(
+                check
+                for check in result["checks"]
+                if check["check"] == "replication schema and claim result completeness"
+            )
+            self.assertFalse(schema["pass"])
+            self.assertIn(f"placeholder host {host}", schema["detail"])
 
     def test_missing_relative_evidence_file_fails(self) -> None:
         with TemporaryDirectory(prefix="bd-whxp-test-") as tmp:

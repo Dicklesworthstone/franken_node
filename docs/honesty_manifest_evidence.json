@@ -56,7 +56,7 @@
           "source": "crates/franken-node/tests/artifact_signing_metamorphic.rs"
         },
         {
-          "count": 4,
+          "count": 8,
           "source": "crates/franken-node/tests/asupersync_control_lane_integration.rs"
         },
         {
@@ -88,10 +88,6 @@
           "source": "crates/franken-node/tests/bd_1daz_retroactive_hardening_conformance.rs"
         },
         {
-          "count": 12,
-          "source": "crates/franken-node/tests/bd_1fp4_integrity_sweep_scheduler_conformance.rs"
-        },
-        {
           "count": 2,
           "source": "crates/franken-node/tests/bd_1m8r_revocation_freshness_gate_conformance.rs"
         },
@@ -112,11 +108,15 @@
           "source": "crates/franken-node/tests/bd_sh3_approval_workflow_conformance.rs"
         },
         {
+          "count": 20,
+          "source": "crates/franken-node/tests/behavioral_observation_ingestion.rs"
+        },
+        {
           "count": 8,
           "source": "crates/franken-node/tests/bench_conformance_matrix.rs"
         },
         {
-          "count": 6,
+          "count": 12,
           "source": "crates/franken-node/tests/bench_run_e2e.rs"
         },
         {
@@ -164,6 +164,10 @@
           "source": "crates/franken-node/tests/challenge_response_conformance.rs"
         },
         {
+          "count": 3,
+          "source": "crates/franken-node/tests/charter_substrates_e2e.rs"
+        },
+        {
           "count": 1,
           "source": "crates/franken-node/tests/claims_compiler_metamorphic.rs"
         },
@@ -172,7 +176,7 @@
           "source": "crates/franken-node/tests/claims_proptest.rs"
         },
         {
-          "count": 4,
+          "count": 34,
           "source": "crates/franken-node/tests/cli_arg_validation.rs"
         },
         {
@@ -180,16 +184,20 @@
           "source": "crates/franken-node/tests/cli_error_goldens.rs"
         },
         {
-          "count": 26,
+          "count": 43,
           "source": "crates/franken-node/tests/cli_subcommand_goldens.rs"
         },
         {
-          "count": 4,
+          "count": 7,
           "source": "crates/franken-node/tests/close_condition_path_gate_regressions.rs"
         },
         {
           "count": 1,
           "source": "crates/franken-node/tests/closed_bead_compliance.rs"
+        },
+        {
+          "count": 32,
+          "source": "crates/franken-node/tests/compat_corpus_run_e2e.rs"
         },
         {
           "count": 5,
@@ -204,7 +212,7 @@
           "source": "crates/franken-node/tests/compatibility_regression_dashboard.rs"
         },
         {
-          "count": 2,
+          "count": 5,
           "source": "crates/franken-node/tests/compromise_reduction_baseline_bench.rs"
         },
         {
@@ -280,6 +288,10 @@
           "source": "crates/franken-node/tests/counterfactual_policy_matrix.rs"
         },
         {
+          "count": 4,
+          "source": "crates/franken-node/tests/counterfactual_soundness.rs"
+        },
+        {
           "count": 1,
           "source": "crates/franken-node/tests/cross_substrate_vector_consumer_conformance.rs"
         },
@@ -308,6 +320,14 @@
           "source": "crates/franken-node/tests/decision_receipt_signed_golden_conformance.rs"
         },
         {
+          "count": 52,
+          "source": "crates/franken-node/tests/deployment_crash_loop_recovery_e2e.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/tests/deployment_support/dependency_admission.rs"
+        },
+        {
           "count": 10,
           "source": "crates/franken-node/tests/deterministic_seed_metamorphic.rs"
         },
@@ -320,15 +340,19 @@
           "source": "crates/franken-node/tests/doctor_close_condition_conformance.rs"
         },
         {
-          "count": 5,
+          "count": 32,
           "source": "crates/franken-node/tests/doctor_close_condition_e2e.rs"
         },
         {
-          "count": 9,
+          "count": 4,
+          "source": "crates/franken-node/tests/doctor_expected_loss_actions_e2e.rs"
+        },
+        {
+          "count": 13,
           "source": "crates/franken-node/tests/doctor_json_schema_conformance.rs"
         },
         {
-          "count": 19,
+          "count": 23,
           "source": "crates/franken-node/tests/doctor_policy_activation_e2e.rs"
         },
         {
@@ -338,6 +362,10 @@
         {
           "count": 1,
           "source": "crates/franken-node/tests/doctor_structured_logs_jsonl.rs"
+        },
+        {
+          "count": 17,
+          "source": "crates/franken-node/tests/durable_storage_authority_e2e.rs"
         },
         {
           "count": 7,
@@ -412,7 +440,7 @@
           "source": "crates/franken-node/tests/e2e_transparency_inclusion_real_pipeline.rs"
         },
         {
-          "count": 3,
+          "count": 4,
           "source": "crates/franken-node/tests/e2e_trust_card_lifecycle.rs"
         },
         {
@@ -424,7 +452,7 @@
           "source": "crates/franken-node/tests/engine_dispatcher_pipe_drain.rs"
         },
         {
-          "count": 6,
+          "count": 30,
           "source": "crates/franken-node/tests/engine_dispatcher_profile_conformance.rs"
         },
         {
@@ -472,7 +500,7 @@
           "source": "crates/franken-node/tests/fake_coverage_fix_verification.rs"
         },
         {
-          "count": 24,
+          "count": 27,
           "source": "crates/franken-node/tests/fastapi_rust_control_plane_integration.rs"
         },
         {
@@ -480,7 +508,7 @@
           "source": "crates/franken-node/tests/federation_dgis_atc_bridge_conformance.rs"
         },
         {
-          "count": 44,
+          "count": 95,
           "source": "crates/franken-node/tests/fleet_cli_e2e.rs"
         },
         {
@@ -488,7 +516,7 @@
           "source": "crates/franken-node/tests/fleet_decision_contract_harness.rs"
         },
         {
-          "count": 5,
+          "count": 7,
           "source": "crates/franken-node/tests/fleet_quarantine_e2e_full.rs"
         },
         {
@@ -510,6 +538,10 @@
         {
           "count": 4,
           "source": "crates/franken-node/tests/fleet_transport_canonical_byte_stability.rs"
+        },
+        {
+          "count": 88,
+          "source": "crates/franken-node/tests/fleet_transport_durable_e2e.rs"
         },
         {
           "count": 13,
@@ -560,15 +592,15 @@
           "source": "crates/franken-node/tests/golden/trust_card_golden_tests.rs"
         },
         {
-          "count": 12,
+          "count": 11,
           "source": "crates/franken-node/tests/golden/vef_receipt_envelope_golden_tests.rs"
         },
         {
-          "count": 2,
+          "count": 3,
           "source": "crates/franken-node/tests/golden_artifacts_comprehensive.rs"
         },
         {
-          "count": 6,
+          "count": 7,
           "source": "crates/franken-node/tests/golden_remote_api_connector_vef.rs"
         },
         {
@@ -580,11 +612,11 @@
           "source": "crates/franken-node/tests/hot_path_perf_budget_contract.rs"
         },
         {
-          "count": 6,
+          "count": 7,
           "source": "crates/franken-node/tests/incident_bundle_integrity_conformance.rs"
         },
         {
-          "count": 11,
+          "count": 41,
           "source": "crates/franken-node/tests/incident_cli_e2e.rs"
         },
         {
@@ -592,15 +624,23 @@
           "source": "crates/franken-node/tests/incident_real_crypto_e2e.rs"
         },
         {
-          "count": 16,
+          "count": 17,
           "source": "crates/franken-node/tests/incident_replay_counterfactual_cli_e2e.rs"
+        },
+        {
+          "count": 15,
+          "source": "crates/franken-node/tests/incident_support/engine_stop_replay.rs"
+        },
+        {
+          "count": 17,
+          "source": "crates/franken-node/tests/incident_support/runtime_origin_replay.rs"
         },
         {
           "count": 4,
           "source": "crates/franken-node/tests/incident_timeline_report.rs"
         },
         {
-          "count": 3,
+          "count": 20,
           "source": "crates/franken-node/tests/init_bootstrap_smoke.rs"
         },
         {
@@ -652,7 +692,7 @@
           "source": "crates/franken-node/tests/migrate_audit_goldens.rs"
         },
         {
-          "count": 17,
+          "count": 32,
           "source": "crates/franken-node/tests/migrate_cli_e2e.rs"
         },
         {
@@ -688,12 +728,24 @@
           "source": "crates/franken-node/tests/mitigation_synthesis_length_framing.rs"
         },
         {
-          "count": 4,
+          "count": 10,
           "source": "crates/franken-node/tests/module_resolution_graph.rs"
         },
         {
-          "count": 9,
+          "count": 49,
           "source": "crates/franken-node/tests/native_engine_compat.rs"
+        },
+        {
+          "count": 21,
+          "source": "crates/franken-node/tests/native_project_suite_cli.rs"
+        },
+        {
+          "count": 22,
+          "source": "crates/franken-node/tests/native_rewrite_transactions.rs"
+        },
+        {
+          "count": 7,
+          "source": "crates/franken-node/tests/npm_registry_signals.rs"
         },
         {
           "count": 9,
@@ -717,6 +769,14 @@
         },
         {
           "count": 4,
+          "source": "crates/franken-node/tests/operator_screens_cli_e2e.rs"
+        },
+        {
+          "count": 13,
+          "source": "crates/franken-node/tests/operator_state_execution.rs"
+        },
+        {
+          "count": 4,
           "source": "crates/franken-node/tests/operator_transcripts.rs"
         },
         {
@@ -728,7 +788,7 @@
           "source": "crates/franken-node/tests/policy_evidence_linkage_conformance.rs"
         },
         {
-          "count": 5,
+          "count": 7,
           "source": "crates/franken-node/tests/project_scanner.rs"
         },
         {
@@ -744,16 +804,20 @@
           "source": "crates/franken-node/tests/rch_adapter_classification.rs"
         },
         {
-          "count": 9,
+          "count": 37,
           "source": "crates/franken-node/tests/registry_cli_e2e.rs"
         },
         {
-          "count": 2,
+          "count": 3,
           "source": "crates/franken-node/tests/registry_cli_wire_conformance.rs"
         },
         {
           "count": 1,
           "source": "crates/franken-node/tests/registry_staking_governance_conformance.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/tests/release_history_drift.rs"
         },
         {
           "count": 5,
@@ -772,11 +836,15 @@
           "source": "crates/franken-node/tests/remote_cap_replay_token_state_conformance.rs"
         },
         {
+          "count": 3,
+          "source": "crates/franken-node/tests/remote_cap_revocation_durability.rs"
+        },
+        {
           "count": 1,
           "source": "crates/franken-node/tests/remote_cap_scope_tightening_conformance.rs"
         },
         {
-          "count": 3,
+          "count": 6,
           "source": "crates/franken-node/tests/remote_capability_gate_fuzz_regression.rs"
         },
         {
@@ -792,7 +860,7 @@
           "source": "crates/franken-node/tests/remote_virtual_transport_faults_regressions.rs"
         },
         {
-          "count": 15,
+          "count": 34,
           "source": "crates/franken-node/tests/remotecap_cli_e2e.rs"
         },
         {
@@ -832,6 +900,10 @@
           "source": "crates/franken-node/tests/replay_coverage_gate_conformance.rs"
         },
         {
+          "count": 6,
+          "source": "crates/franken-node/tests/replay_fidelity_oracle.rs"
+        },
+        {
           "count": 1,
           "source": "crates/franken-node/tests/replay_import_anchor.rs"
         },
@@ -844,11 +916,15 @@
           "source": "crates/franken-node/tests/replay_window_metamorphic.rs"
         },
         {
+          "count": 6,
+          "source": "crates/franken-node/tests/reputation_and_zk_cli_e2e.rs"
+        },
+        {
           "count": 8,
           "source": "crates/franken-node/tests/resolution_receipt.rs"
         },
         {
-          "count": 4,
+          "count": 8,
           "source": "crates/franken-node/tests/revocation_freshness_regressions.rs"
         },
         {
@@ -856,8 +932,20 @@
           "source": "crates/franken-node/tests/rewrite_suggestion_engine.rs"
         },
         {
-          "count": 11,
+          "count": 12,
           "source": "crates/franken-node/tests/rollout_state_obligation.rs"
+        },
+        {
+          "count": 93,
+          "source": "crates/franken-node/tests/run_console_exit_e2e.rs"
+        },
+        {
+          "count": 8,
+          "source": "crates/franken-node/tests/run_language_semantics_e2e.rs"
+        },
+        {
+          "count": 6,
+          "source": "crates/franken-node/tests/run_module_loading_e2e.rs"
         },
         {
           "count": 15,
@@ -868,7 +956,7 @@
           "source": "crates/franken-node/tests/runtime_checkpoint_envelopes_fuzz_harness.rs"
         },
         {
-          "count": 14,
+          "count": 21,
           "source": "crates/franken-node/tests/runtime_cli_e2e.rs"
         },
         {
@@ -890,6 +978,14 @@
         {
           "count": 28,
           "source": "crates/franken-node/tests/runtime_lane_scheduler_queue_identity.rs"
+        },
+        {
+          "count": 26,
+          "source": "crates/franken-node/tests/safe_mode_execution.rs"
+        },
+        {
+          "count": 2,
+          "source": "crates/franken-node/tests/sdk_verifier_cross_differential.rs"
         },
         {
           "count": 1,
@@ -916,7 +1012,7 @@
           "source": "crates/franken-node/tests/security_remote_cap_validation_conformance.rs"
         },
         {
-          "count": 8,
+          "count": 9,
           "source": "crates/franken-node/tests/security_timing_attack_resistance.rs"
         },
         {
@@ -942,6 +1038,22 @@
         {
           "count": 1,
           "source": "crates/franken-node/tests/sqlmodel_rust_schema_integration.rs"
+        },
+        {
+          "count": 16,
+          "source": "crates/franken-node/tests/ssrf_dual_stack.rs"
+        },
+        {
+          "count": 12,
+          "source": "crates/franken-node/tests/ssrf_gated_host_io_egress.rs"
+        },
+        {
+          "count": 24,
+          "source": "crates/franken-node/tests/ssrf_gated_host_io_egress_baseline.rs"
+        },
+        {
+          "count": 15,
+          "source": "crates/franken-node/tests/ssrf_pinned_tls.rs"
         },
         {
           "count": 8,
@@ -1032,6 +1144,10 @@
           "source": "crates/franken-node/tests/time_travel_metamorphic.rs"
         },
         {
+          "count": 9,
+          "source": "crates/franken-node/tests/tnr_full_pipeline_e2e.rs"
+        },
+        {
           "count": 2,
           "source": "crates/franken-node/tests/traceparent_parser_fuzz_harness.rs"
         },
@@ -1040,7 +1156,7 @@
           "source": "crates/franken-node/tests/trust_card_admission_conformance.rs"
         },
         {
-          "count": 6,
+          "count": 12,
           "source": "crates/franken-node/tests/trust_card_authoritative_state_real_inputs.rs"
         },
         {
@@ -1048,7 +1164,7 @@
           "source": "crates/franken-node/tests/trust_card_canonical_encoding_conformance.rs"
         },
         {
-          "count": 7,
+          "count": 8,
           "source": "crates/franken-node/tests/trust_card_cross_version_conformance.rs"
         },
         {
@@ -1076,7 +1192,7 @@
           "source": "crates/franken-node/tests/trust_card_wire_conformance.rs"
         },
         {
-          "count": 41,
+          "count": 110,
           "source": "crates/franken-node/tests/trust_cli_e2e.rs"
         },
         {
@@ -1088,19 +1204,39 @@
           "source": "crates/franken-node/tests/trust_cli_e2e_real_runtime.rs"
         },
         {
+          "count": 12,
+          "source": "crates/franken-node/tests/trust_graph_cli_e2e.rs"
+        },
+        {
           "count": 2,
           "source": "crates/franken-node/tests/trust_object_id_real_inputs.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/tests/trust_observe_cli_e2e.rs"
         },
         {
           "count": 2,
           "source": "crates/franken-node/tests/trust_osv_e2e_no_mocks.rs"
         },
         {
+          "count": 4,
+          "source": "crates/franken-node/tests/trust_support/strict_dependency_admission.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/tests/trust_zone_cross_zone_isolation.rs"
+        },
+        {
+          "count": 13,
+          "source": "crates/franken-node/tests/typed_module_rewrites.rs"
+        },
+        {
           "count": 26,
           "source": "crates/franken-node/tests/validation_broker.rs"
         },
         {
-          "count": 15,
+          "count": 18,
           "source": "crates/franken-node/tests/validation_closeout.rs"
         },
         {
@@ -1122,6 +1258,14 @@
         {
           "count": 21,
           "source": "crates/franken-node/tests/validation_readiness.rs"
+        },
+        {
+          "count": 15,
+          "source": "crates/franken-node/tests/vef_and_ops_cli_e2e.rs"
+        },
+        {
+          "count": 4,
+          "source": "crates/franken-node/tests/vef_degraded_mode_metamorphic.rs"
         },
         {
           "count": 1,
@@ -1168,7 +1312,7 @@
           "source": "crates/franken-node/tests/verifier_economy_conformance.rs"
         },
         {
-          "count": 41,
+          "count": 52,
           "source": "crates/franken-node/tests/verify_release_cli_e2e.rs"
         },
         {
@@ -1180,12 +1324,16 @@
           "source": "sdk/verifier/tests/bundle_roundtrip.rs"
         },
         {
-          "count": 5,
+          "count": 6,
           "source": "sdk/verifier/tests/bundle_roundtrip_negative.rs"
         },
         {
           "count": 1,
           "source": "sdk/verifier/tests/chain_verify_registry.rs"
+        },
+        {
+          "count": 12,
+          "source": "sdk/verifier/tests/cli_incident_bundle.rs"
         },
         {
           "count": 3,
@@ -1200,6 +1348,10 @@
           "source": "sdk/verifier/tests/counterfactual_verify.rs"
         },
         {
+          "count": 1,
+          "source": "sdk/verifier/tests/extract_archive_proof_cli.rs"
+        },
+        {
           "count": 3,
           "source": "sdk/verifier/tests/facade.rs"
         },
@@ -1208,12 +1360,36 @@
           "source": "sdk/verifier/tests/honesty_manifest_recompute.rs"
         },
         {
+          "count": 7,
+          "source": "sdk/verifier/tests/independent_conformance.rs"
+        },
+        {
+          "count": 1,
+          "source": "sdk/verifier/tests/language_clients.rs"
+        },
+        {
+          "count": 9,
+          "source": "sdk/verifier/tests/migration_throughput_recompute.rs"
+        },
+        {
           "count": 1,
           "source": "sdk/verifier/tests/public_api_contract.rs"
         },
         {
+          "count": 2,
+          "source": "sdk/verifier/tests/run_origin.rs"
+        },
+        {
           "count": 4,
           "source": "sdk/verifier/tests/signed_bundle.rs"
+        },
+        {
+          "count": 12,
+          "source": "sdk/verifier/tests/signed_session_cli.rs"
+        },
+        {
+          "count": 8,
+          "source": "sdk/verifier/tests/vef_service_proof.rs"
         },
         {
           "count": 4,
@@ -1244,7 +1420,7 @@
           "source": "tests/conformance/bd_137_decision_engine_basic_conformance.rs"
         },
         {
-          "count": 4,
+          "count": 5,
           "source": "tests/conformance/bd_137_policy_compatibility_gate_conformance.rs"
         },
         {
@@ -1520,7 +1696,7 @@
           "source": "tests/conformance/rollback_bundle_conformance.rs"
         },
         {
-          "count": 10,
+          "count": 12,
           "source": "tests/conformance/sandbox_profile_conformance.rs"
         },
         {
@@ -1976,7 +2152,7 @@
           "source": "tests/security/remote_cap_enforcement.rs"
         },
         {
-          "count": 10,
+          "count": 14,
           "source": "tests/security/revocation_freshness_gate.rs"
         },
         {
@@ -2008,7 +2184,7 @@
           "source": "tests/security/vef_adversarial_suite.rs"
         },
         {
-          "count": 29,
+          "count": 42,
           "source": "tests/security/zk_attestation_verification.rs"
         },
         {
@@ -2034,7 +2210,7 @@
           "source": "crates/franken-node/src/api/compat_conformance.rs"
         },
         {
-          "count": 104,
+          "count": 106,
           "source": "crates/franken-node/src/api/compat_gate.rs"
         },
         {
@@ -2074,7 +2250,7 @@
           "source": "crates/franken-node/src/api/safe_mode_routes.rs"
         },
         {
-          "count": 90,
+          "count": 95,
           "source": "crates/franken-node/src/api/service.rs"
         },
         {
@@ -2106,11 +2282,11 @@
           "source": "crates/franken-node/src/claims/mod.rs"
         },
         {
-          "count": 54,
+          "count": 160,
           "source": "crates/franken-node/src/cli.rs"
         },
         {
-          "count": 82,
+          "count": 129,
           "source": "crates/franken-node/src/config.rs"
         },
         {
@@ -2454,7 +2630,7 @@
           "source": "crates/franken-node/src/control_plane/cancellation_protocol.rs"
         },
         {
-          "count": 69,
+          "count": 71,
           "source": "crates/franken-node/src/control_plane/control_epoch.rs"
         },
         {
@@ -2486,8 +2662,16 @@
           "source": "crates/franken-node/src/control_plane/evidence_replay_gate.rs"
         },
         {
-          "count": 67,
+          "count": 44,
+          "source": "crates/franken-node/src/control_plane/fleet_http_server.rs"
+        },
+        {
+          "count": 103,
           "source": "crates/franken-node/src/control_plane/fleet_transport.rs"
+        },
+        {
+          "count": 19,
+          "source": "crates/franken-node/src/control_plane/fleet_transport_http.rs"
         },
         {
           "count": 80,
@@ -2566,7 +2750,7 @@
           "source": "crates/franken-node/src/dgis/graph_seeds.rs"
         },
         {
-          "count": 16,
+          "count": 18,
           "source": "crates/franken-node/src/dgis/node_interner.rs"
         },
         {
@@ -2590,7 +2774,7 @@
           "source": "crates/franken-node/src/encoding/mod.rs"
         },
         {
-          "count": 83,
+          "count": 99,
           "source": "crates/franken-node/src/extensions/artifact_contract.rs"
         },
         {
@@ -2630,11 +2814,11 @@
           "source": "crates/franken-node/src/federation/mod.rs"
         },
         {
-          "count": 64,
+          "count": 68,
           "source": "crates/franken-node/src/lib.rs"
         },
         {
-          "count": 541,
+          "count": 614,
           "source": "crates/franken-node/src/main.rs"
         },
         {
@@ -2642,23 +2826,215 @@
           "source": "crates/franken-node/src/migration/bpet_migration_gate.rs"
         },
         {
+          "count": 2,
+          "source": "crates/franken-node/src/migration/builtin_inventory.rs"
+        },
+        {
+          "count": 23,
+          "source": "crates/franken-node/src/migration/checked_commonjs.rs"
+        },
+        {
+          "count": 33,
+          "source": "crates/franken-node/src/migration/dependency_admission.rs"
+        },
+        {
+          "count": 12,
+          "source": "crates/franken-node/src/migration/dependency_bun_catalogs.rs"
+        },
+        {
+          "count": 28,
+          "source": "crates/franken-node/src/migration/dependency_bun_lock.rs"
+        },
+        {
+          "count": 42,
+          "source": "crates/franken-node/src/migration/dependency_declarations_tests.rs"
+        },
+        {
+          "count": 23,
+          "source": "crates/franken-node/src/migration/dependency_graph_admission.rs"
+        },
+        {
+          "count": 19,
+          "source": "crates/franken-node/src/migration/dependency_installed.rs"
+        },
+        {
+          "count": 8,
+          "source": "crates/franken-node/src/migration/dependency_isolated.rs"
+        },
+        {
+          "count": 10,
+          "source": "crates/franken-node/src/migration/dependency_omissions.rs"
+        },
+        {
+          "count": 31,
+          "source": "crates/franken-node/src/migration/dependency_workspaces.rs"
+        },
+        {
           "count": 39,
           "source": "crates/franken-node/src/migration/dgis_migration_gate.rs"
+        },
+        {
+          "count": 8,
+          "source": "crates/franken-node/src/migration/execution_control_tests.rs"
+        },
+        {
+          "count": 6,
+          "source": "crates/franken-node/src/migration/failure_capture.rs"
+        },
+        {
+          "count": 18,
+          "source": "crates/franken-node/src/migration/file_expectations_tests.rs"
         },
         {
           "count": 4,
           "source": "crates/franken-node/src/migration/migration_protocol_conformance_tests.rs"
         },
         {
-          "count": 66,
+          "count": 101,
           "source": "crates/franken-node/src/migration/mod.rs"
+        },
+        {
+          "count": 45,
+          "source": "crates/franken-node/src/migration/module_specifiers.rs"
+        },
+        {
+          "count": 16,
+          "source": "crates/franken-node/src/migration/native_minimizer.rs"
+        },
+        {
+          "count": 23,
+          "source": "crates/franken-node/src/migration/native_replay.rs"
+        },
+        {
+          "count": 7,
+          "source": "crates/franken-node/src/migration/npm_version_req.rs"
+        },
+        {
+          "count": 19,
+          "source": "crates/franken-node/src/migration/paired_validation_tests.rs"
+        },
+        {
+          "count": 9,
+          "source": "crates/franken-node/src/migration/product_minimizer.rs"
+        },
+        {
+          "count": 21,
+          "source": "crates/franken-node/src/migration/product_oracle.rs"
+        },
+        {
+          "count": 10,
+          "source": "crates/franken-node/src/migration/product_replay.rs"
+        },
+        {
+          "count": 10,
+          "source": "crates/franken-node/src/migration/report_attestation.rs"
+        },
+        {
+          "count": 34,
+          "source": "crates/franken-node/src/migration/rewrite_candidate.rs"
+        },
+        {
+          "count": 11,
+          "source": "crates/franken-node/src/migration/rewrite_creations.rs"
+        },
+        {
+          "count": 26,
+          "source": "crates/franken-node/src/migration/rewrite_rollback.rs"
+        },
+        {
+          "count": 44,
+          "source": "crates/franken-node/src/migration/rewrite_transaction.rs"
+        },
+        {
+          "count": 8,
+          "source": "crates/franken-node/src/migration/rewrite_tree_transaction.rs"
+        },
+        {
+          "count": 6,
+          "source": "crates/franken-node/src/migration/rewrite_trees.rs"
+        },
+        {
+          "count": 33,
+          "source": "crates/franken-node/src/migration/rollout.rs"
+        },
+        {
+          "count": 26,
+          "source": "crates/franken-node/src/migration/rollout_cohort.rs"
+        },
+        {
+          "count": 9,
+          "source": "crates/franken-node/src/migration/rollout_receipt.rs"
+        },
+        {
+          "count": 15,
+          "source": "crates/franken-node/src/migration/rollout_recovery_tests.rs"
+        },
+        {
+          "count": 17,
+          "source": "crates/franken-node/src/migration/rollout_signing_tests.rs"
+        },
+        {
+          "count": 3,
+          "source": "crates/franken-node/src/migration/rollout_store.rs"
+        },
+        {
+          "count": 2,
+          "source": "crates/franken-node/src/migration/smoke_bin.rs"
+        },
+        {
+          "count": 2,
+          "source": "crates/franken-node/src/migration/smoke_directory.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/src/migration/smoke_script.rs"
+        },
+        {
+          "count": 47,
+          "source": "crates/franken-node/src/migration/smoke_supervisor.rs"
+        },
+        {
+          "count": 17,
+          "source": "crates/franken-node/src/migration/source_fix.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/src/migration/source_syntax.rs"
+        },
+        {
+          "count": 26,
+          "source": "crates/franken-node/src/migration/syntax_reduction.rs"
+        },
+        {
+          "count": 33,
+          "source": "crates/franken-node/src/migration/test_execution.rs"
+        },
+        {
+          "count": 28,
+          "source": "crates/franken-node/src/migration/test_expectations_tests.rs"
+        },
+        {
+          "count": 23,
+          "source": "crates/franken-node/src/migration/test_inventory.rs"
+        },
+        {
+          "count": 68,
+          "source": "crates/franken-node/src/migration/validation_suite.rs"
+        },
+        {
+          "count": 60,
+          "source": "crates/franken-node/src/migration/verified_rewrite.rs"
+        },
+        {
+          "count": 12,
+          "source": "crates/franken-node/src/migration/workspace_effects.rs"
         },
         {
           "count": 66,
           "source": "crates/franken-node/src/observability/durability_violation.rs"
         },
         {
-          "count": 180,
+          "count": 186,
           "source": "crates/franken-node/src/observability/evidence_ledger.rs"
         },
         {
@@ -2666,7 +3042,11 @@
           "source": "crates/franken-node/src/observability/evidence_ledger_conformance_tests.rs"
         },
         {
-          "count": 12,
+          "count": 9,
+          "source": "crates/franken-node/src/observability/evidence_ledger_durable.rs"
+        },
+        {
+          "count": 11,
           "source": "crates/franken-node/src/observability/metrics.rs"
         },
         {
@@ -2694,11 +3074,19 @@
           "source": "crates/franken-node/src/ops/cleanup_executor.rs"
         },
         {
-          "count": 6,
+          "count": 37,
           "source": "crates/franken-node/src/ops/close_condition.rs"
         },
         {
-          "count": 8,
+          "count": 40,
+          "source": "crates/franken-node/src/ops/compat_corpus_run.rs"
+        },
+        {
+          "count": 12,
+          "source": "crates/franken-node/src/ops/corpus_process.rs"
+        },
+        {
+          "count": 16,
           "source": "crates/franken-node/src/ops/doctor.rs"
         },
         {
@@ -2706,7 +3094,7 @@
           "source": "crates/franken-node/src/ops/doctor_integration_tests.rs"
         },
         {
-          "count": 66,
+          "count": 257,
           "source": "crates/franken-node/src/ops/engine_dispatcher.rs"
         },
         {
@@ -2714,16 +3102,60 @@
           "source": "crates/franken-node/src/ops/evidence_index.rs"
         },
         {
+          "count": 10,
+          "source": "crates/franken-node/src/ops/flow_encoded_secret.rs"
+        },
+        {
+          "count": 35,
+          "source": "crates/franken-node/src/ops/flow_gated_host_io.rs"
+        },
+        {
           "count": 48,
           "source": "crates/franken-node/src/ops/mitigation_synthesis.rs"
         },
         {
-          "count": 26,
+          "count": 27,
           "source": "crates/franken-node/src/ops/mod.rs"
+        },
+        {
+          "count": 110,
+          "source": "crates/franken-node/src/ops/native_replay.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/src/ops/native_replay_receipt_tests.rs"
+        },
+        {
+          "count": 24,
+          "source": "crates/franken-node/src/ops/native_session_control.rs"
+        },
+        {
+          "count": 184,
+          "source": "crates/franken-node/src/ops/native_session_inventory.rs"
+        },
+        {
+          "count": 6,
+          "source": "crates/franken-node/src/ops/native_session_journal.rs"
+        },
+        {
+          "count": 7,
+          "source": "crates/franken-node/src/ops/native_session_lease.rs"
+        },
+        {
+          "count": 4,
+          "source": "crates/franken-node/src/ops/native_session_source_cache.rs"
+        },
+        {
+          "count": 25,
+          "source": "crates/franken-node/src/ops/operator_state_gated_host_io.rs"
         },
         {
           "count": 31,
           "source": "crates/franken-node/src/ops/ops_conformance_tests.rs"
+        },
+        {
+          "count": 8,
+          "source": "crates/franken-node/src/ops/proof_carrying_evidence.rs"
         },
         {
           "count": 9,
@@ -2734,11 +3166,15 @@
           "source": "crates/franken-node/src/ops/rch_adapter.rs"
         },
         {
+          "count": 15,
+          "source": "crates/franken-node/src/ops/ssrf_gated_host_io.rs"
+        },
+        {
           "count": 20,
           "source": "crates/franken-node/src/ops/swarm_validation_admission.rs"
         },
         {
-          "count": 77,
+          "count": 79,
           "source": "crates/franken-node/src/ops/telemetry_bridge.rs"
         },
         {
@@ -2858,8 +3294,12 @@
           "source": "crates/franken-node/src/policy/retroactive_hardening.rs"
         },
         {
-          "count": 15,
+          "count": 23,
           "source": "crates/franken-node/src/policy/runtime_sentinel.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/src/product_cli.rs"
         },
         {
           "count": 46,
@@ -2870,7 +3310,7 @@
           "source": "crates/franken-node/src/registry/staking_governance.rs"
         },
         {
-          "count": 47,
+          "count": 48,
           "source": "crates/franken-node/src/remote/computation_registry.rs"
         },
         {
@@ -2922,7 +3362,7 @@
           "source": "crates/franken-node/src/replay/replay_conformance_tests.rs"
         },
         {
-          "count": 115,
+          "count": 121,
           "source": "crates/franken-node/src/replay/time_travel_engine.rs"
         },
         {
@@ -2934,7 +3374,7 @@
           "source": "crates/franken-node/src/runtime/authority_audit.rs"
         },
         {
-          "count": 38,
+          "count": 40,
           "source": "crates/franken-node/src/runtime/bounded_mask.rs"
         },
         {
@@ -2958,11 +3398,15 @@
           "source": "crates/franken-node/src/runtime/clock.rs"
         },
         {
-          "count": 67,
+          "count": 69,
           "source": "crates/franken-node/src/runtime/crash_loop_detector.rs"
         },
         {
-          "count": 15,
+          "count": 42,
+          "source": "crates/franken-node/src/runtime/deployment.rs"
+        },
+        {
+          "count": 19,
           "source": "crates/franken-node/src/runtime/effect_receipt.rs"
         },
         {
@@ -2970,7 +3414,7 @@
           "source": "crates/franken-node/src/runtime/epoch_guard.rs"
         },
         {
-          "count": 34,
+          "count": 35,
           "source": "crates/franken-node/src/runtime/epoch_transition.rs"
         },
         {
@@ -2994,7 +3438,7 @@
           "source": "crates/franken-node/src/runtime/lane_scheduler.rs"
         },
         {
-          "count": 66,
+          "count": 87,
           "source": "crates/franken-node/src/runtime/lockstep_harness.rs"
         },
         {
@@ -3006,7 +3450,7 @@
           "source": "crates/franken-node/src/runtime/mod.rs"
         },
         {
-          "count": 73,
+          "count": 79,
           "source": "crates/franken-node/src/runtime/nversion_oracle.rs"
         },
         {
@@ -3014,7 +3458,7 @@
           "source": "crates/franken-node/src/runtime/obligation_channel.rs"
         },
         {
-          "count": 63,
+          "count": 64,
           "source": "crates/franken-node/src/runtime/optimization_governor.rs"
         },
         {
@@ -3026,7 +3470,7 @@
           "source": "crates/franken-node/src/runtime/resource_governor.rs"
         },
         {
-          "count": 140,
+          "count": 157,
           "source": "crates/franken-node/src/runtime/safe_mode.rs"
         },
         {
@@ -3130,11 +3574,15 @@
           "source": "crates/franken-node/src/security/challenge_flow.rs"
         },
         {
-          "count": 11,
+          "count": 13,
           "source": "crates/franken-node/src/security/conformal.rs"
         },
         {
-          "count": 72,
+          "count": 8,
+          "source": "crates/franken-node/src/security/conformal/behavioral.rs"
+        },
+        {
+          "count": 73,
           "source": "crates/franken-node/src/security/constant_time.rs"
         },
         {
@@ -3146,7 +3594,7 @@
           "source": "crates/franken-node/src/security/crypto.rs"
         },
         {
-          "count": 8,
+          "count": 11,
           "source": "crates/franken-node/src/security/cuckoo_filter.rs"
         },
         {
@@ -3178,7 +3626,7 @@
           "source": "crates/franken-node/src/security/dgis/mod.rs"
         },
         {
-          "count": 4,
+          "count": 6,
           "source": "crates/franken-node/src/security/dgis/risk_surface_integration.rs"
         },
         {
@@ -3194,7 +3642,7 @@
           "source": "crates/franken-node/src/security/fuzz_regression_tests.rs"
         },
         {
-          "count": 81,
+          "count": 88,
           "source": "crates/franken-node/src/security/impossible_default.rs"
         },
         {
@@ -3206,7 +3654,7 @@
           "source": "crates/franken-node/src/security/interface_hash.rs"
         },
         {
-          "count": 63,
+          "count": 70,
           "source": "crates/franken-node/src/security/isolation_backend.rs"
         },
         {
@@ -3214,7 +3662,7 @@
           "source": "crates/franken-node/src/security/isolation_rail_router.rs"
         },
         {
-          "count": 120,
+          "count": 123,
           "source": "crates/franken-node/src/security/lineage_tracker.rs"
         },
         {
@@ -3230,11 +3678,15 @@
           "source": "crates/franken-node/src/security/quarantine_controller.rs"
         },
         {
-          "count": 87,
+          "count": 91,
           "source": "crates/franken-node/src/security/remote_cap.rs"
         },
         {
-          "count": 58,
+          "count": 9,
+          "source": "crates/franken-node/src/security/remote_cap_http.rs"
+        },
+        {
+          "count": 60,
           "source": "crates/franken-node/src/security/revocation_freshness.rs"
         },
         {
@@ -3248,6 +3700,10 @@
         {
           "count": 112,
           "source": "crates/franken-node/src/security/ssrf_policy.rs"
+        },
+        {
+          "count": 6,
+          "source": "crates/franken-node/src/security/ssrf_policy/ipv6.rs"
         },
         {
           "count": 52,
@@ -3270,7 +3726,7 @@
           "source": "crates/franken-node/src/security/trust_complexity.rs"
         },
         {
-          "count": 108,
+          "count": 111,
           "source": "crates/franken-node/src/security/trust_zone.rs"
         },
         {
@@ -3278,7 +3734,7 @@
           "source": "crates/franken-node/src/security/vef_degraded_mode.rs"
         },
         {
-          "count": 62,
+          "count": 65,
           "source": "crates/franken-node/src/security/zk_attestation.rs"
         },
         {
@@ -3290,6 +3746,10 @@
           "source": "crates/franken-node/src/storage/cleanup_receipts.rs"
         },
         {
+          "count": 2,
+          "source": "crates/franken-node/src/storage/durable_adapter.rs"
+        },
+        {
           "count": 96,
           "source": "crates/franken-node/src/storage/frankensqlite_adapter.rs"
         },
@@ -3298,7 +3758,7 @@
           "source": "crates/franken-node/src/storage/mod.rs"
         },
         {
-          "count": 62,
+          "count": 64,
           "source": "crates/franken-node/src/storage/models.rs"
         },
         {
@@ -3330,11 +3790,11 @@
           "source": "crates/franken-node/src/supply_chain/ecosystem_telemetry.rs"
         },
         {
-          "count": 72,
+          "count": 73,
           "source": "crates/franken-node/src/supply_chain/extension_registry.rs"
         },
         {
-          "count": 64,
+          "count": 66,
           "source": "crates/franken-node/src/supply_chain/manifest.rs"
         },
         {
@@ -3346,8 +3806,64 @@
           "source": "crates/franken-node/src/supply_chain/mod.rs"
         },
         {
-          "count": 4,
+          "count": 36,
+          "source": "crates/franken-node/src/supply_chain/module_dependency_topology.rs"
+        },
+        {
+          "count": 23,
+          "source": "crates/franken-node/src/supply_chain/module_engine_preparation.rs"
+        },
+        {
+          "count": 131,
+          "source": "crates/franken-node/src/supply_chain/module_engine_resolver.rs"
+        },
+        {
+          "count": 63,
+          "source": "crates/franken-node/src/supply_chain/module_file_resolution.rs"
+        },
+        {
+          "count": 23,
+          "source": "crates/franken-node/src/supply_chain/module_graph_capsule.rs"
+        },
+        {
+          "count": 12,
+          "source": "crates/franken-node/src/supply_chain/module_import_attributes.rs"
+        },
+        {
+          "count": 6,
+          "source": "crates/franken-node/src/supply_chain/module_json_syntax.rs"
+        },
+        {
+          "count": 9,
+          "source": "crates/franken-node/src/supply_chain/module_metadata_resolver_tests.rs"
+        },
+        {
+          "count": 5,
+          "source": "crates/franken-node/src/supply_chain/module_operator_state.rs"
+        },
+        {
+          "count": 42,
+          "source": "crates/franken-node/src/supply_chain/module_require_resolve_tests.rs"
+        },
+        {
+          "count": 23,
           "source": "crates/franken-node/src/supply_chain/module_resolution_graph.rs"
+        },
+        {
+          "count": 173,
+          "source": "crates/franken-node/src/supply_chain/module_source_graph.rs"
+        },
+        {
+          "count": 45,
+          "source": "crates/franken-node/src/supply_chain/module_source_registry.rs"
+        },
+        {
+          "count": 9,
+          "source": "crates/franken-node/src/supply_chain/module_source_scan_cache.rs"
+        },
+        {
+          "count": 27,
+          "source": "crates/franken-node/src/supply_chain/package_target_resolution.rs"
         },
         {
           "count": 6,
@@ -3364,6 +3880,14 @@
         {
           "count": 61,
           "source": "crates/franken-node/src/supply_chain/quarantine.rs"
+        },
+        {
+          "count": 29,
+          "source": "crates/franken-node/src/supply_chain/registry_artifact.rs"
+        },
+        {
+          "count": 3,
+          "source": "crates/franken-node/src/supply_chain/release_history.rs"
         },
         {
           "count": 49,
@@ -3390,12 +3914,32 @@
           "source": "crates/franken-node/src/supply_chain/transparency_verifier.rs"
         },
         {
-          "count": 114,
+          "count": 147,
           "source": "crates/franken-node/src/supply_chain/trust_card.rs"
+        },
+        {
+          "count": 12,
+          "source": "crates/franken-node/src/supply_chain/trust_card_execution_revocation.rs"
         },
         {
           "count": 4,
           "source": "crates/franken-node/src/supply_chain/trust_card_fuzz_test.rs"
+        },
+        {
+          "count": 11,
+          "source": "crates/franken-node/src/supply_chain/trust_card_registry_store.rs"
+        },
+        {
+          "count": 29,
+          "source": "crates/franken-node/src/supply_chain/trust_graph.rs"
+        },
+        {
+          "count": 3,
+          "source": "crates/franken-node/src/supply_chain/typosquat.rs"
+        },
+        {
+          "count": 13,
+          "source": "crates/franken-node/src/supply_chain/vulnerability_audit.rs"
         },
         {
           "count": 7,
@@ -3426,7 +3970,7 @@
           "source": "crates/franken-node/src/tools/benchmark_methodology.rs"
         },
         {
-          "count": 77,
+          "count": 85,
           "source": "crates/franken-node/src/tools/benchmark_suite.rs"
         },
         {
@@ -3446,7 +3990,7 @@
           "source": "crates/franken-node/src/tools/containment_revocation_metrics.rs"
         },
         {
-          "count": 27,
+          "count": 35,
           "source": "crates/franken-node/src/tools/counterfactual_replay.rs"
         },
         {
@@ -3494,6 +4038,10 @@
           "source": "crates/franken-node/src/tools/mod.rs"
         },
         {
+          "count": 4,
+          "source": "crates/franken-node/src/tools/operator_screens.rs"
+        },
+        {
           "count": 42,
           "source": "crates/franken-node/src/tools/partner_lighthouse_programs.rs"
         },
@@ -3510,7 +4058,7 @@
           "source": "crates/franken-node/src/tools/redteam_evaluations.rs"
         },
         {
-          "count": 76,
+          "count": 91,
           "source": "crates/franken-node/src/tools/replay_bundle.rs"
         },
         {
@@ -3602,7 +4150,7 @@
           "source": "crates/franken-node/src/vef/proof_scheduler.rs"
         },
         {
-          "count": 38,
+          "count": 41,
           "source": "crates/franken-node/src/vef/proof_service.rs"
         },
         {
@@ -3630,7 +4178,7 @@
           "source": "crates/franken-node/src/verifier_economy/mod.rs"
         },
         {
-          "count": 25,
+          "count": 28,
           "source": "sdk/verifier/src/bundle.rs"
         },
         {
@@ -3642,19 +4190,63 @@
           "source": "sdk/verifier/src/capsule.rs"
         },
         {
-          "count": 22,
+          "count": 35,
           "source": "sdk/verifier/src/counterfactual.rs"
         },
         {
-          "count": 11,
+          "count": 40,
+          "source": "sdk/verifier/src/fleet_quiescence.rs"
+        },
+        {
+          "count": 13,
           "source": "sdk/verifier/src/honesty_manifest.rs"
         },
         {
-          "count": 108,
+          "count": 7,
+          "source": "sdk/verifier/src/incident_bundle.rs"
+        },
+        {
+          "count": 25,
+          "source": "sdk/verifier/src/incident_bundle_structure.rs"
+        },
+        {
+          "count": 31,
+          "source": "sdk/verifier/src/incident_module_capsule.rs"
+        },
+        {
+          "count": 35,
+          "source": "sdk/verifier/src/incident_native_capture.rs"
+        },
+        {
+          "count": 8,
+          "source": "sdk/verifier/src/incident_run_origin.rs"
+        },
+        {
+          "count": 6,
+          "source": "sdk/verifier/src/incident_runtime_origin.rs"
+        },
+        {
+          "count": 142,
           "source": "sdk/verifier/src/lib.rs"
         },
         {
-          "count": 3,
+          "count": 48,
+          "source": "sdk/verifier/src/main.rs"
+        },
+        {
+          "count": 39,
+          "source": "sdk/verifier/src/native_session.rs"
+        },
+        {
+          "count": 12,
+          "source": "sdk/verifier/src/native_session_archive.rs"
+        },
+        {
+          "count": 25,
+          "source": "sdk/verifier/src/publisher_source.rs"
+        },
+        {
+          "count": 5,
           "source": "sdk/verifier/src/resolution.rs"
         }
       ],
@@ -4495,6 +5087,10 @@
         },
         {
           "count": 1,
+          "source": "scripts/check_claims_registry_gates.py"
+        },
+        {
+          "count": 1,
           "source": "scripts/check_close_reason_quality.py"
         },
         {
@@ -4672,6 +5268,10 @@
         {
           "count": 1,
           "source": "scripts/check_degraded_mode_audit.py"
+        },
+        {
+          "count": 1,
+          "source": "scripts/check_deregistered_test_targets.py"
         },
         {
           "count": 1,
@@ -4924,6 +5524,10 @@
         {
           "count": 1,
           "source": "scripts/check_fuzz_corpus.py"
+        },
+        {
+          "count": 1,
+          "source": "scripts/check_fuzz_regression_corpus.py"
         },
         {
           "count": 1,
@@ -5363,6 +5967,10 @@
         },
         {
           "count": 1,
+          "source": "scripts/check_reachability.py"
+        },
+        {
+          "count": 1,
           "source": "scripts/check_readme_cli_drift.py"
         },
         {
@@ -5500,6 +6108,10 @@
         {
           "count": 1,
           "source": "scripts/check_rollout_wedge.py"
+        },
+        {
+          "count": 1,
+          "source": "scripts/check_runbook_cli_verbs.py"
         },
         {
           "count": 1,
@@ -5676,6 +6288,10 @@
         {
           "count": 1,
           "source": "scripts/check_session_auth.py"
+        },
+        {
+          "count": 1,
+          "source": "scripts/check_sibling_lock_coherence.py"
         },
         {
           "count": 1,
@@ -5964,6 +6580,10 @@
         {
           "count": 1,
           "source": "scripts/check_verifier_sdk_capsule.py"
+        },
+        {
+          "count": 1,
+          "source": "scripts/check_verifier_sdk_independence.py"
         },
         {
           "count": 1,
