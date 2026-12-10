@@ -313,6 +313,47 @@ _PATH_BEFORE_RE = re.compile(r"\b([a-z0-9_]+)::")
 _PATH_AFTER_RE = re.compile(r"::([a-z0-9_]+)\b")
 
 
+# Synthetic self-test / fixture audit CLI handlers in main.rs: references that
+# appear ONLY inside these handlers prove compilation wiring, NOT live
+# production runtime state reachability (bd-reality-20260923-26n9r.48).
+_SELF_TEST_HANDLER_RE = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?fn[ \t]+"
+    r"(?P<name>handle_[a-z0-9_]+(?:_audit|_fixture_suite))\b",
+    re.MULTILINE,
+)
+
+
+def split_self_test_handler_refs(stripped_main: str) -> Tuple[Set[str], Dict[str, Set[str]]]:
+    """Partition path-referenced identifiers in test-stripped `main.rs` into:
+    - `live_refs`: references outside synthetic `handle_*_audit` /
+      `handle_*_fixture_suite` self-test harnesses
+    - `handler_refs`: map of handler name -> path-referenced identifiers inside
+      that handler body.
+    """
+    handler_refs: Dict[str, Set[str]] = {}
+    spans: List[Tuple[int, int]] = []
+    for match in _SELF_TEST_HANDLER_RE.finditer(stripped_main):
+        name = match.group("name")
+        end = skip_to_item_end(stripped_main, match.start())
+        body = stripped_main[match.start() : end]
+        handler_refs[name] = path_referenced_idents(body)
+        spans.append((match.start(), end))
+
+    if not spans:
+        return path_referenced_idents(stripped_main), {}
+
+    spans.sort()
+    live_parts: List[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            live_parts.append(stripped_main[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(stripped_main):
+        live_parts.append(stripped_main[cursor:])
+    return path_referenced_idents("\n".join(live_parts)), handler_refs
+
+
 def path_referenced_idents(text: str) -> Set[str]:
     """Set of identifiers used in a path position (`foo::` or `::foo`) in `text`."""
     out = set(_PATH_BEFORE_RE.findall(text))
@@ -333,6 +374,14 @@ class ModuleFile:
 
 
 @dataclass
+class SelfTestOnlyModule:
+    rel_path: str
+    name: str
+    lines: int
+    handlers: List[str] = field(default_factory=list)
+
+
+@dataclass
 class Census:
     islands: List[ModuleFile] = field(default_factory=list)
     island_lines: int = 0
@@ -343,6 +392,12 @@ class Census:
     # reported but excluded from the island ceiling.
     undeclared: List[ModuleFile] = field(default_factory=list)
     undeclared_lines: int = 0
+    # Honest split between live production reachability and modules reached
+    # ONLY by synthetic `handle_*_audit` / `handle_*_fixture_suite` handlers.
+    self_test_harness_handlers: List[str] = field(default_factory=list)
+    self_test_only_modules: List[SelfTestOnlyModule] = field(default_factory=list)
+    self_test_only_lines: int = 0
+    production_live_state_reachable_count: int = 0
 
 
 def collect_src_files(src_dir: str) -> List[str]:
@@ -426,6 +481,8 @@ def run_census(repo_root: str, crate_dir: str) -> Tuple[Census, Dict[str, str]]:
 
     raw_by_rel: Dict[str, str] = {}
     refs_by_rel: Dict[str, Set[str]] = {}
+    live_refs_by_rel: Dict[str, Set[str]] = {}
+    self_test_handler_refs: Dict[str, Set[str]] = {}
     prod_decls_by_rel: Dict[str, List[Tuple[str, Optional[str], bool]]] = {}
     all_decls_by_rel: Dict[str, List[Tuple[str, Optional[str], bool]]] = {}
     for ap in abs_files:
@@ -437,6 +494,12 @@ def run_census(repo_root: str, crate_dir: str) -> Tuple[Census, Dict[str, str]]:
         # Path references are collected from TEST-STRIPPED text so a module used
         # only by #[cfg(test)] code still reads as an island.
         refs_by_rel[rel] = path_referenced_idents(stripped)
+        if rel == "main.rs":
+            live_refs, handler_refs = split_self_test_handler_refs(stripped)
+            live_refs_by_rel[rel] = live_refs
+            self_test_handler_refs = handler_refs
+        else:
+            live_refs_by_rel[rel] = refs_by_rel[rel]
         prod_decls_by_rel[rel] = parse_declarations(stripped)
         all_decls_by_rel[rel] = parse_declarations(raw)
 
@@ -493,7 +556,7 @@ def run_census(repo_root: str, crate_dir: str) -> Tuple[Census, Dict[str, str]]:
                 any_compiled.add(target)
                 queue.append(target)
 
-    census = Census()
+    census = Census(self_test_harness_handlers=sorted(self_test_handler_refs.keys()))
     for rel in sorted(raw_by_rel):
         census.scanned_files += 1
         if rel in default_roots:
@@ -524,6 +587,7 @@ def run_census(repo_root: str, crate_dir: str) -> Tuple[Census, Dict[str, str]]:
         # Reachable ONLY if some OTHER default-compiled non-test file outside
         # this module's own subtree path-references ANY of its default names.
         reachable = False
+        live_reachable = False
         for other_rel in default_compiled:
             if other_rel == rel:
                 continue
@@ -531,8 +595,26 @@ def run_census(repo_root: str, crate_dir: str) -> Tuple[Census, Dict[str, str]]:
                 continue  # self-reference within the module's own subtree
             if refs_by_rel[other_rel] & ref_names:
                 reachable = True
+            if live_refs_by_rel[other_rel] & ref_names:
+                live_reachable = True
                 break
         if reachable:
+            if live_reachable:
+                census.production_live_state_reachable_count += 1
+            else:
+                matching_handlers = sorted(
+                    h for h, h_refs in self_test_handler_refs.items() if h_refs & ref_names
+                )
+                lines = non_test_line_count(raw_by_rel[rel])
+                census.self_test_only_modules.append(
+                    SelfTestOnlyModule(
+                        rel_path=rel,
+                        name=name,
+                        lines=lines,
+                        handlers=matching_handlers,
+                    )
+                )
+                census.self_test_only_lines += lines
             continue
         mf = ModuleFile(
             rel_path=rel,
@@ -546,6 +628,7 @@ def run_census(repo_root: str, crate_dir: str) -> Tuple[Census, Dict[str, str]]:
 
     census.islands.sort(key=lambda m: (-m.lines, m.rel_path))
     census.undeclared.sort(key=lambda m: (-m.lines, m.rel_path))
+    census.self_test_only_modules.sort(key=lambda m: (-m.lines, m.rel_path))
     return census, {}
 
 
@@ -608,6 +691,19 @@ def main(argv: List[str]) -> int:
         "exempt_opt_in_modules": census.exempt_opt_in,
         "undeclared_dead_files": len(census.undeclared),
         "undeclared_dead_lines": census.undeclared_lines,
+        "production_live_state_reachable_count": census.production_live_state_reachable_count,
+        "self_test_harness_handlers": census.self_test_harness_handlers,
+        "self_test_only_module_count": len(census.self_test_only_modules),
+        "self_test_only_lines": census.self_test_only_lines,
+        "top_self_test_only_modules": [
+            {
+                "module": m.name,
+                "path": m.rel_path,
+                "lines": m.lines,
+                "handlers": m.handlers,
+            }
+            for m in census.self_test_only_modules[:25]
+        ],
         "ceiling": ceiling,
         "top_islands": [
             {"module": m.name, "path": m.rel_path, "lines": m.lines}
@@ -631,7 +727,10 @@ def main(argv: List[str]) -> int:
         print(
             f"reachability census: {census.island_lines} island lines across "
             f"{len(census.islands)} default-compiled unreachable modules "
-            f"({census.exempt_opt_in} opt-in modules exempt; ceiling={ceiling})"
+            f"({census.production_live_state_reachable_count} live-state reachable, "
+            f"{len(census.self_test_only_modules)} self-test-harness-only "
+            f"[{census.self_test_only_lines} lines], "
+            f"{census.exempt_opt_in} opt-in modules exempt; ceiling={ceiling})"
         )
         for m in census.islands[:15]:
             print(f"  ISLAND {m.rel_path} ({m.name}): {m.lines} lines")

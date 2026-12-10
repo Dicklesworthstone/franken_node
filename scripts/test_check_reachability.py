@@ -271,6 +271,40 @@ def test_opt_in_parent_propagates_and_cannot_rescue_default_island():
         assert census.exempt_opt_in == 4  # opt_parent, child, external_test_mod, opt_bin
 
 
+def test_self_test_harness_only_modules_are_classified_separately():
+    with tempfile.TemporaryDirectory() as repo:
+        crate = "crate"
+        _write(
+            repo,
+            f"{crate}/src/lib.rs",
+            "pub mod live_mod;\n"
+            "pub mod audit_only_mod;\n"
+            "pub mod true_island;\n",
+        )
+        _write(
+            repo,
+            f"{crate}/src/main.rs",
+            "fn handle_run() {\n"
+            "    crate::live_mod::serve();\n"
+            "}\n"
+            "fn handle_trust_governance_audit() {\n"
+            "    crate::audit_only_mod::synthetic_probe();\n"
+            "}\n",
+        )
+        _write(repo, f"{crate}/src/live_mod.rs", "pub fn serve() {}\n")
+        _write(repo, f"{crate}/src/audit_only_mod.rs", "pub fn synthetic_probe() {}\n")
+        _write(repo, f"{crate}/src/true_island.rs", "pub fn lonely() {}\n")
+
+        census, _ = g.run_census(repo, crate)
+        assert {m.name for m in census.islands} == {"true_island"}
+        assert census.production_live_state_reachable_count == 1
+        assert census.self_test_harness_handlers == ["handle_trust_governance_audit"]
+        assert [(m.name, m.handlers) for m in census.self_test_only_modules] == [
+            ("audit_only_mod", ["handle_trust_governance_audit"])
+        ]
+        assert census.self_test_only_lines == 1
+
+
 def _run_all() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0
