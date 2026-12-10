@@ -30,6 +30,14 @@ const SECTION_10N_GATE_VERDICT_PATH: &str =
 /// consumes it too, so the two gates can no longer enforce the dual-oracle
 /// close condition over disjoint input sets.
 const L1_PRODUCT_VERDICT_PATH: &str = "artifacts/oracle/l1_product_verdict.json";
+/// bd-reality-20260923-26n9r.50: the L2 engine-boundary verdict artifact — the
+/// SAME file the Python CI gate (`scripts/check_oracle_close_condition.py`)
+/// reads — plus its README-compatibility mirror. Consuming it here closes the
+/// split-brain gap where `ops/close_condition.rs` previously emitted L2=GREEN
+/// from static split-contract lints while the committed L2 engine-conformance
+/// oracle was RED.
+const L2_ENGINE_BOUNDARY_VERDICT_PATH: &str = "artifacts/oracle/l2_engine_boundary_verdict.json";
+const L2_ENGINE_VERDICT_MIRROR_PATH: &str = "artifacts/oracle/l2_engine_verdict.json";
 /// Public charter metric artifact referenced by README CLAIM-001 / PRODUCT_CHARTER §5.
 /// Must stay bound to `COMPATIBILITY_CORPUS_RESULTS_PATH`; a GREEN label here
 /// while the corpus is below threshold is fail-closed (bd-reality-20260820-w0fc6.1).
@@ -1915,6 +1923,157 @@ fn validate_l1_lockstep_verdict(block: Option<&Value>) -> Vec<String> {
     findings
 }
 
+fn validate_l2_engine_verdict_artifact(root: &Path) -> Vec<String> {
+    let mut findings = Vec::new();
+    let primary_path = root.join(L2_ENGINE_BOUNDARY_VERDICT_PATH);
+    let data = match read_json_value(&primary_path) {
+        Ok(value) => value,
+        Err(detail) => {
+            findings.push(format!(
+                "L2 engine verdict artifact ({L2_ENGINE_BOUNDARY_VERDICT_PATH}) missing or unreadable: {detail}"
+            ));
+            return findings;
+        }
+    };
+
+    let dimension = get_str(&data, &["dimension"]).unwrap_or("");
+    if dimension != "l2_engine_boundary" {
+        findings.push(format!(
+            "L2 engine verdict artifact ({L2_ENGINE_BOUNDARY_VERDICT_PATH}) has unexpected dimension `{dimension}`, expected `l2_engine_boundary`"
+        ));
+    }
+
+    let verdict = get_str(&data, &["verdict"]).unwrap_or("MISSING");
+    let tests_passed = get_u64(&data, &["evidence", "tests_passed"]);
+    let tests_failed = get_u64(&data, &["evidence", "tests_failed"]);
+    if verdict != "GREEN" {
+        let summary_suffix = data
+            .get("blocking_findings")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_str)
+            .map(|first| format!(": {first}"))
+            .unwrap_or_default();
+        findings.push(format!(
+            "L2 engine verdict artifact ({L2_ENGINE_BOUNDARY_VERDICT_PATH}) declares {verdict} (tests_passed={:?}, tests_failed={:?}){summary_suffix}",
+            tests_passed, tests_failed
+        ));
+    }
+
+    match (tests_passed, tests_failed) {
+        (Some(passed), Some(failed)) => {
+            if passed == 0 {
+                findings.push(format!(
+                    "L2 engine verdict artifact ({L2_ENGINE_BOUNDARY_VERDICT_PATH}) records 0 passing tests"
+                ));
+            }
+            if failed > 0 {
+                findings.push(format!(
+                    "L2 engine verdict artifact ({L2_ENGINE_BOUNDARY_VERDICT_PATH}) records {failed} failing test(s); cannot declare L2 GREEN"
+                ));
+            }
+        }
+        _ => {
+            findings.push(format!(
+                "L2 engine verdict artifact ({L2_ENGINE_BOUNDARY_VERDICT_PATH}) is missing integer evidence.tests_passed/tests_failed"
+            ));
+        }
+    }
+
+    if let Some(slice) = data
+        .get("evidence")
+        .and_then(|evidence| evidence.get("test262_language_slice"))
+    {
+        let slice_executed = get_u64(slice, &["executed"]).unwrap_or(0);
+        let slice_passed = get_u64(slice, &["franken_passed"]);
+        let slice_failed = get_u64(slice, &["franken_failed"]);
+        let slice_panics = get_u64(slice, &["franken_panics"]).unwrap_or(0);
+        let slice_timeouts = get_u64(slice, &["franken_timed_out"]).unwrap_or(0);
+        if slice_executed == 0 {
+            findings.push("L2 test262_language_slice records 0 executed cases".to_string());
+        }
+        if slice_failed != Some(0) {
+            findings.push(format!(
+                "L2 test262_language_slice records franken_failed={slice_failed:?} (expected 0)"
+            ));
+        }
+        if slice_panics > 0 || slice_timeouts > 0 {
+            findings.push(format!(
+                "L2 test262_language_slice records panics={slice_panics} timeouts={slice_timeouts}"
+            ));
+        }
+        if slice_passed != tests_passed || slice_failed != tests_failed {
+            findings.push(format!(
+                "L2 test262_language_slice counts ({slice_passed:?}/{slice_failed:?}) disagree with evidence totals ({tests_passed:?}/{tests_failed:?})"
+            ));
+        }
+    }
+
+    if let Some(details_ref) = get_str(&data, &["evidence", "details_ref"]) {
+        let rel = Path::new(details_ref);
+        let safe_rel = !rel.is_absolute()
+            && !rel
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir));
+        if !safe_rel {
+            findings.push(format!(
+                "L2 evidence.details_ref `{details_ref}` must be a safe workspace-relative path"
+            ));
+        } else {
+            let details_path = root.join(rel);
+            if details_path.is_file() {
+                match read_json_value(&details_path) {
+                    Ok(details_doc) => {
+                        let detail_passed = get_u64(&details_doc, &["totals", "franken_passed"]);
+                        let detail_failed = get_u64(&details_doc, &["totals", "franken_failed"]);
+                        if detail_passed.is_some() && detail_passed != tests_passed {
+                            findings.push(format!(
+                                "L2 evidence.details_ref `{details_ref}` franken_passed={detail_passed:?} disagrees with verdict tests_passed={tests_passed:?}"
+                            ));
+                        }
+                        if detail_failed.is_some() && detail_failed != tests_failed {
+                            findings.push(format!(
+                                "L2 evidence.details_ref `{details_ref}` franken_failed={detail_failed:?} disagrees with verdict tests_failed={tests_failed:?}"
+                            ));
+                        }
+                    }
+                    Err(detail) => {
+                        findings.push(format!(
+                            "L2 evidence.details_ref `{details_ref}` could not be parsed: {detail}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mirror_path = root.join(L2_ENGINE_VERDICT_MIRROR_PATH);
+    if mirror_path.exists() {
+        match read_json_value(&mirror_path) {
+            Ok(mirror_data) => {
+                let mirror_verdict = get_str(&mirror_data, &["verdict"]).unwrap_or("MISSING");
+                let mirror_passed = get_u64(&mirror_data, &["evidence", "tests_passed"]);
+                let mirror_failed = get_u64(&mirror_data, &["evidence", "tests_failed"]);
+                if mirror_verdict != verdict
+                    || mirror_passed != tests_passed
+                    || mirror_failed != tests_failed
+                {
+                    findings.push(format!(
+                        "L2 verdict mirror ({L2_ENGINE_VERDICT_MIRROR_PATH}) disagrees with primary ({L2_ENGINE_BOUNDARY_VERDICT_PATH}): mirror=({mirror_verdict}, {mirror_passed:?}/{mirror_failed:?}) vs primary=({verdict}, {tests_passed:?}/{tests_failed:?})"
+                    ));
+                }
+            }
+            Err(detail) => {
+                findings.push(format!(
+                    "L2 verdict mirror ({L2_ENGINE_VERDICT_MIRROR_PATH}) could not be parsed: {detail}"
+                ));
+            }
+        }
+    }
+
+    findings
+}
+
 fn evaluate_l2_engine_boundary_oracle(root: &Path) -> Result<L2EngineBoundaryOracle> {
     let checks = vec![
         check_no_local_engine_crates(root),
@@ -1922,11 +2081,12 @@ fn evaluate_l2_engine_boundary_oracle(root: &Path) -> Result<L2EngineBoundaryOra
         check_no_engine_internal_imports(root)?,
         check_governance_docs(root),
     ];
-    let blocking_findings = checks
+    let mut blocking_findings = checks
         .iter()
         .filter(|check| check.status != OracleColor::Green)
         .map(|check| format!("{} failed", check.id))
         .collect::<Vec<_>>();
+    blocking_findings.extend(validate_l2_engine_verdict_artifact(root));
     let summary = SplitContractSummary {
         total_checks: checks.len(),
         passing_checks: checks
@@ -4223,6 +4383,84 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
                 .expect("valid minimal thresholds");
         assert!(
             validate_l1_corpus_declared_sub_floors(&minimal_doc, &minimal_thresholds).is_empty()
+        );
+    }
+
+    #[test]
+    fn l2_engine_verdict_artifact_gate_fails_closed_on_missing_red_spoofed_or_drifted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Missing primary L2 verdict artifact must fail closed.
+        let missing = validate_l2_engine_verdict_artifact(tmp.path());
+        assert!(
+            missing.iter().any(|f| f.contains("missing or unreadable")),
+            "missing L2 verdict must fail closed: {missing:?}"
+        );
+
+        let oracle_dir = tmp.path().join("artifacts/oracle");
+        fs::create_dir_all(&oracle_dir).expect("create artifacts/oracle");
+        let primary = oracle_dir.join("l2_engine_boundary_verdict.json");
+        let mirror = oracle_dir.join("l2_engine_verdict.json");
+
+        // RED L2 verdict artifact must fail closed.
+        let red_doc = serde_json::json!({
+            "dimension": "l2_engine_boundary",
+            "verdict": "RED",
+            "evidence": {
+                "tests_passed": 943,
+                "tests_failed": 257,
+            },
+            "blocking_findings": ["Test262 slice RED"],
+        });
+        fs::write(&primary, red_doc.to_string()).expect("write red primary");
+        let red_findings = validate_l2_engine_verdict_artifact(tmp.path());
+        assert!(
+            red_findings.iter().any(|f| f.contains("declares RED")),
+            "RED L2 verdict must fail closed: {red_findings:?}"
+        );
+
+        // Spoofed GREEN verdict with failing tests must fail closed.
+        let spoofed_doc = serde_json::json!({
+            "dimension": "l2_engine_boundary",
+            "verdict": "GREEN",
+            "evidence": {
+                "tests_passed": 943,
+                "tests_failed": 257,
+            },
+        });
+        fs::write(&primary, spoofed_doc.to_string()).expect("write spoofed primary");
+        let spoofed_findings = validate_l2_engine_verdict_artifact(tmp.path());
+        assert!(
+            spoofed_findings
+                .iter()
+                .any(|f| f.contains("records 257 failing test(s)")),
+            "spoofed GREEN with failing tests must fail closed: {spoofed_findings:?}"
+        );
+
+        // Valid GREEN primary with divergent RED mirror must fail closed.
+        let green_doc = serde_json::json!({
+            "dimension": "l2_engine_boundary",
+            "verdict": "GREEN",
+            "evidence": {
+                "tests_passed": 1200,
+                "tests_failed": 0,
+            },
+        });
+        fs::write(&primary, green_doc.to_string()).expect("write green primary");
+        fs::write(&mirror, red_doc.to_string()).expect("write red mirror");
+        let drift_findings = validate_l2_engine_verdict_artifact(tmp.path());
+        assert!(
+            drift_findings
+                .iter()
+                .any(|f| f.contains("disagrees with primary")),
+            "mirror drift must fail closed: {drift_findings:?}"
+        );
+
+        // Matching GREEN primary + mirror must pass cleanly.
+        fs::write(&mirror, green_doc.to_string()).expect("write green mirror");
+        assert!(
+            validate_l2_engine_verdict_artifact(tmp.path()).is_empty(),
+            "matching GREEN L2 artifacts should pass"
         );
     }
 }

@@ -585,6 +585,28 @@ frankenengine-extension-host = { path = "../../../franken_engine/crates/franken-
         }))
         .expect("verdict artifact render"),
     )?;
+    let l2_verdict = serde_json::to_string_pretty(&json!({
+        "dimension": "l2_engine_boundary",
+        "verdict": "GREEN",
+        "owner_track": "10.17",
+        "timestamp": "2026-02-21T00:00:00Z",
+        "evidence": {
+            "tests_passed": 1200,
+            "tests_failed": 0,
+            "tests_skipped": 0,
+            "coverage_pct": 100.0,
+        },
+        "blocking_findings": [],
+    }))
+    .expect("l2 verdict artifact render");
+    write_fixture(
+        &root.join("artifacts/oracle/l2_engine_boundary_verdict.json"),
+        &l2_verdict,
+    )?;
+    write_fixture(
+        &root.join("artifacts/oracle/l2_engine_verdict.json"),
+        &l2_verdict,
+    )?;
     write_fixture(
         &root.join("artifacts/compat/corpus_pass.json"),
         &serde_json::to_string_pretty(&json!({

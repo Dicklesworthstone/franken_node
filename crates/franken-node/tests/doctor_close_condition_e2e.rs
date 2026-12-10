@@ -95,6 +95,32 @@ frankenengine-extension-host = { path = "../../franken_engine/crates/franken-ext
     // bd-ry7d1: the gate also consumes the L1 verdict artifact and binds it
     // to the corpus copy, so the GREEN baseline writes both.
     write_bound_l1_verdict_fixture(root.path());
+    // bd-reality-20260923-26n9r.50: L2 also consumes its committed verdict
+    // artifact + mirror so it can never report GREEN when L2 is missing or RED.
+    let l2_verdict = serde_json::to_string_pretty(&serde_json::json!({
+        "dimension": "l2_engine_boundary",
+        "verdict": "GREEN",
+        "owner_track": "10.17",
+        "timestamp": "2026-07-10T00:00:00+00:00",
+        "evidence": {
+            "tests_passed": 1200,
+            "tests_failed": 0,
+            "tests_skipped": 0,
+            "coverage_pct": 100.0,
+        },
+        "blocking_findings": [],
+    }))
+    .expect("render l2 verdict fixture");
+    write_fixture(
+        &root
+            .path()
+            .join("artifacts/oracle/l2_engine_boundary_verdict.json"),
+        &l2_verdict,
+    );
+    write_fixture(
+        &root.path().join("artifacts/oracle/l2_engine_verdict.json"),
+        &l2_verdict,
+    );
     if include_ci_gate {
         write_fixture(
             &root

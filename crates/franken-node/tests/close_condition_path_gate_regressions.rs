@@ -263,6 +263,28 @@ frankenengine-extension-host = {{ path = "{extension_host_path}" }}
         }))
         .expect("verdict artifact render"),
     );
+    let l2_verdict = serde_json::to_string_pretty(&serde_json::json!({
+        "dimension": "l2_engine_boundary",
+        "verdict": "GREEN",
+        "owner_track": "10.17",
+        "timestamp": "2026-07-10T00:00:00+00:00",
+        "evidence": {
+            "tests_passed": 1200,
+            "tests_failed": 0,
+            "tests_skipped": 0,
+            "coverage_pct": 100.0,
+        },
+        "blocking_findings": [],
+    }))
+    .expect("l2 verdict artifact render");
+    write_fixture(
+        &root.join("artifacts/oracle/l2_engine_boundary_verdict.json"),
+        &l2_verdict,
+    );
+    write_fixture(
+        &root.join("artifacts/oracle/l2_engine_verdict.json"),
+        &l2_verdict,
+    );
     write_fixture(
         &root.join("artifacts/compat/corpus_pass.json"),
         &serde_json::to_string_pretty(&serde_json::json!({
@@ -488,6 +510,71 @@ pub fn fixture() -> bool { true }
                     .to_string()
                     .contains("failed evaluating release-policy linkage")
             );
+        }
+
+        #[test]
+        fn red_or_missing_l2_engine_verdict_artifact_flips_l2_and_composite_to_red() {
+            let root = fixture_root_with_engine_paths(
+                "../../../franken_engine/crates/franken-engine",
+                "../../../franken_engine/crates/franken-extension-host",
+            );
+            let red_l2 = serde_json::to_string_pretty(&serde_json::json!({
+                "dimension": "l2_engine_boundary",
+                "verdict": "RED",
+                "owner_track": "10.17",
+                "timestamp": "2026-11-26T11:00:09Z",
+                "evidence": {
+                    "tests_passed": 943,
+                    "tests_failed": 257,
+                },
+                "blocking_findings": ["Test262 slice 78.58% RED"],
+            }))
+            .expect("red l2 render");
+            write_fixture(
+                &root
+                    .path()
+                    .join("artifacts/oracle/l2_engine_boundary_verdict.json"),
+                &red_l2,
+            );
+            write_fixture(
+                &root.path().join("artifacts/oracle/l2_engine_verdict.json"),
+                &red_l2,
+            );
+
+            let receipt = generate_fixture_receipt(root.path());
+            assert_eq!(
+                receipt.core.l2_engine_boundary_oracle.verdict,
+                OracleColor::Red
+            );
+            assert_eq!(receipt.core.composite_verdict, OracleColor::Red);
+            assert!(
+                receipt
+                    .core
+                    .failing_dimensions
+                    .iter()
+                    .any(|dim| dim == "L2_engine_boundary_oracle")
+            );
+            assert!(
+                receipt
+                    .core
+                    .l2_engine_boundary_oracle
+                    .blocking_findings
+                    .iter()
+                    .any(|finding| finding.contains("declares RED"))
+            );
+
+            // Missing primary verdict artifact must also fail closed.
+            fs::remove_file(
+                root.path()
+                    .join("artifacts/oracle/l2_engine_boundary_verdict.json"),
+            )
+            .expect("remove primary l2 verdict");
+            let missing_receipt = generate_fixture_receipt(root.path());
+            assert_eq!(
+                missing_receipt.core.l2_engine_boundary_oracle.verdict,
+                OracleColor::Red
+            );
+            assert_eq!(missing_receipt.core.composite_verdict, OracleColor::Red);
         }
     }
 }
