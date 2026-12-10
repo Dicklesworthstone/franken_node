@@ -1890,7 +1890,8 @@ mod tests {
         let metadata = dependency_admission::inspect(project.path(), deadline).unwrap();
         assert!(metadata.requires_review());
         let expected = &metadata.inputs;
-        let observed = inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap();
+        let observed =
+            inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap();
         assert!(observed.installation_checked && !observed.requires_review());
         assert_eq!(observed.omitted_optional_dependencies.len(), 1);
 
@@ -1905,15 +1906,27 @@ mod tests {
         });
         let error = result.unwrap_err().to_string();
         assert!(
-            error.contains("captured installation requires review") && error.contains("native_addon"),
+            error.contains("captured installation requires review")
+                && error.contains("native_addon"),
             "{error}"
         );
-        let changed = inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap();
+        let changed =
+            inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap();
         assert!(changed.requires_review() && changed.omitted_optional_dependencies.is_empty());
 
-        write(project.path(), "package-lock.json", r#"{"lockfileVersion":3,"packages":{}}"#);
-        let error = inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap_err();
-        assert!(error.to_string().contains("dependency metadata changed after audit"), "{error:#}");
+        write(
+            project.path(),
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        let error =
+            inspect_captured_dependency_inputs(project.path(), expected, deadline).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("dependency metadata changed after audit"),
+            "{error:#}"
+        );
     }
 
     #[test]

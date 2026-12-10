@@ -3425,7 +3425,6 @@ fn audited_runtime_project(
     Ok((package_root, inputs))
 }
 
-
 /// The original metadata hashes remain the authority for the subsequent runtime
 /// capture. Installed-only manifests in the report describe this assessment and
 /// must never replace the original list of audited inputs.
@@ -3438,7 +3437,10 @@ fn assess_runtime_omissions(
     // This only decides whether another capture is worth attempting. The
     // inspector checks the lock pin, installed routes and physical absence.
     if audit.dependency_admission_error.is_some()
-        || audit.findings.iter().any(|finding| finding.severity == MigrationSeverity::High)
+        || audit
+            .findings
+            .iter()
+            .any(|finding| finding.severity == MigrationSeverity::High)
         || metadata.findings.is_empty()
         || metadata.findings.len() > MAX_TOTAL_FINDINGS.saturating_sub(audit.findings.len())
         || !metadata.findings.iter().all(|finding| {
@@ -3459,7 +3461,8 @@ fn assess_runtime_omissions(
     })();
     match assessment {
         Ok((root, expected, installed))
-            if installed.installation_checked && !installed.omitted_optional_dependencies.is_empty() =>
+            if installed.installation_checked
+                && !installed.omitted_optional_dependencies.is_empty() =>
         {
             audit.dependency_admission = Some(installed);
             Some((root, expected))

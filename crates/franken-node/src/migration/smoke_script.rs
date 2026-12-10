@@ -263,12 +263,27 @@ mod tests {
             "posttest": "node record.cjs test-after",
         });
         let plan = resolve(Some(&scripts), "smoke", true).unwrap();
-        let arguments: Vec<_> = plan.steps.iter().map(|step| step.arguments.as_slice()).collect();
-        assert_eq!(arguments, [
-            &["outer-before"][..], &["setup"][..], &["setup-after"][..],
-            &["unit", "two words", "", "--"][..], &["test-after"][..], &["outer-after"][..],
-        ]);
-        assert!(plan.steps.iter().all(|step| step.entry_path == "record.cjs"));
+        let arguments: Vec<_> = plan
+            .steps
+            .iter()
+            .map(|step| step.arguments.as_slice())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                &["outer-before"][..],
+                &["setup"][..],
+                &["setup-after"][..],
+                &["unit", "two words", "", "--"][..],
+                &["test-after"][..],
+                &["outer-after"][..],
+            ]
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .all(|step| step.entry_path == "record.cjs")
+        );
         assert_eq!(
             plan.steps[2].label,
             "scripts.smoke -> scripts.test -> scripts.pretest -> scripts.setup -> scripts.postsetup"
@@ -289,9 +304,16 @@ mod tests {
         }
         let mut scripts = json!({"smoke":"", "unit":"node x.js", "preunit":"node y.js"});
         scripts["smoke"] = json!(vec!["npm run unit"; MAX_SMOKE_STEPS / 2].join(" && "));
-        assert_eq!(resolve(Some(&scripts), "smoke", true).unwrap().steps.len(), MAX_SMOKE_STEPS);
+        assert_eq!(
+            resolve(Some(&scripts), "smoke", true).unwrap().steps.len(),
+            MAX_SMOKE_STEPS
+        );
         scripts["postsmoke"] = json!("node extra.js");
-        assert!(resolve(Some(&scripts), "smoke", true).unwrap_err().contains("64 executable steps"));
+        assert!(
+            resolve(Some(&scripts), "smoke", true)
+                .unwrap_err()
+                .contains("64 executable steps")
+        );
     }
 
     #[test]

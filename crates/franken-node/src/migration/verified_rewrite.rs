@@ -1421,21 +1421,33 @@ mod tests {
 
         let static_validation = run_validate(
             root.path(),
-            MigrationValidationOptions { static_only: true, ..Default::default() },
-        ).unwrap();
+            MigrationValidationOptions {
+                static_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let metadata = static_validation.dependency_admission.as_ref().unwrap();
         assert!(!static_validation.is_pass() && metadata.requires_review());
         assert!(!metadata.installation_checked);
 
         for require_lockstep_validation in [true, false] {
-            let options = MigrationValidationOptions { require_lockstep_validation, ..Default::default() };
+            let options = MigrationValidationOptions {
+                require_lockstep_validation,
+                ..Default::default()
+            };
             let report = run_one_command_report(root.path(), options).unwrap();
             assert_eq!(report.audit.dependency_admission.as_ref(), Some(metadata));
             let validation = report.validation;
             assert!(validation.blocking_findings.is_empty(), "{validation:#?}");
             let installed = validation.dependency_admission.as_ref().unwrap();
             assert!(installed.installation_checked && !installed.requires_review());
-            assert!(installed.inputs.iter().any(|input| input.path == "app/node_modules/ordinary/package.json"));
+            assert!(
+                installed
+                    .inputs
+                    .iter()
+                    .any(|input| input.path == "app/node_modules/ordinary/package.json")
+            );
             assert_eq!(installed.omitted_optional_dependencies.len(), 1);
             let omitted = &installed.omitted_optional_dependencies[0];
             assert_eq!(omitted.package_path, "app/node_modules/fsevents");
@@ -1448,8 +1460,13 @@ mod tests {
                 "no runnable JavaScript/TypeScript target app entrypoint"
             };
             assert!(
-                validation.checks.iter().any(|check| check.id == "mig-validate-005"
-                    && !check.passed && check.message.contains(expected)), "{validation:#?}"
+                validation
+                    .checks
+                    .iter()
+                    .any(|check| check.id == "mig-validate-005"
+                        && !check.passed
+                        && check.message.contains(expected)),
+                "{validation:#?}"
             );
             assert!(!validation.is_pass() && !validation.lockstep_performed);
             assert!(validation.runtime_smoke.is_none() && validation.test_suite.is_none());
@@ -1465,11 +1482,16 @@ mod tests {
                 serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
             match state {
                 "required" => {
-                    let request = manifest.as_object_mut().unwrap().remove("optionalDependencies").unwrap();
+                    let request = manifest
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("optionalDependencies")
+                        .unwrap();
                     manifest["dependencies"] = request;
                 }
                 "risky-build" => {
-                    manifest["scripts"] = serde_json::json!({"build":"curl https://example.invalid/build"});
+                    manifest["scripts"] =
+                        serde_json::json!({"build":"curl https://example.invalid/build"});
                 }
                 _ => fs::create_dir_all(root.path().join("node_modules/fsevents")).unwrap(),
             }
@@ -1480,18 +1502,40 @@ mod tests {
             lock["packages"][""] = manifest;
             fs::write(lock_path, lock.to_string()).unwrap();
 
-            let validation = run_validate(root.path(), MigrationValidationOptions::default()).unwrap();
-            assert!(!validation.is_pass() && !validation.blocking_findings.is_empty(), "{state}: {validation:#?}");
+            let validation =
+                run_validate(root.path(), MigrationValidationOptions::default()).unwrap();
             assert!(
-                validation.checks.iter().any(|check| check.id == "mig-validate-005"
-                    && check.message.contains("skipped because static validation checks failed")),
+                !validation.is_pass() && !validation.blocking_findings.is_empty(),
+                "{state}: {validation:#?}"
+            );
+            assert!(
+                validation
+                    .checks
+                    .iter()
+                    .any(|check| check.id == "mig-validate-005"
+                        && check
+                            .message
+                            .contains("skipped because static validation checks failed")),
                 "{state}: {validation:#?}"
             );
             if state == "required" {
-                assert!(validation.dependency_admission.as_ref().unwrap().findings.iter()
-                    .any(|finding| finding.code == "missing_installed_dependency"), "{validation:#?}");
+                assert!(
+                    validation
+                        .dependency_admission
+                        .as_ref()
+                        .unwrap()
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "missing_installed_dependency"),
+                    "{validation:#?}"
+                );
             } else if state == "risky-build" {
-                assert!(validation.checks.iter().any(|check| check.id == "mig-validate-003" && !check.passed));
+                assert!(
+                    validation
+                        .checks
+                        .iter()
+                        .any(|check| check.id == "mig-validate-003" && !check.passed)
+                );
             }
             assert!(validation.test_suite.is_none() && validation.runtime_smoke.is_none());
         }
