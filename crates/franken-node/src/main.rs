@@ -475,6 +475,8 @@ struct OpsHealthCheckReport {
     last_successful_evidence_ledger_flush_timestamp: Option<String>,
     build_version: String,
     git_sha: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    sibling_git_shas: std::collections::BTreeMap<&'static str, &'static str>,
     source_revision: Option<ops::SourceRevision>,
     pass: bool,
     /// `pass` is compiled git SHA plus a local ledger/receipt file, not per-surface liveness.
@@ -10465,18 +10467,20 @@ fn handle_migrate_report(args: &MigrateReportArgs) -> Result<()> {
             || args.bun_bin.is_some(),
         bun_executable: args.bun_bin.as_deref(),
     };
-    let report =
-        match migration::run_one_command_report_with_npm_script_hooks(
-            &args.project_path, options, args.include_npm_script_hooks,
-        ).with_context(|| {
-            format!(
-                "failed building migration report for {}",
-                args.project_path.display()
-            )
-        }) {
-            Ok(report) => report,
-            Err(err) => return migrate_fail("migrate.report", args.json, err),
-        };
+    let report = match migration::run_one_command_report_with_npm_script_hooks(
+        &args.project_path,
+        options,
+        args.include_npm_script_hooks,
+    )
+    .with_context(|| {
+        format!(
+            "failed building migration report for {}",
+            args.project_path.display()
+        )
+    }) {
+        Ok(report) => report,
+        Err(err) => return migrate_fail("migrate.report", args.json, err),
+    };
     let rendered = match migration::render_one_command_report(&report, format) {
         Ok(rendered) => rendered,
         Err(err) => return migrate_fail("migrate.report", args.json, err),
@@ -13439,6 +13443,17 @@ fn ops_health_check_report(project_root: &Path) -> Result<OpsHealthCheckReport> 
     let git_sha = option_env!("FRANKEN_NODE_GIT_SHA")
         .unwrap_or("unknown")
         .to_string();
+    let mut sibling_git_shas = std::collections::BTreeMap::new();
+    for (repo, sha) in [
+        ("franken_engine", option_env!("FRANKEN_ENGINE_GIT_SHA")),
+        ("frankentui", option_env!("FRANKENTUI_GIT_SHA")),
+        ("fastapi_rust", option_env!("FASTAPI_RUST_GIT_SHA")),
+        ("sqlmodel_rust", option_env!("SQLMODEL_RUST_GIT_SHA")),
+    ] {
+        if let Some(sha) = sha.filter(|value| !value.is_empty()) {
+            sibling_git_shas.insert(repo, sha);
+        }
+    }
 
     Ok(OpsHealthCheckReport {
         schema_version: OPS_HEALTH_CHECK_CLI_SCHEMA_VERSION,
@@ -13454,6 +13469,7 @@ fn ops_health_check_report(project_root: &Path) -> Result<OpsHealthCheckReport> 
         // Health remains available for development and single-SHA builds.
         // Only a complete, validated compile-time pair qualifies a campaign.
         source_revision: ops::embedded_source_revision().ok().flatten(),
+        sibling_git_shas,
         git_sha,
     })
 }
@@ -49683,7 +49699,7 @@ fn handle_trust_fabric_convergence_audit(args: &TrustFabricConvergenceAuditArgs)
 
 fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
     use connector::activation_pipeline::{
-        ActivationInput, DefaultExecutor, FixtureActivationExecutor, activate, verify_stage_order,
+        ActivationInput, DefaultExecutor, StageExecutor, activate, verify_stage_order,
     };
     use connector::device_profile::{DeviceProfile, DeviceProfileRegistry};
     use connector::error_surface::{ProductSurface, is_registered_product_prefix};
@@ -49859,9 +49875,66 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         trace_id: args.trace_id.clone(),
         timestamp: "2026-11-17T00:00:00Z".to_string(),
     };
+    struct PlanPreflightStageExecutor;
+
+    impl StageExecutor for PlanPreflightStageExecutor {
+        fn create_sandbox(&self, config: &str) -> std::result::Result<(), String> {
+            let parsed: serde_json::Value = serde_json::from_str(config)
+                .map_err(|err| format!("invalid sandbox_config JSON: {err}"))?;
+            let mode = parsed
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if mode.is_empty() {
+                return Err("sandbox_config must declare a non-empty `mode`".to_string());
+            }
+            Ok(())
+        }
+
+        fn mount_secrets(&self, refs: &[String]) -> std::result::Result<Vec<String>, String> {
+            for secret_ref in refs {
+                if secret_ref.is_empty()
+                    || secret_ref.contains('\0')
+                    || secret_ref.contains("..")
+                    || secret_ref.starts_with('/')
+                    || secret_ref.contains('\\')
+                {
+                    return Err(format!("unsafe secret reference: {secret_ref}"));
+                }
+                if !secret_ref.starts_with("secret:") || secret_ref.len() <= "secret:".len() {
+                    return Err(format!(
+                        "secret reference must use `secret:<name>` scheme: {secret_ref}"
+                    ));
+                }
+            }
+            Ok(refs.to_vec())
+        }
+
+        fn issue_capabilities(&self, caps: &[String]) -> std::result::Result<(), String> {
+            for cap in caps {
+                if !cap.starts_with("cap:") || cap.len() <= "cap:".len() {
+                    return Err(format!(
+                        "capability must use `cap:<namespace>` scheme: {cap}"
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        fn health_check(&self) -> std::result::Result<(), String> {
+            let exe = std::env::current_exe()
+                .map_err(|err| format!("failed to resolve host executable: {err}"))?;
+            if !exe.is_file() {
+                return Err(format!("host executable is not a file: {}", exe.display()));
+            }
+            Ok(())
+        }
+    }
+
     let default_transcript = activate(&activation_input, &DefaultExecutor);
     let default_executor_fails_closed = !default_transcript.completed;
-    let preview_transcript = activate(&activation_input, &FixtureActivationExecutor);
+    let preview_transcript = activate(&activation_input, &PlanPreflightStageExecutor);
     let stage_order_valid = verify_stage_order(&preview_transcript);
 
     let mut device_registry = DeviceProfileRegistry::new();
@@ -50035,6 +50108,7 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         "activation_preview": {
             "connector_id": preview_transcript.connector_id,
             "live_execution": false,
+            "execution_kind": "plan_preflight_validation",
             "default_executor_fails_closed": default_executor_fails_closed,
             "completed": preview_transcript.completed,
             "stage_order_valid": stage_order_valid,
@@ -53094,14 +53168,16 @@ fn main() -> Result<()> {
                     bun_executable: args.bun_bin.as_deref(),
                 };
                 let report = match migration::run_validate_with_npm_script_hooks(
-                    &args.project_path, options, args.include_npm_script_hooks,
+                    &args.project_path,
+                    options,
+                    args.include_npm_script_hooks,
                 )
-                    .with_context(|| {
-                        format!(
-                            "failed running migration validate for {}",
-                            args.project_path.display()
-                        )
-                    }) {
+                .with_context(|| {
+                    format!(
+                        "failed running migration validate for {}",
+                        args.project_path.display()
+                    )
+                }) {
                     Ok(report) => report,
                     Err(err) => {
                         return migrate_fail(
