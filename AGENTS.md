@@ -90,6 +90,15 @@ If any later section mentions legacy `dcg` paths like `src/main.rs` at repo root
   git push origin main:master
   ```
 
+### Strict No-Worktrees Policy (ABSOLUTE — NO EXCEPTIONS)
+
+**NEVER create, use, or maintain ANY git worktrees for `franken_node` for ANY reason.**
+
+- **Zero worktrees, ever:** Do NOT run `git worktree add`, do NOT enable agent/subagent worktree isolation or shadow clones, and do NOT create parallel sibling checkouts of `franken_node`.
+- **Single canonical checkout:** All editing, verification, and committing happens directly on `main` in `/data/projects/franken_node`. Coordinate concurrent agents in-place via MCP Agent Mail file reservations (`file_reservation_paths`) and clean commits on `main` — never via worktrees or side branches.
+- **Why:** Worktrees scatter incremental, accretive code across disconnected directories, create divergence and confusion, and risk stranding work outside canonical `main`.
+- **If a stray worktree or side branch is ever discovered:** Audit, harmonize, and integrate all useful incremental/accretive changes into canonical `main`, push `main` and mirror `origin main:master`, and eliminate the stray worktree (following the explicit-confirmation rules for filesystem deletion) so only `/data/projects/franken_node` on `main` remains.
+
 **Why this matters:** Historical installer/docs links and raw GitHub URLs can still point at `master`. If `master` falls behind `main`, users get stale `franken_node` code or stale setup instructions.
 
 **If you see `master` referenced anywhere:**
