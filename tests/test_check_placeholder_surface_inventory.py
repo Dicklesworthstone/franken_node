@@ -179,6 +179,72 @@ class EvaluateRuleTests(unittest.TestCase):
         self.assertEqual(result["reason_code"], mod.INVENTORY_DRIFT)
         self.assertTrue(result["inventory_alignment_failures"])
 
+    def test_unbalanced_braces_in_cfg_test_strings_do_not_hide_live_escapes(self) -> None:
+        rule = _rule("activation_fixture_executor_boundary")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _copy_real_inventory(root)
+            _write_file(
+                root,
+                "crates/franken-node/src/connector/activation_pipeline.rs",
+                "// Fail-closed production default\n"
+                "// Fixture-only activation executor\n"
+                "// must not be cited as production activation evidence\n"
+                "Err(ACTIVATION_EXECUTOR_REQUIRED.to_string())\n",
+            )
+            _write_file(
+                root,
+                "crates/franken-node/src/main.rs",
+                "#[cfg(test)]\n"
+                "mod init_tests {\n"
+                '    fn json_trap() { let _ = ["{ invalid JSON", r#"{"#, \'}' + "', /* /* { */ */ \"}\"]; }\n"
+                "}\n"
+                "fn live_handler() {\n"
+                "    let _ = FixtureActivationExecutor;\n"
+                "}\n",
+            )
+
+            result = mod.evaluate_rule(rule, root=root)
+
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["reason_code"], mod.UNEXPECTED_OCCURRENCE)
+        self.assertEqual(result["unexpected_occurrence_count"], 1)
+        self.assertEqual(result["unexpected_occurrences"][0]["context"], "production")
+        self.assertEqual(result["unexpected_occurrences"][0]["line"], 6)
+
+    def test_bare_fn_pointer_fixture_identity_replay_escape_is_detected(self) -> None:
+        rule = _rule("time_travel_fixture_identity_replay_boundary")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _copy_real_inventory(root)
+            _write_file(
+                root,
+                "crates/franken-node/src/replay/time_travel_engine.rs",
+                "// Fixture-only replay function\n"
+                "// must not be cited as production replay evidence\n"
+                "// Production/operator flows\n"
+                "pub fn fixture_identity_replay() {}\n"
+                "pub fn replay_fixture_identity() { self.replay(trace_id, fixture_identity_replay) }\n",
+            )
+            _write_file(
+                root,
+                "crates/franken-node/src/tools/benchmark_suite.rs",
+                "fn live_bench() {\n"
+                "    let _ = engine.replay(&id, fixture_identity_replay);\n"
+                "}\n",
+            )
+
+            result = mod.evaluate_rule(rule, root=root)
+
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["reason_code"], mod.UNEXPECTED_OCCURRENCE)
+        self.assertEqual(result["unexpected_occurrence_count"], 1)
+        self.assertEqual(
+            result["unexpected_occurrences"][0]["path"],
+            "crates/franken-node/src/tools/benchmark_suite.rs",
+        )
+        self.assertEqual(result["unexpected_occurrences"][0]["context"], "production")
+
 
 class DocsTruthTests(unittest.TestCase):
     def test_minimal_docs_truth_fixture_passes(self) -> None:
@@ -296,6 +362,40 @@ class DocsTruthTests(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertFalse(failed[0]["pass"])
         self.assertIn("nightly toolchain", failed[0]["observed_value"])
+
+    def test_pinned_nightly_toolchain_requires_matching_channel_in_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_minimal_docs_truth_root(root)
+            _write_file(
+                root,
+                "rust-toolchain.toml",
+                '[toolchain]\nchannel = "nightly-2026-09-21"\n',
+            )
+            # Docs still claim no rust-toolchain.toml is pinned -> must fail closed.
+            checks_stale = mod.evaluate_docs_truth(root)
+            failed_ids = sorted(
+                check["check_id"] for check in checks_stale if not check["pass"]
+            )
+            self.assertEqual(
+                failed_ids,
+                ["toolchain:AGENTS.md", "toolchain:docs/ARCHITECTURE_OVERVIEW.md"],
+            )
+
+            # Update both docs to document the exact pinned channel -> must pass.
+            agents = (root / "AGENTS.md").read_text(encoding="utf-8").replace(
+                "Rust 2024; this fixture does not pin a rust-toolchain.toml.",
+                "Rust 2024 (`nightly-2026-09-21` pinned in `rust-toolchain.toml`).",
+            )
+            (root / "AGENTS.md").write_text(agents, encoding="utf-8")
+            arch = (root / "docs/ARCHITECTURE_OVERVIEW.md").read_text(encoding="utf-8").replace(
+                "Rust 2024 Edition; no rust-toolchain.toml is pinned.",
+                "Rust 2024 Edition (`nightly-2026-09-21` pinned in `rust-toolchain.toml`).",
+            )
+            (root / "docs/ARCHITECTURE_OVERVIEW.md").write_text(arch, encoding="utf-8")
+
+            checks_ok = mod.evaluate_docs_truth(root)
+            self.assertTrue(all(check["pass"] for check in checks_ok), checks_ok)
 
 
 class RealRepoTests(unittest.TestCase):

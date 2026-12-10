@@ -113,6 +113,7 @@ RULES: tuple[RuleSpec, ...] = (
         allowed_paths=(
             "crates/franken-node/src/main.rs",
             "crates/franken-node/src/supply_chain/trust_card.rs",
+            "crates/franken-node/src/supply_chain/trust_graph.rs",
             "crates/franken-node/src/api/trust_card_routes.rs",
             "crates/franken-node/tests/trust_cli_e2e.rs",
             "crates/franken-node/tests/fleet_cli_e2e.rs",
@@ -345,7 +346,7 @@ RULES: tuple[RuleSpec, ...] = (
         rule_id="time_travel_fixture_identity_replay_boundary",
         surface="time-travel identity replay remains fixture-only baseline evidence",
         classification="allowlisted_simulation",
-        markers=("fixture_identity_replay(", "replay_fixture_identity("),
+        markers=("fixture_identity_replay", "replay_fixture_identity"),
         search_paths=("crates/**/*.rs", "tests/**/*.rs"),
         allowed_paths=(
             "crates/franken-node/src/replay/time_travel_engine.rs",
@@ -358,6 +359,7 @@ RULES: tuple[RuleSpec, ...] = (
         allowed_line_substrings=(
             "pub fn fixture_identity_replay(",
             "pub fn replay_fixture_identity(",
+            "self.replay(trace_id, fixture_identity_replay)",
         ),
         required_anchor_markers=(
             "Fixture-only replay function",
@@ -474,36 +476,189 @@ def _is_test_file(rel_path: str) -> bool:
     )
 
 
-def _rust_test_lines(text: str) -> set[int]:
-    lines = text.splitlines()
-    test_lines: set[int] = set()
-    pending_cfg_test = False
-    idx = 0
-    while idx < len(lines):
-        line_no = idx + 1
-        stripped = lines[idx].strip()
-        if pending_cfg_test:
-            test_lines.add(line_no)
-            if "{" in lines[idx]:
-                depth = lines[idx].count("{") - lines[idx].count("}")
-                idx += 1
-                while idx < len(lines):
-                    test_lines.add(idx + 1)
-                    depth += lines[idx].count("{") - lines[idx].count("}")
-                    if depth <= 0:
-                        break
-                    idx += 1
-                pending_cfg_test = False
-            elif stripped.startswith("#["):
-                pass
-            else:
-                pending_cfg_test = False
-            idx += 1
+_IDENT_MARKER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CFG_TEST_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _advance_rust_non_code(text: str, pos: int) -> int | None:
+    """If `pos` begins a Rust comment, string/raw-string literal, or char/byte
+    literal, return the index immediately after it; otherwise return None."""
+    n = len(text)
+    ch = text[pos]
+
+    # Line comment or nested block comment.
+    if ch == "/" and pos + 1 < n:
+        nxt = text[pos + 1]
+        if nxt == "/":
+            nl = text.find("\n", pos + 2)
+            return n if nl == -1 else nl
+        if nxt == "*":
+            depth = 1
+            i = pos + 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            return i
+
+    # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
+    if ch in ("r", "b", "c") and (pos == 0 or not _is_ident_char(text[pos - 1])):
+        r_idx: int | None = None
+        if ch == "r":
+            r_idx = pos
+        elif pos + 1 < n and text[pos + 1] == "r":
+            r_idx = pos + 1
+        if r_idx is not None:
+            j = r_idx + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                closing = '"' + "#" * (j - (r_idx + 1))
+                end = text.find(closing, j + 1)
+                return n if end == -1 else end + len(closing)
+
+    # Normal string literal (also catches b"..." / c"..." once pos reaches '"').
+    if ch == '"':
+        i = pos + 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == '"':
+                return i + 1
+            i += 1
+        return n
+
+    # Char / byte literal (distinguished from lifetimes like 'a or 'static).
+    if ch == "'":
+        if pos + 2 < n and text[pos + 1] == "\\":
+            i = pos + 2
+            while i < n and text[i] != "\n":
+                if text[i] == "'":
+                    return i + 1
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+            return pos + 1
+        if pos + 2 < n and text[pos + 1] != "\n" and text[pos + 2] == "'":
+            return pos + 3
+        return None
+
+    return None
+
+
+def _skip_rust_attribute(text: str, pos: int) -> int:
+    """Advance past a Rust attribute `#[...]` starting at `#`."""
+    n = len(text)
+    i = pos + 1
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or text[i] != "[":
+        return pos + 1
+    depth = 0
+    while i < n:
+        skipped = _advance_rust_non_code(text, i)
+        if skipped is not None:
+            i = skipped
             continue
-        if "#[cfg(test)]" in stripped:
-            pending_cfg_test = True
-            test_lines.add(line_no)
-        idx += 1
+        if text[i] == "[":
+            depth += 1
+        elif text[i] == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _rust_test_lines(text: str) -> set[int]:
+    """Return 1-based line numbers inside real `#[cfg(test)]`-annotated Rust items.
+
+    Lexes comments (including nested block comments), normal/raw string literals,
+    and char literals so unbalanced braces inside strings (e.g. `"{ invalid JSON"`)
+    never corrupt test-scope tracking.
+    """
+    n = len(text)
+    test_lines: set[int] = set()
+    line_no = 1
+    i = 0
+
+    while i < n:
+        skipped = _advance_rust_non_code(text, i)
+        if skipped is not None:
+            line_no += text.count("\n", i, skipped)
+            i = skipped
+            continue
+
+        if text[i] == "#":
+            match = _CFG_TEST_ATTR_RE.match(text, i)
+            if match is not None:
+                start_line = line_no
+                end_pos = match.end()
+                line_no += text.count("\n", i, end_pos)
+                i = end_pos
+
+                # Consume any stacked attributes, whitespace, or comments before the item.
+                while i < n:
+                    if text[i].isspace():
+                        if text[i] == "\n":
+                            line_no += 1
+                        i += 1
+                        continue
+                    skipped_inner = _advance_rust_non_code(text, i)
+                    if skipped_inner is not None:
+                        line_no += text.count("\n", i, skipped_inner)
+                        i = skipped_inner
+                        continue
+                    if text[i] == "#":
+                        next_i = _skip_rust_attribute(text, i)
+                        line_no += text.count("\n", i, next_i)
+                        i = next_i
+                        continue
+                    break
+
+                # Walk the decorated item until its outer `{...}` closes or `;` ends it.
+                brace_depth = 0
+                saw_brace = False
+                while i < n:
+                    skipped_item = _advance_rust_non_code(text, i)
+                    if skipped_item is not None:
+                        line_no += text.count("\n", i, skipped_item)
+                        i = skipped_item
+                        continue
+                    ch = text[i]
+                    if ch == "\n":
+                        line_no += 1
+                    elif ch == "{":
+                        brace_depth += 1
+                        saw_brace = True
+                    elif ch == "}":
+                        brace_depth -= 1
+                        if saw_brace and brace_depth <= 0:
+                            i += 1
+                            break
+                    elif ch == ";" and not saw_brace:
+                        i += 1
+                        break
+                    i += 1
+
+                test_lines.update(range(start_line, line_no + 1))
+                continue
+
+        if text[i] == "\n":
+            line_no += 1
+        i += 1
+
     return test_lines
 
 
@@ -519,6 +674,12 @@ def _context_for_line(repo_file: RepoFile, line_no: int) -> str:
     return "production"
 
 
+def _line_matches_marker(raw_line: str, marker: str) -> bool:
+    if _IDENT_MARKER_RE.match(marker):
+        return re.search(rf"(?<![A-Za-z0-9_]){re.escape(marker)}(?![A-Za-z0-9_])", raw_line) is not None
+    return marker in raw_line
+
+
 def _find_occurrences(rule: RuleSpec, repo_files: dict[str, RepoFile]) -> list[Occurrence]:
     occurrences: list[Occurrence] = []
     for repo_file in repo_files.values():
@@ -528,7 +689,7 @@ def _find_occurrences(rule: RuleSpec, repo_files: dict[str, RepoFile]) -> list[O
             continue
         for line_no, raw_line in enumerate(repo_file.text.splitlines(), start=1):
             for marker in rule.markers:
-                if marker in raw_line:
+                if _line_matches_marker(raw_line, marker):
                     occurrences.append(
                         Occurrence(
                             path=repo_file.path,
@@ -719,33 +880,71 @@ def evaluate_docs_truth(root: Path = ROOT) -> list[dict[str, Any]]:
         for path in root.glob("rust-toolchain*")
         if path.is_file()
     )
+    pinned_channel: str | None = None
+    toolchain_toml = root / "rust-toolchain.toml"
+    if toolchain_toml.is_file():
+        try:
+            tc_data = tomllib.loads(toolchain_toml.read_text(encoding="utf-8"))
+            channel = tc_data.get("toolchain", {}).get("channel")
+            if isinstance(channel, str) and channel.strip():
+                pinned_channel = channel.strip()
+        except tomllib.TOMLDecodeError:
+            pinned_channel = None
+    elif (root / "rust-toolchain").is_file():
+        raw_tc = (root / "rust-toolchain").read_text(encoding="utf-8").strip()
+        if raw_tc:
+            pinned_channel = raw_tc.splitlines()[0].strip()
+
     stale_toolchain_pattern = re.compile(
         r"Rust\s+2024\s+Edition\s*\([^)]*nightly[^)]*\)|nightly toolchain",
         re.IGNORECASE,
     )
+    no_toolchain_claim_pattern = re.compile(
+        r"(?:no|does\s+not\s+pin(?:\s+a)?)\s+`?rust-toolchain(?:\.toml)?`?",
+        re.IGNORECASE,
+    )
     for rel_path in TOOLCHAIN_DOCS:
         text = _load_text(rel_path, root)
-        stale_matches = [
-            match.group(0)
-            for match in stale_toolchain_pattern.finditer(text)
-        ]
-        passed = not stale_matches and (bool(toolchain_files) or "Rust 2024" in text)
+        mentions_rust_2024 = "Rust 2024" in text
+        if pinned_channel is not None:
+            mentions_pin = pinned_channel in text
+            false_no_pin = [
+                match.group(0) for match in no_toolchain_claim_pattern.finditer(text)
+            ]
+            passed = mentions_rust_2024 and mentions_pin and not false_no_pin
+            expected_value = (
+                f"Rust 2024 documented with pinned channel `{pinned_channel}`; "
+                f"rust_toolchain_files={_format_set(set(toolchain_files))}"
+            )
+            observed_value = (
+                f"pinned_channel={pinned_channel}; "
+                f"mentions_pin={'yes' if mentions_pin else 'no'}; "
+                f"false_no_pin={'; '.join(false_no_pin) if false_no_pin else 'none'}; "
+                f"mentions_rust_2024={'yes' if mentions_rust_2024 else 'no'}"
+            )
+        else:
+            stale_matches = [
+                match.group(0) for match in stale_toolchain_pattern.finditer(text)
+            ]
+            passed = not stale_matches and mentions_rust_2024
+            expected_value = (
+                "Rust 2024 documented without a nightly-toolchain claim; "
+                f"rust_toolchain_files={_format_set(set(toolchain_files))}"
+            )
+            observed_value = (
+                f"stale_claims={'; '.join(stale_matches) if stale_matches else 'none'}; "
+                f"mentions_rust_2024={'yes' if mentions_rust_2024 else 'no'}"
+            )
         checks.append(
             _docs_truth_entry(
                 check_id=f"toolchain:{rel_path}",
                 document_path=rel_path,
                 passed=passed,
-                expected_value=(
-                    "Rust 2024 documented without a nightly-toolchain claim; "
-                    f"rust_toolchain_files={_format_set(set(toolchain_files))}"
-                ),
-                observed_value=(
-                    f"stale_claims={'; '.join(stale_matches) if stale_matches else 'none'}; "
-                    f"mentions_rust_2024={'yes' if 'Rust 2024' in text else 'no'}"
-                ),
+                expected_value=expected_value,
+                observed_value=observed_value,
                 remediation_hint=(
-                    "State Rust 2024 compatibility and the live rust-toolchain file status; "
-                    "do not claim this checkout pins nightly unless a rust-toolchain file exists."
+                    "State Rust 2024 compatibility and match the live rust-toolchain file "
+                    "channel (or omit nightly claims when no rust-toolchain file exists)."
                 ),
             )
         )
