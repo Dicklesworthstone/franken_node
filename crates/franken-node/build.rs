@@ -4,6 +4,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const SOURCE_GIT_SHA: &str = "FRANKEN_NODE_SOURCE_GIT_SHA";
+const SIBLING_REPOS: [(&str, &str, &str); 4] = [
+    (
+        "franken_engine",
+        "FRANKEN_ENGINE_SOURCE_GIT_SHA",
+        "FRANKEN_ENGINE_GIT_SHA",
+    ),
+    (
+        "frankentui",
+        "FRANKENTUI_SOURCE_GIT_SHA",
+        "FRANKENTUI_GIT_SHA",
+    ),
+    (
+        "fastapi_rust",
+        "FASTAPI_RUST_SOURCE_GIT_SHA",
+        "FASTAPI_RUST_GIT_SHA",
+    ),
+    (
+        "sqlmodel_rust",
+        "SQLMODEL_RUST_SOURCE_GIT_SHA",
+        "SQLMODEL_RUST_GIT_SHA",
+    ),
+];
 
 fn validate_git_sha(label: &str, value: &str) -> Result<(), String> {
     if value.len() != 40
@@ -184,5 +206,38 @@ fn main() -> Result<(), String> {
         .unwrap_or_else(|| "unknown".to_owned());
 
     println!("cargo:rustc-env=FRANKEN_NODE_GIT_SHA={git_sha}");
+
+    // Embed verified 40-hex Git SHAs for all four sibling repositories when
+    // available (declared via `*_SOURCE_GIT_SHA` or observed from the sibling
+    // `.git` checkout), failing closed on declared vs observed mismatch.
+    let workspace_parent = repository.parent();
+    for (dir_name, declared_env, out_env) in SIBLING_REPOS {
+        println!("cargo:rerun-if-env-changed={declared_env}");
+        let sibling_declared = match env::var(declared_env) {
+            Ok(value) => {
+                validate_git_sha(declared_env, &value)?;
+                Some(value)
+            }
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(format!("{declared_env} is not UTF-8"));
+            }
+        };
+        let sibling_observed = match workspace_parent.map(|parent| parent.join(dir_name)) {
+            Some(sibling_root) if sibling_root.is_dir() => repository_revision(&sibling_root)?,
+            _ => None,
+        };
+        if let (Some(dec), Some(obs)) = (&sibling_declared, &sibling_observed)
+            && dec != obs
+        {
+            return Err(format!(
+                "{declared_env} {dec} does not match sibling {dir_name} HEAD {obs}"
+            ));
+        }
+        let resolved = sibling_declared
+            .or(sibling_observed)
+            .unwrap_or_else(|| "unknown".to_owned());
+        println!("cargo:rustc-env={out_env}={resolved}");
+    }
     Ok(())
 }
