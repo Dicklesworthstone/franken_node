@@ -10,7 +10,17 @@ use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn checked(command: &mut Command) -> Output {
-    let output = command.output().expect("execute consumer prerequisite");
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command.output().unwrap_or_else(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            panic!(
+                "missing required external consumer prerequisite binary `{program}` on PATH \
+                 (command: {command:?}; install `{program}` to execute live non-Rust verifier \
+                 consumer tests): {err}"
+            );
+        }
+        panic!("failed executing consumer prerequisite `{program}` ({command:?}): {err}");
+    });
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(

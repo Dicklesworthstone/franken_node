@@ -48,3 +48,38 @@ def test_cargo_toml_rejects_product_dependency_and_workspace_inheritance(
     res_ws = mod.check_cargo_toml_independence(bad_ws)
     assert res_ws["passed"] is False
     assert res_ws["no_workspace_inheritance"] is False
+
+
+def test_main_is_read_only_by_default_and_writes_only_with_flag(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fake_evidence = tmp_path / "sdk_independence_evidence.json"
+    monkeypatch.setattr(mod, "EVIDENCE_PATH", fake_evidence)
+    monkeypatch.setattr(
+        mod,
+        "run_checks",
+        lambda sparse_checkout=False: {
+            "schema_version": "franken-node/verifier-sdk-independence-evidence/v2",
+            "bead_id": "bd-tenx3.5",
+            "timestamp_utc": "2026-12-10T00:00:00+00:00",
+            "all_passed": True,
+            "verdict": "PASS",
+            "checks": [],
+        },
+    )
+
+    monkeypatch.setattr("sys.argv", ["check_verifier_sdk_independence.py", "--json"])
+    try:
+        mod.main()
+    except SystemExit as exc:
+        assert exc.code == 0
+    assert not fake_evidence.exists(), "default invocation must not mutate evidence file"
+
+    monkeypatch.setattr(
+        "sys.argv", ["check_verifier_sdk_independence.py", "--json", "--write-evidence"]
+    )
+    try:
+        mod.main()
+    except SystemExit as exc:
+        assert exc.code == 0
+    assert fake_evidence.is_file(), "--write-evidence must write the evidence file"

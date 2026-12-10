@@ -363,15 +363,20 @@ def main() -> None:
         help="Allow running inside verifier-sdk-standalone.yml sparse checkout",
     )
     parser.add_argument(
+        "--write-evidence",
+        action="store_true",
+        help="Explicitly write artifacts/verifier/sdk_independence_evidence.json (default is read-only)",
+    )
+    parser.add_argument(
         "--no-write-evidence",
         action="store_true",
-        help="Do not write artifacts/verifier/sdk_independence_evidence.json",
+        help="No-op (read-only is now the default); overrides --write-evidence if both are passed",
     )
     args = parser.parse_args()
 
     report = run_checks(sparse_checkout=args.sparse_checkout)
 
-    if not args.no_write_evidence and not args.sparse_checkout:
+    if args.write_evidence and not args.no_write_evidence and not args.sparse_checkout:
         EVIDENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
         EVIDENCE_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
