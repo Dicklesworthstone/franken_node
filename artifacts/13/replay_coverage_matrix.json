@@ -1,5 +1,9 @@
 {
   "bead_id": "bd-2l1k",
+  "status": "superseded_legacy_fixture_matrix",
+  "evidence_class": "legacy_schema_fixture_matrix",
+  "authoritative_replacement": "Live Ed25519-authenticated incident bundles verified via `franken-node incident replay --bundle <path>` (covered by `crates/franken-node/tests/incident_cli_e2e.rs`, `sdk/verifier`, and `bd-f5b04.11`).",
+  "honesty_note": "The 2026-02-21 rows under artifacts/13/replay_artifacts/*_replay.json are historical schema-contract fixture stubs with synthetic 3-string traces retained only for legacy bd-2l1k schema gate continuity and must not be cited as live incident replay qualification evidence.",
   "generated_at_utc": "2026-02-21T01:08:00Z",
   "trace_id": "trace-bd-2l1k-replay-coverage",
   "minimum_required_coverage_ratio": 1.0,
