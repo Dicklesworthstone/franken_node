@@ -10264,8 +10264,9 @@ import('node:buffer').then(
 
             // Pin mismatch must still fail before engine parse confirmation.
             let bad_pin = format!("sha256:{}", "0".repeat(64));
+            let bad_graph = capture(root.path(), "broken.js", GraphOptions::default()).unwrap();
             assert_eq!(
-                CapturedEngineResolver::new(graph.clone(), &bad_pin)
+                CapturedEngineResolver::new(bad_graph, &bad_pin)
                     .err()
                     .unwrap()
                     .code,

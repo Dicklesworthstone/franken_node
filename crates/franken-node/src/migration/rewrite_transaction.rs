@@ -3264,4 +3264,194 @@ mod request_tests {
         assert_eq!(rb.status, RollbackStatus::Conflict, "{rb:?}");
         assert_eq!(fs::read(root.path().join("app.cjs")).unwrap(), b"after");
     }
+
+    #[test]
+    fn group_commit_v6_six_stage_nine_file_four_dir_tree_isomorphism() {
+        fn snapshot_project_tree(root: &Path) -> BTreeMap<String, String> {
+            fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+                let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let path = entry.path();
+                    let rel = path.strip_prefix(base).unwrap();
+                    if rel
+                        .components()
+                        .next()
+                        .is_some_and(|c| c.as_os_str() == ".migrate-backup")
+                    {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        walk(base, &path, out);
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        let digest = hex::encode(Sha256::digest(&bytes));
+                        out.insert(rel.to_string_lossy().into_owned(), digest);
+                    }
+                }
+            }
+            let mut map = BTreeMap::new();
+            walk(root, root, &mut map);
+            map
+        }
+
+        let rel_paths = [
+            "src/alpha.cjs",
+            "src/beta.cjs",
+            "src/gamma.cjs",
+            "src/nested/delta.cjs",
+            "src/nested/epsilon.cjs",
+            "lib/core/zeta.cjs",
+            "lib/core/eta.cjs",
+            "config/theta.cjs",
+            "config/iota.cjs",
+        ];
+        let create_paths = ["src/nested/created_a.cjs", "config/created_b.cjs"];
+
+        for stage in 0..6 {
+            let root = tempfile::tempdir().unwrap();
+            for dir in ["src/nested", "lib/core", "config"] {
+                fs::create_dir_all(root.path().join(dir)).unwrap();
+            }
+            let befores: Vec<Vec<u8>> = (0..rel_paths.len())
+                .map(|i| format!("pre-image-file-{i}-stage-{stage}").into_bytes())
+                .collect();
+            let afters: Vec<Vec<u8>> = (0..rel_paths.len())
+                .map(|i| format!("post-image-file-{i}-stage-{stage}").into_bytes())
+                .collect();
+            for (rel, body) in rel_paths.iter().zip(befores.iter()) {
+                fs::write(root.path().join(rel), body).unwrap();
+            }
+            let pre_tree = snapshot_project_tree(root.path());
+
+            let edits: Vec<Edit<'_>> = (0..rel_paths.len())
+                .map(|i| Edit {
+                    path: rel_paths[i],
+                    before: &befores[i],
+                    after: &afters[i],
+                })
+                .collect();
+            let created_bodies = [b"created-nested-a".to_vec(), b"created-config-b".to_vec()];
+            let creations: Vec<CreateFile<'_>> = create_paths
+                .iter()
+                .zip(created_bodies.iter())
+                .map(|(path, body)| CreateFile {
+                    path,
+                    after: body,
+                    mode: 0o644,
+                })
+                .collect();
+
+            // Compute expected post-tx SHA-256 tree independently without mutating `root`.
+            let mut expected_post_tree = BTreeMap::new();
+            for (rel, body) in rel_paths.iter().zip(afters.iter()) {
+                expected_post_tree.insert((*rel).to_string(), hex::encode(Sha256::digest(body)));
+            }
+            for (rel, body) in create_paths.iter().zip(created_bodies.iter()) {
+                expected_post_tree.insert((*rel).to_string(), hex::encode(Sha256::digest(body)));
+            }
+
+            let tx = RewriteTransaction::open(root.path()).unwrap();
+            match stage {
+                0 => {
+                    // Stage 0 (pre-Wave-1): empty unreferenced session directory.
+                    mkdirat(&tx.store, "txn-prewave1-9f", Mode::from_raw_mode(0o700)).unwrap();
+                    drop(tx);
+                    let recovered = RewriteTransaction::open(root.path()).unwrap();
+                    drop(recovered);
+                    assert_eq!(snapshot_project_tree(root.path()), pre_tree);
+                }
+                1 => {
+                    // Stage 1 (mid-Wave-1): partial/truncated session.pack before pending.json.
+                    mkdirat(&tx.store, "txn-midwave1-9f", Mode::from_raw_mode(0o700)).unwrap();
+                    let partial_pack = root
+                        .path()
+                        .join(".migrate-backup")
+                        .join(STORE)
+                        .join("txn-midwave1-9f")
+                        .join(SESSION_PACK_FILE);
+                    fs::write(&partial_pack, b"PARTIAL_TRUNCATED_PACK").unwrap();
+                    drop(tx);
+                    let recovered = RewriteTransaction::open(root.path()).unwrap();
+                    drop(recovered);
+                    assert_eq!(snapshot_project_tree(root.path()), pre_tree);
+                }
+                2 => {
+                    // Stage 2 (post-PREPARED pre-rename): pending.json durable, 0 renames done.
+                    let _journal = tx
+                        .prepare_bound_plan(&edits, &creations, &[], PACKED_JOURNAL_VERSION, None)
+                        .unwrap();
+                    drop(tx);
+                    let recovered = RewriteTransaction::open(root.path()).unwrap();
+                    drop(recovered);
+                    assert_eq!(snapshot_project_tree(root.path()), pre_tree);
+                }
+                3 => {
+                    // Stage 3 (mid-rename): 4 of 9 edits + 1 creation installed across 4 dirs.
+                    let journal = tx
+                        .prepare_bound_plan(&edits, &creations, &[], PACKED_JOURNAL_VERSION, None)
+                        .unwrap();
+                    for idx in [0, 3, 5, 7, 9] {
+                        tx.install(&journal, idx).unwrap();
+                    }
+                    drop(tx);
+                    assert_ne!(snapshot_project_tree(root.path()), pre_tree);
+                    let recovered = RewriteTransaction::open(root.path()).unwrap();
+                    drop(recovered);
+                    assert_eq!(snapshot_project_tree(root.path()), pre_tree);
+                }
+                4 => {
+                    // Stage 4 (post-rename pre-Wave-2): all 11 records installed, pending active.
+                    let journal = tx
+                        .prepare_bound_plan(&edits, &creations, &[], PACKED_JOURNAL_VERSION, None)
+                        .unwrap();
+                    for idx in 0..journal.records.len() {
+                        tx.install(&journal, idx).unwrap();
+                    }
+                    tx.flush_dirty().unwrap();
+                    drop(tx);
+                    assert_eq!(snapshot_project_tree(root.path()), expected_post_tree);
+                    let recovered = RewriteTransaction::open(root.path()).unwrap();
+                    drop(recovered);
+                    assert_eq!(snapshot_project_tree(root.path()), pre_tree);
+                }
+                5 => {
+                    // Stage 5 (post-COMMITTED): <=2 barrier waves, exact post-tx tree + rollback.
+                    DURABILITY_LOG.with(|log| log.borrow_mut().clear());
+                    let receipt = tx
+                        .apply_group_commit_plan_with_receipt(&edits, &creations, &[], None)
+                        .unwrap()
+                        .unwrap();
+                    let barriers = DURABILITY_LOG.with(|log| log.borrow().clone());
+                    drop(tx);
+
+                    assert_eq!(
+                        barriers.iter().filter(|&&k| k == "pack").count(),
+                        1,
+                        "Wave 1 must issue exactly 1 pack barrier: {barriers:?}"
+                    );
+                    assert_eq!(
+                        barriers.iter().filter(|&&k| k == "wave2_data").count(),
+                        1,
+                        "Wave 2 must issue exactly 1 wave2_data barrier: {barriers:?}"
+                    );
+                    assert_eq!(snapshot_project_tree(root.path()), expected_post_tree);
+
+                    let reopened = RewriteTransaction::open(root.path()).unwrap();
+                    drop(reopened);
+                    assert_eq!(snapshot_project_tree(root.path()), expected_post_tree);
+
+                    let rb = rollback::run_pinned(
+                        root.path(),
+                        &receipt.transaction_id,
+                        &receipt.journal_sha256,
+                        true,
+                    );
+                    assert_eq!(rb.status, RollbackStatus::RolledBack, "{rb:?}");
+                    assert_eq!(snapshot_project_tree(root.path()), pre_tree);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
 }
