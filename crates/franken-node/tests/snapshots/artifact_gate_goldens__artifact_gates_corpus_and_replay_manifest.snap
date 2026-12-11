@@ -13,32 +13,32 @@ assertion_line: 423
       },
       {
         "family": "child_process",
-        "pass_rate_pct": 0.0,
-        "passed": 0,
+        "pass_rate_pct": 100.0,
+        "passed": 30,
         "total": 30
       },
       {
         "family": "cluster",
-        "pass_rate_pct": 90.0,
-        "passed": 18,
+        "pass_rate_pct": 85.0,
+        "passed": 17,
         "total": 20
       },
       {
         "family": "crypto",
-        "pass_rate_pct": 71.11,
-        "passed": 32,
+        "pass_rate_pct": 80.0,
+        "passed": 36,
         "total": 45
       },
       {
         "family": "events",
-        "pass_rate_pct": 93.33,
-        "passed": 28,
+        "pass_rate_pct": 100.0,
+        "passed": 30,
         "total": 30
       },
       {
         "family": "fs",
-        "pass_rate_pct": 88.0,
-        "passed": 44,
+        "pass_rate_pct": 100.0,
+        "passed": 50,
         "total": 50
       },
       {
@@ -49,8 +49,8 @@ assertion_line: 423
       },
       {
         "family": "net",
-        "pass_rate_pct": 92.5,
-        "passed": 37,
+        "pass_rate_pct": 97.5,
+        "passed": 39,
         "total": 40
       },
       {
@@ -73,8 +73,8 @@ assertion_line: 423
       },
       {
         "family": "stream",
-        "pass_rate_pct": 81.54,
-        "passed": 53,
+        "pass_rate_pct": 98.46,
+        "passed": 64,
         "total": 65
       },
       {
@@ -85,40 +85,40 @@ assertion_line: 423
       },
       {
         "family": "tls",
-        "pass_rate_pct": 87.5,
-        "passed": 35,
+        "pass_rate_pct": 100.0,
+        "passed": 40,
         "total": 40
       },
       {
         "family": "url",
-        "pass_rate_pct": 100.0,
-        "passed": 25,
+        "pass_rate_pct": 96.0,
+        "passed": 24,
         "total": 25
       },
       {
         "family": "zlib",
-        "pass_rate_pct": 85.0,
-        "passed": 17,
+        "pass_rate_pct": 100.0,
+        "passed": 20,
         "total": 20
       }
     ],
     "bands": [
       {
         "band": "core",
-        "pass_rate_pct": 87.8,
-        "passed": 223,
+        "pass_rate_pct": 98.03,
+        "passed": 249,
         "total": 254
       },
       {
         "band": "edge",
-        "pass_rate_pct": 89.29,
-        "passed": 50,
+        "pass_rate_pct": 100.0,
+        "passed": 56,
         "total": 56
       },
       {
         "band": "high-value",
-        "pass_rate_pct": 84.4,
-        "passed": 211,
+        "pass_rate_pct": 96.0,
+        "passed": 240,
         "total": 250
       }
     ],
@@ -129,22 +129,21 @@ assertion_line: 423
       "CCG-004"
     ],
     "failing_test_ids": [
-      "tc::child_process::0001",
-      "tc::child_process::0002",
-      "tc::child_process::0003",
-      "tc::child_process::0004",
-      "tc::child_process::0005",
-      "tc::child_process::0006",
-      "tc::child_process::0007",
-      "tc::child_process::0008",
-      "tc::child_process::0009",
-      "tc::child_process::0010",
-      "tc::child_process::0011",
-      "tc::child_process::0012",
-      "tc::child_process::0013",
-      "tc::child_process::0014",
-      "tc::child_process::0015",
-      "tc::child_process::0016"
+      "tc::cluster::0012",
+      "tc::cluster::0015",
+      "tc::cluster::0016",
+      "tc::crypto::0022",
+      "tc::crypto::0024",
+      "tc::crypto::0025",
+      "tc::crypto::0026",
+      "tc::crypto::0027",
+      "tc::crypto::0028",
+      "tc::crypto::0041",
+      "tc::crypto::0042",
+      "tc::crypto::0043",
+      "tc::net::0032",
+      "tc::stream::0023",
+      "tc::url::0024"
     ],
     "per_test_result_count": 560,
     "summary": {
@@ -155,7 +154,7 @@ assertion_line: 423
       "path": "artifacts/13/compatibility_corpus_results.json",
       "sample_ids": {},
       "schema_version": null,
-      "scrubbed_sha256": "1738fbf09c338115895610c285d2082093c4296bbd9c6334f989da6ad046b6dd",
+      "scrubbed_sha256": "e04e8544c0e45901e055ff7aa3bfbdb179d80d9a4dd0d6636b76d897dbbcdca8",
       "section": "13",
       "status": null,
       "top_level_keys": [
@@ -170,6 +169,7 @@ assertion_line: 423
         "previous_release",
         "proof_carrying_effects",
         "reproducibility",
+        "run_provenance",
         "section",
         "thresholds",
         "title",
@@ -188,9 +188,9 @@ assertion_line: 423
     },
     "totals": {
       "errored_test_cases": 0,
-      "failed_test_cases": 76,
-      "overall_pass_rate_pct": 86.43,
-      "passed_test_cases": 484,
+      "failed_test_cases": 15,
+      "overall_pass_rate_pct": 97.32,
+      "passed_test_cases": 545,
       "skipped_test_cases": 0,
       "total_test_cases": 560
     }

@@ -12,7 +12,7 @@ Commands:
   safe-mode       Safe-mode operator lifecycle; persist is unsigned JSON (not Ed25519-signed)
   deploy          Signed application deployments: admit releases, activate one, roll a crash-looping release back to a verified known-good release
   proofs          Proof-pipeline snapshot[PATH] inspection and restart-request artifacts (not a live broker)
-  migrate         Migration audit, rewrite, and validation (rollback JSON is unsigned; validate is not lockstep)
+  migrate         Migration audit, rewrite, and policy-governed runtime validation
   migrate-report  Export one-command migration assessment report
   verify          Local verification family (Node is the lockstep spec when included; matching only Bun stays fail)
   trust           Local trust-card registry, OSV scan, and file-transport quarantine log

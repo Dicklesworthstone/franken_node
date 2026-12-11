@@ -10,6 +10,7 @@ Commands:
   sessions            Inspect locally recorded native sessions and unresolved supervision
   hold                Drain native sessions and retain a durable admission hold for maintenance
   certify-quiescence  Commit a coordinator epoch only after every enrolled supervisor certifies a fresh terminal native-session population under retained admission holds
+  export-epoch        Retrieve a retained signed epoch commit without advancing the epoch or changing maintenance holds. Requires the coordinator's operator token
   resume              Resume one maintenance owner without clearing other owners' holds
   describe            Describe one node from the configured fleet store
   release             Lift quarantine[PATH] controls with receipts

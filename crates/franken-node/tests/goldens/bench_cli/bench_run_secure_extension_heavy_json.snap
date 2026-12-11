@@ -11,7 +11,7 @@ source: crates/franken-node/tests/cli_subcommand_goldens.rs
     "os": "linux"
   },
   "runtime_versions": {
-    "franken_node": "0.1.0",
+    "franken_node": "0.2.0",
     "node": null,
     "bun": null
   },
@@ -205,5 +205,5 @@ source: crates/franken-node/tests/cli_subcommand_goldens.rs
     }
   ],
   "aggregate_score": 81,
-  "provenance_hash": "sha256:0bd3f5a78225e87b7ca670c36495e631cfe37c916aa15e6c2547ef552110f8af"
+  "provenance_hash": "sha256:bcbbbc0622697df1c89bbdd71010844e02f965e2e2b2228952d8d944bbf2a42a"
 }
