@@ -1,0 +1,63 @@
+# Cross-Platform Parity & Fail-Closed Contract
+
+> Authoritative specification for all `#[cfg(target_os = "linux")]` gates under
+> `crates/franken-node/src/`. Enforced by `scripts/check_cross_platform_parity.py`.
+> Tracked by `bd-reality-20260923-26n9r.56`.
+
+## Policy & Non-Negotiable Rules
+
+1. **No silent degradation on macOS or Windows:** Every CLI command or library
+   capability gated behind `#[cfg(target_os = "linux")]` MUST either:
+   - provide an explicit non-Linux cross-platform fallback (`cross_platform_fallback`),
+   - fail closed with a structured error stating why Linux containment/kernel support is required (`fail_closed_non_linux`), or
+   - be strictly a Linux-only test module (`linux_only_test`).
+2. **No undocumented Linux-only gates:** Adding `target_os = "linux"` to any file
+   not registered in the matrix below fails `scripts/check_cross_platform_parity.py --strict`.
+3. **Platform support summary (matches `README.md`):**
+   - **Linux x86_64:** Full runtime, Bubblewrap containment, native replay (`--execute`),
+     migration autopilot / group-commit atomic rewrite / rollback, lockstep triad,
+     live `bench run`, and `fleet serve` / `fleet agent`.
+   - **macOS arm64 & Windows x86_64:** Native `franken-node run` execution (without
+     Linux Bubblewrap containment), trust cards, signed registry, verifier SDK,
+     replay integrity inspection (`--inspect-steps`), and `fleet` control plane.
+     Bubblewrap containment (`--containment`), Linux `openat2`/dirfd group-commit
+     atomic rewrites (`migrate autopilot` / `migrate rollback`), Linux `strace`
+     lockstep syscall audit, and native `--execute` replay fail closed explicitly
+     rather than silently bypassing containment.
+
+## Machine-Checked Gate Matrix (20 Files, 348 Occurrences)
+
+<!-- PARITY_MATRIX_START -->
+| File | Total | Linux | Not-Linux | Category | Non-Linux Contract | Rationale |
+|---|---:|---:|---:|---|---|---|
+| `crates/franken-node/src/cli.rs` | 2 | 2 | 0 | `migration_linux_only` | `fail_closed_non_linux` | Linux-only `migrate autopilot` intent validation and unit tests; CLI dispatch rejects autopilot on non-Linux. |
+| `crates/franken-node/src/lib.rs` | 1 | 1 | 0 | `linux_only_test` | `linux_only_test` | Single Linux-specific unit test (`#[cfg(target_os = "linux")] #[test]`). |
+| `crates/franken-node/src/main.rs` | 23 | 13 | 10 | `kernel_and_containment` | `fail_closed_non_linux` | `/proc/self/exe` resolution (falls back to `current_exe()`), Linux-only `migrate kit-plan` tree-tx/capsule/minimize, and `migrate autopilot`/`rollback` fail-closed dispatch. |
+| `crates/franken-node/src/migration/mod.rs` | 86 | 54 | 32 | `migration_linux_only` | `fail_closed_non_linux` | Linux `openat2`/dirfd group-commit rewrite transactions, containment smoke runner, and paired `#[cfg(not(target_os = "linux"))]` fail-closed stubs. |
+| `crates/franken-node/src/migration/report_attestation.rs` | 6 | 6 | 0 | `migration_linux_only` | `fail_closed_non_linux` | Attestation signing tied to Linux migration execution receipts; caller `migration/mod.rs` fails closed on non-Linux. |
+| `crates/franken-node/src/migration/rollout.rs` | 17 | 14 | 3 | `migration_linux_only` | `fail_closed_non_linux` | Applied rewrite transaction binding for rollout stages; paired `not(target_os = "linux")` branches reject unsupported rewrite-bound promotion. |
+| `crates/franken-node/src/migration/rollout_cohort.rs` | 5 | 4 | 1 | `migration_linux_only` | `fail_closed_non_linux` | Validation-suite cohort evaluation on Linux with `not(target_os = "linux")` refusal. |
+| `crates/franken-node/src/migration/rollout_signing_tests.rs` | 2 | 2 | 0 | `linux_only_test` | `linux_only_test` | Linux-only rollout signing unit tests. |
+| `crates/franken-node/src/migration/rollout_store.rs` | 1 | 1 | 0 | `linux_only_test` | `linux_only_test` | Includes `rollout_signing_tests.rs` under `#[cfg(all(test, target_os = "linux"))]`. |
+| `crates/franken-node/src/migration/smoke_directory.rs` | 1 | 1 | 0 | `migration_linux_only` | `fail_closed_non_linux` | Helper for Linux directory-fd rewrite smoke validation; unreachable on non-Linux due to `migration/mod.rs` gate. |
+| `crates/franken-node/src/migration/smoke_sequence.rs` | 8 | 7 | 1 | `migration_linux_only` | `fail_closed_non_linux` | Linux smoke-sequence child runner with explicit `not(target_os = "linux")` fail-closed stub. |
+| `crates/franken-node/src/ops/compat_corpus_run.rs` | 28 | 21 | 7 | `kernel_and_containment` | `cross_platform_fallback` | Linux process-group/procfs cleanup & unix permission helpers with `not(target_os = "linux")` fallback execution path. |
+| `crates/franken-node/src/ops/engine_dispatcher.rs` | 63 | 60 | 3 | `kernel_and_containment` | `fail_closed_non_linux` | Linux Bubblewrap (`bwrap`) containment, procfs/namespace probe timeouts, and `not(target_os = "linux")` fail-closed containment refusal while preserving uncontained native JS execution. |
+| `crates/franken-node/src/ops/native_replay.rs` | 18 | 14 | 4 | `kernel_and_containment` | `fail_closed_non_linux` | Linux-contained native replay (`--execute`) and time-travel robot execution; paired `not(target_os = "linux")` branches fail closed while offline integrity verification stays cross-platform. |
+| `crates/franken-node/src/runtime/lockstep_harness.rs` | 22 | 6 | 16 | `kernel_and_containment` | `cross_platform_fallback` | Linux `strace` syscall-audit capture vs cross-platform/Unix pipe-draining fallback (`not(target_os = "linux")`). |
+| `crates/franken-node/src/security/impossible_default.rs` | 3 | 2 | 1 | `kernel_and_containment` | `fail_closed_non_linux` | Active Linux containment trust-anchor loader; paired `not(target_os = "linux")` refuses unverified process-spawn containment claims. |
+| `crates/franken-node/src/security/isolation_backend.rs` | 23 | 20 | 3 | `kernel_and_containment` | `fail_closed_non_linux` | Bubblewrap (`bwrap`) binary probing, SHA-256 pinning, and Linux namespace flags; `not(target_os = "linux")` reports containment unavailable and fails closed. |
+| `crates/franken-node/src/supply_chain/module_dependency_topology.rs` | 19 | 18 | 1 | `module_graph_linux_only` | `cross_platform_fallback` | Linux-only root-override fields in topology capture; `not(target_os = "linux")` omits unsupported override metadata cleanly. |
+| `crates/franken-node/src/supply_chain/module_resolution_graph.rs` | 12 | 9 | 3 | `module_graph_linux_only` | `fail_closed_non_linux` | Linux-only captured root-override resolution paths; `not(target_os = "linux")` explicitly detects and refuses unsupported root overrides. |
+| `crates/franken-node/src/tools/benchmark_suite.rs` | 8 | 7 | 1 | `kernel_and_containment` | `fail_closed_non_linux` | Live triad process runner (`franken-node` vs `node` vs `bun`) uses Linux pipe-drain/process-group isolation; `not(target_os = "linux")` fails closed on live triad execution. |
+<!-- PARITY_MATRIX_END -->
+
+## Portability Roadmap
+
+- **Highest-value portable lift candidates (future work):** `tools/benchmark_suite.rs`
+  (macOS Unix process-group triad runner using existing `unix` pipe drain pattern from
+  `runtime/lockstep_harness.rs`) and `migration/smoke_sequence.rs` (macOS non-bwrap
+  smoke execution with explicit containment-unavailable disclosure).
+- **Permanently Linux-kernel-bound:** `security/isolation_backend.rs` (`bwrap` user/mount/net
+  namespaces), `ops/engine_dispatcher.rs` containment launch, `migration/mod.rs`
+  `openat2`/dirfd atomic swaps, and `runtime/lockstep_harness.rs` `strace` syscall audit.
