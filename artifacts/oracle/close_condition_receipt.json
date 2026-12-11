@@ -1,11 +1,11 @@
 {
   "schema_version": "oracle-close-condition-receipt/v1",
   "receipt_path": "artifacts/oracle/close_condition_receipt.json",
-  "generated_at_utc": "2026-12-07T04:32:32.911732957+00:00",
+  "generated_at_utc": "2026-12-11T23:16:42.559879026+00:00",
   "source_revision": {
     "schema_version": "franken-node/source-revision/v1",
-    "franken_node_commit": "f478d21b0ba1b71a78c517eb8cf86c50e920ed45",
-    "franken_engine_commit": "4f96637f878294df43c50db262c102ed2d831b3b"
+    "franken_node_commit": "7cfc22cd05228db494467bd0c3bc4c5a7c9bbd5d",
+    "franken_engine_commit": "5db9457fda36234db4a597c43288e957b235be2e"
   },
   "L1_product_oracle": {
     "verdict": "RED",
@@ -26,7 +26,7 @@
     "child_process_native_eval_aborts": 0
   },
   "L2_engine_boundary_oracle": {
-    "verdict": "GREEN",
+    "verdict": "RED",
     "source": "engine_split_contract_check",
     "contract_ref": "docs/ENGINE_SPLIT_CONTRACT.md",
     "checks": [
@@ -116,7 +116,11 @@
       "passing_checks": 4,
       "failing_checks": 0
     },
-    "blocking_findings": []
+    "blocking_findings": [
+      "L2 engine verdict artifact (artifacts/oracle/l2_engine_boundary_verdict.json) declares RED (tests_passed=Some(1092), tests_failed=Some(108)): Test262 test/language/* stratified slice (1,200 cases, tc39/test262@d0c1b4555b03) measured 1,092/1,200 (91.00% overall, 92.07% on Node-passed; up +149 cases from 943/1,200 = 78.58%) under default balanced profile vs 1,186/1,200 (98.83%) on live Node v26.3.0: 88 frozen-module policy/dynamic-eval refusals (81 unexpected_error + 7 parse-negative ERR_MODULE_REGISTRY_INCOMPLETE) and 20 engine language semantics divergences (0 panics, 0 timeouts).",
+      "L2 engine verdict artifact (artifacts/oracle/l2_engine_boundary_verdict.json) records 108 failing test(s); cannot declare L2 GREEN",
+      "L2 test262_language_slice records franken_failed=Some(108) (expected 0)"
+    ]
   },
   "release_policy_linkage": {
     "verdict": "GREEN",
@@ -131,22 +135,23 @@
   },
   "composite_verdict": "RED",
   "failing_dimensions": [
-    "L1_product_oracle"
+    "L1_product_oracle",
+    "L2_engine_boundary_oracle"
   ],
   "tamper_evidence": {
     "algorithm": "SHA-256",
     "canonicalization": "lexicographically-sorted-json-keys/no-whitespace",
     "hash_scope": "close_condition_receipt_v1_len_prefixed_core",
-    "sha256": "sha256:d8f1399318984c44a6a7e67efa8466c01c52485c8821b364eedeb6fe4b670178",
+    "sha256": "sha256:145e4de3c8782abee737803faaebdd1d38e4810bd7cbd386bec8a1aad43b4355",
     "signature": {
       "algorithm": "ed25519",
-      "public_key_hex": "a9c98eb07436bfcbec6560832cba52f61543e11a32659788f8a83b5c0cc8101d",
-      "key_id": "bd5af64745656a7f",
+      "public_key_hex": "bca48721e3d489fe797a39b7a45246ed892f9a564082a9c258d5a063ec00ffd9",
+      "key_id": "77fe127c1d4180a4",
       "key_source": "cli",
       "signing_identity": "oracle-close-condition",
       "trust_scope": "oracle_close_condition",
-      "signed_payload_sha256": "d8f1399318984c44a6a7e67efa8466c01c52485c8821b364eedeb6fe4b670178",
-      "signature_hex": "3e38da6a05775f95ae9b5084d25f54dc5199d5bdfb91ca0ab6e03633673599b6afabbafcc1c19e11d057b9ee240da1cd8bab8f402ca48557b86fec5859914f04"
+      "signed_payload_sha256": "145e4de3c8782abee737803faaebdd1d38e4810bd7cbd386bec8a1aad43b4355",
+      "signature_hex": "19850d6a8f3b36fdb77d35af7c227f2768ba0159060c652933b4d08a90b1301f936a2e814676a0c403994f8fef5cedd9d4e1088fa1076a4e7baec7e47df58607"
     }
   }
 }

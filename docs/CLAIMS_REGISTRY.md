@@ -475,8 +475,9 @@ Each claim entry uses this structure:
   `scripts/check_oracle_close_condition.py` now conjunctively validate both L1
   and L2 verdict artifacts (`bd-reality-20260923-26n9r.50`). Current live state:
   L1 is **RED** (`545/560 = 97.32%`, `core` band `249/254 = 98.03% < 99.00%`),
-  L2 is **RED** (`943/1,200 = 78.58%` live Test262 `test/language/*` slice from
-  `2026-11-26` vs Node `v26.3.0` `98.83%`, 257 failures; tracked in
+  L2 is **RED** (`1,092/1,200 = 91.00%` live Test262 `test/language/*` slice from
+  `2026-12-11` on `7cfc22cd0` / `5db9457fd` vs Node `v26.3.0` `98.83%`, 108 failures —
+  up `+149` cases from `943/1,200 = 78.58%` on `2026-11-26`; tracked in
   `bd-reality-20260923-26n9r.58`), and Release Policy Linkage is **GREEN**;
   composite close condition remains honestly **RED**.
 

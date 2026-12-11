@@ -2942,7 +2942,7 @@
           "source": "crates/franken-node/src/migration/rewrite_rollback.rs"
         },
         {
-          "count": 44,
+          "count": 45,
           "source": "crates/franken-node/src/migration/rewrite_transaction.rs"
         },
         {
@@ -6648,6 +6648,6 @@
       "scalar": "true"
     }
   ],
-  "generated_at": "2026-12-11T19:49:08Z",
+  "generated_at": "2026-12-11T23:16:42Z",
   "schema_version": "franken-node/honesty-manifest-evidence/v1"
 }

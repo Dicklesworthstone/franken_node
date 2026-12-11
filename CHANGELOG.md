@@ -21,7 +21,7 @@ tracker (`br-…` / `bd-…` IDs stored under `.beads/`).
 
 | Version | Kind | Date | Summary |
 |---------|------|------|---------|
-| `main` (post-`v0.2.0`) | Unreleased `main` development (Cargo `0.2.0`, not a Release tag) | 2026-10-05 – present | Post-`v0.2.0` work: triad compat corpus (`97.32%`, RED on `core` band), live Test262 L2 slice (`78.58%`, RED), interleaved triad perf benchmarks, and reality-check gap closures. |
+| `main` (post-`v0.2.0`) | Unreleased `main` development (Cargo `0.2.0`, not a Release tag) | 2026-10-05 – present | Post-`v0.2.0` work: triad compat corpus (`97.32%`, RED on `core` band), live Test262 L2 slice (`91.00%`, RED; up from `78.58%`), interleaved triad perf benchmarks, and reality-check gap closures. |
 | [`v0.2.0`](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.2.0) | Published GitHub Release | 2026-10-04 | Everything on `main` since `v0.1.0`, plus the trust-registry anti-rollback fixes below; built against `franken_engine v0.2.0`. |
 | [`v0.1.0`](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.1.0) | Published GitHub Release | 2026-05-29 | Initial GitHub Release in this repo. Tag points at [`08e1edf11`](https://github.com/Dicklesworthstone/franken_node/commit/08e1edf11f262693202d6466ba2392de9f3f3e4b). |
 

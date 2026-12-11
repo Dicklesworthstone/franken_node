@@ -3,17 +3,17 @@
   "dimension": "l2_engine_boundary",
   "verdict": "RED",
   "owner_track": "10.17",
-  "timestamp": "2026-11-26T11:00:09Z",
+  "timestamp": "2026-12-11T23:15:50Z",
   "source_revision": {
     "schema_version": "franken-node/source-revision/v1",
-    "franken_node_commit": "5b697ecf163465ffe7e4a78e14f41ef85379cc8b",
-    "franken_engine_commit": "2e56da58e7a9ae7dbe44961870582815d40316e6"
+    "franken_node_commit": "7cfc22cd05228db494467bd0c3bc4c5a7c9bbd5d",
+    "franken_engine_commit": "5db9457fda36234db4a597c43288e957b235be2e"
   },
   "evidence": {
-    "tests_passed": 943,
-    "tests_failed": 257,
+    "tests_passed": 1092,
+    "tests_failed": 108,
     "tests_skipped": 0,
-    "coverage_pct": 78.58,
+    "coverage_pct": 91.0,
     "details_ref": "artifacts/compat/test262_language_slice.json",
     "case_log_ref": "artifacts/compat/test262_language_slice_cases.jsonl",
     "verifier_sdk_ref": "sdk/verifier/ + tests/conformance/verifier_sdk_capsule_replay.rs",
@@ -27,9 +27,9 @@
       "executed": 1200,
       "node_passed": 1186,
       "node_pass_rate_pct": 98.83,
-      "franken_passed": 943,
-      "franken_failed": 257,
-      "franken_pass_rate_pct": 78.58,
+      "franken_passed": 1092,
+      "franken_failed": 108,
+      "franken_pass_rate_pct": 91.0,
       "franken_panics": 0,
       "franken_timed_out": 0,
       "full_suite_claim_allowed": false
@@ -43,11 +43,11 @@
     "test262_language_conformance_slice"
   ],
   "blocking_findings": [
-    "Test262 test/language/* stratified slice (1,200 cases, tc39/test262@d0c1b4555b03) measured 943/1,200 (78.58%) under default balanced profile vs 1,186/1,200 (98.83%) on live Node v26.3.0: 237 frozen-module policy/static-graph refusals (167 dynamic eval + 70 parse-negative ERR_MODULE_REGISTRY_INCOMPLETE) and 20 engine language semantics divergences (0 panics, 0 timeouts)."
+    "Test262 test/language/* stratified slice (1,200 cases, tc39/test262@d0c1b4555b03) measured 1,092/1,200 (91.00% overall, 92.07% on Node-passed; up +149 cases from 943/1,200 = 78.58%) under default balanced profile vs 1,186/1,200 (98.83%) on live Node v26.3.0: 88 frozen-module policy/dynamic-eval refusals (81 unexpected_error + 7 parse-negative ERR_MODULE_REGISTRY_INCOMPLETE) and 20 engine language semantics divergences (0 panics, 0 timeouts)."
   ],
   "notes": [
-    "Replaced the 2026-05-21 static backfill with live executed Test262 language conformance measurement on franken_node@5b697ecf1 + franken_engine@2e56da58e (bd-reality-20260923-26n9r.6).",
-    "Verdict is honestly RED until Test262 language conformance meets release criteria; full_suite_claim_allowed remains strictly false.",
+    "Measured live on source-bound release binary franken_node@7cfc22cd0 + franken_engine@5db9457fd (sha256:6850c10da9d2c81b3ff14b53cedd9157e8bfb0c326b9c2080ebec897b96129d1) after passive Function inspection + SyntaxError parse confirmation landed (bd-reality-20260923-26n9r.6, bd-reality-20260923-26n9r.58).",
+    "Verdict remains honestly RED until Test262 language conformance meets release criteria; full_suite_claim_allowed remains strictly false.",
     "Mirrored in artifacts/oracle/l2_engine_verdict.json for README path compatibility."
   ]
 }

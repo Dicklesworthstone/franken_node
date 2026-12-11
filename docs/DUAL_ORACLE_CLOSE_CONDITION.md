@@ -291,9 +291,9 @@ change. The committed L1 artifact (`artifacts/13/compatibility_corpus_results.js
 2026-11-18, `legacy-risky` triad) measures **97.32% (545/560)** overall and
 stays **RED** because the `core` band is `249/254` (`98.03% < 99.00%`). The
 committed L2 artifact (`artifacts/oracle/l2_engine_boundary_verdict.json` and
-mirror `artifacts/oracle/l2_engine_verdict.json`, 2026-11-26) measures
-**78.58% (943/1,200)** on the stratified Test262 language slice and stays
-**RED**. Both `scripts/check_oracle_close_condition.py` and the Rust
+mirror `artifacts/oracle/l2_engine_verdict.json`, 2026-12-11) measures
+**91.00% (1,092/1,200)** on the stratified Test262 language slice (up from 78.58%
+on 2026-11-26) and stays **RED**. Both `scripts/check_oracle_close_condition.py` and the Rust
 `ops/close_condition.rs` receipt generator consume both L1 and L2 verdict
 artifacts directly and fail closed to RED whenever either is RED, missing, or
 drifted. Always read the current artifacts rather than this prose. Consistency
