@@ -7,12 +7,12 @@
 <div align="center">
 
 ![Status](https://img.shields.io/badge/status-pre--1.0-yellow)
-[![README smoke](https://github.com/Dicklesworthstone/franken_node/actions/workflows/readme-quick-example-smoke.yml/badge.svg?branch=main)](https://github.com/Dicklesworthstone/franken_node/actions/workflows/readme-quick-example-smoke.yml)
-[![Verifier SDK standalone](https://github.com/Dicklesworthstone/franken_node/actions/workflows/verifier-sdk-standalone.yml/badge.svg?branch=main)](https://github.com/Dicklesworthstone/franken_node/actions/workflows/verifier-sdk-standalone.yml)
+[![Verification & Releases](https://img.shields.io/badge/verification%20%26%20releases-%2Fdsr%20%2B%20RCH-0e8a16)](AGENTS.md)
+[![Verifier SDK](https://img.shields.io/badge/verifier%20sdk-standalone%20crate-1f6feb)](sdk/verifier/Cargo.toml)
 ![Security](https://img.shields.io/badge/security-trust--native-1f6feb)
 ![Unsafe](https://img.shields.io/badge/unsafe-forbidden-success)
 ![Compatibility](https://img.shields.io/badge/compatibility-node%20%2B%20bun-5b3cc4)
-![Tests](https://img.shields.io/badge/tests-4.7k%2B%20e2e%20%2B%2024k%20inline-blue)
+![Tests](https://img.shields.io/badge/tests-4.8k%2B%20e2e%20%2B%2025k%20inline-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20OpenAI%2FAnthropic%20Rider-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-2024-orange)
 
