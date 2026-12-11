@@ -21,7 +21,7 @@
       "readme_claim": "146 registered cargo-fuzz harnesses"
     },
     "validators": {
-      "value": 444,
+      "value": 446,
       "kind": "count",
       "tolerance_pct": 20,
       "readme_claim": "430+ / ~436 scripts/check_*.py"

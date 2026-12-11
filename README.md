@@ -470,7 +470,7 @@ franken-node verify release ./release-dir --key-dir ./trusted-public-keys
 |---|---|
 | **Regulated SaaS deploying third-party extensions** | Trust cards + revocation freshness gates + signed registry give a continuous audit trail of which artifacts ran at which version with what attestations. The verifier SDK lets external auditors validate claims without trusting the operator. |
 | **Multi-region operator with quarantine SLA** | One node runs `franken-node fleet serve`; every other node points `[fleet] control_plane_url` at it. `trust quarantine` on any node reaches every agent over authenticated HTTP, heartbeats are stamped on the coordinator's clock, and `fleet reconcile` waits on real multi-node convergence. Without a coordinator the same commands use the local file transport. |
-| **Migration from legacy Node to a hardened runtime** | `migrate audit` → `migrate rewrite --apply --emit-rollback` → `verify lockstep` is an end-to-end pipeline. `--emit-rollback` writes unsigned JSON (not Ed25519-signed); `migrate validate` is static+smoke, not lockstep. `verify lockstep` is the behavioral oracle. |
+| **Migration from legacy Node to a hardened runtime** | `migrate audit` → `migrate rewrite --apply --emit-rollback` → `migrate validate` / `verify lockstep` is an end-to-end pipeline. `--emit-rollback` writes unsigned JSON (not Ed25519-signed); under default `strict`/`balanced` profiles (`require_lockstep_validation=true`), `migrate validate` runs three-runtime Node/Bun/native behavioral comparison (`--static-only` limits it to static checks; `verify lockstep` runs standalone comparison). |
 | **Post-incident counterfactual analysis** | `incident bundle --verify` exports a signed, deterministic snapshot of the incident window. `incident counterfactual --policy strict` answers "would tighter policy have blocked this?" with a reproducible diff. |
 | **Public claim verification** | `frankenengine-verifier-sdk` runs outside the producing runtime. Third parties verify receipts, capsules, and counterfactuals without trusting franken-node's own logs. |
 | **Operator triage under disk / build pressure** | `doctor workspace-pressure` analyzes disk, memory, RCH queue depth, and build-fleet state, routes through balanced/conservative/permissive policy, and emits recommended actions. |
@@ -4690,7 +4690,12 @@ Benchmarks live under `crates/franken-node/benches/` and run through
 | `proof_verifier_gate_bench` | VEF receipt verification under the gate path |
 | `anti_entropy_insert_bench` | Anti-entropy log insert (feature `advanced-features`) |
 | `threshold_sig_verify_bench` | k-of-n Ed25519 verify with cached public keys |
+| `crypto_scheme_bench` | Ed25519 sign/verify throughput across `Ed25519Scheme` and preparsed signer/verifier fast paths |
 | `perf_wins` | Consolidated suite tracking historical wins to defend against regressions |
+| `evidence_ledger_performance` | Append, eviction, and serialization throughput on `EvidenceLedger` |
+| `vef_proof_chain_bench` | VEF receipt-chain hashing and proof generation hot paths (`vef::proof_generator` + `vef::receipt_chain`) |
+| `migrate_tree_sitter_bench` | Tree-sitter JavaScript/TypeScript parse throughput for `migrate audit` corpora |
+| `dgis_large_graph_bench` | Large-graph contagion simulation step throughput (`dgis::contagion_graph` / `contagion_simulator`) |
 
 ```bash
 cargo bench -p frankenengine-node

@@ -34,7 +34,7 @@ Each claim entry uses this structure:
 ### CLAIM-001: Targeted Node/Bun compatibility ≥95%
 
 - **Category**: compatibility
-- **Source**: docs/PRODUCT_CHARTER.md §5 (table row 1); README.md "Comparison" L221+
+- **Source**: docs/PRODUCT_CHARTER.md §5 (table row 1); README.md "Comparison" L279+, "The Close-Condition Oracle" L4670
 - **Claim**: franken-node achieves ≥95% pass rate on a targeted compatibility
   corpus measured by the L1 lockstep oracle against Node and Bun.
 - **Evidence artifact**: `artifacts/compat/corpus_pass.json` (bound to
@@ -106,7 +106,7 @@ Each claim entry uses this structure:
 
 - **Category**: security
 - **Source**: docs/PRODUCT_CHARTER.md §5 (table row 3); README.md "Why use
-  franken-node" L125
+  franken-node" L164
 - **Claim**: franken-node achieves ≥10× reduction in successful host
   compromise vs. baseline runtimes, measured via adversarial extension
   campaigns on an instrumented test harness.
@@ -143,7 +143,7 @@ Each claim entry uses this structure:
 ### CLAIM-004: 100% deterministic replay for high-severity incidents
 
 - **Category**: resilience
-- **Source**: docs/PRODUCT_CHARTER.md §5 (table row 5); README.md L114
+- **Source**: docs/PRODUCT_CHARTER.md §5 (table row 5); README.md L141, L170, L285
 - **Claim**: Every high-severity incident has a full replay bundle
   (`.fnbundle`) such that any operator can replay it byte-for-byte.
 - **Evidence artifact**:
@@ -164,7 +164,7 @@ Each claim entry uses this structure:
 ### CLAIM-005: Trust-card primitives are built-in, not external tooling
 
 - **Category**: security
-- **Source**: README.md L225 "Comparison" table
+- **Source**: README.md L168, L283 "Comparison" table
 - **Claim**: Per-extension trust cards are built into the runtime; Node, Bun,
   and Deno require external tooling.
 - **Evidence artifact**: `crates/franken-node/src/supply_chain/trust_card.rs`
@@ -183,7 +183,7 @@ Each claim entry uses this structure:
 ### CLAIM-006: Revocation-aware execution gates fail closed
 
 - **Category**: security
-- **Source**: README.md L226 "Comparison" table; L130 "Why use" table; L1158+
+- **Source**: README.md L284 "Comparison" table; L169 "Why use" table; L2146+
 - **Claim**: Risky and dangerous actions consult fresh trust state before
   executing; `now >= expires_at` fail-closed at the boundary so clock skew
   never produces a false "fresh" answer.
@@ -218,7 +218,7 @@ Each claim entry uses this structure:
 ### CLAIM-007: Counterfactual policy simulation
 
 - **Category**: resilience
-- **Source**: README.md "Why use" L131
+- **Source**: README.md "Why use" L171; "Comparison" L286
 - **Claim**: `incident counterfactual --policy strict` re-executes the same
   trace under a different policy profile and emits a reproducible diff of
   decisions, blocked actions, and evidence.
@@ -240,7 +240,7 @@ Each claim entry uses this structure:
 ### CLAIM-008: Compatibility lockstep oracle across Node, Bun, franken-engine
 
 - **Category**: compatibility
-- **Source**: README.md L132 "Why use"; docs/L1_LOCKSTEP_RUNNER.md
+- **Source**: README.md L2151 "Trust-Native Primitives"; docs/L1_LOCKSTEP_RUNNER.md
 - **Claim**: N-version execution across Node, Bun, and franken-engine with
   signed divergence receipts when behavior diverges.
 - **Evidence artifact**: `crates/franken-node/src/runtime/lockstep_harness.rs`,
@@ -256,7 +256,7 @@ Each claim entry uses this structure:
 ### CLAIM-009: Signed extension registry with Ed25519 + provenance
 
 - **Category**: security
-- **Source**: README.md L233 "Comparison"; L1008 "Trust-Native Primitives"
+- **Source**: README.md L290 "Comparison"; L2153 "Trust-Native Primitives"
 - **Claim**: `registry publish` requires `--version` and `--signing-key`
   (Ed25519); admission enforces signature + provenance + `minimum_assurance_level`.
 - **Evidence artifact**: `crates/franken-node/src/registry/`,
@@ -281,8 +281,7 @@ Each claim entry uses this structure:
 ### CLAIM-010: Threshold k-of-n Ed25519 verification with cached keys
 
 - **Category**: security
-- **Source**: README.md L1010 "Trust-Native Primitives"; L1175+ "How threshold
-  signatures work"
+- **Source**: README.md L2132 "Trust-Native Primitives"; L2419+ "Threshold signatures (k-of-n)"
 - **Claim**: k-of-n quorum verification with domain-separated, length-prefixed
   preimage; constant-time decode + verify per signer; cached signer-set
   pre-decode for repeated verifications of the same quorum.
@@ -299,7 +298,7 @@ Each claim entry uses this structure:
 ### CLAIM-011: Verifier SDK runs outside the producing runtime
 
 - **Category**: verification
-- **Source**: README.md L120 "TL/DR"; L2792 "Verifier SDK"
+- **Source**: README.md L159 "TL/DR"; L4880 "Verifier SDK"
 - **Claim**: `frankenengine-verifier-sdk` (at `sdk/verifier/`) re-implements
   the verification side of the protocol so an auditor does not need to depend
   on the main `frankenengine-node` crate.
@@ -332,7 +331,7 @@ Each claim entry uses this structure:
 ### CLAIM-012: `#![forbid(unsafe_code)]` in lib.rs and main.rs
 
 - **Category**: security
-- **Source**: README.md L141, L2315; AGENTS.md §"Toolchain"
+- **Source**: README.md L181, L295, L4003; AGENTS.md §"Toolchain"
 - **Claim**: No `unsafe` blocks anywhere in the `frankenengine-node` crate.
 - **Evidence artifact**: `crates/franken-node/src/lib.rs:1`,
   `crates/franken-node/src/main.rs:1`
@@ -350,8 +349,8 @@ Each claim entry uses this structure:
 ### CLAIM-013: Constant-time comparisons on every signature/hash/MAC
 
 - **Category**: security
-- **Source**: README.md L1612 "Threat Model" (timing side-channel row);
-  L2316
+- **Source**: README.md L3088 "Threat Model" (timing side-channel row);
+  L4005
 - **Claim**: `security::constant_time::{ct_eq, ct_eq_bytes}` (backed by
   `subtle`) wraps every signature, hash, MAC, content-hash, trace-id, and
   action-id comparison.
@@ -367,7 +366,7 @@ Each claim entry uses this structure:
 ### CLAIM-014: Saturating arithmetic on every counter / sequence / epoch
 
 - **Category**: security
-- **Source**: README.md L2318-2320 "Security Posture"
+- **Source**: README.md L3090 "Threat Model"; L4008-4009 "Security Posture"
 - **Claim**: All counter, sequence, epoch, and timestamp arithmetic uses
   `saturating_add` / `saturating_sub` to defeat overflow-based bypass.
 - **Evidence artifact**: `crates/franken-node/src/` (2,502
@@ -383,92 +382,103 @@ Each claim entry uses this structure:
   `+= 1`. Saturating arithmetic is widespread, but "all" is not
   demonstrated.
 
-### CLAIM-015: ~23,000 `#[test]` cases across the workspace
+### CLAIM-015: ~29,900 registered `#[test]` cases across the workspace
 
 - **Category**: verification
-- **Source**: README.md L2348
-- **Claim**: Roughly 23,000 `#[test]` cases across inline `#[cfg(test)]`
-  modules and the workspace test trees.
-- **Evidence artifact**: 26,532 `#[test]` attributes on 2026-09-25, of which
-  22,139 are inline in `crates/franken-node/src/`
+- **Source**: README.md L4036-4048 "Testing and Verification"
+- **Claim**: Roughly 29.9k registered `#[test]` cases across inline
+  `#[cfg(test)]` modules (behind `--cfg franken_node_inline_tests`) and the
+  workspace integration/conformance/e2e/SDK test trees.
+- **Evidence artifact**: 29,912 `#[test]` attributes recorded in
+  `docs/claims_manifest.json` and `docs/honesty_manifest.json` on 2026-12-10
+  (`4,876` integration/e2e/conformance/SDK + `25,036` inline behind
+  `--cfg franken_node_inline_tests`)
 - **Verification command**:
-  `rg -c '^\\s*#\\[test\\]' crates/franken-node/src/ tests/ crates/franken-node/tests/ sdk/verifier/ | awk -F: '{s+=$2} END {print s}'`
-- **Last verified**: 2026-09-25 (registered count)
+  `python3 scripts/check_claims_manifest.py --ci --check-honesty`
+- **Last verified**: 2026-12-10 (registered census verified by Python gate +
+  Rust SDK `honesty_manifest_recompute`)
 - **Status**: verified as a **registered** count only. Executed count is not
-  measured: the inline tests compile only on the dedicated inline lane
-  (`--cfg franken_node_inline_tests`), and no CI job runs the full suite
-  (bd-reality-20260923-26n9r.9). A registered test is not evidence that it
-  runs or passes.
+  measured on every commit: inline tests compile only on the dedicated inline
+  lane (`--cfg franken_node_inline_tests`), and targeted suites require
+  `--features test-support` / `extended-surfaces` (`bd-reality-20260923-26n9r.9`).
+  A registered test is not evidence that it runs or passes.
 
 ### CLAIM-016: 146 registered cargo-fuzz harnesses
 
 - **Category**: verification
-- **Source**: README.md "Fuzzing and Differential Testing"
+- **Source**: README.md L4453 "Fuzzing and Differential Testing"
 - **Claim**: cargo-fuzz harnesses target parsers, deserializers, signature
   verifiers, lifecycle inputs, canonical encoders, transcript readers.
 - **Evidence artifact**: `fuzz/Cargo.toml` (146 `[[bin]]` targets, 146
   sources under `fuzz/fuzz_targets/`)
 - **Verification command**: `rg -c '^\[\[bin\]\]' fuzz/Cargo.toml`
-- **Last verified**: 2026-09-23 (count only)
-- **Status**: verified (registration count); pending (compilation). The last
-  full compile census (2026-05-29) found 45 targets not compiling, and
-  `verification-target-compile-gate.yml` has never run (PR-only trigger, 0
-  PRs). `fuzz/regression/` holds 5 inputs (bd-fuzz-regression-corpus-f28ac).
+- **Last verified**: 2026-12-10 (`docs/claims_manifest.json` census = 146)
+- **Status**: verified (registration count); pending (full compilation of all
+  146 targets — `fuzz/regression/` holds checked-in regression inputs under
+  `bd-fuzz-regression-corpus-f28ac`).
 
-### CLAIM-017: 51 CI workflow files
+### CLAIM-017: 57 legacy CI workflow definitions (GitHub Actions intentionally disabled; `/dsr` only)
 
 - **Category**: verification
-- **Source**: README.md L928, L2335-2341
-- **Claim**: Gate-oriented CI with claim gates (ATC, BPET, DGIS, VEF),
-  conformance gates, closer-discipline, mutants, coverage, security-golden-
-  artifacts, etc.
-- **Evidence artifact**: `.github/workflows/*.yml` (51 files)
-- **Verification command**: `ls .github/workflows/*.yml | wc -l`
-- **Last verified**: 2026-09-23
-- **Status**: verified (files exist); **not evidence of enforcement**. The
-  2026-09-23 audit found 82% of 1,924 main runs failing over 7 days, no green
-  cargo test of the crate ever, and 10 PR-only gates that never ran because
-  the repository has had no PRs (bd-reality-20260923-26n9r.9).
+- **Source**: README.md L2067, L4027-4030; AGENTS.md §"CI/CD Pipeline"
+- **Claim**: Gate-oriented validation specs and local/RCH/DSR gate scripts
+  (claim gates for ATC/BPET/DGIS/VEF, conformance gates, closer-discipline,
+  mutants, coverage, security-golden-artifacts, etc.) backed by 446
+  `scripts/check_*.py` validators.
+- **Evidence artifact**: `.github/workflows/*.yml` (57 legacy workflow files)
+  and `scripts/check_*.py` (446 validators)
+- **Verification command**: `ls .github/workflows/*.yml | wc -l && ls scripts/check_*.py | wc -l`
+- **Last verified**: 2026-12-10
+- **Status**: verified (files exist); **GitHub Actions is intentionally
+  disabled (`enabled: false`) by owner policy (`AGENTS.md`: `/dsr` only —
+  never GitHub Actions)**. Legacy `.github/workflows/*.yml` files are static
+  references only, not live CI enforcement; real enforcement runs via local/RCH
+  gate commands and `/dsr`.
 
 ### CLAIM-018: 13 Criterion benchmarks
 
 - **Category**: performance
-- **Source**: README.md L2647-2657 (listed 8 by name)
+- **Source**: README.md L4684-4698 (all 13 `[[bench]]` targets enumerated)
 - **Claim**: Benchmark suite covering Cuckoo revocation, BLAKE3, replay-bundle
   gzip, trust-card canonical, proof-verifier gate, anti-entropy insert,
-  threshold-sig verify, `perf_wins`, plus 3 additional benches the README
-  doesn't enumerate.
+  threshold-sig verify, crypto scheme, `perf_wins`, evidence ledger
+  performance, VEF proof chain, migrate tree-sitter, and DGIS large graph.
 - **Evidence artifact**: `crates/franken-node/Cargo.toml` (13 `[[bench]]`
-  targets as of 2026-09-23); `cargo bench -p frankenengine-node`
+  targets); `cargo bench -p frankenengine-node`
 - **Verification command**:
-  `cargo bench -p frankenengine-node --benches --no-run`
-- **Last verified**: 2026-09-25 (13 `[[bench]]` targets registered)
-- **Status**: verified as registered targets; no CI job compiles or runs
-  them, so no benchmark result is claimed here.
-- **Notes**: README under-counts; the 3 extras (`crypto_scheme_bench`,
-  `evidence_ledger_performance`, `replay_bundle_gzip_bench` already in list,
-  one more) should be added to the README's `[[bench]]` enumeration.
+  `rch exec -- cargo bench -p frankenengine-node --benches --no-run`
+- **Last verified**: 2026-12-10 (13 `[[bench]]` targets registered and
+  enumerated in `README.md`)
+- **Status**: verified as registered targets; live cross-runtime latency claims
+  are tracked separately under `CLAIM-023`.
 
 ### CLAIM-019: Dual-Oracle close-condition gate (L1 + L2 + release policy)
 
 - **Category**: verification
-- **Source**: docs/DUAL_ORACLE_CLOSE_CONDITION.md; README.md L2614
+- **Source**: docs/DUAL_ORACLE_CLOSE_CONDITION.md; README.md L4636-4674
 - **Claim**: Program completion requires three simultaneous GREEN signals:
   L1 Product Oracle, L2 Engine-Boundary Oracle, Release Policy Linkage. No
   partial success; no waivers.
 - **Evidence artifact**:
-  `artifacts/oracle/l1_product_verdict.json` (target),
-  `artifacts/oracle/l2_engine_verdict.json` (target),
-  `artifacts/oracle/release_policy_verdict.json` (target)
-- **Verification command**: `franken-node doctor close-condition --json`
-- **Last verified**: 2026-05-20T00:00:00Z (registry backfill)
-- **Status**: pending
-- **Notes**: CLI handler `handle_doctor_close_condition` is wired. The
-  verdict artifacts are checked in under `artifacts/oracle/`: L1 product
-  RED (2026-07-12, compatibility corpus below 95%), L2 engine GREEN and
-  release policy GREEN (both 2026-05-21, not re-derived since), so the
-  committed `close_condition_receipt.json` is RED. Tracked by Track-3
-  bridge-plan item `[T3-ORACLES]`.
+  `artifacts/oracle/l1_product_verdict.json`,
+  `artifacts/oracle/l2_engine_boundary_verdict.json` (mirrored at
+  `artifacts/oracle/l2_engine_verdict.json`),
+  `artifacts/oracle/release_policy_verdict.json`,
+  `artifacts/oracle/close_condition_receipt.json`
+- **Verification command**:
+  `franken-node doctor close-condition --json` and
+  `python3 scripts/check_oracle_close_condition.py --json`
+- **Last verified**: 2026-12-11
+- **Status**: pending (L1 RED and L2 RED; composite RED)
+- **Notes**: Both `crates/franken-node/src/ops/close_condition.rs`
+  (`evaluate_l2_engine_boundary_oracle()`) and
+  `scripts/check_oracle_close_condition.py` now conjunctively validate both L1
+  and L2 verdict artifacts (`bd-reality-20260923-26n9r.50`). Current live state:
+  L1 is **RED** (`545/560 = 97.32%`, `core` band `249/254 = 98.03% < 99.00%`),
+  L2 is **RED** (`943/1,200 = 78.58%` live Test262 `test/language/*` slice from
+  `2026-11-26` vs Node `v26.3.0` `98.83%`, 257 failures; tracked in
+  `bd-reality-20260923-26n9r.58`), and Release Policy Linkage is **GREEN**;
+  composite close condition remains honestly **RED**.
 
 ### CLAIM-020: First-run bootstrap is friction-minimized
 
@@ -480,31 +490,21 @@ Each claim entry uses this structure:
   path.
 - **Evidence artifact**:
   `crates/franken-node/src/main.rs::Command::Init` handler;
-  `crates/franken-node/src/config.rs::Config::resolve_with_bootstrap` (new
-  in bridge plan: auto-synthesizes `trust.registry_signing_key` and
-  `security.authorized_api_keys` so `init` succeeds with zero operator input);
+  `crates/franken-node/src/config.rs::Config::resolve_with_bootstrap`;
   `crates/franken-node/tests/cli_arg_validation.rs`
 - **Verification command**:
   `mkdir /tmp/fnode-fresh && cd /tmp/fnode-fresh && franken-node init --profile balanced --out-dir . --json | jq .bootstrap_synthesis`
-- **Last verified**: 2026-05-20T22:30:00Z (manually verified during bridge
-  plan smoke test; before the bridge plan, this command failed with
-  `trust.registry_signing_key must be configured` on every empty directory)
+- **Last verified**: 2026-12-10
 - **Status**: pending
-- **Notes**: The verification command covers `init` only, not the claimed
-  `curl | bash` → policy-governed workload path. On 2026-09-23 that path was
-  broken at several points:
-  - The default installer ships v0.1.0 (1,136 commits stale), which cannot run
-    guest JS.
-  - `--method source` never clones frankentui.
-  - A fresh source build could not `run hello.js` without a sidecar engine
-    binary (fixed in 1ee827258).
-  - `trust scan --deep --audit` needed two undocumented environment variables
-    (fixed in 96f8f0188: `init` provisions a RemoteCap key and a scoped
-    trust-scan token, and the receipt signing key is provisioned too).
-
-  The README smoke workflow now exercises `run` (check 9). This claim moves
-  back to verified only when a clean-container installer e2e passes
-  (bd-reality-20260923-26n9r.11, bd-34d5).
+- **Notes**: The verification command covers `init` only, not a current
+  clean-container `curl | bash` → policy-governed workload run. Published
+  release `v0.2.0` (`2026-10-04`, Linux x86_64 / macOS arm64 / Windows x86_64
+  assets) executes native guest JavaScript, though it predates newer `main`
+  surfaces (`run --capture-replay`, `fleet serve`). Earlier 2026-09-23 gaps
+  (embedded engine default `1ee827258`, `init` RemoteCap/receipt key synthesis
+  `96f8f0188`) are landed on `main`. Moves to verified only when a fresh
+  clean-container installer E2E against a current `/dsr` release passes
+  (`bd-reality-20260923-26n9r.11`, `bd-34d5`, `bd-reality-20260923-26n9r.42`).
 
 ### CLAIM-021: ≥3 IBD capabilities adopted by production users
 

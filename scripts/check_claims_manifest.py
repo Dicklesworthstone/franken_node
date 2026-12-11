@@ -39,6 +39,7 @@ Exit codes
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -395,8 +396,13 @@ def _readme_pins() -> dict:
         return {}
 
 
-def build_honesty_artifacts() -> tuple:
+def build_honesty_artifacts(generated_at: str | None = None) -> tuple:
     """Build (evidence_dict, unsigned_manifest_dict) from the live tree."""
+    timestamp = (
+        generated_at
+        if generated_at is not None
+        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
     pins = _readme_pins()
     evidence_claims = []
     manifest_claims = []
@@ -435,12 +441,12 @@ def build_honesty_artifacts() -> tuple:
         )
     evidence = {
         "schema_version": HONESTY_EVIDENCE_SCHEMA,
-        "generated_at": HONESTY_GENERATED_AT,
+        "generated_at": timestamp,
         "claims": evidence_claims,
     }
     unsigned = {
         "schema_version": HONESTY_MANIFEST_SCHEMA,
-        "generated_at": HONESTY_GENERATED_AT,
+        "generated_at": timestamp,
         "claims": manifest_claims,
         "corpus_digest": _corpus_digest(
             [(c["claim_id"], c["evidence_digest"]) for c in manifest_claims]
@@ -462,8 +468,8 @@ def sign_honesty_manifest(unsigned: dict) -> dict:
     return manifest
 
 
-def update_honesty() -> int:
-    evidence, unsigned = build_honesty_artifacts()
+def update_honesty(generated_at: str | None = None) -> int:
+    evidence, unsigned = build_honesty_artifacts(generated_at=generated_at)
     manifest = sign_honesty_manifest(unsigned)
     HONESTY_EVIDENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
     HONESTY_EVIDENCE_PATH.write_text(
@@ -752,6 +758,11 @@ def main() -> int:
         help="regenerate the signed Honesty Manifest + evidence census (needs `cryptography`)",
     )
     ap.add_argument(
+        "--generated-at",
+        default=None,
+        help="optional RFC 3339 UTC timestamp override for --update-honesty (defaults to current UTC time)",
+    )
+    ap.add_argument(
         "--check-honesty",
         action="store_true",
         help="verify the committed Honesty Manifest + evidence against the live tree",
@@ -763,7 +774,7 @@ def main() -> int:
         return run_self_test()
 
     if args.update_honesty:
-        return update_honesty()
+        return update_honesty(generated_at=args.generated_at)
 
     if args.check_honesty:
         ok_list, drift_list = check_honesty()

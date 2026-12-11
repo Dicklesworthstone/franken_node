@@ -153,7 +153,7 @@ We only use **Cargo** in this project, NEVER any other package manager.
 
 ### Release Profile
 
-The current checked-in workspace manifest does **not** define a custom `[profile.release]`. Inspect the on-disk `Cargo.toml` files before making release-profile changes instead of assuming historical settings still apply.
+The workspace root `Cargo.toml` defines `[profile.release]` (`lto = "thin"`) and `[profile.release-perf]` (`inherits = "release"`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `debug = "line-tables-only"`, `strip = false`). Never remove or weaken `[profile.release-perf]` (guarded by `scripts/check_release_perf_profile.py`). Binary size budgets (`local <= 25 MB`, `dev <= 60 MB`, `enterprise <= 80 MB`) live in `packaging/profiles.toml` and are checked by `scripts/check_binary_size_budget.py`.
 
 ### Feature Flags
 

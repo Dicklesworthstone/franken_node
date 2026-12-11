@@ -4963,6 +4963,10 @@
         },
         {
           "count": 1,
+          "source": "scripts/check_binary_size_budget.py"
+        },
+        {
+          "count": 1,
           "source": "scripts/check_blocked_bead_freshness.py"
         },
         {
@@ -5248,6 +5252,10 @@
         {
           "count": 1,
           "source": "scripts/check_crdt.py"
+        },
+        {
+          "count": 1,
+          "source": "scripts/check_cross_platform_parity.py"
         },
         {
           "count": 1,
@@ -6640,6 +6648,6 @@
       "scalar": "true"
     }
   ],
-  "generated_at": "1970-01-01T00:00:00Z",
+  "generated_at": "2026-12-11T19:49:08Z",
   "schema_version": "franken-node/honesty-manifest-evidence/v1"
 }

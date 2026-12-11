@@ -9,7 +9,7 @@
 **Key Stats:**
 - **Language:** Rust 2024 Edition (`nightly-2026-09-21` pinned in `rust-toolchain.toml`, required by `fsqlite-pager` `core_intrinsics`)
 - **Architecture:** 3-kernel design (franken_engine + asupersync + franken_node)
-- **Test Coverage:** 500+ integration tests, 70+ conformance harnesses, fuzz testing
+- **Test Coverage:** 4,876 integration tests (`tests/`, `crates/franken-node/tests/`, `sdk/verifier/tests/`), 25,036 inline `#[test]` cases (behind `--cfg franken_node_inline_tests`), 146 registered cargo-fuzz harnesses, 13 Criterion benchmarks, 446 gate validators (see `docs/claims_manifest.json`)
 - **Package:** `frankenengine-node` (binary: `franken-node`)
 
 ## 3-Kernel Architecture
@@ -233,7 +233,7 @@ Result Processing → Decision Receipt → Audit Log → User Response
 ```
 Supply Chain Input → Trust Card Validation → Policy Engine → Decision Receipt
                                                     ↓
-                                     File-transport fleet quarantine (if needed) → Evidence Ledger
+                                     Durable fleet transport (local store or `fleet serve` HTTP coordinator) → Evidence Ledger
 ```
 
 ## External Dependencies
@@ -280,13 +280,11 @@ Every high-impact mutating or authority-bearing CLI/API flow binds explicit capa
 ### Test Organization
 | Test Type | Count | Location | Purpose |
 |-----------|-------|----------|---------|
-| **Unit Tests** | Embedded | `src/**/*.rs` | Module-level validation |
-| **Integration Tests** | 500+ | `tests/*.rs` | End-to-end scenarios |
-| **Conformance Harnesses** | 70+ | `tests/*_conformance.rs` | Protocol/spec compliance |
-| **Metamorphic Tests** | 20+ | `tests/*_metamorphic.rs` | Property-based validation |
-| **Golden Tests** | 15+ | `tests/golden/*.rs` | Output stability verification |
-| **Fuzz Harnesses** | 10+ | `fuzz/fuzz_targets/*.rs` | Crash detection, round-trip validation |
-| **Benchmarks** | 5+ | `benches/*.rs` | Performance regression detection |
+| **Unit Tests** | 25,036 (inline lane) | `crates/franken-node/src/**/*.rs`, `sdk/verifier/src/`, `crates/franken-security-macros/src/` | Module-level validation (compiled under `--cfg franken_node_inline_tests`) |
+| **Integration / Conformance / E2E / Golden Tests** | 4,876 | `tests/**/*.rs`, `crates/franken-node/tests/*.rs`, `sdk/verifier/tests/*.rs` | End-to-end, conformance, metamorphic, security, and golden output verification |
+| **Fuzz Harnesses** | 146 registered | `fuzz/fuzz_targets/*.rs` (`fuzz/Cargo.toml`) | Crash detection, parser/verifier round-trip validation |
+| **Benchmarks** | 13 Criterion targets | `crates/franken-node/benches/*.rs` | Microbenchmark and performance regression tracking |
+| **Gate Validators** | 446 scripts | `scripts/check_*.py` | Contract, schema, artifact, and honesty verification |
 
 ### Cross-Substrate Conformance
 | Component | Location | Purpose |
@@ -310,7 +308,7 @@ Cargo-heavy work in this repo goes through `rch exec --` (do not wrap
 `rch exec -- env ... sh -c 'cargo ...'`).
 
 ```bash
-# Standard build (limited features)
+# Standard build (default features: engine, http-client, external-commands, fleet-control-plane-server, asupersync-transport)
 rch exec -- cargo build
 
 # Full-featured build
