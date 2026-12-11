@@ -93,6 +93,7 @@ fn normalize_wording_text(text: &str) -> String {
     normalized
 }
 
+#[cfg(any(test, feature = "policy-engine"))]
 fn valid_probability(value: f64) -> Option<f64> {
     if value.is_finite() && (0.0..=1.0).contains(&value) {
         Some(value)
@@ -101,6 +102,7 @@ fn valid_probability(value: f64) -> Option<f64> {
     }
 }
 
+#[cfg(any(test, feature = "policy-engine"))]
 fn valid_confidence_interval((lo, hi): (f64, f64)) -> Option<(f64, f64)> {
     if lo.is_finite() && hi.is_finite() && (0.0..=1.0).contains(&lo) && lo <= hi && hi <= 1.0 {
         Some((lo, hi))
@@ -109,6 +111,7 @@ fn valid_confidence_interval((lo, hi): (f64, f64)) -> Option<(f64, f64)> {
     }
 }
 
+#[cfg(any(test, feature = "policy-engine"))]
 fn sanitize_for_json(explanation: &PolicyExplanation) -> PolicyExplanation {
     let mut sanitized = explanation.clone();
     sanitized.diagnostic_confidence.posterior_prob = sanitized

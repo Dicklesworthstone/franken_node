@@ -80,7 +80,7 @@ pub fn build_default_api_service() -> ApiService {
 
 /// Return at most `max_chars` Unicode scalar values from `input` without
 /// violating UTF-8 boundaries.
-pub(crate) fn utf8_prefix(input: &str, max_chars: usize) -> &str {
+pub fn utf8_prefix(input: &str, max_chars: usize) -> &str {
     if max_chars == 0 {
         return "";
     }

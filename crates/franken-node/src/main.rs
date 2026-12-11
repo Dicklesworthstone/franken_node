@@ -29,9 +29,16 @@ fn push_bounded<T>(items: &mut Vec<T>, item: T, cap: usize) {
     items.push(item);
 }
 
-// The api and policy modules are included via #[path] so the bin target
-// can use a subset of functions from these files. The lib target uses
-// them fully; the bin only needs selected items, so dead_code is expected.
+// Single-compilation library imports: `cli`, `observability`, `policy`,
+// `security`, and `runtime::resource_governor` are compiled once in
+// `frankenengine_node` (`lib.rs`) and re-used directly here rather than
+// dual-compiled via `#[path]`. Under `control-plane` (`test-support` /
+// `extended-surfaces`), `api` is also imported directly from `lib.rs`;
+// only default builds without `control-plane` compile the 5 minimal CLI
+// `api/*` modules once here (satisfying `scripts/check_api_test_support_migration.py`).
+#[cfg(feature = "control-plane")]
+pub use frankenengine_node::api;
+#[cfg(not(feature = "control-plane"))]
 #[allow(dead_code)]
 mod api {
     #[path = "error.rs"]
@@ -45,7 +52,7 @@ mod api {
     #[path = "trust_card_routes.rs"]
     pub mod trust_card_routes;
 
-    #[cfg(any(test, feature = "control-plane"))]
+    #[cfg(test)]
     pub(crate) fn utf8_prefix(input: &str, max_chars: usize) -> &str {
         if max_chars == 0 {
             return "";
@@ -58,48 +65,8 @@ mod api {
         &input[..end]
     }
 }
-mod cli;
+pub use frankenengine_node::{cli, observability, policy, security};
 mod trust_observe_cli;
-#[allow(dead_code)]
-mod observability {
-    #[path = "evidence_ledger.rs"]
-    pub mod evidence_ledger;
-    #[path = "evidence_ledger_durable.rs"]
-    pub mod evidence_ledger_durable;
-}
-#[allow(dead_code)]
-mod security {
-    #[path = "constant_time.rs"]
-    pub mod constant_time;
-    #[path = "crypto.rs"]
-    pub mod crypto;
-    #[path = "decision_receipt.rs"]
-    pub mod decision_receipt;
-    #[path = "epoch_scoped_keys.rs"]
-    pub mod epoch_scoped_keys;
-    #[cfg(test)]
-    pub use frankenengine_node::security::{remote_cap, threshold_sig};
-}
-#[allow(dead_code)]
-#[path = "runtime/resource_governor.rs"]
-pub(crate) mod local_runtime_resource_governor;
-#[allow(dead_code)]
-mod local_runtime {
-    pub(crate) use crate::local_runtime_resource_governor as resource_governor;
-}
-#[allow(dead_code)]
-mod policy {
-    #[path = "bayesian_diagnostics.rs"]
-    pub mod bayesian_diagnostics;
-    #[path = "decision_engine.rs"]
-    pub mod decision_engine;
-    #[path = "guardrail_monitor.rs"]
-    pub mod guardrail_monitor;
-    #[path = "hardening_state_machine.rs"]
-    pub mod hardening_state_machine;
-    #[path = "policy_explainer.rs"]
-    pub mod policy_explainer;
-}
 
 use crate::api::{
     fleet_quarantine::{
@@ -20877,12 +20844,11 @@ fn build_doctor_report_with_cwd_and_policy_input(
         || {
             // Check if we can create a basic resource governor observation
             let now = chrono::Utc::now();
-            let _observation =
-                crate::local_runtime::resource_governor::ResourceGovernorObservation::new(
-                    now,
-                    "doctor-check".to_string(),
-                    vec![], // Empty processes for check
-                );
+            let _observation = runtime::resource_governor::ResourceGovernorObservation::new(
+                now,
+                "doctor-check".to_string(),
+                vec![], // Empty processes for check
+            );
             (
                 DoctorStatus::Pass,
                 "Resource governor monitoring is available and functional.".to_string(),
@@ -47653,6 +47619,9 @@ fn handle_ops_fault_schedule_audit(args: &OpsFaultScheduleAuditArgs) -> Result<(
     let payload = serde_json::json!({
         "schema_version": "franken-node/ops-fault-schedule-audit-cli/v1",
         "command": "ops.fault-schedule-audit",
+        "evidence_class": "synthetic_self_test",
+        "input_source": "builtin_self_test_fixture",
+        "live_state_backed": false,
         "ok": overall_passed,
         "transport_fault_gate": {
             "schema_version": fault_verdict.schema_version,
@@ -48420,6 +48389,9 @@ fn handle_trust_governance_audit(args: &TrustGovernanceAuditArgs) -> Result<()> 
     let payload = serde_json::json!({
         "schema_version": "franken-node/trust-governance-audit-cli/v1",
         "command": "trust.governance-audit",
+        "evidence_class": "synthetic_self_test",
+        "input_source": "builtin_self_test_fixture",
+        "live_state_backed": false,
         "ok": ok,
         "challenge_flow": {
             "challenge_id": challenge_id,
@@ -48816,6 +48788,9 @@ fn handle_runtime_supervision_audit(args: &RuntimeSupervisionAuditArgs) -> Resul
     let payload = serde_json::json!({
         "schema_version": "franken-node/runtime-supervision-audit-cli/v1",
         "command": "runtime.supervision-audit",
+        "evidence_class": "synthetic_self_test",
+        "input_source": "builtin_self_test_fixture",
+        "live_state_backed": false,
         "ok": ok,
         "supervision": {
             "strategy": strategy.to_string(),
@@ -49134,9 +49109,21 @@ fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> Result<()> {
     );
 
     let ok = passed_fixtures == verdicts.len() && !windowed_graph.nodes.is_empty();
+    let custom_inputs_provided = args.fixture_file.is_some() || args.seed_file.is_some();
     let payload = serde_json::json!({
         "schema_version": "franken-node/ops-dgis-fixture-suite-cli/v1",
         "command": "ops.dgis-fixture-suite",
+        "evidence_class": if custom_inputs_provided {
+            "custom_fixture_plus_synthetic_self_test"
+        } else {
+            "synthetic_self_test"
+        },
+        "input_source": if custom_inputs_provided {
+            "custom_fixture_or_seed_file"
+        } else {
+            "builtin_self_test_fixture"
+        },
+        "live_state_backed": custom_inputs_provided,
         "ok": ok,
         "fragility_suite": {
             "total_fixtures": verdicts.len(),
@@ -49374,6 +49361,9 @@ fn handle_runtime_region_quiescence_audit(args: &RuntimeRegionQuiescenceAuditArg
     let payload = serde_json::json!({
         "schema_version": "franken-node/runtime-region-quiescence-audit-cli/v1",
         "command": "runtime.region-quiescence-audit",
+        "evidence_class": "synthetic_self_test",
+        "input_source": "builtin_self_test_fixture",
+        "live_state_backed": false,
         "ok": ok,
         "region_tree": {
             "region_count": tree.region_count(),
@@ -49640,6 +49630,9 @@ fn handle_trust_fabric_convergence_audit(args: &TrustFabricConvergenceAuditArgs)
     let payload = serde_json::json!({
         "schema_version": "franken-node/trust-fabric-convergence-audit-cli/v1",
         "command": "trust.fabric-convergence-audit",
+        "evidence_class": "synthetic_self_test",
+        "input_source": "builtin_self_test_fixture",
+        "live_state_backed": false,
         "ok": ok,
         "trust_fabric": {
             "fleet_nodes": fleet.node_count(),
@@ -50097,6 +50090,13 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
     let mut payload = serde_json::json!({
         "schema_version": "franken-node/migrate-kit-plan-cli/v1",
         "command": "migrate.kit-plan",
+        "evidence_class": if args.project_path.is_some() {
+            "project_scan_with_preflight_self_test"
+        } else {
+            "synthetic_self_test"
+        },
+        "input_source": scanner_source,
+        "live_state_backed": args.project_path.is_some(),
         "ok": ok,
         "kit": {
             "kit_id": plan.kit_id,
@@ -50674,6 +50674,9 @@ fn handle_ops_contract_and_transport_audit(
     let payload = serde_json::json!({
         "schema_version": "franken-node/ops-contract-and-transport-audit-cli/v1",
         "command": "ops.contract-and-transport-audit",
+        "evidence_class": "synthetic_self_test",
+        "input_source": "builtin_self_test_fixture",
+        "live_state_backed": false,
         "ok": ok,
         "operator_json_contracts": {
             "registry_schema_id": registry_report.schema_id,
@@ -50915,6 +50918,9 @@ fn handle_trust_provenance_and_cohort_audit(
     let payload = serde_json::json!({
         "schema_version": "franken-node/trust-provenance-and-cohort-audit-cli/v1",
         "command": "trust.provenance-and-cohort-audit",
+        "evidence_class": "synthetic_self_test",
+        "input_source": "builtin_self_test_fixture",
+        "live_state_backed": false,
         "ok": ok,
         "provenance_gate": {
             "artifact_id": compliant_decision.artifact_id,

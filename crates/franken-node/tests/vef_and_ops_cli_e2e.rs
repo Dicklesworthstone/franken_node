@@ -503,6 +503,8 @@ fn ops_swarm_scenario_and_fault_schedule_audit_execute_deterministically() {
         ],
     );
     assert_eq!(audit["ok"], true);
+    assert_eq!(audit["evidence_class"], "synthetic_self_test");
+    assert_eq!(audit["live_state_backed"], false);
     assert_eq!(audit["transport_fault_gate"]["passed"], true);
     assert_eq!(audit["dpor_schedule_gate"]["passed"], true);
     assert_eq!(audit["dpor_schedule_gate"]["scenarios_explored"], 6);
@@ -639,6 +641,8 @@ fn trust_ecosystem_telemetry_and_governance_audit_enforce_contracts() {
 
     let gov_ok = json_ok(dir.path(), &["trust", "governance-audit", "--json"]);
     assert_eq!(gov_ok["ok"], true);
+    assert_eq!(gov_ok["evidence_class"], "synthetic_self_test");
+    assert_eq!(gov_ok["live_state_backed"], false);
     assert_eq!(gov_ok["challenge_flow"]["promoted"], true);
     assert_eq!(gov_ok["staking_governance"]["gate_after"]["passed"], true);
     assert_eq!(gov_ok["intent_firewall"]["benign_verdict"], "allow");
@@ -710,6 +714,8 @@ fn runtime_supervision_audit_verifies_lifecycle_and_fails_on_budget_exhaustion()
         ],
     );
     assert_eq!(ok["ok"], true);
+    assert_eq!(ok["evidence_class"], "synthetic_self_test");
+    assert_eq!(ok["live_state_backed"], false);
     assert_eq!(
         ok["cancellation"]["finalize_record"]["obligation_closure_proof"]["all_closed"],
         true
@@ -884,6 +890,8 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
 
     let dgis = json_ok(dir.path(), &["ops", "dgis-fixture-suite", "--json"]);
     assert_eq!(dgis["ok"], true);
+    assert_eq!(dgis["evidence_class"], "synthetic_self_test");
+    assert_eq!(dgis["live_state_backed"], false);
     assert_eq!(dgis["fragility_suite"]["total_fixtures"], 10);
     assert_eq!(dgis["fragility_suite"]["passed_fixtures"], 10);
     assert!(dgis["graph_seed"]["node_count"].as_u64().unwrap_or(0) > 0);
@@ -894,6 +902,8 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
         &["migrate", "kit-plan", "--archetype", "fastify", "--json"],
     );
     assert_eq!(kit["ok"], true);
+    assert_eq!(kit["evidence_class"], "synthetic_self_test");
+    assert_eq!(kit["live_state_backed"], false);
     assert_eq!(kit["kit"]["archetype"], "fastify");
     assert_eq!(kit["kit"]["step_count"], 5);
     assert_eq!(kit["project_scanner"]["source"], "archetype_probe");
@@ -929,6 +939,11 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
         ],
     );
     assert_eq!(kit_with_proj["project_scanner"]["source"], "project_path");
+    assert_eq!(
+        kit_with_proj["evidence_class"],
+        "project_scan_with_preflight_self_test"
+    );
+    assert_eq!(kit_with_proj["live_state_backed"], true);
     assert!(
         kit_with_proj["project_scanner"]["apis_detected"]
             .as_u64()
@@ -949,6 +964,10 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
             >= 1
     );
     assert_eq!(kit["activation_preview"]["live_execution"], false);
+    assert_eq!(
+        kit["activation_preview"]["execution_kind"],
+        "plan_preflight_validation"
+    );
     assert_eq!(
         kit["activation_preview"]["default_executor_fails_closed"],
         true
@@ -1091,6 +1110,8 @@ fn runtime_region_quiescence_and_trust_fabric_convergence_cli_e2e() {
         &["runtime", "region-quiescence-audit", "--json"],
     );
     assert_eq!(region_ok["ok"], true);
+    assert_eq!(region_ok["evidence_class"], "synthetic_self_test");
+    assert_eq!(region_ok["live_state_backed"], false);
     assert_eq!(region_ok["region_tree"]["root_closed"], true);
     assert_eq!(region_ok["region_tree"]["forced_terminations"], 0);
     assert_eq!(region_ok["cancel_injection_gate"]["gate_passed"], true);
@@ -1123,6 +1144,8 @@ fn runtime_region_quiescence_and_trust_fabric_convergence_cli_e2e() {
         ],
     );
     assert_eq!(fabric_ok["ok"], true);
+    assert_eq!(fabric_ok["evidence_class"], "synthetic_self_test");
+    assert_eq!(fabric_ok["live_state_backed"], false);
     assert_eq!(fabric_ok["trust_fabric"]["converged"], true);
     assert_eq!(fabric_ok["claim_scoreboard"]["digest_verified"], true);
     assert_eq!(fabric_ok["ecosystem"]["tamper_free"], true);
@@ -1156,6 +1179,8 @@ fn contract_transport_and_provenance_cohort_audits_enforce_contracts() {
         "franken-node/ops-contract-and-transport-audit-cli/v1"
     );
     assert_eq!(contract_ok["ok"], true);
+    assert_eq!(contract_ok["evidence_class"], "synthetic_self_test");
+    assert_eq!(contract_ok["live_state_backed"], false);
     assert_eq!(
         contract_ok["operator_json_contracts"]["doctor_live_valid"],
         true
@@ -1194,6 +1219,8 @@ fn contract_transport_and_provenance_cohort_audits_enforce_contracts() {
         "franken-node/trust-provenance-and-cohort-audit-cli/v1"
     );
     assert_eq!(prov_ok["ok"], true);
+    assert_eq!(prov_ok["evidence_class"], "synthetic_self_test");
+    assert_eq!(prov_ok["live_state_backed"], false);
     assert_eq!(prov_ok["provenance_gate"]["compliant_passed"], true);
     assert_eq!(prov_ok["provenance_gate"]["untrusted_rejected"], true);
     assert_eq!(

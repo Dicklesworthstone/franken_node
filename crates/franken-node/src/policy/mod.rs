@@ -1,9 +1,9 @@
-// bd-bg2hy: the Bayesian Runtime Sentinel family (`runtime_sentinel`,
-// `bayesian_diagnostics`, and the `HardeningLevel` half of
-// `hardening_state_machine`) is compiled unconditionally because the
-// default-feature `run` path feeds it per live run. Every other policy
-// submodule stays behind `policy-engine`, mirroring the selective-gating
-// idiom already used inside `hardening_state_machine.rs`.
+// bd-bg2hy / bd-reality-20260923-26n9r.56: the CLI-backing policy modules
+// (`bayesian_diagnostics`, `decision_engine`, `guardrail_monitor`,
+// `hardening_state_machine`, `policy_explainer`, `runtime_sentinel`) are
+// compiled unconditionally in `lib.rs` so `main.rs` imports them directly
+// from `frankenengine_node::policy` without `#[path]` dual compilation.
+// Every other policy submodule stays behind `policy-engine`.
 #[cfg(any(test, feature = "policy-engine"))]
 pub mod approval_workflow;
 pub mod bayesian_diagnostics;
@@ -15,11 +15,9 @@ pub mod compatibility_gate;
 pub mod controller_boundary_checks;
 #[cfg(any(test, feature = "policy-engine"))]
 pub mod correctness_envelope;
-#[cfg(any(test, feature = "policy-engine"))]
 pub mod decision_engine;
 #[cfg(any(test, feature = "policy-engine"))]
 pub mod evidence_emission;
-#[cfg(any(test, feature = "policy-engine"))]
 pub mod guardrail_monitor;
 #[cfg(any(test, feature = "policy-engine"))]
 pub mod hardening_auto_trigger;
@@ -32,7 +30,6 @@ pub mod integrity_sweep_scheduler;
 pub mod object_class_tuning;
 #[cfg(any(test, feature = "policy-engine"))]
 pub mod perf_budget_guard;
-#[cfg(any(test, feature = "policy-engine"))]
 pub mod policy_explainer;
 #[cfg(any(test, feature = "policy-engine"))]
 pub mod resource_admission;
