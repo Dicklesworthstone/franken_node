@@ -141,6 +141,8 @@ jobs:
               output="$PWD/mutants-output"
               (cd mutation-inputs; sha256sum -c SHA256SUMS) > "$output/source-input-checks.txt"
               campaign_root=$(mktemp -d)
+              # Drop the extracted campaign tree if this worker exits early.
+              trap "rm -rf \"\$campaign_root\"" EXIT
               for repo in franken_node franken_engine frankentui fastapi_rust sqlmodel_rust; do
                 mkdir "$campaign_root/$repo"
                 tar -xf "mutation-inputs/$repo.tar" -C "$campaign_root/$repo"
