@@ -184,7 +184,7 @@ impl CapturedEngineResolver {
         if report.diagnostics.is_empty()
             || !report.diagnostics.iter().all(|diag| {
                 matches!(
-                    diag.code.as_str(),
+                    diag.code,
                     "JAVASCRIPT_PARSE_ERROR" | "DYNAMIC_CODE_OR_LOADER"
                 )
             })
