@@ -270,17 +270,21 @@ assertion_line: 423
       "path": "artifacts/13/replay_coverage_matrix.json",
       "sample_ids": {},
       "schema_version": null,
-      "scrubbed_sha256": "7eb772db4f8dd07fa81c056beac01e5b3c483929a35398206993bcdc760f0b81",
+      "scrubbed_sha256": "e387dea465ceba541487e9075903eeb3cc09d748a42adc90b225985a65b66320",
       "section": null,
-      "status": null,
+      "status": "superseded_legacy_fixture_matrix",
       "top_level_keys": [
+        "authoritative_replacement",
         "bead_id",
         "coverage_summary",
+        "evidence_class",
         "generated_at_utc",
+        "honesty_note",
         "minimum_required_coverage_ratio",
         "new_incident_type_sla_days",
         "replay_artifacts",
         "required_incident_types",
+        "status",
         "trace_id"
       ]
     }
