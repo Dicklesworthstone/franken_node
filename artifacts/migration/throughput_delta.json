@@ -1,11 +1,11 @@
 {
   "bootstrap_ci95": {
-    "ci95_high_bp": 35385,
-    "ci95_low_bp": 29783,
+    "ci95_high_bp": 37500,
+    "ci95_low_bp": 29500,
     "resamples": 10000,
     "seed": 20260820
   },
-  "corpus_digest": "sha256:7e1f5321f91279c5febb04b4fc1b4b90949a77e51dd21fae9f7162cee67e9628",
+  "corpus_digest": "sha256:70ea530525e3694044d1a31ae4ee64dcef349e73f42a25b0846722e96df551ad",
   "fixture_ids_cohort": [
     "corpus-commander",
     "hardened",
@@ -16,19 +16,19 @@
     "holdout-worker-service"
   ],
   "generated_at": "1970-01-01T00:00:00Z",
-  "holdout_ratio_bp": 34737,
+  "holdout_ratio_bp": 30769,
   "measured_runs": 5,
-  "median_baseline_ms": 137,
-  "median_tool_ms": 40,
+  "median_baseline_ms": 120,
+  "median_tool_ms": 37,
   "protocol": "manual-baseline: checked-in reference codemods (scripts/migration_baseline/baseline_{audit,rewrite,validate}.cjs) executed by node/bun perform the same three duties as franken-node migrate audit/rewrite/validate \u2014 tree+manifest audit, engines/script/module-syntax rewrite, static validation \u2014 on identical fresh copies of each frozen fixture. Both sides get 1 warmup then N measured runs; wall-clock ns around each spawned command; pipeline ms is the sum of its three commands. velocity_ratio_bp = round(median(baseline_ms)*10000/median(tooled_ms)) over all cohort+holdout runs. Minutes are never invented: every row is a measured wall-clock sample committed in the evidence census.",
   "required_velocity_ratio_bp": 30000,
   "schema_version": "franken-node/migration-throughput/v1",
   "signature": {
     "algorithm": "ed25519",
-    "signature_hex": "a59b94dd3e1f6cc7790aad84c4278d9a528ffddb03323d687a09c3fdee188420bd88cf57634747d3d1bc2ddf91f9b37808651deb11db3eb896f268730bf34a09",
+    "signature_hex": "6c3a9ab5fe61861e0f9d329a009db2cdaea80fc972ea6c26d5d133d522c4d31b742ba458cd0f712acfa40ff685a7c5526706ab7f1739175fdaf540b7175aa50d",
     "signer_key_id": "franken-node-migration-throughput-harness-v1",
     "signer_public_key_hex": "c8d3959a4260a1264d5b7a9532a8f9e2616916687b5d9ae93b700ccf05eaf3ad"
   },
-  "velocity_ratio_bp": 34250,
+  "velocity_ratio_bp": 32432,
   "warmup_runs": 1
 }
