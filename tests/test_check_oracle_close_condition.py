@@ -1307,7 +1307,7 @@ class TestReleaseEvidenceBinding:
             "--expected-franken-engine-revision",
             "--expected-release-run-url",
             "--max-age-hours",
-            "NODE_VERSION: 22.14.0",
+            "NODE_VERSION: 26.3.0",
             "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
             '--engine-ref "$FRANKEN_ENGINE_REVISION"',
             'test "$(git -C ../franken_engine rev-parse HEAD)" = "${FRANKEN_ENGINE_REVISION}"',

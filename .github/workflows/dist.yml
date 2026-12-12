@@ -27,8 +27,8 @@ env:
   # Keep this in sync with franken-siblings; the campaign below must freshly
   # qualify this source pair before publication. A pin bump is not certification.
   FRANKEN_ENGINE_REVISION: 5db9457fda36234db4a597c43288e957b235be2e
-  BUN_VERSION: 1.3.14
-  NODE_VERSION: 22.14.0
+  BUN_VERSION: 1.4.5
+  NODE_VERSION: 26.3.0
   RELEASE_EVIDENCE_MAX_AGE_HOURS: 6
 
 jobs:
