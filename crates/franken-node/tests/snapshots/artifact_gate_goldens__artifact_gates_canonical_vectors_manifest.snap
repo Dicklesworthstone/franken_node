@@ -184,7 +184,7 @@ source: crates/franken-node/tests/artifact_gate_goldens.rs
         ]
       },
       "schema_version": "zk-attestation-v1.0",
-      "scrubbed_sha256": "1cdfa962fe89d1477f37ddf36de331b00d10a35bfa75d936e05a92b2bc842290",
+      "scrubbed_sha256": "8c2c72b23c58f4e49f7e77730545eaf007137902bc08cd41dcfb4259a9ed410c",
       "section": "10.17",
       "status": "pass",
       "top_level_keys": [
