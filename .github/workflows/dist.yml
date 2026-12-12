@@ -388,6 +388,10 @@ jobs:
           if-no-files-found: error
 
   release:
+    # Manual dispatch on a branch may certify/build, but must never publish a
+    # GitHub Release under a branch name (or manufacture a release tag).
+    # Dispatching explicitly against an existing v* tag remains publishable.
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
