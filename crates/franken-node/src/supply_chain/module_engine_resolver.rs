@@ -167,23 +167,27 @@ impl CapturedEngineResolver {
         Ok(resolver)
     }
 
-    /// When a sealed graph fails closure solely because tree-sitter flagged
-    /// `JAVASCRIPT_PARSE_ERROR` (with no unresolved edges or dynamic-loader
-    /// diagnostics), confirm the failure against the real sibling engine parser
-    /// so genuine ECMAScript syntax errors surface `ERR_MODULE_ENGINE_PARSE`
+    /// When a sealed graph fails closure due to `JAVASCRIPT_PARSE_ERROR` or
+    /// `DYNAMIC_CODE_OR_LOADER` diagnostics (with all edges resolved), confirm
+    /// whether the real sibling engine parser rejects the module with a genuine
+    /// ECMAScript syntax error so strict-mode early errors (e.g., binding or
+    /// assigning `eval` in strict mode) surface `ERR_MODULE_ENGINE_PARSE`
     /// instead of masking them behind `ERR_MODULE_REGISTRY_INCOMPLETE`.
-    /// Never admits execution: if the engine parser accepts the source despite
-    /// the static graph error, returns `None` so closure still fails closed.
+    /// Never admits execution: if the engine parser accepts the source (such as
+    /// valid `eval(...)` calls), returns `None` so closure still fails closed
+    /// with `ERR_MODULE_REGISTRY_INCOMPLETE`.
     fn confirm_engine_parse_error(
         graph: &CapturedModuleGraph,
         parser_options: &ParserOptions,
     ) -> Option<CaptureError> {
         let report = graph.report();
         if report.diagnostics.is_empty()
-            || !report
-                .diagnostics
-                .iter()
-                .all(|diag| diag.code == "JAVASCRIPT_PARSE_ERROR")
+            || !report.diagnostics.iter().all(|diag| {
+                matches!(
+                    diag.code.as_str(),
+                    "JAVASCRIPT_PARSE_ERROR" | "DYNAMIC_CODE_OR_LOADER"
+                )
+            })
             || !report
                 .edges
                 .iter()
@@ -191,7 +195,11 @@ impl CapturedEngineResolver {
         {
             return None;
         }
+        let mut checked_modules = BTreeSet::new();
         for diag in &report.diagnostics {
+            if !checked_modules.insert(&diag.module) {
+                continue;
+            }
             let module = report.modules.iter().find(|m| m.id == diag.module)?;
             if module.source_language != SourceLanguage::JavaScript {
                 continue;
@@ -10256,7 +10264,14 @@ import('node:buffer').then(
 
     #[test]
     fn confirmed_javascript_syntax_errors_surface_engine_parse_error_after_pin_validation() {
-        for source in ["var 123 = 1;", "var break = 1;", "const = 1;"] {
+        for source in [
+            "var 123 = 1;",
+            "var break = 1;",
+            "const = 1;",
+            "\"use strict\";\nvar eval = 1;",
+            "\"use strict\";\n(eval) => {};",
+            "\"use strict\";\nfor (var eval = 1 in {}) {}",
+        ] {
             let root = tempfile::tempdir().unwrap();
             put(root.path(), "broken.js", source);
             let graph = capture(root.path(), "broken.js", GraphOptions::default()).unwrap();
