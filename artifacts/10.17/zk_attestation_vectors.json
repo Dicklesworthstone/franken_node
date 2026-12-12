@@ -401,7 +401,7 @@
     {
       "check": "Security tests >= 10",
       "passed": true,
-      "detail": "found 35"
+      "detail": "found 42"
     },
     {
       "check": "Uses BTreeMap",
