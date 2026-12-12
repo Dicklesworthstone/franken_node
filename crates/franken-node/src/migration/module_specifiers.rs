@@ -149,22 +149,40 @@ fn typeless_source_requires_esm(
     tree: &tree_sitter::Tree,
     deadline: Instant,
 ) -> Result<bool, String> {
+    struct AncestorFrame {
+        kind: &'static str,
+        function_body_id: Option<usize>,
+        entered_function_body: bool,
+    }
+
+    if Instant::now() >= deadline {
+        return Err("JavaScript module-format detection exceeded the planning budget".into());
+    }
     let mut cursor = tree.walk();
-    let mut visited = 0;
-    let mut function_depth = 0;
+    let mut ancestors: Vec<AncestorFrame> = Vec::with_capacity(64);
+    let mut visited = 0_usize;
+    let mut function_depth = 0_usize;
     let mut lexical_name = 0..0;
     let mut ambiguous = false;
     loop {
         visited += 1;
-        if visited > MAX_NODES || Instant::now() >= deadline {
+        if visited > MAX_NODES || ((visited & 0xFF) == 0 && Instant::now() >= deadline) {
             return Err("JavaScript module-format detection exceeded the planning budget".into());
         }
         let node = cursor.node();
-        if function_body(node) {
+        let parent = ancestors.last();
+        let parent_kind = parent.map(|frame| frame.kind);
+        let grandparent_kind = ancestors
+            .len()
+            .checked_sub(2)
+            .map(|idx| ancestors[idx].kind);
+        let is_function_body =
+            parent.is_some_and(|frame| frame.function_body_id == Some(node.id()));
+        if is_function_body {
             function_depth += 1;
         }
-        let parent_kind = node.parent().map(|parent| parent.kind());
-        match node.kind() {
+        let node_kind = node.kind();
+        match node_kind {
             "import_statement" | "export_statement" if parent_kind == Some("program") => {
                 return Ok(true);
             }
@@ -178,10 +196,7 @@ fn typeless_source_requires_esm(
             "class_declaration" | "variable_declarator" => {
                 let at_top = parent_kind == Some("program")
                     || (parent_kind == Some("lexical_declaration")
-                        && node
-                            .parent()
-                            .and_then(|p| p.parent())
-                            .is_some_and(|p| p.kind() == "program"));
+                        && grandparent_kind == Some("program"));
                 if at_top && let Some(name) = node.child_by_field_name("name") {
                     lexical_name = name.byte_range();
                 }
@@ -198,12 +213,30 @@ fn typeless_source_requires_esm(
             _ => {}
         }
         if cursor.goto_first_child() {
+            let function_body_id = if matches!(
+                node_kind,
+                "function_declaration"
+                    | "function_expression"
+                    | "generator_function_declaration"
+                    | "generator_function"
+                    | "arrow_function"
+                    | "method_definition"
+            ) {
+                node.child_by_field_name("body").map(|body| body.id())
+            } else {
+                None
+            };
+            ancestors.push(AncestorFrame {
+                kind: node_kind,
+                function_body_id,
+                entered_function_body: is_function_body,
+            });
             continue;
         }
+        if is_function_body {
+            function_depth -= 1;
+        }
         loop {
-            if function_body(cursor.node()) {
-                function_depth -= 1;
-            }
             if cursor.goto_next_sibling() {
                 break;
             }
@@ -214,24 +247,13 @@ fn typeless_source_requires_esm(
                     Ok(false)
                 };
             }
+            if let Some(finished) = ancestors.pop()
+                && finished.entered_function_body
+            {
+                function_depth -= 1;
+            }
         }
     }
-}
-
-fn function_body(node: Node<'_>) -> bool {
-    node.parent().is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            "function_declaration"
-                | "function_expression"
-                | "generator_function_declaration"
-                | "generator_function"
-                | "arrow_function"
-                | "method_definition"
-        ) && parent
-            .child_by_field_name("body")
-            .is_some_and(|body| body.id() == node.id())
-    })
 }
 
 fn rewrite_commonjs_tree(
@@ -239,12 +261,15 @@ fn rewrite_commonjs_tree(
     tree: &tree_sitter::Tree,
     deadline: Instant,
 ) -> Result<(String, usize), String> {
+    if Instant::now() >= deadline {
+        return Err("CommonJS traversal budget exhausted; manual migration required".into());
+    }
     let mut cursor = tree.walk();
-    let mut visited = 0;
+    let mut visited = 0_usize;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     loop {
         visited += 1;
-        if visited > MAX_NODES || Instant::now() >= deadline {
+        if visited > MAX_NODES || ((visited & 0xFF) == 0 && Instant::now() >= deadline) {
             return Err("CommonJS traversal budget exhausted; manual migration required".into());
         }
         let node = cursor.node();
@@ -944,13 +969,16 @@ fn plan_tree(
     tree: &tree_sitter::Tree,
     deadline: Instant,
 ) -> Result<Vec<(Range<usize>, String)>, String> {
+    if Instant::now() >= deadline {
+        return Err("ESM rewrite traversal budget exhausted; manual migration required".into());
+    }
     let mut cursor = tree.walk();
     let mut count = 0_usize;
     let mut edits = Vec::new();
     let mut findings = BTreeSet::new();
     loop {
         count += 1;
-        if count > MAX_NODES || Instant::now() >= deadline {
+        if count > MAX_NODES || ((count & 0xFF) == 0 && Instant::now() >= deadline) {
             return Err("ESM rewrite traversal budget exhausted; manual migration required".into());
         }
         let node = cursor.node();
@@ -2190,5 +2218,51 @@ later();console.log('end');
         assert_eq!(before.stdout, b"42\n");
         assert_eq!(before.stdout, after.stdout);
         assert_eq!(before.stderr, after.stderr);
+    }
+
+    #[test]
+    fn typeless_ancestor_stack_matches_esm_and_ambiguity_rules() {
+        let dl = Instant::now() + REWRITE_TIMEOUT;
+        // Nested async arrow expression body & async function body: await is NOT top-level!
+        let (is_esm, rw) = rewrite_typeless_js(
+            "const fs = require('fs'); const f = async () => await Promise.resolve(1); async function g() { for await (const x of []) {} } module.exports = { fs, f, g };",
+            dl,
+        )
+        .unwrap();
+        assert!(!is_esm);
+        assert_eq!(rw.rewrite_count, 1);
+        assert!(rw.rewritten_content.contains("require('node:fs')"));
+
+        // Nested lexical `require` inside a function is NOT top-level lexical wrapper shadowing
+        let nested_src = "const h = () => { const require = 1; return require; };";
+        let nested_tree = source_syntax::parse(nested_src, Syntax::JavaScript, dl).unwrap();
+        assert_eq!(
+            typeless_source_requires_esm(nested_src, &nested_tree, dl),
+            Ok(false)
+        );
+
+        // Top-level await & top-level for-await must remain ambiguous (manual review)
+        assert!(rewrite_typeless_js("await Promise.resolve(1);", dl).is_err());
+        assert!(rewrite_typeless_js("for await (const x of []) {}", dl).is_err());
+
+        // Top-level lexical redeclaration of CJS wrapper bindings must remain ambiguous
+        assert!(rewrite_typeless_js("const require = () => {};", dl).is_err());
+        assert!(rewrite_typeless_js("const { exports } = obj;", dl).is_err());
+        assert!(rewrite_typeless_js("class module {}", dl).is_err());
+
+        // import.meta inside nested function & top-level import/export must select ESM
+        let (is_esm_meta, _) =
+            rewrite_typeless_js("function u() { return import.meta.url; }", dl).unwrap();
+        assert!(is_esm_meta);
+        let (is_esm_imp, rw_imp) =
+            rewrite_typeless_js("import fs from 'fs'; export default fs;", dl).unwrap();
+        assert!(is_esm_imp);
+        assert_eq!(rw_imp.rewrite_count, 1);
+
+        // Already-expired deadline must still fail closed immediately
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        assert!(rewrite_typeless_js("const x = 1;", expired).is_err());
     }
 }

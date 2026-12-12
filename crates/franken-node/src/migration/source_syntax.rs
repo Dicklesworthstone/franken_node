@@ -49,8 +49,10 @@ pub(super) fn parse(source: &str, syntax: Syntax, deadline: Instant) -> Result<T
         .map_err(|error| format!("{} migration parser unavailable: {error}", syntax.name()))?;
     let bytes = source.as_bytes();
     let mut input = |offset: usize, _| bytes.get(offset..).unwrap_or_default();
+    let mut progress_steps = 0_usize;
     let mut progress = |_: &tree_sitter::ParseState| {
-        if Instant::now() >= deadline {
+        progress_steps += 1;
+        if (progress_steps & 0xFF) == 0 && Instant::now() >= deadline {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
