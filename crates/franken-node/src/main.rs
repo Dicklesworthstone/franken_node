@@ -39180,6 +39180,9 @@ fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
         #[cfg(not(feature = "asupersync-transport"))]
         let cancelled = sleep_until_next_fleet_poll(poll_interval, shutdown_requested.as_ref());
         if cancelled {
+            if !resolved.json {
+                eprintln!("fleet agent: shutdown requested, exiting");
+            }
             break;
         }
     }

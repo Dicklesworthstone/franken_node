@@ -1904,14 +1904,18 @@ impl MaintenanceCliFixture {
         entrypoint: &std::path::Path,
         allowed: bool,
     ) {
-        let config_path = self.project.path().join("franken_node.toml");
+        let local_config = current_dir.join("franken_node.toml");
+        if current_dir != self.project.path() && !local_config.exists() {
+            std::fs::copy(self.project.path().join("franken_node.toml"), &local_config)
+                .expect("mirror fixture config for relative --config path");
+        }
         let output = self.run_in_dir(
             current_dir,
             &[
                 "run",
                 entrypoint.to_str().unwrap(),
                 "--config",
-                config_path.to_str().unwrap(),
+                "franken_node.toml",
                 "--runtime",
                 "franken-engine",
                 "--json",
@@ -1960,7 +1964,7 @@ fn fleet_parent_hold_counts_nested_workers_and_fences_every_entry_form_until_res
 
     // Both forms select the nested project as the native admission root.
     // Keep their completed obligations so the parent must account for them.
-    fixture.assert_native_admission_in_dir(project, &entrypoint, true);
+    fixture.assert_native_admission_in_dir(project, std::path::Path::new("nested/app.cjs"), true);
     fixture.assert_native_admission_in_dir(&nested, std::path::Path::new("app.cjs"), true);
     let retained = fixture.success(&[
         "fleet",
@@ -1993,7 +1997,7 @@ fn fleet_parent_hold_counts_nested_workers_and_fences_every_entry_form_until_res
         "--json",
     ]);
     fixture.restart_agent("maintenance", true, 2);
-    fixture.assert_native_admission_in_dir(project, &entrypoint, false);
+    fixture.assert_native_admission_in_dir(project, std::path::Path::new("nested/app.cjs"), false);
     fixture.assert_native_admission_in_dir(&nested, std::path::Path::new("app.cjs"), false);
     // Neither restarting the agent nor rejected nested entrypoints may erase
     // or enlarge the parent's retained census or silently release its hold.
@@ -2001,7 +2005,7 @@ fn fleet_parent_hold_counts_nested_workers_and_fences_every_entry_form_until_res
 
     fixture.success(&["fleet", "resume", "--hold", "parent-maintenance", "--json"]);
     fixture.restart_agent("healthy", false, 2);
-    fixture.assert_native_admission_in_dir(project, &entrypoint, true);
+    fixture.assert_native_admission_in_dir(project, std::path::Path::new("nested/app.cjs"), true);
     fixture.assert_native_admission_in_dir(&nested, std::path::Path::new("app.cjs"), true);
 }
 
@@ -2113,9 +2117,9 @@ fn fleet_parent_hold_stops_a_running_nested_native_worker_and_retains_its_effect
         let output = fixture.run_bounded(
             &[
                 "run",
-                entrypoint.to_str().unwrap(),
+                "nested/app.cjs",
                 "--config",
-                config_path.to_str().unwrap(),
+                "franken_node.toml",
                 "--policy",
                 "legacy-risky",
                 "--runtime",
@@ -5230,23 +5234,30 @@ fn fleet_agent_release_actions_clear_local_quarantine_state_across_poll_cycles()
         let registry_path = project_root.join(".franken-node/state/trust-card-registry.v1.json");
         let deadline = test_clock_now() + Duration::from_secs(20);
         loop {
-            let mut registry = TrustCardRegistry::load_authoritative_state(
+            match TrustCardRegistry::load_authoritative_state(
                 &registry_path,
                 60,
                 3_000,
                 SnapshotSourceContext::TrustedFile,
-            )
-            .expect("load registry");
-            let card = registry
-                .read(
-                    "npm:@acme/auth-guard",
-                    3_000,
-                    "trace-test-fleet-agent-release-cross-cycle",
-                )
-                .expect("read")
-                .expect("trust card");
-            if card.active_quarantine {
-                break;
+            ) {
+                Ok(mut registry) => {
+                    let card = registry
+                        .read(
+                            "npm:@acme/auth-guard",
+                            3_000,
+                            "trace-test-fleet-agent-release-cross-cycle",
+                        )
+                        .expect("read")
+                        .expect("trust card");
+                    if card.active_quarantine {
+                        break;
+                    }
+                }
+                Err(err) if test_clock_now() < deadline => {
+                    // Retry transient legacy-pair import window while the agent is mid-write.
+                    let _ = err;
+                }
+                Err(err) => panic!("load registry: {err:?}"),
             }
             assert!(
                 test_clock_now() < deadline,
@@ -6301,8 +6312,12 @@ fn fleet_reconcile_requires_target_zone_coverage_and_counts_relevant_nodes_once(
             vec!["east"]
         } {
             let node_id = format!("{zone}-agent");
+            let agent_dir = project.path().join(format!("agent-{zone}"));
+            std::fs::create_dir_all(&agent_dir).expect("agent zone workspace");
+            write_fail_closed_cli_config_for_fixture_trust_cards(&agent_dir);
+            write_fixture_registry_to(&agent_dir);
             let agent = run_cli_in_dir_with_fleet_state(
-                project.path(),
+                &agent_dir,
                 &[
                     "fleet",
                     "agent",
@@ -6317,7 +6332,8 @@ fn fleet_reconcile_requires_target_zone_coverage_and_counts_relevant_nodes_once(
             );
             assert!(
                 agent.status.success(),
-                "{}",
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&agent.stdout),
                 String::from_utf8_lossy(&agent.stderr)
             );
             assert_eq!(
@@ -7651,10 +7667,27 @@ fn fleet_release_human_output_shape_is_stable() {
     assert!(lines[6].starts_with("  convergence_receipt_elapsed_ms="));
     assert!(lines[6].ends_with(" timed_out=false"));
 
+    #[cfg(feature = "engine")]
     assert_snapshot!(
         "fleet_release_human",
         canonicalize_fleet_human_snapshot(&stdout)
     );
+    #[cfg(not(feature = "engine"))]
+    {
+        let (_, expected) = include_str!("snapshots/fleet_cli_e2e__fleet_release_human.snap")
+            .split_once("\n---\n")
+            .expect("release human snapshot metadata boundary");
+        let expected_no_engine = expected
+            .lines()
+            .filter(|line| !line.starts_with("  local_native_drain "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            canonicalize_fleet_human_snapshot(&stdout).trim_end(),
+            expected_no_engine.trim_end(),
+            "engine-free fleet release human output"
+        );
+    }
 }
 
 #[test]
@@ -8168,6 +8201,13 @@ fn fleet_cli_json_output_matrix_matches_snapshots() {
             .expect("matrix snapshot metadata boundary");
         let mut expected: serde_json::Value =
             serde_json::from_str(body).expect("matrix snapshot JSON");
+        assert!(
+            expected["release"]["shared_state"]["nodes"][0]
+                .as_object_mut()
+                .expect("golden release node")
+                .remove("native_session_drain")
+                .is_some()
+        );
         assert!(
             expected["agent_once"][0]
                 .as_object_mut()

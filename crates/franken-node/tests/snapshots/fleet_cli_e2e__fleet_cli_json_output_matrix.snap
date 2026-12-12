@@ -395,6 +395,30 @@ expression: matrix
           "applied_actions": {
             "action_count": 2,
             "actions_sha256": "[actions-sha256]"
+          },
+          "native_session_drain": {
+            "applied_actions": {
+              "action_count": 2,
+              "actions_sha256": "[actions-sha256]"
+            },
+            "session_set_sha256": "c08b564628e366dbce9517c06ee043f37a9e14cc7c70b1a8925e1d063ce5c14a",
+            "admitted_sessions": 0,
+            "terminal_sessions": 0,
+            "pending_sessions": 0,
+            "indeterminate_sessions": 0,
+            "fence_held": false,
+            "supervisor_attestation": {
+              "schema_version": "franken-node/native-session-drain-attestation/v1",
+              "node_id": "release-agent",
+              "zone_id": "zone-golden-release",
+              "drain_id": "[drain-id]",
+              "generation": 2,
+              "project_root_sha256": "[project-root-sha256]",
+              "observed_at": "[observed_at]",
+              "product_root_key_id": "[product-root-key-id]",
+              "checkpoint_sha256": "[checkpoint-sha256]",
+              "signature_hex": "[signature-hex]"
+            }
           }
         }
       ]

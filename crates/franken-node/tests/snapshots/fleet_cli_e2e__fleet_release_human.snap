@@ -9,3 +9,4 @@ fleet action: type=release operation_id=[operation-id]
   convergence=1/1 (100%) phase=Converged eta_seconds=Some(0)
   transport=file live_control_plane=false activated_source=file_transport_not_live
   convergence_receipt_elapsed_ms=[elapsed-ms] timed_out=false
+  local_native_drain node=release-agent zone=zone-release-human state=Completed actions=2 admitted=0 terminal=0 pending=0 indeterminate=0 admission_fenced=false

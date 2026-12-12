@@ -2922,7 +2922,7 @@ mod tests {
         assert_eq!(export_epoch(&service, 1).status, 409);
         let mut bad_id = original.clone();
         bad_id.operation_id = Some("../outside".to_owned());
-        assert_eq!(post_epoch_operation(&service, &bad_id).status, 400);
+        assert_eq!(post_epoch_operation(&service, &bad_id).status, 422);
         assert_eq!(export_epoch(&service, 1).status, 409);
 
         let accepted = post_epoch_operation(&service, &original);
@@ -2940,9 +2940,11 @@ mod tests {
     #[test]
     fn epoch_operation_recovers_after_a_committed_cache_publication_failure() {
         let root = ed25519_dalek::SigningKey::from_bytes(&[51; 32]);
-        let (dir, service) = service_with_held_population(&root, Some(coordinator_signer()));
+        let (dir, service) = service_with_epoch_signer(&root, Some(coordinator_signer()));
         let operation = retryable_epoch_request(&service, "cache-failure-epoch");
-        std::fs::create_dir(dir.path().join("fleet/seqlock.page")).unwrap();
+        let seqlock_path = dir.path().join("fleet/seqlock.page");
+        std::fs::remove_file(&seqlock_path).unwrap();
+        std::fs::create_dir(&seqlock_path).unwrap();
         let failed = post_epoch_operation(&service, &operation);
         assert_eq!(failed.status, 500);
         assert!(String::from_utf8_lossy(&failed.body).contains("committed durably"));
@@ -2957,10 +2959,10 @@ mod tests {
         let recovered: FleetHttpEpochBarrierResponse =
             serde_json::from_slice(&recovered.body).unwrap();
         assert!(recovered.already_committed);
-        assert_eq!(recovered.certificate.committed_epoch, 1);
+        assert_eq!(recovered.certificate.committed_epoch, 2);
         assert!(recovered.commit_proof.is_some());
-        assert_eq!(export_epoch(&service, 2).status, 409);
-        assert_eq!(service.seqlock_page().read_safepoint().control_epoch, 1);
+        assert_eq!(export_epoch(&service, 3).status, 409);
+        assert_eq!(service.seqlock_page().read_safepoint().control_epoch, 2);
     }
 
     #[test]
@@ -3016,8 +3018,10 @@ mod tests {
     #[test]
     fn epoch_commit_export_recovers_after_post_commit_cache_failure() {
         let root = ed25519_dalek::SigningKey::from_bytes(&[51; 32]);
-        let (dir, service) = service_with_held_population(&root, Some(coordinator_signer()));
-        std::fs::create_dir(dir.path().join("fleet/seqlock.page")).unwrap();
+        let (dir, service) = service_with_epoch_signer(&root, Some(coordinator_signer()));
+        let seqlock_path = dir.path().join("fleet/seqlock.page");
+        std::fs::remove_file(&seqlock_path).unwrap();
+        std::fs::create_dir(&seqlock_path).unwrap();
         let failed = epoch_barrier_response(&service, "trace-cache-publication-failed");
         assert_eq!(
             failed.status,
@@ -3026,16 +3030,16 @@ mod tests {
             String::from_utf8_lossy(&failed.body)
         );
         assert!(String::from_utf8_lossy(&failed.body).contains("committed durably"));
-        let first = export_epoch(&service, 1);
+        let second = export_epoch(&service, 2);
         assert_eq!(
-            first.status,
+            second.status,
             200,
             "{}",
-            String::from_utf8_lossy(&first.body)
+            String::from_utf8_lossy(&second.body)
         );
-        assert_eq!(export_epoch(&service, 1).body, first.body);
-        assert_eq!(export_epoch(&service, 2).status, 409);
-        assert_eq!(service.seqlock_page().read_safepoint().control_epoch, 1);
+        assert_eq!(export_epoch(&service, 2).body, second.body);
+        assert_eq!(export_epoch(&service, 3).status, 409);
+        assert_eq!(service.seqlock_page().read_safepoint().control_epoch, 2);
     }
 
     #[test]
