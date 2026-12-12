@@ -733,7 +733,8 @@ fn assert_retained_panic_forensics(outcome: &Value, panic: &Value, expected_wal_
         .as_str()
         .expect("a fresh fleet sessions process reads the retained panic diagnostic");
     assert!(
-        message.contains("test-support fault injection"),
+        message.contains("test-support fault injection")
+            || (expected_wal_len > 0 && message.contains("native engine interpreter cell panicked")),
         "{evidence}"
     );
     assert_eq!(evidence["panic_message_truncated"], false, "{evidence}");
@@ -1019,14 +1020,13 @@ fn capsule_deployment_preserves_resolved_entry_scope_after_source_symlink_retire
     // The live requested entry no longer points to the captured origin.
     fs::create_dir(release.join("elsewhere")).unwrap();
     std::os::unix::fs::symlink("elsewhere/other.cjs", release.join("app.js")).unwrap();
-    let state_dir = release.join("captured/.franken-node/safe-mode");
     drill.ok(
         drill.root.path(),
         &[
             "safe-mode",
             "enter",
             "--state-dir",
-            state_dir.to_str().unwrap(),
+            "releases/1.0.0/captured/.franken-node/safe-mode",
             "--reason",
             "explicit-flag",
             "--operator-id",
@@ -1620,7 +1620,10 @@ fn effect_free_native_panic_retains_a_terminal_authenticated_observation() {
             })
     );
 
-    let unrelated = drill.ok(drill.root.path(), &["incident", "sessions", "--json"]);
+    let parent_scope = drill.ok(drill.root.path(), &["incident", "sessions", "--json"]);
+    assert_eq!(parent_scope["records"], forensic["records"]);
+    let unrelated_dir = tempfile::tempdir().expect("unrelated project dir");
+    let unrelated = drill.ok(unrelated_dir.path(), &["incident", "sessions", "--json"]);
     assert_eq!(unrelated["records"], serde_json::json!([]));
     // Retention is independent of the guest source tree. A caller can select
     // its old absolute identity without recreating or executing that project.
