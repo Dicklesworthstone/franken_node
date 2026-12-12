@@ -844,6 +844,8 @@ fn parse_table_from_create_sql(
                     unique_constraints.push(sqlmodel_schema::UniqueConstraintInfo {
                         name: None,
                         columns: cols,
+                        postgres: None,
+                        sqlite_key_collations: Vec::new(),
                     });
                 }
                 continue;
@@ -857,6 +859,8 @@ fn parse_table_from_create_sql(
                         unique_constraints.push(sqlmodel_schema::UniqueConstraintInfo {
                             name: None,
                             columns: cols,
+                            postgres: None,
+                            sqlite_key_collations: Vec::new(),
                         });
                     }
                 }
@@ -884,12 +888,18 @@ fn parse_table_from_create_sql(
                 unique_constraints.push(sqlmodel_schema::UniqueConstraintInfo {
                     name: None,
                     columns: vec![col_name.clone()],
+                    postgres: None,
+                    sqlite_key_collations: Vec::new(),
                 });
             }
             columns.push(sqlmodel_schema::ColumnInfo {
                 name: col_name,
                 parsed_type: sqlmodel_schema::ParsedSqlType::parse(&raw_type),
                 sql_type: raw_type,
+                sqlite_collation: None,
+                sqlite_generated: None,
+                mysql: None,
+                postgres: None,
                 nullable,
                 default: None,
                 primary_key: inline_pk,
@@ -917,10 +927,17 @@ fn parse_table_from_create_sql(
                 unique_constraints.push(sqlmodel_schema::UniqueConstraintInfo {
                     name: None,
                     columns: cols,
+                    postgres: None,
+                    sqlite_key_collations: Vec::new(),
                 });
             }
         }
     }
+
+    let sqlite_autoincrement = primary_key.len() == 1
+        && columns
+            .iter()
+            .any(|col| col.name == primary_key[0] && col.auto_increment);
 
     sqlmodel_schema::TableInfo {
         name: table_name.to_string(),
@@ -931,6 +948,11 @@ fn parse_table_from_create_sql(
         check_constraints: Vec::new(),
         indexes: Vec::new(),
         comment: None,
+        sqlite_autoincrement,
+        sqlite_strict: false,
+        sqlite_without_rowid: false,
+        sqlite_inline_desc_pk: None,
+        sqlite_conflict_policies: Default::default(),
     }
 }
 
@@ -1008,6 +1030,10 @@ fn introspect_connection_schema(
                     name: col_name.to_string(),
                     parsed_type: sqlmodel_schema::ParsedSqlType::parse(&col_type),
                     sql_type: col_type,
+                    sqlite_collation: None,
+                    sqlite_generated: None,
+                    mysql: None,
+                    postgres: None,
                     nullable: !notnull,
                     default: None,
                     primary_key: pk_ord > 0,

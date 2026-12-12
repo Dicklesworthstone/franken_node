@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import re
 import subprocess
@@ -26,18 +27,60 @@ ENGINE_REF_FLAG_RE = re.compile(
     r"""--engine-ref(?:\s+|=)("[^"]*"|'[^']*'|\$\{\{[^}]*\}\}|[^\s\\]+)(?=\s|$)"""
 )
 
+CARDINALITY_ONE_PREFIXES = (
+    "asupersync",
+    "franken-",
+    "fsqlite",
+    "fastapi",
+    "ftui",
+    "sqlmodel",
+)
+
+# Narrow, expiring waiver ONLY for published crates.io `fsqlite 0.1.19`
+# transitive pins (local frankensqlite diverged to async under 0.1.19; tracked
+# by bd-6n2xv). Every local and sibling crate converges strictly on 0.7.0.
+ACTIVE_MULTI_GEN_WAIVERS: dict[str, dict[str, Any]] = {
+    "asupersync": {
+        "waived_versions": ("0.3.10",),
+        "allowed_importer_prefixes": ("fsqlite-",),
+        "bead_id": "bd-6n2xv",
+        "expires_on": "2027-06-30",
+        "reason": "published crates.io fsqlite 0.1.19 sync API pin (local frankensqlite diverged to async)",
+    },
+    "franken-decision": {
+        "waived_versions": ("0.3.10",),
+        "allowed_importer_prefixes": ("asupersync 0.3.10",),
+        "bead_id": "bd-6n2xv",
+        "expires_on": "2027-06-30",
+        "reason": "transitive dependency of waived asupersync 0.3.10 via published fsqlite 0.1.19",
+    },
+    "franken-evidence": {
+        "waived_versions": ("0.3.10",),
+        "allowed_importer_prefixes": ("asupersync 0.3.10", "franken-decision 0.3.10"),
+        "bead_id": "bd-6n2xv",
+        "expires_on": "2027-06-30",
+        "reason": "transitive dependency of waived asupersync 0.3.10 via published fsqlite 0.1.19",
+    },
+    "franken-kernel": {
+        "waived_versions": ("0.3.10",),
+        "allowed_importer_prefixes": ("asupersync 0.3.10", "franken-decision 0.3.10"),
+        "bead_id": "bd-6n2xv",
+        "expires_on": "2027-06-30",
+        "reason": "transitive dependency of waived asupersync 0.3.10 via published fsqlite 0.1.19",
+    },
+}
+
 MAX_CRATE_GENERATIONS = {
-    # Active multi-generation debt (tracked by bd-reality-20260923-26n9r.52):
-    # - 0.3.x: published crates.io `fsqlite 0.1.19` normal dep (local frankensqlite diverged to async under 0.1.19)
-    # - 0.6.x: sibling `sqlmodel-core 0.6.0` normal dep (not yet bumped to asupersync 0.7.0)
-    # - 0.7.0: converged `frankenengine-node` + `fastapi-rust 0.6.0`
-    # Pass --strict-single-gen to enforce cardinality-1 across every crate below.
-    "asupersync": 3,
+    # All sibling crates converge strictly to cardinality-1. Only the explicit,
+    # narrow, expiring ACTIVE_MULTI_GEN_WAIVERS entries above may admit a
+    # second version (published fsqlite 0.1.19 -> 0.3.10) unless
+    # --strict-single-gen is enabled.
+    "asupersync": 1,
     "fastapi-core": 1,
     "fastapi-http": 1,
-    "franken-kernel": 3,
-    "franken-decision": 3,
-    "franken-evidence": 3,
+    "franken-kernel": 1,
+    "franken-decision": 1,
+    "franken-evidence": 1,
     "fsqlite-error": 1,
     "sqlmodel-core": 1,
     "ftui-core": 1,
@@ -115,18 +158,114 @@ def check_siblings_tsv(siblings_tsv: Path, check_local_git: bool = True) -> list
     return checks
 
 
+def _trace_importers_from_packages(
+    packages: list[dict[str, Any]], target_versions: dict[str, list[str]]
+) -> dict[str, dict[str, list[str]]]:
+    """Return {crate_name: {version: sorted_importers}} for the requested crates."""
+    if not target_versions:
+        return {}
+    importers: dict[str, dict[str, set[str]]] = {
+        crate: {ver: set() for ver in vers} for crate, vers in target_versions.items()
+    }
+    for pkg in packages:
+        pkg_name = pkg.get("name")
+        pkg_ver = pkg.get("version")
+        if not isinstance(pkg_name, str) or not isinstance(pkg_ver, str):
+            continue
+        pkg_label = f"{pkg_name} {pkg_ver}"
+        for dep in pkg.get("dependencies", []):
+            if not isinstance(dep, str):
+                continue
+            parts = dep.split()
+            if len(parts) >= 2 and parts[0] in importers and parts[1] in importers[parts[0]]:
+                importers[parts[0]][parts[1]].add(pkg_label)
+            elif len(parts) == 1 and parts[0] in importers and len(importers[parts[0]]) == 1:
+                only_ver = next(iter(importers[parts[0]]))
+                importers[parts[0]][only_ver].add(pkg_label)
+    return {
+        crate: {ver: sorted(srcs) for ver, srcs in ver_map.items()}
+        for crate, ver_map in importers.items()
+    }
+
+
+def _evaluate_crate_cardinality(
+    crate_name: str,
+    versions: list[str],
+    importers_by_ver: dict[str, list[str]],
+    *,
+    strict_single_gen: bool,
+    today: datetime.date,
+) -> tuple[bool, str]:
+    """Enforce cardinality-1 unless a narrow, unexpired, importer-checked waiver applies."""
+    if not versions:
+        return False, "count=0 versions=[]"
+    if len(versions) == 1:
+        return True, f"count=1 max=1 strict_single_gen={strict_single_gen} versions={versions}"
+    if strict_single_gen:
+        return (
+            False,
+            f"count={len(versions)} max=1 strict_single_gen=True versions={versions} importers={importers_by_ver}",
+        )
+
+    waiver = ACTIVE_MULTI_GEN_WAIVERS.get(crate_name)
+    if waiver is None:
+        return (
+            False,
+            f"unwaived multi-generation crate count={len(versions)} versions={versions} importers={importers_by_ver}",
+        )
+
+    expires_on = datetime.date.fromisoformat(waiver["expires_on"])
+    if today > expires_on:
+        return (
+            False,
+            f"expired waiver ({waiver['bead_id']} expired {waiver['expires_on']} < {today.isoformat()}) versions={versions}",
+        )
+
+    waived_set = set(waiver["waived_versions"])
+    remaining = [v for v in versions if v not in waived_set]
+    if len(remaining) != 1:
+        return (
+            False,
+            f"unwaived versions exceed cardinality-1: remaining={remaining} waived={sorted(waived_set)} all={versions}",
+        )
+
+    allowed_prefixes = tuple(waiver["allowed_importer_prefixes"])
+    unauthorized: dict[str, list[str]] = {}
+    for wver in sorted(waived_set & set(versions)):
+        srcs = importers_by_ver.get(wver, [])
+        bad = [s for s in srcs if not s.startswith(allowed_prefixes)]
+        if bad or not srcs:
+            unauthorized[wver] = bad or ["<no authorized importer found>"]
+    if unauthorized:
+        return (
+            False,
+            f"waiver {waiver['bead_id']} violated by unauthorized importers: {unauthorized}",
+        )
+
+    return (
+        True,
+        f"count={len(versions)} converged={remaining} waived={sorted(waived_set & set(versions))} "
+        f"waiver={waiver['bead_id']} expires={waiver['expires_on']}",
+    )
+
+
 def check_cargo_lock(
-    cargo_lock: Path, *, strict_single_gen: bool = False
+    cargo_lock: Path,
+    *,
+    strict_single_gen: bool = False,
+    today: datetime.date | None = None,
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     if not cargo_lock.is_file():
         return [{"check": "cargo_lock_exists", "pass": False, "detail": f"missing {cargo_lock}"}]
 
+    effective_today = today or datetime.date.today()
     parsed = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
     packages = parsed.get("package", [])
     versions_by_name: dict[str, set[str]] = {}
     node_deps: list[str] = []
     fastapi_http_entries: list[list[str]] = []
+    sqlmodel_core_entries: list[list[str]] = []
     for pkg in packages:
         name = pkg.get("name")
         ver = pkg.get("version")
@@ -136,6 +275,10 @@ def check_cargo_lock(
             node_deps = [d for d in pkg.get("dependencies", []) if isinstance(d, str)]
         elif name == "fastapi-http":
             fastapi_http_entries.append(
+                [d for d in pkg.get("dependencies", []) if isinstance(d, str)]
+            )
+        elif name == "sqlmodel-core":
+            sqlmodel_core_entries.append(
                 [d for d in pkg.get("dependencies", []) if isinstance(d, str)]
             )
 
@@ -176,22 +319,87 @@ def check_cargo_lock(
         }
     )
 
-    for crate_name, max_gens in MAX_CRATE_GENERATIONS.items():
+    if sqlmodel_core_entries:
+        sqlmodel_asupersync = sorted(
+            {
+                d
+                for deps in sqlmodel_core_entries
+                for d in deps
+                if d == "asupersync" or d.startswith("asupersync ")
+            }
+        )
+        same_asupersync_as_sqlmodel = (
+            bool(node_asupersync)
+            and len(sqlmodel_core_entries) == 1
+            and bool(sqlmodel_asupersync)
+            and node_asupersync == sqlmodel_asupersync
+        )
+        checks.append(
+            {
+                "check": "cargo_lock:node_and_sqlmodel_share_asupersync",
+                "pass": same_asupersync_as_sqlmodel,
+                "detail": f"node={node_asupersync} sqlmodel_core={sqlmodel_asupersync}",
+            }
+        )
+
+    prefix_crates = {
+        name
+        for name in versions_by_name
+        if name.startswith(CARDINALITY_ONE_PREFIXES)
+    }
+    multi_gen_targets = {
+        name: sorted(versions_by_name[name])
+        for name in (prefix_crates | set(MAX_CRATE_GENERATIONS))
+        if len(versions_by_name.get(name, set())) > 1
+    }
+    importers_map = _trace_importers_from_packages(packages, multi_gen_targets)
+
+    for crate_name in MAX_CRATE_GENERATIONS:
         vers = sorted(versions_by_name.get(crate_name, set()))
-        effective_max = 1 if strict_single_gen else max_gens
         if not vers and crate_name in ("sqlmodel-core", "ftui-core"):
             # Synthetic unit-test lockfiles may omit optional sibling crates.
             continue
+        ok, detail = _evaluate_crate_cardinality(
+            crate_name,
+            vers,
+            importers_map.get(crate_name, {}),
+            strict_single_gen=strict_single_gen,
+            today=effective_today,
+        )
         checks.append(
             {
                 "check": f"cargo_lock:generation_bound:{crate_name}",
-                "pass": 1 <= len(vers) <= effective_max,
-                "detail": (
-                    f"count={len(vers)} max={effective_max} "
-                    f"strict_single_gen={strict_single_gen} versions={vers}"
-                ),
+                "pass": ok,
+                "detail": detail,
             }
         )
+
+    # Also enforce cardinality-1 across EVERY other package matching our
+    # FrankenSuite substrate prefixes so no newly added sub-crate slips past
+    # MAX_CRATE_GENERATIONS.
+    prefix_violations: list[str] = []
+    for crate_name in sorted(prefix_crates - set(MAX_CRATE_GENERATIONS)):
+        vers = sorted(versions_by_name[crate_name])
+        ok, detail = _evaluate_crate_cardinality(
+            crate_name,
+            vers,
+            importers_map.get(crate_name, {}),
+            strict_single_gen=strict_single_gen,
+            today=effective_today,
+        )
+        if not ok:
+            prefix_violations.append(f"{crate_name}: {detail}")
+    checks.append(
+        {
+            "check": "cargo_lock:cardinality_one_substrate_prefix_invariant",
+            "pass": len(prefix_violations) == 0,
+            "detail": (
+                f"checked {len(prefix_crates)} substrate crate(s) across {CARDINALITY_ONE_PREFIXES}"
+                if not prefix_violations
+                else "; ".join(prefix_violations)
+            ),
+        }
+    )
     return checks
 
 
@@ -671,10 +879,17 @@ def run_checks(
     action_yml: Path = DEFAULT_ACTION_YML,
     check_local_git: bool = True,
     strict_single_gen: bool = False,
+    today: datetime.date | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     checks.extend(check_siblings_tsv(siblings_tsv, check_local_git=check_local_git))
-    checks.extend(check_cargo_lock(cargo_lock, strict_single_gen=strict_single_gen))
+    checks.extend(
+        check_cargo_lock(
+            cargo_lock,
+            strict_single_gen=strict_single_gen,
+            today=today,
+        )
+    )
     checks.extend(check_workflows(workflows_dir))
     engine_checks, canonical_engine_ref = check_engine_pin_coherence(
         workflows_dir=workflows_dir,
@@ -704,7 +919,13 @@ def run_checks(
             ver = pkg.get("version")
             if isinstance(name, str) and isinstance(ver, str):
                 versions_by_name.setdefault(name, set()).add(ver)
-        for crate_name in sorted(MAX_CRATE_GENERATIONS):
+        for crate_name in sorted(
+            {
+                name
+                for name in versions_by_name
+                if name.startswith(CARDINALITY_ONE_PREFIXES) or name in MAX_CRATE_GENERATIONS
+            }
+        ):
             vers = sorted(versions_by_name.get(crate_name, set()))
             if len(vers) > 1:
                 duplicate_crates[crate_name] = vers
@@ -719,7 +940,7 @@ def run_checks(
     first_failed = next((c["check"] for c in checks if not c["pass"]), None)
     return {
         "schema_version": "franken-node/sibling-lock-coherence/v1",
-        "bead_id": "bd-reality-20260923-26n9r.32",
+        "bead_id": "bd-reality-20260923-26n9r.52",
         "gate": "sibling_lock_coherence",
         "strict_single_gen": strict_single_gen,
         "overall_pass": overall,
@@ -728,6 +949,7 @@ def run_checks(
         "failure_code": None if overall else f"ERR_SIBLING_LOCK_COHERENCE:{first_failed}",
         "repo_pins": repo_pins,
         "local_sibling_head_drift": local_sibling_head_drift,
+        "active_waivers": ACTIVE_MULTI_GEN_WAIVERS,
         "duplicate_crates": duplicate_crates,
         "duplicate_crate_importers": duplicate_crate_importers,
         "summary": {

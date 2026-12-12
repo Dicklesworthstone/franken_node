@@ -1288,6 +1288,10 @@ pub fn typed_column(
         name: name.to_string(),
         parsed_type: sqlmodel_schema::ParsedSqlType::parse(&type_name),
         sql_type: type_name,
+        sqlite_collation: None,
+        sqlite_generated: None,
+        mysql: None,
+        postgres: None,
         nullable,
         default: None,
         primary_key,
@@ -1303,10 +1307,15 @@ pub fn typed_table(
     primary_key: Vec<&str>,
     unique_sets: Vec<(&str, Vec<&str>)>,
 ) -> sqlmodel_schema::TableInfo {
+    let primary_key: Vec<String> = primary_key.into_iter().map(str::to_string).collect();
+    let sqlite_autoincrement = primary_key.len() == 1
+        && columns
+            .iter()
+            .any(|col| col.name == primary_key[0] && col.auto_increment);
     sqlmodel_schema::TableInfo {
         name: name.to_string(),
         columns,
-        primary_key: primary_key.into_iter().map(str::to_string).collect(),
+        primary_key,
         foreign_keys: Vec::new(),
         unique_constraints: unique_sets
             .into_iter()
@@ -1317,11 +1326,18 @@ pub fn typed_table(
                     Some(uk_name.to_string())
                 },
                 columns: cols.into_iter().map(str::to_string).collect(),
+                postgres: None,
+                sqlite_key_collations: Vec::new(),
             })
             .collect(),
         check_constraints: Vec::new(),
         indexes: Vec::new(),
         comment: None,
+        sqlite_autoincrement,
+        sqlite_strict: false,
+        sqlite_without_rowid: false,
+        sqlite_inline_desc_pk: None,
+        sqlite_conflict_policies: Default::default(),
     }
 }
 
@@ -1650,11 +1666,53 @@ pub fn expected_native_sessions_schema() -> sqlmodel_schema::DatabaseSchema {
 fn describe_schema_operation(op: &sqlmodel_schema::diff::SchemaOperation) -> String {
     use sqlmodel_schema::diff::SchemaOperation;
     match op {
+        SchemaOperation::UnsupportedTableIdentity { name } => {
+            format!("unsupported_table_identity:{name}")
+        }
+        SchemaOperation::UnsupportedSqliteGeneratedKey { table, column } => {
+            format!("unsupported_sqlite_generated_key:{table}.{column}")
+        }
+        SchemaOperation::UnsupportedSqliteColumn { table, column } => {
+            format!("unsupported_sqlite_column:{table}.{column}")
+        }
+        SchemaOperation::UnsupportedPostgresColumn { table, column } => {
+            format!("unsupported_postgres_column:{table}.{column}")
+        }
+        SchemaOperation::UnsupportedMysqlColumn { table, column } => {
+            format!("unsupported_mysql_column:{table}.{column}")
+        }
         SchemaOperation::CreateTable(t) => format!("missing_table:{}", t.name),
         SchemaOperation::DropTable(name) => format!("unexpected_table:{name}"),
         SchemaOperation::RenameTable { from, to } => format!("rename_table:{from}->{to}"),
         SchemaOperation::AddColumn { table, column } => {
             format!("missing_column:{table}.{}", column.name)
+        }
+        SchemaOperation::AddSqliteDefaultColumn { table_info, column } => {
+            format!(
+                "missing_sqlite_default_column:{}.{}",
+                table_info.name, column.name
+            )
+        }
+        SchemaOperation::AddSqliteColumns {
+            table_info,
+            columns,
+        } => {
+            let names = columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("missing_sqlite_columns:{}({names})", table_info.name)
+        }
+        SchemaOperation::DropSqliteColumns {
+            table_info,
+            columns,
+        } => {
+            format!(
+                "unexpected_sqlite_columns:{}({})",
+                table_info.name,
+                columns.join(",")
+            )
         }
         SchemaOperation::DropColumn { table, column, .. } => {
             format!("unexpected_column:{table}.{column}")
@@ -1679,6 +1737,30 @@ fn describe_schema_operation(op: &sqlmodel_schema::diff::SchemaOperation) -> Str
         SchemaOperation::AlterColumnDefault { table, column, .. } => {
             format!("column_default_drift:{table}.{column}")
         }
+        SchemaOperation::AlterMysqlColumn {
+            from,
+            to,
+            table_info,
+        } => format!(
+            "mysql_column_drift:{}.{}:{}->{}",
+            table_info.name, to.name, from.sql_type, to.sql_type
+        ),
+        SchemaOperation::AlterPostgresColumn {
+            from,
+            to,
+            table_info,
+        } => format!(
+            "postgres_column_drift:{}.{}:{}->{}",
+            table_info.name, to.name, from.sql_type, to.sql_type
+        ),
+        SchemaOperation::AlterSqliteGeneratedColumn {
+            from,
+            to,
+            table_info,
+        } => format!(
+            "sqlite_generated_column_drift:{}.{}:{}->{}",
+            table_info.name, to.name, from.sql_type, to.sql_type
+        ),
         SchemaOperation::RenameColumn { table, from, to } => {
             format!("rename_column:{table}.{from}->{to}")
         }
@@ -1686,11 +1768,33 @@ fn describe_schema_operation(op: &sqlmodel_schema::diff::SchemaOperation) -> Str
             format!("missing_pk:{table}({})", columns.join(","))
         }
         SchemaOperation::DropPrimaryKey { table, .. } => format!("unexpected_pk:{table}"),
+        SchemaOperation::ReorderPrimaryKey {
+            table_info,
+            columns,
+        } => format!("reorder_pk:{}({})", table_info.name, columns.join(",")),
+        SchemaOperation::UnsupportedCompositeForeignKey { table, name } => {
+            format!("unsupported_composite_fk:{table}.{name}")
+        }
+        SchemaOperation::SetCompositeForeignKey {
+            table_info,
+            members,
+            ..
+        } => {
+            let cols = members
+                .iter()
+                .map(|m| m.column.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("composite_fk:{}({cols})", table_info.name)
+        }
         SchemaOperation::AddForeignKey { table, fk, .. } => {
             format!("missing_fk:{table}.{}", fk.column)
         }
         SchemaOperation::DropForeignKey { table, name, .. } => {
             format!("unexpected_fk:{table}.{name}")
+        }
+        SchemaOperation::UnsupportedUniqueDefinition { table } => {
+            format!("unsupported_unique:{table}")
         }
         SchemaOperation::AddUnique {
             table, constraint, ..
@@ -1698,10 +1802,13 @@ fn describe_schema_operation(op: &sqlmodel_schema::diff::SchemaOperation) -> Str
         SchemaOperation::DropUnique { table, name, .. } => {
             format!("unexpected_unique:{table}.{name}")
         }
+        SchemaOperation::AlterCheckConstraints { table_info, .. } => {
+            format!("check_constraints_drift:{}", table_info.name)
+        }
         SchemaOperation::CreateIndex { table, index } => {
             format!("missing_index:{table}.{}", index.name)
         }
-        SchemaOperation::DropIndex { table, name } => {
+        SchemaOperation::DropIndex { table, name, .. } => {
             format!("unexpected_index:{table}.{name}")
         }
     }

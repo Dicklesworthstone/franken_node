@@ -504,19 +504,160 @@ dependencies = ["asupersync 0.7.0"]
 
     def test_strict_single_gen_catches_multi_gen_debt_and_traces_importers(self) -> None:
         report = mod.run_checks(check_local_git=False, strict_single_gen=True)
-        # Current Cargo.lock carries 3-gen asupersync / franken-* debt, so strict
-        # cardinality-1 mode must fail closed and expose exact importers.
+        # sqlmodel_rust converged onto asupersync 0.7.0 (0.6.2 eliminated);
+        # strict cardinality-1 mode still fails closed on the waived published
+        # fsqlite 0.1.19 -> asupersync 0.3.10 transitive pin and traces importers.
         self.assertFalse(report["overall_pass"])
         failed = {c["check"] for c in report["checks"] if not c["pass"]}
         self.assertIn("cargo_lock:generation_bound:asupersync", failed)
         self.assertIn("asupersync", report["duplicate_crate_importers"])
-        self.assertIn("0.6.2", report["duplicate_crate_importers"]["asupersync"])
+        self.assertNotIn("0.6.2", report["duplicate_crate_importers"]["asupersync"])
+        self.assertIn("0.3.10", report["duplicate_crate_importers"]["asupersync"])
         self.assertTrue(
-            any(
-                pkg.startswith("sqlmodel-core ")
-                for pkg in report["duplicate_crate_importers"]["asupersync"]["0.6.2"]
+            all(
+                pkg.startswith("fsqlite-")
+                for pkg in report["duplicate_crate_importers"]["asupersync"]["0.3.10"]
             )
         )
+
+    def test_default_mode_rejects_unwaived_second_asupersync_or_franken_kernel_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "Cargo.lock"
+            lock_path.write_text(
+                """
+version = 4
+
+[[package]]
+name = "asupersync"
+version = "0.6.2"
+
+[[package]]
+name = "asupersync"
+version = "0.7.0"
+
+[[package]]
+name = "fastapi-core"
+version = "0.6.0"
+
+[[package]]
+name = "fastapi-http"
+version = "0.6.0"
+dependencies = ["asupersync 0.7.0"]
+
+[[package]]
+name = "franken-kernel"
+version = "0.6.0"
+
+[[package]]
+name = "franken-kernel"
+version = "0.7.0"
+
+[[package]]
+name = "franken-decision"
+version = "0.7.0"
+
+[[package]]
+name = "franken-evidence"
+version = "0.7.0"
+
+[[package]]
+name = "fsqlite-error"
+version = "0.1.19"
+
+[[package]]
+name = "sqlmodel-core"
+version = "0.6.0"
+dependencies = ["asupersync 0.6.2"]
+
+[[package]]
+name = "frankenengine-node"
+version = "0.2.0"
+dependencies = ["asupersync 0.7.0"]
+""".lstrip(),
+                encoding="utf-8",
+            )
+            report = mod.run_checks(cargo_lock=lock_path, check_local_git=False)
+        self.assertFalse(report["overall_pass"])
+        failed = {c["check"] for c in report["checks"] if not c["pass"]}
+        self.assertIn("cargo_lock:generation_bound:asupersync", failed)
+        self.assertIn("cargo_lock:generation_bound:franken-kernel", failed)
+        self.assertIn("cargo_lock:node_and_sqlmodel_share_asupersync", failed)
+
+    def test_waiver_rejects_unauthorized_importer_and_expiry_and_prefix_duplicate(self) -> None:
+        import datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "Cargo.lock"
+            lock_path.write_text(
+                """
+version = 4
+
+[[package]]
+name = "asupersync"
+version = "0.3.10"
+
+[[package]]
+name = "asupersync"
+version = "0.7.0"
+
+[[package]]
+name = "fastapi-core"
+version = "0.6.0"
+
+[[package]]
+name = "fastapi-http"
+version = "0.6.0"
+dependencies = ["asupersync 0.7.0"]
+
+[[package]]
+name = "franken-kernel"
+version = "0.7.0"
+
+[[package]]
+name = "franken-decision"
+version = "0.7.0"
+
+[[package]]
+name = "franken-evidence"
+version = "0.7.0"
+
+[[package]]
+name = "fsqlite-error"
+version = "0.1.19"
+
+[[package]]
+name = "ftui-layout"
+version = "0.10.0"
+
+[[package]]
+name = "ftui-layout"
+version = "0.11.0"
+
+[[package]]
+name = "sqlmodel-core"
+version = "0.6.0"
+dependencies = ["asupersync 0.3.10"]
+
+[[package]]
+name = "frankenengine-node"
+version = "0.2.0"
+dependencies = ["asupersync 0.7.0"]
+""".lstrip(),
+                encoding="utf-8",
+            )
+            report_unauth = mod.run_checks(cargo_lock=lock_path, check_local_git=False)
+            failed_unauth = {c["check"] for c in report_unauth["checks"] if not c["pass"]}
+            self.assertIn("cargo_lock:generation_bound:asupersync", failed_unauth)
+            self.assertIn("cargo_lock:cardinality_one_substrate_prefix_invariant", failed_unauth)
+
+        # Live Cargo.lock must also fail closed once the waiver expires.
+        report_expired = mod.run_checks(
+            check_local_git=False,
+            today=datetime.date(2028, 1, 1),
+        )
+        self.assertFalse(report_expired["overall_pass"])
+        failed_expired = {c["check"] for c in report_expired["checks"] if not c["pass"]}
+        self.assertIn("cargo_lock:generation_bound:asupersync", failed_expired)
 
 
 if __name__ == "__main__":

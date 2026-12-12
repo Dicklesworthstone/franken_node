@@ -350,58 +350,6 @@ dependencies = [
 
 [[package]]
 name = "asupersync"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5b2e20bf4312b9fedbc06d6c7244e994119b987946f44f82a447e3bc3c9bb03"
-dependencies = [
- "aes-gcm 0.11.0",
- "base64 0.23.1",
- "bincode-next",
- "chacha20poly1305 0.11.0",
- "crc32fast",
- "crossbeam-queue",
- "franken-decision 0.6.0",
- "franken-evidence 0.6.0",
- "franken-kernel 0.6.0",
- "futures-lite",
- "getrandom 0.4.3",
- "hashbrown 0.17.0",
- "hex",
- "hmac 0.13.0",
- "js-sys",
- "libc",
- "memchr",
- "nix",
- "nkeys",
- "parking_lot 0.12.5",
- "pin-project",
- "polling",
- "prost",
- "rmp-serde",
- "semver",
- "serde",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.0",
- "signal-hook",
- "slab",
- "smallvec",
- "socket2",
- "subtle",
- "sysinfo 0.39.5",
- "tempfile",
- "thiserror",
- "unicode-normalization",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "windows-sys 0.61.2",
- "xattr",
- "zeroize",
-]
-
-[[package]]
-name = "asupersync"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2"
@@ -1440,17 +1388,6 @@ dependencies = [
 
 [[package]]
 name = "franken-decision"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "956e18ba3100209106f822c5c2c461ec3b7593e6e3c6aeca42ace2f4b9030d8f"
-dependencies = [
- "franken-evidence 0.6.0",
- "franken-kernel 0.6.0",
- "serde",
-]
-
-[[package]]
-name = "franken-decision"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "890e526005830aa9e8421e0bff6d5ff5c9b373670717d8d3144d993f31a1dff1"
@@ -1496,16 +1433,6 @@ dependencies = [
 
 [[package]]
 name = "franken-evidence"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1739367640cb3e46f5b90a5cdf6ccf5a3352298ac335e55d161a786ab8c11a90"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "franken-evidence"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a39a2796f4da0f2b58a9102f6418e5f910f6bb4db6f1a74094ba90d0ca2d9504"
@@ -1519,15 +1446,6 @@ name = "franken-kernel"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd75a2ab20875a185f2f9231f46561de802556f69fee2025c43091a12630ae92"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "franken-kernel"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613cf2a909466f1d8964018860814c64e959f2bef28289b0e6f56b247aeaaaed"
 dependencies = [
  "serde",
 ]
@@ -4055,7 +3973,7 @@ dependencies = [
 name = "sqlmodel"
 version = "0.6.0"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync 0.7.0",
  "serde",
  "serde_json",
  "sqlmodel-core",
@@ -4070,7 +3988,7 @@ dependencies = [
 name = "sqlmodel-core"
 version = "0.6.0"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync 0.7.0",
  "regex",
  "serde",
  "serde_json",
@@ -4092,7 +4010,7 @@ dependencies = [
 name = "sqlmodel-pool"
 version = "0.6.0"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync 0.7.0",
  "sqlmodel-core",
  "tracing",
 ]
@@ -4101,8 +4019,9 @@ dependencies = [
 name = "sqlmodel-query"
 version = "0.6.0"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync 0.7.0",
  "serde",
+ "serde_json",
  "sqlmodel-core",
  "tracing",
 ]
@@ -4111,7 +4030,7 @@ dependencies = [
 name = "sqlmodel-schema"
 version = "0.6.0"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync 0.7.0",
  "serde",
  "sqlmodel-core",
  "sqlmodel-macros",
@@ -4122,7 +4041,7 @@ dependencies = [
 name = "sqlmodel-session"
 version = "0.6.0"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync 0.7.0",
  "serde",
  "serde_json",
  "sqlmodel-core",
