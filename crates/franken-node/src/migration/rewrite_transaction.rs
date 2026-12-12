@@ -27,8 +27,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{
-    AtFlags, FlockOperation, Mode, OFlags, RenameFlags, flock, mkdirat, open, openat,
-    renameat_with, unlinkat,
+    Advice, AtFlags, FlockOperation, Mode, OFlags, RenameFlags, fadvise, flock, mkdirat, open,
+    openat, renameat_with, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -474,6 +474,74 @@ fn stage_with_barrier<'a>(
     // Data must be durable before any rename can make it visible (protocol 1).
     durable_sync(&file, barrier_kind)?;
     Ok(staged)
+}
+
+/// Maximum number of staged files held open simultaneously before issuing a
+/// coalesced `sync_all()` + rename batch. Keeps peak file descriptors well
+/// below conservative `RLIMIT_NOFILE` limits (e.g. 1024) while allowing the OS
+/// journal (`jbd2`) to coalesce all writes in a multi-file migration wave into
+/// a single disk flush without omitting any per-file `sync_all()` barrier.
+const STAGE_SYNC_BATCH_LIMIT: usize = 64;
+
+/// Trigger asynchronous page-cache writeback (`POSIX_FADV_DONTNEED`) across a
+/// multi-file staging batch before the mandatory per-file `sync_all()` loop.
+/// On Linux ext4 (`delalloc`), starting writeback on every file before the
+/// first `fsync()` lets the kernel allocate blocks and coalesce the entire
+/// batch into a single `jbd2` journal commit without omitting any per-file
+/// `sync_all()` durability barrier.
+fn initiate_batch_writeback<'a>(files: impl IntoIterator<Item = &'a File>, count: usize) {
+    if count <= 1 {
+        return;
+    }
+    for file in files {
+        let _ = fadvise(file, 0, None, Advice::DontNeed);
+    }
+}
+
+/// Owned Wave-1 staging handle allowing N backup/after/creation files to be
+/// written into page cache first, synced together before any rename, and then
+/// atomically renamed with `RENAME_NOREPLACE`.
+struct OwnedStagedPublish {
+    parent: File,
+    target_name: OsString,
+    staged_file: File,
+    staged_name: String,
+    installed: bool,
+}
+
+impl Drop for OwnedStagedPublish {
+    fn drop(&mut self) {
+        if !self.installed {
+            let _ = unlinkat(&self.parent, self.staged_name.as_str(), AtFlags::empty());
+        }
+    }
+}
+
+fn stage_publish_unflushed(
+    parent: File,
+    target_name: OsString,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<OwnedStagedPublish> {
+    let staged_name = unique_name(".rewrite-stage");
+    let mut staged_file = File::from(openat(
+        &parent,
+        staged_name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?);
+    let mut owned = OwnedStagedPublish {
+        parent,
+        target_name,
+        staged_file: staged_file.try_clone()?,
+        staged_name,
+        installed: false,
+    };
+    staged_file.write_all(bytes)?;
+    staged_file.set_permissions(Permissions::from_mode(mode))?;
+    drop(staged_file);
+    let _ = &mut owned.staged_file;
+    Ok(owned)
 }
 
 /// Owned Wave-2 staging handle allowing N replacement files to be written to page
@@ -1080,17 +1148,49 @@ impl RewriteTransaction {
                 record_barrier("tree");
             }
         } else {
+            let mut staged_batch: Vec<OwnedStagedPublish> = Vec::with_capacity(
+                edits
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(creations.len().saturating_mul(2))
+                    .saturating_add(trees.len())
+                    .min(STAGE_SYNC_BATCH_LIMIT),
+            );
+            let flush_publish_batch = |batch: &mut Vec<OwnedStagedPublish>| -> Result<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                initiate_batch_writeback(batch.iter().map(|item| &item.staged_file), batch.len());
+                for item in batch.iter() {
+                    // Data must be durable before any rename can make it visible (protocol 1).
+                    durable_sync(&item.staged_file, "file")?;
+                }
+                for item in batch.iter_mut() {
+                    renameat_with(
+                        &item.parent,
+                        item.staged_name.as_str(),
+                        &item.parent,
+                        &item.target_name,
+                        RenameFlags::NOREPLACE,
+                    )?;
+                    item.installed = true;
+                    self.dirty.borrow_mut().mark(&item.parent)?;
+                }
+                batch.clear();
+                Ok(())
+            };
+
             for (index, edit) in edits.iter().enumerate() {
                 if versioned {
                     // The preimage belongs to this journal, not to the first edit
                     // ever made to this pathname. An earlier generation's backups
                     // are never overwritten, adopted or used as a fallback.
-                    self.publish_staged(
-                        &session,
-                        OsStr::new(&format!("{index}.before")),
+                    staged_batch.push(stage_publish_unflushed(
+                        session.try_clone()?,
+                        OsString::from(format!("{index}.before")),
                         edit.before,
                         0o600,
-                    )?;
+                    )?);
                 } else {
                     let (parent, name) = parent_and_name(&self.backups, edit.path, false)?;
                     if let Some(backup) = read_optional(&parent, &name, MAX_FILE_BYTES)? {
@@ -1100,42 +1200,60 @@ impl RewriteTransaction {
                             edit.path
                         );
                     } else {
-                        self.publish_staged(&parent, &name, edit.before, 0o600)?;
+                        staged_batch.push(stage_publish_unflushed(
+                            parent,
+                            name,
+                            edit.before,
+                            0o600,
+                        )?);
                     }
                 }
-                self.publish_staged(
-                    &session,
-                    OsStr::new(&format!("{index}.after")),
+                staged_batch.push(stage_publish_unflushed(
+                    session.try_clone()?,
+                    OsString::from(format!("{index}.after")),
                     edit.after,
                     0o600,
-                )?;
+                )?);
+                if staged_batch.len() >= STAGE_SYNC_BATCH_LIMIT {
+                    flush_publish_batch(&mut staged_batch)?;
+                }
             }
             for (offset, creation) in creations.iter().enumerate() {
                 let index = edits.len() + offset;
-                self.publish_staged(
-                    &session,
-                    OsStr::new(&format!("{index}.after")),
+                staged_batch.push(stage_publish_unflushed(
+                    session.try_clone()?,
+                    OsString::from(format!("{index}.after")),
                     creation.after,
                     0o600,
-                )?;
+                )?);
                 // This durable image is consumed by the no-replace installation
                 // rename. Its continued presence proves we did not create a
                 // colliding pathname, even if that other file has identical bytes.
-                self.publish_staged(
-                    &session,
-                    OsStr::new(&format!("{index}.new")),
+                staged_batch.push(stage_publish_unflushed(
+                    session.try_clone()?,
+                    OsString::from(format!("{index}.new")),
                     creation.after,
                     creation.mode,
-                )?;
+                )?);
+                if staged_batch.len() >= STAGE_SYNC_BATCH_LIMIT {
+                    flush_publish_batch(&mut staged_batch)?;
+                }
             }
-            for (offset, (tree, index)) in trees.iter().zip(&tree_indexes).enumerate() {
+            for (offset, (_tree, index)) in trees.iter().zip(&tree_indexes).enumerate() {
                 let ordinal = edits.len() + creations.len() + offset;
-                self.publish_staged(
-                    &session,
-                    OsStr::new(&format!("{ordinal}.after")),
+                staged_batch.push(stage_publish_unflushed(
+                    session.try_clone()?,
+                    OsString::from(format!("{ordinal}.after")),
                     index,
                     0o600,
-                )?;
+                )?);
+                if staged_batch.len() >= STAGE_SYNC_BATCH_LIMIT {
+                    flush_publish_batch(&mut staged_batch)?;
+                }
+            }
+            flush_publish_batch(&mut staged_batch)?;
+            for (offset, (tree, index)) in trees.iter().zip(&tree_indexes).enumerate() {
+                let ordinal = edits.len() + creations.len() + offset;
                 trees::stage(&session, OsStr::new(&format!("{ordinal}.new")), tree, index)?;
                 record_barrier("tree");
             }
@@ -1547,6 +1665,10 @@ impl RewriteTransaction {
             // Wave 2B: Persist all staged replacement inodes to stable media BEFORE
             // any rename can make them visible.
             if !staged_replacements.is_empty() {
+                initiate_batch_writeback(
+                    staged_replacements.iter().map(|item| &item.staged_file),
+                    staged_replacements.len(),
+                );
                 for item in &staged_replacements {
                     item.staged_file
                         .sync_all()
@@ -1616,8 +1738,10 @@ impl RewriteTransaction {
             files: journal.records.len(),
         };
         let result = (|| -> Result<()> {
-            // A source may have changed while other files/backups were staged.
-            // Recheck the entire plan before replacing even the first source.
+            // Preflight every record before writing or replacing any target,
+            // retaining verified current/after images for ordinary edits so we
+            // can stage, batch-sync, and rename without redundant disk reads.
+            let mut verified_edits: Vec<(usize, File, OsString, Contents, Vec<u8>)> = Vec::new();
             for (index, record) in journal.records.iter().enumerate() {
                 if record.tree.is_some() {
                     self.check_tree_ready(&journal, index)?;
@@ -1635,6 +1759,11 @@ impl RewriteTransaction {
                         record.path
                     );
                 }
+                let after = self.read_after_image_bounded(&journal, index, MAX_FILE_BYTES)?;
+                ensure!(
+                    verify_image(&after, &record.after_sha256, record.after_bytes, None),
+                    "staged rewrite bytes changed"
+                );
                 let (parent, name) = parent_and_name(&self.root, &record.path, false)?;
                 let current = read_required(&parent, &name, MAX_FILE_BYTES)?;
                 ensure!(
@@ -1647,10 +1776,93 @@ impl RewriteTransaction {
                     "source changed before rewrite commit: {}",
                     record.path
                 );
+                verified_edits.push((index, parent, name, current, after.bytes));
             }
-            for index in 0..journal.records.len() {
-                self.install(&journal, index)?;
+
+            // Stage ordinary replacements in bounded batches: write all files
+            // in the batch into page cache first, issue every per-file
+            // `durable_sync("file")` back-to-back so the OS journal coalesces
+            // them into a single flush, then recheck and atomically rename.
+            let mut staged_replacements: Vec<OwnedStagedReplacement> =
+                Vec::with_capacity(verified_edits.len().min(STAGE_SYNC_BATCH_LIMIT));
+            let flush_install_batch = |batch: &mut Vec<OwnedStagedReplacement>| -> Result<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                initiate_batch_writeback(batch.iter().map(|item| &item.staged_file), batch.len());
+                for item in batch.iter() {
+                    durable_sync(&item.staged_file, "file")?;
+                }
+                for staged in batch.iter_mut() {
+                    let record = &journal.records[staged.record_index];
+                    let checked =
+                        read_required(&staged.parent, &staged.target_name, MAX_FILE_BYTES)?;
+                    ensure!(
+                        same_version(&staged.expected_before_metadata, &checked.metadata)
+                            && checked.bytes == staged.expected_before_bytes,
+                        "rewrite source changed while staging: {}",
+                        record.path
+                    );
+                    renameat_with(
+                        &staged.parent,
+                        staged.staged_name.as_str(),
+                        &staged.parent,
+                        &staged.target_name,
+                        RenameFlags::empty(),
+                    )?;
+                    staged.installed = true;
+                    self.dirty.borrow_mut().mark(&staged.parent)?;
+                }
+                batch.clear();
+                Ok(())
+            };
+
+            let mut edit_iter = verified_edits.into_iter().peekable();
+            for (index, record) in journal.records.iter().enumerate() {
+                if record.tree.is_some() {
+                    flush_install_batch(&mut staged_replacements)?;
+                    self.install(&journal, index)?;
+                    continue;
+                }
+                if record.created {
+                    flush_install_batch(&mut staged_replacements)?;
+                    self.install(&journal, index)?;
+                    continue;
+                }
+                let (edit_idx, parent, target_name, current, after_bytes) = edit_iter
+                    .next()
+                    .filter(|(idx, ..)| *idx == index)
+                    .context("internal rewrite installation index mismatch")?;
+                let staged_name = unique_name(".rewrite-stage");
+                let mut staged_file = File::from(openat(
+                    &parent,
+                    staged_name.as_str(),
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )?);
+                let owned = OwnedStagedReplacement {
+                    record_index: edit_idx,
+                    parent,
+                    target_name,
+                    expected_before_metadata: current.metadata,
+                    expected_before_bytes: current.bytes,
+                    staged_file: staged_file.try_clone()?,
+                    staged_name,
+                    installed: false,
+                };
+                staged_file.write_all(&after_bytes)?;
+                staged_file.set_permissions(Permissions::from_mode(record.mode))?;
+                drop(staged_file);
+                staged_replacements.push(owned);
+                if staged_replacements.len() >= STAGE_SYNC_BATCH_LIMIT {
+                    flush_install_batch(&mut staged_replacements)?;
+                }
             }
+            flush_install_batch(&mut staged_replacements)?;
             // Every replaced source must be durable before the journal retires.
             self.flush_dirty()?;
             self.archive(&journal, "applied.json")

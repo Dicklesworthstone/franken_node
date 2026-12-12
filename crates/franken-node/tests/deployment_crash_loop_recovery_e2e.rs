@@ -734,7 +734,8 @@ fn assert_retained_panic_forensics(outcome: &Value, panic: &Value, expected_wal_
         .expect("a fresh fleet sessions process reads the retained panic diagnostic");
     assert!(
         message.contains("test-support fault injection")
-            || (expected_wal_len > 0 && message.contains("native engine interpreter cell panicked")),
+            || (expected_wal_len > 0
+                && message.contains("native engine interpreter cell panicked")),
         "{evidence}"
     );
     assert_eq!(evidence["panic_message_truncated"], false, "{evidence}");
