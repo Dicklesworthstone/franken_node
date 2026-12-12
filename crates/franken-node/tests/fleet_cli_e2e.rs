@@ -1955,6 +1955,11 @@ fn fleet_parent_hold_counts_nested_workers_and_fences_every_entry_form_until_res
     let project = fixture.project.path();
     let nested = project.join("nested");
     std::fs::create_dir(&nested).expect("nested native project");
+    std::fs::copy(
+        project.join("franken_node.toml"),
+        nested.join("franken_node.toml"),
+    )
+    .expect("nested native project config");
     let entrypoint = nested.join("app.cjs");
     std::fs::write(
         &entrypoint,
@@ -2044,6 +2049,8 @@ fn fleet_parent_hold_stops_a_running_nested_native_worker_and_retains_its_effect
         },
     );
     std::fs::write(&config_path, config.to_toml().unwrap()).unwrap();
+    std::fs::copy(&config_path, nested.join("franken_node.toml"))
+        .expect("nested native project config");
 
     let (release_tx, release_rx) = mpsc::sync_channel(1);
     let (output, control_elapsed, first_drain) = std::thread::scope(|threads| {
