@@ -3224,7 +3224,9 @@ pub fn is_security_denial_execution_failure(failure: &str) -> bool {
     let lower = failure.to_ascii_lowercase();
     const SECURITY_DENIAL_MARKERS: &[&str] = &[
         "capability denied",
+        "capability denial",
         "policy denied",
+        "policy denial",
         "permission denied",
         "sandbox denied",
         "sandbox violation",

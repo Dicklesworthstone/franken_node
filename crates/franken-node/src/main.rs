@@ -16885,27 +16885,6 @@ fn authenticated_run_decision_inventory(
     Ok(runs)
 }
 
-fn collect_captured_incident_evidence_paths(project_root: &Path) -> Result<Vec<PathBuf>> {
-    let incidents_dir = project_root.join(INCIDENT_EVIDENCE_RELATIVE_DIR);
-    if !incidents_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(&incidents_dir)
-        .with_context(|| format!("failed reading {}", incidents_dir.display()))?
-    {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            let candidate = entry.path().join(INCIDENT_EVIDENCE_FILE_NAME);
-            if candidate.is_file() {
-                paths.push(candidate);
-            }
-        }
-    }
-    paths.sort();
-    Ok(paths)
-}
-
 /// Measure replay availability from authenticated retained run decisions,
 /// discoverable run records, protected native sessions, and explicit operator-promoted
 /// high-severity incidents without double counting (bd-reality-20260923-26n9r.64).
@@ -17250,16 +17229,14 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                     reasons.push("sentinel_or_containment_escalation");
                 }
                 let decision_failure = run.payload["execution_failure"].as_str();
-                if decision_failure.is_some_and(is_security_denial_execution_failure)
-                    || matches!(
-                        run.decision_kind,
-                        DecisionKind::Deny
-                            | DecisionKind::Escalate
-                            | DecisionKind::Quarantine
-                            | DecisionKind::Revoke
-                    )
-                {
+                if decision_failure.is_some_and(is_security_denial_execution_failure) {
                     reasons.push("early_security_or_capability_denial");
+                }
+                if matches!(
+                    run.decision_kind,
+                    DecisionKind::Escalate | DecisionKind::Quarantine
+                ) {
+                    reasons.push("sentinel_or_containment_escalation");
                 }
                 let decision_ts = if run.decision_time.trim().is_empty() {
                     None
@@ -17318,7 +17295,9 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
     }
 
     // Reconcile explicit operator-promoted high/critical incident captures without double counting.
-    for ev_path in collect_captured_incident_evidence_paths(&project_root)? {
+    for ev_path in collect_captured_incident_evidence_paths(
+        &project_root.join(INCIDENT_EVIDENCE_RELATIVE_DIR),
+    )? {
         let package = match read_captured_incident_evidence(&ev_path) {
             Ok(pkg) => pkg,
             Err(err) => {
@@ -17632,6 +17611,8 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
         eligible_incident_reports.push(serde_json::json!({
             "incident_id": incident_id,
             "run_receipt_id": entry.run_receipt_id,
+            "receipt_hash": entry.receipt_hash,
+            "chain_head_hash": entry.chain_head_hash,
             "identity_digest": entry.identity_digest(),
             "inclusion_reasons": entry.inclusion_reasons.iter().cloned().collect::<Vec<_>>(),
             "merged_source_count": entry.merged_source_count,
@@ -17710,56 +17691,148 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
             || unresolved_native_sessions > 0);
     let gate_passed = !min_coverage_failed && !verify_replay_failed;
 
-    let report = serde_json::json!({
-        "schema_version": OPS_INCIDENT_COVERAGE_CLI_SCHEMA_VERSION,
-        "command": "ops.incident-coverage",
-        "generated_at_utc": generated_at_utc,
-        "receipts_scanned": receipts.len(),
-        "unreadable_receipts": unreadable_receipts,
-        "authenticated_receipts": authenticated_receipts,
-        "authenticated_parser_refusals": authenticated_parser_refusals,
-        "excluded_non_native_receipts": excluded_non_native_receipts,
-        "inventory_runs": inventory_runs,
-        "population_scope": "retained_run_decisions_records_and_protected_native_sessions",
-        "population_authenticated": source_errors.is_empty(),
-        "population_fresh": population_fresh,
-        "max_age_hours": args.max_age_hours,
-        "since_utc": args.since,
-        "until_utc": args.until,
-        "freshness_errors": freshness_errors,
-        "retained_population_complete": retained_population_complete,
-        "historical_completeness": false,
-        "unresolved_native_sessions": unresolved_native_sessions,
-        "native_session_inventory": native_session_inventory,
-        "source_errors": source_errors,
-        "high_severity_events": observed.len(),
-        "distinct_eligible_count": observed.len(),
-        "duplicate_events_deduplicated": reconciler.duplicate_events_deduplicated(),
-        "captured": captured.len(),
-        "bundled": bundled.len(),
-        "replayable": replayable.len(),
-        "verified_replays": verified_replays.len(),
-        "capture_coverage": capture_coverage,
-        "bundle_coverage": bundle_coverage,
-        "replay_input_coverage": replay_input_coverage,
-        "replay_verified_coverage": replay_verified_coverage,
-        "replay_coverage": replay_coverage,
-        "replay_scope": replay_scope,
-        "native_reexecution_performed": args.verify_replay,
-        "eligible_incidents": eligible_incident_reports,
-        "excluded_events": excluded_events_json,
-        "failed_stages": failed_stages_counts,
-        "uncaptured_incidents": uncaptured,
-        "unbundled_incidents": unbundled,
-        "unreplayable_incidents": if args.verify_replay { &unverified_replays } else { &unreplayable },
-        "unverified_replay_incidents": unverified_replays,
-        "min_coverage": args.min_coverage,
-        "verdict": if gate_passed && !observed.is_empty() && (!args.verify_replay || verified_replays.len() == observed.len()) && source_errors.is_empty() && population_fresh && retained_population_complete {
-            "PASS"
+    let verdict_str = if gate_passed
+        && !observed.is_empty()
+        && (!args.verify_replay || verified_replays.len() == observed.len())
+        && source_errors.is_empty()
+        && population_fresh
+        && retained_population_complete
+    {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let mut report_map = serde_json::Map::new();
+    report_map.insert(
+        "schema_version".into(),
+        serde_json::json!(OPS_INCIDENT_COVERAGE_CLI_SCHEMA_VERSION),
+    );
+    report_map.insert("command".into(), serde_json::json!("ops.incident-coverage"));
+    report_map.insert(
+        "generated_at_utc".into(),
+        serde_json::json!(generated_at_utc),
+    );
+    report_map.insert("receipts_scanned".into(), serde_json::json!(receipts.len()));
+    report_map.insert(
+        "unreadable_receipts".into(),
+        serde_json::json!(unreadable_receipts),
+    );
+    report_map.insert(
+        "authenticated_receipts".into(),
+        serde_json::json!(authenticated_receipts),
+    );
+    report_map.insert(
+        "authenticated_parser_refusals".into(),
+        serde_json::json!(authenticated_parser_refusals),
+    );
+    report_map.insert(
+        "excluded_non_native_receipts".into(),
+        serde_json::json!(excluded_non_native_receipts),
+    );
+    report_map.insert("inventory_runs".into(), serde_json::json!(inventory_runs));
+    report_map.insert(
+        "population_scope".into(),
+        serde_json::json!("retained_run_decisions_records_and_protected_native_sessions"),
+    );
+    report_map.insert(
+        "population_authenticated".into(),
+        serde_json::json!(source_errors.is_empty()),
+    );
+    report_map.insert(
+        "population_fresh".into(),
+        serde_json::json!(population_fresh),
+    );
+    report_map.insert(
+        "max_age_hours".into(),
+        serde_json::json!(args.max_age_hours),
+    );
+    report_map.insert("since_utc".into(), serde_json::json!(args.since));
+    report_map.insert("until_utc".into(), serde_json::json!(args.until));
+    report_map.insert(
+        "freshness_errors".into(),
+        serde_json::json!(freshness_errors),
+    );
+    report_map.insert(
+        "retained_population_complete".into(),
+        serde_json::json!(retained_population_complete),
+    );
+    report_map.insert("historical_completeness".into(), serde_json::json!(false));
+    report_map.insert(
+        "unresolved_native_sessions".into(),
+        serde_json::json!(unresolved_native_sessions),
+    );
+    report_map.insert(
+        "native_session_inventory".into(),
+        serde_json::json!(native_session_inventory),
+    );
+    report_map.insert("source_errors".into(), serde_json::json!(source_errors));
+    report_map.insert(
+        "high_severity_events".into(),
+        serde_json::json!(observed.len()),
+    );
+    report_map.insert(
+        "distinct_eligible_count".into(),
+        serde_json::json!(observed.len()),
+    );
+    report_map.insert(
+        "duplicate_events_deduplicated".into(),
+        serde_json::json!(reconciler.duplicate_events_deduplicated()),
+    );
+    report_map.insert("captured".into(), serde_json::json!(captured.len()));
+    report_map.insert("bundled".into(), serde_json::json!(bundled.len()));
+    report_map.insert("replayable".into(), serde_json::json!(replayable.len()));
+    report_map.insert(
+        "verified_replays".into(),
+        serde_json::json!(verified_replays.len()),
+    );
+    report_map.insert(
+        "capture_coverage".into(),
+        serde_json::json!(capture_coverage),
+    );
+    report_map.insert("bundle_coverage".into(), serde_json::json!(bundle_coverage));
+    report_map.insert(
+        "replay_input_coverage".into(),
+        serde_json::json!(replay_input_coverage),
+    );
+    report_map.insert(
+        "replay_verified_coverage".into(),
+        serde_json::json!(replay_verified_coverage),
+    );
+    report_map.insert("replay_coverage".into(), serde_json::json!(replay_coverage));
+    report_map.insert("replay_scope".into(), serde_json::json!(replay_scope));
+    report_map.insert(
+        "native_reexecution_performed".into(),
+        serde_json::json!(args.verify_replay),
+    );
+    report_map.insert(
+        "eligible_incidents".into(),
+        serde_json::json!(eligible_incident_reports),
+    );
+    report_map.insert(
+        "excluded_events".into(),
+        serde_json::json!(excluded_events_json),
+    );
+    report_map.insert(
+        "failed_stages".into(),
+        serde_json::json!(failed_stages_counts),
+    );
+    report_map.insert("uncaptured_incidents".into(), serde_json::json!(uncaptured));
+    report_map.insert("unbundled_incidents".into(), serde_json::json!(unbundled));
+    report_map.insert(
+        "unreplayable_incidents".into(),
+        if args.verify_replay {
+            serde_json::json!(&unverified_replays)
         } else {
-            "FAIL"
+            serde_json::json!(&unreplayable)
         },
-    });
+    );
+    report_map.insert(
+        "unverified_replay_incidents".into(),
+        serde_json::json!(unverified_replays),
+    );
+    report_map.insert("min_coverage".into(), serde_json::json!(args.min_coverage));
+    report_map.insert("verdict".into(), serde_json::json!(verdict_str));
+    let report = serde_json::Value::Object(report_map);
 
     if let Some(jsonl_path) = args.jsonl_out.as_deref() {
         if let Some(parent) = jsonl_path.parent()
