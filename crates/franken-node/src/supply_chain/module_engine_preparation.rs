@@ -748,7 +748,7 @@ pub fn detect_kind_with_options(
     }
     if explicit != Some(ModuleKind::CommonJs) {
         return parser
-            .parse_with_options(source, ParseGoal::Module, options)
+            .parse_module_file_with_options(source, ParseGoal::Module, options)
             .map(|_| ModuleKind::EsModule)
             .map_err(|failure| parser_failure(failure.code));
     }
@@ -763,7 +763,7 @@ pub(super) fn confirmed_module_early_error(
     options: &ParserOptions,
 ) -> Option<CaptureError> {
     let failure = CanonicalEs2020Parser
-        .parse_with_options(source, ParseGoal::Module, options)
+        .parse_module_file_with_options(source, ParseGoal::Module, options)
         .err()?;
     matches!(
         failure.code,
@@ -916,6 +916,28 @@ module.exports = require(filename as string);
                 "ERR_MODULE_REGISTRY_FORMAT"
             );
         }
+    }
+
+    #[test]
+    fn file_modules_without_statements_keep_their_goal_and_source_budget() {
+        for source in ["", " ", "\r\n\t", "\u{feff}", "/* empty */"] {
+            assert_eq!(
+                detect_kind_with_options(
+                    source,
+                    Some(ModuleKind::EsModule),
+                    &source_budget(source.len()),
+                )
+                .unwrap(),
+                ModuleKind::EsModule
+            );
+            assert_eq!(detect_kind(source, None).unwrap(), ModuleKind::CommonJs);
+        }
+        assert_eq!(
+            detect_kind_with_options(" \t", Some(ModuleKind::EsModule), &source_budget(1))
+                .unwrap_err()
+                .code,
+            "ERR_MODULE_ENGINE_PARSE_LIMIT"
+        );
     }
 
     #[test]

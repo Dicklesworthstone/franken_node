@@ -4829,10 +4829,14 @@ mod engine {
                     }
                 }
             }
-            if self.package.source.trim().is_empty() || self.package.extension_id.trim().is_empty()
-            {
+            if self.package.extension_id.trim().is_empty() {
+                return Err("native replay extension identity must not be empty".to_string());
+            }
+            // A frozen file can be a valid empty program. The restore below
+            // verifies its bytes, graph pin, entry path and declared format.
+            if self.package.source.trim().is_empty() && self.module_sources.is_none() {
                 return Err(
-                    "native replay source and extension identity must not be empty".to_string(),
+                    "native replay source must not be empty without a frozen module".to_string(),
                 );
             }
             for capability in &self.package.capabilities {

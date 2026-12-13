@@ -4534,6 +4534,97 @@ fn native_hashbang_terminators_preserve_actual_commonjs_loads() {
 }
 
 #[test]
+fn native_empty_file_modules_run_and_replay_the_exact_frozen_source() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+    use sha2::{Digest, Sha256};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    for (name, source) in [
+        ("empty.js", ""),
+        ("empty.cjs", ""),
+        ("empty.mjs", ""),
+        ("space.mjs", " \r\n\t"),
+        ("comment.cjs", "// blank"),
+    ] {
+        std::fs::write(project.path().join(name), source).unwrap();
+        let (run, report) = run_workspace_json(
+            project.path(),
+            &[
+                "run",
+                name,
+                "--runtime",
+                "franken-engine",
+                "--frozen-modules",
+                "--capture-replay",
+                "--json",
+            ],
+        );
+        assert_eq!(run.exit_code, Some(0), "{name}: {report}");
+        let mut capture: NativeReplayCapture =
+            serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+        let payload: Value = serde_json::from_str(&capture.payload_json).unwrap();
+        assert_eq!(payload["package"]["source"], source);
+        assert_eq!(payload["host_effect_transcript"], serde_json::json!([]));
+        assert!(payload["module_sources"].is_object());
+        let replay = reexecute(&capture).unwrap();
+        assert!(replay.matched && replay.host_effects_match && replay.console_match);
+        if name == "empty.mjs" {
+            // Preserve canonical field order and recompute the outer digest
+            // so the semantic checks see each inconsistent payload.
+            let original = capture.payload_json.clone();
+            for (needle, replacement, expected) in [
+                (
+                    format!(r#""module_sources":{},"#, payload["module_sources"]),
+                    "",
+                    "without a frozen module",
+                ),
+                (
+                    r#""source":"""#.into(),
+                    r#""source":" ""#,
+                    "prepared source or syntax differs",
+                ),
+                (
+                    format!(r#""extension_id":{}"#, payload["package"]["extension_id"]),
+                    r#""extension_id":"""#,
+                    "extension identity must not be empty",
+                ),
+            ] {
+                capture.payload_json = original.replacen(&needle, replacement, 1);
+                assert_ne!(capture.payload_json, original);
+                capture.payload_sha256 = hex::encode(Sha256::digest(&capture.payload_json));
+                let failure = reexecute(&capture).err().expect("reject changed capture");
+                assert!(failure.contains(expected), "{expected}: {failure}");
+            }
+        }
+    }
+}
+
+#[test]
+fn native_empty_file_modules_execute_as_entries_and_dependencies() {
+    for name in ["empty.cjs", "empty.mjs", "empty.js"] {
+        let run = run_project_target_with_setup(&[(name, "")], name, |_, _| {});
+        assert_eq!(run.exit_code, Some(0), "{name}: {}", run.stderr);
+        assert_eq!(run.stdout, "");
+    }
+    let run = run_project_target_with_setup(
+        &[
+            ("empty.mjs", ""),
+            ("space.mjs", " \r\n\t"),
+            (
+                "app.mjs",
+                "import './empty.mjs'; import './space.mjs'; console.log(42);",
+            ),
+        ],
+        "app.mjs",
+        |_, command| {
+            command.arg("--frozen-modules");
+        },
+    );
+    assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, "42\n");
+}
+
+#[test]
 fn native_passive_import_meta_keeps_the_frozen_module_goal() {
     let run = |source: &str| {
         run_project_target_with_setup(&[("app.mjs", source)], "app.mjs", |_, command| {
