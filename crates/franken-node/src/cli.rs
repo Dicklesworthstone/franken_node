@@ -1138,6 +1138,13 @@ pub enum MigrateCommand {
     /// Generate archetype migration plans, activation transcripts, and optional source-fix / product minimization reports.
     #[command(name = "kit-plan")]
     KitPlan(MigrateKitPlanArgs),
+
+    /// Scan a JSON array of {extension, text} objects from stdin without reading project files.
+    ScanSources {
+        /// Emit the ordered operation inventory and SHA-256 of each input.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Parser)]

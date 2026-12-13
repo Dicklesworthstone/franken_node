@@ -606,7 +606,7 @@ fn literal_member(source: &str, member: Node<'_>, object: Node<'_>, name: &str) 
 /// source capture shares the cooked-string decoder; syntax establishes that no
 /// guest expression, tagged-template hook or coercion can run here. Keep the
 /// original bytes for edits: only a literal `node:` prefix is ever inserted.
-fn static_literal(source: &str, node: Node<'_>) -> Option<String> {
+pub(crate) fn static_literal(source: &str, node: Node<'_>) -> Option<String> {
     if !matches!(node.kind(), "string" | "template_string") {
         return None;
     }
@@ -759,13 +759,8 @@ pub(super) fn builtin_requests(
     Ok((builtins, unresolved_sites))
 }
 
-fn visit_module_requests(
-    source: &str,
-    path: &Path,
-    deadline: Instant,
-    mut visit: impl FnMut(Option<String>, bool) -> Result<(), String>,
-) -> Result<(), String> {
-    let syntax = match path.extension().and_then(|extension| extension.to_str()) {
+fn module_syntax(path: &Path) -> Syntax {
+    match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension) if extension.eq_ignore_ascii_case("tsx") => Syntax::Tsx,
         Some(extension)
             if ["ts", "mts", "cts"]
@@ -775,7 +770,24 @@ fn visit_module_requests(
             Syntax::TypeScript
         }
         _ => Syntax::JavaScript,
-    };
+    }
+}
+
+pub(crate) fn parse_module(
+    source: &str,
+    path: &Path,
+    deadline: Instant,
+) -> Result<tree_sitter::Tree, String> {
+    source_syntax::parse(source, module_syntax(path), deadline)
+}
+
+fn visit_module_requests(
+    source: &str,
+    path: &Path,
+    deadline: Instant,
+    mut visit: impl FnMut(Option<String>, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let syntax = module_syntax(path);
     let tree = source_syntax::parse(source, syntax, deadline)?;
     let mut cursor = tree.walk();
     let mut visited = 0;

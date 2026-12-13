@@ -6,6 +6,196 @@ use frankenengine_node::supply_chain::project_scanner::{
 use std::collections::BTreeSet;
 use tempfile::tempdir;
 
+#[cfg(unix)]
+#[test]
+fn python_inventory_uses_the_captured_text_and_native_call_spans() {
+    let project = tempdir().unwrap();
+    let source = "// é http.createServer()\r\nimport {writeFileSync as save} from 'node:fs';\r\nsave('unexpected','a'); save('unexpected','b');";
+    std::fs::write(project.path().join("app.ts"), source).unwrap();
+    std::fs::write(
+        project.path().join("local.js"),
+        "function local(fs) { fs.writeFileSync('ignored'); }",
+    )
+    .unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/project_scanner.py");
+    let run = std::process::Command::new("python3")
+        .arg(script)
+        .arg(project.path())
+        .args([
+            "--json",
+            "--franken-node",
+            env!("CARGO_BIN_EXE_franken-node"),
+        ])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["scanner"], "franken-node/migrate-scan-sources/v1");
+    assert_eq!(report["summary"]["total_apis_detected"], 2);
+    for (index, call) in ["save('unexpected','a')", "save('unexpected','b')"]
+        .iter()
+        .enumerate()
+    {
+        let op = &report["api_usage"][index];
+        let start = source.find(*call).unwrap();
+        assert_eq!(op["api_name"], "writeFileSync");
+        assert_eq!(op["line_number"], 3);
+        assert_eq!(op["byte_range"]["start"], start);
+        assert_eq!(op["byte_range"]["end"], start + call.len());
+    }
+    assert!(!project.path().join("unexpected").exists());
+}
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
+#[test]
+fn kit_plan_distinguishes_configured_scopes_from_grants() {
+    let project = tempdir().unwrap();
+    let path = project.path();
+    std::fs::create_dir(path.join("out")).unwrap();
+    std::fs::write(
+        path.join("franken_node.toml"),
+        "[runtime]\nfilesystem_write_roots = [\"out\"]\n",
+    )
+    .unwrap();
+    let scan = |source: &str| {
+        std::fs::write(path.join("app.cjs"), source).unwrap();
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_franken-node"))
+            .args(["migrate", "kit-plan", "--project-path", ".", "--json"])
+            .env("FRANKEN_NODE_PROFILE", "balanced")
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        value["project_scanner"].clone()
+    };
+    let scoped = scan("require('fs').writeFileSync('out/x', 'data')");
+    assert_eq!(scoped["readiness"], "partial");
+    let policy = &scoped["policy"];
+    assert_eq!(policy["status"], "requires_scope_check");
+    assert_eq!(
+        policy["scoped_capabilities"],
+        serde_json::json!(["fs_write"])
+    );
+    assert_eq!(policy["missing_capabilities"], serde_json::json!([]));
+    assert!(!path.join("out/x").exists());
+    let missing = scan("const {spawn}=require('node:child_process'); spawn(process.env.TOOL)");
+    assert_eq!(missing["policy"]["status"], "missing_grants");
+    assert_eq!(
+        missing["policy"]["missing_capabilities"],
+        serde_json::json!(["env_read", "process_spawn"])
+    );
+}
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
+#[test]
+fn kit_plan_distinguishes_static_risk_from_native_file_authority() {
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+    let binary = env!("CARGO_BIN_EXE_franken-node");
+    for profile in ["strict", "balanced", "legacy-risky"] {
+        let project = tempdir().unwrap();
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_franken-node"))
+                .args(args)
+                .current_dir(project.path())
+                .env("FRANKEN_NODE_PROFILE", profile)
+                .env_remove("FRANKEN_NODE_ALLOW_DEGRADED_RUNTIME_FALLBACK")
+                .output()
+                .unwrap()
+        };
+        assert!(
+            run(&["init", "--out-dir", ".", "--profile", profile])
+                .status
+                .success()
+        );
+        std::fs::write(project.path().join("input.txt"), "known").unwrap();
+        let entry = project.path().join("app.cjs");
+        for (case, source, op) in [
+            ("empty", "console.log(42)", None),
+            ("literal", "console.log('http.createServer()')", None),
+            ("comment", "// http.createServer()\nconsole.log(42)", None),
+            (
+                "read",
+                "const fs=require('node:fs'); console.log(fs.readFileSync('input.txt','utf8'))",
+                Some("readFileSync"),
+            ),
+            (
+                "direct",
+                "const fs=require('fs'); fs.writeFileSync('direct.txt','ok')",
+                Some("writeFileSync"),
+            ),
+            (
+                "alias",
+                "const {writeFileSync:save}=require('node:fs'); save('alias.txt','ok')",
+                Some("writeFileSync"),
+            ),
+        ] {
+            std::fs::write(&entry, source).unwrap();
+            let path = project.path().join(format!("{case}.txt"));
+            let command = ["migrate", "kit-plan", "--project-path", "."];
+            let query = run(&[&command[..], &["--json"]].concat());
+            assert!(query.status.success(), "{query:?}");
+            let report: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
+            let scan = &report["project_scanner"];
+            let human = run(&command);
+            assert!(human.status.success());
+            assert!(!path.exists(), "scanning must not execute a write");
+            let write = op == Some("writeFileSync");
+            let denied = write && profile != "legacy-risky";
+            let guest = run(&[
+                "run",
+                "./app.cjs",
+                "--runtime",
+                "franken-engine",
+                "--engine-bin",
+                binary,
+                "--json",
+            ]);
+            let result: serde_json::Value = serde_json::from_slice(&guest.stdout).unwrap();
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "profile": profile, "case": case, "source_sha256": hex::encode(Sha256::digest(source)),
+                    "operations": scan["operations"], "policy": scan["policy"], "exit": guest.status.code(),
+                    "written": path.exists(), "expected_denial": denied
+                })
+            );
+            assert_eq!(scan["apis_detected"], usize::from(op.is_some()), "{scan}");
+            if let Some(expected) = op {
+                assert_eq!(scan["operations"][0]["api_name"], expected);
+            }
+            assert_eq!(scan["policy"]["executed"], false);
+            assert_eq!(scan["policy"]["profile"], profile);
+            assert_eq!(
+                scan["policy"]["status"],
+                if denied {
+                    "missing_grants"
+                } else {
+                    "no_known_denial"
+                }
+            );
+            assert_eq!(scan["readiness"], if denied { "partial" } else { "ready" });
+            assert_eq!(
+                String::from_utf8_lossy(&human.stdout).contains("Missing capability: fs_write"),
+                denied
+            );
+            assert_eq!(result["dispatch"]["runtime"], "franken_engine");
+            assert_eq!(result["dispatch"]["used_fallback_runtime"], false);
+            assert_eq!(guest.status.code(), Some(i32::from(denied)));
+            assert_eq!(path.exists(), write && !denied);
+            if write && !denied {
+                assert_eq!(std::fs::read(path).unwrap(), b"ok");
+            }
+            if case == "read" {
+                assert_eq!(result["dispatch"]["captured_output"]["stdout"], "known\n");
+            }
+        }
+    }
+}
+
 #[test]
 fn scans_js_project_into_schema_compatible_report() {
     let tmp = tempdir().expect("tempdir");
@@ -14,6 +204,7 @@ fn scans_js_project_into_schema_compatible_report() {
         project.join("app.js"),
         "const fs = require('fs');\n\
          const path = require('path');\n\
+         fs.readFile('async.json', () => {});\n\
          const data = fs.readFileSync('config.json', 'utf8');\n\
          const full = path.join(__dirname, 'data');\n\
          console.log(process.env.NODE_ENV);\n",
@@ -58,6 +249,28 @@ fn scans_js_project_into_schema_compatible_report() {
             .and_then(|readiness| readiness.as_str()),
         Some("partial")
     );
+}
+
+#[test]
+fn aliases_and_exact_calls_do_not_create_phantom_operations() {
+    let tmp = tempdir().unwrap();
+    let source = r#"
+        // http.createServer()
+        const label = "fs.readFile()";
+        const { writeFileSync: save } = require('node:fs');
+        function local(save) { save(); }
+        save('output', 'data');
+    "#;
+    std::fs::write(tmp.path().join("app.cjs"), source).unwrap();
+    let report = scan_project_at(tmp.path(), "2026-05-13T00:00:00Z").unwrap();
+    assert_eq!(report.summary.total_apis_detected, 1);
+    let write = &report.api_usage[0];
+    assert_eq!(write.api_name, "writeFileSync");
+    assert_eq!(
+        &source[write.byte_range.clone().unwrap()],
+        "save('output', 'data')"
+    );
+    assert!(!tmp.path().join("output").exists());
 }
 
 #[test]

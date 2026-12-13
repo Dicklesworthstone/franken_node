@@ -1,10 +1,13 @@
 use super::module_resolution_graph::{ModuleResolutionGraphError, dependency_topology};
+use crate::migration::module_specifiers::{parse_module, static_literal};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tree_sitter::Node;
 
 const MAX_SOURCE_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_PACKAGE_JSON_BYTES: u64 = 512 * 1024;
@@ -105,9 +108,29 @@ pub struct ApiUsage {
     pub api_name: String,
     pub source_file: String,
     pub line_number: Option<u64>,
+    /// Half-open UTF-8 byte offsets, including the argument list for calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_range: Option<std::ops::Range<usize>>,
     pub band: Option<String>,
     pub impl_status: Option<String>,
     pub risk_level: RiskLevel,
+}
+
+impl ApiUsage {
+    /// Only map operations with a known native grant. Absence of a mapping
+    /// is not evidence that the operation will be admitted.
+    #[must_use]
+    pub fn required_capability(&self) -> Option<&'static str> {
+        match (self.api_family.as_str(), self.api_name.as_str()) {
+            ("fs", "readFile" | "readFileSync") => Some("fs_read"),
+            ("fs", "writeFile" | "writeFileSync") => Some("fs_write"),
+            ("process", "env") => Some("env_read"),
+            ("child_process", "spawn" | "exec") => Some("process_spawn"),
+            ("crypto", "randomBytes") => Some("random_read"),
+            ("http", "request") => Some("network_egress"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,13 +191,6 @@ pub struct RegistryEntry {
 }
 
 pub type CompatibilityRegistry = BTreeMap<(String, String), RegistryEntry>;
-
-#[derive(Debug, Clone, Copy)]
-struct ApiPattern {
-    family: &'static str,
-    name: &'static str,
-    detector: fn(&str) -> Option<&'static str>,
-}
 
 pub fn default_registry_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -325,7 +341,12 @@ pub fn scan_project_with_registry_at(
         project: project_dir.to_string_lossy().into_owned(),
         scan_timestamp,
         summary: ScanSummary {
-            total_apis_detected: usize_to_u64(api_usage.len()),
+            total_apis_detected: usize_to_u64(
+                api_usage
+                    .iter()
+                    .filter(|api| api.api_family != "unresolved")
+                    .count(),
+            ),
             risk_distribution,
             migration_readiness,
         },
@@ -355,51 +376,40 @@ pub fn scan_text(
     text: &str,
     registry: &CompatibilityRegistry,
 ) -> Vec<ApiUsage> {
-    let source_file = source_file.as_ref().to_string_lossy().into_owned();
+    let path = source_file.as_ref();
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut results = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    for pattern in API_PATTERNS {
-        if let Some(needle) = (pattern.detector)(text) {
-            let seen_key = (pattern.family, pattern.name);
-            if !seen.insert(seen_key) {
-                continue;
+    let mut record = |family: &str, name: &str, site: Option<Node<'_>>| {
+        let entry = registry.get(&(family.to_owned(), name.to_owned()));
+        let mut band = entry.and_then(|e| e.band.clone());
+        let impl_status = entry.and_then(|e| e.shim_type.clone());
+        let risk_level = match family {
+            "unsafe" => {
+                band = Some("unsafe".to_owned());
+                RiskLevel::Critical
             }
-            let key = (pattern.family.to_string(), pattern.name.to_string());
-            let registry_entry = registry.get(&key);
-            let band = registry_entry.and_then(|entry| entry.band.clone());
-            let impl_status = registry_entry.and_then(|entry| entry.shim_type.clone());
-            let risk_level = classify_risk(band.as_deref(), impl_status.as_deref(), false);
-            results.push(ApiUsage {
-                api_family: pattern.family.to_string(),
-                api_name: pattern.name.to_string(),
-                source_file: source_file.clone(),
-                line_number: first_line_number(text, needle),
-                band,
-                impl_status,
-                risk_level,
-            });
-        }
-    }
-
-    for pattern in UNSAFE_PATTERNS {
-        if let Some(needle) = (pattern.detector)(text) {
-            let seen_key = ("unsafe", pattern.name);
-            if !seen.insert(seen_key) {
-                continue;
+            "unresolved" => RiskLevel::High,
+            _ => classify_risk(band.as_deref(), impl_status.as_deref(), false),
+        };
+        results.push(ApiUsage {
+            api_family: family.to_owned(),
+            api_name: name.to_owned(),
+            source_file: path.to_string_lossy().into_owned(),
+            line_number: site.map(|n| usize_to_u64(n.start_position().row + 1)),
+            byte_range: site.map(|n| n.byte_range()),
+            band,
+            impl_status,
+            risk_level,
+        });
+    };
+    match parse_module(text, path, deadline) {
+        Ok(tree) => {
+            if !scan_operations(text, tree.root_node(), deadline, &mut record) {
+                record("unresolved", "analysis_limit", None);
             }
-            results.push(ApiUsage {
-                api_family: "unsafe".to_string(),
-                api_name: pattern.name.to_string(),
-                source_file: source_file.clone(),
-                line_number: first_line_number(text, needle),
-                band: Some("unsafe".to_string()),
-                impl_status: None,
-                risk_level: RiskLevel::Critical,
-            });
         }
+        Err(_) => record("unresolved", "syntax", None),
     }
-
     results
 }
 
@@ -669,130 +679,64 @@ where
     }
 }
 
-fn first_line_number(text: &str, needle: &str) -> Option<u64> {
-    let offset = text.find(needle)?;
-    let prefix = text.get(..offset)?;
-    Some(usize_to_u64(prefix.bytes().filter(|byte| *byte == b'\n').count()).saturating_add(1))
-}
-
 fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn has_fs_import(text: &str) -> bool {
-    text.contains("require('fs')")
-        || text.contains("require(\"fs\")")
-        || text.contains("from 'fs'")
-        || text.contains("from \"fs\"")
+// Resolve initializers at the declaration site, never in the caller's scope.
+#[derive(Clone, Copy)]
+enum Binding<'tree> {
+    Local,
+    Import(Node<'tree>, Option<Node<'tree>>),
+    Alias(Node<'tree>, Option<Node<'tree>>),
 }
 
-fn contains_fs_read_file(text: &str) -> Option<&'static str> {
-    if has_fs_import(text) && text.contains(".readFile") {
-        Some(".readFile")
-    } else {
-        None
+#[derive(Clone, Copy)]
+enum Target {
+    Local,
+    Module(&'static str),
+    Operation(&'static str, &'static str),
+    Dynamic,
+}
+
+fn builtin(name: &str) -> Target {
+    match name.strip_prefix("node:").unwrap_or(name) {
+        "fs" | "fs/promises" => Target::Module("fs"),
+        "path" => Target::Module("path"),
+        "http" => Target::Module("http"),
+        "process" => Target::Module("process"),
+        "crypto" => Target::Module("crypto"),
+        "child_process" => Target::Module("child_process"),
+        "vm" => Target::Module("vm"),
+        _ => Target::Local,
     }
 }
 
-fn contains_fs_read_file_sync(text: &str) -> Option<&'static str> {
-    if text.contains("fs.readFileSync") {
-        Some("fs.readFileSync")
-    } else if text.contains("readFileSync(") {
-        Some("readFileSync(")
-    } else {
-        None
+fn member(base: Target, name: &str) -> Target {
+    match (base, name) {
+        (Target::Module("fs"), "promises") => Target::Module("fs"),
+        (Target::Module("vm"), "runInNewContext") => {
+            Target::Operation("unsafe", "vm.runInNewContext")
+        }
+        (Target::Module("process"), "binding") => Target::Operation("unsafe", "process.binding"),
+        (Target::Module(module), name) => {
+            let operations: &[&'static str] = match module {
+                "fs" => &["readFile", "readFileSync", "writeFile", "writeFileSync"],
+                "path" => &["join", "resolve"],
+                "process" => &["env", "argv", "exit"],
+                "http" => &["createServer", "request"],
+                "crypto" => &["createHash", "randomBytes"],
+                "child_process" => &["exec", "spawn"],
+                _ => &[],
+            };
+            operations
+                .iter()
+                .find(|op| **op == name)
+                .map_or(Target::Dynamic, |op| Target::Operation(module, op))
+        }
+        (Target::Dynamic, _) => Target::Dynamic,
+        _ => Target::Local,
     }
-}
-
-fn contains_fs_write_file(text: &str) -> Option<&'static str> {
-    if has_fs_import(text) && text.contains(".writeFile") {
-        Some(".writeFile")
-    } else {
-        None
-    }
-}
-
-fn contains_fs_write_file_sync(text: &str) -> Option<&'static str> {
-    if text.contains("fs.writeFileSync") {
-        Some("fs.writeFileSync")
-    } else if text.contains("writeFileSync(") {
-        Some("writeFileSync(")
-    } else {
-        None
-    }
-}
-
-fn contains_path_join(text: &str) -> Option<&'static str> {
-    text.contains("path.join(").then_some("path.join(")
-}
-
-fn contains_path_resolve(text: &str) -> Option<&'static str> {
-    text.contains("path.resolve(").then_some("path.resolve(")
-}
-
-fn contains_process_env(text: &str) -> Option<&'static str> {
-    text.contains("process.env").then_some("process.env")
-}
-
-fn contains_process_argv(text: &str) -> Option<&'static str> {
-    text.contains("process.argv").then_some("process.argv")
-}
-
-fn contains_process_exit(text: &str) -> Option<&'static str> {
-    text.contains("process.exit(").then_some("process.exit(")
-}
-
-fn contains_http_create_server(text: &str) -> Option<&'static str> {
-    text.contains("http.createServer(")
-        .then_some("http.createServer(")
-}
-
-fn contains_http_request(text: &str) -> Option<&'static str> {
-    text.contains("http.request(").then_some("http.request(")
-}
-
-fn contains_crypto_create_hash(text: &str) -> Option<&'static str> {
-    text.contains("crypto.createHash(")
-        .then_some("crypto.createHash(")
-}
-
-fn contains_crypto_random_bytes(text: &str) -> Option<&'static str> {
-    text.contains("crypto.randomBytes(")
-        .then_some("crypto.randomBytes(")
-}
-
-fn contains_child_process_exec(text: &str) -> Option<&'static str> {
-    if text.contains("child_process.exec(") {
-        Some("child_process.exec(")
-    } else {
-        text.contains("exec(").then_some("exec(")
-    }
-}
-
-fn contains_child_process_spawn(text: &str) -> Option<&'static str> {
-    if text.contains("child_process.spawn(") {
-        Some("child_process.spawn(")
-    } else {
-        text.contains("spawn(").then_some("spawn(")
-    }
-}
-
-fn contains_eval(text: &str) -> Option<&'static str> {
-    text.contains("eval(").then_some("eval(")
-}
-
-fn contains_new_function(text: &str) -> Option<&'static str> {
-    text.contains("new Function(").then_some("new Function(")
-}
-
-fn contains_vm_run_in_new_context(text: &str) -> Option<&'static str> {
-    text.contains("vm.runInNewContext(")
-        .then_some("vm.runInNewContext(")
-}
-
-fn contains_process_binding(text: &str) -> Option<&'static str> {
-    text.contains("process.binding(")
-        .then_some("process.binding(")
 }
 
 fn is_native_addon_package(name: &str) -> bool {
@@ -814,106 +758,269 @@ fn is_native_addon_package(name: &str) -> bool {
     )
 }
 
-const API_PATTERNS: &[ApiPattern] = &[
-    ApiPattern {
-        family: "fs",
-        name: "readFile",
-        detector: contains_fs_read_file,
-    },
-    ApiPattern {
-        family: "fs",
-        name: "readFileSync",
-        detector: contains_fs_read_file_sync,
-    },
-    ApiPattern {
-        family: "fs",
-        name: "writeFile",
-        detector: contains_fs_write_file,
-    },
-    ApiPattern {
-        family: "fs",
-        name: "writeFileSync",
-        detector: contains_fs_write_file_sync,
-    },
-    ApiPattern {
-        family: "path",
-        name: "join",
-        detector: contains_path_join,
-    },
-    ApiPattern {
-        family: "path",
-        name: "resolve",
-        detector: contains_path_resolve,
-    },
-    ApiPattern {
-        family: "process",
-        name: "env",
-        detector: contains_process_env,
-    },
-    ApiPattern {
-        family: "process",
-        name: "argv",
-        detector: contains_process_argv,
-    },
-    ApiPattern {
-        family: "process",
-        name: "exit",
-        detector: contains_process_exit,
-    },
-    ApiPattern {
-        family: "http",
-        name: "createServer",
-        detector: contains_http_create_server,
-    },
-    ApiPattern {
-        family: "http",
-        name: "request",
-        detector: contains_http_request,
-    },
-    ApiPattern {
-        family: "crypto",
-        name: "createHash",
-        detector: contains_crypto_create_hash,
-    },
-    ApiPattern {
-        family: "crypto",
-        name: "randomBytes",
-        detector: contains_crypto_random_bytes,
-    },
-    ApiPattern {
-        family: "child_process",
-        name: "exec",
-        detector: contains_child_process_exec,
-    },
-    ApiPattern {
-        family: "child_process",
-        name: "spawn",
-        detector: contains_child_process_spawn,
-    },
-];
+struct Bindings<'source, 'tree> {
+    source: &'source str,
+    declarations: BTreeMap<(usize, &'source str), Binding<'tree>>,
+}
 
-const UNSAFE_PATTERNS: &[ApiPattern] = &[
-    ApiPattern {
-        family: "unsafe",
-        name: "eval",
-        detector: contains_eval,
-    },
-    ApiPattern {
-        family: "unsafe",
-        name: "Function",
-        detector: contains_new_function,
-    },
-    ApiPattern {
-        family: "unsafe",
-        name: "vm.runInNewContext",
-        detector: contains_vm_run_in_new_context,
-    },
-    ApiPattern {
-        family: "unsafe",
-        name: "process.binding",
-        detector: contains_process_binding,
-    },
-];
+impl<'source, 'tree> Bindings<'source, 'tree> {
+    fn text(&self, n: Node<'tree>) -> &'source str {
+        &self.source[n.byte_range()]
+    }
+
+    fn bind(&mut self, scope: usize, name: Node<'tree>, value: Binding<'tree>) {
+        let name = self.text(name);
+        self.declarations.insert((scope, name), value);
+    }
+
+    fn declare(&mut self, n: Node<'tree>, scope: usize, function: usize) {
+        let field = |key| n.child_by_field_name(key);
+        match n.kind() {
+            "import_clause" => {
+                let Some(src) = n.parent().and_then(|p| p.child_by_field_name("source")) else {
+                    return;
+                };
+                let mut cursor = n.walk();
+                for child in n.named_children(&mut cursor) {
+                    match child.kind() {
+                        "identifier" => self.bind(scope, child, Binding::Import(src, None)),
+                        "namespace_import" => {
+                            if let Some(name) = child.named_child(0) {
+                                self.bind(scope, name, Binding::Import(src, None));
+                            }
+                        }
+                        "named_imports" => {
+                            let mut imports = child.walk();
+                            for spec in child.named_children(&mut imports) {
+                                if let Some(name) = spec.child_by_field_name("name") {
+                                    let local = spec.child_by_field_name("alias").unwrap_or(name);
+                                    self.bind(scope, local, Binding::Import(src, Some(name)));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "variable_declarator" => {
+                let Some(name) = field("name") else { return };
+                let scope = if n
+                    .parent()
+                    .is_some_and(|p| p.kind() == "variable_declaration")
+                {
+                    function
+                } else {
+                    scope
+                };
+                self.bind_pattern(scope, name, field("value"));
+            }
+            "function_declaration" | "generator_function_declaration" | "class_declaration" => {
+                if let Some(name) = field("name") {
+                    self.bind(scope, name, Binding::Local);
+                }
+            }
+            "formal_parameters" => {
+                let mut cursor = n.walk();
+                for param in n.named_children(&mut cursor) {
+                    let name = param.child_by_field_name("pattern").unwrap_or(param);
+                    self.bind_pattern(scope, name, None);
+                }
+            }
+            "catch_clause" | "arrow_function" => {
+                if let Some(param) = field("parameter") {
+                    self.bind_pattern(n.id(), param, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_pattern(&mut self, scope: usize, name: Node<'tree>, value: Option<Node<'tree>>) {
+        let alias = |key| value.map_or(Binding::Local, |v| Binding::Alias(v, key));
+        if name.kind() == "object_pattern" {
+            let mut fields = name.walk();
+            for item in name.named_children(&mut fields) {
+                match item.kind() {
+                    "shorthand_property_identifier_pattern" => {
+                        self.bind(scope, item, alias(Some(item)));
+                    }
+                    "pair_pattern" => {
+                        if let (Some(key), Some(local)) = (
+                            item.child_by_field_name("key"),
+                            item.child_by_field_name("value"),
+                        ) {
+                            self.bind(scope, local, alias(Some(key)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let name = name.child_by_field_name("left").unwrap_or(name);
+            self.bind(scope, name, alias(None));
+        }
+    }
+
+    fn lookup(&self, mut n: Node<'tree>) -> Option<Binding<'tree>> {
+        let name = self.text(n);
+        while let Some(parent) = n.parent() {
+            if let Some(binding) = self.declarations.get(&(parent.id(), name)) {
+                return Some(*binding);
+            }
+            n = parent;
+        }
+        None
+    }
+
+    fn loader(&self, n: Node<'tree>) -> bool {
+        n.child_by_field_name("function").is_some_and(|f| {
+            f.kind() == "import"
+                || (f.kind() == "identifier"
+                    && self.text(f) == "require"
+                    && self.lookup(f).is_none())
+        })
+    }
+
+    fn resolve(&self, n: Node<'tree>, depth: usize) -> Target {
+        if depth >= 24 {
+            return Target::Dynamic;
+        }
+        let nested = |child| self.resolve(child, depth + 1);
+        let property = |base, key: Node<'tree>| {
+            if key.kind() == "string" {
+                member(
+                    base,
+                    static_literal(self.source, key).as_deref().unwrap_or(""),
+                )
+            } else {
+                member(base, self.text(key))
+            }
+        };
+        match n.kind() {
+            "identifier" => {
+                let (base, key) = match self.lookup(n) {
+                    Some(Binding::Import(src, key)) => {
+                        let module = static_literal(self.source, src);
+                        (builtin(module.as_deref().unwrap_or("")), key)
+                    }
+                    Some(Binding::Alias(value, key)) => (nested(value), key),
+                    Some(Binding::Local) => return Target::Local,
+                    None => {
+                        return match self.text(n) {
+                            "eval" => Target::Operation("unsafe", "eval"),
+                            "Function" => Target::Operation("unsafe", "Function"),
+                            other => builtin(other),
+                        };
+                    }
+                };
+                key.map_or(base, |k| property(base, k))
+            }
+            "parenthesized_expression"
+            | "as_expression"
+            | "non_null_expression"
+            | "await_expression" => n.named_child(0).map_or(Target::Local, nested),
+            "call_expression" if self.loader(n) => {
+                let name = n
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(0))
+                    .and_then(|arg| static_literal(self.source, arg));
+                name.as_deref().map_or(Target::Dynamic, builtin)
+            }
+            "member_expression" | "subscript_expression" => {
+                let Some(object) = n.child_by_field_name("object") else {
+                    return Target::Local;
+                };
+                let base = nested(object);
+                if let Some(key) = n.child_by_field_name("property") {
+                    property(base, key)
+                } else if let Some(key) = n.child_by_field_name("index") {
+                    let property = static_literal(self.source, key);
+                    member(base, property.as_deref().unwrap_or(""))
+                } else {
+                    Target::Local
+                }
+            }
+            _ => Target::Local,
+        }
+    }
+}
+
+fn scan_operations(
+    source: &str,
+    root: Node<'_>,
+    deadline: Instant,
+    record: &mut impl FnMut(&str, &str, Option<Node<'_>>),
+) -> bool {
+    let mut bindings = Bindings {
+        source,
+        declarations: BTreeMap::new(),
+    };
+    // Collect declarations before resolving calls. Later declarations in a
+    // block can shadow imports even at earlier sites in that same block.
+    let mut stack = vec![(root, root.id(), root.id(), 0)];
+    let mut sites = Vec::new();
+    while let Some((n, scope, function, depth)) = stack.pop() {
+        if depth > 128 || sites.len() >= 65_536 || Instant::now() >= deadline {
+            return false;
+        }
+        bindings.declare(n, scope, function);
+        let (scope, function) = match n.kind() {
+            "function_declaration"
+            | "function_expression"
+            | "arrow_function"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition" => (n.id(), n.id()),
+            "statement_block" | "catch_clause" | "for_statement" | "for_in_statement" => {
+                (n.id(), function)
+            }
+            "call_expression" | "new_expression" | "member_expression" | "subscript_expression" => {
+                sites.push(n);
+                (scope, function)
+            }
+            _ => (scope, function),
+        };
+        let mut cursor = n.walk();
+        let offset = stack.len();
+        stack.extend(
+            n.named_children(&mut cursor)
+                .map(|child| (child, scope, function, depth + 1)),
+        );
+        stack[offset..].reverse();
+    }
+    for site in sites {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        if matches!(site.kind(), "member_expression" | "subscript_expression") {
+            // These are property reads. Method references do not imply calls.
+            if let Target::Operation("process", name @ ("env" | "argv")) = bindings.resolve(site, 0)
+            {
+                record("process", name, Some(site));
+            }
+            continue;
+        }
+        if bindings.loader(site) {
+            if matches!(bindings.resolve(site, 0), Target::Dynamic) {
+                record("unresolved", "dynamic_module", Some(site));
+            }
+            continue;
+        }
+        if let Some(callee) = site
+            .child_by_field_name("function")
+            .or_else(|| site.child_by_field_name("constructor"))
+        {
+            match bindings.resolve(callee, 0) {
+                Target::Operation("process", "env" | "argv") | Target::Local => {}
+                Target::Operation(module, name) => record(module, name, Some(site)),
+                Target::Dynamic | Target::Module(_) => {
+                    record("unresolved", "builtin_call", Some(site))
+                }
+            }
+        }
+    }
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -975,6 +1082,7 @@ mod tests {
     fn scan_text_detects_apis_and_unsafe_usage() {
         let text = "const fs = require('fs');\n\
             const path = require('path');\n\
+            fs.readFile('async.json', () => {});\n\
             const data = fs.readFileSync('config.json', 'utf8');\n\
             const full = path.join(__dirname, 'data');\n\
             eval('alert(1)');\n";
@@ -994,6 +1102,48 @@ mod tests {
                 .iter()
                 .any(|usage| usage.risk_level == RiskLevel::Critical)
         );
+    }
+
+    #[test]
+    fn exact_call_sites_follow_imports_and_lexical_shadowing() {
+        let source = r#"
+            import { writeFileSync as save } from 'node:fs';
+            import * as files from 'fs';
+            const { readFile: read } = require('node:fs');
+            // http.createServer()
+            const label = "fs.readFileSync()";
+            function shadow(save: Function) { save(); }
+            { const files = fake; files.writeFileSync(); }
+            save('a', 'b'); save('c', 'd');
+            files.readFileSync('x');
+            read('input', () => {});
+            require('node:fs')['writeFile']('x', 'y');
+            files[key]();
+        "#;
+        let usages = scan_text("entry.ts", source, &registry());
+        let names: Vec<_> = usages.iter().map(|u| u.api_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "writeFileSync",
+                "writeFileSync",
+                "readFileSync",
+                "readFile",
+                "writeFile",
+                "builtin_call"
+            ]
+        );
+        assert_eq!(
+            &source[usages[0].byte_range.clone().unwrap()],
+            "save('a', 'b')"
+        );
+        assert_eq!(usages[5].risk_level, RiskLevel::High);
+        for ext in ["js", "cjs", "mjs", "jsx", "ts", "tsx", "mts", "cts"] {
+            let file = format!("entry.{ext}");
+            assert!(scan_text(&file, "// eval(1)\n'http.createServer()';", &registry()).is_empty());
+            let invalid = scan_text(&file, "const x = (", &registry());
+            assert_eq!(invalid[0].api_family, "unresolved");
+        }
     }
 
     #[test]

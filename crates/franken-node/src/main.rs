@@ -49693,6 +49693,83 @@ fn handle_trust_fabric_convergence_audit(args: &TrustFabricConvergenceAuditArgs)
     Ok(())
 }
 
+fn handle_migrate_scan_sources(json: bool) -> Result<()> {
+    use std::io::Read as _;
+    use supply_chain::project_scanner::{ApiUsage, load_default_registry, scan_text};
+
+    // Descriptor-based callers have already captured the sources. Accept text
+    // only, so no second traversal can follow a changed path or run a package.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Source {
+        extension: String,
+        text: String,
+    }
+    #[derive(serde::Serialize)]
+    struct Inventory {
+        extension: String,
+        sha256: String,
+        operations: Vec<ApiUsage>,
+    }
+
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(LIMIT + 1)
+        .read_to_end(&mut input)?;
+    anyhow::ensure!(input.len() as u64 <= LIMIT, "scan batch exceeds 8 MiB");
+    let sources: Vec<Source> = serde_json::from_slice(&input)?;
+    anyhow::ensure!(
+        (1..=128).contains(&sources.len()),
+        "expected 1 to 128 sources"
+    );
+    let registry = load_default_registry()?;
+    let mut inventory = Vec::with_capacity(sources.len());
+    let mut sites = 0_usize;
+    for source in sources {
+        anyhow::ensure!(
+            matches!(
+                source.extension.as_str(),
+                "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"
+            ),
+            "expected a JavaScript or TypeScript extension"
+        );
+        let filename = format!("source.{}", source.extension);
+        let operations = scan_text(filename, &source.text, &registry);
+        sites += operations.len();
+        anyhow::ensure!(sites <= 65_536, "scan batch exceeds 65536 operation sites");
+        inventory.push(Inventory {
+            sha256: hex::encode(sha2::Sha256::digest(source.text.as_bytes())),
+            extension: source.extension,
+            operations,
+        });
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema_version": "franken-node/migrate-scan-sources/v1",
+                "executed": false,
+                "sources": inventory,
+            })
+        );
+    } else {
+        println!(
+            "Static scan of {} sources found {sites} sites",
+            inventory.len()
+        );
+        for (index, row) in inventory.iter().enumerate() {
+            println!("Source {} ({})", index + 1, row.sha256);
+            for op in &row.operations {
+                let line = op.line_number.map_or_else(|| "?".into(), |n| n.to_string());
+                println!("  {}.{} at line {line}", op.api_family, op.api_name);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
     use connector::activation_pipeline::{
         ActivationInput, DefaultExecutor, StageExecutor, activate, verify_stage_order,
@@ -50150,7 +50227,70 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         // Retain a bounded list from each category so a large set of API
         // findings cannot hide the native dependencies that also block a move.
         const FINDING_LIMIT: usize = 64;
+        use supply_chain::project_scanner::MigrationReadiness;
         use supply_chain::project_scanner::RiskLevel::{Critical, High};
+        let resolved = config::Config::resolve_for_migration(None, CliOverrides::default())?;
+        let profile = resolved.selected_profile;
+        #[cfg(feature = "engine")]
+        let grants = Some(ops::engine_dispatcher::profile_capability_grants(profile));
+        #[cfg(not(feature = "engine"))]
+        let grants: Option<Vec<String>> = None;
+        let required: BTreeSet<_> = scan
+            .api_usage
+            .iter()
+            .filter_map(|api| api.required_capability())
+            .collect();
+        // A configured scope may authorize a particular path, variable or
+        // process. Only native admission can check that specific operation.
+        let runtime = &resolved.config.runtime;
+        let (scoped, unscoped): (Vec<_>, Vec<_>) =
+            required.iter().copied().partition(|&cap| match cap {
+                "fs_write" => !runtime.filesystem_write_roots.is_empty(),
+                "env_read" => !runtime.environment_allowlist.is_empty(),
+                "process_spawn" => resolved.config.security.child_process_spawn.is_some(),
+                _ => false,
+            });
+        let missing: Vec<_> = unscoped
+            .iter()
+            .copied()
+            .filter(|&cap| grants.as_ref().is_some_and(|g| !g.iter().any(|s| s == cap)))
+            .collect();
+        let unresolved = scan
+            .api_usage
+            .iter()
+            .filter(|api| api.api_family == "unresolved")
+            .count();
+        let readiness = match scan.summary.migration_readiness {
+            MigrationReadiness::Ready
+                if !missing.is_empty() || !scoped.is_empty() || grants.is_none() =>
+            {
+                MigrationReadiness::Partial
+            }
+            other => other,
+        };
+        let status = if grants.is_none() {
+            "engine_unavailable"
+        } else if !missing.is_empty() {
+            "missing_grants"
+        } else if !scoped.is_empty() {
+            "requires_scope_check"
+        } else if unresolved > 0 {
+            "unresolved"
+        } else {
+            "no_known_denial"
+        };
+        payload["project_scanner"]["readiness"] = serde_json::to_value(readiness)?;
+        payload["project_scanner"]["static_readiness"] = serde_json::to_value(scanner_readiness)?;
+        payload["project_scanner"]["policy"] = serde_json::json!({
+            "profile": profile.to_string(), "status": status, "executed": false,
+            "required_capabilities": required, "missing_capabilities": missing,
+            "scoped_capabilities": scoped,
+            "unresolved_sites": unresolved,
+        });
+        payload["project_scanner"]["operations"] =
+            serde_json::to_value(&scan.api_usage[..scan.api_usage.len().min(FINDING_LIMIT)])?;
+        payload["project_scanner"]["omitted_operations"] =
+            serde_json::json!(scan.api_usage.len().saturating_sub(FINDING_LIMIT));
         let mut affected_apis = scan
             .api_usage
             .iter()
@@ -50168,10 +50308,16 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
             "recommendations": scan.recommendations,
         });
         if !args.json {
+            println!("Project migration readiness: {readiness:?}");
             println!(
-                "Project migration readiness: {:?}",
-                scan.summary.migration_readiness
+                "  Profile {profile} ({status}), {unresolved} unresolved sites. Static scan only."
             );
+            for capability in &missing {
+                println!("  Missing capability: {capability}");
+            }
+            for capability in &scoped {
+                println!("  Requires native scope check: {capability}");
+            }
             for dep in deps {
                 println!(
                     "  Native dependency: {} {}",
@@ -53321,6 +53467,11 @@ fn main() -> Result<()> {
             MigrateCommand::KitPlan(args) => {
                 if let Err(err) = handle_migrate_kit_plan(&args) {
                     return migrate_fail("migrate.kit-plan", args.json, err);
+                }
+            }
+            MigrateCommand::ScanSources { json } => {
+                if let Err(err) = handle_migrate_scan_sources(json) {
+                    return migrate_fail("migrate.scan-sources", json, err);
                 }
             }
         },

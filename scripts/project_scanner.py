@@ -6,14 +6,17 @@ Scans a JS/TS project directory for Node.js/Bun API usage, dependency
 risks, and migration readiness. Produces a structured JSON report.
 
 Usage:
-    python3 scripts/project_scanner.py <project_dir> [--json]
+    python3 scripts/project_scanner.py <project_dir> [--json] [--franken-node /absolute/path/to/franken-node]
     python3 scripts/project_scanner.py --self-test [--json]
 """
 
+import argparse
+import hashlib
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -75,6 +78,7 @@ MAX_SOURCE_DIRECTORIES = 20_000
 MAX_SOURCE_DEPTH = 64
 MAX_SOURCE_PATH_BYTES = 8 * 1024 * 1024
 MAX_SOURCE_SECONDS = 30.0
+NATIVE_SCHEMA = "franken-node/migrate-scan-sources/v1"
 
 
 class _SourceBudget:
@@ -92,7 +96,7 @@ def _source_identity(metadata):
             metadata.st_mtime_ns, metadata.st_ctime_ns)
 
 
-def _read_source(filepath, budget, *, directory=None, expected=None):
+def _read_source(filepath, budget, *, directory=None, expected=None, exact=False):
     """Read one bounded regular file; a failed/racing read is not zero usage.
 
     Project traversal supplies a held parent descriptor and the enumerated
@@ -127,14 +131,47 @@ def _read_source(filepath, budget, *, directory=None, expected=None):
         if (length != before.st_size or _source_identity(before) != _source_identity(os.fstat(fd))
                 or _source_identity(before) != _source_identity(after)):
             raise InventoryError(f"{filepath}: source changed during capture")
-        # Match Path.read_text's previous UTF-8 replacement/universal-newline
-        # behavior. API detection and risk classification are unchanged.
-        return b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        raw = b"".join(chunks)
+        if exact:
+            # The native scanner's byte offsets refer to the unmodified file.
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise InventoryError(f"{filepath}: source is not UTF-8") from error
+        return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     finally:
         os.close(fd)
 
 
-def _scan_sources(project, registry):
+def _native_inventory(binary, batch, budget):
+    """Scan only captured bytes. Never discover an executable in the project."""
+    budget.check()
+    payload = b"[" + b",".join(record for _, _, record in batch) + b"]"
+    try:
+        run = subprocess.run(
+            [str(binary), "migrate", "scan-sources", "--json"], cwd=ROOT, input=payload,
+            capture_output=True, timeout=max(0.001, budget.deadline - time.monotonic()), check=True,
+        )
+        report = json.loads(run.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        raise InventoryError("native source inventory failed") from error
+    if (not isinstance(report, dict) or report.get("schema_version") != NATIVE_SCHEMA
+            or report.get("executed") is not False or not isinstance(report.get("sources"), list)
+            or len(report["sources"]) != len(batch)):
+        raise InventoryError("incomplete native inventory or unsupported scanner version")
+    for (path, digest, _), row in zip(batch, report["sources"], strict=True):
+        if (not isinstance(row, dict) or row.get("sha256") != digest
+                or row.get("extension") != path.suffix[1:] or not isinstance(row.get("operations"), list)):
+            raise InventoryError(f"{path}: native scanner returned a different source")
+        for operation in row["operations"]:
+            if (not isinstance(operation, dict) or operation.get("risk_level") not in ("low", "medium", "high", "critical")
+                    or not isinstance(operation.get("api_family"), str) or not isinstance(operation.get("api_name"), str)):
+                raise InventoryError(f"{path}: invalid native operation")
+            yield {**operation, "source_file": str(path)}
+    budget.check()
+
+
+def _scan_sources(project, registry, binary=None):
     """One deterministic, bounded walk; prune before descending.
 
     Held directory descriptors prevent parent-symlink replacement from
@@ -147,14 +184,28 @@ def _scan_sources(project, registry):
         raise InventoryError("source inventory requires descriptor-relative, no-follow filesystem access")
     budget = _SourceBudget()
     results = []
+    batch = []
+    batch_bytes = 2
+    if binary is not None and (not Path(binary).is_absolute() or not Path(binary).is_file()
+                               or not os.access(binary, os.X_OK)):
+        raise InventoryError("supply an absolute path to a trusted franken-node executable")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
-    def visit(fd, relative, depth):
-        budget.check()
-        budget.directories += 1
-        if depth > MAX_SOURCE_DEPTH or budget.directories > MAX_SOURCE_DIRECTORIES:
-            raise InventoryError("source inventory directory/depth limit exceeded")
-        before = os.fstat(fd)
+    def enqueue(path, text):
+        nonlocal batch_bytes
+        record = json.dumps({"extension": path.suffix[1:], "text": text}, ensure_ascii=False).encode()
+        if len(record) + 2 > 8 * 1024 * 1024:
+            raise InventoryError(f"{path}: encoded source exceeds scanner batch limit")
+        if batch and (len(batch) == 128 or batch_bytes + len(record) + 1 > 8 * 1024 * 1024):
+            results.extend(_native_inventory(binary, batch, budget))
+            batch.clear()
+            batch_bytes = 2
+        batch.append((path, hashlib.sha256(text.encode()).hexdigest(), record))
+        batch_bytes += len(record) + 1
+
+    def list_children(fd, relative):
+        # Snapshot entries under the directory budget and close the iterator
+        # before descending. The visitor rechecks each identity on open.
         children = []
         with os.scandir(fd) as entries:
             for entry in entries:
@@ -166,7 +217,15 @@ def _scan_sources(project, registry):
                 if entry.name in SOURCE_EXCLUSIONS:
                     continue
                 children.append((entry.name, entry.stat(follow_symlinks=False)))
-        for leaf, metadata in sorted(children):
+        return sorted(children)
+
+    def visit(fd, relative, depth):
+        budget.check()
+        budget.directories += 1
+        if depth > MAX_SOURCE_DEPTH or budget.directories > MAX_SOURCE_DIRECTORIES:
+            raise InventoryError("source inventory directory/depth limit exceeded")
+        before = os.fstat(fd)
+        for leaf, metadata in list_children(fd, relative):
             budget.check()
             path = relative / leaf
             if stat.S_ISLNK(metadata.st_mode):
@@ -180,8 +239,12 @@ def _scan_sources(project, registry):
                 finally:
                     os.close(child)
             elif path.suffix in JS_EXTENSIONS:
-                text = _read_source(project / path, budget, directory=fd, expected=metadata)
-                results.extend(_scan_text(project / path, text, registry))
+                text = _read_source(project / path, budget, directory=fd, expected=metadata,
+                                    exact=binary is not None)
+                if binary is None:
+                    results.extend(_scan_text(project / path, text, registry))
+                else:
+                    enqueue(project / path, text)
                 budget.check()
         if _source_identity(before) != _source_identity(os.fstat(fd)):
             raise InventoryError(f"{project / relative}: directory changed during capture")
@@ -191,6 +254,8 @@ def _scan_sources(project, registry):
         visit(root, Path(), 0)
     finally:
         os.close(root)
+    if batch:
+        results.extend(_native_inventory(binary, batch, budget))
     return results
 
 
@@ -282,13 +347,13 @@ def compute_readiness(risk_dist: dict) -> str:
     return "ready"
 
 
-def scan_project(project_dir: Path) -> dict:
+def scan_project(project_dir: Path, *, franken_node: Path | None = None) -> dict:
     """Full project scan producing a report."""
     project_dir = Path(project_dir)
-    registry = load_registry()
+    registry = load_registry() if franken_node is None else None
     timestamp = datetime.now(timezone.utc).isoformat()
 
-    api_usage = _scan_sources(project_dir, registry)
+    api_usage = _scan_sources(project_dir, registry, franken_node)
 
     # Scan dependencies
     dependencies = scan_dependencies(project_dir)
@@ -316,11 +381,14 @@ def scan_project(project_dir: Path) -> dict:
             "severity": "warning",
         })
 
+    unresolved = sum(item["api_family"] == "unresolved" for item in api_usage)
     return {
         "project": str(project_dir),
+        "scanner": NATIVE_SCHEMA if franken_node is not None else "regex_estimate",
         "scan_timestamp": timestamp,
         "summary": {
-            "total_apis_detected": len(api_usage),
+            "total_apis_detected": len(api_usage) - unresolved,
+            "unresolved_sites": unresolved,
             "risk_distribution": risk_dist,
             "migration_readiness": compute_readiness(risk_dist),
         },
@@ -405,14 +473,14 @@ def main():
         sys.exit(0 if result["verdict"] == "PASS" else 1)
 
     # Normal scan mode
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if not args:
-        print("Usage: python3 scripts/project_scanner.py <project_dir> [--json]", file=sys.stderr)
-        sys.exit(2)
-
-    project_dir = Path(args[0])
+    parser = argparse.ArgumentParser(description="Scan a project without running its code.")
+    parser.add_argument("project_dir", type=Path)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--franken-node", type=Path, help="Absolute path to the trusted native scanner binary")
+    args = parser.parse_args()
+    project_dir = args.project_dir
     try:
-        report = scan_project(project_dir)
+        report = scan_project(project_dir, franken_node=args.franken_node)
     except (InventoryError, OSError) as error:
         if json_output:
             print(json.dumps({"project": str(project_dir), "status": "error", "error": str(error)}))
@@ -425,6 +493,8 @@ def main():
     else:
         s = report["summary"]
         print(f"Project: {report['project']}")
+        print(f"Scanner: {report['scanner']}")
+        print(f"Unresolved sites: {s['unresolved_sites']}")
         print(f"APIs detected: {s['total_apis_detected']}")
         print(f"Risk: low={s['risk_distribution']['low']} medium={s['risk_distribution']['medium']} "
               f"high={s['risk_distribution']['high']} critical={s['risk_distribution']['critical']}")

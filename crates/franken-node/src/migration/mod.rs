@@ -22,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod builtin_inventory;
-mod module_specifiers;
+pub(crate) mod module_specifiers;
 mod smoke_bin;
 mod smoke_directory;
 mod smoke_script;

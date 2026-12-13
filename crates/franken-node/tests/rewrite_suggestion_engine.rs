@@ -15,6 +15,7 @@ fn rust_project_scan_feeds_rewrite_suggestion_report() {
         project.join("app.js"),
         "const fs = require('fs');\n\
          const path = require('path');\n\
+         fs.readFile('async.json', () => {});\n\
          const data = fs.readFileSync('config.json', 'utf8');\n\
          const full = path.join(__dirname, 'data');\n\
          const mode = process.env.NODE_ENV;\n\

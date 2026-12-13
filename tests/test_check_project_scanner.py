@@ -34,6 +34,30 @@ class TestClassifyRisk(unittest.TestCase):
         self.assertEqual(scanner.classify_risk("edge", "stub"), "medium")
 
 
+class TestNativeInventory(unittest.TestCase):
+    def test_incompatible_binary_and_relative_paths_never_fall_back_to_regex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "app.cjs").write_text("require('fs').writeFileSync('x', 'y')")
+            self.assertEqual(scanner.scan_project(path)["scanner"], "regex_estimate")
+            for binary in [Path("franken-node"), Path(sys.executable), path / "missing"]:
+                with self.subTest(binary=binary), self.assertRaises(scanner.InventoryError):
+                    scanner.scan_project(path, franken_node=binary)
+            self.assertFalse((path / "x").exists())
+
+    def test_exact_capture_preserves_byte_offsets_and_rejects_lossy_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.ts"
+            source = "// é\r\nprocess.env.TEST;\r"
+            path.write_bytes(source.encode())
+            captured = scanner._read_source(path, scanner._SourceBudget(), exact=True)
+            self.assertEqual(captured.encode(), path.read_bytes())
+            invalid = Path(tmp) / "invalid.ts"
+            invalid.write_bytes(b"\xffprocess.env.TEST")
+            with self.assertRaises(scanner.InventoryError):
+                scanner._read_source(invalid, scanner._SourceBudget(), exact=True)
+
+
 class TestScanFile(unittest.TestCase):
     def test_detects_fs_readFileSync(self):
         with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
