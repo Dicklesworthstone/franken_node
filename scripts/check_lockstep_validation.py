@@ -52,6 +52,7 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
+from scripts.check_compatibility_corpus_pass_gate import compute_runtime_observations_digest, meets_percentage
 
 BEAD_ID = "bd-1w78"
 REALITY_BEAD_ID = "bd-2djfa"
@@ -87,8 +88,8 @@ DEFAULT_OVERALL_MIN_PCT = 95.0
 DEFAULT_FAMILY_FLOOR_PCT = 80.0
 DEFAULT_BAND_FLOORS = {"core": 99.0, "high-value": 95.0, "edge": 90.0}
 DEFAULT_TIMING_BUDGET_MS = 100.0
-DEFAULT_MIN_CORPUS_CASES = 500
 POLICY_TARGET_CORPUS_CASES = 1000
+DEFAULT_MIN_CORPUS_CASES = POLICY_TARGET_CORPUS_CASES
 VALID_DIVERGENCE_CLASSES = {"agree", "harmless", "acceptable", "blocking"}
 MAX_SNAPSHOT_ENTRIES = 50_000
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
@@ -714,34 +715,98 @@ def classify_lockstep_case(
     }
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        fields[key] = value
+    return fields
+
+
+def _read_gate_input(path: Path, label: str) -> object:
+    if not path.is_file():
+        raise ValueError(f"missing {label}: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    except (OSError, ValueError, RecursionError) as err:
+        raise ValueError(f"malformed {label} JSON: {err}") from err
+
+
+def _read_receipts(path: Path) -> dict[str, dict]:
+    doc = _read_gate_input(path, "divergence receipts file")
+    rows = doc.get("receipts") if isinstance(doc, dict) else doc
+    if not isinstance(rows, list):
+        raise ValueError("divergence receipts must be a list or an object containing a receipts list")
+    by_case = {}
+    for row in rows:
+        case_id = row.get("case_id") if isinstance(row, dict) else None
+        if not isinstance(case_id, str) or not case_id.strip():
+            raise ValueError("divergence receipt requires a nonempty case_id")
+        if case_id in by_case:
+            raise ValueError(f"duplicate divergence receipt for case {case_id!r}")
+        by_case[case_id] = row
+    return by_case
+
+
+def _baseline_scores(baseline: object) -> tuple[float | None, dict[str, float]]:
+    """Accept live and corpus score layouts without silently discarding an invalid floor."""
+    if not isinstance(baseline, dict):
+        raise ValueError("baseline must be a JSON object")
+
+    def percentage(value: object) -> float:
+        score = _finite_nonnegative(value, "baseline pass rate")
+        if score > 100:
+            raise ValueError("baseline pass rate must not exceed 100")
+        return score
+
+    overall = None
+    totals = baseline.get("totals", {})
+    if not isinstance(totals, dict):
+        raise ValueError("baseline totals must be an object")
+    for source in (baseline, totals):
+        if "overall_pass_rate_pct" in source:
+            score = percentage(source["overall_pass_rate_pct"])
+            if overall is not None and overall != score:
+                raise ValueError("conflicting overall baseline scores")
+            overall = score
+
+    families: dict[str, float] = {}
+    scores = baseline.get("per_family_scores", {})
+    rows = baseline.get("api_families", [])
+    if not isinstance(scores, dict) or not isinstance(rows, list):
+        raise ValueError("invalid baseline family score collection")
+    for name, info in scores.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("empty baseline family")
+        families[name] = percentage(info.get("pass_rate_pct") if isinstance(info, dict) else info)
+    for row in rows:
+        name = row.get("family") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not name.strip() or name in families:
+            raise ValueError("invalid or duplicate baseline family")
+        families[name] = percentage(row.get("pass_rate_pct"))
+    if overall is None and not families:
+        raise ValueError("baseline contains no pass rates")
+    return overall, families
+
+
 def compare_against_baseline(
     current_overall_pct: float,
     current_families: dict[str, float],
     baseline: dict | None,
 ) -> list[str]:
     """Return regression error messages when current pass rates drop below baseline."""
-    if not isinstance(baseline, dict):
+    if baseline is None:
         return []
+    try:
+        base_overall, base_families = _baseline_scores(baseline)
+    except ValueError as err:
+        return [str(err)]
     regressions: list[str] = []
-    base_overall = baseline.get("overall_pass_rate_pct")
-    if base_overall is None and isinstance(baseline.get("totals"), dict):
-        base_overall = baseline["totals"].get("overall_pass_rate_pct")
-    if isinstance(base_overall, (int, float)) and current_overall_pct + 1e-9 < float(base_overall):
+    if base_overall is not None and current_overall_pct + 1e-9 < base_overall:
         regressions.append(
-            f"overall pass rate regressed: {current_overall_pct:.2f}% < baseline {float(base_overall):.2f}%"
+            f"overall pass rate regressed: {current_overall_pct:.2f}% < baseline {base_overall:.2f}%"
         )
-
-    base_families: dict[str, float] = {}
-    if isinstance(baseline.get("per_family_scores"), dict):
-        for fam, info in baseline["per_family_scores"].items():
-            if isinstance(info, dict) and isinstance(info.get("pass_rate_pct"), (int, float)):
-                base_families[str(fam)] = float(info["pass_rate_pct"])
-            elif isinstance(info, (int, float)):
-                base_families[str(fam)] = float(info)
-    elif isinstance(baseline.get("api_families"), list):
-        for row in baseline["api_families"]:
-            if isinstance(row, dict) and row.get("family") and isinstance(row.get("pass_rate_pct"), (int, float)):
-                base_families[str(row["family"])] = float(row["pass_rate_pct"])
 
     for fam, base_pct in sorted(base_families.items()):
         cur_pct = current_families.get(fam)
@@ -779,22 +844,18 @@ def evaluate_corpus_artifact(
         details={"mode": "corpus_artifact", "min_corpus_cases": min_corpus_cases},
     )
 
-    if not corpus_path.is_file():
-        blocking_reasons.append(f"missing corpus results artifact: {corpus_path}")
-        report = _finalize_gate_report(
-            tid,
-            mode="corpus_artifact",
-            passed=False,
-            blocking_reasons=blocking_reasons,
-            logger=logger,
-            output_artifact_path=output_artifact_path,
-        )
-        return report
-
     try:
-        data = json.loads(corpus_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as err:
-        blocking_reasons.append(f"malformed corpus results JSON: {err}")
+        data = _read_gate_input(corpus_path, "corpus results artifact")
+        if not isinstance(data, dict) or not isinstance(data.get("corpus"), dict):
+            raise ValueError("corpus results require a metadata object")
+        _finite_nonnegative(timing_budget_ms, "timing_budget_ms")
+        if type(min_corpus_cases) is not int or min_corpus_cases < 1:
+            raise ValueError("min_corpus_cases must be positive")
+        for floor in (overall_min_pct, family_min_pct, *band_thresholds.values()):
+            if _finite_nonnegative(floor, "pass rate floor") > 100:
+                raise ValueError("pass rate floor must not exceed 100")
+    except ValueError as err:
+        blocking_reasons.append(str(err))
         return _finalize_gate_report(
             tid,
             mode="corpus_artifact",
@@ -809,9 +870,12 @@ def evaluate_corpus_artifact(
     if provenance != "lockstep-oracle-run":
         blocking_reasons.append(f"untrusted corpus provenance: {provenance!r} (expected 'lockstep-oracle-run')")
 
-    ref_runtimes = [r.get("runtime_id") for r in (corpus_meta.get("reference_runtimes") or []) if isinstance(r, dict)]
-    product_rt = (corpus_meta.get("product_runtime") or {}).get("runtime_id")
-    if "node" not in ref_runtimes or "bun" not in ref_runtimes or not product_rt:
+    references = corpus_meta.get("reference_runtimes")
+    ref_runtimes = [r.get("runtime_id") for r in references if isinstance(r, dict)] if isinstance(references, list) else []
+    product = corpus_meta.get("product_runtime")
+    product_rt = product.get("runtime_id") if isinstance(product, dict) else None
+    if ("node" not in ref_runtimes or "bun" not in ref_runtimes
+            or product_rt != "franken-engine-native" or corpus_meta.get("lockstep_topology") != "triad"):
         blocking_reasons.append(
             f"corpus topology must include node, bun, and product runtime (got refs={ref_runtimes}, product={product_rt!r})"
         )
@@ -825,7 +889,16 @@ def evaluate_corpus_artifact(
         blocking_reasons.append(f"undersized corpus: {len(per_test)} cases < required minimum {min_corpus_cases}")
 
     claimed_digest = corpus_meta.get("result_digest")
-    recomputed_digest = compute_corpus_result_digest(per_test) if per_test else None
+    recomputed_digest = None
+    observations_digest = None
+    try:
+        if per_test and all(isinstance(row, dict) for row in per_test):
+            recomputed_digest = compute_corpus_result_digest(per_test)
+        observations_digest = compute_runtime_observations_digest(data)
+        if observations_digest != corpus_meta.get("runtime_observations_digest"):
+            blocking_reasons.append("runtime_observations_digest integrity mismatch")
+    except (ValueError, TypeError, OverflowError) as err:
+        blocking_reasons.append(f"invalid runtime observations: {err}")
     if not claimed_digest or claimed_digest != recomputed_digest:
         blocking_reasons.append(
             f"result_digest integrity mismatch (claimed={claimed_digest!r}, recomputed={recomputed_digest!r})"
@@ -833,20 +906,15 @@ def evaluate_corpus_artifact(
 
     receipts_by_case: dict[str, dict] = {}
     if receipts_path is not None:
-        if not receipts_path.is_file():
-            blocking_reasons.append(f"missing divergence receipts file: {receipts_path}")
-        else:
-            try:
-                loaded = json.loads(receipts_path.read_text(encoding="utf-8"))
-                for item in loaded.get("receipts", loaded) if isinstance(loaded, dict) else loaded:
-                    if isinstance(item, dict) and item.get("case_id"):
-                        receipts_by_case[str(item["case_id"])] = item
-            except (OSError, json.JSONDecodeError, TypeError) as err:
-                blocking_reasons.append(f"malformed divergence receipts JSON: {err}")
+        try:
+            receipts_by_case = _read_receipts(receipts_path)
+        except ValueError as err:
+            blocking_reasons.append(str(err))
 
     family_totals: dict[str, dict[str, int]] = {}
     band_totals: dict[str, dict[str, int]] = {}
     timing_anomalies: list[dict] = []
+    divergences: list[dict] = []
     unreceipted_failures: list[str] = []
     receipted_failures: list[str] = []
     passed_count = 0
@@ -884,24 +952,6 @@ def evaluate_corpus_artifact(
         band_entry = band_totals.setdefault(band, {"total": 0, "passed": 0})
         band_entry["total"] += 1
 
-        obs = row.get("runtime_observations") or {}
-        node_obs = obs.get("node") or {}
-        prod_obs = obs.get(product_rt) or obs.get("franken-engine-native") or {}
-        node_ms = node_obs.get("elapsed_ms")
-        prod_ms = prod_obs.get("elapsed_ms")
-        if isinstance(node_ms, (int, float)) and isinstance(prod_ms, (int, float)):
-            delta_ms = round(float(prod_ms) - float(node_ms), 3)
-            if delta_ms > timing_budget_ms:
-                timing_anomalies.append(
-                    {
-                        "case_id": case_id,
-                        "family": family,
-                        "node_ms": float(node_ms),
-                        "product_ms": float(prod_ms),
-                        "delta_ms": delta_ms,
-                    }
-                )
-
         if status == "pass":
             passed_count += 1
             fam_entry["passed"] += 1
@@ -915,28 +965,55 @@ def evaluate_corpus_artifact(
                 skipped_count += 1
             else:
                 unknown_status_count += 1
-            receipt = receipts_by_case.get(case_id)
-            row_div_sha = f"sha256:{hashlib.sha256(f'{case_id}:{family}:{status}'.encode('utf-8')).hexdigest()}"
+
+        # A bad observation set already blocks the gate. Retain the status
+        # accounting above, but never let unvalidated evidence reach a waiver.
+        if (observations_digest is None or observations_digest != corpus_meta.get("runtime_observations_digest")
+                or recomputed_digest != claimed_digest or corpus_meta.get("lockstep_topology") != "triad"):
+            continue
+        obs = row["runtime_observations"]
+        node = obs["node"]
+        delta_ms = max(leg["elapsed_ms"] - node["elapsed_ms"] for leg in obs.values())
+        slow = delta_ms > timing_budget_ms
+        if slow:
+            timing_anomalies.append({
+                "case_id": case_id, "family": family, "node_ms": node["elapsed_ms"],
+                "product_ms": obs["franken-engine-native"]["elapsed_ms"],
+                "bun_ms": obs["bun"]["elapsed_ms"], "delta_ms": delta_ms,
+            })
+        interrupted = any(leg["termination_kind"] != "exited" or leg["timed_out"]
+                          or leg["stdout_truncated"] or leg["stderr_truncated"] for leg in obs.values())
+        # The micro-corpus score follows Node. This gate additionally requires
+        # the configured Bun leg to agree with the same observable bytes.
+        mismatch = any(leg[k] != value for leg in obs.values() for k, value in node.items() if k != "elapsed_ms")
+        if status == "pass" and not (mismatch or slow or interrupted):
+            continue
+        binding = json.dumps([observations_digest, case_id, family, status], separators=(",", ":")).encode()
+        row_div_sha = "sha256:" + hashlib.sha256(b"clv_corpus_divergence_v1:" + binding).hexdigest()
+        if interrupted:
+            ok_rec, rec_detail = False, "incomplete runtime observations cannot be waived"
+        else:
             ok_rec, rec_detail = verify_divergence_receipt(
-                receipt,
-                case_id=case_id,
-                family=family,
-                divergence_sha256=row_div_sha,
-                now_utc=now_utc,
+                receipts_by_case.get(case_id), case_id=case_id, family=family, divergence_sha256=row_div_sha,
+                now_utc=now_utc, require_timing_waiver=slow,
             )
-            if ok_rec:
-                receipted_failures.append(case_id)
-                logger.emit(
-                    "receipt_verified",
-                    case_id=case_id,
-                    family=family,
-                    divergence_class="acceptable",
-                    details={"detail": rec_detail},
-                )
-            else:
-                unreceipted_failures.append(case_id)
+        divergences.append({
+            "case_id": case_id, "family": family, "status": status, "runtime_mismatch": mismatch,
+            "timing_anomaly": slow, "divergence_sha256": row_div_sha,
+            "receipt_verified": ok_rec, "receipt_detail": rec_detail,
+        })
+        if case_id in receipts_by_case:
+            logger.emit("receipt_verified", case_id=case_id, family=family,
+                        divergence_class="acceptable" if ok_rec else "blocking",
+                        details={"verified": ok_rec, "detail": rec_detail})
+        if ok_rec:
+            receipted_failures.append(case_id)
+        else:
+            unreceipted_failures.append(case_id)
 
     total_cases = len(per_test)
+    if unreceipted_failures:
+        blocking_reasons.append(f"unreceipted blocking divergences: {len(unreceipted_failures)}")
     if errored_count > 0:
         blocking_reasons.append(f"corpus contains {errored_count} errored test case(s)")
     if unknown_status_count > 0:
@@ -1007,33 +1084,32 @@ def evaluate_corpus_artifact(
         for band, counts in sorted(band_totals.items())
     }
 
-    if overall_pct < overall_min_pct:
+    if not meets_percentage(passed_count, total_cases, overall_min_pct):
         blocking_reasons.append(f"overall pass rate {overall_pct:.2f}% < required {overall_min_pct:.2f}%")
     for fam, info in per_family_scores.items():
-        if info["pass_rate_pct"] < family_min_pct:
+        if not meets_percentage(info["passed"], info["total"], family_min_pct):
             blocking_reasons.append(f"family `{fam}` pass rate {info['pass_rate_pct']:.2f}% < floor {family_min_pct:.2f}%")
     for band, floor in sorted(band_thresholds.items()):
         band_info = per_band_scores.get(band)
         if band_info is None:
             blocking_reasons.append(f"required band `{band}` missing from corpus")
-        elif band_info["pass_rate_pct"] < floor:
+        elif not meets_percentage(band_info["passed"], band_info["total"], floor):
             blocking_reasons.append(f"band `{band}` pass rate {band_info['pass_rate_pct']:.2f}% < floor {floor:.2f}%")
 
     if baseline_path is not None:
-        if not baseline_path.is_file():
-            blocking_reasons.append(f"missing baseline artifact: {baseline_path}")
-        else:
-            try:
-                baseline_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
-                blocking_reasons.extend(
-                    compare_against_baseline(
-                        overall_pct,
-                        {f: v["pass_rate_pct"] for f, v in per_family_scores.items()},
-                        baseline_doc,
-                    )
+        try:
+            baseline_doc = _read_gate_input(baseline_path, "baseline artifact")
+            if baseline_doc is None:
+                raise ValueError("baseline must be a JSON object")
+            blocking_reasons.extend(
+                compare_against_baseline(
+                    overall_pct,
+                    {f: v["pass_rate_pct"] for f, v in per_family_scores.items()},
+                    baseline_doc,
                 )
-            except (OSError, json.JSONDecodeError) as err:
-                blocking_reasons.append(f"malformed baseline JSON: {err}")
+            )
+        except ValueError as err:
+            blocking_reasons.append(str(err))
 
     threshold_met = len(blocking_reasons) == 0
     logger.emit(
@@ -1059,6 +1135,8 @@ def evaluate_corpus_artifact(
         extra={
             "corpus_path": str(corpus_path),
             "result_digest": recomputed_digest,
+            "runtime_observations_digest": observations_digest,
+            "divergences": divergences,
             "total_cases": total_cases,
             "passed_cases": passed_count,
             "failed_cases": failed_count,
@@ -1187,27 +1265,25 @@ def _diff_directory_snapshots(before: dict[str, dict], after: dict[str, dict]) -
 
 
 def _resolve_runtime_command(runtime: str, franken_node_bin: str | None = None) -> list[str] | None:
-    if runtime == "node":
-        exe = shutil.which("node")
-        return [exe] if exe else None
-    if runtime == "bun":
-        exe = shutil.which("bun")
-        return [exe, "run"] if exe else None
-    if runtime == "franken-node":
+    flags = {
+        "node": [],
+        "bun": ["run"],
+        "franken-node": ["run", "--policy", "legacy-risky", "--console-only"],
+    }
+    if runtime not in flags:
+        return None
+    # Explicit selection is exclusive. Anchor paths before changing the guest cwd.
+    if runtime == "franken-node" and franken_node_bin is not None:
+        candidates = [Path(franken_node_bin)]
+    else:
         candidates = []
-        if franken_node_bin:
-            candidates.append(Path(franken_node_bin))
-        candidates.extend(
-            [
-                ROOT / "target" / "release" / "franken-node",
-                ROOT / "target" / "debug" / "franken-node",
-            ]
-        )
-        for cand in candidates:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return [str(cand), "run", "--policy", "legacy-risky", "--console-only"]
-        exe = shutil.which("franken-node")
-        return [exe, "run", "--policy", "legacy-risky", "--console-only"] if exe else None
+        if runtime == "franken-node":
+            candidates.extend(ROOT / "target" / profile / runtime for profile in ("release", "debug"))
+        if exe := shutil.which(runtime):
+            candidates.append(Path(exe))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return [str(candidate.absolute()), *flags[runtime]]
     return None
 
 
@@ -1300,6 +1376,8 @@ def run_live_lockstep_fixtures(
     overall_min_pct: float = DEFAULT_OVERALL_MIN_PCT,
     family_min_pct: float = DEFAULT_FAMILY_FLOOR_PCT,
     baseline_report: dict | None = None,
+    baseline_path: Path | None = None,
+    receipts_path: Path | None = None,
     jsonl_log_path: Path | None = None,
     output_artifact_path: Path | None = None,
     trace_id: str | None = None,
@@ -1342,6 +1420,19 @@ def run_live_lockstep_fixtures(
     ]
     if missing_runtimes:
         blocking_reasons.append(f"missing required runtime executable(s): {sorted(missing_runtimes)}")
+    try:
+        if receipts_path is not None:
+            if receipts_by_case is not None:
+                raise ValueError("specify only one source of divergence receipts")
+            receipts_by_case = _read_receipts(receipts_path)
+        if baseline_path is not None:
+            if baseline_report is not None:
+                raise ValueError("specify only one baseline source")
+            baseline_report = _read_gate_input(baseline_path, "baseline artifact")
+        if baseline_path is not None or baseline_report is not None:
+            _baseline_scores(baseline_report)
+    except ValueError as err:
+        blocking_reasons.append(str(err))
     if blocking_reasons:
         return _finalize_gate_report(
             tid,
@@ -1445,10 +1536,10 @@ def run_live_lockstep_fixtures(
 
     if blocking_cases:
         blocking_reasons.append(f"unreceipted blocking divergences: {blocking_cases}")
-    if overall_pct < overall_min_pct:
+    if not meets_percentage(passed_total, len(case_results), overall_min_pct):
         blocking_reasons.append(f"overall pass rate {overall_pct:.2f}% < required {overall_min_pct:.2f}%")
     for fam, info in per_family_scores.items():
-        if info["pass_rate_pct"] < family_min_pct:
+        if not meets_percentage(info["passed"], info["total"], family_min_pct):
             blocking_reasons.append(f"family `{fam}` pass rate {info['pass_rate_pct']:.2f}% < floor {family_min_pct:.2f}%")
     blocking_reasons.extend(
         compare_against_baseline(
@@ -1632,7 +1723,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--baseline", type=Path, default=None, help="Previous baseline JSON for non-regression check")
     parser.add_argument("--receipts", type=Path, default=None, help="JSON file containing signed/hashed divergence receipts")
-    parser.add_argument("--min-corpus-cases", type=int, default=DEFAULT_MIN_CORPUS_CASES)
+    parser.add_argument("--min-corpus-cases", type=int, default=DEFAULT_MIN_CORPUS_CASES,
+                        help="raise the corpus minimum above the policy floor of 1000")
     parser.add_argument("--timing-budget-ms", type=float, default=DEFAULT_TIMING_BUDGET_MS)
     parser.add_argument("--execute-live", action="store_true", help="Run live multi-runtime lockstep fixtures")
     parser.add_argument("--fixtures-dir", type=Path, default=None, help="Directory of *.js fixtures for --execute-live")
@@ -1650,7 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.evaluate_corpus),
             baseline_path=args.baseline,
             receipts_path=args.receipts,
-            min_corpus_cases=args.min_corpus_cases,
+            min_corpus_cases=max(POLICY_TARGET_CORPUS_CASES, args.min_corpus_cases),
             timing_budget_ms=args.timing_budget_ms,
             jsonl_log_path=args.jsonl_log,
             output_artifact_path=args.output_artifact,
@@ -1672,19 +1764,12 @@ def main(argv: list[str] | None = None) -> int:
         runtimes = [r.strip() for r in args.runtimes.split(",") if r.strip()]
         runtime_commands = {rt: _resolve_runtime_command(rt, args.franken_node_bin) for rt in runtimes}
         fixtures = _load_fixtures_dir(args.fixtures_dir) if args.fixtures_dir and args.fixtures_dir.is_dir() else []
-        receipts_map: dict[str, dict] = {}
-        if args.receipts and args.receipts.is_file():
-            loaded = json.loads(args.receipts.read_text(encoding="utf-8"))
-            for item in loaded.get("receipts", loaded) if isinstance(loaded, dict) else loaded:
-                if isinstance(item, dict) and item.get("case_id"):
-                    receipts_map[str(item["case_id"])] = item
-        baseline_doc = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline and args.baseline.is_file() else None
         report = run_live_lockstep_fixtures(
             fixtures,
             runtime_commands=runtime_commands,
-            receipts_by_case=receipts_map,
+            receipts_path=args.receipts,
             timing_budget_ms=args.timing_budget_ms,
-            baseline_report=baseline_doc,
+            baseline_path=args.baseline,
             jsonl_log_path=args.jsonl_log,
             output_artifact_path=args.output_artifact,
         )

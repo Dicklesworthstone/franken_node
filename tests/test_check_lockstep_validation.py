@@ -397,11 +397,43 @@ class TestExecutableLockstepPrimitives(unittest.TestCase):
         self.assertTrue(any("overall pass rate regressed" in r for r in regs))
         self.assertTrue(any("family `fs` regressed" in r for r in regs))
 
+    def test_baseline_corpus_layout_and_bad_scores(self):
+        baseline = {
+            "totals": {"overall_pass_rate_pct": 96.5},
+            "api_families": [{"family": "fs", "pass_rate_pct": 91}],
+        }
+        self.assertEqual(clv.compare_against_baseline(96.5, {"fs": 91}, baseline), [])
+        regressions = clv.compare_against_baseline(96.4, {"other": 100}, baseline)
+        self.assertEqual(len(regressions), 2)
+        self.assertIn("missing from current run", regressions[1])
+        for value in (None, True, "99", -0.1, 100.01, float("nan"), float("inf"), 10**400):
+            with self.subTest(value=value):
+                for doc in ({"overall_pass_rate_pct": value}, {"per_family_scores": {"fs": value}}):
+                    self.assertTrue(clv.compare_against_baseline(100, {"fs": 100}, doc))
+
+    def test_corpus_rejects_ambiguous_evidence_even_with_matching_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "baseline.json"
+            baseline.write_text('{"overall_pass_rate_pct":100,"overall_pass_rate_pct":0}', encoding="utf-8")
+            receipts = Path(tmp) / "receipts.json"
+            receipts.write_text('[{"case_id":"a"},{"case_id":"a"}]', encoding="utf-8")
+            report = clv.evaluate_corpus_artifact(baseline_path=baseline, receipts_path=receipts)
+            self.assertFalse(report["passed"])
+            self.assertTrue(any("duplicate JSON key" in r for r in report["blocking_reasons"]))
+            self.assertTrue(any("duplicate divergence receipt" in r for r in report["blocking_reasons"]))
+
     def test_checked_in_corpus_digest_and_honest_core_floor_gate(self):
         report = clv.evaluate_corpus_artifact(clv.DEFAULT_CORPUS_RESULTS_PATH)
         # Digest matches recomputed SHA-256 over all 560 rows
         self.assertEqual(report["total_cases"], 560)
         self.assertFalse(any("result_digest" in r for r in report["blocking_reasons"]))
+        measured = json.loads(clv.DEFAULT_CORPUS_RESULTS_PATH.read_text())
+        self.assertEqual(report["runtime_observations_digest"], measured["corpus"]["runtime_observations_digest"])
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("required minimum 1000" in r for r in report["blocking_reasons"]))
+        self.assertEqual(report["timing_anomalies_count"], 559)
+        self.assertEqual(len(report["unreceipted_failures"]), 559)
+        self.assertEqual(sum(d["runtime_mismatch"] for d in report["divergences"]), 15)
         self.assertGreaterEqual(report["overall_pass_rate_pct"], 95.0)
         # Honest gate: core band is currently 98.03% < 99.0%, so gate MUST report FAIL (never weaken threshold)
         if report["per_band_scores"]["core"]["pass_rate_pct"] < 99.0:
@@ -430,6 +462,14 @@ class TestExecutableLockstepPrimitives(unittest.TestCase):
             self.assertTrue(any("undersized corpus" in r for r in report["blocking_reasons"]))
             self.assertTrue(any("result_digest integrity mismatch" in r for r in report["blocking_reasons"]))
 
+    def test_corpus_cli_cannot_reduce_the_policy_floor(self):
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--evaluate-corpus", "--min-corpus-cases", "1", "--json"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("undersized corpus: 560 cases < required minimum 1000", json.loads(run.stdout)["blocking_reasons"])
+
     def test_corpus_gate_enforces_zero_errored_totals_parity_and_declared_bands(self):
         def make_doc(rows: list[dict], totals: dict | None = None) -> dict:
             if totals is None:
@@ -440,16 +480,32 @@ class TestExecutableLockstepPrimitives(unittest.TestCase):
                     "errored_test_cases": sum(1 for r in rows if r.get("status") == "error"),
                     "skipped_test_cases": sum(1 for r in rows if r.get("status") == "skip"),
                 }
-            return {
+            # A synthetic accounting control. Give it complete typed observations
+            # so the negative cases below exercise the intended gate independently.
+            stream = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            for row in rows:
+                row["runtime_observations"] = {
+                    runtime: {
+                        "exit_code": 0, "termination_kind": "exited", "timed_out": False, "elapsed_ms": 1,
+                        "stdout_digest": stream, "stderr_digest": stream, "stdout_bytes": 0, "stderr_bytes": 0,
+                        "stdout_truncated": False, "stderr_truncated": False,
+                    } for runtime in ("node", "bun", "franken-engine-native")
+                }
+            doc = {
                 "corpus": {
                     "provenance": "lockstep-oracle-run",
                     "result_digest": clv.compute_corpus_result_digest(rows),
-                    "reference_runtimes": [{"runtime_id": "node"}, {"runtime_id": "bun"}],
-                    "product_runtime": {"runtime_id": "franken-engine-native"},
+                    "lockstep_topology": "triad",
+                    "runtime_observations_schema_version": "ccg-runtime-observations-v1",
+                    "reference_runtimes": [{"runtime_id": rt, "version": "test"} for rt in ("node", "bun")],
+                    "product_runtime": {"runtime_id": "franken-engine-native", "version": "test"},
                 },
                 "totals": totals,
                 "per_test_results": rows,
             }
+            if all(row["status"] in ("pass", "fail") for row in rows):
+                doc["corpus"]["runtime_observations_digest"] = clv.compute_runtime_observations_digest(doc)
+            return doc
 
         def base_rows() -> list[dict]:
             rows: list[dict] = []
@@ -470,6 +526,61 @@ class TestExecutableLockstepPrimitives(unittest.TestCase):
             self.assertTrue(clean["passed"], clean["blocking_reasons"])
             self.assertEqual(clean["errored_cases"], 0)
 
+            for fault, expected in (("duplicate", "duplicate runtime observation"),
+                                    ("omitted", "missing an object"), ("missing_bun", "topology"),
+                                    ("changed", "runtime_observations_digest integrity mismatch"),
+                                    ("disagreement", "unreceipted blocking divergences")):
+                with self.subTest(fault=fault):
+                    doc = make_doc(base_rows())
+                    last = doc["per_test_results"][-1]
+                    if fault == "duplicate":
+                        last["test_id"] = doc["per_test_results"][0]["test_id"]
+                        doc["corpus"]["result_digest"] = clv.compute_corpus_result_digest(doc["per_test_results"])
+                    elif fault == "omitted":
+                        last.pop("runtime_observations")
+                    elif fault == "missing_bun":
+                        last["runtime_observations"].pop("bun")
+                    elif fault == "changed":
+                        last["runtime_observations"]["node"]["elapsed_ms"] += 1
+                    else:
+                        last["runtime_observations"]["bun"]["exit_code"] = 7
+                        doc["corpus"]["runtime_observations_digest"] = clv.compute_runtime_observations_digest(doc)
+                    corpus_file.write_text(json.dumps(doc), encoding="utf-8")
+                    rejected = clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60)
+                    self.assertFalse(rejected["passed"])
+                    self.assertTrue(any(expected in reason for reason in rejected["blocking_reasons"]))
+
+            # Precisely 100 ms of overhead is admissible. An additional
+            # millisecond needs an explicit waiver for this exact observation.
+            doc = make_doc(base_rows())
+            leg = doc["per_test_results"][-1]["runtime_observations"]["bun"]
+            receipts = Path(tmp) / "receipts.json"
+            now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+            def timed(elapsed, receipt=None):
+                leg["elapsed_ms"] = elapsed
+                doc["corpus"]["runtime_observations_digest"] = clv.compute_runtime_observations_digest(doc)
+                corpus_file.write_text(json.dumps(doc), encoding="utf-8")
+                if receipt:
+                    receipts.write_text(json.dumps({"receipts": [receipt]}), encoding="utf-8")
+                return clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60, now_utc=now,
+                                                    receipts_path=receipts if receipt else None)
+
+            self.assertTrue(timed(101)["passed"])
+            blocked = timed(102)
+            self.assertFalse(blocked["passed"])
+            divergence, = blocked["divergences"]
+            self.assertTrue(divergence["timing_anomaly"])
+            waiver = {
+                "case_id": "tc::zlib::0019", "family": "zlib", "receipt_id": "test-delay",
+                "divergence_sha256": divergence["divergence_sha256"], "approver": "test",
+                "reason": "explicit timing control", "expires_at_utc": "2026-01-02T00:00:00Z",
+            }
+            self.assertFalse(timed(102, waiver)["passed"])
+            waiver["allows_timing_anomaly"] = True
+            self.assertTrue(timed(102, waiver)["passed"])
+            self.assertFalse(timed(103, waiver)["passed"])
+
             # 1. Single errored row in edge band (overall 98.33%, edge 95% >= 90%) MUST fail closed
             errored_rows = base_rows()
             errored_rows[-1]["status"] = "error"
@@ -482,6 +593,10 @@ class TestExecutableLockstepPrimitives(unittest.TestCase):
             # 2. Tampered totals (claiming 0 failed when 1 failed) MUST fail closed
             failed_rows = base_rows()
             failed_rows[-1]["status"] = "fail"
+            corpus_file.write_text(json.dumps(make_doc(failed_rows)), encoding="utf-8")
+            failure = clv.evaluate_corpus_artifact(corpus_file, min_corpus_cases=60)
+            self.assertFalse(failure["passed"])
+            self.assertEqual(failure["unreceipted_failures"], ["tc::zlib::0019"])
             bad_totals = {
                 "total_test_cases": 60,
                 "passed_test_cases": 60,
@@ -525,6 +640,59 @@ class TestExecutableLockstepPrimitives(unittest.TestCase):
 
 class TestLiveRuntimeLockstepE2E(unittest.TestCase):
     """End-to-end tests executing real subprocesses over passing, harmless, blocking, slow, and receipted fixtures."""
+
+    def test_explicit_runtime_is_exclusive_and_anchored_to_the_calling_directory(self):
+        relative = os.path.relpath(sys.executable)
+        cmd = clv._resolve_runtime_command("franken-node", relative)
+        self.assertTrue(Path(cmd[0]).is_absolute())
+        self.assertTrue(Path(cmd[0]).samefile(sys.executable))
+        self.assertEqual(cmd[1:], ["run", "--policy", "legacy-risky", "--console-only"])
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / "franken-node"
+            candidate.write_text("not executable", encoding="utf-8")
+            for path in ("", str(candidate), str(candidate.with_name("missing"))):
+                with self.subTest(path=path):
+                    self.assertIsNone(clv._resolve_runtime_command("franken-node", path))
+
+    def test_live_cli_rejects_bad_inputs_before_running_any_fixture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "case.js").write_text("console.log(42);", encoding="utf-8")
+            for index, (flag, data, message) in enumerate((
+                ("--franken-node-bin", None, "missing required runtime"),
+                ("--receipts", None, "missing divergence receipts"),
+                ("--receipts", b"[", "malformed divergence receipts"),
+                ("--receipts", b'{"receipts":{}}', "receipts must be a list"),
+                ("--receipts", b'[{"case_id":" "}]', "nonempty case_id"),
+                ("--receipts", b'[{"case_id":"a"},{"case_id":"a"}]', "duplicate divergence receipt"),
+                ("--baseline", None, "missing baseline"),
+                ("--baseline", b'\xff', "malformed baseline"),
+                ("--baseline", b"null", "baseline must be a JSON object"),
+                ("--baseline", b"{}", "no pass rates"),
+                ("--baseline", b'{"overall_pass_rate_pct":99,"per_family_scores":{"fs":{}}}', "baseline pass rate"),
+                ("--baseline", b'{"api_families":[{"family":"fs","pass_rate_pct":99},{"family":"fs","pass_rate_pct":0}]}', "duplicate baseline family"),
+            )):
+                with self.subTest(flag=flag, message=message):
+                    path = root / f"input-{index}"
+                    if data is not None:
+                        path.write_bytes(data)
+                    log = root / f"events-{index}.jsonl"
+                    artifact = root / f"report-{index}.json"
+                    proc = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--execute-live", "--fixtures-dir", str(root),
+                         "--json", "--jsonl-log", str(log), "--output-artifact", str(artifact), flag, str(path)],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    report = json.loads(proc.stdout)
+                    self.assertFalse(report["passed"])
+                    self.assertTrue(any(message in r for r in report["blocking_reasons"]), report)
+                    self.assertEqual(json.loads(artifact.read_text())["blocking_reasons"], report["blocking_reasons"])
+                    events = [json.loads(line) for line in log.read_text().splitlines()]
+                    self.assertEqual(events, report["events"])
+                    self.assertEqual([e["event"] for e in events], [
+                        "lockstep_run_started", "artifact_written", "lockstep_run_completed",
+                    ])
 
     def _make_runtime_shim(self, path: Path, mode: str) -> Path:
         script = f"""#!/usr/bin/env python3
