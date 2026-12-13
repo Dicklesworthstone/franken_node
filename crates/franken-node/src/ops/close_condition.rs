@@ -3299,13 +3299,14 @@ fn verify_dsr_release_receipt_against_workspace(
     let consumption_authenticated = errors.is_empty();
     let qualifies_for_release =
         consumption_authenticated && core.verdict == OracleColor::Green && !l1_below_min;
-    if l1_below_min && !errors.iter().any(|e| e.contains("below release minimum")) {
-        if let Some(d) = recomputed_l1.as_ref() {
-            errors.push(format!(
-                "/dsr receipt L1 case_count {} is below release minimum {RELEASE_MIN_L1_CASES}",
-                d.case_count
-            ));
-        }
+    if l1_below_min
+        && !errors.iter().any(|e| e.contains("below release minimum"))
+        && let Some(d) = recomputed_l1.as_ref()
+    {
+        errors.push(format!(
+            "/dsr receipt L1 case_count {} is below release minimum {RELEASE_MIN_L1_CASES}",
+            d.case_count
+        ));
     }
     if consumption_authenticated && core.verdict != OracleColor::Green {
         errors.push(format!(
