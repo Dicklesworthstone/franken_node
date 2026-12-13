@@ -104,6 +104,10 @@ pub const L1_PROOF_CARRYING_ACCEPTANCE_SUBJECTS: &[&str] = &["fs.read", "fs.writ
 /// the embedded report (runtimes, checks, divergences) and fail closed on
 /// any declared↔derived mismatch — a declared "pass" is never trusted.
 pub const L1_LOCKSTEP_VERDICT_V1: &str = "franken-node/l1-lockstep-verdict/v1";
+/// Schema for the signed `/dsr` release completion receipt authenticated by
+/// `ops::close_condition` and `scripts/check_oracle_close_condition.py`
+/// (bd-reality-20260923-26n9r.62).
+pub const DSR_RELEASE_RECEIPT_V1: &str = "franken-node/dsr-release-receipt/v1";
 
 // ── Verifier & Evidence ────────────────────────────────────────────
 pub const VERIFIER_SDK_API: &str = "1.0.0";
@@ -282,6 +286,7 @@ pub fn all_versions() -> Vec<(&'static str, &'static str)> {
         ("l1_proof_carrying_effects", L1_PROOF_CARRYING_EFFECTS),
         ("l1_proof_carrying_effects_v2", L1_PROOF_CARRYING_EFFECTS_V2),
         ("l1_lockstep_verdict_v1", L1_LOCKSTEP_VERDICT_V1),
+        ("dsr_release_receipt_v1", DSR_RELEASE_RECEIPT_V1),
         // Verifier & Evidence
         ("verifier_sdk_api", VERIFIER_SDK_API),
         ("verifier_sdk_schema_tag", VERIFIER_SDK_SCHEMA_TAG),
