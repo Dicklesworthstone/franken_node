@@ -111,6 +111,9 @@ against hermetic packuments (`trust scan --deep --offline-registry-dir`) via
 | **Security auditor verifying claims** | [Trust-Native Primitives](#trust-native-primitives) → [Threat Model](#threat-model) → [Cryptographic Primitives](#cryptographic-primitives) → [Reproduction Playbook](#reproduction-playbook) → [Verifier SDK](#verifier-sdk) |
 | **Architect making a build-vs-buy decision** | [Design Philosophy](#design-philosophy) → [The Trust Gradient](#the-trust-gradient) → [The Engine-Split Contract](#the-engine-split-contract) → [Limitations](#limitations) |
 | **CI/SRE wiring it into pipelines** | [Integration Patterns](#integration-patterns) → [Structured Logging and Observability](#structured-logging-and-observability) → [Doctor Walkthrough](#doctor-walkthrough) |
+| **Maintainer porting a package** | [Find the operation in source](#find-the-operation-in-source) → [Follow a package through resolution](#follow-a-package-through-resolution) → [Compare installed packages offline](#compare-installed-packages-offline) |
+| **On call after a failed run** | [Read a native parser refusal](#read-a-native-parser-refusal) → [Reconstruct an interrupted request](#reconstruct-an-interrupted-request) → [Inspect an inventory without repairing it](#inspect-an-inventory-without-repairing-it) |
+| **Engine contributor measuring JavaScript behavior** | [Run a Test262 slice](#run-a-test262-slice) → [Interpret the case log](#interpret-the-case-log) → [The Close-Condition Oracle](#the-close-condition-oracle) |
 
 ---
 
@@ -872,6 +875,86 @@ own trusted signer.
 Packaging profiles (`local`, `dev`, `enterprise`) live in
 [`packaging/profiles.toml`](packaging/profiles.toml) and govern installer
 metadata, not runtime behavior.
+
+### Read a native parser refusal
+
+Imagine a dependency fails before the first log message. Does the engine
+reject its syntax, or did the parser run out of tokens? Both attempts can
+return exit code 1 with empty guest output. The answer determines whether
+to minimize a source fragment or investigate the cost of parsing the module.
+
+Try three inputs in a fresh directory with `franken-node` and `jq` on
+`PATH`. The subshell keeps the example's operator state separate from the
+project. Each `run` is expected to fail. Save stdout for JSON and leave
+the CLI diagnostics on stderr.
+
+```bash
+(
+  set -eu
+  lab="$(mktemp -d)"
+  export XDG_STATE_HOME="$lab/state"
+  mkdir "$lab/project"
+  cd "$lab/project"
+  franken-node init --profile balanced --out-dir . --json | jq .command
+  printf '%s\n' "console.log('hello');" > app.js
+  printf '%s\n' "function incomplete( {" > invalid.js
+  printf '%s\n' "console.log('unreachable'); continue;" > early.js
+
+  FRANKEN_NODE_RUNTIME_MAX_PARSE_TOKENS=1 franken-node run app.js \
+    --policy balanced --runtime franken-engine --json > ../limit.json || test "$?" -eq 1
+  franken-node run invalid.js --policy balanced --runtime franken-engine \
+    --json > ../invalid.json || test "$?" -eq 1
+  franken-node run early.js --policy balanced --runtime franken-engine \
+    --json > ../early.json || test "$?" -eq 1
+
+  jq '{refusal_stage, tokens: .receipt.parser_budget.max_token_count,
+       effects: .host_effect_ledger.effect_count, captured_output}' \
+    ../limit.json ../invalid.json ../early.json
+  franken-node ops incident-coverage --json |
+    jq '{authenticated_parser_refusals, authenticated_receipts,
+         unresolved_native_sessions, retained_population_complete, source_errors}'
+  printf 'Private example directory %s\n' "$lab"
+)
+```
+
+| Input | `refusal_stage` | Token ceiling | `effects` | What happened |
+|---|---|---:|---|---|
+| `app.js` | `frozen_module_parse_limit` | 1 | `null` | Valid source exhausts its budget during module preparation. |
+| `invalid.js` | `frozen_module_parse` | 65,536 | `null` | The parser reaches the end of an unfinished declaration. |
+| `early.js` | `traced_entry_parse` | 65,536 | `0` | A static check rejects `continue` outside a loop. The engine already allocated a trace. |
+
+**The difference between `null` and `0` matters.** Here `jq` projects an
+absent ledger as `null`. The first two runs have no final engine ledger to
+count. In the third, the worker supplies a signed empty ledger. Its list of
+entries is empty, the four effect counters are zero, and the chain head is
+the initial all-zero digest. The preceding `console.log` never executes.
+
+The [native dispatcher](crates/franken-node/src/ops/engine_dispatcher.rs)
+classifies failures at the point where they occur. `frozen_module_parse`
+identifies source preparation. `entry_parse` and `traced_entry_parse`
+distinguish entry checks before and after trace allocation. A `_limit`
+suffix identifies resource exhaustion at the corresponding stage. A
+guest throwing an error with the same words cannot set this field.
+Parsing a later import during guest execution falls outside this category.
+
+For a persisted refusal, compare `refusal_stage` with
+`dispatch.invocation_settings.parser_refusal` and the parser budget in the
+receipt with the one in the invocation settings. The parent checks the raw
+worker response before accepting the refusal. Guest output, admitted host
+activity or a replay payload conflicts with the claim that execution never
+started. When the stage requires a ledger, the parent also verifies its
+signature against the session identity. These checks occur before the CLI
+renders JSON. Reading the JSON alone cannot authenticate a copied file.
+
+In this example `ops incident-coverage` reports `authenticated_parser_refusals: 2`,
+`authenticated_receipts: 1` and `unresolved_native_sessions: 2`.
+The [coverage calculation](crates/franken-node/src/main.rs)
+checks each early refusal against the signed denial, receipt snapshot,
+protected session identity, project admission, failed worker outcome and
+empty provider journal. This explains the missing ledger. It leaves the
+supervisor's effect status unknown, so `retained_population_complete` stays
+false even with `source_errors: []`. The traced refusal follows the signed
+run-record path. None of the three provides a replay of guest execution.
 
 ---
 
@@ -2893,6 +2976,77 @@ recorded decision trace under a different policy's thresholds with the
 labelled `synthetic` executor. It does not execute the program again, and
 the bundle itself is unchanged.
 
+### Reconstruct an interrupted request
+
+Suppose a job writes a marker file, issues an HTTP request, then writes a
+second marker from the response callback. You find the first marker, the
+server saw a request, and the second marker is missing. Before retrying,
+identify the original session and see how far its supervisor got.
+
+```bash
+franken-node incident sessions --project . --json |
+  jq '{source_errors, sessions: [.records[] | {
+    session: .admission.session_nonce, status, outcome: .outcome.kind,
+    admitted: .durable_journal.admitted_provider_calls,
+    returned: .durable_journal.returned_provider_calls,
+    indeterminate: .durable_journal.indeterminate_provider_calls,
+    partial_tail: .durable_journal.trailing_partial_record
+  }]}'
+```
+
+The [interruption tests](crates/franken-node/tests/run_console_exit_e2e.rs)
+exercise this sequence with a loopback server that holds the response open.
+After the request reaches the server, the supervisor has two admissions
+and one return. The file write accounts for that return. The network call
+accounts for the one indeterminate operation.
+
+| Where observation stopped | Original `run` terminal state | What `incident sessions` can establish |
+|---|---|---|
+| Supervisor times out while the worker waits | `timeout_indeterminate` | Signed `interrupted` outcome, `terminal_observation` |
+| Worker exits before returning a result | `worker_exit_indeterminate` | Signed `interrupted` outcome, `terminal_observation` |
+| Supervisor dies before signing an outcome | No terminal receipt | `pending_liveness_unknown` with the retained journal prefix |
+
+Two admissions minus one recorded return leaves one question for the
+operator. Did the downstream service commit the operation? Even a complete
+journal of the supervisor's observations cannot answer that. Check the
+service's request log or idempotency record before repeating a mutation.
+A missing callback only tells you where the guest stopped making observable
+progress. Preserve the session export even when there is no completed run
+to bundle.
+
+### Inspect an inventory without repairing it
+
+The inventory database makes sessions searchable. The separately signed
+admission body describes what the supervisor admitted. Keeping both lets
+an operator investigate a missing row while preserving evidence of a
+disagreement. A readable row that contradicts a signed admission stops
+export. Choosing whichever copy looks more convenient would hide the
+disagreement.
+
+The [inventory reader](crates/franken-node/src/ops/native_session_inventory.rs)
+has to account for the database's own locking protocol. Even opening a
+schema can start a fresh database generation and write its identity into a
+coordination file. During inspection the reader holds the existing namespace
+gate, opens the private database without following a final symlink on Unix,
+and takes a shared lease on the existing generation. The database handle
+must then open against the same file identity. Copying identical SQLite
+bytes into a replacement file cannot establish that identity.
+
+| Observation | How to interpret the export |
+|---|---|
+| `matched` | The database projection agrees with the authenticated admission. Check the terminal observation separately. |
+| `missing_database` or `missing_admission` | The retained signed body provides the admission. Preserve the reported gap alongside the export. |
+| `unreadable_database` | Read `inventory_diagnostic`. The signed evidence was usable despite a diagnosed projection failure. |
+| A busy gate, absent lease for a present database, unsafe path or identity mismatch | Inspection stops. Keep the database and its coordination files together and investigate the cause. |
+
+For example, the reader confirms a missing `native_sessions` table by
+querying the catalog on the same connection. For a malformed file header
+it requires exclusive access, checks for a write-ahead log, shared memory
+or rollback journal, and reads the header again from the same file identity.
+A recovery sidecar could contain competing evidence. The reader refuses
+that combination. `ops session-inventory recover` is a separate operation
+that can write authenticated outcomes back to the inventory.
+
 ---
 
 ## Epoch Transition Barrier
@@ -3817,6 +3971,15 @@ Common integrations:
 
 ### CI/CD pipelines
 
+The following YAML illustrates an application team's integration. For this
+repository, `/dsr` runs CI and release automation. The workflow files here
+serve as static references. To check the CLI documentation locally with a
+built binary, run `python3 scripts/check_readme_cli_drift.py --bin "$(command -v franken-node)" --json`.
+It walks the command tables and queries the binary's help. The
+[quick example](scripts/check_readme_quick_example.sh) and the
+[offline trust scenario](scripts/demo_readme_scenario.sh) exercise behavior.
+Each script accepts the binary path as its first argument.
+
 ```yaml
 # GitHub Actions: audit + default Bun+franken dyad (not L1 Node spec)
 - name: franken-node migration audit
@@ -4115,6 +4278,39 @@ the candidate's compiled source pair with `ops health-check --json` before it
 stages a project and records the probe, expected commits and binary digest.
 This check compares build metadata and does not attest the build itself.
 
+#### Count the projects in a comparison
+
+The [project directory](fixtures/compatibility/projects) contains **179
+projects in 30 manifests**. The default `corpus.json` selects 42 of them.
+Check the denominator before comparing rates across runs. The same loader
+that prepares a campaign can validate every manifest and check for duplicate
+case IDs without launching a runtime.
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+from scripts.project_compat_runner import load_corpus_directory
+
+root = Path("fixtures/compatibility/projects")
+corpus = load_corpus_directory(root)
+print(len(list(root.glob("*.json"))), "manifests")
+print(len(corpus["cases"]), "unique projects")
+PY
+```
+
+In the report, `corpus_case_count` describes the loaded collection and
+`selected_case_count` describes the subset requested with `--case`.
+For a complete `--policy all` campaign, 179 projects yield 537 native
+policy observations. The same reference results are used across profiles.
+Count the projects once when describing the size of the corpus.
+
+#### Reference collection at revision `003fa30b4`
+
+The counts in this paragraph apply to the
+[pinned collection](https://github.com/Dicklesworthstone/franken_node/tree/003fa30b4/fixtures/compatibility/projects).
+Its scope excludes the binary filter and two linked-package projects
+described below.
+
 The artifact directory must be new. Without an input option the runner selects
 only `projects/corpus.json`.
 The full collection currently contains 176 cases in 28 manifests. The first
@@ -4131,6 +4327,8 @@ pinned Node 22.14.0 on some Blob, dotenv and Web stream cases; no one version is
 currently qualified for the whole collection. These project results are separate
 from the historical 560-case compatibility score. A test double or a reference-only
 run supplies no native compatibility proof.
+
+#### Capture a text project with ordinary files
 
 To compare a local application with its installed dependencies, save a capture
 contract such as `case.json` for an application that prints `42`:
@@ -4158,6 +4356,455 @@ empty directories cannot be staged. Each runtime starts in its own copy.
 Replay from `/tmp/answer-comparison/corpus.json` with `--corpus` and supply
 the original report's `corpus_sha256` to `--expect-corpus-sha256` to verify
 the frozen inputs and expectations before the next run.
+
+#### Capture binary data and linked packages
+
+The runner has two explicit representations for inputs outside that
+ordinary-file example.
+
+* **Bytes.** In the [binary filter](fixtures/compatibility/projects/binary-io.corpus.json),
+  `{"base64":"AP8="}` represents the two header bytes `00 ff`. The filter
+  appends four stdin bytes and writes the frame to stdout. The expected
+  stdout is `00 ff 80 00 c1 fe` and stderr is `00 c1`. Decoding the streams
+  as text could collapse distinct invalid byte sequences into the same
+  replacement character. The comparator checks the bytes. Capture uses
+  the binary form for invalid UTF-8 or embedded NULs.
+* **Package links.** The [workspace fixtures](fixtures/compatibility/projects/workspace-links.corpus.json)
+  describe each logical package path and its physical target in
+  `package_links`. Capture both the link and the target tree, including
+  its `package.json`. Link text must be the canonical relative path.
+  Add `--frozen-module-symlinks` to the runner to exercise native contained
+  links for those cases. The limit of 256 entries counts files and links
+  together. The 1 MiB file budget counts decoded bytes.
+
+The workspace examples test opposite requirements for module identity.
+The npm example needs the application and its worker to share one counter.
+An increment through the worker must make the application print `42`.
+The pnpm example needs two physical versions of `@fixture/value` to
+stay distinct. The service and application should print `service-v1 app-v2`.
+A cache keyed only by the requested package name cannot distinguish those
+versions. A cache keyed only by the spelling of a path can instantiate the
+same workspace package twice.
+
+Run the two projects with Node and Bun as independent references. This
+command requires both reference executables on `PATH`.
+
+```bash
+results="$(mktemp -d)"
+python3 scripts/project_compat_runner.py \
+  --corpus fixtures/compatibility/projects/workspace-links.corpus.json \
+  --bin "$(command -v franken-node)" --node "$(command -v node)" --bun "$(command -v bun)" \
+  --policy all --frozen-module-symlinks --compare-filesystem \
+  --artifacts-dir "$results/workspaces"
+jq '.results[] | {id, profiles: (.profiles | map_values({
+  verdict, contained_links: .candidate.frozen_module_symlinks_override
+}))}' "$results/workspaces/report.json"
+```
+
+The runner adds `--frozen-modules --frozen-module-symlinks` to the native
+command for cases declaring package links. Check
+`frozen_module_symlinks_override` when comparing results. Under the
+default link policy these fixtures can stop at `ERR_UNSUPPORTED_MODULE_FILE`
+before session admission. That diagnostic describes a refusal to follow a
+link. It says nothing about where the target actually resides. Use the
+contained-link mode to test resolution inside the captured tree.
+
+#### Compare final workspace effects
+
+`--compare-filesystem` takes bounded snapshots before and after each
+execution. The [observer](scripts/project_workspace_effects.py) sorts the
+union of paths, then retains entries whose type, mode, size or content
+digest differs. It hashes a link's target text without following the link.
+Each snapshot allows 4,096 entries, 16 MiB of file and link data and
+64 levels below the root. An incomplete observation cannot establish an
+empty delta.
+
+Look at `filesystem_delta.comparison_scope` before interpreting
+`comparison_delta`. The observer skips Git metadata and the root
+`.franken-node` directory. For a captured subdirectory entry, the runner
+retains changes to that entry's own `.franken-node` directory separately
+when the boundary is absent or a directory in both snapshots. A file or
+link at the boundary remains in the comparison. Two equal final snapshots
+can hide a temporary file created and removed during execution. For the
+order of admitted operations, inspect the [session journal](#reconstruct-an-interrupted-request).
+
+#### Read a project verdict
+
+Start with `provenance_errors` and check that all selected projects have
+results. Then open the failing row in `report.json`. A shared reference
+problem can affect every policy for the same project.
+
+| Verdict | What to inspect first |
+|---|---|
+| `ERROR` | Setup, missing evidence or an incomplete filesystem observation. Check the watchdog receipt before interpreting guest behavior. |
+| `REFERENCE_FAILED` | The selected references failed a frozen expectation. Inspect the reference `differences` and recorded versions. |
+| `INCONCLUSIVE` | The reference observations diverged. `reference_disagreements` lists the channels on which they differed. |
+| `FAIL` in a profile | The candidate differed after the references passed. Inspect its exit, stream hashes, declared files and any filesystem delta. |
+| `PASS` | The observations matched for this case and policy under the recorded inputs and comparison scope. |
+
+The summary groups `ERROR`, `REFERENCE_FAILED` and `FAIL` under
+`failing_cases`. It counts `INCONCLUSIVE` separately. For a completed
+three-policy project, the runner takes the first applicable verdict in
+this order, from `ERROR` through `REFERENCE_FAILED`, `FAIL`, `INCONCLUSIVE`
+and finally `PASS`. Read the individual profiles before attributing an
+overall failure to a language feature.
+
+#### Trace a missing output file
+
+The [filesystem round trip](fixtures/compatibility/projects/corpus.json)
+is a small example of why that distinction matters. The entry point
+calls a dependency and prints `wrote` after the call returns. The
+dependency reads `{"value":21}` from `input.json`, doubles the value and
+writes `{"answer":42}` with a trailing newline to `result.json`. The
+contract also requires `unexpected.txt` to stay absent.
+
+The comparison below expects a nonzero exit under the default grants.
+It uses the same inputs and references for all three profiles.
+
+```bash
+results="$(mktemp -d)"
+python3 scripts/project_compat_runner.py \
+  --case filesystem-json-roundtrip --policy all --compare-filesystem \
+  --bin "$(command -v franken-node)" --node "$(command -v node)" --bun "$(command -v bun)" \
+  --artifacts-dir "$results/write" || test "$?" -eq 1
+jq '.results[0].profiles | map_values({
+  verdict, exit: .candidate.exit_code, result: .candidate.files["result.json"],
+  changes: .candidate.filesystem_delta.comparison_delta.changed_paths,
+  differences: .candidate.differences
+})' "$results/write/report.json"
+```
+
+| Execution | Exit | Stdout | `result.json` | Compared paths changed |
+|---|---:|---|---|---:|
+| Node and Bun | 0 | `wrote` and a newline | 14 expected bytes | 1 each |
+| Native `legacy-risky` | 0 | `wrote` and a newline | 14 expected bytes | 1 |
+| Native `balanced` and `strict` | 1 | Empty | Absent | 0 each |
+
+Open the watchdog receipt at `candidate.receipt_path` for the balanced
+run and read the file named by `stderr_path`. The diagnostic
+`capability denied: fs:write` explains five differences at once. The write
+failed, so there is no result file, the final directory differs, the caller
+never printed `wrote`, stderr contains a diagnostic and the process exited
+with an error. The absence check for `unexpected.txt` still passes.
+The comparator keeps the failed verdict because the application contract
+requires the file. The policy decision can be correct at the same time.
+
+An import failure can also leave expected output files missing.
+In [the Unicode buffer fixture](fixtures/compatibility/projects/buffer-validation.corpus.json),
+`buffer-validation-esm-unicode-window` starts with an import of `node:fs`.
+If the engine reports `failed to lower module 'node:fs'`, read the rest
+of the message before investigating write permissions.
+
+The engine's `check_import_flow_bound` compares the highest information
+label the imported module can produce with the bound assumed by the
+importer. For example, a ceiling of `TopSecret` cannot flow to an
+`Internal` bound. The import fails before the application can use the
+module. A grant to write a particular path answers a separate question.
+The label describes a potential flow. It does not mean that the program
+read a secret or disclosed one.
+
+#### Separate a deadline from a guest failure
+
+The project runner gives each supervised execution 10,000 ms by default.
+The [watchdog](scripts/runtime_invoke_watchdog.py) records
+`wrapper_deadline_exceeded` when that clock runs out. The runtime's final
+exit code may then describe how the supervisor stopped it. A timeout alone
+cannot establish a deadlock or an unsupported API. With
+`--compare-filesystem`, an incomplete execution leaves the final workspace
+comparison incomplete too.
+
+To investigate, select the same ID with `--case`, pass the saved
+`corpus.json` through `--corpus`, and pin its digest with
+`--expect-corpus-sha256`. Keep the same executables, policy and comparison
+options. Use a fresh artifact directory and a separate deadline such as
+`--wall-time-ms 60000`. If this run reaches a write denial, you have a
+specific operation to inspect. If it produces the expected file and output,
+you have evidence for a different time budget. Preserve the original
+deadline result in either case.
+
+### Follow a package through resolution
+
+When a dependency works under Node and fails under a native policy, first
+separate **which file was selected**, **which bytes were captured** and
+**which operations were allowed**. A package version alone cannot answer
+any of those questions.
+
+The [conditional package fixture](fixtures/compatibility/projects/package-conditions.corpus.json)
+puts three paths through the resolver into one program. Run it from the
+repository root with both executables on `PATH`.
+
+```bash
+results="$(mktemp -d)"
+python3 scripts/project_compat_runner.py \
+  --corpus fixtures/compatibility/projects/package-conditions.corpus.json \
+  --bin "$(command -v franken-node)" --node "$(command -v node)" \
+  --policy all --compare-filesystem --artifacts-dir "$results/matrix"
+jq '.results[] | {id, profiles: (.profiles | map_values({
+  verdict, differences: .candidate.differences,
+  changed_paths: .candidate.filesystem_delta.changed_paths
+}))}' "$results/matrix/report.json"
+```
+
+The expected line is `development-worker esm cjs`. Each word tests a
+different decision in the same graph.
+
+1. The private import `#flavor` selects `development`, then `worker`,
+   reaching `worker.mjs` instead of either default branch.
+2. The package imports its own `conditional-app/adapter` export. The
+   active `worker` branch contains an `import` target, `adapter.mjs`.
+3. A CommonJS consumer calls `require` on that same package specifier.
+   The `require` target selects `adapter.cjs`.
+
+If the third word repeats the second, inspect how the resolver distinguishes
+the loading operation when it caches a result. If the first word is `default`,
+inspect the active conditions and the order of the nested branches. An
+empty `differences` list and zero changed paths are expected here. For a
+project that intentionally writes files, inspect the compared filesystem
+deltas. Matching output can coexist with a different file on disk.
+
+For an actual package run with a captured graph, inspect its `run --json`
+output. Save that output as `run.json` and use the following query.
+
+```bash
+jq '.receipt | {
+  graph: .native_module_graph.graph_input_hash,
+  inventory: .package_attribution.graph_input_hash,
+  packages: [.package_attribution.packages[]? | {
+    package_id, manifest_identity,
+    loaded: [.loaded_modules[]? | {origin_path, source_sha256}]
+  }]
+}' run.json
+```
+
+Require both graph hashes to be present and equal before comparing the two
+views. Match the manifest digest to the file at `manifest_identity.relative_path`
+and each source digest to the bytes at its recorded `origin_path` in the
+captured project. That identifies the package inputs. A package that imports
+`http` is a candidate for a network effect. Establishing which module actually
+made the call would also require a caller witness.
+
+#### Distinguish an incomplete graph from a syntax error
+
+The [source registry](crates/franken-node/src/supply_chain/module_source_registry.rs)
+compares the independently supplied graph digest with the captured input
+hash. It then checks whether the captured modules and their dependencies
+can be supplied to the engine. A matching digest can identify an incomplete
+graph exactly. For example, a module containing `eval(source)` can parse
+successfully while the analyzer cannot determine what the string will load.
+
+An `ERR_MODULE_REGISTRY_INCOMPLETE` diagnostic can name the unresolved
+request, an unanalyzed file or the first three analysis diagnostics with
+a count of additional findings. Start with the named importer and source
+location. A policy grant for file reads cannot tell the analyzer what
+source a computed string represents.
+
+There is a subtle case here. In strict mode, an illegal binding of
+`eval` can trigger the analyzer's concern about dynamic code and also
+violate a language rule. When all dependency edges resolve and the only
+diagnostics are `JAVASCRIPT_PARSE_ERROR` or `DYNAMIC_CODE_OR_LOADER`,
+the [engine resolver](crates/franken-node/src/supply_chain/module_engine_resolver.rs)
+can ask the native parser to check the affected JavaScript modules.
+It checks each implicated module at most once in this pass. A confirmed
+syntax error or parser limit gives the caller a more specific refusal.
+A successful parse leaves the original graph refusal in force. This
+explains why two programs containing `eval` can have different outcomes
+in a [Test262 case log](#interpret-the-case-log).
+
+#### Check dependency policy
+
+Under `strict`, distinguish an untracked dependency from stale revocation
+information. `trust scan . --json` can create a card. Check its risk and
+the refresh result from `trust sync --force --json` separately. A scan
+alone cannot establish that the revocation information is fresh. A refresh
+can contact external services, so keep this step separate from an offline
+compatibility experiment.
+
+### Compare installed packages offline
+
+The [npm probe](scripts/probe_npm_ecosystem.sh) tests the directory entry
+point and eight package calls in one multi-dependency project. Use a trusted,
+unpacked tree with its transitive dependencies already present. Set
+`NODE_MODULES_DIR` to its absolute `node_modules` path. The offline option
+avoids fetching packages. These programs execute real code, and the Express
+case needs loopback networking. Use an isolated environment for the run.
+
+| Direct pins | What the guest exercises |
+|---|---|
+| `ms@2.1.3`, `minimist@1.2.8` | Duration parsing and formatting, option parsing and positional arguments |
+| `semver@7.6.3`, `dayjs@1.11.13` | Version ranges and ordering, calendar arithmetic and formatting |
+| `lodash@4.17.21`, `uuid@9.0.1` | Collection and string operations, identifier generation and validation |
+| `commander@12.1.0`, `express@4.21.2` | Explicit command arguments and a real HTTP request to an ephemeral loopback port |
+
+```bash
+out="$(mktemp -d)"
+status=0
+bash scripts/probe_npm_ecosystem.sh \
+  --bin "$(command -v franken-node)" \
+  --node-modules-dir "${NODE_MODULES_DIR:?set the trusted node_modules path}" \
+  --out-jsonl "$out/packages.jsonl" || status=$?
+printf 'Probe exit %s, results in %s\n' "$status" "$out"
+jq -s '{directory: .[] | select(.probe == "dir_entry") | .match,
+        packages: [.[] | select(.probe != "dir_entry") |
+                   {probe, version, match, node_exit, franken_exit}]}' \
+  "$out/packages.jsonl"
+```
+
+The probe checks each direct manifest name and version and hashes relative
+paths and file contents across the tree. It also records permitted relative
+executable links under `.bin`. Compare `modules_sha256` across runs to
+detect different transitive inputs. The digest identifies the tree supplied
+by the operator. Package provenance requires an independent trust decision.
+
+Node runs in a separate copy. The native leg uses `balanced` with
+`franken-engine`. Both processes must finish within their respective
+15-second and 20-second deadlines, exit zero and deliver complete output.
+The comparator checks nonempty stdout byte for byte before trimming it for
+display. Compare the two stdout digests when the displayed strings look
+identical. The UUID guest prints validity, version and length so fresh random
+identifiers have comparable results. Express must print
+`200 {"ok":true,"msg":"pong"}` followed by a newline.
+
+An all-pass report has nine rows. The directory case selects `dir_entry.js`
+through `package.json` and prints `dir-entry:60000`. It has its own verdict
+outside the eight-package denominator. A completed probe writes the rows
+even on a mismatch and exits nonzero. If setup failed before producing
+rows, inspect stderr before interpreting any package result.
+
+### Run a Test262 slice
+
+The [Test262 runner](scripts/run_test262_slice.py) asks how two real
+executables handle the same ECMAScript cases. Use it to narrow down a
+language failure before investigating a larger application. A Test262
+module can isolate a binding error without involving a package registry,
+a lockfile or an HTTP server.
+
+Use Python 3 with PyYAML, Git, `jq`, Node and a native build of
+`franken-node`. Start at the repository root with `TEST262_ROOT` set to the
+absolute path of a trusted [Test262 checkout](https://github.com/tc39/test262/tree/d0c1b4555b03dd404873fd6422a4b5da00136500)
+at `d0c1b4555b03dd404873fd6422a4b5da00136500`. Clear runtime overrides
+such as `NODE_OPTIONS`, `NODE_PATH` and `FRANKEN_NODE_RUNTIME_MAX_PARSE_TOKENS`.
+Each worker has a temporary project directory. Node retains its host
+permissions, so choose an isolated environment for the measurement.
+
+The first invocation below gives the health probe a local run record.
+The runner initializes its own worker projects. Both output paths point
+outside the source trees so the checked-in measurements stay intact.
+
+```bash
+(
+  set -eu
+  repo="$PWD"
+  bin="$(command -v franken-node)"
+  out="$(mktemp -d)"
+  printf 'Private results directory %s\n' "$out"
+  export XDG_STATE_HOME="$out/state"
+  mkdir "$out/project"
+  cd "$out/project"
+  "$bin" init --profile balanced --out-dir . --json | jq .command
+  printf '%s\n' 'console.log(42);' > check.js
+  "$bin" run check.js --policy balanced --runtime franken-engine --console-only
+  "$bin" ops health-check --json | jq '{pass, git_sha, sibling_git_shas}'
+
+  python3 "$repo/scripts/run_test262_slice.py" \
+    --test262-root "$TEST262_ROOT" --franken-node-bin "$bin" \
+    --node-bin "$(command -v node)" --profile balanced \
+    --target-cases 1200 --module-cases 64 --built-in-cases 240 \
+    --workers 4 --timeout-secs 5 \
+    --output-json "$out/summary.json" --output-jsonl "$out/cases.jsonl"
+
+  jq '{provenance, categories: .selection_policy.by_category,
+       totals, case_log_sha256}' "$out/summary.json"
+  jq -s 'group_by([.node_pass, .franken_pass]) | map({
+    node: .[0].node_pass, native: .[0].franken_pass, count: length
+  })' "$out/cases.jsonl"
+)
+```
+
+**How selection works.** The runner reads the metadata at the top of
+each file before running either engine. It groups eligible files by
+top-level subdirectory, with separate quotas for language scripts, language
+modules and built-ins. Setting both supplemental quotas to zero selects
+only scripts. Adding them leaves the selected script IDs intact.
+
+For the language sample, each directory receives up to five places when
+that allocation fits. A small quota reduces the initial allocation. The
+runner distributes the remaining places in proportion to each directory's
+unused capacity. It assigns whole shares first, then the largest fractional
+remainders, breaking ties by directory name. Within a sorted pool of `n`
+files assigned `k` places, it takes zero-based positions `floor(i × n / k)`
+for `i` from zero through `k − 1`. For ten files and three places that
+means positions 0, 3 and 6. This spreads the sample across filenames
+without consulting earlier outcomes. A quota larger than the eligible pool
+fails before execution.
+
+For example, take two directories `a` and `b` with 15 and 23 eligible
+files and a quota of 31. Five places each leave 21 places to divide over
+10 and 18 unused files. The exact shares are 7½ and 13½. Both fractional
+parts are the same, so `a` gets the last place. The final counts are 13
+and 18. The runner compares integer remainders with a common denominator
+to preserve that tie through the calculation.
+
+Read `selection_policy.skipped_by_reason` alongside the totals. A case
+requiring the `$262` host API or a sibling fixture can be outside the
+eligible pool. Annex B and `intl402` are outside the selected directories.
+Small directories can receive a larger share of the sample than their share
+of the entire suite. The reported rate describes the executed cases only.
+
+**What each engine sees.** A raw case keeps its own source. Otherwise the
+runner assembles the strict-mode directive when required, `sta.js`,
+`assert.js`, requested includes, the async completion helper when needed,
+and the test body. `source_sha256` covers the assembled bytes. Each selected
+file runs once per engine. The runner does not expand every eligible script
+into both strict and non-strict variants.
+
+Node compiles parse negatives with `vm.Script` for scripts and `--check`
+on an `.mjs` file for modules. The native leg requests the
+[structured parser refusal](#read-a-native-parser-refusal). A passing native
+parse negative requires the expected error class, a matching refusal stage,
+consistent receipt and dispatch settings and empty guest streams. A parser
+limit, policy denial or missing module cannot satisfy a syntax expectation.
+For a traced refusal the runner checks the shape and agreement of the empty
+ledgers. The native parent performs signature verification. Other negative
+tests use the error class inferred from stderr. Positive async cases require
+the completion marker on a line of its own as well as a successful exit.
+An exception name printed to stdout or a process killed by a signal cannot
+satisfy a negative expectation.
+
+### Interpret the case log
+
+The runner exits successfully when it produces a measurement, even if some
+cases fail. Keep the summary and JSONL together. Check the log's SHA-256
+against `case_log_sha256`, then compare `test_id`, `goal` and `source_sha256`
+before interpreting a changed result. The runner checks the selected
+JavaScript trees for local edits and records both executable digests.
+It checks the checkout revision and binary digests again after execution.
+These checks do not attest how the binaries were built.
+
+`provenance.engine_pin_source` distinguishes a revision embedded in the
+binary (`binary`) from an explicit `--franken-engine-commit` supplied for a
+build without a pin (`operator_declaration`). Conflicting revisions stop
+the run. An absent pin and absent declaration leave the revision `unknown`.
+The current state of a sibling source directory cannot identify the engine
+linked into an executable.
+
+For a worked example, apply the last `jq` expression to the
+[checked-in 1,200-case log](artifacts/compat/test262_language_slice_cases.jsonl).
+Its [summary](artifacts/compat/test262_language_slice.json) identifies the
+product build at `7cfc22cd05`. This example uses the script-only population.
+
+| Node | Native | Cases | Where to start |
+|---|---|---:|---|
+| Pass | Pass | 1,090 | Keep these IDs as the common passing population. |
+| Pass | Fail | 96 | Read `franken_detail`, then inspect the first diagnostic for the failing source. |
+| Fail | Pass | 2 | Check the reference version, test goal and expected exception. |
+| Fail | Fail | 12 | Investigate the harness and each runtime's failure independently. |
+
+The native pass rate is `(1,090 + 2) / 1,200 = 91.00%`. The rate restricted
+to Node passes is `1,090 / (1,090 + 96) = 91.91%`. Subtracting the two
+engines' pass counts would give 94 and hide the two disagreements in the
+opposite direction. Keep all four cells when comparing revisions.
+`full_suite_claim_allowed` remains false. Release qualification uses the
+[close-condition oracle](#the-close-condition-oracle).
 
 ---
 
@@ -4358,6 +5005,67 @@ Stage details:
    transport, or a `fleet serve` coordinator):
    `franken-node fleet release --incident <migration-id>` emits the
    signed release receipt and waits for fleet convergence.
+
+### Find the operation in source
+
+Before granting a project access to the environment, find out which
+expressions actually refer to the host. A string literal, a parameter named
+`process`, and a read from the global `process` object can all contain the
+same characters. You can try the scanner directly without a package
+manifest, installed dependencies or a runnable entry point.
+
+```bash
+franken-node migrate scan-sources --json <<'JSON'
+[
+  {"extension":"js","text":"const fs = require('fs'); fs.readFileSync('input.txt');"},
+  {"extension":"js","text":"function f(process) { return process.env.MODE; }"},
+  {"extension":"js","text":"const label = 'process.env.MODE'; console.log(process.env.MODE);"},
+  {"extension":"js","text":"let read = require('fs').readFileSync; read = choose(); read('input.txt');"}
+]
+JSON
+```
+
+The result carries `executed: false`. Each row in `sources` has the input
+extension, a SHA-256 digest of the UTF-8 text and an `operations` array.
+Here is how to read the four rows in order.
+
+| Expression of interest | Reported operation | UTF-8 byte range | Reason |
+|---|---|---|---|
+| `fs.readFileSync('input.txt')` | `fs.readFileSync` | `[26, 54)` | The local binding points to the built-in module. |
+| `process.env.MODE` inside `f` | None | — | The parameter shadows the global. The caller supplies its value. |
+| `process.env.MODE` inside `console.log` | `process.env` | `[46, 57)` | The scanner locates the actual property access and ignores the quoted text. |
+| `read('input.txt')` | `unresolved.builtin_call` | `[56, 73)` | Reassignment means the initial alias no longer identifies the callee reliably. |
+
+The [Rust scanner](crates/franken-node/src/supply_chain/project_scanner.rs)
+walks the syntax tree to collect declarations, writes and candidate
+operations. It resolves calls after collecting the bindings so a declaration
+later in the same block can shadow a name at an earlier use. It marks
+reassigned bindings conservatively. Passing a built-in function to another
+function can produce `unresolved.builtin_argument` because the recipient
+may store it, invoke it or ignore it. A parse failure or exhausted analysis
+budget produces an unresolved finding, which carries high risk.
+
+For an editor, use `line_number` as a one-based navigation hint. To
+highlight the exact expression, verify the digest and slice the original
+bytes from `byte_range.start` up to, but excluding, `byte_range.end`.
+Counting Unicode characters or normalizing CRLF first can move the highlight.
+An unresolved whole-file finding can lack a source range.
+
+For a directory, [the Python scanner](scripts/project_scanner.py) adds the
+dependency inventory. Supply an absolute path to the executable you trust.
+
+```bash
+python3 scripts/project_scanner.py ./app \
+  --franken-node "$(command -v franken-node)" --json |
+  jq '{scanner, summary, review: [.api_usage[] | select(.api_family == "unresolved")]}'
+```
+
+The driver sends bounded batches of captured text to the binary and checks
+the schema, row count, extension and digest before associating results
+with paths. `summary.unresolved_sites` is separate from
+`summary.total_apis_detected`. Check both. A report marked `regex_estimate`
+comes from the standalone text scan. Even a clean syntax-tree scan cannot
+predict every runtime value or authorize an effect.
 
 ### Native smoke sequences
 
@@ -4611,6 +5319,37 @@ add filesystem, network, or spawn capabilities. The current engine provides
 `argv`, `platform`, and a synthetic `pid`; other allowlisted field names may
 still be unpopulated. Required/imported modules use their independent engine
 lowering policy and do not inherit this entrypoint grant.
+
+### Pass arguments explicitly
+
+A library can request process metadata without mentioning `process` in
+its source. For example, `util.parseArgs` consults the process arguments
+when the caller omits `args`. A refusal at that point can be resolved
+inside a library that already has the intended input. Pass the tokens
+directly so that the calling application decides which arguments cross
+the boundary.
+
+```js
+const { parseArgs } = require('util');
+const { values } = parseArgs({
+  args: ['--verbose'],
+  options: { verbose: { type: 'boolean' } }
+});
+console.log(values.verbose);
+```
+
+Save this as `args.cjs` in an initialized project. With no process-shape
+grant, `franken-node run args.cjs --policy strict --runtime franken-engine --console-only`
+prints `true`. Supplying `args: []` explicitly asks the parser to use an
+empty argument vector. Omitting `args` asks it to discover one.
+
+For an environment read such as `process.env.MODE`, inspect the separate
+environment policy. The native diagnostic can report both a rejected
+information flow and an ungranted environment access found in the entry
+source. The [source inventory](#find-the-operation-in-source) helps locate
+that access. It cannot establish which value would have reached an output.
+
+### Check the settings supplied to the engine
 
 Native dispatch reports expose `invocation_settings`: the parser budgets,
 execution ceilings for both lanes, and `process_shape_read_allowed` grant

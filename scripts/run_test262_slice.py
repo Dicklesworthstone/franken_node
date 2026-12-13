@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -42,8 +43,14 @@ from typing import Any
 
 import yaml
 
+try:
+    from scripts.project_compat_runner import reject_runtime_overrides
+except ModuleNotFoundError:
+    from project_compat_runner import reject_runtime_overrides
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PINNED_COMMIT = "d0c1b4555b03dd404873fd6422a4b5da00136500"
+SETUP_TIMEOUT_SECS = 30
 ASYNC_DONE_SENTINEL = "__TEST262_ASYNC_DONE__"
 FRONTMATTER_RE = re.compile(r"/\*---\s*(.*?)\s*---\*/", re.DOTALL)
 
@@ -209,40 +216,30 @@ def select_stratified(
     subdirs = sorted(eligible_by_dir.keys())
     alloc: dict[str, int] = {}
     remaining = target_cases
-    # Preserve the historical five-case floor in the original sample.
-    floor = 5 if category == "language" else min(5, target_cases // len(subdirs))
+    # Keep the original language allocation whenever it fits. Small probes
+    # must not silently run five cases per directory beyond their quota.
+    floor = 5
+    minimum = sum(min(len(pool), floor) for pool in eligible_by_dir.values())
+    if category != "language" or minimum > target_cases:
+        floor = min(floor, target_cases // len(subdirs))
     for d in subdirs:
         base = min(len(eligible_by_dir[d]), floor)
         alloc[d] = base
         remaining -= base
 
-    # Distribute remaining budget proportionally to remaining pool size.
-    while remaining > 0:
-        capacities = {d: len(eligible_by_dir[d]) - alloc[d] for d in subdirs}
-        total_cap = sum(capacities.values())
-        if total_cap <= 0:
-            break
-        progress = 0
-        # Sort by largest fractional share deterministically.
+    # All fractional shares have the same denominator. Integer remainders
+    # preserve ties exactly, including when the whole shares differ.
+    if remaining:
+        total_cap = total_eligible - sum(alloc.values())
         shares = []
         for d in subdirs:
-            cap = capacities[d]
-            if cap <= 0:
-                continue
-            exact = remaining * (cap / total_cap)
-            whole = min(cap, int(exact))
+            cap = len(eligible_by_dir[d]) - alloc[d]
+            whole, remainder = divmod(remaining * cap, total_cap)
             alloc[d] += whole
-            progress += whole
-            shares.append((exact - whole, d))
-        remaining -= progress
-        if remaining > 0:
-            shares.sort(key=lambda pair: (-pair[0], pair[1]))
-            for _, d in shares:
-                if remaining <= 0:
-                    break
-                if alloc[d] < len(eligible_by_dir[d]):
-                    alloc[d] += 1
-                    remaining -= 1
+            if remainder:
+                shares.append((-remainder, d))
+        for _, d in sorted(shares)[:target_cases - sum(alloc.values())]:
+            alloc[d] += 1
 
     selected: list[dict[str, Any]] = []
     for d in subdirs:
@@ -383,7 +380,10 @@ def evaluate_outcome(
         phase = str(negative.get("phase", "")).strip()
         if returncode == 0:
             return False, f"unexpected_exit_0_expected_{expected_type}"
-        observed = classify_error(returncode, stderr, stdout, False)
+        if returncode is None or returncode < 0:
+            return False, "invalid_negative_failure:abnormal_exit"
+        # A guest can print an exception name before an unrelated failure.
+        observed = classify_error(returncode, stderr, "", False)
         if observed in ("panic", "capability_or_policy_denied", "cli_or_harness_error", "parser_limit"):
             return False, f"invalid_negative_failure:{observed}"
         if expected_type and observed == expected_type:
@@ -393,7 +393,7 @@ def evaluate_outcome(
     # Positive test case
     if returncode != 0:
         return False, f"unexpected_error:{classify_error(returncode, stderr, stdout, False)}"
-    if "async" in flags and ASYNC_DONE_SENTINEL not in stdout:
+    if "async" in flags and ASYNC_DONE_SENTINEL not in stdout.splitlines():
         return False, "async_missing_done_sentinel"
     return True, "ok"
 
@@ -404,6 +404,47 @@ def native_failure_envelope(stdout: str) -> dict[str, Any]:
     except (ValueError, RecursionError):
         return {}
     return body if isinstance(body, dict) else {}
+
+
+def valid_parser_budget(value: Any) -> bool:
+    return isinstance(value, dict) and all(
+        type(value.get(key)) is int and 0 < value[key] < 2**64
+        for key in ("max_source_bytes", "max_token_count", "max_recursion_depth")
+    )
+
+
+def valid_unselected_limits(value: Any) -> bool:
+    """Match the two native EngineLaneExecutionLimits before lane selection."""
+    if not isinstance(value, dict) or value.get("selected_lane") is not None:
+        return False
+    for name in ("deterministic", "throughput"):
+        lane = value.get(name)
+        if not isinstance(lane, dict):
+            return False
+        for key in (
+            "max_instructions", "max_heap_objects", "max_total_memory_bytes",
+            "max_console_entries", "max_console_bytes", "max_registers", "max_call_depth",
+        ):
+            # Historical receipts can omit the two stack bounds.
+            if key in ("max_registers", "max_call_depth") and key not in lane:
+                continue
+            limit = lane.get(key)
+            bits = 32 if key in ("max_registers", "max_heap_objects") else 64
+            minimum = 0 if key.startswith("max_console_") else 1
+            if type(limit) is not int or not minimum <= limit < 2**bits:
+                return False
+    return True
+
+
+def has_ledger_signature(ledger: dict[str, Any]) -> bool:
+    envelope = ledger.get("signature")
+    signature = envelope.get("signature") if isinstance(envelope, dict) else None
+    return isinstance(signature, dict) and all(
+        isinstance(signature.get(part), list)
+        and len(signature[part]) == 32
+        and all(type(byte) is int and 0 <= byte <= 255 for byte in signature[part])
+        for part in ("lower", "upper")
+    )
 
 
 def evaluate_native_parse_negative(
@@ -427,12 +468,16 @@ def evaluate_native_parse_negative(
     if not (
         body.get("schema_version") == "franken-node/run-failure-effect-evidence/v2"
         and body.get("success") is False
+        and body.get("persistence_error") is None
         and isinstance(dispatch, dict)
         and isinstance(receipt, dict)
+        and receipt.get("schema_version") == "franken-node/run-execution-receipt/v1"
         and isinstance(error, str)
         and error
         and receipt.get("execution_failure") == error
         and receipt.get("runtime_used") == dispatch.get("runtime") == "franken_engine"
+        and type(receipt.get("exit_code")) is int
+        and type(dispatch.get("exit_code")) is int
         and receipt.get("exit_code") == dispatch.get("exit_code") == returncode
         and dispatch.get("used_fallback_runtime") is False
         and dispatch.get("terminated_by_signal") is False
@@ -457,7 +502,9 @@ def evaluate_native_parse_negative(
         # ledger in both views. This runner does not verify signatures itself.
         if not (
             isinstance(ledger, dict)
-            and ledger == dispatch.get("host_effect_ledger")
+            # Dict equality in Python treats False and 0 as interchangeable.
+            and json.dumps(ledger, sort_keys=True)
+            == json.dumps(dispatch.get("host_effect_ledger"), sort_keys=True)
             and ledger.get("schema_version") == "host-effect-ledger-v3.0"
             and isinstance(ledger.get("trace_id"), str)
             and ledger["trace_id"].strip()
@@ -466,8 +513,7 @@ def evaluate_native_parse_negative(
             and all(type(ledger.get(k)) is int and ledger[k] == 0 for k in (
                 "effect_count", "allowed_count", "denied_count", "failed_count"
             ))
-            and isinstance(ledger.get("signature"), dict)
-            and ledger["signature"].get("signature")
+            and has_ledger_signature(ledger)
         ):
             return False, "invalid_negative_failure:invalid_traced_parser_ledger"
     elif ledger is not None or dispatch.get("host_effect_ledger") is not None:
@@ -476,12 +522,19 @@ def evaluate_native_parse_negative(
         stage in ("frozen_module_parse", "entry_parse", "traced_entry_parse")
         and isinstance(settings, dict)
         and settings.get("parser_refusal") == stage
-        and isinstance(receipt.get("parser_budget"), dict)
+        and valid_parser_budget(receipt.get("parser_budget"))
+        and valid_parser_budget(settings.get("parser_budget"))
         and receipt["parser_budget"] == settings.get("parser_budget")
+        and valid_unselected_limits(settings.get("execution_limits"))
+        and valid_unselected_limits(receipt.get("execution_limits"))
+        and receipt.get("execution_limits") == settings["execution_limits"]
+        and isinstance(settings.get("process_shape_read_allowed"), bool)
+        and receipt.get("process_shape_read_allowed") is settings["process_shape_read_allowed"]
         and body.get("captured_output") == dispatch.get("captured_output") == empty_console
         and dispatch.get("engine_decision") is None
         and dispatch.get("native_replay") is None
         and receipt.get("interruption_evidence") is None
+        and receipt.get("incident_capture") is None
         and receipt.get("native_replay_payload_sha256") is None
     ):
         return False, "invalid_negative_failure:missing_native_parser_refusal"
@@ -489,27 +542,35 @@ def evaluate_native_parse_negative(
 
 
 def get_franken_provenance(franken_bin: Path) -> dict[str, Any]:
+    binary_sha256 = sha256_file(franken_bin)
     out = subprocess.run(
         [str(franken_bin), "ops", "health-check", "--json"],
         capture_output=True,
         text=True,
         check=True,
+        timeout=SETUP_TIMEOUT_SECS,
     )
-    health = json.loads(out.stdout)
+    try:
+        health = json.loads(out.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError("ops health-check returned invalid JSON") from error
+    if not isinstance(health, dict) or not isinstance(health.get("sibling_git_shas", {}), dict):
+        raise ValueError("invalid ops health-check report")
     ver = subprocess.run(
         [str(franken_bin), "--version"],
         capture_output=True,
         text=True,
         check=True,
+        timeout=SETUP_TIMEOUT_SECS,
     ).stdout.strip()
     return {
         "binary_path": str(franken_bin),
-        "binary_sha256": sha256_file(franken_bin),
+        "binary_sha256": binary_sha256,
         "binary_version": ver,
         "build_version": health.get("build_version"),
         "health_check_pass": health.get("pass"),
         "franken_node_git_sha": health.get("git_sha") or health.get("source_git_sha"),
-        "franken_engine_commit": (health.get("sibling_git_shas") or {}).get("franken_engine"),
+        "franken_engine_commit": health.get("sibling_git_shas", {}).get("franken_engine"),
         "health_summary": {
             k: health.get(k)
             for k in ("pass", "git_sha", "build_version", "pass_source")
@@ -523,7 +584,9 @@ def engine_revision(embedded: str | None, declared: str) -> tuple[str | None, st
     if embedded == "unknown":
         embedded = None
     for revision in (embedded, declared):
-        if revision and not re.fullmatch(r"[a-f0-9]{40}", revision):
+        if revision is not None and (
+            not isinstance(revision, str) or (revision and not re.fullmatch(r"[a-f0-9]{40}", revision))
+        ):
             raise ValueError("invalid engine revision")
     if declared and embedded and declared != embedded:
         raise ValueError("engine revision mismatch with the binary's embedded pin")
@@ -532,6 +595,26 @@ def engine_revision(embedded: str | None, declared: str) -> tuple[str | None, st
     if declared:
         return declared, "operator_declaration"
     return None, "unknown"
+
+
+def clean_test262_revision(root: Path, *, built_ins: bool) -> str:
+    """A HEAD pin alone also matches edited cases, preludes and extra fixtures."""
+    git = ["git", "-C", str(root)]
+    top, commit = subprocess.check_output(
+        [*git, "rev-parse", "--show-toplevel", "HEAD"], text=True, timeout=SETUP_TIMEOUT_SECS
+    ).splitlines()
+    if Path(top).resolve() != root.resolve():
+        raise ValueError("--test262-root must be the root of its own checkout")
+    inputs = ["harness/*.js", "test/language/*.js"]
+    if built_ins:
+        inputs.append("test/built-ins/*.js")
+    # Git pathspec '*' also matches nested directories. Include ignored inputs
+    # because the selector walks the filesystem, not the Git index.
+    if subprocess.check_output([
+        *git, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *inputs,
+    ], timeout=SETUP_TIMEOUT_SECS):
+        raise ValueError("Test262 JavaScript inputs differ from the checkout revision")
+    return commit
 
 
 def main() -> int:
@@ -567,17 +650,24 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.workers < 1 or not math.isfinite(args.timeout_secs) or args.timeout_secs <= 0:
+        parser.error("workers and timeout must be finite and positive")
+    summary, cases = args.output_json, args.output_jsonl
+    if summary.resolve() == cases.resolve() or (
+        summary.exists() and cases.exists() and summary.samefile(cases)
+    ):
+        parser.error("--output-json and --output-jsonl must be distinct files")
+
     franken_bin = args.franken_node_bin.resolve()
     if not franken_bin.is_file():
         print(f"ERROR: franken-node binary not found: {franken_bin}", file=sys.stderr)
         return 2
 
-    test262_commit = subprocess.run(
-        ["git", "-C", str(args.test262_root), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+    try:
+        reject_runtime_overrides()
+        test262_commit = clean_test262_revision(args.test262_root, built_ins=bool(args.built_in_cases))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
     if args.expected_commit and test262_commit != args.expected_commit:
         print(
             f"ERROR: test262 commit mismatch: got {test262_commit}, expected {args.expected_commit}",
@@ -585,20 +675,32 @@ def main() -> int:
         )
         return 2
 
-    node_version = subprocess.run(
-        [args.node_bin, "--version"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    franken_prov = get_franken_provenance(franken_bin)
-    # A sibling checkout can advance independently of the executable.
-    # Keep an explicit build declaration distinguishable from an embedded pin.
+    node = shutil.which(args.node_bin)
+    if not node:
+        parser.error(f"Node binary not found: {args.node_bin}")
+    # Each worker runs from a private project, outside the invocation directory.
+    args.node_bin = str(Path(node).resolve())
+    for output in (summary, cases):
+        if output.exists() and (output.samefile(franken_bin) or output.samefile(args.node_bin)):
+            parser.error("output must not overwrite a runtime binary")
     try:
+        node_sha256 = sha256_file(Path(args.node_bin))
+        franken_prov = get_franken_provenance(franken_bin)
+        if node_sha256 == franken_prov["binary_sha256"]:
+            parser.error("candidate and reference must be distinct binaries")
+        node_version = subprocess.run(
+            [args.node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=SETUP_TIMEOUT_SECS,
+        ).stdout.strip()
+        # A sibling checkout can advance independently of the executable.
+        # Keep an explicit build declaration distinguishable from an embedded pin.
         franken_prov["franken_engine_commit"], franken_prov["engine_pin_source"] = engine_revision(
             franken_prov["franken_engine_commit"], args.franken_engine_commit.strip()
         )
-    except ValueError as error:
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     harness = load_harness_cache(args.test262_root)
     selected, skipped_by_reason, pool_counts = discover_and_select_cases(
@@ -637,6 +739,7 @@ def main() -> int:
                 capture_output=True,
                 text=True,
                 check=True,
+                timeout=SETUP_TIMEOUT_SECS,
                 env={**os.environ, "XDG_STATE_HOME": str(state_dir)},
             )
             ctx = {"wdir": wdir, "proj": proj, "state_dir": state_dir, "count": 0, "state_idx": 0}
@@ -745,11 +848,23 @@ def main() -> int:
     try:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             results = list(pool.map(run_one, selected))
+    except (OSError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
     finally:
         for td in temp_dirs:
             td.cleanup()
 
     elapsed_s = round(time.monotonic() - t_start, 2)
+    try:
+        final_commit = clean_test262_revision(args.test262_root, built_ins=bool(args.built_in_cases))
+        if (
+            final_commit != test262_commit
+            or sha256_file(Path(args.node_bin)) != node_sha256
+            or sha256_file(franken_bin) != franken_prov["binary_sha256"]
+        ):
+            parser.error("Test262 revision or runtime binary changed during measurement")
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
     by_dir: dict[str, dict[str, Any]] = {}
     failure_categories: Counter[str] = Counter()
     node_passed = 0
@@ -809,6 +924,7 @@ def main() -> int:
             "test262_repo": "tc39/test262",
             "test262_commit": test262_commit,
             "node_version": node_version,
+            "node_sha256": node_sha256,
             "profile": args.profile,
             "runtime": "franken-engine",
             **franken_prov,

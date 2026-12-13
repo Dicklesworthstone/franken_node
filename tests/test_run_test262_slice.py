@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "run_test262_slice.py"
-SPEC = importlib.util.spec_from_file_location("run_test262_slice", str(SCRIPT))
-assert SPEC and SPEC.loader
-MOD = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MOD)
+sys.path.insert(0, str(ROOT))
+from scripts import run_test262_slice as MOD
 
 
 def test_parse_frontmatter_extracts_flags_includes_and_negative() -> None:
@@ -89,6 +88,17 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
     case = {"flags": [], "negative": {"phase": "parse", "type": "SyntaxError"}}
     error = "Frozen module source admission failed: ERR_MODULE_ENGINE_PARSE: invalid source"
     empty = {"stdout": "", "stderr": ""}
+    budget = {"max_source_bytes": 2048, "max_token_count": 1024, "max_recursion_depth": 128}
+    lane = {
+        "max_instructions": 200000000,
+        "max_registers": 256,
+        "max_call_depth": 10000,
+        "max_heap_objects": 100000,
+        "max_total_memory_bytes": 67108864,
+        "max_console_entries": 100000,
+        "max_console_bytes": 8388608,
+    }
+    limits = {"deterministic": lane, "throughput": {**lane, "max_registers": 4096}}
     body = {
         "schema_version": "franken-node/run-failure-effect-evidence/v2",
         "success": False,
@@ -96,10 +106,13 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
         "refusal_stage": "frozen_module_parse",
         "captured_output": empty,
         "receipt": {
+            "schema_version": "franken-node/run-execution-receipt/v1",
             "runtime_used": "franken_engine",
             "exit_code": 1,
             "execution_failure": error,
-            "parser_budget": {"max_token_count": 1024},
+            "parser_budget": budget,
+            "execution_limits": limits,
+            "process_shape_read_allowed": False,
         },
         "dispatch": {
             "runtime": "franken_engine",
@@ -108,7 +121,9 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
             "terminated_by_signal": False,
             "captured_output": empty,
             "invocation_settings": {
-                "parser_budget": {"max_token_count": 1024},
+                "parser_budget": budget,
+                "execution_limits": limits,
+                "process_shape_read_allowed": False,
                 "parser_refusal": "frozen_module_parse",
             },
         },
@@ -120,6 +135,15 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
     for path, replacement in [
         (("refusal_stage",), None),
         (("refusal_stage",), "frozen_module_parse_limit"),
+        (("persistence_error",), "write failed"),
+        (("receipt", "exit_code"), True),
+        (("dispatch", "exit_code"), 1.0),
+        (("receipt", "schema_version"), None),
+        (("receipt", "process_shape_read_allowed"), 0),
+        (("receipt", "incident_capture"), {}),
+        (("receipt", "execution_limits", "throughput", "max_registers"), 4096.0),
+        (("dispatch", "invocation_settings", "execution_limits", "deterministic", "max_registers"), 256.0),
+        (("dispatch", "invocation_settings", "parser_budget", "max_token_count"), 1024.0),
         (("dispatch", "invocation_settings", "parser_refusal"), "entry_parse"),
         (("dispatch", "used_fallback_runtime"), True),
         (("dispatch", "engine_decision"), {}),
@@ -135,6 +159,19 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
             target = target[key]
         target[path[-1]] = replacement
         assert not evaluate(case, 1, json.dumps(edited), "", False)[0], path
+    for field, value in [
+        ("parser_budget", {}),
+        ("parser_budget", {**budget, "max_recursion_depth": 0}),
+        ("parser_budget", {**budget, "max_source_bytes": 2**64}),
+        ("execution_limits", {}),
+        ("execution_limits", {"deterministic": lane}),
+        ("execution_limits", {**limits, "throughput": {**lane, "max_heap_objects": 2**32}}),
+        ("execution_limits", {**limits, "deterministic": {**lane, "max_instructions": True}}),
+        ("execution_limits", {**limits, "selected_lane": "throughput"}),
+    ]:
+        edited = json.loads(json.dumps(body))
+        edited["receipt"][field] = edited["dispatch"]["invocation_settings"][field] = value
+        assert not evaluate(case, 1, json.dumps(edited), "", False)[0], field
     assert not evaluate(case, 1, "SyntaxError", "", False)[0]
     assert not evaluate(case, 1, json.dumps(body), "panicked at guest", False)[0]
     assert not evaluate(case, 1, json.dumps(body), "", True)[0]
@@ -161,14 +198,76 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
         "Native execution failed: parse: InvalidSyntax: continue statement must be inside a loop"
     )
     assert evaluate(case, 1, json.dumps(body), "", False)[0]
+    edited = json.loads(json.dumps(body))
+    edited["dispatch"]["host_effect_ledger"]["effect_count"] = False
+    assert not evaluate(case, 1, json.dumps(edited), "", False)[0]
     for key, value in [
         ("entries", [{}]), ("failed_count", 1), ("effect_count", False),
         ("chain_head_hash", "wrong"), ("signature", {}), ("trace_id", ""),
+        ("signature", {"signature": True}),
+        ("signature", {"signature": {"lower": [0] * 32, "upper": [256] * 32}}),
     ]:
         changed = {**ledger, key: value}
         body["host_effect_ledger"] = changed
         body["dispatch"]["host_effect_ledger"] = changed
         assert not evaluate(case, 1, json.dumps(body), "", False)[0], key
+
+
+def test_guest_stdout_and_signals_cannot_satisfy_runtime_negatives() -> None:
+    case = {"flags": [], "negative": {"phase": "runtime", "type": "TypeError"}}
+    assert not MOD.evaluate_outcome(case, 1, "TypeError", "unrelated failure", False)[0]
+    assert not MOD.evaluate_outcome(case, -9, "", "TypeError", False)[0]
+    assert MOD.evaluate_outcome(case, 1, "", "TypeError: invalid operand", False)[0]
+
+
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
+def test_summary_cannot_overwrite_case_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, alias: str
+) -> None:
+    cases = tmp_path / "cases.jsonl"
+    cases.write_bytes(b"retained\n")
+    summary = tmp_path / "summary.json"
+    if alias == "symlink":
+        summary.symlink_to(cases)
+    elif alias == "hardlink":
+        summary.hardlink_to(cases)
+    else:
+        summary = cases
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--test262-root", str(tmp_path), "--output-json", str(summary),
+        "--output-jsonl", str(cases),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        MOD.main()
+    assert exc.value.code == 2
+    assert "must be distinct files" in capsys.readouterr().err
+    assert cases.read_bytes() == b"retained\n"
+
+
+@pytest.mark.parametrize(("flag", "value"), [
+    ("--workers", "0"), ("--timeout-secs", "-1"), ("--timeout-secs", "nan"),
+    ("--timeout-secs", "inf"),
+])
+def test_invalid_execution_bounds_stop_before_measurement(
+    flag: str, value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--test262-root", ".", flag, value])
+    with pytest.raises(SystemExit) as exc:
+        MOD.main()
+    assert exc.value.code == 2
+    assert "finite and positive" in capsys.readouterr().err
+
+
+def test_language_quota_holds_below_and_across_the_directory_floor() -> None:
+    pools = {name: [f"{name}/{i}" for i in range(size)]
+             for name, size in (("a", 1), ("b", 9), ("c", 30))}
+    for quota in range(1, 41):
+        selected = MOD.select_stratified(pools, quota, "language")
+        assert len(selected) == len(set(selected)) == quota
+    # Enough room for the original floor even though 11 < 3 * 5.
+    assert MOD.select_stratified(pools, 11, "language") == [
+        "a/0", "b/0", "b/1", "b/3", "b/5", "b/7", "c/0", "c/6", "c/12", "c/18", "c/24"
+    ]
 
 
 def test_engine_parser_exhaustion_cannot_satisfy_syntax_negative() -> None:
@@ -182,14 +281,64 @@ def test_engine_parser_exhaustion_cannot_satisfy_syntax_negative() -> None:
         )
 
 
+def test_equal_remainders_use_directory_order_even_with_different_whole_shares() -> None:
+    pools = {d: [f"{d}/{i}" for i in range(size)] for d, size in (("b", 23), ("a", 15))}
+    # After the floor, 21 places split 7.5 and 13.5. Directory a wins the tie.
+    selected = MOD.select_stratified(pools, 31, "language")
+    assert len(set(selected)) == len(selected) == 31
+    assert sum(case.startswith("a/") for case in selected) == 13
+    assert sum(case.startswith("b/") for case in selected) == 18
+
+
 def test_engine_revision_requires_an_actual_pin_and_rejects_mismatches() -> None:
     pin = "f" * 40
     assert MOD.engine_revision("unknown", "") == (None, "unknown")
     assert MOD.engine_revision("unknown", pin) == (pin, "operator_declaration")
     assert MOD.engine_revision(pin, pin) == (pin, "binary")
-    for embedded, declared in [(pin, "b" * 40), ("broken", pin), (None, "short")]:
+    for embedded, declared in [(pin, "b" * 40), ("broken", pin), (None, "short"), (False, pin), (1, pin)]:
         with pytest.raises(ValueError):
             MOD.engine_revision(embedded, declared)
+
+
+def test_pinned_input_check_includes_untracked_ignored_and_staged_scripts(tmp_path: Path) -> None:
+    # A small independent input corpus with a real Git index.
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(tmp_path), "-c", "user.name=Corpus Test",
+             "-c", "user.email=corpus@example.invalid", *args], text=True, timeout=10,
+        ).strip()
+
+    git("init", "--quiet")
+    (tmp_path / ".gitignore").write_text("extra.js\n", encoding="utf-8")
+    case = tmp_path / "test/language/expressions/a.js"
+    case.parent.mkdir(parents=True)
+    case.write_text("1;\n", encoding="utf-8")
+    git("add", ".gitignore", "test")
+    git("commit", "--quiet", "--no-gpg-sign", "-m", "Pinned input")
+    pin = git("rev-parse", "HEAD")
+    read = MOD.clean_test262_revision
+    with pytest.raises(ValueError, match="root of its own checkout"):
+        read(case.parent, built_ins=False)
+    extra = tmp_path / "test/built-ins/Map/extra.js"
+    extra.parent.mkdir(parents=True)
+    extra.write_text("2;\n", encoding="utf-8")
+    assert read(tmp_path, built_ins=False) == pin
+    with pytest.raises(ValueError, match="differ"):
+        read(tmp_path, built_ins=True)
+    harness = tmp_path / "harness"
+    harness.mkdir()
+    (harness / "assert.js").write_text("3;\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="differ"):
+        read(tmp_path, built_ins=False)
+    git("add", "harness")
+    git("commit", "--quiet", "--no-gpg-sign", "-m", "Add prelude")
+    assert read(tmp_path, built_ins=False) == git("rev-parse", "HEAD")
+    case.write_text("4;\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="differ"):
+        read(tmp_path, built_ins=False)
+    git("add", "test/language")
+    with pytest.raises(ValueError, match="differ"):
+        read(tmp_path, built_ins=False)
 
 
 def test_supplemental_quotas_preserve_the_exact_script_population(tmp_path: Path) -> None:
@@ -234,6 +383,9 @@ def test_positive_async_requires_done_sentinel() -> None:
     passed, detail = MOD.evaluate_outcome(case, 0, "hello\n", "", False)
     assert not passed
     assert detail == "async_missing_done_sentinel"
+    assert not MOD.evaluate_outcome(
+        case, 0, f"missing {MOD.ASYNC_DONE_SENTINEL}\n", "", False
+    )[0]
 
     passed, detail = MOD.evaluate_outcome(
         case, 0, f"ok\n{MOD.ASYNC_DONE_SENTINEL}\n", "", False
