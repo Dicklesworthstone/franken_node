@@ -1,5 +1,169 @@
 # Reality Check and Bridge Plan: franken_node
 
+## Comprehensive reality check — 2026-12-12 America/New_York
+
+**Keep release qualification red.** A developer can run a small native app, see a trust decision change its behavior, freeze the inputs, replay the run and verify a signed bundle with a separate executable. The same developer cannot reliably take an ordinary package through the advertised migration and promotion path. The default profile matched only **34 of 179** selected multi-file projects. A two-file app that passed migration validation hit a CLI argument error in standalone lockstep. The published Linux binary lacks two of the features used in the successful local demonstration.
+
+The [charter](../PRODUCT_CHARTER.md) §5 and [plan](../plans/PLAN_TO_CREATE_FRANKEN_NODE.md) §13 overlap on five targets. Their union has seven. **Zero of seven has current, release-qualified evidence** on the cut below. Some measurements fail outright. Others lack a live denominator or external witnesses. A missing measurement says nothing about the actual effect size.
+
+### What was tested
+
+| Surface | Identity and limits |
+|---|---|
+| Workspace at intake | `main` at `c970b31dae20f4f8341641187640a8fdd53d5deb`. Pre-existing manifest, Beads, verifier artifact and pending snapshot changes. The engine checkout had moved past the embedded revision. |
+| Local candidate | Existing Linux x86-64 `target/release-enterprise/franken-node`, SHA-256 `d5c8a4a583a0a89eff47043d948a6b0a9842c3775c22a3891859fc4b14b9e7c7`. Health and project probes reported the product revision above and engine `5db9457fda36234db4a597c43288e957b235be2e`. Node v26.15.0 and Bun 1.4.5 ran locally. Embedded revisions alone cannot attest the build tree. |
+| Distribution | Downloaded [v0.2.0](https://github.com/Dicklesworthstone/franken_node/releases/tag/v0.2.0) Linux x64 archive, SHA-256 `f487f323ac99fa6a6bc51eb49857243afd4d2bc735a3243710fc70492c148b20` matched published digest. Tag `577591cf9` was 1,142 commits behind intake. Both CLIs identify as 0.2.0. No signature, full installer, macOS or Windows qualification inferred. |
+| Independent executable | Existing `target/release/franken-verifier` SHA-256 `9dc1f7da4c9654ab2ecac2be1b9fa56f6e0f188cd6e09669d33f61291a3aec78`. Local key trust only. No independent organization participated. |
+| Scope | Read the repository instructions and README in full. Indexed 438 tracked Markdown plan, spec, design, architecture, vision and roadmap files and examined the contracts behind the findings below. Used selected source traces, AST and text scans, real command runs and focused Python tests. `sbh check --need 20G` failed the disk reserve check. No fresh RCH build, Rust suite, lint, formatting or /dsr release run. Historical sections below describe earlier cuts. |
+
+### Vision checklist and bridge
+
+In this entry R.n abbreviates `bd-reality-20260923-26n9r.n`. Status applies to the whole goal. The final column gives the next evidence required for acceptance.
+
+| # | Goal and source | Assessment at intake | Bridge and ownership |
+|---|---|---|---|
+| 1 | Targeted compatibility ≥95%, charter §5 | **PARTIAL**. 985/1,046 under legacy-risky. Core, high-value and child process floors fail. | `bd-28sz`, `bd-2djfa`, R.4/.12/.42/.43. Keep all cases and both reference release lines, report per-family deltas, bind a fresh pass to the candidate. |
+| 2 | Migration throughput and confidence ≥3×, charter §§1,5 | **UNPROVEN**. The committed timing gate passes for a small cohort. Standalone lockstep blocks a valid small project. | Repair the child invocation, prove Shadow admission, then measure paired time to safe production and confidence on independent projects alongside `bd-v0lgc` and R.37. |
+| 3 | ≥10× compromise reduction, charter §5 | **UNPROVEN**. `check_compromise_reduction_gate.py` reports `CURRENT_MEASUREMENT_INPUTS_REQUIRED`. | R.20/.21. Require an authenticated current campaign, matched workloads, complete denominators, recomputation and independent review. |
+| 4 | Low-friction install to safe production, plan §13 | **PARTIAL**. Both binaries initialized and printed `hello-from-engine`. Published CLI rejected `run --capture-replay` and `fleet serve`. | `bd-tenx3.4`, `bd-34d5`. Time the installed, signed asset through hardening, trust, compatibility and health on all five setups within ten minutes each. Run automation via /dsr. |
+| 5 | 100% high-severity replay, charter §5 | **UNPROVEN**. A good replay and an empty incident denominator coexist. The aggregate still consumes a legacy fixture. | Require every eligible incident to join to a verified, executable bundle. R.24/.25 separately cover stepwise time travel and original policy context. |
+| 6 | ≥3 capabilities adopted in production, charter §§5–6 | **UNPROVEN**. `check_impossible_adoption.py` passes its 74 checks with adoption pending. | `bd-tenx3.6`. Require consented operator evidence of actual use of three distinct capabilities with dates, versions and outcomes. |
+| 7 | ≥2 external reproductions, plan §§13–16 | **UNPROVEN**. `check_independent_replications_gate.py` passes 22/24 checks with 0/2 qualifying replications. | `bd-whxp`. Two independent parties must reconstruct the core results, including the perturbation check, from recoverable inputs. |
+| 8 | Dual oracle and release linkage, charter §7 | **PARTIAL**. Current language slice fails 102 cases. Consistency can pass while the verdict is red. Release mode demands an obsolete provider identity. | R.58/.59 for language, R.51 for reader parity, R.42/.43 for certification. Authenticate both inputs and the consuming /dsr run together. |
+| 9 | Hardening cost and runtime speed, plan §§10.6,14 and CLAIM-023 | **PARTIAL**. Two of six workloads satisfy the Node bound in this run. | R.44/.45, `bd-sq3lm`. Profile file reads first, repeat all six against live incumbents on a quiet host and retain policy, result and durability checks. |
+| 10 | Revocation, extension reputation and transparent recommendations, charter §6 | **PARTIAL**. Local risk classification, quarantine and signed log checks worked. A missing frontier blocked remote capability issuance. | R.13/.14/.16/.49. Join real registry and revocation inputs to decisions, expected-loss rationale and signed outcomes. Check benign refusal rates and independently replay transitions. |
+| 11 | Fleet containment, charter §6 and plan §10.8 | **PARTIAL**. Local HTTP and file controls worked. Production convergence remains unproved. | R.31. Prove multi-host epoch agreement, isolation, restart, stale participants, quiescence and recovery within the contract bounds. |
+| 12 | Substrates and frontier integrations, charter §4 and plan §§10.9–10.21 | **UNPROVEN** across the product. The synthetic and empty-state probes below cannot establish production wiring. | R.14/.16/.37/.49. Trace actual inputs through Cx cancellation, persistence, SQL models, API and operator rendering. Require recoverable receipts for each claimed frontier decision. |
+| 13 | Stable automation and verifier interoperability, README output and replay contracts | **PARTIAL**. A separate verifier accepted a local bundle. Live JSON and schema registry coverage fall short of the blanket promise. | R.47/.55 and the contract work below. Execute examples against shipped and candidate CLIs, bind versions to real producers and consumers. |
+| 14 | Reproducible build, test and distribution, plan §§10.6–10.7 | **UNPROVEN**. One enterprise binary passes its size check. Static consistency and help coverage do not establish all-target execution. | R.9/.33/.53/.55/.56/.57, `bd-rjc2m.3`, `bd-rjc2m.17`, `bd-tenx3.2`. Rebuild the pinned five-source cut, run feature, inline, mutation, license and platform suites and retain signed /dsr evidence. |
+
+### Three different compatibility questions
+
+**Can individual APIs match the references?** The checked-in `artifacts/13/compatibility_corpus_results.json` has 545/560 legacy-risky passes. Even on that narrower set, core is 249/254, below 99%. The live collection now has 1,046 distinct IDs. All three fresh triads used the same IDs and source pair with zero errors and zero skips. The generator returned success for producing each report. Its nested gate blocked release. Both `verify corpus` and the Python checker with `--min-cases 1000` exited 1 on each report.
+
+| Policy | Total ≥95% | Core ≥99% | High-value ≥95% | Edge ≥90% | Families below 80% |
+|---|---:|---:|---:|---:|---|
+| balanced | 896/1,046 (85.66%) | 486/571 | 324/377 | 86/98 | fs 3/90, child_process 2/50 |
+| strict | 816/1,046 (78.01%) | 441/571 | 296/377 | 79/98 | fs 3/90, child_process 2/50, http 6/85 |
+| legacy-risky | 985/1,046 (94.17%) | 538/571 | 352/377 | 95/98 | child_process 2/50 |
+
+Exactly 816 passed all profiles, 80 failed only in strict (79 http and `tc::stream::0095`), 89 passed only under legacy-risky (87 fs, 2 os) and 61 failed all three. On the 61 shared failures Node and Bun agreed on both stream digests and exit status in the legacy-risky report. Of 48 child process failures, 37 returned native exit 1 and **11 returned zero**. Compare output and effects before assigning all of them to the host limitation in `bd-hxicp`. The remaining failures are crypto 9 (`bd-y4t2i`), cluster 2 (`bd-zyp0c`), net 1 (`bd-sul35`) and stream 1 (`bd-m8vaa.1`).
+
+**What would move the verdict?** With that fixed population, legacy-risky needs 9 more overall passes, 28 core, 7 high-value and 38 child process. The requirements overlap. There are 29 core, 16 high-value and 3 edge child process misses. The arithmetic lower bound is 38 recoveries with the right mix. Recovering all 48 without regressions would yield 1,033/1,046 overall, 567/571 core and 368/377 high-value. Balanced would still be short at 944/1,046. These are counterfactual counts. Keep every failure visible and rerun before crediting any fix.
+
+**Can a project run with its dependencies and observable effects?** The full selected project collection used separate native roots for each policy, Node and Bun references, a ten-second limit and the default link policy. These hand-selected integration cases heavily exercise files and streams. They cannot estimate the percentage of npm packages supported.
+
+| Same 179 projects | Passed | Failed | Inconclusive |
+|---|---:|---:|---:|
+| balanced | 34 | 132 | 13 |
+| strict | 31 | 135 | 13 |
+| legacy-risky | 126 | 40 | 13 |
+| All policies required | 31 | 135 | 13 |
+
+The report's top-level passing count is **31** even though it names balanced as the headline policy. Read `policy_summaries.balanced` for 34. The disjoint breakdown identifies four separate investigations.
+
+- **31** matched across all policies. **3** additional cases matched outside strict. Inspect strict trust admission before changing package loading.
+- **92** matched only under legacy-risky. Every corresponding balanced stderr records a denied `fs:write`, including `filesystem-json-roundtrip`. Resolve the default authority decision in `bd-bpmb2`. Preserve the existing denial until an owner decision. Test a least-authority workflow and explicit refusals with receipts and unchanged outside state.
+- **40** failed every policy. **28 of those 40** report a `node:fs` module flow label of TopSecret exceeding an Internal import bound even in legacy-risky. Reproduce `web-stream-esm-package-transform` against the pinned engine under R.13, then check allowed and forbidden flows together. R.4/.12 should retain a separate ledger for the other 12 and retest contained package links.
+- **13** have reference disagreements covering stdout, termination or files. Preserve the observed differences. Repeat against Node LTS and Current with Bun before assigning a native defect. Even resolving all 13 in favor of balanced would leave only 47/179.
+
+**Does the language engine agree?** Test262 commit `d0c1b4555b03dd404873fd6422a4b5da00136500`, balanced script slice. Of 1,200 cases, 1,096 passed both runtimes, 90 only Node, 2 only native and 12 neither. Native passed **1,098/1,200 (91.50%)** with no timeout or panic. Node passed 1,186. The same 1,200 IDs in the committed log at `7cfc22cd0` had 1,092 native passes. Six moved to pass, zero to fail. The reference version changed from v26.3.0 so this comparison alone cannot establish cause.
+
+R.58's original 257 failures are historical. The new 102 include 81 unexpected frozen registry errors, one negative test with the same error instead of SyntaxError, and 20 other mismatches. Keep parse and error classification separate from the engine semantics investigation. Retain the original subset on expansion to modules, built-ins and host cases. The new slice excludes those populations and cannot establish full Test262 compliance.
+
+### Following an application through the CLI
+
+1. **Onboarding and migration.** In an isolated initialized project use `index.cjs` containing `module.exports = 6 * 7;`, `test.cjs` containing `console.log(require("./index.cjs"));`, a package with main `index.cjs`, test script `node test.cjs`, a dependency-free v3 lock and a `franken-node/migration-tests/v1` manifest listing `test.cjs`. Native `run test.cjs --console-only` printed 42. `migrate validate . --bun-bin <absolute-bun> --json` passed 1/1 against all three runtimes. Autopilot completed a validated preview with the lock. Missing lock failed. No live traffic or applied rollout was inferred.
+2. **Promotion prerequisite.** `verify lockstep . --json`, explicit `--runtimes node,bun,franken-node`, a relative parent invocation and the standalone file all returned BlockRelease. Decode `.divergences[0].runtime_outputs["franken-node"] | implode`. The file probe shows the references printing 42 and the product rejecting an absolute content path before guest execution. In `runtime/lockstep_harness.rs:1165` the target is canonicalized, then `:1110` passes it to `run` whose parser requires a relative path (`cli.rs:28,286`). Keep canonical scope checks. Derive a valid argument inside that scope. Distinguish launch errors from guest differences and test the unforced promotion in README line 1014.
+3. **Trust enforcement.** A local package declaring `lodahs` triggered a high typo risk. Strict refused, balanced warned and ran, quarantine then blocked balanced. A public-key check validated four signed log entries. Safe mode also stopped a run. Local evidence generation verified three effects. These observations leave installed-byte identity, remote frontier success and live reputation propagation open.
+4. **Capture and replay.** Fresh capture, incident creation from the run, bundle verification and trusted native reexecution agreed on the hello run and a pinned multi-file graph. The SDK executable verified the hello bundle. Missing trust material blocked replay. A denied write produced no output file and the replayed failure prefix matched. These tests shared local trust material. Independent operator roots and full state navigation remain separate requirements.
+5. **Population problem.** Labeling that early failure high and capturing it still left `ops incident-coverage --min-coverage 1` at zero eligible, null rate and exit 1, before and after capture. That refusal is appropriate for empty input. `main.rs:16837–17046` selects ledger events and does not reexecute every bundle. The early failure had no qualifying ledger record. Explicitly reconcile manual high incidents and automatic events. Meanwhile `check_section_13_gate.py:120,439` consumes `check_replay_coverage_gate.py`, which passed 26/26 on a matrix self-labeled `superseded_legacy_fixture_matrix`. Its 1.0 ratio describes three old schema fixtures.
+6. **Containment.** A loopback fleet coordinator served authenticated status. Stopping it made the client report unavailability. A separate file agent applied a hold, fenced a run and resumed. A stale wait timed out. A fresh wait completed with `evidence.complete=true` and `certified=false`. Certification refused file transport. Keep these tests as local controls for R.31.
+
+### Where the time goes
+
+`scripts/bench_runtime_vs_node.py` ran five warmups and 30 measured randomized interleaved triads. All six stdout comparisons matched. The HC-003 rule requires the upper bootstrap bound of the native/Node median ratio to be ≤1.10 **for each** workload. Measurements are unsigned and other probes overlapped on this host. Use them to prioritize profiling.
+
+| Workload | Native median ms | Node ms | Bun ms | Native/Node [95% interval] | Result |
+|---|---:|---:|---:|---|---|
+| fs_read | 991.44 | 30.64 | 19.04 | 32.36 [30.17, 33.40] | Fail |
+| json_roundtrip | 164.53 | 58.31 | 34.33 | 2.82 [2.69, 2.94] | Fail |
+| require_pkg | 42.37 | 28.85 | 16.37 | 1.47 [1.41, 1.58] | Fail |
+| compute_loop | 63.27 | 53.28 | 44.26 | 1.19 [1.14, 1.25] | Fail |
+| hello | 27.47 | 30.13 | 13.79 | 0.91 [0.86, 1.03] | Pass |
+| loopback_http | 34.72 | 38.20 | 38.51 | 0.91 [0.86, 0.95] | Pass |
+
+Observed hello p99 was 55.45 ms, under the 200 ms development budget. The harness reports actual coverage **0.256982** for the nominal 95% p99 interval at 30 samples. This is separate from the median ratio intervals. For R.45, precommit a larger fixed sample size on a quiet host. The current order-statistic function gives coverage 0.961281 at 400 independent samples. Verify actual coverage again, vary payloads and names, record host load and RSS and repeat with live Node and Bun.
+
+Start R.44 with a size sweep through the same file workload. Partition time into startup, I/O, byte conversion, interpreter/alias tracking and receipt persistence. Compare growth against transferred bytes and retained objects before selecting an engine or product change. The historical `bd-sq3lm` hypothesis needs a fresh profile. Require matching bytes, denial behavior and crash recovery on each measurement. Then isolate JSON parsing versus serialization, cold package resolution versus cached execution, and compute loop cost. Retest the whole set after each change.
+
+The migration gate measures something different. `check_migration_velocity_gate.py` passed 22/22 by recomputing the committed four-project cohort plus one holdout, five samples each. Medians were 120 vs 37 ms, **3.2432×** overall, interval [2.95, 3.75], holdout 3.0769×. The census records `c81e8bf07…-dirty` and an epoch timestamp. The registry describes a different run. Preserve this audit/rewrite/static-validation check. Add end-to-end timing through independent validation, recovery and health, paired against a contemporaneous baseline, with a predeclared confidence score, incomplete projects and holdout results visible.
+
+### Can a reader trust a green check?
+
+| Finding | What to require next |
+|---|---|
+| The two fresh Test262 runs agreed on every ID, native detail and both pass bits. The source checkout reported health false. The initialized project with a ledger reported true. | Store both the caller health scope and the case population. Initializing a ledger changes no observed language verdict. |
+| `check_l2_oracle.py` passed 5/5 design checks. `check_oracle_close_condition.py --consistency-mode` passed, ordinary evaluation failed and `doctor close-condition` printed Red with process exit 0. | Read the machine verdict as well as the process exit. Recompute the signed pair from fresh case logs. Never promote a consistency check. |
+| Release mode exited 2 demanding an exact GitHub Actions attempt URL. `ops/close_condition.rs:2116–2132` marks the linkage component green and both oracles consumed on that URL branch after syntax validation. Other components still control the composite. | Replace the provider assumption with authenticated /dsr consumption. Keep historical artifacts and their evidence class. No Actions run is required or permitted. This review makes no inference about the state of external /dsr jobs. |
+| `check_readme_cli_drift.py` found 40 missing command names on the downloaded release and zero on the candidate. `trust list --json` returned a bare empty array. The README line 3639 doctor query addresses absent keys. Actual output has `overall_status`, `status_counts` and `checks` (10 pass, 3 warn). | Test values and failures in addition to help. README lines 762, 3045 and 3399 promise stable shapes and explicit evolution. `schema_versions.rs:213` exposes an inventory. Require a producer/reader matrix, executable examples and tested migrations for supported transitions. |
+| `check_placeholder_surface_inventory.py` passed with a bounded inventory of 25 occurrences. No Rust `todo!` or `unimplemented!` call was found by the scoped AST scan. Live `runtime supervision-audit` identified a synthetic self-test. `ops validation-readiness` reported an empty default snapshot with no live broker. | Use the self-tests as diagnostics. For R.14/.49, vary real state and require externally observable decision, receipt and recovery changes. A keyword count cannot establish product wiring. |
+| Five Python checkers report a passing `test_coverage` with “0 tests”. Their thresholds count literal Rust test attributes, their display regex uses a character class. The sources for onboarding, partner programs, resilience, external replication and reputation contain 41, 42, 37, 50 and 69 such lines respectively. | Compute the display and predicate from one count, keep thresholds and distinguish declarations from executed tests. Require the exact before/after decision split. |
+| Across 404 Markdown specs, 1,361 distinct literal backticked repo paths with common source or evidence suffixes yielded 11 missing tracked paths in five documents. One DPOR reference explicitly describes a replacement. | Classify the other ten in `bd-2g6r` (4), `bd-3gnh` (1), `bd-tg2` (2) and swarm validation admission (3). Follow the existing Cx lint, fleet routes and validation tests before inferring missing functionality. Restore equivalent enforcement where absent. |
+| The release profile and sibling lock checks passed. The enterprise binary is 69,741,384 bytes and passed that profile only. The older 17-duplicate claim is stale. `main.rs:32–69` imports the library and retains five conditional API paths. Both crate roots gate inline tests on `franken_node_inline_tests`. | R.56/.57 should inspect actual compile units and compare named test populations under each feature set. Preserve local/dev/enterprise budgets, all-target and inline execution separately. Pending snapshots need diagnosis. |
+
+For the [claims registry](../CLAIMS_REGISTRY.md), rows 001–004 and 019–023 map to checklist items 1–9. Rows 005–011 need distinct trust, signed registry, threshold verification, counterfactual, lockstep and external SDK proofs under R.14/.16/.24/.25/.55. The local exercises cover only parts of those paths. For 012–018, both Rust roots forbid unsafe code and the strict and honesty manifest checks passed with a harness key. Universal comparison and arithmetic properties, actual fuzz execution and benchmark populations require separate evidence under R.9/.47/.49 and `bd-rjc2m.3`. Static counts cannot certify them.
+
+### Delivery order
+
+At intake 4,387 of 4,437 issues were closed, with 34 open, 14 in progress and two blocked. The 50 unfinished records already cover most runtime work. Finishing those records as written would still leave gaps in the launch path, release identity, replay population, migration outcome measurement, schema evolution and evidence references. A broad parent with a related title gives context. It takes an explicit acceptance test to prevent recurrence.
+
+1. Restore the operator path and trustworthy measurement first. Repair the self-invoked lockstep leg and resolve /dsr identity in parallel. Keep the release decision red until the full conjunction passes.
+2. Resolve the default authority decision and the engine import boundary separately. Classify API and language failures by owner. Measure time to production only after a real comparison and rollback work.
+3. Join run receipts to high-severity incidents and actual replay. Stabilize the wire formats and repair broken evidence references. Require independent failure controls before using these results in the section-wide gate.
+4. Rebuild and remeasure on one immutable candidate. Then collect external replications and production adoption. Publish bounded claims with each unresolved row still visible.
+
+| Priority | Implementation → independent verification | Required handoff |
+|---|---|---|
+| P0 | R.60 → R.61 | Prove nonempty guest output and effect comparisons, then unforced promotion and stale-input refusal. |
+| P0 | R.62 → R.63 | Verify authenticated /dsr consumption with real receipts and differential controls before R.43. |
+| P1 | R.64 → R.65 | Independently reconstruct the incident population and require verified execution in `bd-z7bt`. |
+| P1 | R.66 → R.67 | Recompute paired outcome and confidence evidence after R.37 and R.61. Feed `bd-z7bt`. |
+| P1 | R.68 → R.69 | Verify the command and signed-artifact reader matrix before `bd-tenx3.2`. |
+| P2 | R.70 → R.71 | Trace the 11 spec references to their actual enforcement before `bd-tenx3.2`. |
+| P2 | R.72 → R.73 | Verify accurate static counts, unchanged thresholds and zero decision changes before `bd-tenx3.2`. |
+
+R.55 now names the authorized /dsr provider in its active criteria. Its mutation, formatting, golden and SDK obligations remain. No issue was closed. After adding seven pairs the graph has 4,451 records, 48 open, 14 in progress and 2 blocked. All seven new producers are ready. Each verifier waits for its producer. `br --no-db dep cycles` and `bv --robot-insights` found no cycles. `bv --robot-triage` found 38 actionable items and ranked R.37 first. The actionable plan identified R.58 as highest impact. Keep both active alongside the two new P0s. No dependency ranking supplies a delivery date.
+
+### Reproduction and limits
+
+These are diagnostic invocations for the intake revision. Run from the repository root with the binary hash above, a pinned Test262 checkout in `TEST262_ROOT`, and the stated Node and Bun on PATH. Use a new relative output directory to avoid changing the committed baselines. Capture the individual exit statuses, including expected failures.
+
+```bash
+binary=target/release-enterprise/franken-node
+product=c970b31dae20f4f8341641187640a8fdd53d5deb
+engine=5db9457fda36234db4a597c43288e957b235be2e
+: "${TEST262_ROOT:?Set TEST262_ROOT to the pinned checkout}"
+out=$(mktemp -d target/reality.XXXXXXXX) || exit 1
+for policy in balanced strict legacy-risky; do
+  "$binary" ops compat-corpus-run --corpus-root crates/franken-node/tests/fixtures/compat_corpus \
+    --out "$out/$policy.json" --require-node-reference --policy "$policy" --case-timeout-secs 10 --json
+  "$binary" verify corpus "$out/$policy.json" --kind compatibility-report --json
+  python3 scripts/check_compatibility_corpus_pass_gate.py --report "$out/$policy.json" --min-cases 1000 --json
+done
+python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/projects --policy all \
+  --bin "$binary" --node node --bun bun --expect-source "$product" "$engine" --artifacts-dir "$out/projects"
+python3 scripts/run_test262_slice.py --test262-root "$TEST262_ROOT" --workers 2 \
+  --franken-engine-commit "$engine" --franken-node-bin "$binary" \
+  --output-json "$out/language.json" --output-jsonl "$out/language.jsonl"
+python3 scripts/bench_runtime_vs_node.py --bin "$binary" --require-bun --runs 30 --warmup 5 \
+  --franken-engine-commit "$engine" --out "$out/hc003.json"
+```
+
+The second language run used absolute paths from an initialized project. SHA-256 prefixes for the original raw reports are `9db9f8c24d20` (balanced), `ba7626ab7832` (strict), `f457f4f57c23` (legacy-risky), `d91212d1c680` (project matrix), `e1666932eeb7` and `e0103266d1fb` (language summaries), and `ba5a167bb4ea` (HC-003). Timings and run-specific paths will differ. No checked-in gate evidence was regenerated for this review.
+
+The focused Python run passed 522 tests across 20 files, including oracle, language runner, compatibility, replay, SDK, migration, adoption, replication, performance and section aggregation checks. That verifies selected harness behavior. The failed runtime results above remain failures.
+
 ## Comprehensive reality check — 2026-12-10 America/New_York
 
 **Between `2026-11-25` (`e0a15cc41`) and `2026-12-10` (`5f090bdc8`, `+263` commits on `main`, `1,097` commits ahead of shipped `v0.2.0`), `franken_node` closed critical operational pain points—unbricking the local `native-session` inventory via signed cold-archive compaction (`.40`, now `6,147/16,384` sessions / `38%` full), landing an honest live 1,200-case stratified Test262 L2 slice (`.6`, `943/1,200 = 78.58%` RED replacing the stale May 21 backfill), advancing CI engine pins to `franken_engine@5db9457fd` (Waves 15–21) while cutting `hello` cold start to `38.8 ms` (`1.33x` Node), `compute_loop` `4.97x → 1.59x`, and `json_roundtrip` `15.14x → 2.55x`, closing all 25 `check_readme_cli_drift.py` findings, and reaching `4,372 / 4,425` closed beads (`98.80%`)—YET a ruthless code-level, live-binary, and CI audit exposes a textbook "bead completion illusion": ZERO of the 7 Charter §5 / Plan §13 headline KPIs are ship-qualified GREEN, and NINE concrete `NO_BEAD` structural, integrity, CI, build-coherence, and architectural defects would survive even if all 53 currently non-closed beads were completed.**
