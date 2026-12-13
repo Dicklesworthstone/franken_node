@@ -4976,6 +4976,114 @@ fn verify_lockstep_json_fails_closed_on_single_runtime() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_lockstep_native_file_and_package_preserve_guest_bytes_and_cwd() {
+    use sha2::{Digest as _, Sha256};
+
+    let parent = profile_selection_workspace(Some("balanced"));
+    let project = parent.path().join("nested app");
+    std::fs::create_dir(&project).unwrap();
+    let manifest = r#"{"name":"math-demo","version":"1.0.0","main":"-main.cjs"}"#;
+    let source = "console.log(require('./value.cjs')); console.error('observed');\n";
+    std::fs::write(project.join("package.json"), manifest).unwrap();
+    std::fs::write(project.join("-main.cjs"), source).unwrap();
+    std::fs::write(project.join("value.cjs"), "module.exports = 6 * 7;\n").unwrap();
+    let init = Command::new(franken_node_bin())
+        .args(["init", "--profile", "balanced", "--out-dir", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let mut expected = b"franken-node/lockstep-observation/v2\0".to_vec();
+    expected.extend_from_slice(&3_u64.to_be_bytes());
+    expected.extend_from_slice(b"42\n");
+    expected.extend_from_slice(&9_u64.to_be_bytes());
+    expected.extend_from_slice(b"observed\n");
+    expected.extend_from_slice(&0_i32.to_be_bytes());
+    let mut versions = serde_json::Map::new();
+    for (name, mut command) in [
+        ("node", Command::new("node")),
+        ("bun", Command::new("bun")),
+        ("franken-node", Command::new(franken_node_bin())),
+    ] {
+        let version = command.arg("--version").output().unwrap();
+        assert!(version.status.success(), "{name}: {version:?}");
+        versions.insert(
+            name.into(),
+            String::from_utf8(version.stdout).unwrap().trim().into(),
+        );
+    }
+
+    for (cwd, operand, input) in [
+        (project.as_path(), "./-main.cjs", source),
+        (project.as_path(), ".", manifest),
+        (parent.path(), "nested app/-main.cjs", source),
+        (parent.path(), "nested app", manifest),
+    ] {
+        for triad in [false, true] {
+            let mut args = vec!["verify", "lockstep", operand, "--json"];
+            if triad {
+                args.extend(["--runtimes", "node,bun,franken-node"]);
+            }
+            let (run, report) = run_workspace_json(cwd, &args);
+            let dependency = std::fs::read(project.join("value.cjs")).unwrap();
+            let event = serde_json::json!({
+                "phase": "lockstep", "target": operand, "triad": triad, "versions": versions,
+                "input_sha256": hex::encode(Sha256::digest(input)),
+                "dependency_sha256": hex::encode(Sha256::digest(&dependency)),
+                "exit": run.exit_code, "verdict": report["verdict"]
+            });
+            eprintln!("{event}");
+            assert_eq!(run.exit_code, Some(0), "{args:?} {report} {}", run.stderr);
+            assert_eq!(report["verdict"], "Pass");
+            assert_eq!(
+                report["runtimes"].as_object().unwrap().len(),
+                if triad { 3 } else { 2 }
+            );
+            assert_eq!(report["runtimes"]["franken-node"]["is_reference"], false);
+            assert_eq!(report["checks"].as_array().unwrap().len(), 1);
+            let check = &report["checks"][0];
+            assert_eq!(check["input"], serde_json::json!(input.as_bytes()));
+            assert_eq!(
+                check["outcome"]["Agree"]["canonical_output"],
+                serde_json::json!(expected)
+            );
+            assert_eq!(
+                std::fs::read(project.join("-main.cjs")).unwrap(),
+                source.as_bytes()
+            );
+            assert_eq!(dependency, b"module.exports = 6 * 7;\n");
+        }
+    }
+
+    // The harness must translate the operand, never relax the user-facing parser.
+    let absolute = Command::new(franken_node_bin())
+        .arg("run")
+        .arg(project.join("-main.cjs"))
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(!absolute.status.success());
+    assert!(String::from_utf8_lossy(&absolute.stderr).contains("Absolute paths not allowed"));
+
+    // Invalid native configuration is an initialization failure, even though
+    // the same program still runs under the reference runtime.
+    std::fs::write(project.join("franken_node.toml"), "invalid = [").unwrap();
+    let (run, report) = run_workspace_json(
+        &project,
+        &["verify", "lockstep", ".", "--json", "--emit-fixtures"],
+    );
+    assert_ne!(run.exit_code, Some(0));
+    assert_eq!(
+        report["schema_version"],
+        "franken-node/verify-lockstep-error-cli/v1"
+    );
+    assert!(report.get("divergences").is_none());
+    assert!(!project.join("fixtures/lockstep").exists());
+}
+
 #[test]
 fn verify_lockstep_franken_leg_executes_against_bun() {
     for (tool, probe_arg) in [("bun", "--version"), ("strace", "-V")] {
@@ -6266,10 +6374,12 @@ fn last_json_document(stdout: &str) -> Value {
 /// containment note's wording is exercised only when one does.
 #[test]
 fn benign_json_heavy_run_completes_and_the_engine_explains_the_allow() {
+    // Twenty round trips now execute only 946,717 instructions. Keep the
+    // million-instruction stress floor and the same exact output in both lanes.
     const JSON_HEAVY_APP: &str = "const rows = [];\n\
         for (let i = 0; i < 2000; i++) rows.push({ id: i, name: 'row-' + i, tags: ['a', 'b'], ok: i % 2 === 0 });\n\
         let t = '';\n\
-        for (let r = 0; r < 20; r++) t = JSON.stringify(JSON.parse(JSON.stringify(rows)));\n\
+        for (let r = 0; r < 24; r++) t = JSON.stringify(JSON.parse(JSON.stringify(rows)));\n\
         console.log(t.length);\n";
 
     let (dir, balanced) = run_app(JSON_HEAVY_APP, &["--json"]);

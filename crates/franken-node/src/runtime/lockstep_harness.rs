@@ -666,9 +666,21 @@ impl LockstepHarness {
         original_scope: &crate::runtime::safe_mode::AdmittedSafeModeProject,
     ) -> Result<DivergenceReport> {
         let input_scope = Self::capture_input_scope(app_path)?;
+        // The rollout consumer compares the file or package manifest to
+        // check.input. Never label an observation with bytes first read after
+        // the guest ran, or with an empty buffer on a read error.
+        let target = app_path.canonicalize().context("resolve lockstep input")?;
+        let input_payload = Self::read_comparison_input(&target)?;
         let mut oracle = RuntimeOracle::new("lockstep-harness-trace", 100);
 
         for rt in &self.runtimes {
+            // Refuse an unusable self invocation before a reference process
+            // can perform guest I/O. The worker revalidates at launch.
+            if Self::is_franken_runtime(rt)
+                && Self::is_product_binary(&Self::resolve_runtime_binary(rt))
+            {
+                Self::native_run_operand(&Path::new(".").canonicalize()?, &target)?;
+            }
             oracle
                 .register_runtime(RuntimeEntry {
                     runtime_id: rt.clone(),
@@ -685,7 +697,7 @@ impl LockstepHarness {
         input_scope.enforce_reference_execution()?;
         original_scope.enforce_reference_execution()?;
         for rt in self.runtimes.clone() {
-            let app_path_buf = app_path.to_path_buf();
+            let app_path_buf = target.clone();
             let scopes = [original_scope.clone(), input_scope.clone()];
             let conditions = self.module_conditions.clone();
             let worker = thread::Builder::new().spawn(move || {
@@ -728,16 +740,12 @@ impl LockstepHarness {
             return Err(error);
         }
 
-        // Run the cross-runtime check
+        anyhow::ensure!(
+            app_path.canonicalize()? == target
+                && Self::read_comparison_input(&target)? == input_payload,
+            "lockstep input changed during execution. Re-run with stable input"
+        );
         let check_id = format!("check-{}", uuid::Uuid::now_v7());
-        // Simple heuristic: passing the source code as input payload for auditing
-        let input_payload = if app_path.is_file() {
-            std::fs::read(app_path).unwrap_or_default()
-        } else {
-            let pkg_path = app_path.join("package.json");
-            std::fs::read(pkg_path)
-                .unwrap_or_else(|_| app_path.to_string_lossy().as_bytes().to_vec())
-        };
 
         let check = oracle
             .run_cross_check(
@@ -788,6 +796,24 @@ impl LockstepHarness {
         println!("{}", canonical_json);
 
         Ok(report)
+    }
+
+    fn read_comparison_input(target: &Path) -> Result<Vec<u8>> {
+        let limit = MAX_COMBINED_OUTPUT_BYTES as u64;
+        if target.is_dir() {
+            let manifest = target.join("package.json");
+            if !manifest.try_exists()? {
+                // Standalone directory comparisons can use an index without
+                // a manifest. Rollout still requires a real manifest.
+                return Ok(target.as_os_str().as_encoded_bytes().to_vec());
+            }
+            anyhow::ensure!(
+                Self::path_within_project(target, &manifest),
+                "lockstep package manifest resolves outside the project"
+            );
+            return crate::bounded_read(&manifest, limit).context("read lockstep package manifest");
+        }
+        crate::bounded_read(target, limit).context("read lockstep entry")
     }
 
     fn ensure_report_passes(report: &DivergenceReport) -> Result<()> {
@@ -1096,50 +1122,126 @@ impl LockstepHarness {
         }
     }
 
+    // Keep the caller's cwd for every leg. In particular, changing just the
+    // native cwd changes configuration discovery and relative guest I/O.
+    // The target has already been resolved and admitted by the supervisor.
+    fn native_run_operand(cwd: &Path, target: &Path) -> Result<PathBuf> {
+        let relative = target.strip_prefix(cwd).context(
+            "native lockstep target is outside the working directory. Run verify lockstep from the project or an ancestor",
+        )?;
+        anyhow::ensure!(
+            cwd.is_absolute()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+            "native lockstep target must resolve beneath the working directory"
+        );
+        // A directory equal to cwd is '.', and a filename beginning with '-'
+        // must never become a CLI option. Use the CLI's slash grammar.
+        let mut operand = String::from(".");
+        for part in relative {
+            operand.push('/');
+            operand.push_str(part.to_str().context("non-UTF-8 native lockstep operand")?);
+        }
+        let operand = PathBuf::from(operand);
+        crate::cli::validate_user_content_pathbuf(&operand)?;
+        Ok(operand)
+    }
+
+    fn is_product_binary(bin_path: &str) -> bool {
+        crate::resolve_product_cli_executable().is_ok_and(|exe| exe.as_os_str() == bin_path)
+    }
+
     fn append_runtime_args(
         cmd: &mut Command,
         runtime: &str,
         bin_path: &str,
         runtime_target: &Path,
         module_conditions: &[String],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let condition_args = module_conditions
             .iter()
             .map(|name| format!("--conditions={name}"));
         if Self::is_franken_runtime(runtime) {
-            cmd.arg("run").arg(runtime_target);
-            // bd-zi9hj: when the franken leg is this very binary (the
-            // default — no external engine CLI ships), run output-pure:
-            // only the guest program's console output and exit code, so the
-            // cross-runtime comparison sees guest behavior rather than
-            // appended runtime metadata (receipt summary / host-effect
-            // ledger lines). `--runtime franken-engine` forces the native
-            // in-process engine (never node/bun fallback, which would make
-            // the "franken" leg a second reference leg), and `--engine-bin`
-            // pointed at ourselves satisfies the dispatcher's availability
-            // gate — the in-process engine is this binary. An operator-
-            // configured external engine binary keeps the legacy
-            // `run <app>` interface, which is all we can assume about it.
-            let leg_is_self = crate::resolve_product_cli_executable()
-                .map(|exe| exe.display().to_string() == bin_path)
-                .unwrap_or(false);
+            // Only our product CLI implements the typed run result. An
+            // explicitly configured external binary keeps its run <app> ABI.
+            let leg_is_self = Self::is_product_binary(bin_path);
             anyhow::ensure!(
                 leg_is_self || module_conditions.is_empty(),
                 "package conditions require the product CLI for the FrankenNode lockstep leg"
             );
+            cmd.arg("run");
             if leg_is_self {
-                cmd.arg("--console-only")
+                let cwd = cmd
+                    .get_current_dir()
+                    .unwrap_or(Path::new("."))
+                    .canonicalize()?;
+                let operand = Self::native_run_operand(&cwd, runtime_target)?;
+                cmd.current_dir(cwd)
+                    .env_remove("FORCE_COLOR")
+                    .env_remove("FRANKEN_NODE_ALLOW_DEGRADED_RUNTIME_FALLBACK")
+                    .arg(operand)
+                    .arg("--json")
                     .arg("--runtime")
                     .arg("franken-engine")
                     .arg("--engine-bin")
                     .arg(bin_path)
                     .args(condition_args);
+            } else {
+                cmd.arg(runtime_target);
             }
+            Ok(leg_is_self)
         } else {
+            // These are pipes. Inheriting a build runner's FORCE_COLOR
+            // makes Bun decorate numbers and errors even without a TTY.
+            // Preserve explicit guest escape bytes and custom runtime ABIs.
+            if Self::runtime_uses_js_entrypoints(runtime) {
+                cmd.env_remove("FORCE_COLOR");
+            }
             // After the entrypoint Node and Bun pass the rest of argv to the guest.
             cmd.args(condition_args).arg(runtime_target);
+            Ok(false)
         }
-        Ok(())
+    }
+
+    // A CLI usage error or trust refusal must never look like an observed
+    // guest divergence (which could authorize automatic rollout recovery).
+    // Read only the guest streams from the product's completion envelope.
+    fn native_guest_output(output: Output) -> Result<Output> {
+        #[derive(Deserialize)]
+        struct Completion {
+            success: bool,
+            dispatch: Dispatch,
+            error: Option<String>,
+            containment_verdict: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Dispatch {
+            runtime: String,
+            used_fallback_runtime: bool,
+            exit_code: i32,
+            terminated_by_signal: bool,
+            captured_output: crate::ops::engine_dispatcher::CapturedProcessOutput,
+        }
+        let result: Completion = serde_json::from_slice(&output.stdout).context(
+            "native lockstep initialization or dispatch did not produce a run completion",
+        )?;
+        let dispatch = result.dispatch;
+        anyhow::ensure!(
+            result.error.is_none()
+                && result.containment_verdict.is_none()
+                && dispatch.runtime == "franken_engine"
+                && !dispatch.used_fallback_runtime
+                && !dispatch.terminated_by_signal
+                && output.status.code() == Some(dispatch.exit_code)
+                && output.status.success() == result.success,
+            "native lockstep run did not complete a comparable guest execution"
+        );
+        Ok(Output {
+            status: output.status,
+            stdout: dispatch.captured_output.stdout.into_bytes(),
+            stderr: dispatch.captured_output.stderr.into_bytes(),
+        })
     }
 
     #[cfg(test)]
@@ -1165,6 +1267,12 @@ impl LockstepHarness {
         let runtime_target = Self::resolve_runtime_target(runtime, app_path)?
             .canonicalize()
             .context("resolve admitted lockstep runtime target")?;
+        anyhow::ensure!(
+            scopes
+                .iter()
+                .all(|scope| runtime_target.starts_with(scope.root())),
+            "lockstep runtime target is outside its admitted input scope"
+        );
         let target_scope = Self::capture_input_scope(&runtime_target)?;
         let enforce_scopes = || -> Result<()> {
             for scope in scopes {
@@ -1201,7 +1309,7 @@ impl LockstepHarness {
             .arg("--")
             .arg(&bin_path);
 
-        Self::append_runtime_args(
+        let native_cli = Self::append_runtime_args(
             &mut cmd,
             runtime,
             &bin_path,
@@ -1230,6 +1338,11 @@ impl LockstepHarness {
         // produced block_release from the trace section alone).
         let strace_content = Self::read_strace_output(strace_output_file.path(), runtime)?;
         Self::validate_trace_completion(&strace_content, &output, runtime)?;
+        let output = if native_cli {
+            Self::native_guest_output(output)?
+        } else {
+            output
+        };
         let comparison = Self::comparison_payload(&output)?;
         let syscall_audit = Self::sanitize_strace_output(&strace_content);
 
@@ -2352,6 +2465,91 @@ mod tests {
     }
 
     #[test]
+    fn native_run_operands_keep_project_identity_without_option_or_parent_segments() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        for (target, expected) in [
+            (root.clone(), "."),
+            (root.join("-entry.js"), "./-entry.js"),
+            (root.join("nested app/entry.js"), "./nested app/entry.js"),
+        ] {
+            let operand = LockstepHarness::native_run_operand(&root, &target).unwrap();
+            assert_eq!(operand.as_os_str(), expected);
+            assert_eq!(root.join(operand), target);
+        }
+        for invalid in [root.join("../other"), root.parent().unwrap().to_path_buf()] {
+            assert!(LockstepHarness::native_run_operand(&root, &invalid).is_err());
+        }
+        #[cfg(unix)]
+        assert!(LockstepHarness::native_run_operand(&root, &root.join("bad\\name")).is_err());
+
+        let mut external = Command::new("other-engine");
+        assert!(
+            !LockstepHarness::append_runtime_args(
+                &mut external,
+                "franken-engine",
+                "other-engine",
+                &root,
+                &[],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            external.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("run"), root.as_os_str()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_lockstep_compares_only_completed_guest_streams_and_exit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let completed = serde_json::json!({
+            "success": false,
+            "dispatch": {
+                "runtime": "franken_engine",
+                "used_fallback_runtime": false,
+                "exit_code": 7,
+                "terminated_by_signal": false,
+                "captured_output": {"stdout": "42\n", "stderr": "warning\n"}
+            }
+        });
+        let decode = |value: &serde_json::Value| {
+            LockstepHarness::native_guest_output(Output {
+                status: std::process::ExitStatus::from_raw(7 << 8),
+                stdout: serde_json::to_vec(value).unwrap(),
+                stderr: b"host preflight".to_vec(),
+            })
+        };
+        let output = decode(&completed).unwrap();
+        assert_eq!(output.stdout, b"42\n");
+        assert_eq!(output.stderr, b"warning\n");
+        assert_eq!(output.status.code(), Some(7));
+        let mut colored = completed.clone();
+        colored["dispatch"]["captured_output"]["stdout"] =
+            serde_json::json!("\x1b[31mred\x1b[0m\n");
+        assert_eq!(decode(&colored).unwrap().stdout, b"\x1b[31mred\x1b[0m\n");
+        assert!(decode(&serde_json::json!({"error": "initialization failed"})).is_err());
+        for (key, value) in [
+            ("used_fallback_runtime", serde_json::json!(true)),
+            ("terminated_by_signal", serde_json::json!(true)),
+            ("runtime", serde_json::json!("node")),
+            ("exit_code", serde_json::json!(0)),
+            ("captured_output", serde_json::json!({})),
+        ] {
+            let mut invalid = completed.clone();
+            invalid["dispatch"][key] = value;
+            assert!(decode(&invalid).is_err(), "{key}");
+        }
+        for key in ["containment_verdict", "error"] {
+            let mut refused = completed.clone();
+            refused[key] = serde_json::json!("refused");
+            assert!(decode(&refused).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn lockstep_conditions_select_real_package_branches_without_changing_guest_argv() {
         let project = tempfile::tempdir().unwrap();
         let entry = project.path().join("app.mjs");
@@ -2378,6 +2576,7 @@ mod tests {
                 (vec!["development".into(), "worker".into()], "worker 0\n"),
             ] {
                 let mut cmd = Command::new(runtime);
+                cmd.env("FORCE_COLOR", "1");
                 LockstepHarness::append_runtime_args(
                     &mut cmd,
                     runtime,
@@ -2407,17 +2606,29 @@ mod tests {
         }
         let product = crate::resolve_product_cli_executable().unwrap();
         let mut native = Command::new(&product);
+        native.current_dir(project.path());
+        let canonical_entry = entry.canonicalize().unwrap();
         LockstepHarness::append_runtime_args(
             &mut native,
             "franken-node",
             product.to_str().unwrap(),
-            &entry,
+            &canonical_entry,
             &["development".into()],
         )
         .unwrap();
         let args: Vec<_> = native.get_args().collect();
         assert_eq!(args[0], "run");
-        assert_eq!(args[1], entry.as_os_str());
+        assert_eq!(args[1], "./app.mjs");
+        assert_eq!(
+            native
+                .get_current_dir()
+                .unwrap()
+                .join(args[1])
+                .canonicalize()
+                .unwrap(),
+            canonical_entry
+        );
+        assert_eq!(args[2], "--json");
         assert_eq!(
             args.last().copied(),
             Some(std::ffi::OsStr::new("--conditions=development"))
