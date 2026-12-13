@@ -6429,6 +6429,7 @@ fn read_native_session_forensics_at(
                 ))
                 .map_err(|error| {
                     classify_forensic_inventory_read_error(
+                        Some(connection),
                         "enumerate retained native-session inventory",
                         error,
                     )
@@ -6813,7 +6814,13 @@ fn validate_existing_forensic_directory(path: &Path) -> Result<()> {
 fn validate_forensic_inventory_paths(protected_root: &Path) -> Result<bool> {
     let present = validate_private_path_if_present(&protected_root.join(INVENTORY_FILE))?;
     // Unsafe orphaned sidecars remain errors even when the main file is gone.
-    for suffix in ["-wal", "-shm", "-journal"] {
+    for suffix in [
+        "-wal",
+        "-shm",
+        "-journal",
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+    ] {
         validate_private_path_if_present(
             &protected_root.join(format!("{INVENTORY_FILE}{suffix}")),
         )?;
@@ -6845,15 +6852,28 @@ impl std::fmt::Display for NativeSessionForensicInventoryUnavailable {
 impl std::error::Error for NativeSessionForensicInventoryUnavailable {}
 
 fn classify_forensic_inventory_read_error(
+    connection: Option<&Connection>,
     context: &'static str,
     error: fsqlite::FrankenError,
 ) -> anyhow::Error {
     use fsqlite::FrankenError;
 
+    // fsqlite 0.1.19 can emit Internal during name resolution. Require both
+    // the precise diagnostic and independent confirmation on the same handle.
+    // An ambiguous catalog, failed query or unrelated internal fault stays fatal.
+    let missing_projection = matches!(
+        &error,
+        FrankenError::Internal(detail) if detail == "no such table: native_sessions"
+    ) && connection.is_some_and(|db| {
+        db.query("SELECT COUNT(*) FROM sqlite_master WHERE lower(name) = 'native_sessions';")
+            .is_ok_and(|rows| {
+                matches!(rows.as_slice(), [row] if matches!(row.values(), [SqliteValue::Integer(0)]))
+            })
+    });
     // CannotOpen includes an expected-descriptor identity mismatch. Generic
     // I/O, access, locking, limit and internal failures likewise remain fatal;
     // they cannot be assumed to mean safely readable-but-corrupt evidence.
-    if matches!(
+    let unreadable = matches!(
         &error,
         FrankenError::DatabaseCorrupt { .. }
             | FrankenError::NotADatabase { .. }
@@ -6864,28 +6884,20 @@ fn classify_forensic_inventory_read_error(
             | FrankenError::NoSuchColumn { .. }
             | FrankenError::ParseError { .. }
             | FrankenError::SyntaxError { .. }
-    ) {
+    );
+    if missing_projection || unreadable {
         NativeSessionForensicInventoryUnavailable::new(format!("{context}: {error}")).into()
     } else {
         anyhow::Error::new(error).context(context)
     }
 }
 
-fn open_forensic_inventory(protected_root: &Path) -> Result<Connection> {
-    let path = protected_root.join(INVENTORY_FILE);
-    if !validate_forensic_inventory_paths(protected_root)? {
-        bail!("native-session forensic export requires an existing admission database");
-    }
-    let name = path
-        .to_str()
-        .context("native-session forensic database path must be UTF-8")?;
-    // Bind the read-only VFS handle to a retained no-follow descriptor. Do not
-    // use open_inventory(false): it configures WAL and repairs sidecar modes.
+fn open_forensic_file(path: &Path) -> Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
         use rustix::fs::{Mode, OFlags, open};
         std::fs::File::from(open(
-            &path,
+            path,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )?)
@@ -6897,12 +6909,12 @@ fn open_forensic_inventory(protected_root: &Path) -> Result<Connection> {
             .read(true)
             .custom_flags(0x0020_0000)
             .share_mode(0x0000_0003)
-            .open(&path)?
+            .open(path)?
     };
     #[cfg(not(any(unix, windows)))]
-    let file = std::fs::File::open(&path)?;
+    let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
-    validate_runtime_evidence_private_file_metadata(&path, &metadata)?;
+    validate_runtime_evidence_private_file_metadata(path, &metadata)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -6917,8 +6929,69 @@ fn open_forensic_inventory(protected_root: &Path) -> Result<Connection> {
             bail!("native-session forensic database must not be a reparse point");
         }
     }
+    Ok(file)
+}
+
+fn open_forensic_inventory(protected_root: &Path) -> Result<Connection> {
+    use std::io::Read as _;
+
+    let path = protected_root.join(INVENTORY_FILE);
+    if !validate_forensic_inventory_paths(protected_root)? {
+        bail!("native-session forensic export requires an existing admission database");
+    }
+    let name = path
+        .to_str()
+        .context("native-session forensic database path must be UTF-8")?;
+    // Even a schema-only open can start a new fsqlite generation and rewrite
+    // the use file before reading page one. Hold the existing gate while
+    // pinning a shared lease so the VFS must join and verify that generation.
+    // Never create a missing lock file during inspection.
+    let gate =
+        open_forensic_file(&protected_root.join(format!("{INVENTORY_FILE}-fsqlite-ns-gate")))?;
+    gate.try_lock()
+        .context("lock forensic inventory namespace gate")?;
+    let lease =
+        open_forensic_file(&protected_root.join(format!("{INVENTORY_FILE}-fsqlite-ns-use")))?;
+    let file = open_forensic_file(&path)?;
     let identity = fsqlite::FileIdentity::from_file(&file)?
         .context("native-session forensic database identity is unavailable")?;
+    let mut magic = [0_u8; 16];
+    let valid_header = match (&file).read_exact(&mut magic) {
+        Ok(()) => &magic == b"SQLite format 3\0",
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error).context("read forensic inventory header"),
+    };
+    if !valid_header {
+        // A live generation or recovery sidecar may carry a readable,
+        // contradictory projection. Only an isolated bad header establishes
+        // corruption without asking the VFS to rebind a replacement inode.
+        lease.try_lock().context("exclude live inventory readers")?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if validate_private_path_if_present(
+                &protected_root.join(format!("{INVENTORY_FILE}{suffix}")),
+            )? {
+                bail!("invalid forensic database header with recovery files present");
+            }
+        }
+        let current = open_forensic_file(&path)?;
+        let mut confirmed = Vec::new();
+        let read = (&current).take(16).read_to_end(&mut confirmed)?;
+        if fsqlite::FileIdentity::from_file(&current)? != Some(identity)
+            || read == 0
+            || confirmed != magic[..read]
+        {
+            bail!("forensic inventory changed or is still being initialized");
+        }
+        return Err(classify_forensic_inventory_read_error(
+            None,
+            "read retained native-session inventory header",
+            fsqlite::FrankenError::NotADatabase { path },
+        ));
+    }
+    lease
+        .try_lock_shared()
+        .context("pin forensic inventory generation")?;
+    drop(gate);
     let connection = match Connection::open_schema_only_with_expected_identity(name, identity) {
         Ok(connection) => connection,
         Err(error) => {
@@ -6926,11 +6999,13 @@ fn open_forensic_inventory(protected_root: &Path) -> Result<Connection> {
                 bail!("native-session forensic database disappeared while opening");
             }
             return Err(classify_forensic_inventory_read_error(
+                None,
                 "open retained native-session inventory read-only",
                 error,
             ));
         }
     };
+    drop(lease);
     drop(file);
     Ok(connection)
 }
@@ -7001,6 +7076,7 @@ fn read_optional_forensic_projection(
         )
         .map_err(|error| {
             classify_forensic_inventory_read_error(
+                Some(connection),
                 "read retained native-session inventory projection",
                 error,
             )
@@ -11169,9 +11245,76 @@ mod tests {
     }
 
     #[test]
+    fn forensic_inventory_never_establishes_a_new_namespace_generation() {
+        for fault in [
+            "missing_lease",
+            "busy_gate",
+            "replaced_database",
+            "bad_header_with_wal",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("evidence");
+            let admission = fixture(&root, 167);
+            let mut guard =
+                NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
+            guard.finished = true;
+            drop(guard);
+            let gate = open_forensic_file(&root.join(format!("{INVENTORY_FILE}-fsqlite-ns-gate")))
+                .unwrap();
+            let retired = temp.path().join("retired");
+            match fault {
+                "missing_lease" => std::fs::rename(
+                    root.join(format!("{INVENTORY_FILE}-fsqlite-ns-use")),
+                    &retired,
+                )
+                .unwrap(),
+                "busy_gate" => gate.try_lock().unwrap(),
+                "replaced_database" => {
+                    // Same SQLite bytes, different inode. A read-only open
+                    // cannot bless the replacement as a new generation.
+                    retire_forensic_inventory(&root, &retired);
+                    let original = std::fs::read(retired.join(INVENTORY_FILE)).unwrap();
+                    create_new_runtime_evidence_private_file(&root.join(INVENTORY_FILE), &original)
+                        .unwrap();
+                }
+                "bad_header_with_wal" => {
+                    retire_forensic_inventory(&root, &retired);
+                    create_new_runtime_evidence_private_file(&root.join(INVENTORY_FILE), b"bad")
+                        .unwrap();
+                    create_new_runtime_evidence_private_file(
+                        &root.join(format!("{INVENTORY_FILE}-wal")),
+                        b"unresolved",
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = forensic_state_snapshot(&root);
+            assert!(
+                export_native_session_forensics_at(&root, &admission.session_nonce).is_err(),
+                "{fault}"
+            );
+            assert_eq!(forensic_state_snapshot(&root), before, "{fault}");
+        }
+    }
+
+    #[test]
     fn forensic_inventory_fallback_keeps_identity_access_and_limit_failures_fatal() {
         use fsqlite::FrankenError;
 
+        let db = Connection::open(":memory:").unwrap();
+        db.execute("CREATE TABLE native_sessions (session_nonce TEXT);")
+            .unwrap();
+        let classified = classify_forensic_inventory_read_error(
+            Some(&db),
+            "read existing table",
+            FrankenError::Internal("no such table: native_sessions".to_owned()),
+        );
+        assert!(
+            classified
+                .downcast_ref::<NativeSessionForensicInventoryUnavailable>()
+                .is_none()
+        );
         for error in [
             FrankenError::CannotOpen {
                 path: PathBuf::from("replaced.db"),
@@ -11184,8 +11327,9 @@ mod tests {
             FrankenError::TooBig,
             FrankenError::QueryReturnedMultipleRows,
             FrankenError::Internal("unclassified failure".to_owned()),
+            FrankenError::Internal("no such table: native_sessions".to_owned()),
         ] {
-            let classified = classify_forensic_inventory_read_error("test read", error);
+            let classified = classify_forensic_inventory_read_error(None, "test read", error);
             assert!(
                 classified
                     .downcast_ref::<NativeSessionForensicInventoryUnavailable>()
@@ -11194,6 +11338,7 @@ mod tests {
             );
         }
         let classified = classify_forensic_inventory_read_error(
+            None,
             "test read",
             FrankenError::DatabaseCorrupt {
                 detail: "☃".repeat(MAX_FORENSIC_DIAGNOSTIC_BYTES),
