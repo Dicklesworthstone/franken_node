@@ -30,7 +30,7 @@ In this entry R.n abbreviates `bd-reality-20260923-26n9r.n`. Status applies to t
 | 6 | ≥3 capabilities adopted in production, charter §§5–6 | **UNPROVEN**. `check_impossible_adoption.py` passes its 74 checks with adoption pending. | `bd-tenx3.6`. Require consented operator evidence of actual use of three distinct capabilities with dates, versions and outcomes. |
 | 7 | ≥2 external reproductions, plan §§13–16 | **UNPROVEN**. `check_independent_replications_gate.py` passes 22/24 checks with 0/2 qualifying replications. | `bd-whxp`. Two independent parties must reconstruct the core results, including the perturbation check, from recoverable inputs. |
 | 8 | Dual oracle and release linkage, charter §7 | **PARTIAL**. Current language slice fails 102 cases. Consistency can pass while the verdict is red. Release mode demands an obsolete provider identity. | R.58/.59 for language, R.51 for reader parity, R.42/.43 for certification. Authenticate both inputs and the consuming /dsr run together. |
-| 9 | Hardening cost and runtime speed, plan §§10.6,14 and CLAIM-023 | **PARTIAL**. Two of six workloads satisfy the Node bound in this run. | R.44/.45, `bd-sq3lm`. Profile file reads first, repeat all six against live incumbents on a quiet host and retain policy, result and durability checks. |
+| 9 | Hardening cost and runtime speed, plan §§10.6,14 and CLAIM-023 | **PARTIAL**. Two of six workloads satisfy the Node bound in this run. | R.44/.45, `bd-sq3lm`. Profile loading `fs` before the first read, repeat all six against live incumbents on a quiet host and retain policy, result and durability checks. |
 | 10 | Revocation, extension reputation and transparent recommendations, charter §6 | **PARTIAL**. Local risk classification, quarantine and signed log checks worked. A missing frontier blocked remote capability issuance. | R.13/.14/.16/.49. Join real registry and revocation inputs to decisions, expected-loss rationale and signed outcomes. Check benign refusal rates and independently replay transitions. |
 | 11 | Fleet containment, charter §6 and plan §10.8 | **PARTIAL**. Local HTTP and file controls worked. Production convergence remains unproved. | R.31. Prove multi-host epoch agreement, isolation, restart, stale participants, quiescence and recovery within the contract bounds. |
 | 12 | Substrates and frontier integrations, charter §4 and plan §§10.9–10.21 | **UNPROVEN** across the product. The synthetic and empty-state probes below cannot establish production wiring. | R.14/.16/.37/.49. Trace actual inputs through Cx cancellation, persistence, SQL models, API and operator rendering. Require recoverable receipts for each claimed frontier decision. |
@@ -95,7 +95,7 @@ R.58's original 257 failures are historical. The new 102 include 81 unexpected f
 
 Observed hello p99 was 55.45 ms, under the 200 ms development budget. The harness reports actual coverage **0.256982** for the nominal 95% p99 interval at 30 samples. This is separate from the median ratio intervals. For R.45, precommit a larger fixed sample size on a quiet host. The current order-statistic function gives coverage 0.961281 at 400 independent samples. Verify actual coverage again, vary payloads and names, record host load and RSS and repeat with live Node and Bun.
 
-Start R.44 with a size sweep through the same file workload. Partition time into startup, I/O, byte conversion, interpreter/alias tracking and receipt persistence. Compare growth against transferred bytes and retained objects before selecting an engine or product change. The historical `bd-sq3lm` hypothesis needs a fresh profile. Require matching bytes, denial behavior and crash recovery on each measurement. Then isolate JSON parsing versus serialization, cold package resolution versus cached execution, and compute loop cost. Retest the whole set after each change.
+The size sweep below moves the first R.44 investigation to loading `fs`. Partition time into startup, module initialization, I/O, byte conversion, interpreter/alias tracking and receipt persistence. Compare growth against transferred bytes and retained objects before selecting an engine or product change. The historical `bd-sq3lm` hypothesis needs a fresh profile. Require matching bytes, denial behavior and crash recovery on each measurement. Then isolate JSON parsing versus serialization, cold package resolution versus cached execution, and compute loop cost. Retest the whole set after each change.
 
 The migration gate measures something different. `check_migration_velocity_gate.py` passed 22/22 by recomputing the committed four-project cohort plus one holdout, five samples each. Medians were 120 vs 37 ms, **3.2432×** overall, interval [2.95, 3.75], holdout 3.0769×. The census records `c81e8bf07…-dirty` and an epoch timestamp. The registry describes a different run. Preserve this audit/rewrite/static-validation check. Add end-to-end timing through independent validation, recovery and health, paired against a contemporaneous baseline, with a predeclared confidence score, incomplete projects and holdout results visible.
 
@@ -135,6 +135,178 @@ At intake 4,387 of 4,437 issues were closed, with 34 open, 14 in progress and tw
 
 R.55 now names the authorized /dsr provider in its active criteria. Its mutation, formatting, golden and SDK obligations remain. No issue was closed. After adding seven pairs the graph has 4,451 records, 48 open, 14 in progress and 2 blocked. All seven new producers are ready. Each verifier waits for its producer. `br --no-db dep cycles` and `bv --robot-insights` found no cycles. `bv --robot-triage` found 38 actionable items and ranked R.37 first. The actionable plan identified R.58 as highest impact. Keep both active alongside the two new P0s. No dependency ranking supplies a delivery date.
 
+### Extended review of the same candidate
+
+The following work continues the assessment at repository commit `68d2ede21`. The candidate still reports `c970b31da` and engine `5db9457fd`. The repository change between those revisions contains only planning and tracking data. The graph above is the first pass. The extended review started with 64 unfinished records.
+
+The expanded index covers **594 Markdown files** including all 588 under `docs/`, four archived architecture contracts, the MMR specification and the README. I extracted headings, path references and recognized issue IDs and examined the contracts behind the findings. This inventory does not establish that every requirement has been implemented or executed. The normalized title and path counts below use the intake graph and tracked file list. Distinct paths are counted once within each task. A repeated path across two tasks contributes twice.
+
+**What still slips through if all 64 finish?** The existing tasks would improve the runtime and close important verification gaps. They would still permit a project scanner to miss a required capability, a dashboard to lack a published result, and a publication checklist to treat required counts as achieved counts. The epic's old acceptance text stops at R.39. Explicit completion requirements must extend through the later work.
+
+#### Plan coverage and its limits
+
+All **322** checkboxes in the [product plan](../plans/PLAN_TO_CREATE_FRANKEN_NODE.md) §10 each matched one historical Bead by normalized title. All 322 are closed. **240** have the exact close reason `done`. This is a reason to retrieve original evidence before treating the work as qualified. It does not show that the code is missing. Of the 404 Markdown specs, six explicitly reference a currently unfinished ID, 389 reference only closed IDs and nine have no recognized ID in their text or filename. A mention alone establishes no dependency.
+
+The 212 detailed tasks in §§10.13–10.21 have acceptance criteria. Across their literal artifact lists, 317 path occurrences resolve directly, 54 through the primary crate and 245 remain unresolved at those paths. The unresolved references affect 121 tasks, including 45 for which no listed path resolved. They include 69 document paths, 86 artifact paths, 68 tests, 21 source paths and one tool. Fifty-nine have a same-named file elsewhere. For example, `src/security/dgis/graph_ingestion.rs` has a candidate in `crates/franken-node/src/dgis/`. A test with the name `vef_proof_service.rs` cannot establish the presence of the requested implementation. This population is separate from the 11 unresolved references inside the specs.
+
+| Plan section | Tasks | Unresolved path occurrences | Runtime or acceptance boundary to check |
+|---|---:|---:|---|
+| 10.0–10.12 | 110 | No uniform artifact lists | Check the ten initiatives, governance and each strategic gate against the detailed owners below. |
+| 10.13 | 46 | 87 | Follow connector admission, lifecycle and fencing through a persisted transition and recovery. |
+| 10.14 | 52 | 66 | Reconstruct the ledger, remote operations, epochs and replay under cancellation and restart. |
+| 10.15 | 25 | 7 | Prove consumption of the canonical protocols with real Cx cancellation, drain and obligation checks. |
+| 10.16 | 17 | 0 | Run the dependency map against actual modules. Present files alone missed 251 entries. |
+| 10.17 | 15 | 1 | Verify engine boundary, SDK and claims against the actual candidate and release signer. |
+| 10.18 | 13 | 19 | Trace proof production through verification to a decision, including the failed proof path. |
+| 10.19 | 13 | 23 | Verify federation participation, privacy and partition handling against independent peers. |
+| 10.20 | 15 | 21 | Compare graph ingestion, risk and quarantine on a changed dependency set. |
+| 10.21 | 16 | 21 | Follow version lineage and calibrated trajectory findings into a real admission or rollback. |
+
+#### Resolution criteria beyond the first pass
+
+The estimates are relative scope. M covers one component with tests, L crosses components, and XL requires external inputs or a program-wide inventory. The coverage column assesses the 64 unfinished records at the start of this pass.
+
+| Goal | Severity and status | Prior coverage | Change and acceptance boundary |
+|---|---|---|---|
+| 1, 2 · project risk scan | Critical · PARTIAL · L | Partial. R.49 checks evidence labels and `bd-bpmb2` owns the policy decision. Neither checks scanner precision. | Correct binding and call detection in `supply_chain/project_scanner.rs` and its Python consumer. Reconcile `migrate kit-plan` with actual admission. Distinguish an untested operation from an eligible one. Require matching findings, locations, reasons and deterministic policy receipts on the controls below. |
+| 1, 8 · behavior registry and dashboard | Major · PARTIAL · L | No active owner for the live registry-to-dashboard path. `bd-2qf`, `bd-240` and `bd-240.1` are closed. | Bind behavior IDs to fixtures, profiles, source revisions and signed divergence decisions. Use `tools/compatibility_regression_dashboard.rs` with real current and previous reports. Check fresh, missing, newly failing and newly skipped rows through /dsr and the published view. |
+| 12 · substrate ownership | Major · PARTIAL · L | R.14 covers runtime integration. The live map failure has no specific acceptance test there. | Reconcile `artifacts/10.16/substrate_dependency_matrix.json` with all discovered files and directories. Require explained tiers, actual consumer traces, zero unexplained omissions, matching summaries and a negative discovery test. |
+| 1–5, 9 · benchmark publication | Critical · UNPROVEN · XL | Measurement tasks exist. Their results need to reach the §14 verdict. | Keep the ten structural checks. Bind all six metric families to measurements, denominators, current source, budgets and reader recomputation. A red measurement must remain visible even when the publication format passes. |
+| 4, 6 · ecosystem outcomes | Critical · WRONG_APPROACH · XL | `bd-tenx3.6` tracks operator adoption. §15 measures several different things. | Replace status and tier counts with independently verifiable extension and partner records. Separate fixture participation from actual kit use. Reconcile the case-study page and registry with consented records. Exercise a fresh extension through activation and monitoring. |
+| 7 · scientific publication | Critical · WRONG_APPROACH · XL | `bd-whxp` covers reproductions. Its claim list and the machine gate differ. | Join §16 to actual reports, organizations, completed independent reviews and persistent dataset identifiers. Require the union of the claims below. Reconcile zero, one and two qualifying parties across readers. |
+| 7, 14 · evaluation catalog | Major · PARTIAL · M | No active owner for the reproduced checker failure. | Match the current signed-off byte contract with an independent digest vector and Rust distribution tests. Keep all four field requirements and document the exact gate decision changes before accepting a new checker. |
+| 12, 14 · plan evidence | Major · UNPROVEN · XL | R.70/.71 address the separate spec-path census. | Resolve the 245 plan references by contractual obligation. Test equivalence of successors, locate generated evidence, restore missing enforcement, and preserve independent proof for each canonical owner. |
+
+#### From source text to a decision
+
+The original plan called for a file-size sweep. I ran it with live Node, Bun and native processes under balanced, using distinct filenames, five sizes from zero through 1 MiB, UTF-8 reads, buffer reads and metadata-only checks. All 270 invocations returned the expected size. Native medians fell between 1,009 and 1,091 ms across the 15 cells. Empty UTF-8 reads took 1,090 ms and 1 MiB took 1,030 ms. This result motivated a second experiment that removed file reads entirely.
+
+| Independent scripts | Native ms | Node ms | Bun ms | Native peak RSS MiB |
+|---|---:|---:|---:|---:|
+| Plain `console.log(42)` | 28.85 | 31.54 | 15.17 | 38.07 |
+| Literal string `fs` | 34.11 | 31.29 | 18.52 | 38.32 |
+| Load `path` and join | 68.64 | 28.20 | 16.28 | 41.34 |
+| Load `fs`, print 42 | 1,053.96 | 32.04 | 20.05 | 162.86 |
+| Load `node:fs`, print 42 | 998.95 | 35.07 | 18.52 | 163.48 |
+| Inspect type of read function | 998.71 | 32.61 | 17.40 | 163.66 |
+| One 42-byte read | 1,014.62 | 29.53 | 17.70 | 164.20 |
+| Eight 42-byte reads | 1,035.80 | 31.55 | 18.14 | 175.96 |
+
+All 144 control invocations matched independently specified values. Each experiment used one warmup, five measured iterations per cell, fresh processes, randomized order and the benchmark harness's process wall clock and child peak RSS. The concurrent project run and small sample make this exploratory. Observing the full delay without a guest read rules out payload transfer as a necessary condition. It does not isolate a particular engine function. R.44 should instrument builtin resolution, graph construction, lowering, evaluation and receipt persistence for the two load-only cases first. R.45 should confirm the result across randomized workloads, aliases, allowed and refused effects and all six original workloads.
+
+The second diagnostic used six fresh projects, each with a manifest, v3 lock, one CommonJS entry and balanced policy. The Rust `migrate kit-plan --project-path . --json` and Python scanner agreed on the following call counts. The probe compares a static planning recommendation to a later run. A planning result never authorizes execution.
+
+| Actual input | Expected calls | Observed | Readiness | Native execution |
+|---|---:|---:|---|---|
+| Plain log | 0 | 0 | ready | Ran |
+| Only a comment mentions `http.createServer()` | 0 | 1 | partial | Ran |
+| Only a string mentions that API | 0 | 1 | partial | Ran |
+| One `fs.writeFileSync` | 1 | 2 | ready | Denied write, no file |
+| Same call through destructured alias `save` from `node:fs` | 1 | 0 | ready | Denied write, no file |
+| One `path.join` | 1 | 1 | ready | Ran |
+
+The overlap is visible in `project_scanner.rs:688–724`. A prefix match records the asynchronous operation too. Lines 242–265 downgrade unknown operations to medium and return ready unless a high or critical finding exists. A syntax-aware scanner must follow imported bindings, avoid counting comments, preserve unresolved dynamic calls and identify the capabilities required by the chosen policy. The observed denials are correct under the current policy.
+
+The compatibility registry has seven pending stubs and no fixture pointers, including `path.join`, while the direct join worked. All six accepted ledger rows lack behavior IDs. The four registry, ledger, dashboard and spec-pack checkers passed 8/8, 8/8, 5/5 and 5/5. These checks cover structure. The Rust dashboard iterates current IDs when finding regressions. A disappearing ID cannot appear in that iteration. R.76/.77 must reconcile the union of IDs, count disappearances, keep skipped rows and report changed reference populations separately.
+
+#### What the later program gates actually count
+
+I ran the §14, §15 and §16 producers with execution enabled. For §15 and §16 I called `build_report(execute=True, write_outputs=False)` to retain the original checked-in evidence. The reports returned **10/10 pass**, **8/8 pass** and **7/8 fail** respectively. The central decision is whether an operator can trace a number back to an observation.
+
+| Reader | Actual source of the value | Required release evidence |
+|---|---|---|
+| §14 metric families | `check_section_14_gate.py:240–257` folds checker, test and stored evidence verdicts. For example, the hardening checker scans source tokens. | Keep these structural results. Add separate measured result and publication fields for compatibility, latency and hardening cost, containment latency, replay, resilience and migration. Bind each to raw data and freshness. A valid report can publish a loss. |
+| §15 adoption | `_adoption_metrics` reports four extension units from the number of status variants, five partners from program tiers, ten migrations from cohort size and three studies from a summary count. | Resolve active extension IDs, independent partner attestations, distinct completed kit deployments and reviewed publications. Preserve the thresholds, the onboarding E2E and the separate three-operator requirement. No claim about actual partner count follows from the variants. |
+| §15 publication | The page says CS-002 was submitted to a conference. The registry records a false industry submission flag and no venue. Its submission count is one. | Reconcile event type, consent, submission receipt, publication URL and review timestamp before counting a submission. A conference proposal and a journal submission may need separate fields. Preserve anonymization. |
+| §16 publication | All four publication rows passed. Three reports came from stored check detail, two replications from the constant `MIN_REPLICATIONS`, five engagements from the number of evaluation types and one dataset identifier from a citability invariant and dataset check. | Retrieve three reproducible report bundles, two independent replications, two completed review records and a dataset with a resolvable persistent identifier. The separate §13 registry records **zero qualifying replications**. Enforce consistency across both readers. |
+| §16 checker failure | `bd-3id1` failed its checker and unit suite even though its stored evidence passed. `check_redteam_evaluations.py:36–74` searches for four quoted field names. The current Rust hash uses binary counts, length-prefixed schema and ordered map bytes at `tools/redteam_evaluations.rs:536`. | Verify the actual field-to-digest data flow and independent byte vectors. Require sensitivity to each total, distribution and version, and stability under equivalent map orderings. Fixing a source checker supplies no external evaluations. |
+
+The nine extra Python suites returned **141 passed and 3 failed**. All three failures were in `tests/test_check_redteam_evaluations.py` and concern the catalog check or its aggregate verdict. This is separate from the 522 passing tests above. The live dependency-map command also exited 1 despite its companion tests passing. It found 328 entries for 579 paths, including 539 Rust files and 40 directories. The missing 251 include 55 migration, 37 operations, 32 supply chain and 26 security paths. The map also disagrees with its own summary and declared missing list. The adjacent-policy, cross-substrate and overhead checkers passed their narrower scopes.
+
+**Does the replication checker evaluate the reported numbers?** I used its own `sample_report()` and `write_sample_evidence()` in an isolated directory and ran `run_checks` against seven controls. No production registry or external report was changed. The unmodified example passed 24/24. Four separate changes to a single claimed measurement also passed **24/24 each** with the pass flag held true.
+
+| Test input | Actual decision | Required behavior |
+|---|---|---|
+| Migration 1.00×, reduction 2×, replay 80% or migration `unknown`, one variant at a time | All four passed | Reject all four. Parse units and recompute each threshold from the evidence. |
+| Disclosed conflict on one independent row | Failed 20/24 | Preserve rejection. |
+| Four rows counted as independent passes after copying two sample rows and changing organization, evaluator and record IDs | Failed 23/24 only on the perturbation check | Reject repeated underlying evidence explicitly. Test four genuinely distinct records separately. |
+
+`check_independent_replications_gate.py:266–291` checks the flag and a nonempty measurement string. Lines 489–508 omit the original evidence base when reordering and perturbing. Disabling the first two independent flags leaves two qualifying records when four qualify, so it need not move the decision below two. Preserve the threshold. On a qualifying population, remove enough verified participants to leave one below the minimum, then recalculate against the same source files. A controlled fixture can expose this behavior. It cannot count as a replication.
+
+#### Claim-by-claim decisions
+
+The numbers refer to `docs/CLAIMS_REGISTRY.md`. These decisions distinguish developer functionality, implementation contracts and external product outcomes.
+
+| Claim | Current evidence and remaining proof | Work |
+|---|---|---|
+| 001 | Three live API results miss the aggregate floor. Require the exact case set and all band and family floors. | `bd-28sz`, R.43/.76 |
+| 002 | Timing artifact passes. Confidence delta and a complete production transition remain unmeasured. | R.37/.66/.67 |
+| 003 | The current campaign checker requires inputs. Publish only recomputed, authorized measurements. | R.20/.21 |
+| 004 | Trusted local replay works. Require the complete eligible population and authenticated execution. | R.64/.65 |
+| 005 | Local trust cards and risk findings affect admission. Confirm publisher transitions and recovery across an actual update. | R.14/.16 |
+| 006 | Quarantine blocked a later run. Independently exercise in-flight revocation, stale state and fleet recovery. | R.14/.31 |
+| 007 | Original replay succeeded. A changed policy needs its own signed delta, expected effects and preserved original. | R.24/.25 |
+| 008 | Standalone comparison failed in the native child parser. A valid comparison must drive rollout. | R.60/.61 |
+| 009 | Registry structure checks pass. Bind admitted package bytes to the actual installed source and verified execution. | R.14/.16 |
+| 010 | Threshold implementation is registered. Rerun with live key rotation, insufficient distinct signers and cache invalidation. | R.14/.49 |
+| 011 | Separate verifier executable accepted a locally trusted bundle. Rebuild independently and repeat offline with separate keys. | R.55/.69 |
+| 012 | Both crate roots contain the prohibition on unsafe code. Retain the source check and compiler enforcement. | R.9/.53 |
+| 013 | The registry's universal comparison claim exceeds this review's source sample. Require an audited inventory and independent evidence for all claimed paths. | R.14/.49 |
+| 014 | The registry marks counter arithmetic pending. Require boundary and overflow behavior under default and extended builds. | R.9/.14 |
+| 015 | Registered tests and executed test names have different populations. Reconcile feature and inline test logs. | R.57, `bd-rjc2m.3` |
+| 016 | The manifest counts 146 fuzz targets. Require build and execution receipts for each claimed target. | `bd-rjc2m.3`, R.9 |
+| 017 | Legacy definitions are static references. Only /dsr job receipts demonstrate automation. | R.55/.62/.63 |
+| 018 | Benchmark registrations need distinct execution, correctness and sample records per target. | R.37/.47 |
+| 019 | The language, API and authenticated linkage requirements must hold on the same release. | R.43/.51/.59/.63 |
+| 020 | Both Linux CLIs ran hello. Time the entire installed path on the five required setups. | `bd-34d5`, `bd-tenx3.4` |
+| 021 | Production adoption remains pending. Require three independent operators each exercising at least three capabilities. | `bd-tenx3.6` |
+| 022 | Zero external reproductions qualify. Preserve compatibility and hardened performance from `bd-whxp` alongside compromise reduction, migration and replay required by the registry. | `bd-whxp`, §16 |
+| 023 | Four latency workloads miss the bound. Profile the load-only control, then repeat the original interleaved set and tail checks. | R.44/.45 |
+
+#### Which changes could actually move the decision?
+
+**Hold the inputs fixed.** I repeated the project matrix with Node v24.11.1 as primary, v26.15.0 as Current and Bun 1.4.5. Both runs had the same corpus digest, identical 179 case IDs and matching per-case hashes. All 537 policy verdicts and all 179 composite verdicts were unchanged. On eleven inconclusive cases only Bun disagreed with the primary. On `blob-iterable-part-snapshots` and `esm-dotenv-validation-and-isolation` even the two Node versions disagreed on stdout. Preserve the reference disagreement and investigate each contract. Majority voting would conceal the difference.
+
+Both `npm-workspace-sibling-singleton` and `pnpm-scoped-transitive-version-isolation` failed under every default policy. All six reruns with `--frozen-module-symlinks` passed on the same case hashes and runtime versions. That identifies a working optional path. Keep the two default failures and test the containment boundary independently. Store the mode with each observation.
+
+README line 4119 still reports 176 cases in 28 manifests. The 30 tracked project JSON manifests contain 179 cases. R.12 and R.47 now require independent enumeration and reconciliation. The original 560 API and 170 project obligations in R.12 remain historical baselines. Verify all IDs on expansion. Across the new full run and the two link reruns, I verified byte lengths and SHA-256 for all 3,258 stdout and stderr logs, including per-policy setup. Matching hashes verify the captured streams, separate from program correctness.
+
+**Count overlapping obligations once.** The [fixture contract](../specs/section_10_2/bd-80g_contract.md) requires 100% core with at least three fixtures per API. On these 571 core cases alone that means recovering 33 legacy-risky misses, 85 balanced misses and 130 strict misses. For legacy-risky the joint minimum on the fixed observations is **42**. All 29 core child-process failures and four core crypto failures must recover. The child-process floor then needs nine more, at least seven high-value to reach 359/377 if there are no other gains. This is feasible arithmetically with 16 high-value and three edge child-process misses. The 38-recovery minimum above applies to L1 alone. Neither calculation proves fixture sufficiency, independent behavior coverage or acceptable policy enforcement.
+
+**Use the measured precision.** The harness inverts binomial ranks for its order-statistic interval. At p99 the exact coverage at 150 samples is 0.760561. Even the probability of observing at least one sample above the population p99 is only 1 − 0.99¹⁵⁰ ≈ 0.779 under independent continuous sampling. Predeclare a fixed count such as 400 and check the resulting coverage, or justify a valid sequential design before sampling. Document dependence and host drift. Pooling dissimilar workloads cannot establish any individual tail bound.
+
+**Require the same population at each reader.** Start with every required row and left join observations by candidate and engine hashes, claim, case, profile, feature set, reference versions, mode and measurement window. Report missing, duplicate, stale and changed populations before aggregation. Keep publication completeness, measured pass or fail, and release eligibility separate. A verified negative result can meet the publication requirement. A pending observation stays pending and blocks qualification.
+
+For replication, retain the two-party minimum. Build an organization-by-claim table for compatibility, hardened performance, compromise reduction, migration and replay. Enforce each reader's original per-party rules, the named perturbation control, the product thresholds and the 10% tolerance against the published baseline. Explicitly handle zero baselines. Do not combine partial campaigns into a fictitious reproducer. For adoption require distinct consented operators, then count distinct capabilities within each operator. A repeated report, enum variant or cohort definition supplies no extra witness.
+
+#### Extended delivery plan and verification handoff
+
+The three revisions changed the plan in place. First, trace each scanner recommendation and compatibility ID to observable behavior. Second, distinguish reported measurements, publication readiness and actual adoption in §§14–16. Third, hold populations fixed across reruns, account for overlapping thresholds and bind every decision to the same candidate. The first six new tasks cover scanner, registry and substrate integration. The second set adds the remaining six pairs. The graph includes all nine pairs below in addition to the seven above.
+
+| Priority | Implementation → independent verification | Evidence required for handoff |
+|---|---|---|
+| P1 | R.74 → R.75 | Compare labeled source locations and observed effects in fresh projects under each policy. R.67 waits for R.75. |
+| P1 | R.76 → R.77 | Reconstruct the ID union, history, missing rows, first regressions, bands and fixture floors independently. |
+| P1 | R.78 → R.79 | Recover every substrate path and trace real consumers through cancellation and restart. |
+| P1 | R.80 → R.81 | Independently recompute six metric families. A complete report must retain each failed performance result. |
+| P1 | R.82 → R.83 | Count signed extensions, completed migrations, actual partners and reviewed case studies. Retain the distinct production adoption obligation in `bd-tenx3.6`. |
+| P1 | R.84 → R.85 | Reconcile both replication readers, all five claim families and four publication counts. Keep external qualification with `bd-whxp`. |
+| P2 | R.86 → R.87 | Independently derive byte vectors, run the two Rust distribution tests and reproduce the three failed Python assertions before validating any change. |
+| P1 | R.88 → R.89 | Recover assertions for 322 tasks and 616 listed path occurrences. Record missing owners and preserve original requirements. |
+| P1 | R.90 → R.91 | Join every required claim on an authenticated release. R.90 can implement the reader against current red inputs. Only real positive outcomes can satisfy R.91. |
+
+Five refinement passes tested the handoff.
+
+1. **Dependencies.** Extended the parent acceptance through R.91, connected scanner verification to migration and required independent evidence before the release decision.
+2. **Incorrect decisions.** Added the replication measurement contradictions, four-participant control, overlapping core and family floors and explicit treatment of failed rollouts.
+3. **Repeatability.** Added the exact project populations, reference releases, link modes, module load controls and tail coverage requirement to R.12/.44/.45/.47.
+4. **Evidence completeness.** Specified the six measurement readers, per-section inventory reconciliation, cross-release rejection and removal of each mandatory input in isolation.
+5. **Final checks.** Checked all 32 tasks in the two sets for parent linkage, unit and end-to-end testing, JSONL evidence, distinct verification and dependency reachability. All 16 producers appeared in `br --no-db ready --limit 0 --json`, with zero verifiers prematurely ready. R.91 reaches every other unfinished non-epic item through blocking edges. No further changes emerged from this pass.
+
+The final graph has **4,469 records** including 4,387 closed, 66 open, 14 in progress and 2 blocked. No status changed. Both cycle checks returned zero. `br` listed 36 ready records. `bv --robot-triage` counted 47 actionable records and ranked R.37 first. The actionable plan named R.58 highest impact. Those counts use different selectors. Use the actual ready list for pickup. The forecast's mean confidence was about 0.50 and supplies no reliable ship date.
+
+**Start with R.60 and R.62.** The developer needs the native process to launch before lockstep can measure a migration. The operator needs verifiable /dsr consumption before a green release result has meaning. R.37 and R.58 can proceed alongside them. The next diagnostic for performance is the R.44 load-only profile under `bd-sq3lm`. Retain the default write restriction while `bd-bpmb2` remains undecided. No runtime, gate, release, threshold or historical closure was changed by this assessment.
+
 ### Reproduction and limits
 
 These are diagnostic invocations for the intake revision. Run from the repository root with the binary hash above, a pinned Test262 checkout in `TEST262_ROOT`, and the stated Node and Bun on PATH. Use a new relative output directory to avoid changing the committed baselines. Capture the individual exit statuses, including expected failures.
@@ -153,6 +325,12 @@ for policy in balanced strict legacy-risky; do
 done
 python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/projects --policy all \
   --bin "$binary" --node node --bun bun --expect-source "$product" "$engine" --artifacts-dir "$out/projects"
+: "${NODE24:?Set NODE24 to an absolute Node v24.11.1 executable path}"
+project_args=(--corpus-dir fixtures/compatibility/projects --policy all --bin "$binary"
+  --node "$NODE24" --node-current "$(command -v node)" --bun "$(command -v bun)" --expect-source "$product" "$engine")
+python3 scripts/project_compat_runner.py "${project_args[@]}" --artifacts-dir "$out/matrix"
+python3 scripts/project_compat_runner.py "${project_args[@]}" --artifacts-dir "$out/links" --frozen-module-symlinks \
+  --case npm-workspace-sibling-singleton --case pnpm-scoped-transitive-version-isolation
 python3 scripts/run_test262_slice.py --test262-root "$TEST262_ROOT" --workers 2 \
   --franken-engine-commit "$engine" --franken-node-bin "$binary" \
   --output-json "$out/language.json" --output-jsonl "$out/language.jsonl"
@@ -163,6 +341,8 @@ python3 scripts/bench_runtime_vs_node.py --bin "$binary" --require-bun --runs 30
 The second language run used absolute paths from an initialized project. SHA-256 prefixes for the original raw reports are `9db9f8c24d20` (balanced), `ba7626ab7832` (strict), `f457f4f57c23` (legacy-risky), `d91212d1c680` (project matrix), `e1666932eeb7` and `e0103266d1fb` (language summaries), and `ba5a167bb4ea` (HC-003). Timings and run-specific paths will differ. No checked-in gate evidence was regenerated for this review.
 
 The focused Python run passed 522 tests across 20 files, including oracle, language runner, compatibility, replay, SDK, migration, adoption, replication, performance and section aggregation checks. That verifies selected harness behavior. The failed runtime results above remain failures.
+
+The additional scanner and §§14–16 companion run passed 53 tests across four files. **A single combined rerun of all 33 Python files returned 716 passed and 3 failed** in 161 seconds, exit 1. Pytest also reported 273 passing subtests. The failures were `test_catalog_hashing`, `test_all_checks_pass` and `test_verdict_is_pass` in the same catalog suite. The Linux x64 Node v24.11.1 archive matched SHA-256 `60e3b0a8500819514aca603487c254298cd776de0698d3cd08f11dba5b8289a8`. The two-Node full and link-only report SHA-256 prefixes are `0fc348917efa` and `73e85e0d8294`.
 
 ## Comprehensive reality check — 2026-12-10 America/New_York
 
