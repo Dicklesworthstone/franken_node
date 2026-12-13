@@ -3477,7 +3477,9 @@ mod engine {
         LaneChoice,
     };
     use frankenengine_engine::capability::RuntimeCapability;
-    use frankenengine_engine::deterministic_replay::{NondeterminismTrace, ReplayMode};
+    use frankenengine_engine::deterministic_replay::{
+        NondeterminismTrace, ReplayMode, WitnessMode,
+    };
     use frankenengine_engine::evidence_ledger::RuntimeEvidenceAuthority;
     use frankenengine_engine::execution_orchestrator::{
         ExecutionOrchestrator, ExtensionPackage, FailedExecutionReplayContext, LossMatrixPreset,
@@ -4187,6 +4189,11 @@ mod engine {
 
     impl CapturedOrchestratorSettings {
         fn capture(config: &OrchestratorConfig) -> Result<Self, String> {
+            // The native capture format commits to the canonical transcript.
+            // A diagnostic or boundary-only trace cannot be replayed as one.
+            if config.witness_mode != WitnessMode::CanonicalPropertyResolution {
+                return Err("native replay requires canonical property witnesses".to_string());
+            }
             if config.work_pool.is_some() {
                 return Err(
                     "native replay capture does not support a shared execution work pool"
@@ -4234,6 +4241,7 @@ mod engine {
                 parser_options: self.parser_options.clone(),
                 module_conditions: self.module_conditions.clone(),
                 auto_size_register_window: self.auto_size_register_window,
+                witness_mode: WitnessMode::CanonicalPropertyResolution,
                 trace_id_prefix: self.trace_id_prefix.clone(),
                 policy_id: self.policy_id.clone(),
             }
@@ -10723,6 +10731,27 @@ mod engine {
                     .contains("process-authorized")
                 );
             });
+        }
+
+        #[test]
+        fn captured_orchestrator_requires_canonical_resolution_witnesses() {
+            let config = OrchestratorConfig::default();
+            let captured = CapturedOrchestratorSettings::capture(&config).unwrap();
+            assert_eq!(
+                captured.restore().witness_mode,
+                WitnessMode::CanonicalPropertyResolution
+            );
+            for witness_mode in [
+                WitnessMode::BoundaryOnly,
+                WitnessMode::CompactDiagnosticTuple,
+            ] {
+                let diagnostic = OrchestratorConfig {
+                    witness_mode,
+                    ..OrchestratorConfig::default()
+                };
+                let error = CapturedOrchestratorSettings::capture(&diagnostic).unwrap_err();
+                assert!(error.contains("canonical property witnesses"));
+            }
         }
 
         #[test]
