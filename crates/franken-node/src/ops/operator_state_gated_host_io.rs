@@ -303,7 +303,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         write_files: &BTreeSet<String>,
     ) -> io::Result<Self> {
         let mut gate = Self::new(inner, root, protected_paths)?;
-        crate::config::validate_filesystem_write_scope(write_roots, write_files)
+        frankenengine_node::config::validate_filesystem_write_scope(write_roots, write_files)
             .map_err(|detail| io::Error::new(io::ErrorKind::InvalidInput, detail))?;
         #[cfg(not(unix))]
         if !write_files.is_empty() {

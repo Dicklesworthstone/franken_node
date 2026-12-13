@@ -25,7 +25,7 @@ fn main() {
     let root = Path::new(&manifest).join("../../crates/franken-node/src");
     let config = parse(&root.join("config.rs"));
     let mut declarations = String::from(
-        "pub mod config { use serde::{Deserialize, Serialize}; use std::collections::BTreeSet; use subtle::ConstantTimeEq as _;\n",
+        "pub mod config { use serde::{Deserialize, Serialize}; use std::collections::BTreeSet; use std::path::Path; use subtle::ConstantTimeEq as _;\n",
     );
     let mut selected = 0;
     for item in config.items {
@@ -44,7 +44,12 @@ fn main() {
                 item.ident.to_string().as_str(),
                 "IFC_DECLASSIFY_RULE_DOMAIN" | "MAX_IFC_DECLASSIFY_TTL_MS"
             ),
-            Item::Fn(item) => item.sig.ident == "default_true",
+            Item::Fn(item) => matches!(
+                item.sig.ident.to_string().as_str(),
+                "default_true"
+                    | "validate_filesystem_write_roots_shape"
+                    | "validate_filesystem_write_scope"
+            ),
             Item::Impl(item) => {
                 (matches!(item.self_ty.as_ref(), Type::Path(ty) if ty.path.is_ident("NetworkPolicyConfig"))
                     && item
@@ -61,7 +66,7 @@ fn main() {
             declarations.push('\n');
         }
     }
-    assert_eq!(selected, 10, "production network config inventory changed");
+    assert_eq!(selected, 12, "production host I/O config inventory changed");
     declarations.push_str("}\n");
     let mut helpers = 0;
     for item in parse(&root.join("lib.rs")).items {

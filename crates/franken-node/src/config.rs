@@ -4939,7 +4939,7 @@ pub fn validate_filesystem_write_roots_shape(roots: &BTreeSet<String>) -> Result
 
 /// Validate the complete scope at both configuration and provider admission.
 /// A file cannot also denote a subtree or sit beneath a writable directory.
-pub(crate) fn validate_filesystem_write_scope(
+pub fn validate_filesystem_write_scope(
     roots: &BTreeSet<String>,
     files: &BTreeSet<String>,
 ) -> Result<(), String> {
