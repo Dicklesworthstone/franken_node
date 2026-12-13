@@ -5107,7 +5107,7 @@ fn incident_coverage_counts_early_fs_write_denial_once_and_verifies_original_pol
     let workspace = config_only_workspace();
     configure_replay_bundle_signing_key(workspace.path());
     let invoke = |args: &[&str]| {
-        Command::new(franken_node_bin())
+        Command::new(resolve_binary_path())
             .current_dir(workspace.path())
             .env("XDG_STATE_HOME", state_home.path())
             .env(

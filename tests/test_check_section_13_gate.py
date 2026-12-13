@@ -46,6 +46,64 @@ class TestGateConstants(TestCase):
                 self.assertFalse(row["pass"])
                 self.assertEqual(row["measured"], 0 if require_publication else None)
 
+    def test_replay_coverage_target_rejects_superseded_legacy_fixture_and_accepts_authenticated_replay(
+        self,
+    ) -> None:
+        from datetime import datetime, timezone
+        from scripts import check_replay_coverage_gate as replay_gate
+
+        entry = next(item for item in mod.SECTION_ENTRIES if item.bead == "bd-2l1k")
+        # 1. Superseded legacy fixture alone (both default and legacy_structural_only) MUST NOT qualify!
+        legacy_default = replay_gate.run_checks()
+        row_default = mod.extract_quantitative_target(entry, legacy_default, {})
+        self.assertFalse(row_default["pass"])
+        self.assertIsNone(row_default["measured"])
+
+        legacy_only = replay_gate.run_checks(legacy_structural_only=True)
+        self.assertEqual(legacy_only["legacy_structural_verdict"], "PASS")
+        row_legacy = mod.extract_quantitative_target(entry, legacy_only, {})
+        self.assertFalse(row_legacy["pass"])
+        self.assertIsNone(row_legacy["measured"])
+
+        # 2. Fresh authenticated original-policy replay coverage == 100% PASSES!
+        now_dt = datetime(2026, 12, 13, 18, 0, 0, tzinfo=timezone.utc)
+        now_iso = now_dt.isoformat()
+        with TemporaryDirectory() as tmp:
+            cov_path = Path(tmp) / "authenticated_incident_coverage.json"
+            cov_path.write_text(
+                json.dumps(
+                    replay_gate._sample_authenticated_coverage_report(
+                        now_iso, replay_scope="engine_failure_prefix"
+                    )
+                ),
+                encoding="utf-8",
+            )
+            auth_result = replay_gate.run_checks(
+                coverage_report_path=cov_path,
+                now=now_dt,
+            )
+            self.assertEqual(auth_result["verdict"], "PASS")
+            row_auth = mod.extract_quantitative_target(entry, auth_result, {})
+            self.assertTrue(row_auth["pass"])
+            self.assertEqual(row_auth["measured"], 1.0)
+
+            # 3. Replay divergence fails Section 13 target cleanly.
+            cov_path.write_text(
+                json.dumps(
+                    replay_gate._sample_authenticated_coverage_report(
+                        now_iso, replay_matched=False
+                    )
+                ),
+                encoding="utf-8",
+            )
+            div_result = replay_gate.run_checks(
+                coverage_report_path=cov_path,
+                now=now_dt,
+            )
+            row_div = mod.extract_quantitative_target(entry, div_result, {})
+            self.assertFalse(row_div["pass"])
+            self.assertEqual(row_div["measured"], 0.0)
+
 
 class TestHelpers(TestCase):
     def test_parse_unittest_counts_ok(self) -> None:
