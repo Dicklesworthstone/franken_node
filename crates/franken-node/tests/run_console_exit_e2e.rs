@@ -4607,6 +4607,38 @@ fn native_bounded_fs_imports_record_and_replay_only_authorized_reads() {
 }
 
 #[test]
+fn native_static_builtin_lookups_preserve_live_replacements_and_held_functions() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("lookup.cjs"),
+        r#"const from = String.fromCharCode;
+const decode = decodeURI;
+const parse = Number.parseInt;
+console.log(from.name, from.length, decode.name, decode.length, parse.name, parse.length);
+console.log(Reflect.ownKeys.name, Reflect.ownKeys.length, Object.is.name, Object.is.length);
+let total = 0;
+for (let i = 0; i < 128; i++) {
+    if (decode('%41') === from(65)) total += parse('2', 10);
+}
+console.log(total);
+String.fromCharCode = function custom(a, b) { return a + b; };
+console.log(String.fromCharCode.name, String.fromCharCode.length, String.fromCharCode(10, 32));
+console.log(from.name, from.length, from(90));
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "lookup.cjs", "--runtime", "franken-engine", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "fromCharCode 1 decodeURI 1 parseInt 2\nownKeys 1 is 2\n256\ncustom 2 42\nfromCharCode 1 Z\n"
+    );
+}
+
+#[test]
 fn native_readable_chunk_boundaries_match_current_node_and_bun_in_replay() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
