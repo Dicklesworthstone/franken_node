@@ -436,6 +436,12 @@ impl AdmittedSafeModeProject {
                     .all(|component| matches!(component, Component::Normal(_))),
             "planned execution scope must be a bounded normalized project-relative directory"
         );
+        // A root entry's parent relative to this project is the empty path.
+        // Joining it adds a trailing separator and changes the fleet key.
+        // Recheck the retained root directly, including live restrictions.
+        if directory.as_os_str().is_empty() {
+            return self.enforce_reference_execution();
+        }
         let scope = self.root.join(directory);
         enforce_safe_mode_ancestors(&scope)?;
         #[cfg(feature = "engine")]
@@ -2730,6 +2736,34 @@ mod tests {
         })
         .unwrap();
         state
+    }
+
+    #[test]
+    fn relative_execution_at_the_project_root_retains_live_admission() {
+        use std::path::Path;
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = AdmittedSafeModeProject::capture(directory.path()).unwrap();
+        project
+            .enforce_relative_execution_scope(Path::new(""))
+            .unwrap();
+        project
+            .enforce_relative_execution_scope(Path::new("nested"))
+            .unwrap();
+        for invalid in [".", "..", "nested/../sibling", "/"] {
+            assert!(
+                project
+                    .enforce_relative_execution_scope(Path::new(invalid))
+                    .is_err()
+            );
+        }
+        block_deploy_capsule_scope(directory.path());
+        for path in ["", "nested"] {
+            let error = project
+                .enforce_relative_execution_scope(Path::new(path))
+                .unwrap_err();
+            assert!(error.to_string().contains("active safe mode"), "{error}");
+        }
     }
 
     #[test]
