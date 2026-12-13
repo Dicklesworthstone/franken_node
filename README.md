@@ -527,6 +527,61 @@ the L1 spec. Matching only Bun stays fail. On hosts with real Node.js, pass
 `--runtimes node,bun,franken-node` — Node is then the spec. Material
 behavioral deltas fail closed.
 
+#### Compare what an application leaves on disk
+
+Two entry points can print the same answer and write different files.
+For example, a package can declare both `main` and `module`. In a directory
+comparison Bun can select `module` while Node and native execution use
+`main`. If both branches print `42`, the terminal output tells you little
+about the report that the next build step will read.
+
+The default `verify lockstep` runs the legs in place. They share the
+caller's working directory and can see each other's writes. For trusted
+projects on Linux, run the following from the directory containing the
+project configuration. The report goes outside the captured tree.
+
+```bash
+evidence="$(mktemp -d)"
+franken-node verify lockstep . --runtimes node,bun,franken-node \
+  --compare-filesystem --json > "$evidence/lockstep.json"
+jq '{verdict, error, input: .workspace.input_sha256,
+     changes: (.workspace.deltas // {} | map_values({changed_paths, sha256, changes}))}' \
+  "$evidence/lockstep.json"
+```
+
+Use a file such as `index.cjs` in the same directory to compare that
+entry directly. If the file passes and the directory diverges, check the
+package entry selection first. Repeat `--conditions NAME` for any package
+conditions the application needs. A reference-only pair can help isolate
+a disagreement between Node and Bun.
+
+Each runtime starts from a fresh private copy of one captured project.
+The harness stages one copy at a time, keeps the original operator controls
+in force and checks the project digest again after execution. It compares
+stdout and stderr as separate length-prefixed byte strings, followed by
+the normal exit code and a digest of the persistent file changes.
+Separating the two streams catches a program that redirects a diagnostic
+from stderr to stdout. Comparing final file states lets two implementations
+use different system calls to produce the same result.
+
+The observer walks the sorted union of paths before and after each run.
+It distinguishes creation, modification and removal, including changes
+to file type, mode, size, content or symbolic link text. The digest covers
+every change. `changes` lists the first 20 and `details_truncated` tells
+you when there are more. An output symlink is measured by its target text
+without opening the destination. Git metadata and the root `.franken-node`
+state directory are excluded from the delta. Transient files, writes
+outside the copy and network activity are outside this comparison.
+Private copies provide **no OS sandbox**. Use trusted inputs and treat
+reports as sensitive because they can include source and console bytes.
+
+The capture limit is 50,000 entries and 256 MiB of input data. An
+unsupported runtime, an unsafe input link or an incomplete observation
+stops comparison. A completed mismatch exits nonzero with a blocking
+verdict. Add `--emit-fixtures` to retain the invocation and delta evidence
+under `fixtures/lockstep` in the original project. That explicit export
+becomes part of subsequent captures.
+
 ### Day 5 — Pre-production validation
 
 ```bash
@@ -1094,7 +1149,7 @@ every leaf command available in the current build.
 | `franken-node migrate rewrite <path>` | Apply migration transforms. `--emit-rollback` writes an unsigned JSON `MigrationRollbackPlan` (not Ed25519-signed) plus `.migrate-backup/` snapshots. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Flags: `--apply`, `--emit-rollback`, `--json`. |
 | `franken-node migrate rollback <path>` | Inspect retained native rewrite transactions or restore one by its explicit identity. `--transaction <ID>` selects the transaction; without `--apply` the command is preview-only, and there is no latest-ID inference. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Flags: `--transaction`, `--apply`, `--json`. |
 | `franken-node migrate validate <path>` | Rerun static migration checks and enforce the resolved migration policy. With `require_lockstep_validation=true` (strict/balanced defaults), execute captured tests on Node, Bun and native franken-node and compare outputs and workspace effects. Captured three-runtime validation currently requires Linux. Missing tests/runtimes or inconclusive evidence cannot fall back to a passing smoke test. `--static-only` reports static scope without executing code; it does not satisfy runtime validation. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1`. Flags include `--format` (json\|text), `--json`, `--static-only`, and `--bun-bin` (explicit three-runtime selection). |
-| `franken-node migrate rollout <path>` | Drive the progressive rollout state machine (shadow → canary → ramp → default) with fail-closed gates. `--action` is `promote` (default), `rollback`, or `status`; `--stage` overrides the target stage; `--ramp-pct` applies in ramp stage. The state machine records stages and evidence; it does not start or route traffic to instances. Leaving Shadow requires `--lockstep-report <path>`, the JSON printed by `franken-node verify lockstep <project> --json`. The report must have verdict Pass, include a franken leg and a reference leg, and match the project's current input. Without it the promotion fails closed. `--force` bypasses the confidence and evidence checks but never records `lockstep_verified`. `--no-auto-rollback` disables automatic rollback on verification failure. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Flags: `--migration-id`, `--action`, `--stage`, `--ramp-pct`, `--lockstep-report`, `--force`, `--no-auto-rollback`, `--json`. |
+| `franken-node migrate rollout <path>` | Drive the progressive rollout state machine (shadow → canary → ramp → default) with fail-closed gates. `--action` is `promote` (default), `rollback`, or `status`. `--stage` overrides the target stage and `--ramp-pct` applies in ramp stage. The state machine records stages and evidence. It does not start or route traffic to instances. Default promotion requires an [authenticated three-runtime cohort](docs/migration_rollout_source_recovery.md) in `--lockstep-report <path>`. A single-entry comparison lacks measured cohort confidence. `--force` can override the threshold or proceed without evidence. It still validates supplied evidence and source bindings. A promotion without evidence clears `lockstep_verified`. `--no-auto-rollback` disables automatic rollback on verification failure. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Other flags include `--migration-id` and `--json`. |
 | `franken-node migrate kit-plan` | Generate archetype migration plans, activation transcripts, and optional source-fix / product minimization reports. With `--project-path`, inspect `project_scanner.static_readiness`, `policy`, and the first 64 operation sites. The scan reports missing profile grants without executing the application. Configured write roots or output files, environment allowlists and process policies appear under `policy.scoped_capabilities` when relevant. Native execution must still check the specific operation. Flags include `--archetype`, `--project-path`, `--transaction-id`, `--capsule`, `--capsule-sha256`, `--minimize`, `--bun-bin`, `--minimized-output`, and `--json`. |
 | `franken-node migrate scan-sources --json` | Parse captured JS/TS text from stdin as a JSON array, for example `[{"extension":"js","text":"process.env.MODE"}]`. Each response row carries the UTF-8 input digest and operation spans. Batches accept 1–128 sources, up to 8 MiB and 65,536 sites. Use `python3 scripts/project_scanner.py ./app --franken-node /absolute/path/to/franken-node --json` for the same parser with Python's dependency inventory. Without an explicit binary the standalone Python scanner labels its results `regex_estimate`. |
 | `franken-node migrate-report <path>` | Export one-command migration assessment with the same resolved runtime validation policy and explicit static scope as `migrate validate`. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1`. Flags: `--format` (json\|html), `--json` (alias for `--format json`), `--output`, `--static-only`, `--bun-bin`. |
@@ -1253,7 +1308,7 @@ remain in force.
 | `franken-node verify migration <id>` | Check a local migration evidence record and its post-conditions; does not re-run `migrate rewrite`. The migration id is handler-required so `--json` failures emit `verifier-cli-contract-v1` instead of a human clap error. Flags: `--json` (`live_rewrite=false`, `source=local_evidence_record`). |
 | `franken-node verify compatibility <target>` | Probe a concrete runtime (`node`, `bun`, `franken-node`). Profile names (`strict`, `balanced`, `legacy-risky`) fail closed and do not auto-PASS. The target is handler-required so `--json` failures emit `verifier-cli-contract-v1` instead of a human clap error. `node`/`bun` smoke is `console.log`; `franken-node` smoke is fixture JS through the embedded engine (`run --console-only`), not `--version` alone. Flags: `--json`. |
 | `franken-node verify corpus <path>` | Verify corpus schema and coverage. The corpus path is handler-required so `--json` failures emit `verifier-cli-contract-v1` instead of a human clap error. Flags: `--json`. |
-| `franken-node verify lockstep <path>` | Compare runtimes in lockstep. Default `--runtimes bun,franken-node`. Use `--runtimes node,bun,franken-node` only when `node` is real Node.js; Node is then the spec and matching only Bun stays fail. The project path is handler-required so `--json` failures emit `franken-node/verify-lockstep-error-cli/v1` instead of a human clap error. `--emit-fixtures` writes divergence fixtures. Flags: `--json` (stderr banner off; early failures `franken-node/verify-lockstep-error-cli/v1`). |
+| `franken-node verify lockstep <path>` | Compare runtimes in lockstep. Default `--runtimes bun,franken-node`. Use `--runtimes node,bun,franken-node` only when `node` is real Node.js. The triad requires all three observations to agree. `--conditions NAME` is repeatable. On Linux, [`--compare-filesystem`](#compare-what-an-application-leaves-on-disk) compares final project changes in private copies. `--emit-fixtures` writes divergence fixtures. `--json` suppresses the progress banner. The handler requires the project path so early failures emit `franken-node/verify-lockstep-error-cli/v1` in JSON mode. |
 | `franken-node verify release <path>` | Verify release artifact signatures. The release path and `--key-dir` are handler-required so `--json` failures emit `franken-node/verify-release-error-cli/v1` instead of a human clap error. **Fails closed without `--key-dir`.** Flags: `--json` (`franken-node/verify-release-cli/v1`; early failures `franken-node/verify-release-error-cli/v1`). |
 | `franken-node verify transparency-log <path>` | Verify a complete retained chain from a JSONL export or `.franken-node/state/evidence-ledger.db`. `--public-key` verifies contents and predecessor-bound signatures; legacy standalone signatures leave chain history `unproven` with nonzero exit. `--expected-head-hash <64 lowercase hex>` additionally checks a trusted, separately retained checkpoint and requires `--public-key`. Empty or oversized logs fail closed. JSON: `franken-node/verify-transparency-log-cli/v1`; handler failures: `franken-node/verify-transparency-log-error-cli/v1`. |
 | `franken-node verify recovery-runbook` | Generate a recovery runbook from a `--readiness-input` snapshot (not a live broker). Flags: `--json` (early failures `franken-node/verify-recovery-runbook-error-cli/v1`). |
@@ -2036,6 +2091,9 @@ bulkhead_retry_after_ms = 50
 # Also FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE; environment overrides TOML.
 # Replay capture retains supplied arguments and this bounded grant. It does
 # not grant environment values, filesystem, network, or child-process access.
+# Snapshot only these named host values for the guest. Captured replay can
+# retain the values it reads. Choose non-secret settings.
+# environment_allowlist = ["EXAMPLE_MODE"]
 # Optional guest output directories, relative to the admitted project root.
 # Create them before running; roots and their ancestors must be real directories.
 # Nonempty roots grant fs_write in strict/balanced and restrict writes in every
@@ -3671,9 +3729,9 @@ active cards, or `{"status": "revoked", "reason": "...", "revoked_at":
 `improving`, `stable`, `declining`; `user_facing_risk_assessment.level`
 is one of `low`, `medium`, `high`, `critical`.
 
-**Lockstep verdict** (`verify lockstep`) — illustrative shape; the
-authoritative contract lives in `docs/L1_LOCKSTEP_RUNNER.md` and the
-corresponding tests under `tests/conformance/`:
+**Lockstep verdict**. The following illustration summarizes a divergence
+in the [L1 runner design](docs/L1_LOCKSTEP_RUNNER.md). For the standalone
+CLI use the fields in the table below the illustration.
 
 ```json
 {
@@ -3697,6 +3755,100 @@ corresponding tests under `tests/conformance/`:
   ]
 }
 ```
+
+| Standalone command result | Fields to read |
+|---|---|
+| In-place comparison, `nvo-v1.0` | `runtimes` maps runtime IDs to entries. `checks[].outcome` holds either `Agree.canonical_output` or `Diverge.outputs`. `verdict` is `"Pass"` on agreement. |
+| Private workspaces, `franken-node/lockstep-workspace/v1` | The same check structure includes the delta digest in each output frame. `workspace.input_sha256` binds the staged inputs. `workspace.deltas` maps runtime IDs to measurements. |
+| Early refusal, `franken-node/verify-lockstep-error-cli/v1` | `error` describes the failed prerequisite or execution. There is no comparison verdict. |
+
+Use the workspace report to diagnose one entry. The rollout reader
+rejects this schema for promotion and automatic recovery. For a rollout,
+measure the installed tree with [`migrate validate --attest`](docs/migration_validation_attestation.md)
+and store the signed report outside that tree. Default promotion checks
+the lower end of the cohort's 95% Wilson interval against 0.90. A single
+successful run gives too little evidence for that threshold.
+
+#### Test a candidate binary against a directory of scripts
+
+The [continuous lockstep gate](scripts/check_lockstep_validation.py)
+answers a narrower question about small, self-contained JavaScript
+programs. Each top-level `*.js` file is one case. The filename stem
+identifies the case and the directory name identifies the family. Each
+runtime receives the same source as `case.js` in a fresh directory.
+Use the project runner for imports that need the rest of a package.
+
+```bash
+trial="$(mktemp -d)"
+mkdir "$trial/core"
+printf '%s\n' 'console.log([1, 2, 3].map(x => x * 2).join(","))' > "$trial/core/map.js"
+python3 scripts/check_lockstep_validation.py --execute-live \
+  --fixtures-dir "$trial/core" --franken-node-bin ./target/release/franken-node \
+  --output-artifact "$trial/report.json" --jsonl-log "$trial/events.jsonl" --json
+jq '{passed, blocking_reasons, per_family_scores, timing_anomalies}' "$trial/report.json"
+```
+
+An explicit binary path selects exactly that executable, relative to
+the calling directory. With no path, the script checks the release
+build, the debug build and then `PATH`. The default live comparison uses
+Node, Bun and the native `legacy-risky` policy. It compares process
+results and persistent filesystem effects and applies a 100 ms timing
+budget relative to Node. A slow leg can therefore block even when all three print
+`2,4,6`. Network activity is unobserved.
+
+For a repeat run, pass an independently retained report to
+`--baseline` and choose fresh output paths. The gate checks overall
+and family pass rates against the supplied scores. A missing family is
+a regression. A baseline needs at least one numeric score in the range
+0 through 100. An optional `--receipts` file contains a JSON array or
+an object with a `receipts` array, with at most one entry per case ID.
+The gate checks a requested exception against the measured divergence,
+family and expiration. A timing exception needs explicit permission.
+Unreadable inputs, duplicate keys and ambiguous case IDs stop the
+live run before its first `runtime_invoked` event. A passing directory
+of examples establishes agreement only for those cases.
+
+#### Check a saved corpus measurement
+
+The same script can inspect a saved run without executing guest code.
+Pass the results file to `--evaluate-corpus`. Omitting the path uses
+[the checked-in measurement](artifacts/13/compatibility_corpus_results.json).
+Expect a nonzero exit for that measurement.
+
+```bash
+evidence="$(mktemp -d)"
+python3 scripts/check_lockstep_validation.py --evaluate-corpus \
+  --output-artifact "$evidence/gate.json" --json || test "$?" -eq 1
+jq '{passed, total_cases, passed_cases, blocking_reasons, per_band_scores,
+     timing_anomalies_count, first_divergence: .divergences[0]}' "$evidence/gate.json"
+```
+
+Two hashes answer different questions. The **result digest** sorts
+case ID, API family, band, risk band and status. It can stay the same
+when a runtime slows down. The **runtime observations digest** also
+binds runtime versions, topology, stream hashes and lengths, truncation,
+termination and elapsed milliseconds. The gate recomputes both and
+requires unique case IDs with typed observations from all three runtimes.
+For example, copying a successful row twice cannot increase coverage.
+
+The CLI requires at least 1,000 cases. It compares unrounded counts
+against the overall 95% threshold, the 80% family floor and the band
+floors of 99% for core, 95% for high-value and 90% for edge. The native
+compatibility score follows Node. The continuous lockstep gate also
+checks Bun agreement. A failed status, a mismatch or a delay over
+budget needs a corresponding divergence receipt. Receipts leave the
+raw pass counts intact. A receipt binds to the measured run, so a
+different timing digest requires fresh review. Incomplete execution
+and truncated streams cannot be waived.
+
+The saved example has 545 passing statuses out of 560. Its core band
+has 249 of 254, or 98.03%. At the default 100 ms budget, 559 cases
+exceed the time allowance relative to Node. Those include the 15
+cases with differing observations. Adding the two counts would count
+some cases twice. These are measurements from the saved artifact.
+Use a fresh run for a different build or host. The checker validates
+receipt fields, binding and expiry. It does not authenticate a signer
+or certify a release.
 
 **WorkflowTrace library verdict** (`replay::time_travel_engine`). Its `ReplayResult`
 serializes to this shape, with `verdict` rendered as `"identical"` or
@@ -4337,6 +4489,51 @@ For a complete `--policy all` campaign, 179 projects yield 537 native
 policy observations. The same reference results are used across profiles.
 Count the projects once when describing the size of the corpus.
 
+#### Repeat an exact project selection
+
+Two invocations can each run ten cases from the same corpus and have
+no cases in common. Use both digests when investigating a regression.
+`corpus_sha256` binds the entire collection. `selection_sha256` binds
+the ordered list of selected IDs and their individual case digests.
+The loader uses manifest order, so swapping two `--case` options has no
+effect. Unknown and duplicate IDs stop the run before runtime probes.
+
+This example uses Bash to repeat a selection from a completed report.
+It reconstructs the arguments from the saved list and checks both pins
+before running any of the programs.
+
+```bash
+previous=/path/to/previous/report.json
+mapfile -t ids < <(jq -r '.selection[].id' "$previous")
+cases=()
+for id in "${ids[@]}"; do
+  cases+=(--case "$id")
+done
+results="$(mktemp -d)"
+python3 scripts/project_compat_runner.py \
+  --corpus-dir fixtures/compatibility/projects "${cases[@]}" \
+  --expect-corpus-sha256 "$(jq -r .corpus_sha256 "$previous")" \
+  --expect-selection-sha256 "$(jq -r .selection_sha256 "$previous")" \
+  --baseline-report "$previous" --policy all --compare-filesystem \
+  --bin "$(command -v franken-node)" --node "$(command -v node)" --bun "$(command -v bun)" \
+  --artifacts-dir "$results/repeat"
+```
+
+The example assumes the previous references were one Node and one Bun.
+If the earlier run included `--node-current`, supply that binary too.
+Match the link policy, filesystem comparison, explicit output grants
+and watchdog limits separately.
+The selection digest identifies the inputs. The baseline checks the
+reference roles, versions and executable hashes. A requested source pair
+is a separate check on the native binary.
+
+The reference launcher also preserves the guest argument vector. Bun
+consumes a separator immediately after the script name. To deliver a
+literal leading `--` to an application, the Bun command supplies two.
+Node receives one. An interior `--` stays in its original position.
+Compare the arguments the guest observes when inspecting different
+command lines in the watchdog receipts.
+
 #### Reference collection at revision `003fa30b4`
 
 The counts in this paragraph apply to the
@@ -4346,7 +4543,7 @@ described below.
 
 The artifact directory must be new. Without an input option the runner selects
 only `projects/corpus.json`.
-The full collection currently contains 176 cases in 28 manifests. The first
+The full collection at that revision contains 176 cases in 28 manifests. The first
 command checks real Node against every frozen expectation. The runner executes
 distinct Node, Bun and native binaries with separate workspaces, retaining their
 hashes, exact streams, statuses and expected file observations. With
@@ -4482,6 +4679,46 @@ this order, from `ERROR` through `REFERENCE_FAILED`, `FAIL`, `INCONCLUSIVE`
 and finally `PASS`. Read the individual profiles before attributing an
 overall failure to a language feature.
 
+#### Find the first failing stage across profiles
+
+The runner writes `observations.jsonl` beside `report.json`. There is
+one line per selected project and policy, including `NOT_RUN` entries
+when a provenance failure or cancellation prevents execution. Join
+records on `id`, `case_sha256` and `policy`. The two link modes are
+separate experiments. Compare `frozen_module_symlinks_requested` with
+`frozen_module_symlinks_override` to see which guests used the option.
+
+```bash
+(
+cd "$results/repeat"
+printf '%s  observations.jsonl\n' "$(jq -r '.transcript.sha256 | sub("^sha256:"; "")' report.json)" \
+  | sha256sum --check
+jq '.transcript | {rows, phase_counts}' report.json
+jq -c 'select(.policy == "balanced" and .verdict != "PASS") |
+  {id, phase, verdict, campaign_verdict, reference_disagreements,
+   outcome: .candidate.outcome, differences: .candidate.differences}' observations.jsonl
+)
+```
+
+For example, a timeout can leave an incomplete filesystem observation.
+The `candidate_execution` phase points to the watchdog outcome first.
+A completed run with different file contents lands in
+`candidate_comparison`. A `reference_disagreement` means the references
+observed different behavior. The full report preserves every difference,
+even when the summary names a single phase. These phases describe the
+runner's evidence. They cannot identify an internal engine failure from
+stderr alone.
+
+Each line carries executable digests, the source check result, stream
+hashes, byte counts and elapsed milliseconds for the legs that ran.
+With filesystem comparison enabled, inspect the raw, comparison and
+scope hashes together. Local paths, command arguments, captured bytes
+and exception details stay in the underlying artifacts. A case can match
+even if a binary changes later in the run. Check `campaign_verdict`
+and `provenance_error_count` before using any individual result.
+The file digest detects a mismatch with the report. It provides no
+signer authentication.
+
 #### Trace a missing output file
 
 The [filesystem round trip](fixtures/compatibility/projects/corpus.json)
@@ -4526,6 +4763,72 @@ If the project owner intends this dependency to publish `result.json`,
 [grant that one output](#write-one-result-beside-the-input) and check the
 receipt. The default comparison above remains reproducible because each
 candidate starts with a fresh project and the selected profile's defaults.
+
+#### Repeat a project with an explicit output permission
+
+On Unix, the project runner can configure the same file permission in
+each private native project. Use the retained corpus and selection
+from the round trip above to keep the application, expected bytes and
+reference executables fixed.
+
+```bash
+previous="$results/write/report.json"
+python3 scripts/project_compat_runner.py \
+  --corpus "$results/write/corpus.json" --case filesystem-json-roundtrip \
+  --expect-corpus-sha256 "$(jq -r .corpus_sha256 "$previous")" \
+  --expect-selection-sha256 "$(jq -r .selection_sha256 "$previous")" \
+  --baseline-report "$previous" --policy all --compare-filesystem \
+  --grant-output filesystem-json-roundtrip result.json \
+  --bin "$(command -v franken-node)" --node "$(command -v node)" --bun "$(command -v bun)" \
+  --artifacts-dir "$results/scoped"
+jq '{output_grants, output_grants_sha256,
+     profiles: (.results[0].profiles | map_values({
+       verdict, differences: .candidate.differences,
+       result: .candidate.files["result.json"],
+       delta: .candidate.filesystem_delta.comparison_delta.sha256
+     }))}' "$results/scoped/report.json"
+```
+
+The runner records which case may write which path. After `init` it
+appends the names to the selected profile's `runtime.filesystem_write_files`
+in the generated configuration. It leaves the source project, captured
+corpus, reference workspaces and other cases alone. In this example all
+three native profiles can publish the same report. An authorization for
+`unexpected.txt` alone leaves `result.json` unwritable under `balanced`.
+
+Repeat `--grant-output CASE_ID PATH` for each reviewed destination.
+Include temporary names that the application actually writes. The
+runner never derives permission from expected bytes. An input may be
+named only if the case also asserts its final state in `expected.files`.
+Native path validation and publisher restrictions still apply. The
+parent must exist and a file grant cannot authorize a directory tree
+or a rename. Supplying even one name also confines the normally broader
+`legacy-risky` write scope for that case.
+
+An explicit grant enables filesystem comparison across the run.
+Check the declared file assertions and the measured delta together.
+An intermediate file left behind can cause a mismatch even when the
+published bytes are correct. Conversely, a file created and removed
+between snapshots leaves no final delta. In `observations.jsonl`,
+`requested_output_count` describes this case and `output_grants_sha256`
+binds the whole run's sorted permission map. A null digest means the
+runner requested no output permissions. The digest identifies the
+request. Use the runtime receipt to confirm admission.
+
+```bash
+project="$results/scoped/filesystem-json-roundtrip/balanced/candidate/project"
+jq '{profile, runtime_used, exit_code, filesystem_write_policy}' \
+  "$project"/.franken-node/state/execution-receipts/*/*.json
+```
+
+In the scoped round trip, `filesystem_write_policy` records
+`granted: true`, an empty `roots` array and exactly one name in `files`.
+Check the exit code separately. For instance, an application can write
+`release.txt.pending` and then fail to rename it. The receipt can show
+the requested file grants even though the destination was never
+published. If a parent directory was missing during admission, a
+failure receipt can omit the policy entirely. A configuration error
+can stop the command before it creates any execution receipt.
 
 An import failure can also leave expected output files missing.
 In [the Unicode buffer fixture](fixtures/compatibility/projects/buffer-validation.corpus.json),
@@ -5290,7 +5593,7 @@ Profile selection changes concrete behavior. The salient differences:
 | Compatibility mode | tightest | balanced | permissive |
 | Guest file writes (`fs.writeFileSync` and friends, confined to the project root) | denied unless scoped by `runtime.filesystem_write_files` or `runtime.filesystem_write_roots` | denied unless scoped by either list | allowed by default, confined to the declared scope when either list is nonempty |
 | Allowlisted process metadata reads in native entrypoint code (`process.argv`, `process.platform`) | denied unless `runtime.allow_process_shape=true` | denied unless `runtime.allow_process_shape=true` | allowed unless `runtime.allow_process_shape=false` |
-| `process.env` reads | denied | denied | denied (no profile grants them yet) |
+| Named `process.env` values | denied by default, select names in `runtime.environment_allowlist` | same | same |
 | Pure builtins (JSON, Error, Number, `path` string operations) | allowed | allowed | allowed |
 | Compatibility corpus pass rate (560 cases; committed `artifacts/13/compatibility_corpus_results.json` is `legacy-risky` on 2026-11-18; back-to-back 3-profile comparison was last measured 2026-09-26) | 70.71% (2026-09-26 snapshot; `http` 3/50 because `strict` denies network egress) | 78.93% (2026-09-26 snapshot, `fs` 2/50 because guest writes require explicit authority) | **97.32% (545/560, 2026-11-18 committed triad; RED because `core` is 249/254 = 98.03% < 99.0%)** (up from 86.61% on 2026-09-26) |
 | SSRF default | block | block | block |
@@ -5490,6 +5793,45 @@ information flow and an ungranted environment access found in the entry
 source. The [source inventory](#find-the-operation-in-source) helps locate
 that access. It cannot establish which value would have reached an output.
 
+#### Expose one environment setting
+
+For a guest that reads a build mode, add the following setting under
+the existing `[runtime]` heading in `franken_node.toml`.
+
+```toml
+environment_allowlist = ["EXAMPLE_MODE"]
+```
+
+The dispatcher grants `env_read` for a nonempty list and takes a
+snapshot of the named values present at launch. A lookup of an unlisted
+name cannot read its host value. The configuration accepts up to 4,096
+names of at most 4,096 bytes each. Empty names, NUL, `=` and the
+`FRANKEN_NODE_INTERNAL_` prefix are refused. Present values must be valid
+UTF-8. A profile-specific list replaces the base list.
+
+This entry reads two names without printing either value.
+
+```js
+void process.env.EXAMPLE_MODE;
+void process.env.OTHER_MODE;
+console.log("checked");
+```
+
+Save it as `check.cjs` in an initialized project. With only `EXAMPLE_MODE`
+allowlisted, the following command prints `checked` on successful native
+execution.
+
+```bash
+EXAMPLE_MODE=preview OTHER_MODE=unlisted \
+  franken-node run check.cjs --policy balanced --runtime franken-engine --console-only
+```
+
+Permission to read a value and permission to send it to an output
+are separate decisions. The static process metadata grant alone cannot
+expose either variable. With `--capture-replay`, the host effect transcript
+can contain the value returned by a read. Use non-secret inputs for
+reproducible examples and protect replay artifacts accordingly.
+
 ### Check the settings supplied to the engine
 
 Native dispatch reports expose `invocation_settings`: the parser budgets,
@@ -5593,6 +5935,28 @@ stderr separately. Moving bytes from stdout to stderr changes the observation.
 A Bun disagreement can coexist with a passing Node match, but a timeout or
 truncated stream on **any** of the three legs prevents a pass. Elapsed time
 helps diagnose a slow case and stays out of the equality comparison.
+
+#### Why the Node version belongs in a compatibility report
+
+The [readable stream fixture](crates/franken-node/tests/fixtures/compat_corpus/stream_ext/0023_stream_readable_read.js)
+for `tc::stream::0023` pushes `r1` and `r2` before ending the stream. Its
+`readable` handler calls `read()` until the buffer is empty and joins
+the chunks with a comma. The separator makes chunk boundaries visible.
+
+| Runtime | Line printed | Bytes including newline |
+|---|---|---:|
+| Node 24.11.1 | `r1r2` | 5 |
+| Node 26.15.0 | `r1,r2` | 6 |
+| Bun 1.4.5 | `r1,r2` | 6 |
+| Native `balanced` at `c29a9df8a` with engine `5db9457fd` | `r1r2` | 5 |
+
+All four exit successfully. With Node 24 as the reference the native
+result passes the API comparison. With Node 26 it fails. Neither triad
+has unanimous output, so the continuous lockstep gate flags a difference
+in both runs. To investigate a version split, keep the same native binary,
+run with each Node version on `PATH` and compare the observations by
+`test_id`. Check `corpus.reference_runtimes` before interpreting a change
+in the pass count.
 
 Join the failure explanation to the observations by `test_id`, as the last
 query does. The `engine_crash` category in `failing_tests_tracking` also
