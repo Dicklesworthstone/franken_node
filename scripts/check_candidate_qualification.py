@@ -537,31 +537,84 @@ def build_candidate_decision(
             },
         })
 
+        paired_study_path = ROOT / "artifacts" / "migration" / "paired_safe_production_study.json"
+        paired_study, _, _ = _read_json(paired_study_path) if paired_study_path.is_file() else (None, None, None)
+        paired_pass = (
+            isinstance(paired_study, dict)
+            and paired_study.get("schema_version") == "franken-node/migration-safe-production-study/v1"
+            and paired_study.get("qualification_verdict") == "PASS"
+            and int((paired_study.get("counts") or {}).get("incomplete_pairs", 1)) == 0
+            and int((paired_study.get("counts") or {}).get("missing_confidence_pairs", 1)) == 0
+            and (paired_study.get("predeclaration") or {}).get("target_end_state") == "actual_deployment"
+        )
+        h2_pass = bool(f_mig.get("measured_pass")) and paired_pass
+        h2_state = (
+            "measured_pass"
+            if h2_pass
+            else (
+                _map_s14_status(f_mig.get("measured_status"))
+                if not f_mig.get("measured_pass")
+                else ("pending" if paired_study is None else "failed")
+            )
+        )
+        paired_reason = (
+            "paired_study=PASS"
+            if paired_pass
+            else (
+                "paired_study=missing"
+                if paired_study is None
+                else f"paired_study={paired_study.get('qualification_verdict')} blockers={paired_study.get('qualification_blockers')}"
+            )
+        )
         rows_input.append({
             "row_id": "H2_MIGRATION_3X_CONFIDENCE",
             "claim_id": "CLAIM-002",
             "section": "13/14",
-            "state": _map_s14_status(f_mig.get("measured_status")),
-            "denominator": f_mig.get("denominator", 0),
-            "evidence_digest": f_mig.get("raw_input_digest"),
+            "state": h2_state,
+            "denominator": (
+                int((paired_study.get("counts") or {}).get("attempted_pairs", 0))
+                if isinstance(paired_study, dict)
+                else f_mig.get("denominator", 0)
+            ),
+            "evidence_digest": (
+                paired_study.get("corpus_digest")
+                if isinstance(paired_study, dict) and paired_study.get("corpus_digest")
+                else f_mig.get("raw_input_digest")
+            ),
             "signer_identity": "franken-node-migration-throughput-harness-v1",
             "reason": (
-                "migration velocity & holdout >=3x with 0% equivalence failures"
-                if f_mig.get("measured_pass")
-                else f"bd-2fkq={f_mig.get('measured_status')}: {f_mig.get('disqualification_reasons')}"
+                "migration velocity & holdout >=3x with paired safe-production confidence PASS"
+                if h2_pass
+                else f"bd-2fkq={f_mig.get('measured_status')}: {f_mig.get('disqualification_reasons')}; {paired_reason}"
             ),
             "join_keys": {
                 "claim": "CLAIM-002",
                 "version": (f_mig.get("candidate") or {}).get("version"),
-                "product_commit": (f_mig.get("candidate") or {}).get("commit"),
+                "product_commit": (
+                    (paired_study.get("binary_provenance") or {}).get("measured_at_commit")
+                    if isinstance(paired_study, dict)
+                    else (f_mig.get("candidate") or {}).get("commit")
+                ),
                 "engine_commit": None,
-                "binary_sha256": (f_mig.get("candidate") or {}).get("binary_sha256"),
-                "corpus_digest": None,
-                "profile": f_mig.get("mode"),
+                "binary_sha256": (
+                    (paired_study.get("binary_provenance") or {}).get("sha256")
+                    if isinstance(paired_study, dict)
+                    else (f_mig.get("candidate") or {}).get("binary_sha256")
+                ),
+                "corpus_digest": (
+                    paired_study.get("corpus_digest") if isinstance(paired_study, dict) else None
+                ),
+                "profile": (
+                    paired_study.get("profile") if isinstance(paired_study, dict) else f_mig.get("mode")
+                ),
                 "build_features": candidate_identity.get("build_features"),
                 "mode": f_mig.get("mode"),
                 "reference_versions": {r["name"]: r["version"] for r in (f_mig.get("references") or []) if isinstance(r, dict) and r.get("name")},
-                "window": (f_mig.get("run_window") or {}).get("recorded_at_utc"),
+                "window": (
+                    paired_study.get("recorded_at_utc")
+                    if isinstance(paired_study, dict)
+                    else (f_mig.get("run_window") or {}).get("recorded_at_utc")
+                ),
             },
         })
 

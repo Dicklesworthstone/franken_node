@@ -164,5 +164,104 @@ class GateCliTests(unittest.TestCase):
         assert computed["required_ratio_bp"] == 30_000
 
 
+class PairedStudyIndependentGateTests(unittest.TestCase):
+    """Independent verifier tests for bd-reality-20260923-26n9r.66."""
+
+    def test_complete_qualified_study_passes_and_emits_jsonl(self) -> None:
+        import tempfile
+
+        priv, pub = mod._harness_keys()
+        with tempfile.TemporaryDirectory(prefix="migsp-unit-") as tmp:
+            p = Path(tmp) / "study.json"
+            jl = Path(tmp) / "audit.jsonl"
+            study = mod._make_synthetic_paired_study(priv, pub)
+            p.write_text(json.dumps(study), encoding="utf-8")
+            res = mod.run_paired_study_checks(p, check_frozen=False, jsonl_out=jl)
+            assert res["verdict"] == "PASS", [c for c in res["checks"] if not c["pass"]]
+            assert res["computed"]["overall_ratio_bp"] >= 30_000
+            assert res["computed"]["holdout_ratio_bp"] >= 30_000
+            assert res["computed"]["median_confidence_delta_bp"] >= 2_000
+            assert res["computed"]["incomplete_pairs"] == 0
+            lines = [json.loads(line) for line in jl.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(lines) == 6  # 5 projects + 1 summary
+
+    def test_rejects_missing_confidence_tampered_confidence_and_censoring(self) -> None:
+        import tempfile
+
+        priv, pub = mod._harness_keys()
+        with tempfile.TemporaryDirectory(prefix="migsp-neg-") as tmp:
+            p = Path(tmp) / "study.json"
+            # Missing confidence
+            s_missing = mod._make_synthetic_paired_study(priv, pub, drop_confidence_idx=2)
+            p.write_text(json.dumps(s_missing), encoding="utf-8")
+            r_missing = mod.run_paired_study_checks(p, check_frozen=False)
+            assert r_missing["verdict"] == "FAIL"
+            assert any("confidence" in b for b in r_missing["blockers"])
+
+            # Censored tooled pair
+            s_censor = mod._make_synthetic_paired_study(priv, pub, censor_tooled_idx=0)
+            p.write_text(json.dumps(s_censor), encoding="utf-8")
+            r_censor = mod.run_paired_study_checks(p, check_frozen=False)
+            assert r_censor["verdict"] == "FAIL"
+            assert any("incomplete or censored" in b for b in r_censor["blockers"])
+
+            # State promotion cannot certify actual_deployment
+            s_promo = mod._make_synthetic_paired_study(
+                priv, pub, target_end_state="state_promotion", deployment_activated=False
+            )
+            p.write_text(json.dumps(s_promo), encoding="utf-8")
+            r_promo = mod.run_paired_study_checks(
+                p, require_end_state="actual_deployment", check_frozen=False
+            )
+            assert r_promo["verdict"] == "FAIL"
+            assert any("end-state tier" in b for b in r_promo["blockers"])
+
+    def test_rejects_epoch_timestamp_dirty_commit_unredacted_path_and_float(self) -> None:
+        import tempfile
+
+        priv, pub = mod._harness_keys()
+        with tempfile.TemporaryDirectory(prefix="migsp-tamper-") as tmp:
+            p = Path(tmp) / "study.json"
+
+            # Epoch timestamp
+            s_epoch = mod._make_synthetic_paired_study(priv, pub)
+            s_epoch["recorded_at_utc"] = "1970-01-01T00:00:00Z"
+            p.write_text(json.dumps(s_epoch), encoding="utf-8")
+            r_epoch = mod.run_paired_study_checks(p, check_frozen=False)
+            assert r_epoch["verdict"] == "FAIL"
+            assert any("non-epoch" in b for b in r_epoch["blockers"])
+
+            # Dirty binary commit
+            s_dirty = mod._make_synthetic_paired_study(priv, pub)
+            s_dirty["binary_provenance"]["measured_at_commit"] = "c81e8bf07-dirty"
+            p.write_text(json.dumps(s_dirty), encoding="utf-8")
+            r_dirty = mod.run_paired_study_checks(p, check_frozen=False)
+            assert r_dirty["verdict"] == "FAIL"
+            assert any("clean commit" in b for b in r_dirty["blockers"])
+
+            # Unredacted private path leak
+            s_leak = mod._make_synthetic_paired_study(priv, pub)
+            s_leak["attempted_pairs"][0]["tooled"]["failed_transitions"] = [
+                {"stage": "health", "reason": "error at /home/alice/secret/project"}
+            ]
+            p.write_text(json.dumps(s_leak), encoding="utf-8")
+            r_leak = mod.run_paired_study_checks(p, check_frozen=False)
+            assert r_leak["verdict"] == "FAIL"
+            assert any("privacy-safe redaction" in b for b in r_leak["blockers"])
+
+            # Float rejection
+            s_float = mod._make_synthetic_paired_study(priv, pub)
+            s_float["aggregates"]["overall_ratio_bp"] = 3.5
+            p.write_text(json.dumps(s_float), encoding="utf-8")
+            r_float = mod.run_paired_study_checks(p, check_frozen=False)
+            assert r_float["verdict"] == "FAIL"
+
+    def test_decision_split_classification(self) -> None:
+        assert mod.classify_v1_vs_paired_decision(True, False) == "old_only"
+        assert mod.classify_v1_vs_paired_decision(False, True) == "new_only"
+        assert mod.classify_v1_vs_paired_decision(True, True) == "both"
+        assert mod.classify_v1_vs_paired_decision(False, False) == "neither"
+
+
 if __name__ == "__main__":
     unittest.main()

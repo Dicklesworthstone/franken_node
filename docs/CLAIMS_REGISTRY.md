@@ -100,7 +100,17 @@ Each claim entry uses this structure:
   **3.450x**, `rewrite-shell-commonjs` **2.894x**, and `corpus-commander`
   **2.726x**, passing `check_migration_velocity_gate.py` (`22/22`) and
   `migration_throughput_recompute` (`9/9`). Kept `pending` pending independent
-  verification in `bd-reality-20260923-26n9r.37`.
+  verification in `bd-reality-20260923-26n9r.37` and complementary paired
+  time-to-safe-production & confidence qualification (`bd-reality-20260923-26n9r.66`):
+  `artifacts/migration/paired_safe_production_study.json` (schema
+  `franken-node/migration-safe-production-study/v1`) measures all 7 lifecycle
+  stages (`audit_rewrite`, `trust`, `runtime_tests`, `lockstep_admission`,
+  `rollout`, `health`, `recovery`) with randomized execution order, project-level
+  paired cluster bootstrap, explicit right-censoring, and objective confidence
+  delta (`0..10000 bp`), currently `BLOCKED` (`5/5 preview`, `0/5 state_promotion`,
+  `0/5 actual_deployment`, `5/5 incomplete/censored pairs`, decision split `old_only`
+  vs v1 static gate). Kept `pending` honestly until independent verification
+  `bd-reality-20260923-26n9r.37` and `.67` pass on a qualified clean-tree study.
 
 ### CLAIM-003: ≥10× reduction in successful host compromise vs. baseline
 
