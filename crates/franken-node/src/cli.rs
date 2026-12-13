@@ -5172,11 +5172,52 @@ pub struct DoctorCloseConditionArgs {
     #[arg(long)]
     pub receipt_signing_key: Option<PathBuf>,
 
-    /// Exact GitHub Actions run/attempt URL whose required release-
-    /// certification job consumes this receipt. Release CI supplies this;
-    /// ordinary local diagnostics should omit it.
+    /// Legacy GitHub Actions run/attempt URL. Nonqualifying under /dsr-only
+    /// policy: rejected outside `--historical-mode`; inside `--historical-mode`
+    /// parsed read-only and always reported nonqualifying RED.
     #[arg(long)]
     pub release_run_url: Option<String>,
+
+    /// Evaluate release-mode close-condition semantics (requires `--dsr-receipt`,
+    /// `--trusted-dsr-public-key`, `--max-age-hours`, L1 >= 1000 cases, and
+    /// exits non-zero unless the composite verdict is GREEN).
+    #[arg(long)]
+    pub release_mode: bool,
+
+    /// Read-only inspection of historical GitHub Actions release records
+    /// (mutually exclusive with `--release-mode`; never qualifies a release).
+    #[arg(long)]
+    pub historical_mode: bool,
+
+    /// Path to a signed `/dsr` release completion receipt (`franken-node/dsr-release-receipt/v1`).
+    #[arg(long)]
+    pub dsr_receipt: Option<PathBuf>,
+
+    /// Path to the independently trusted Ed25519 public key (64-hex or 32-byte raw)
+    /// used to authenticate `--dsr-receipt`.
+    #[arg(long)]
+    pub trusted_dsr_public_key: Option<PathBuf>,
+
+    /// Expected `/dsr` run identifier bound inside `--dsr-receipt`.
+    #[arg(long)]
+    pub expected_dsr_run_id: Option<String>,
+
+    /// Expected `/dsr` attempt number (>= 1) bound inside `--dsr-receipt`.
+    #[arg(long)]
+    pub expected_dsr_attempt: Option<u64>,
+
+    /// Expected canonical `owner/repo` repository identity (default: `Dicklesworthstone/franken_node`).
+    #[arg(long)]
+    pub expected_repository: Option<String>,
+
+    /// Maximum allowed age (in hours) of `--dsr-receipt` `completed_at_utc`.
+    #[arg(long)]
+    pub max_age_hours: Option<f64>,
+
+    /// Path to the raw L2 Test262 case observations JSONL used to recompute the
+    /// L2 oracle digest (defaults to `evidence.case_log_ref` or `artifacts/compat/test262_language_slice_cases.jsonl`).
+    #[arg(long)]
+    pub l2_case_log: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]

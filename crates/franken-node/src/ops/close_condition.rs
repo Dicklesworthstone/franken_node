@@ -54,6 +54,16 @@ const CLOSE_CONDITION_TIMESTAMP_ENV: &str = "FRANKEN_NODE_CLOSE_CONDITION_TIMEST
 pub const MAX_CLOSE_CONDITION_CARGO_FILES: usize = 256;
 pub const MAX_CLOSE_CONDITION_SCAN_FILES: usize = 4_096;
 const CLOSE_CONDITION_RECEIPT_PREIMAGE_DOMAIN: &[u8] = b"close_condition_receipt_v1:";
+pub const DSR_RELEASE_RECEIPT_SCHEMA: &str = crate::schema_versions::DSR_RELEASE_RECEIPT_V1;
+pub const DSR_RELEASE_RECEIPT_PREIMAGE_DOMAIN: &[u8] = b"dsr_release_receipt_v1:";
+pub const ORACLE_L1_CASE_DIGEST_DOMAIN: &[u8] = b"oracle_l1_case_observations_digest_v1:";
+pub const ORACLE_L2_CASE_DIGEST_DOMAIN: &[u8] = b"oracle_l2_case_observations_digest_v1:";
+pub const DSR_RELEASE_LINKAGE_SOURCE: &str = "dsr_authenticated_release_receipt";
+pub const HISTORICAL_GH_ACTIONS_SOURCE: &str = "historical_github_actions_nonqualifying";
+pub const DEFAULT_DSR_REPOSITORY: &str = "Dicklesworthstone/franken_node";
+pub const DEFAULT_L2_CASE_LOG_PATH: &str = "artifacts/compat/test262_language_slice_cases.jsonl";
+pub const PACKAGING_SOURCE_SIBLINGS_PATH: &str = "packaging/source-siblings.tsv";
+pub const RELEASE_MIN_L1_CASES: u64 = 1_000;
 
 /// Stable event codes for the acceptance-bar (dual-oracle close-condition)
 /// gate. SIEM filters and CI log scrapers pin on these codes, not message
@@ -615,6 +625,159 @@ pub struct SplitContractSummary {
     pub failing_checks: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrFiveRepoSourcePins {
+    pub franken_node: String,
+    pub franken_engine: String,
+    pub frankentui: String,
+    pub fastapi_rust: String,
+    pub sqlmodel_rust: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrBuildMetadata {
+    pub compiler: String,
+    pub profile: String,
+    pub binary_path: String,
+    pub binary_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrL1OracleClaim {
+    pub artifact_path: String,
+    pub corpus_results_path: String,
+    pub recomputed_digest: String,
+    pub case_count: u64,
+    pub verdict: OracleColor,
+    pub consumed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrL2OracleClaim {
+    pub artifact_path: String,
+    pub case_log_path: String,
+    pub recomputed_digest: String,
+    pub case_count: u64,
+    pub verdict: OracleColor,
+    pub consumed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrOracleClaims {
+    pub l1_product: DsrL1OracleClaim,
+    pub l2_engine_boundary: DsrL2OracleClaim,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrReleaseReceiptCore {
+    pub schema_version: String,
+    pub provider: String,
+    pub repository: String,
+    pub run_id: String,
+    pub attempt: u64,
+    pub started_at_utc: String,
+    pub completed_at_utc: String,
+    pub run_status: String,
+    pub source_pins: DsrFiveRepoSourcePins,
+    pub build: DsrBuildMetadata,
+    pub oracles: DsrOracleClaims,
+    pub consumed_oracles: Vec<String>,
+    pub verdict: OracleColor,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrReleaseReceiptSignature {
+    pub algorithm: String,
+    pub public_key_hex: String,
+    pub key_id: String,
+    pub signer_id: String,
+    pub trust_scope: String,
+    pub signed_payload_sha256: String,
+    pub signature_hex: String,
+}
+
+impl std::fmt::Debug for DsrReleaseReceiptSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DsrReleaseReceiptSignature")
+            .field("algorithm", &self.algorithm)
+            .field("public_key_hex", &self.public_key_hex)
+            .field("key_id", &self.key_id)
+            .field("signer_id", &self.signer_id)
+            .field("trust_scope", &self.trust_scope)
+            .field("signed_payload_sha256", &self.signed_payload_sha256)
+            .field("signature_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrReleaseTamperEvidence {
+    pub algorithm: String,
+    pub canonicalization: String,
+    pub hash_scope: String,
+    pub sha256: String,
+    pub signature: DsrReleaseReceiptSignature,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrReleaseReceipt {
+    #[serde(flatten)]
+    pub core: DsrReleaseReceiptCore,
+    pub tamper_evidence: DsrReleaseTamperEvidence,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DsrReleaseLinkage {
+    pub provider: String,
+    pub repository: String,
+    pub run_id: String,
+    pub attempt: u64,
+    pub started_at_utc: String,
+    pub completed_at_utc: String,
+    pub run_status: String,
+    pub dsr_receipt_sha256: String,
+    pub signer_key_id: String,
+    pub signer_id: String,
+    pub source_pins: DsrFiveRepoSourcePins,
+    pub compiler: String,
+    pub profile: String,
+    pub binary_path: String,
+    pub binary_sha256: String,
+    pub l1_recomputed_digest: String,
+    pub l2_recomputed_digest: String,
+    pub consumption_authenticated: bool,
+    pub receipt_verdict: OracleColor,
+    pub qualifies_for_release: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CloseConditionEvalOptions<'a> {
+    pub release_mode: bool,
+    pub historical_mode: bool,
+    pub release_run_url: Option<&'a str>,
+    pub dsr_receipt_path: Option<&'a Path>,
+    pub trusted_dsr_public_key_path: Option<&'a Path>,
+    pub expected_dsr_run_id: Option<&'a str>,
+    pub expected_dsr_attempt: Option<u64>,
+    pub expected_repository: Option<&'a str>,
+    pub expected_source_pins: Option<&'a DsrFiveRepoSourcePins>,
+    pub expected_compiler: Option<&'a str>,
+    pub expected_profile: Option<&'a str>,
+    pub expected_binary_sha256: Option<&'a str>,
+    pub max_age_hours: Option<f64>,
+    pub l2_case_log_path: Option<&'a Path>,
+    pub now_utc: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecomputedOracleDigest {
+    pub digest: String,
+    pub case_count: u64,
+    pub passed_cases: u64,
+    pub failed_cases: u64,
+    pub verdict: OracleColor,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReleasePolicyLinkage {
     pub verdict: OracleColor,
@@ -623,6 +786,8 @@ pub struct ReleasePolicyLinkage {
     pub ci_output_ref: Option<String>,
     pub consumed_oracles: Vec<String>,
     pub blocking_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsr_linkage: Option<DsrReleaseLinkage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -718,9 +883,38 @@ pub fn evaluate_close_condition_core(
     root: &Path,
     release_run_url: Option<&str>,
 ) -> Result<CloseConditionReceiptCore> {
-    let l1_product_oracle = evaluate_l1_product_oracle(root);
+    evaluate_close_condition_core_with_options(
+        root,
+        &CloseConditionEvalOptions {
+            release_run_url,
+            ..CloseConditionEvalOptions::default()
+        },
+    )
+}
+
+pub fn evaluate_close_condition_core_with_options(
+    root: &Path,
+    options: &CloseConditionEvalOptions<'_>,
+) -> Result<CloseConditionReceiptCore> {
+    if options.release_mode && options.historical_mode {
+        bail!("--release-mode and --historical-mode are mutually exclusive");
+    }
+    if let Some(hours) = options.max_age_hours
+        && (!hours.is_finite() || hours <= 0.0)
+    {
+        bail!("max_age_hours must be a finite number greater than zero");
+    }
+
+    let mut l1_product_oracle = evaluate_l1_product_oracle(root);
+    if options.release_mode && l1_product_oracle.total_test_cases < RELEASE_MIN_L1_CASES {
+        l1_product_oracle.blocking_findings.push(format!(
+            "release-mode requires at least {RELEASE_MIN_L1_CASES} L1 corpus cases, got {}",
+            l1_product_oracle.total_test_cases
+        ));
+        l1_product_oracle.verdict = OracleColor::Red;
+    }
     let l2_engine_boundary_oracle = evaluate_l2_engine_boundary_oracle(root)?;
-    let release_policy_linkage = evaluate_release_policy_linkage(root, release_run_url)
+    let release_policy_linkage = evaluate_release_policy_linkage_with_options(root, options)
         .context("failed evaluating release-policy linkage")?;
 
     let mut failing_dimensions = Vec::new();
@@ -758,7 +952,22 @@ pub fn generate_close_condition_receipt(
     signing_material: &CloseConditionSigningMaterial<'_>,
     release_run_url: Option<&str>,
 ) -> Result<CloseConditionReceipt> {
-    let core = evaluate_close_condition_core(root, release_run_url)?;
+    generate_close_condition_receipt_with_options(
+        root,
+        signing_material,
+        &CloseConditionEvalOptions {
+            release_run_url,
+            ..CloseConditionEvalOptions::default()
+        },
+    )
+}
+
+pub fn generate_close_condition_receipt_with_options(
+    root: &Path,
+    signing_material: &CloseConditionSigningMaterial<'_>,
+    options: &CloseConditionEvalOptions<'_>,
+) -> Result<CloseConditionReceipt> {
+    let core = evaluate_close_condition_core_with_options(root, options)?;
     let canonical = canonical_json_value(&serde_json::to_value(&core)?);
     let signed_preimage = close_condition_receipt_signed_preimage(&canonical);
     let payload_sha256 = hex::encode(Sha256::digest(&signed_preimage));
@@ -888,6 +1097,22 @@ struct CloseConditionStructuredLogLine {
     trace_id: String,
     span_id: &'static str,
     surface: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsr_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsr_attempt: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsr_signer_key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsr_signer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsr_receipt_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    l1_recomputed_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    l2_recomputed_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consumption_authenticated: Option<bool>,
 }
 
 fn close_condition_structured_log_line(
@@ -897,6 +1122,7 @@ fn close_condition_structured_log_line(
     event_code: &'static str,
     message: String,
 ) -> CloseConditionStructuredLogLine {
+    let dsr = receipt.core.release_policy_linkage.dsr_linkage.as_ref();
     CloseConditionStructuredLogLine {
         timestamp: receipt.core.generated_at_utc.clone(),
         level,
@@ -905,6 +1131,14 @@ fn close_condition_structured_log_line(
         trace_id: trace_id.to_string(),
         span_id: "doctor-close-condition",
         surface: "CLI-DOCTOR-CLOSE-CONDITION",
+        dsr_run_id: dsr.map(|d| d.run_id.clone()),
+        dsr_attempt: dsr.map(|d| d.attempt),
+        dsr_signer_key_id: dsr.map(|d| d.signer_key_id.clone()),
+        dsr_signer_id: dsr.map(|d| d.signer_id.clone()),
+        dsr_receipt_sha256: dsr.map(|d| d.dsr_receipt_sha256.clone()),
+        l1_recomputed_digest: dsr.map(|d| d.l1_recomputed_digest.clone()),
+        l2_recomputed_digest: dsr.map(|d| d.l2_recomputed_digest.clone()),
+        consumption_authenticated: dsr.map(|d| d.consumption_authenticated),
     }
 }
 
@@ -2113,23 +2347,1059 @@ fn evaluate_l2_engine_boundary_oracle(root: &Path) -> Result<L2EngineBoundaryOra
     })
 }
 
-fn evaluate_release_policy_linkage(
+fn hash_len_prefixed_str(hasher: &mut Sha256, value: &str) {
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_canonical_sha256(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| is_lowercase_hex(hex, 64))
+}
+
+fn is_safe_workspace_rel_path(value: &str) -> bool {
+    if value.is_empty() || value.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
+        return false;
+    }
+    let path = Path::new(value);
+    !path.is_absolute()
+        && !path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+}
+
+fn parse_oracle_color_str(value: &str) -> Result<OracleColor> {
+    match value {
+        "GREEN" => Ok(OracleColor::Green),
+        "RED" => Ok(OracleColor::Red),
+        other => bail!("unsupported oracle verdict `{other}` (expected GREEN or RED)"),
+    }
+}
+
+fn oracle_color_as_str(color: &OracleColor) -> &'static str {
+    match color {
+        OracleColor::Green => "GREEN",
+        OracleColor::Red => "RED",
+    }
+}
+
+/// Load a trusted 32-byte Ed25519 verifying key from disk.
+/// Accepts either a 64-character lowercase/uppercase hex UTF-8 file (optional
+/// trailing whitespace) or a raw 32-byte binary key file.
+pub fn load_trusted_ed25519_public_key(path: &Path) -> Result<ed25519_dalek::VerifyingKey> {
+    let raw = fs::read(path).with_context(|| {
+        format!(
+            "failed reading trusted Ed25519 public key {}",
+            path.display()
+        )
+    })?;
+    let bytes: [u8; 32] = if raw.len() == 32 {
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(&raw);
+        out
+    } else {
+        let text = std::str::from_utf8(&raw).with_context(|| {
+            format!(
+                "trusted Ed25519 public key {} must be 32 raw bytes or 64 hex chars",
+                path.display()
+            )
+        })?;
+        let trimmed = text.trim();
+        let mut out = [0_u8; 32];
+        hex::decode_to_slice(trimmed, &mut out).with_context(|| {
+            format!(
+                "trusted Ed25519 public key {} must be 64 hex chars",
+                path.display()
+            )
+        })?;
+        out
+    };
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+        .with_context(|| format!("invalid Ed25519 public key in {}", path.display()))
+}
+
+/// Canonical length-prefixed signed preimage for a `/dsr` release completion
+/// receipt (`dsr_release_receipt_v1:`). Mirrored byte-for-byte in Python
+/// `scripts/check_oracle_close_condition.py`.
+pub fn dsr_release_receipt_signed_preimage(canonical_json: &str) -> Vec<u8> {
+    let canonical_len = u64::try_from(canonical_json.len()).unwrap_or(u64::MAX);
+    let mut preimage = Vec::with_capacity(
+        DSR_RELEASE_RECEIPT_PREIMAGE_DOMAIN
+            .len()
+            .saturating_add(std::mem::size_of::<u64>())
+            .saturating_add(canonical_json.len()),
+    );
+    preimage.extend_from_slice(DSR_RELEASE_RECEIPT_PREIMAGE_DOMAIN);
+    preimage.extend_from_slice(&canonical_len.to_le_bytes());
+    preimage.extend_from_slice(canonical_json.as_bytes());
+    preimage
+}
+
+/// Sign a `/dsr` release completion receipt core with Ed25519.
+pub fn sign_dsr_release_receipt(
+    core: DsrReleaseReceiptCore,
+    signing_key: &ed25519_dalek::SigningKey,
+    signer_id: &str,
+) -> Result<DsrReleaseReceipt> {
+    if signer_id.trim().is_empty() {
+        bail!("dsr receipt signer_id must be non-empty");
+    }
+    let canonical = canonical_json_value(&serde_json::to_value(&core)?);
+    let signed_preimage = dsr_release_receipt_signed_preimage(&canonical);
+    let payload_sha256 = hex::encode(Sha256::digest(&signed_preimage));
+    let signature = signing_key.sign(&signed_preimage);
+    let verifying_key = signing_key.verifying_key();
+    let key_id = crate::supply_chain::artifact_signing::KeyId::from_verifying_key(&verifying_key)
+        .to_string();
+    Ok(DsrReleaseReceipt {
+        core,
+        tamper_evidence: DsrReleaseTamperEvidence {
+            algorithm: "SHA-256".to_string(),
+            canonicalization: "lexicographically-sorted-json-keys/no-whitespace".to_string(),
+            hash_scope: "dsr_release_receipt_v1_len_prefixed_core".to_string(),
+            sha256: format!("sha256:{payload_sha256}"),
+            signature: DsrReleaseReceiptSignature {
+                algorithm: "ed25519".to_string(),
+                public_key_hex: hex::encode(verifying_key.to_bytes()),
+                key_id,
+                signer_id: signer_id.to_string(),
+                trust_scope: "dsr_release_completion".to_string(),
+                signed_payload_sha256: payload_sha256,
+                signature_hex: hex::encode(signature.to_bytes()),
+            },
+        },
+    })
+}
+
+/// Recompute the canonical L1 oracle input digest directly from raw
+/// compatibility corpus rows (`per_test_results`) and the L1 verdict artifact.
+/// Mirrored byte-for-byte in `scripts/check_oracle_close_condition.py`.
+pub fn compute_l1_oracle_input_digest(
+    corpus_path: &Path,
+    l1_verdict_path: &Path,
+) -> Result<RecomputedOracleDigest> {
+    let corpus_doc = read_json_value(corpus_path)
+        .map_err(|detail| anyhow::anyhow!("L1 corpus results unreadable: {detail}"))?;
+    let verdict_doc = read_json_value(l1_verdict_path)
+        .map_err(|detail| anyhow::anyhow!("L1 verdict artifact unreadable: {detail}"))?;
+
+    let per_tests = corpus_doc
+        .get("per_test_results")
+        .and_then(Value::as_array)
+        .context("L1 corpus results missing per_test_results array")?;
+    if per_tests.is_empty() {
+        bail!("L1 corpus results per_test_results array must be non-empty");
+    }
+    let recomputed_result_digest = compute_compatibility_corpus_result_digest(per_tests);
+    let declared_result_digest = get_str(&corpus_doc, &["corpus", "result_digest"])
+        .context("L1 corpus results missing corpus.result_digest")?;
+    if !crate::security::constant_time::ct_eq(&recomputed_result_digest, declared_result_digest) {
+        bail!(
+            "L1 corpus result_digest mismatch: declared `{declared_result_digest}` != recomputed `{recomputed_result_digest}`"
+        );
+    }
+
+    let runtime_obs_digest = validate_compatibility_corpus_runtime_observations(&corpus_doc)
+        .context("L1 runtime observations validation failed")?;
+
+    let verdict_str =
+        get_str(&verdict_doc, &["verdict"]).context("L1 verdict artifact missing verdict field")?;
+    let verdict = parse_oracle_color_str(verdict_str)?;
+
+    let total_cases = u64::try_from(per_tests.len()).unwrap_or(u64::MAX);
+    let mut passed_cases = 0_u64;
+    let mut failed_cases = 0_u64;
+    for row in per_tests {
+        match get_str(row, &["status"]) {
+            Some("pass") => passed_cases = passed_cases.saturating_add(1),
+            Some("fail") => failed_cases = failed_cases.saturating_add(1),
+            _ => {}
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(ORACLE_L1_CASE_DIGEST_DOMAIN);
+    hash_len_prefixed_str(&mut hasher, &recomputed_result_digest);
+    hash_len_prefixed_str(&mut hasher, &runtime_obs_digest);
+    hash_len_prefixed_str(&mut hasher, oracle_color_as_str(&verdict));
+    hasher.update(total_cases.to_le_bytes());
+    hasher.update(passed_cases.to_le_bytes());
+    hasher.update(failed_cases.to_le_bytes());
+
+    Ok(RecomputedOracleDigest {
+        digest: format!("sha256:{}", hex::encode(hasher.finalize())),
+        case_count: total_cases,
+        passed_cases,
+        failed_cases,
+        verdict,
+    })
+}
+
+/// Recompute the canonical L2 oracle input digest directly from raw Test262
+/// per-case JSONL observations and cross-check totals against
+/// `l2_engine_boundary_verdict.json`. Mirrored byte-for-byte in
+/// `scripts/check_oracle_close_condition.py`.
+pub fn compute_l2_oracle_input_digest(
+    l2_verdict_path: &Path,
+    case_log_path: &Path,
+) -> Result<RecomputedOracleDigest> {
+    let verdict_doc = read_json_value(l2_verdict_path)
+        .map_err(|detail| anyhow::anyhow!("L2 verdict artifact unreadable: {detail}"))?;
+    let verdict_str =
+        get_str(&verdict_doc, &["verdict"]).context("L2 verdict artifact missing verdict field")?;
+    let verdict = parse_oracle_color_str(verdict_str)?;
+
+    let raw_jsonl = fs::read_to_string(case_log_path).with_context(|| {
+        format!(
+            "failed reading L2 case observations JSONL {}",
+            case_log_path.display()
+        )
+    })?;
+
+    #[derive(Eq, Ord, PartialEq, PartialOrd)]
+    struct L2CaseRow {
+        test_id: String,
+        subdir: String,
+        node_pass: bool,
+        node_detail: String,
+        franken_pass: bool,
+        franken_detail: String,
+        franken_exit_code: Option<i64>,
+        franken_timed_out: bool,
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut franken_passed = 0_u64;
+    let mut franken_failed = 0_u64;
+    let mut franken_timed_out = 0_u64;
+
+    for (line_idx, raw_line) in raw_jsonl.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item: Value = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "malformed JSON in {} at line {}",
+                case_log_path.display(),
+                line_idx + 1
+            )
+        })?;
+        let obj = item.as_object().with_context(|| {
+            format!(
+                "L2 case row at line {} in {} must be a JSON object",
+                line_idx + 1,
+                case_log_path.display()
+            )
+        })?;
+        let test_id = obj
+            .get("test_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .with_context(|| {
+                format!(
+                    "L2 case row at line {} missing non-empty test_id",
+                    line_idx + 1
+                )
+            })?
+            .to_string();
+        if !seen_ids.insert(test_id.clone()) {
+            bail!(
+                "duplicate L2 case test_id `{test_id}` in {}",
+                case_log_path.display()
+            );
+        }
+        let subdir = obj
+            .get("subdir")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let node_pass = obj
+            .get("node_pass")
+            .and_then(Value::as_bool)
+            .with_context(|| format!("L2 case `{test_id}` missing boolean node_pass"))?;
+        let node_detail = obj
+            .get("node_detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let franken_pass = obj
+            .get("franken_pass")
+            .and_then(Value::as_bool)
+            .with_context(|| format!("L2 case `{test_id}` missing boolean franken_pass"))?;
+        let franken_detail = obj
+            .get("franken_detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let franken_exit_code = match obj.get("franken_exit_code") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(v.as_i64().with_context(|| {
+                format!("L2 case `{test_id}` franken_exit_code must be integer or null")
+            })?),
+        };
+        let timed_out = obj
+            .get("franken_timed_out")
+            .and_then(Value::as_bool)
+            .with_context(|| format!("L2 case `{test_id}` missing boolean franken_timed_out"))?;
+
+        if franken_pass {
+            franken_passed = franken_passed.saturating_add(1);
+        } else {
+            franken_failed = franken_failed.saturating_add(1);
+        }
+        if timed_out {
+            franken_timed_out = franken_timed_out.saturating_add(1);
+        }
+        rows.push(L2CaseRow {
+            test_id,
+            subdir,
+            node_pass,
+            node_detail,
+            franken_pass,
+            franken_detail,
+            franken_exit_code,
+            franken_timed_out: timed_out,
+        });
+    }
+
+    if rows.is_empty() {
+        bail!(
+            "L2 case log {} contains zero case observations",
+            case_log_path.display()
+        );
+    }
+    rows.sort();
+
+    let executed = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+    if let Some(declared_passed) = get_u64(&verdict_doc, &["evidence", "tests_passed"])
+        && declared_passed != franken_passed
+    {
+        bail!(
+            "L2 verdict tests_passed={declared_passed} disagrees with recomputed case log passed={franken_passed}"
+        );
+    }
+    if let Some(declared_failed) = get_u64(&verdict_doc, &["evidence", "tests_failed"])
+        && declared_failed != franken_failed
+    {
+        bail!(
+            "L2 verdict tests_failed={declared_failed} disagrees with recomputed case log failed={franken_failed}"
+        );
+    }
+    if let Some(slice) = verdict_doc
+        .get("evidence")
+        .and_then(|e| e.get("test262_language_slice"))
+    {
+        if let Some(slice_exec) = get_u64(slice, &["executed"])
+            && slice_exec != executed
+        {
+            bail!(
+                "L2 test262_language_slice executed={slice_exec} disagrees with recomputed case log count={executed}"
+            );
+        }
+        if let Some(slice_passed) = get_u64(slice, &["franken_passed"])
+            && slice_passed != franken_passed
+        {
+            bail!(
+                "L2 test262_language_slice franken_passed={slice_passed} disagrees with recomputed passed={franken_passed}"
+            );
+        }
+        if let Some(slice_failed) = get_u64(slice, &["franken_failed"])
+            && slice_failed != franken_failed
+        {
+            bail!(
+                "L2 test262_language_slice franken_failed={slice_failed} disagrees with recomputed failed={franken_failed}"
+            );
+        }
+        if let Some(slice_to) = get_u64(slice, &["franken_timed_out"])
+            && slice_to != franken_timed_out
+        {
+            bail!(
+                "L2 test262_language_slice franken_timed_out={slice_to} disagrees with recomputed timed_out={franken_timed_out}"
+            );
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(ORACLE_L2_CASE_DIGEST_DOMAIN);
+    hash_len_prefixed_str(&mut hasher, oracle_color_as_str(&verdict));
+    hasher.update(executed.to_le_bytes());
+    hasher.update(franken_passed.to_le_bytes());
+    hasher.update(franken_failed.to_le_bytes());
+    hasher.update(franken_timed_out.to_le_bytes());
+    for row in &rows {
+        hasher.update(row.test_id.as_bytes());
+        hasher.update([0x1f]);
+        hasher.update(row.subdir.as_bytes());
+        hasher.update([0x1f]);
+        hasher.update(if row.node_pass { b"1" } else { b"0" });
+        hasher.update([0x1f]);
+        hasher.update(row.node_detail.as_bytes());
+        hasher.update([0x1f]);
+        hasher.update(if row.franken_pass { b"1" } else { b"0" });
+        hasher.update([0x1f]);
+        hasher.update(row.franken_detail.as_bytes());
+        hasher.update([0x1f]);
+        match row.franken_exit_code {
+            Some(code) => hasher.update(code.to_string().as_bytes()),
+            None => hasher.update(b"null"),
+        }
+        hasher.update([0x1f]);
+        hasher.update(if row.franken_timed_out { b"1" } else { b"0" });
+        hasher.update([0x1e]);
+    }
+
+    Ok(RecomputedOracleDigest {
+        digest: format!("sha256:{}", hex::encode(hasher.finalize())),
+        case_count: executed,
+        passed_cases: franken_passed,
+        failed_cases: franken_failed,
+        verdict,
+    })
+}
+
+fn load_sibling_pins_from_tsv(root: &Path) -> BTreeMap<String, String> {
+    let mut pins = BTreeMap::new();
+    let tsv_path = root.join(PACKAGING_SOURCE_SIBLINGS_PATH);
+    let Ok(raw) = fs::read_to_string(&tsv_path) else {
+        return pins;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(name), Some(sha), None) = (parts.next(), parts.next(), parts.next())
+            && is_lowercase_hex(sha, 40)
+        {
+            pins.insert(name.to_string(), sha.to_string());
+        }
+    }
+    pins
+}
+
+fn resolve_l2_case_log_path(
     root: &Path,
-    release_run_url: Option<&str>,
+    options: &CloseConditionEvalOptions<'_>,
+) -> Result<PathBuf> {
+    if let Some(explicit) = options.l2_case_log_path {
+        return Ok(if explicit.is_absolute() {
+            explicit.to_path_buf()
+        } else {
+            root.join(explicit)
+        });
+    }
+    let primary_path = root.join(L2_ENGINE_BOUNDARY_VERDICT_PATH);
+    if let Ok(doc) = read_json_value(&primary_path)
+        && let Some(case_log_ref) = get_str(&doc, &["evidence", "case_log_ref"])
+    {
+        if !is_safe_workspace_rel_path(case_log_ref) {
+            bail!(
+                "L2 evidence.case_log_ref `{case_log_ref}` must be a safe workspace-relative path"
+            );
+        }
+        return Ok(root.join(case_log_ref));
+    }
+    Ok(root.join(DEFAULT_L2_CASE_LOG_PATH))
+}
+
+fn verify_dsr_release_receipt_against_workspace(
+    root: &Path,
+    options: &CloseConditionEvalOptions<'_>,
+) -> std::result::Result<(DsrReleaseLinkage, Vec<String>), ReleasePolicyLinkageError> {
+    let receipt_path = options.dsr_receipt_path.ok_or_else(|| {
+        ReleasePolicyLinkageError::CiOutputNotAccessible {
+            detail:
+                "release-mode requires --dsr-receipt pointing to a signed /dsr completion receipt"
+                    .to_string(),
+        }
+    })?;
+    let trusted_key_path = options.trusted_dsr_public_key_path.ok_or_else(|| {
+        ReleasePolicyLinkageError::CiOutputNotAccessible {
+            detail: "signed /dsr receipt verification requires --trusted-dsr-public-key"
+                .to_string(),
+        }
+    })?;
+
+    let resolved_receipt_path = if receipt_path.is_absolute() {
+        receipt_path.to_path_buf()
+    } else {
+        root.join(receipt_path)
+    };
+    let resolved_key_path = if trusted_key_path.is_absolute() {
+        trusted_key_path.to_path_buf()
+    } else {
+        root.join(trusted_key_path)
+    };
+
+    let trusted_vk = load_trusted_ed25519_public_key(&resolved_key_path).map_err(|err| {
+        ReleasePolicyLinkageError::CiOutputNotAccessible {
+            detail: format!("{err:#}"),
+        }
+    })?;
+    let trusted_pub_hex = hex::encode(trusted_vk.to_bytes());
+    let trusted_key_id =
+        crate::supply_chain::artifact_signing::KeyId::from_verifying_key(&trusted_vk).to_string();
+
+    let raw_receipt = fs::read_to_string(&resolved_receipt_path).map_err(|err| {
+        ReleasePolicyLinkageError::CiOutputNotAccessible {
+            detail: format!(
+                "failed reading /dsr release receipt {}: {err}",
+                resolved_receipt_path.display()
+            ),
+        }
+    })?;
+    let receipt: DsrReleaseReceipt = serde_json::from_str(&raw_receipt).map_err(|err| {
+        ReleasePolicyLinkageError::CiOutputNotAccessible {
+            detail: format!(
+                "failed parsing /dsr release receipt {}: {err}",
+                resolved_receipt_path.display()
+            ),
+        }
+    })?;
+
+    let mut errors = Vec::new();
+    let core = &receipt.core;
+    let sig = &receipt.tamper_evidence.signature;
+
+    // 1. Cryptographic signature & trusted-key anchor verification.
+    let canonical = serde_json::to_value(core)
+        .map(|v| canonical_json_value(&v))
+        .map_err(|err| ReleasePolicyLinkageError::CiOutputNotAccessible {
+            detail: format!("failed serializing /dsr receipt core: {err}"),
+        })?;
+    let signed_preimage = dsr_release_receipt_signed_preimage(&canonical);
+    let payload_sha256 = hex::encode(Sha256::digest(&signed_preimage));
+    let expected_tamper_sha = format!("sha256:{payload_sha256}");
+
+    if !crate::security::constant_time::ct_eq(&receipt.tamper_evidence.sha256, &expected_tamper_sha)
+    {
+        errors
+            .push("/dsr receipt tamper_evidence.sha256 does not match canonical core".to_string());
+    }
+    if !crate::security::constant_time::ct_eq(&sig.signed_payload_sha256, &payload_sha256) {
+        errors.push(
+            "/dsr receipt signature.signed_payload_sha256 does not match canonical core"
+                .to_string(),
+        );
+    }
+    if !crate::security::constant_time::ct_eq(&sig.algorithm, "ed25519") {
+        errors.push(format!(
+            "/dsr receipt signature algorithm `{}` must be `ed25519`",
+            sig.algorithm
+        ));
+    }
+    if !crate::security::constant_time::ct_eq(&sig.trust_scope, "dsr_release_completion") {
+        errors.push(format!(
+            "/dsr receipt trust_scope `{}` must be `dsr_release_completion`",
+            sig.trust_scope
+        ));
+    }
+    if sig.signer_id.trim().is_empty() {
+        errors.push("/dsr receipt signer_id must be non-empty".to_string());
+    }
+    if !crate::security::constant_time::ct_eq(&sig.public_key_hex, &trusted_pub_hex) {
+        errors.push(format!(
+            "/dsr receipt signer public key `{}` does not match trusted /dsr key `{trusted_pub_hex}`",
+            sig.public_key_hex
+        ));
+    }
+    if !crate::security::constant_time::ct_eq(&sig.key_id, &trusted_key_id) {
+        errors.push(format!(
+            "/dsr receipt signer key_id `{}` does not match trusted key_id `{trusted_key_id}`",
+            sig.key_id
+        ));
+    }
+    let mut sig_bytes = [0_u8; 64];
+    match hex::decode_to_slice(&sig.signature_hex, &mut sig_bytes) {
+        Ok(()) => {
+            let parsed_sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+            if let Err(err) = trusted_vk.verify_strict(&signed_preimage, &parsed_sig) {
+                errors.push(format!(
+                    "/dsr receipt Ed25519 signature verification failed: {err}"
+                ));
+            }
+        }
+        Err(_) => {
+            errors.push("/dsr receipt signature_hex must be 64 lowercase-hex bytes".to_string());
+        }
+    }
+
+    // 2. Schema, provider, repository, run_id, attempt, status, and timestamps.
+    if core.schema_version != DSR_RELEASE_RECEIPT_SCHEMA {
+        errors.push(format!(
+            "/dsr receipt schema_version `{}` != expected `{DSR_RELEASE_RECEIPT_SCHEMA}`",
+            core.schema_version
+        ));
+    }
+    if core.provider != "dsr" {
+        errors.push(format!(
+            "/dsr receipt provider `{}` must be `dsr` (GitHub Actions URLs/providers are nonqualifying)",
+            core.provider
+        ));
+    }
+    let expected_repo = options
+        .expected_repository
+        .unwrap_or(DEFAULT_DSR_REPOSITORY);
+    if core.repository.is_empty()
+        || core.repository.split('/').count() != 2
+        || core.repository != expected_repo
+    {
+        errors.push(format!(
+            "/dsr receipt repository `{}` does not match expected `{expected_repo}`",
+            core.repository
+        ));
+    }
+    if core.run_id.trim().is_empty()
+        || core
+            .run_id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        errors.push("/dsr receipt run_id must be a non-empty token without whitespace".to_string());
+    } else if let Some(expected_run_id) = options.expected_dsr_run_id
+        && !crate::security::constant_time::ct_eq(&core.run_id, expected_run_id)
+    {
+        errors.push(format!(
+            "/dsr receipt run_id `{}` does not match expected `{expected_run_id}`",
+            core.run_id
+        ));
+    }
+    if core.attempt == 0 {
+        errors.push("/dsr receipt attempt must be >= 1".to_string());
+    } else if let Some(expected_attempt) = options.expected_dsr_attempt
+        && core.attempt != expected_attempt
+    {
+        errors.push(format!(
+            "/dsr receipt attempt {} does not match expected {expected_attempt}",
+            core.attempt
+        ));
+    }
+    if core.run_status != "completed" {
+        errors.push(format!(
+            "/dsr receipt run_status `{}` must be `completed`",
+            core.run_status
+        ));
+    }
+
+    let now = options.now_utc.unwrap_or_else(chrono::Utc::now);
+    let parsed_start = chrono::DateTime::parse_from_rfc3339(&core.started_at_utc)
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    let parsed_end = chrono::DateTime::parse_from_rfc3339(&core.completed_at_utc)
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    match (parsed_start, parsed_end) {
+        (Ok(start_dt), Ok(end_dt)) => {
+            if end_dt < start_dt {
+                errors.push("/dsr receipt completed_at_utc precedes started_at_utc".to_string());
+            }
+            if end_dt > now + chrono::Duration::minutes(5) {
+                errors.push(format!(
+                    "/dsr receipt completed_at_utc {} is more than five minutes in the future",
+                    core.completed_at_utc
+                ));
+            }
+            if let Some(max_age_hours) = options.max_age_hours {
+                let age_secs = (now - end_dt).num_seconds();
+                let clamped_secs =
+                    i32::try_from(age_secs.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+                        .unwrap_or(i32::MAX);
+                let age_hours = f64::from(clamped_secs) / 3600.0;
+                if age_hours > max_age_hours {
+                    errors.push(format!(
+                        "/dsr receipt completed_at_utc is stale: age {age_hours:.2}h exceeds maximum {max_age_hours:.2}h"
+                    ));
+                }
+            }
+        }
+        (Err(_), _) => {
+            errors.push(format!(
+                "/dsr receipt started_at_utc `{}` is not valid RFC3339",
+                core.started_at_utc
+            ));
+        }
+        (_, Err(_)) => {
+            errors.push(format!(
+                "/dsr receipt completed_at_utc `{}` is not valid RFC3339",
+                core.completed_at_utc
+            ));
+        }
+    }
+
+    // 3. Exact five-repo source pins.
+    let pin_entries = [
+        ("franken_node", core.source_pins.franken_node.as_str()),
+        ("franken_engine", core.source_pins.franken_engine.as_str()),
+        ("frankentui", core.source_pins.frankentui.as_str()),
+        ("fastapi_rust", core.source_pins.fastapi_rust.as_str()),
+        ("sqlmodel_rust", core.source_pins.sqlmodel_rust.as_str()),
+    ];
+    for (name, sha) in pin_entries {
+        if !is_lowercase_hex(sha, 40) {
+            errors.push(format!(
+                "/dsr receipt source_pins.{name} `{sha}` must be a lowercase 40-hex Git SHA"
+            ));
+        }
+    }
+    if let Some(expected_pins) = options.expected_source_pins {
+        let expected_entries = [
+            (
+                "franken_node",
+                core.source_pins.franken_node.as_str(),
+                expected_pins.franken_node.as_str(),
+            ),
+            (
+                "franken_engine",
+                core.source_pins.franken_engine.as_str(),
+                expected_pins.franken_engine.as_str(),
+            ),
+            (
+                "frankentui",
+                core.source_pins.frankentui.as_str(),
+                expected_pins.frankentui.as_str(),
+            ),
+            (
+                "fastapi_rust",
+                core.source_pins.fastapi_rust.as_str(),
+                expected_pins.fastapi_rust.as_str(),
+            ),
+            (
+                "sqlmodel_rust",
+                core.source_pins.sqlmodel_rust.as_str(),
+                expected_pins.sqlmodel_rust.as_str(),
+            ),
+        ];
+        for (name, actual, expected) in expected_entries {
+            if !crate::security::constant_time::ct_eq(actual, expected) {
+                errors.push(format!(
+                    "/dsr receipt source_pins.{name} `{actual}` does not match expected `{expected}`"
+                ));
+            }
+        }
+    } else {
+        let tsv_pins = load_sibling_pins_from_tsv(root);
+        for (name, actual) in [
+            ("frankentui", core.source_pins.frankentui.as_str()),
+            ("fastapi_rust", core.source_pins.fastapi_rust.as_str()),
+            ("sqlmodel_rust", core.source_pins.sqlmodel_rust.as_str()),
+        ] {
+            if let Some(expected) = tsv_pins.get(name)
+                && !crate::security::constant_time::ct_eq(actual, expected)
+            {
+                errors.push(format!(
+                    "/dsr receipt source_pins.{name} `{actual}` does not match {PACKAGING_SOURCE_SIBLINGS_PATH} pin `{expected}`"
+                ));
+            }
+        }
+        if let Ok(Some(embedded)) = crate::ops::embedded_source_revision() {
+            if !crate::security::constant_time::ct_eq(
+                &core.source_pins.franken_node,
+                &embedded.franken_node_commit,
+            ) {
+                errors.push(format!(
+                    "/dsr receipt source_pins.franken_node `{}` does not match embedded binary revision `{}`",
+                    core.source_pins.franken_node, embedded.franken_node_commit
+                ));
+            }
+            if !crate::security::constant_time::ct_eq(
+                &core.source_pins.franken_engine,
+                &embedded.franken_engine_commit,
+            ) {
+                errors.push(format!(
+                    "/dsr receipt source_pins.franken_engine `{}` does not match embedded binary revision `{}`",
+                    core.source_pins.franken_engine, embedded.franken_engine_commit
+                ));
+            }
+        }
+    }
+
+    // 4. Build metadata checks.
+    if core.build.compiler.trim().is_empty() {
+        errors.push("/dsr receipt build.compiler must be non-empty".to_string());
+    } else if let Some(expected_compiler) = options.expected_compiler
+        && core.build.compiler != expected_compiler
+    {
+        errors.push(format!(
+            "/dsr receipt build.compiler `{}` does not match expected `{expected_compiler}`",
+            core.build.compiler
+        ));
+    }
+    if core.build.profile.trim().is_empty() {
+        errors.push("/dsr receipt build.profile must be non-empty".to_string());
+    } else if let Some(expected_profile) = options.expected_profile
+        && core.build.profile != expected_profile
+    {
+        errors.push(format!(
+            "/dsr receipt build.profile `{}` does not match expected `{expected_profile}`",
+            core.build.profile
+        ));
+    }
+    if !is_safe_workspace_rel_path(&core.build.binary_path) {
+        errors.push(format!(
+            "/dsr receipt build.binary_path `{}` must be a safe workspace-relative path",
+            core.build.binary_path
+        ));
+    }
+    if !is_canonical_sha256(&core.build.binary_sha256) {
+        errors.push(format!(
+            "/dsr receipt build.binary_sha256 `{}` must be canonical sha256:<64-hex>",
+            core.build.binary_sha256
+        ));
+    } else if let Some(expected_bin_sha) = options.expected_binary_sha256
+        && !crate::security::constant_time::ct_eq(&core.build.binary_sha256, expected_bin_sha)
+    {
+        errors.push(format!(
+            "/dsr receipt build.binary_sha256 `{}` does not match expected `{expected_bin_sha}`",
+            core.build.binary_sha256
+        ));
+    }
+
+    // 5. Consumed oracles & independently recomputed L1/L2 input digests.
+    let expected_consumed = vec![
+        "L1_product_oracle".to_string(),
+        "L2_engine_boundary_oracle".to_string(),
+    ];
+    if core.consumed_oracles != expected_consumed {
+        errors.push(format!(
+            "/dsr receipt consumed_oracles {:?} must equal {:?}",
+            core.consumed_oracles, expected_consumed
+        ));
+    }
+    if !core.oracles.l1_product.consumed {
+        errors.push("/dsr receipt did not consume L1_product_oracle".to_string());
+    }
+    if !core.oracles.l2_engine_boundary.consumed {
+        errors.push("/dsr receipt did not consume L2_engine_boundary_oracle".to_string());
+    }
+
+    let l1_corpus_path = root.join(COMPATIBILITY_CORPUS_RESULTS_PATH);
+    let l1_verdict_path = root.join(L1_PRODUCT_VERDICT_PATH);
+    let recomputed_l1 = match compute_l1_oracle_input_digest(&l1_corpus_path, &l1_verdict_path) {
+        Ok(digest) => {
+            if !crate::security::constant_time::ct_eq(
+                &core.oracles.l1_product.recomputed_digest,
+                &digest.digest,
+            ) {
+                errors.push(format!(
+                    "/dsr receipt L1 recomputed_digest `{}` does not match live recomputed `{}`",
+                    core.oracles.l1_product.recomputed_digest, digest.digest
+                ));
+            }
+            if core.oracles.l1_product.case_count != digest.case_count {
+                errors.push(format!(
+                    "/dsr receipt L1 case_count {} does not match live corpus count {}",
+                    core.oracles.l1_product.case_count, digest.case_count
+                ));
+            }
+            if core.oracles.l1_product.verdict != digest.verdict {
+                errors.push(format!(
+                    "/dsr receipt L1 verdict {:?} does not match live L1 artifact verdict {:?}",
+                    core.oracles.l1_product.verdict, digest.verdict
+                ));
+            }
+            if options.release_mode
+                && digest.case_count < RELEASE_MIN_L1_CASES
+                && (core.oracles.l1_product.verdict == OracleColor::Green
+                    || core.verdict == OracleColor::Green)
+            {
+                errors.push(format!(
+                    "/dsr receipt L1 case_count {} is below release minimum {RELEASE_MIN_L1_CASES}",
+                    digest.case_count
+                ));
+            }
+            Some(digest)
+        }
+        Err(err) => {
+            errors.push(format!(
+                "failed recomputing L1 oracle input digest: {err:#}"
+            ));
+            None
+        }
+    };
+
+    let l2_verdict_path = root.join(L2_ENGINE_BOUNDARY_VERDICT_PATH);
+    let l2_case_log_path = resolve_l2_case_log_path(root, options).map_err(|err| {
+        ReleasePolicyLinkageError::CiOutputNotAccessible {
+            detail: format!("{err:#}"),
+        }
+    })?;
+    let recomputed_l2 = match compute_l2_oracle_input_digest(&l2_verdict_path, &l2_case_log_path) {
+        Ok(digest) => {
+            if !crate::security::constant_time::ct_eq(
+                &core.oracles.l2_engine_boundary.recomputed_digest,
+                &digest.digest,
+            ) {
+                errors.push(format!(
+                    "/dsr receipt L2 recomputed_digest `{}` does not match live recomputed `{}`",
+                    core.oracles.l2_engine_boundary.recomputed_digest, digest.digest
+                ));
+            }
+            if core.oracles.l2_engine_boundary.case_count != digest.case_count {
+                errors.push(format!(
+                    "/dsr receipt L2 case_count {} does not match live case log count {}",
+                    core.oracles.l2_engine_boundary.case_count, digest.case_count
+                ));
+            }
+            if core.oracles.l2_engine_boundary.verdict != digest.verdict {
+                errors.push(format!(
+                    "/dsr receipt L2 verdict {:?} does not match live L2 artifact verdict {:?}",
+                    core.oracles.l2_engine_boundary.verdict, digest.verdict
+                ));
+            }
+            Some(digest)
+        }
+        Err(err) => {
+            errors.push(format!(
+                "failed recomputing L2 oracle input digest: {err:#}"
+            ));
+            None
+        }
+    };
+
+    // 6. Verdict conjunction consistency: never allow a GREEN /dsr receipt over a RED oracle.
+    let expected_receipt_verdict = if core.run_status == "completed"
+        && core.oracles.l1_product.consumed
+        && core.oracles.l2_engine_boundary.consumed
+        && core.oracles.l1_product.verdict == OracleColor::Green
+        && core.oracles.l2_engine_boundary.verdict == OracleColor::Green
+    {
+        OracleColor::Green
+    } else {
+        OracleColor::Red
+    };
+    if core.verdict != expected_receipt_verdict {
+        errors.push(format!(
+            "/dsr receipt verdict {:?} contradicts oracle verdicts (L1={:?}, L2={:?}, status={})",
+            core.verdict,
+            core.oracles.l1_product.verdict,
+            core.oracles.l2_engine_boundary.verdict,
+            core.run_status
+        ));
+    }
+
+    let l1_below_min = options.release_mode
+        && recomputed_l1
+            .as_ref()
+            .is_some_and(|d| d.case_count < RELEASE_MIN_L1_CASES);
+    let consumption_authenticated = errors.is_empty();
+    let qualifies_for_release =
+        consumption_authenticated && core.verdict == OracleColor::Green && !l1_below_min;
+    if l1_below_min && !errors.iter().any(|e| e.contains("below release minimum")) {
+        if let Some(d) = recomputed_l1.as_ref() {
+            errors.push(format!(
+                "/dsr receipt L1 case_count {} is below release minimum {RELEASE_MIN_L1_CASES}",
+                d.case_count
+            ));
+        }
+    }
+    if consumption_authenticated && core.verdict != OracleColor::Green {
+        errors.push(format!(
+            "authenticated /dsr run `{}` attempt {} honestly consumed measured RED oracle(s) (L1={:?}, L2={:?}); release verdict remains RED",
+            core.run_id,
+            core.attempt,
+            core.oracles.l1_product.verdict,
+            core.oracles.l2_engine_boundary.verdict
+        ));
+    }
+
+    let linkage = DsrReleaseLinkage {
+        provider: core.provider.clone(),
+        repository: core.repository.clone(),
+        run_id: core.run_id.clone(),
+        attempt: core.attempt,
+        started_at_utc: core.started_at_utc.clone(),
+        completed_at_utc: core.completed_at_utc.clone(),
+        run_status: core.run_status.clone(),
+        dsr_receipt_sha256: expected_tamper_sha,
+        signer_key_id: sig.key_id.clone(),
+        signer_id: sig.signer_id.clone(),
+        source_pins: core.source_pins.clone(),
+        compiler: core.build.compiler.clone(),
+        profile: core.build.profile.clone(),
+        binary_path: core.build.binary_path.clone(),
+        binary_sha256: core.build.binary_sha256.clone(),
+        l1_recomputed_digest: recomputed_l1
+            .map(|r| r.digest)
+            .unwrap_or_else(|| core.oracles.l1_product.recomputed_digest.clone()),
+        l2_recomputed_digest: recomputed_l2
+            .map(|r| r.digest)
+            .unwrap_or_else(|| core.oracles.l2_engine_boundary.recomputed_digest.clone()),
+        consumption_authenticated,
+        receipt_verdict: core.verdict.clone(),
+        qualifies_for_release,
+    };
+
+    Ok((linkage, errors))
+}
+
+fn evaluate_release_policy_linkage_with_options(
+    root: &Path,
+    options: &CloseConditionEvalOptions<'_>,
 ) -> std::result::Result<ReleasePolicyLinkage, ReleasePolicyLinkageError> {
-    if let Some(release_run_url) = release_run_url {
-        validate_github_actions_run_url(release_run_url)
+    if let Some(release_run_url) = options.release_run_url {
+        if !options.historical_mode {
+            return Err(ReleasePolicyLinkageError::CiOutputNotAccessible {
+                detail: "GitHub Actions release run URLs are nonqualifying under /dsr-only policy; supply --dsr-receipt and --trusted-dsr-public-key (or --historical-mode for read-only historical inspection)"
+                    .to_string(),
+            });
+        }
+        validate_historical_github_actions_run_url(release_run_url)
             .map_err(|detail| ReleasePolicyLinkageError::CiOutputNotAccessible { detail })?;
         return Ok(ReleasePolicyLinkage {
-            verdict: OracleColor::Green,
-            source: "github_actions_release_certification_context".to_string(),
-            ci_outputs_accessible: true,
+            verdict: OracleColor::Red,
+            source: HISTORICAL_GH_ACTIONS_SOURCE.to_string(),
+            ci_outputs_accessible: false,
             ci_output_ref: Some(release_run_url.to_string()),
             consumed_oracles: vec![
                 "L1_product_oracle".to_string(),
                 "L2_engine_boundary_oracle".to_string(),
             ],
-            blocking_findings: Vec::new(),
+            blocking_findings: vec![
+                "historical GitHub Actions release URL is read-only and nonqualifying under /dsr-only policy"
+                    .to_string(),
+            ],
+            dsr_linkage: None,
+        });
+    }
+
+    if options.dsr_receipt_path.is_some() || options.release_mode {
+        let (dsr_linkage, blocking_findings) =
+            verify_dsr_release_receipt_against_workspace(root, options)?;
+        let verdict = if dsr_linkage.qualifies_for_release && blocking_findings.is_empty() {
+            OracleColor::Green
+        } else {
+            OracleColor::Red
+        };
+        let ci_output_ref = format!(
+            "dsr://{}/runs/{}/attempts/{}",
+            dsr_linkage.repository, dsr_linkage.run_id, dsr_linkage.attempt
+        );
+        return Ok(ReleasePolicyLinkage {
+            verdict,
+            source: DSR_RELEASE_LINKAGE_SOURCE.to_string(),
+            ci_outputs_accessible: dsr_linkage.consumption_authenticated,
+            ci_output_ref: Some(ci_output_ref),
+            consumed_oracles: vec![
+                "L1_product_oracle".to_string(),
+                "L2_engine_boundary_oracle".to_string(),
+            ],
+            blocking_findings,
+            dsr_linkage: Some(dsr_linkage),
         });
     }
 
@@ -2174,13 +3444,14 @@ fn evaluate_release_policy_linkage(
             "L2_engine_boundary_oracle".to_string(),
         ],
         blocking_findings,
+        dsr_linkage: None,
     })
 }
 
-fn validate_github_actions_run_url(value: &str) -> std::result::Result<(), String> {
+fn validate_historical_github_actions_run_url(value: &str) -> std::result::Result<(), String> {
     let path = value
         .strip_prefix("https://github.com/")
-        .ok_or_else(|| "release run URL must use https://github.com/".to_string())?;
+        .ok_or_else(|| "historical release run URL must use https://github.com/".to_string())?;
     let segments = path.split('/').collect::<Vec<_>>();
     let valid = matches!(
         segments.as_slice(),
@@ -2194,7 +3465,8 @@ fn validate_github_actions_run_url(value: &str) -> std::result::Result<(), Strin
     );
     if !valid {
         return Err(
-            "release run URL must identify an exact GitHub Actions run attempt".to_string(),
+            "historical release run URL must identify an exact GitHub Actions run attempt"
+                .to_string(),
         );
     }
     Ok(())
@@ -2720,9 +3992,9 @@ mod tests {
     }
 
     #[test]
-    fn release_run_url_requires_an_exact_github_actions_attempt() {
+    fn historical_github_actions_run_url_requires_exact_attempt_and_never_qualifies_release() {
         assert!(
-            validate_github_actions_run_url(
+            validate_historical_github_actions_run_url(
                 "https://github.com/Dicklesworthstone/franken_node/actions/runs/123/attempts/2"
             )
             .is_ok()
@@ -2734,10 +4006,37 @@ mod tests {
             "https://github.com/owner/repo/actions/runs/123",
         ] {
             assert!(
-                validate_github_actions_run_url(invalid).is_err(),
+                validate_historical_github_actions_run_url(invalid).is_err(),
                 "{invalid}"
             );
         }
+        let tmp = TempDir::new().expect("temp dir");
+        let err = evaluate_release_policy_linkage_with_options(
+            tmp.path(),
+            &CloseConditionEvalOptions {
+                release_run_url: Some(
+                    "https://github.com/Dicklesworthstone/franken_node/actions/runs/123/attempts/2",
+                ),
+                ..CloseConditionEvalOptions::default()
+            },
+        )
+        .expect_err("GitHub Actions URL must be refused outside --historical-mode");
+        assert!(err.to_string().contains("/dsr-only"));
+
+        let hist = evaluate_release_policy_linkage_with_options(
+            tmp.path(),
+            &CloseConditionEvalOptions {
+                historical_mode: true,
+                release_run_url: Some(
+                    "https://github.com/Dicklesworthstone/franken_node/actions/runs/123/attempts/2",
+                ),
+                ..CloseConditionEvalOptions::default()
+            },
+        )
+        .expect("historical mode inspects legacy URL read-only");
+        assert_eq!(hist.verdict, OracleColor::Red);
+        assert_eq!(hist.source, HISTORICAL_GH_ACTIONS_SOURCE);
+        assert!(!hist.ci_outputs_accessible);
     }
 
     fn corpus_totals_json(passed: u64, failed: u64, pass_rate_pct: f64) -> Value {
@@ -4461,6 +5760,441 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         assert!(
             validate_l2_engine_verdict_artifact(tmp.path()).is_empty(),
             "matching GREEN L2 artifacts should pass"
+        );
+    }
+
+    fn write_dsr_test_workspace(
+        root: &Path,
+        l1_cases: u64,
+        l2_green: bool,
+    ) -> (DsrFiveRepoSourcePins, PathBuf, ed25519_dalek::SigningKey) {
+        let oracle_dir = root.join("artifacts/oracle");
+        let l1_dir = root.join("artifacts/13");
+        let compat_dir = root.join("artifacts/compat");
+        let pkg_dir = root.join("packaging");
+        fs::create_dir_all(&oracle_dir).expect("oracle dir");
+        fs::create_dir_all(&l1_dir).expect("l1 dir");
+        fs::create_dir_all(&compat_dir).expect("compat dir");
+        fs::create_dir_all(&pkg_dir).expect("packaging dir");
+
+        let pins = DsrFiveRepoSourcePins {
+            franken_node: "a".repeat(40),
+            franken_engine: "b".repeat(40),
+            frankentui: "c".repeat(40),
+            fastapi_rust: "d".repeat(40),
+            sqlmodel_rust: "e".repeat(40),
+        };
+        fs::write(
+            pkg_dir.join("source-siblings.tsv"),
+            format!(
+                "frankentui\t{}\nfastapi_rust\t{}\nsqlmodel_rust\t{}\n",
+                pins.frankentui, pins.fastapi_rust, pins.sqlmodel_rust
+            ),
+        )
+        .expect("write siblings tsv");
+
+        let corpus = corpus_totals_json(l1_cases, 0, 100.0);
+        fs::write(
+            l1_dir.join("compatibility_corpus_results.json"),
+            serde_json::to_string(&corpus).expect("serialize corpus"),
+        )
+        .expect("write corpus");
+
+        let l1_verdict = serde_json::json!({
+            "dimension": "l1_product",
+            "verdict": "GREEN",
+            "evidence": {
+                "tests_passed": l1_cases,
+                "tests_failed": 0,
+            },
+        });
+        fs::write(
+            oracle_dir.join("l1_product_verdict.json"),
+            serde_json::to_string(&l1_verdict).expect("serialize l1 verdict"),
+        )
+        .expect("write l1 verdict");
+
+        let (l2_verdict_str, l2_passed, l2_failed, second_pass, second_detail, second_code) =
+            if l2_green {
+                ("GREEN", 2_u64, 0_u64, true, "ok", 0_i64)
+            } else {
+                (
+                    "RED",
+                    1_u64,
+                    1_u64,
+                    false,
+                    "unexpected_error:TypeError",
+                    1_i64,
+                )
+            };
+        let l2_jsonl = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "test_id": "language/z-case.js",
+                "subdir": "z",
+                "node_pass": true,
+                "node_detail": "ok",
+                "franken_pass": true,
+                "franken_detail": "ok",
+                "franken_exit_code": 0,
+                "franken_timed_out": false
+            }),
+            serde_json::json!({
+                "test_id": "language/a-case.js",
+                "subdir": "a",
+                "node_pass": true,
+                "node_detail": "ok",
+                "franken_pass": second_pass,
+                "franken_detail": second_detail,
+                "franken_exit_code": second_code,
+                "franken_timed_out": false
+            })
+        );
+        fs::write(
+            compat_dir.join("test262_language_slice_cases.jsonl"),
+            l2_jsonl,
+        )
+        .expect("write l2 case log");
+
+        let l2_doc = serde_json::json!({
+            "dimension": "l2_engine_boundary",
+            "verdict": l2_verdict_str,
+            "evidence": {
+                "tests_passed": l2_passed,
+                "tests_failed": l2_failed,
+                "case_log_ref": DEFAULT_L2_CASE_LOG_PATH,
+                "test262_language_slice": {
+                    "executed": 2,
+                    "franken_passed": l2_passed,
+                    "franken_failed": l2_failed,
+                    "franken_panics": 0,
+                    "franken_timed_out": 0
+                }
+            }
+        });
+        fs::write(
+            oracle_dir.join("l2_engine_boundary_verdict.json"),
+            serde_json::to_string(&l2_doc).expect("serialize l2"),
+        )
+        .expect("write l2 verdict");
+        fs::write(
+            oracle_dir.join("l2_engine_verdict.json"),
+            serde_json::to_string(&l2_doc).expect("serialize l2 mirror"),
+        )
+        .expect("write l2 mirror");
+
+        let dsr_key = ed25519_dalek::SigningKey::from_bytes(&[0x42_u8; 32]);
+        let pub_path = root.join("dsr-trusted.pub");
+        fs::write(
+            &pub_path,
+            format!("{}\n", hex::encode(dsr_key.verifying_key().to_bytes())),
+        )
+        .expect("write trusted dsr pubkey");
+
+        (pins, pub_path, dsr_key)
+    }
+
+    fn build_signed_dsr_receipt(
+        root: &Path,
+        pins: &DsrFiveRepoSourcePins,
+        signing_key: &ed25519_dalek::SigningKey,
+        l2_green: bool,
+    ) -> DsrReleaseReceipt {
+        let l1 = compute_l1_oracle_input_digest(
+            &root.join(COMPATIBILITY_CORPUS_RESULTS_PATH),
+            &root.join(L1_PRODUCT_VERDICT_PATH),
+        )
+        .expect("recompute l1");
+        let l2 = compute_l2_oracle_input_digest(
+            &root.join(L2_ENGINE_BOUNDARY_VERDICT_PATH),
+            &root.join(DEFAULT_L2_CASE_LOG_PATH),
+        )
+        .expect("recompute l2");
+        let verdict = if l1.verdict == OracleColor::Green && l2.verdict == OracleColor::Green {
+            OracleColor::Green
+        } else {
+            OracleColor::Red
+        };
+        assert_eq!(l2.verdict == OracleColor::Green, l2_green);
+        let core = DsrReleaseReceiptCore {
+            schema_version: DSR_RELEASE_RECEIPT_SCHEMA.to_string(),
+            provider: "dsr".to_string(),
+            repository: DEFAULT_DSR_REPOSITORY.to_string(),
+            run_id: "dsr-20261213-r62".to_string(),
+            attempt: 1,
+            started_at_utc: "2026-12-13T15:00:00Z".to_string(),
+            completed_at_utc: "2026-12-13T15:08:00Z".to_string(),
+            run_status: "completed".to_string(),
+            source_pins: pins.clone(),
+            build: DsrBuildMetadata {
+                compiler: "rustc 1.97.0-nightly (nightly-2026-09-21)".to_string(),
+                profile: "release-enterprise".to_string(),
+                binary_path: "target/release-enterprise/franken-node".to_string(),
+                binary_sha256: format!("sha256:{}", "7".repeat(64)),
+            },
+            oracles: DsrOracleClaims {
+                l1_product: DsrL1OracleClaim {
+                    artifact_path: L1_PRODUCT_VERDICT_PATH.to_string(),
+                    corpus_results_path: COMPATIBILITY_CORPUS_RESULTS_PATH.to_string(),
+                    recomputed_digest: l1.digest,
+                    case_count: l1.case_count,
+                    verdict: l1.verdict,
+                    consumed: true,
+                },
+                l2_engine_boundary: DsrL2OracleClaim {
+                    artifact_path: L2_ENGINE_BOUNDARY_VERDICT_PATH.to_string(),
+                    case_log_path: DEFAULT_L2_CASE_LOG_PATH.to_string(),
+                    recomputed_digest: l2.digest,
+                    case_count: l2.case_count,
+                    verdict: l2.verdict,
+                    consumed: true,
+                },
+            },
+            consumed_oracles: vec![
+                "L1_product_oracle".to_string(),
+                "L2_engine_boundary_oracle".to_string(),
+            ],
+            verdict,
+        };
+        sign_dsr_release_receipt(core, signing_key, "dsr-owner-authority").expect("sign dsr")
+    }
+
+    #[test]
+    fn dsr_oracle_digests_cross_language_parity_pin_r62() {
+        let tmp = TempDir::new().expect("temp dir");
+        write_dsr_test_workspace(tmp.path(), 2, false);
+        let l2 = compute_l2_oracle_input_digest(
+            &tmp.path().join(L2_ENGINE_BOUNDARY_VERDICT_PATH),
+            &tmp.path().join(DEFAULT_L2_CASE_LOG_PATH),
+        )
+        .expect("recompute l2");
+        assert_eq!(l2.case_count, 2);
+        assert_eq!(l2.passed_cases, 1);
+        assert_eq!(l2.failed_cases, 1);
+        assert_eq!(l2.verdict, OracleColor::Red);
+        assert_eq!(
+            l2.digest, "sha256:1cbc121a31c45dfda70e2813b2d3340a665b50b9b9a428f1aed66ea213721694",
+            "L2 recomputed case-observation digest must match Python cross-language pin"
+        );
+    }
+
+    #[test]
+    fn dsr_release_receipt_verifies_positive_authenticated_red_and_adversarial_controls() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (pins, pub_path, dsr_key) = write_dsr_test_workspace(tmp.path(), 1_000, true);
+        let receipt = build_signed_dsr_receipt(tmp.path(), &pins, &dsr_key, true);
+        let receipt_path = tmp.path().join("dsr_receipt.json");
+        fs::write(
+            &receipt_path,
+            serde_json::to_string_pretty(&receipt).expect("serialize dsr"),
+        )
+        .expect("write dsr receipt");
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T15:30:00Z")
+            .expect("now")
+            .with_timezone(&chrono::Utc);
+        let base_opts = CloseConditionEvalOptions {
+            release_mode: true,
+            historical_mode: false,
+            release_run_url: None,
+            dsr_receipt_path: Some(&receipt_path),
+            trusted_dsr_public_key_path: Some(&pub_path),
+            expected_dsr_run_id: Some("dsr-20261213-r62"),
+            expected_dsr_attempt: Some(1),
+            expected_repository: Some(DEFAULT_DSR_REPOSITORY),
+            expected_source_pins: Some(&pins),
+            expected_compiler: Some("rustc 1.97.0-nightly (nightly-2026-09-21)"),
+            expected_profile: Some("release-enterprise"),
+            expected_binary_sha256: None,
+            max_age_hours: Some(6.0),
+            l2_case_log_path: None,
+            now_utc: Some(now),
+        };
+
+        // 1. Positive signed /dsr release linkage (L1 >= 1000 GREEN + L2 GREEN).
+        let ok = evaluate_release_policy_linkage_with_options(tmp.path(), &base_opts)
+            .expect("positive /dsr linkage");
+        assert_eq!(ok.verdict, OracleColor::Green, "{:?}", ok.blocking_findings);
+        assert_eq!(ok.source, DSR_RELEASE_LINKAGE_SOURCE);
+        assert!(ok.ci_outputs_accessible);
+        let dsr_meta = ok.dsr_linkage.as_ref().expect("dsr linkage metadata");
+        assert!(dsr_meta.consumption_authenticated);
+        assert!(dsr_meta.qualifies_for_release);
+        assert_eq!(dsr_meta.run_id, "dsr-20261213-r62");
+        assert_eq!(dsr_meta.attempt, 1);
+
+        // 2. Wrong/untrusted key must fail closed.
+        let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[0x99_u8; 32]);
+        let wrong_pub_path = tmp.path().join("wrong.pub");
+        fs::write(
+            &wrong_pub_path,
+            format!("{}\n", hex::encode(wrong_key.verifying_key().to_bytes())),
+        )
+        .expect("write wrong pub");
+        let mut wrong_key_opts = base_opts.clone();
+        wrong_key_opts.trusted_dsr_public_key_path = Some(&wrong_pub_path);
+        let wrong_key_res =
+            evaluate_release_policy_linkage_with_options(tmp.path(), &wrong_key_opts)
+                .expect("wrong key produces red linkage");
+        assert_eq!(wrong_key_res.verdict, OracleColor::Red);
+        assert!(!wrong_key_res.dsr_linkage.unwrap().consumption_authenticated);
+        assert!(
+            wrong_key_res
+                .blocking_findings
+                .iter()
+                .any(|f| f.contains("does not match trusted /dsr key"))
+        );
+
+        // 3. Wrong attempt must fail closed.
+        let mut wrong_attempt = base_opts.clone();
+        wrong_attempt.expected_dsr_attempt = Some(2);
+        let res = evaluate_release_policy_linkage_with_options(tmp.path(), &wrong_attempt)
+            .expect("wrong attempt");
+        assert_eq!(res.verdict, OracleColor::Red);
+        assert!(
+            res.blocking_findings
+                .iter()
+                .any(|f| f.contains("attempt 1 does not match expected 2"))
+        );
+
+        // 4. Changed fifth source pin (sqlmodel_rust) must fail closed.
+        let mut bad_pins = pins.clone();
+        bad_pins.sqlmodel_rust = "f".repeat(40);
+        let mut bad_pin_opts = base_opts.clone();
+        bad_pin_opts.expected_source_pins = Some(&bad_pins);
+        let res = evaluate_release_policy_linkage_with_options(tmp.path(), &bad_pin_opts)
+            .expect("bad pin");
+        assert_eq!(res.verdict, OracleColor::Red);
+        assert!(
+            res.blocking_findings
+                .iter()
+                .any(|f| f.contains("source_pins.sqlmodel_rust"))
+        );
+
+        // 5. Stale receipt (> max_age_hours) must fail closed.
+        let mut stale_opts = base_opts.clone();
+        stale_opts.now_utc = Some(now + chrono::Duration::hours(8));
+        let res =
+            evaluate_release_policy_linkage_with_options(tmp.path(), &stale_opts).expect("stale");
+        assert_eq!(res.verdict, OracleColor::Red);
+        assert!(res.blocking_findings.iter().any(|f| f.contains("is stale")));
+
+        // 6. Failed run_status must fail closed even when validly signed.
+        let mut failed_core = receipt.core.clone();
+        failed_core.run_status = "failed".to_string();
+        failed_core.verdict = OracleColor::Red;
+        let failed_receipt =
+            sign_dsr_release_receipt(failed_core, &dsr_key, "dsr-owner-authority").expect("sign");
+        let failed_path = tmp.path().join("dsr_failed.json");
+        fs::write(
+            &failed_path,
+            serde_json::to_string(&failed_receipt).unwrap(),
+        )
+        .unwrap();
+        let mut failed_opts = base_opts.clone();
+        failed_opts.dsr_receipt_path = Some(&failed_path);
+        let res = evaluate_release_policy_linkage_with_options(tmp.path(), &failed_opts)
+            .expect("failed run");
+        assert_eq!(res.verdict, OracleColor::Red);
+        assert!(!res.dsr_linkage.unwrap().consumption_authenticated);
+        assert!(
+            res.blocking_findings
+                .iter()
+                .any(|f| f.contains("run_status `failed` must be `completed`"))
+        );
+
+        // 7. Incomplete consumption (l2.consumed == false) must fail closed.
+        let mut unconsumed_core = receipt.core.clone();
+        unconsumed_core.oracles.l2_engine_boundary.consumed = false;
+        unconsumed_core.verdict = OracleColor::Red;
+        let unconsumed_receipt =
+            sign_dsr_release_receipt(unconsumed_core, &dsr_key, "dsr-owner-authority")
+                .expect("sign");
+        let unconsumed_path = tmp.path().join("dsr_unconsumed.json");
+        fs::write(
+            &unconsumed_path,
+            serde_json::to_string(&unconsumed_receipt).unwrap(),
+        )
+        .unwrap();
+        let mut unconsumed_opts = base_opts.clone();
+        unconsumed_opts.dsr_receipt_path = Some(&unconsumed_path);
+        let res = evaluate_release_policy_linkage_with_options(tmp.path(), &unconsumed_opts)
+            .expect("unconsumed");
+        assert_eq!(res.verdict, OracleColor::Red);
+        assert!(!res.dsr_linkage.unwrap().consumption_authenticated);
+
+        // 8. Authenticated consumption on a measured RED L2 oracle:
+        //    consumption_authenticated=true, qualifies_for_release=false, verdict=RED.
+        let red_tmp = TempDir::new().expect("red temp dir");
+        let (red_pins, red_pub, red_key) = write_dsr_test_workspace(red_tmp.path(), 1_000, false);
+        let red_receipt = build_signed_dsr_receipt(red_tmp.path(), &red_pins, &red_key, false);
+        let red_path = red_tmp.path().join("dsr_red.json");
+        fs::write(&red_path, serde_json::to_string(&red_receipt).unwrap()).unwrap();
+        let red_opts = CloseConditionEvalOptions {
+            release_mode: true,
+            dsr_receipt_path: Some(&red_path),
+            trusted_dsr_public_key_path: Some(&red_pub),
+            expected_dsr_run_id: Some("dsr-20261213-r62"),
+            expected_dsr_attempt: Some(1),
+            expected_repository: Some(DEFAULT_DSR_REPOSITORY),
+            expected_source_pins: Some(&red_pins),
+            max_age_hours: Some(6.0),
+            now_utc: Some(now),
+            ..CloseConditionEvalOptions::default()
+        };
+        let red_res = evaluate_release_policy_linkage_with_options(red_tmp.path(), &red_opts)
+            .expect("authenticated red");
+        assert_eq!(red_res.verdict, OracleColor::Red);
+        let red_meta = red_res.dsr_linkage.expect("red dsr linkage");
+        assert!(red_meta.consumption_authenticated);
+        assert!(!red_meta.qualifies_for_release);
+        assert_eq!(red_meta.receipt_verdict, OracleColor::Red);
+
+        // 9. Mixed/contradictory verdict (GREEN receipt claiming RED L2) must fail closed.
+        let mut mixed_core = red_receipt.core.clone();
+        mixed_core.verdict = OracleColor::Green;
+        let mixed_receipt =
+            sign_dsr_release_receipt(mixed_core, &red_key, "dsr-owner-authority").expect("sign");
+        let mixed_path = red_tmp.path().join("dsr_mixed.json");
+        fs::write(&mixed_path, serde_json::to_string(&mixed_receipt).unwrap()).unwrap();
+        let mut mixed_opts = red_opts.clone();
+        mixed_opts.dsr_receipt_path = Some(&mixed_path);
+        let mixed_res = evaluate_release_policy_linkage_with_options(red_tmp.path(), &mixed_opts)
+            .expect("mixed");
+        assert_eq!(mixed_res.verdict, OracleColor::Red);
+        assert!(!mixed_res.dsr_linkage.unwrap().consumption_authenticated);
+        assert!(
+            mixed_res
+                .blocking_findings
+                .iter()
+                .any(|f| f.contains("contradicts oracle verdicts"))
+        );
+
+        // 10. L1 < 1000 cases in release_mode must fail closed even when validly signed.
+        let small_tmp = TempDir::new().expect("small temp dir");
+        let (small_pins, small_pub, small_key) =
+            write_dsr_test_workspace(small_tmp.path(), 20, true);
+        let small_receipt =
+            build_signed_dsr_receipt(small_tmp.path(), &small_pins, &small_key, true);
+        let small_path = small_tmp.path().join("dsr_small.json");
+        fs::write(&small_path, serde_json::to_string(&small_receipt).unwrap()).unwrap();
+        let small_opts = CloseConditionEvalOptions {
+            release_mode: true,
+            dsr_receipt_path: Some(&small_path),
+            trusted_dsr_public_key_path: Some(&small_pub),
+            expected_source_pins: Some(&small_pins),
+            max_age_hours: Some(6.0),
+            now_utc: Some(now),
+            ..CloseConditionEvalOptions::default()
+        };
+        let small_res = evaluate_release_policy_linkage_with_options(small_tmp.path(), &small_opts)
+            .expect("small corpus");
+        assert_eq!(small_res.verdict, OracleColor::Red);
+        assert!(
+            small_res
+                .blocking_findings
+                .iter()
+                .any(|f| f.contains("below release minimum 1000"))
         );
     }
 }

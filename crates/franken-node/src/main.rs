@@ -10632,6 +10632,23 @@ fn handle_doctor_close_condition(
 ) -> Result<()> {
     let root = std::env::current_dir()
         .context("failed resolving current working directory for close-condition receipt")?;
+    let eval_options = ops::close_condition::CloseConditionEvalOptions {
+        release_mode: args.release_mode,
+        historical_mode: args.historical_mode,
+        release_run_url: args.release_run_url.as_deref(),
+        dsr_receipt_path: args.dsr_receipt.as_deref(),
+        trusted_dsr_public_key_path: args.trusted_dsr_public_key.as_deref(),
+        expected_dsr_run_id: args.expected_dsr_run_id.as_deref(),
+        expected_dsr_attempt: args.expected_dsr_attempt,
+        expected_repository: args.expected_repository.as_deref(),
+        expected_source_pins: None,
+        expected_compiler: None,
+        expected_profile: None,
+        expected_binary_sha256: None,
+        max_age_hours: args.max_age_hours,
+        l2_case_log_path: args.l2_case_log.as_deref(),
+        now_utc: None,
+    };
     let signing_material = load_receipt_signing_material(args.receipt_signing_key.as_deref())?;
     let Some(signing_material) = signing_material else {
         // bd-9zrqh: no signing key configured. `--json` means receipt export
@@ -10642,14 +10659,14 @@ fn handle_doctor_close_condition(
         if args.json || parent_json {
             return Err(missing_receipt_signing_key_error().into());
         }
-        let core = ops::close_condition::evaluate_close_condition_core(
+        let core = ops::close_condition::evaluate_close_condition_core_with_options(
             &root,
-            args.release_run_url.as_deref(),
+            &eval_options,
         )
         .map_err(|err| {
             ActionableError::new(
                 format!("failed evaluating close-condition verdict: {err:#}"),
-                "run from a franken_node checkout whose working directory contains artifacts/oracle/l1_product_verdict.json and the corpus results referenced by docs/DUAL_ORACLE_CLOSE_CONDITION.md",
+                "run from a franken_node checkout whose working directory contains artifacts/oracle/l1_product_verdict.json and, for release-mode, pass --dsr-receipt and --trusted-dsr-public-key",
             )
         })?;
         println!(
@@ -10677,6 +10694,17 @@ fn handle_doctor_close_condition(
                 "  child_process_native_eval_aborts={aborts} (remain fail; not recategorized as pass)"
             );
         }
+        if args.release_mode && core.composite_verdict != ops::close_condition::OracleColor::Green {
+            return Err(ActionableError::new(
+                format!(
+                    "release-mode close-condition verdict is {:?} (failing: [{}])",
+                    core.composite_verdict,
+                    core.failing_dimensions.join(", ")
+                ),
+                "resolve failing oracle or /dsr linkage findings before release qualification",
+            )
+            .into());
+        }
         return Ok(());
     };
     let close_condition_signing_material = ops::close_condition::CloseConditionSigningMaterial {
@@ -10684,15 +10712,15 @@ fn handle_doctor_close_condition(
         key_source: signing_material.source,
         signing_identity: "oracle-close-condition",
     };
-    let receipt = ops::close_condition::generate_close_condition_receipt(
+    let receipt = ops::close_condition::generate_close_condition_receipt_with_options(
         &root,
         &close_condition_signing_material,
-        args.release_run_url.as_deref(),
+        &eval_options,
     )
     .map_err(|err| {
         ActionableError::new(
             format!("failed generating close-condition receipt: {err:#}"),
-            "run from a franken_node checkout whose working directory contains artifacts/oracle/l1_product_verdict.json and the corpus results referenced by docs/DUAL_ORACLE_CLOSE_CONDITION.md",
+            "run from a franken_node checkout whose working directory contains artifacts/oracle/l1_product_verdict.json and, for release-mode, pass --dsr-receipt and --trusted-dsr-public-key",
         )
     })?;
     let receipt_key_id = crate::supply_chain::artifact_signing::KeyId::from_verifying_key(
@@ -10741,6 +10769,19 @@ fn handle_doctor_close_condition(
                 "  child_process_native_eval_aborts={aborts} (remain fail; not recategorized as pass)"
             );
         }
+    }
+    if args.release_mode
+        && receipt.core.composite_verdict != ops::close_condition::OracleColor::Green
+    {
+        return Err(ActionableError::new(
+            format!(
+                "release-mode close-condition verdict is {:?} (failing: [{}])",
+                receipt.core.composite_verdict,
+                receipt.core.failing_dimensions.join(", ")
+            ),
+            "resolve failing oracle or /dsr linkage findings before release qualification",
+        )
+        .into());
     }
     Ok(())
 }

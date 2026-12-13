@@ -2122,3 +2122,311 @@ fn doctor_close_condition_failure_names_missing_input_and_fix_command_bd_9zrqh()
         "actionable guidance must point at the required input layout: {error}"
     );
 }
+
+#[test]
+fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects_gh_actions_r62() {
+    use frankenengine_node::ops::close_condition::{
+        DEFAULT_DSR_REPOSITORY, DEFAULT_L2_CASE_LOG_PATH, DSR_RELEASE_LINKAGE_SOURCE,
+        DSR_RELEASE_RECEIPT_SCHEMA, DsrBuildMetadata, DsrFiveRepoSourcePins, DsrL1OracleClaim,
+        DsrL2OracleClaim, DsrOracleClaims, DsrReleaseReceiptCore, OracleColor,
+        compute_l1_oracle_input_digest, compute_l2_oracle_input_digest, sign_dsr_release_receipt,
+    };
+
+    let root = fixture_root_with_ci_gate(false);
+    // Replace the 100-case local corpus with a 1,000-case release corpus.
+    let per_tests = online_per_test_results(1_000, 0);
+    let proof = v2_proof_block(
+        &l1_acceptance_chain_entries(),
+        serde_json::json!(["fs.read", "fs.write", "http.request"]),
+        3,
+    );
+    let corpus = serde_json::json!({
+        "corpus": online_corpus_meta(&per_tests),
+        "thresholds": { "overall_pass_rate_min_pct": 95.0 },
+        "totals": {
+            "total_test_cases": 1000,
+            "passed_test_cases": 1000,
+            "failed_test_cases": 0,
+            "errored_test_cases": 0,
+            "skipped_test_cases": 0,
+            "overall_pass_rate_pct": 100.0
+        },
+        "per_test_results": per_tests,
+        "proof_carrying_effects": proof
+    });
+    write_fixture(
+        &root
+            .path()
+            .join("artifacts/13/compatibility_corpus_results.json"),
+        &serde_json::to_string_pretty(&corpus).expect("render 1000-case corpus"),
+    );
+    write_bound_l1_verdict_fixture(root.path());
+
+    // Materialize a 2-row GREEN L2 case observations JSONL matching L2 verdict.
+    let l2_jsonl = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "test_id": "language/a.js",
+            "subdir": "a",
+            "node_pass": true,
+            "node_detail": "ok",
+            "franken_pass": true,
+            "franken_detail": "ok",
+            "franken_exit_code": 0,
+            "franken_timed_out": false
+        }),
+        serde_json::json!({
+            "test_id": "language/b.js",
+            "subdir": "b",
+            "node_pass": true,
+            "node_detail": "ok",
+            "franken_pass": true,
+            "franken_detail": "ok",
+            "franken_exit_code": 0,
+            "franken_timed_out": false
+        })
+    );
+    write_fixture(&root.path().join(DEFAULT_L2_CASE_LOG_PATH), &l2_jsonl);
+    let l2_green_doc = serde_json::to_string_pretty(&serde_json::json!({
+        "dimension": "l2_engine_boundary",
+        "verdict": "GREEN",
+        "owner_track": "10.17",
+        "timestamp": "2026-12-13T15:00:00+00:00",
+        "evidence": {
+            "tests_passed": 2,
+            "tests_failed": 0,
+            "tests_skipped": 0,
+            "coverage_pct": 100.0,
+            "case_log_ref": DEFAULT_L2_CASE_LOG_PATH,
+            "test262_language_slice": {
+                "executed": 2,
+                "franken_passed": 2,
+                "franken_failed": 0,
+                "franken_panics": 0,
+                "franken_timed_out": 0
+            }
+        },
+        "blocking_findings": []
+    }))
+    .expect("render l2 green");
+    write_fixture(
+        &root
+            .path()
+            .join("artifacts/oracle/l2_engine_boundary_verdict.json"),
+        &l2_green_doc,
+    );
+    write_fixture(
+        &root.path().join("artifacts/oracle/l2_engine_verdict.json"),
+        &l2_green_doc,
+    );
+
+    let pins = DsrFiveRepoSourcePins {
+        franken_node: option_env!("FRANKEN_NODE_SOURCE_GIT_SHA")
+            .unwrap_or("1111111111111111111111111111111111111111")
+            .to_string(),
+        franken_engine: option_env!("FRANKEN_ENGINE_SOURCE_GIT_SHA")
+            .unwrap_or("2222222222222222222222222222222222222222")
+            .to_string(),
+        frankentui: "3333333333333333333333333333333333333333".to_string(),
+        fastapi_rust: "4444444444444444444444444444444444444444".to_string(),
+        sqlmodel_rust: "5555555555555555555555555555555555555555".to_string(),
+    };
+    write_fixture(
+        &root.path().join("packaging/source-siblings.tsv"),
+        &format!(
+            "frankentui\t{}\nfastapi_rust\t{}\nsqlmodel_rust\t{}\n",
+            pins.frankentui, pins.fastapi_rust, pins.sqlmodel_rust
+        ),
+    );
+
+    let (signing_key_path, _) =
+        write_test_signing_key(root.path(), ".franken-node/keys/oracle-close.key", 41);
+    let dsr_signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x51_u8; 32]);
+    let dsr_pub_path = root.path().join(".franken-node/keys/dsr-authority.pub");
+    write_fixture(
+        &dsr_pub_path,
+        &format!(
+            "{}\n",
+            hex::encode(dsr_signing_key.verifying_key().to_bytes())
+        ),
+    );
+
+    let l1_dig = compute_l1_oracle_input_digest(
+        &root
+            .path()
+            .join("artifacts/13/compatibility_corpus_results.json"),
+        &root.path().join("artifacts/oracle/l1_product_verdict.json"),
+    )
+    .expect("recompute l1");
+    let l2_dig = compute_l2_oracle_input_digest(
+        &root
+            .path()
+            .join("artifacts/oracle/l2_engine_boundary_verdict.json"),
+        &root.path().join(DEFAULT_L2_CASE_LOG_PATH),
+    )
+    .expect("recompute l2");
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let dsr_receipt = sign_dsr_release_receipt(
+        DsrReleaseReceiptCore {
+            schema_version: DSR_RELEASE_RECEIPT_SCHEMA.to_string(),
+            provider: "dsr".to_string(),
+            repository: DEFAULT_DSR_REPOSITORY.to_string(),
+            run_id: "dsr-cli-e2e-001".to_string(),
+            attempt: 1,
+            started_at_utc: now_rfc3339.clone(),
+            completed_at_utc: now_rfc3339,
+            run_status: "completed".to_string(),
+            source_pins: pins,
+            build: DsrBuildMetadata {
+                compiler: "rustc 1.97.0-nightly (nightly-2026-09-21)".to_string(),
+                profile: "release-enterprise".to_string(),
+                binary_path: "target/release-enterprise/franken-node".to_string(),
+                binary_sha256: format!("sha256:{}", "a".repeat(64)),
+            },
+            oracles: DsrOracleClaims {
+                l1_product: DsrL1OracleClaim {
+                    artifact_path: "artifacts/oracle/l1_product_verdict.json".to_string(),
+                    corpus_results_path: "artifacts/13/compatibility_corpus_results.json"
+                        .to_string(),
+                    recomputed_digest: l1_dig.digest.clone(),
+                    case_count: l1_dig.case_count,
+                    verdict: OracleColor::Green,
+                    consumed: true,
+                },
+                l2_engine_boundary: DsrL2OracleClaim {
+                    artifact_path: "artifacts/oracle/l2_engine_boundary_verdict.json".to_string(),
+                    case_log_path: DEFAULT_L2_CASE_LOG_PATH.to_string(),
+                    recomputed_digest: l2_dig.digest.clone(),
+                    case_count: l2_dig.case_count,
+                    verdict: OracleColor::Green,
+                    consumed: true,
+                },
+            },
+            consumed_oracles: vec![
+                "L1_product_oracle".to_string(),
+                "L2_engine_boundary_oracle".to_string(),
+            ],
+            verdict: OracleColor::Green,
+        },
+        &dsr_signing_key,
+        "dsr-owner-authority",
+    )
+    .expect("sign dsr");
+    let dsr_receipt_path = root
+        .path()
+        .join("artifacts/oracle/dsr_release_receipt.json");
+    write_fixture(
+        &dsr_receipt_path,
+        &serde_json::to_string_pretty(&dsr_receipt).expect("serialize dsr"),
+    );
+
+    // 1. Legacy GitHub Actions URL syntax is rejected fail-closed.
+    let gh_refused = Command::cargo_bin("franken-node")
+        .expect("franken-node binary")
+        .current_dir(root.path())
+        .args([
+            "doctor",
+            "close-condition",
+            "--json",
+            "--receipt-signing-key",
+            signing_key_path.display().to_string().as_str(),
+            "--release-run-url",
+            "https://github.com/Dicklesworthstone/franken_node/actions/runs/123/attempts/1",
+        ])
+        .output()
+        .expect("run gh refusal");
+    assert!(
+        !gh_refused.status.success(),
+        "GH Actions URL must fail closed"
+    );
+
+    // 2. Signed /dsr release-mode passes cleanly with structured JSONL metadata.
+    let ok = Command::cargo_bin("franken-node")
+        .expect("franken-node binary")
+        .current_dir(root.path())
+        .args([
+            "doctor",
+            "--structured-logs-jsonl",
+            "--trace-id",
+            "trace-dsr-r62",
+            "close-condition",
+            "--json",
+            "--release-mode",
+            "--receipt-signing-key",
+            signing_key_path.display().to_string().as_str(),
+            "--dsr-receipt",
+            dsr_receipt_path.display().to_string().as_str(),
+            "--trusted-dsr-public-key",
+            dsr_pub_path.display().to_string().as_str(),
+            "--expected-dsr-run-id",
+            "dsr-cli-e2e-001",
+            "--expected-dsr-attempt",
+            "1",
+            "--max-age-hours",
+            "6",
+        ])
+        .output()
+        .expect("run dsr release mode");
+    assert!(
+        ok.status.success(),
+        "signed /dsr release-mode should pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let receipt_json: Value = serde_json::from_slice(&ok.stdout).expect("receipt JSON");
+    assert_eq!(receipt_json["composite_verdict"], "GREEN");
+    assert_eq!(
+        receipt_json["release_policy_linkage"]["source"],
+        DSR_RELEASE_LINKAGE_SOURCE
+    );
+    assert_eq!(
+        receipt_json["release_policy_linkage"]["dsr_linkage"]["consumption_authenticated"],
+        true
+    );
+    assert_eq!(
+        receipt_json["release_policy_linkage"]["dsr_linkage"]["l1_recomputed_digest"],
+        l1_dig.digest
+    );
+    assert_eq!(
+        receipt_json["release_policy_linkage"]["dsr_linkage"]["l2_recomputed_digest"],
+        l2_dig.digest
+    );
+    let stderr_jsonl = String::from_utf8_lossy(&ok.stderr);
+    assert!(stderr_jsonl.contains("\"dsr_run_id\":\"dsr-cli-e2e-001\""));
+    assert!(stderr_jsonl.contains("\"consumption_authenticated\":true"));
+
+    // 3. Wrong trusted /dsr public key must exit non-zero in --release-mode.
+    let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[0x77_u8; 32]);
+    let wrong_pub_path = root.path().join(".franken-node/keys/wrong-dsr.pub");
+    write_fixture(
+        &wrong_pub_path,
+        &format!("{}\n", hex::encode(wrong_key.verifying_key().to_bytes())),
+    );
+    let wrong_out = Command::cargo_bin("franken-node")
+        .expect("franken-node binary")
+        .current_dir(root.path())
+        .args([
+            "doctor",
+            "close-condition",
+            "--json",
+            "--release-mode",
+            "--receipt-signing-key",
+            signing_key_path.display().to_string().as_str(),
+            "--dsr-receipt",
+            dsr_receipt_path.display().to_string().as_str(),
+            "--trusted-dsr-public-key",
+            wrong_pub_path.display().to_string().as_str(),
+            "--expected-dsr-run-id",
+            "dsr-cli-e2e-001",
+            "--expected-dsr-attempt",
+            "1",
+            "--max-age-hours",
+            "6",
+        ])
+        .output()
+        .expect("run wrong key release mode");
+    assert!(
+        !wrong_out.status.success(),
+        "wrong /dsr trusted key must fail closed with non-zero exit"
+    );
+}

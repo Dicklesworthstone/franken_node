@@ -1,9 +1,10 @@
 use ed25519_dalek::SigningKey;
 use frankenengine_node::ops::close_condition::{
     COMPATIBILITY_CORPUS_ONLINE_PROVENANCE, COMPATIBILITY_RUNTIME_OBSERVATIONS_SCHEMA_VERSION,
-    CloseConditionReceipt, CloseConditionSigningMaterial, OracleColor,
-    compute_compatibility_corpus_result_digest,
+    CloseConditionEvalOptions, CloseConditionReceipt, CloseConditionSigningMaterial,
+    HISTORICAL_GH_ACTIONS_SOURCE, OracleColor, compute_compatibility_corpus_result_digest,
     compute_compatibility_corpus_runtime_observations_digest, generate_close_condition_receipt,
+    generate_close_condition_receipt_with_options,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -453,7 +454,8 @@ pub fn fixture() -> bool { true }
         }
 
         #[test]
-        fn exact_github_actions_attempt_is_bound_to_the_release_receipt() -> anyhow::Result<()> {
+        fn github_actions_release_run_url_is_rejected_outside_historical_mode() -> anyhow::Result<()>
+        {
             let root = fixture_root_with_engine_paths(
                 "../../../franken_engine/crates/franken-engine",
                 "../../../franken_engine/crates/franken-extension-host",
@@ -461,34 +463,40 @@ pub fn fixture() -> bool { true }
             let run_url =
                 "https://github.com/Dicklesworthstone/franken_node/actions/runs/123/attempts/2";
 
-            let receipt = generate_fixture_receipt_result(root.path(), Some(run_url))?;
-            match (
-                option_env!("FRANKEN_NODE_SOURCE_GIT_SHA"),
-                option_env!("FRANKEN_ENGINE_SOURCE_GIT_SHA"),
-                receipt.core.source_revision.as_ref(),
-            ) {
-                (Some(node), Some(engine), Some(source_revision)) => {
-                    assert_eq!(source_revision.franken_node_commit, node);
-                    assert_eq!(source_revision.franken_engine_commit, engine);
-                }
-                (None, None, None) => {}
-                unexpected => {
-                    anyhow::bail!("inconsistent release source binding: {unexpected:?}")
-                }
-            }
-            let linkage = receipt.core.release_policy_linkage;
+            // Under /dsr-only policy (bd-reality-20260923-26n9r.62), GitHub Actions
+            // run URLs are nonqualifying and rejected outside `--historical-mode`.
+            let err = generate_fixture_receipt_result(root.path(), Some(run_url))
+                .expect_err("GitHub Actions URL syntax must never qualify release linkage");
+            assert!(
+                err.to_string()
+                    .contains("failed evaluating release-policy linkage")
+                    || err.to_string().contains("/dsr-only"),
+                "unexpected error: {err:#}"
+            );
 
-            assert_eq!(linkage.verdict, OracleColor::Green);
-            assert_eq!(
-                linkage.source,
-                "github_actions_release_certification_context"
-            );
-            assert!(linkage.ci_outputs_accessible);
+            // Historical read-only inspection parses the legacy URL but keeps
+            // release_policy_linkage and composite_verdict RED.
+            let signing_key = ed25519_dalek::SigningKey::from_bytes(&[41_u8; 32]);
+            let signing_material = CloseConditionSigningMaterial {
+                signing_key: &signing_key,
+                key_source: "test-fixture",
+                signing_identity: "oracle-close-condition",
+            };
+            let hist = generate_close_condition_receipt_with_options(
+                root.path(),
+                &signing_material,
+                &CloseConditionEvalOptions {
+                    historical_mode: true,
+                    release_run_url: Some(run_url),
+                    ..CloseConditionEvalOptions::default()
+                },
+            )?;
+            let linkage = hist.core.release_policy_linkage;
+            assert_eq!(linkage.verdict, OracleColor::Red);
+            assert_eq!(linkage.source, HISTORICAL_GH_ACTIONS_SOURCE);
+            assert!(!linkage.ci_outputs_accessible);
             assert_eq!(linkage.ci_output_ref.as_deref(), Some(run_url));
-            assert_eq!(
-                linkage.consumed_oracles,
-                ["L1_product_oracle", "L2_engine_boundary_oracle"]
-            );
+            assert_eq!(hist.core.composite_verdict, OracleColor::Red);
             Ok(())
         }
 
