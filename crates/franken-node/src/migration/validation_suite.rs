@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[path = "workspace_effects.rs"]
-mod workspace_effects;
+pub(crate) mod workspace_effects;
 pub use workspace_effects::DeltaSummary;
 
 #[path = "test_inventory.rs"]
@@ -65,7 +65,7 @@ const MAX_PATH_BYTES: usize = 4096;
 // 512 MiB; `Invocation::identity` hashes in 64 KiB stack chunks under a
 // monotonic deadline, so a 2 GiB ceiling adds zero heap pressure.
 const MAX_EXECUTABLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const LEG_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -144,7 +144,7 @@ struct Entry {
     data: EntryData,
 }
 
-struct Snapshot {
+pub(crate) struct Snapshot {
     legacy_test_discovery: bool,
     admitted_tests: OnceLock<test_inventory::Inventory>,
     entries: BTreeMap<PathBuf, Entry>,
@@ -330,7 +330,11 @@ enum CaptureDirectoryPhase {
 }
 
 impl Snapshot {
-    fn capture(root: &Path, deadline: Instant) -> Result<Self> {
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub(crate) fn capture(root: &Path, deadline: Instant) -> Result<Self> {
         Self::capture_with_directory_observer(root, deadline, |_, _| {})
     }
 
@@ -591,7 +595,7 @@ impl Snapshot {
         execute(&temporary.path().join("project"))
     }
 
-    fn stage(&self, destination: &Path, deadline: Instant) -> Result<()> {
+    pub(crate) fn stage(&self, destination: &Path, deadline: Instant) -> Result<()> {
         fs::create_dir(destination)?;
         for (relative, entry) in &self.entries {
             budget(deadline)?;

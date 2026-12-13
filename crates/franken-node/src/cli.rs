@@ -2226,6 +2226,12 @@ pub struct VerifyLockstepArgs {
     #[arg(long)]
     pub emit_fixtures: bool,
 
+    /// Compare persistent file effects in private copies of the current
+    /// project (Linux). Run from the project root with . or an entry file.
+    /// For trusted code only. Copies do not sandbox access to the host.
+    #[arg(long)]
+    pub compare_filesystem: bool,
+
     /// Suppress the human stderr banner. The lockstep oracle report is
     /// always JSON on stdout; `--json` makes stderr stay empty on success.
     /// Early failures emit `franken-node/verify-lockstep-error-cli/v1`

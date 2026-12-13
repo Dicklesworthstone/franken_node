@@ -5189,6 +5189,153 @@ fn verify_lockstep_native_file_and_package_preserve_guest_bytes_and_cwd() {
     assert!(!project.join("fixtures/lockstep").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_lockstep_compares_private_workspace_effects_even_when_streams_match() {
+    use sha2::{Digest as _, Sha256};
+    use std::fs;
+
+    let dir = profile_selection_workspace(Some("balanced"));
+    let root = dir.path();
+    let config_path = root.join("franken_node.toml");
+    let mut config: frankenengine_node::config::Config =
+        toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    config
+        .runtime
+        .filesystem_write_files
+        .insert("report.txt".into());
+    fs::write(config_path, config.to_toml().unwrap()).unwrap();
+    fs::write(root.join("report.txt"), "seed").unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"fork","version":"1.0.0","main":"index.cjs","module":"bun.cjs"}"#,
+    )
+    .unwrap();
+    for (entry, value) in [("index.cjs", "main"), ("bun.cjs", "side")] {
+        fs::write(
+            root.join(entry),
+            format!("require('node:fs').writeFileSync('report.txt', '{value}'); console.log(42);"),
+        )
+        .unwrap();
+    }
+
+    let (run, file) = run_workspace_json(
+        root,
+        &[
+            "verify",
+            "lockstep",
+            "index.cjs",
+            "--compare-filesystem",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{file} {}", run.stderr);
+    assert_eq!(file["schema_version"], "franken-node/lockstep-workspace/v1");
+    assert_eq!(file["verdict"], "Pass");
+    assert_eq!(
+        file["workspace"]["deltas"]["bun"],
+        file["workspace"]["deltas"]["franken-node"]
+    );
+    assert_eq!(file["workspace"]["deltas"]["bun"]["changed_paths"], 1);
+    assert_eq!(fs::read(root.join("report.txt")).unwrap(), b"seed");
+
+    let (run, package) = run_workspace_json(
+        root,
+        &[
+            "verify",
+            "lockstep",
+            ".",
+            "--runtimes",
+            "node,bun,franken-node",
+            "--compare-filesystem",
+            "--json",
+            "--emit-fixtures",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(1), "{package} {}", run.stderr);
+    assert!(package["verdict"]["BlockRelease"].is_object(), "{package}");
+    let workspace = &package["workspace"];
+    assert_eq!(workspace["input_sha256"], file["workspace"]["input_sha256"]);
+    assert_eq!(workspace["input_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        workspace["exclusions"],
+        serde_json::json!(["**/.git", ".franken-node"])
+    );
+    let outputs = &package["checks"][0]["outcome"]["Diverge"]["outputs"];
+    let mut frame = b"franken-node/lockstep-observation/v2\0".to_vec();
+    frame.extend_from_slice(&3_u64.to_be_bytes());
+    frame.extend_from_slice(b"42\n");
+    frame.extend_from_slice(&0_u64.to_be_bytes());
+    frame.extend_from_slice(&0_i32.to_be_bytes());
+    frame.extend_from_slice(b"franken-node/native-workspace-delta/v1\0");
+    for (runtime, content) in [("node", "main"), ("bun", "side"), ("franken-node", "main")] {
+        let delta = &workspace["deltas"][runtime];
+        assert_eq!(delta["changed_paths"], 1);
+        assert_eq!(delta["changes"][0]["path"], "report.txt");
+        assert_eq!(delta["changes"][0]["change"], "modified");
+        assert_eq!(
+            delta["changes"][0]["after"]["sha256"],
+            hex::encode(Sha256::digest(content))
+        );
+        let mut expected = frame.clone();
+        expected.extend_from_slice(delta["sha256"].as_str().unwrap().as_bytes());
+        assert_eq!(outputs[runtime], serde_json::json!(expected));
+    }
+    assert_eq!(outputs["node"], outputs["franken-node"]);
+    assert_ne!(outputs["node"], outputs["bun"]);
+    assert_eq!(fs::read(root.join("report.txt")).unwrap(), b"seed");
+    let fixture = fs::read_dir(root.join("fixtures/lockstep"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let fixture: Value = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
+    assert_eq!(fixture["input"]["args"][1], "--compare-filesystem");
+    assert_eq!(fixture["expected_output"]["workspace"], *workspace);
+    for (target, report) in [(root.join("index.cjs"), file), (root.to_owned(), package)] {
+        let path = root.join("diagnostic.json");
+        fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+        let error =
+            frankenengine_node::migration::rollout::verify_lockstep_evidence(&target, &path)
+                .expect_err("staged diagnostics must not drive rollout");
+        assert!(error.contains("unsupported schema"), "{error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_lockstep_refuses_uncapturable_workspace_before_running_references() {
+    let dir = profile_selection_workspace(Some("balanced"));
+    let root = dir.path();
+    let marker = root.join("ran");
+    let source = format!("require('fs').writeFileSync({marker:?}, 'yes');");
+    std::fs::write(root.join("entry.cjs"), source).unwrap();
+    std::os::unix::fs::symlink("../outside", root.join("escape")).unwrap();
+    let (run, report) = run_workspace_json(
+        root,
+        &[
+            "verify",
+            "lockstep",
+            "entry.cjs",
+            "--compare-filesystem",
+            "--json",
+            "--emit-fixtures",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(1), "{report}");
+    assert_eq!(
+        report["schema_version"],
+        "franken-node/verify-lockstep-error-cli/v1"
+    );
+    assert!(
+        report.to_string().contains("capture lockstep project"),
+        "{report}"
+    );
+    assert!(report.get("verdict").is_none());
+    assert!(!root.join("ran").exists());
+    assert!(!root.join("fixtures/lockstep").exists());
+}
+
 #[test]
 fn verify_lockstep_franken_leg_executes_against_bun() {
     for (tool, probe_arg) in [("bun", "--version"), ("strace", "-V")] {
