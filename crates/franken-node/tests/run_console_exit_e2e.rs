@@ -4751,7 +4751,51 @@ fn failed_process_shape_run_keeps_actual_settings_and_signed_receipt_binding() {
 }
 
 #[test]
+fn entry_static_error_keeps_the_signed_empty_ledger_and_never_runs_the_guest() {
+    use frankenengine_node::observability::evidence_ledger::{
+        EvidenceEntry, verify_evidence_entry,
+    };
+    use frankenengine_node::observability::evidence_ledger_durable::DurableEvidenceLedger;
+    use frankenengine_node::ops::engine_dispatcher::verify_parser_refusal_receipt;
+
+    let (dir, outcome) = run_app(
+        "console.log('unreachable'); continue;\n",
+        &["--json", "--capture-replay"],
+    );
+    let evidence: Value = serde_json::from_str(&outcome.stdout).expect("static error JSON");
+    let (_, receipt) = persisted_failed_run_receipt(dir.path(), &outcome, &evidence);
+    assert_eq!(evidence["refusal_stage"], "traced_entry_parse");
+    assert_eq!(evidence["captured_output"]["stdout"], "");
+    assert_eq!(evidence["captured_output"]["stderr"], "");
+    assert!(evidence["dispatch"]["native_replay"].is_null());
+    assert!(evidence["dispatch"]["engine_decision"].is_null());
+    let record = authenticated_failed_run_record(dir.path(), &evidence, &receipt)
+        .expect("static checking after trace allocation preserves the real ledger");
+    assert_eq!(record["host_effect_ledger"]["effect_count"], 0);
+    let rows = DurableEvidenceLedger::open_default(dir.path())
+        .unwrap()
+        .entries_json()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let mut decision: EvidenceEntry = serde_json::from_str(&rows[0]).unwrap();
+    let key = receipt_verifying_key(dir.path());
+    verify_evidence_entry(&decision, &key).expect("signed static failure");
+    assert_eq!(decision.payload["refusal_stage"], "traced_entry_parse");
+    assert_eq!(
+        decision.payload["verified_final_host_effect_ledger"],
+        record["host_effect_ledger"]
+    );
+    assert!(verify_parser_refusal_receipt(&decision, &receipt, &key).is_err());
+    decision.payload["refusal_stage"] = Value::from("frozen_module_parse");
+    assert!(verify_evidence_entry(&decision, &key).is_err());
+}
+
+#[test]
 fn parser_failure_records_invocation_settings_without_claiming_guest_execution() {
+    use frankenengine_node::observability::evidence_ledger::EvidenceEntry;
+    use frankenengine_node::observability::evidence_ledger_durable::DurableEvidenceLedger;
+    use frankenengine_node::ops::engine_dispatcher::verify_parser_refusal_receipt;
+
     for arguments in [
         &["--json"][..],
         &["--json", "--frozen-modules"][..],
@@ -4785,20 +4829,81 @@ fn parser_failure_records_invocation_settings_without_claiming_guest_execution()
         assert_eq!(receipt["parser_budget"]["max_token_count"], 1);
         assert_eq!(receipt["process_shape_read_allowed"], true);
         assert!(receipt["execution_limits"]["selected_lane"].is_null());
-        let record = authenticated_failed_run_record(dir.path(), &evidence, &receipt)
-            .expect("parser failure retains its authenticated run record");
-        let record_bytes = serde_json::to_vec(&record).unwrap();
+        assert_eq!(evidence["captured_output"]["stderr"], "");
+        assert_eq!(evidence["refusal_stage"], "frozen_module_parse_limit");
+        assert!(evidence["host_effect_ledger"].is_null());
+        assert!(authenticated_failed_run_record(dir.path(), &evidence, &receipt).is_none());
+        let rows = DurableEvidenceLedger::open_default(dir.path())
+            .expect("open parser decision inventory")
+            .entries_json()
+            .expect("read parser decisions");
+        assert_eq!(rows.len(), 1);
+        let decision: EvidenceEntry = serde_json::from_str(&rows[0]).expect("parser refusal");
+        let key = receipt_verifying_key(dir.path());
+        let identity = verify_parser_refusal_receipt(&decision, &receipt, &key)
+            .expect("the product authenticates the complete pre-execution refusal");
+        assert_eq!(
+            serde_json::to_value(identity).unwrap(),
+            evidence["dispatch"]["runtime_evidence_identity_capture"]
+        );
+        assert_eq!(
+            decision.payload["invocation_settings"],
+            evidence["dispatch"]["invocation_settings"]
+        );
+        assert_eq!(decision.payload["refusal_stage"], evidence["refusal_stage"]);
+        assert_eq!(decision.payload["guest_execution_started"], false);
+        assert_eq!(decision.payload["replay_certified"], false);
+        assert_eq!(decision.payload["run_receipt_snapshot"], receipt);
+        assert!(
+            frankenengine_node::tools::replay_bundle::parse_verified_run_ledger_record(
+                rows[0].as_bytes(),
+                &receipt,
+                &key,
+            )
+            .is_err(),
+            "a signed parser denial cannot be promoted to a finalized execution record"
+        );
         let mut changed_limits = receipt.clone();
         changed_limits["parser_budget"]["max_token_count"] = serde_json::json!(2);
         assert!(
-            frankenengine_node::tools::replay_bundle::parse_verified_run_ledger_record(
-                &record_bytes,
-                &changed_limits,
-                &receipt_verifying_key(dir.path()),
-            )
-            .is_err(),
+            verify_parser_refusal_receipt(&decision, &changed_limits, &key).is_err(),
             "signed failure evidence must reject substituted parser limits"
         );
+        let mut substituted = receipt.clone();
+        substituted["receipt_id"] = serde_json::json!(uuid::Uuid::nil());
+        assert!(verify_parser_refusal_receipt(&decision, &substituted, &key).is_err());
+        let mut edited = decision.clone();
+        edited.payload["run_receipt_snapshot"] = changed_limits.clone();
+        edited.payload["invocation_settings"]["parser_budget"]["max_token_count"] =
+            serde_json::json!(2);
+        assert!(verify_parser_refusal_receipt(&edited, &changed_limits, &key).is_err());
+        for (field, value) in [
+            ("guest_execution_started", serde_json::json!(true)),
+            ("refusal_stage", serde_json::json!("entry_parse")),
+            ("replay_certified", serde_json::json!(true)),
+        ] {
+            let mut edited = decision.clone();
+            edited.payload[field] = value;
+            assert!(verify_parser_refusal_receipt(&edited, &receipt, &key).is_err());
+        }
+        let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key();
+        assert!(verify_parser_refusal_receipt(&decision, &receipt, &wrong_key).is_err());
+
+        let coverage = Command::new(franken_node_bin())
+            .current_dir(dir.path())
+            .env("XDG_STATE_HOME", state_home.path())
+            .args(["ops", "incident-coverage", "--min-coverage", "1", "--json"])
+            .output()
+            .expect("inspect protected admission and provider journal");
+        assert!(!coverage.status.success());
+        let report: Value = serde_json::from_slice(&coverage.stdout).unwrap();
+        assert_eq!(report["source_errors"], serde_json::json!([]), "{report}");
+        assert_eq!(report["authenticated_parser_refusals"], 1);
+        assert_eq!(report["authenticated_receipts"], 0);
+        assert_eq!(report["unresolved_native_sessions"], 1);
+        assert_eq!(report["retained_population_complete"], false);
+        assert_eq!(report["replayable"], 0);
+        assert!(report["replay_coverage"].is_null());
     }
 }
 

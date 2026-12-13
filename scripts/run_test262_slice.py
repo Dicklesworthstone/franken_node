@@ -9,9 +9,12 @@ Purpose (bd-reality-20260923-26n9r.6):
   Test262 measurement with full provenance and per-case structured JSONL logs.
 - Selection is 100% blind to pass/fail (deterministic uniform stride across
   every `test/language/<subdir>/` directory at the pinned tc39/test262 commit).
+  Optional module and built-in samples have independent quotas and never
+  displace a case from the original language sample.
 - Every selected case runs against BOTH live `node` (verifying harness
   validity) and `franken-node run --policy <profile> --runtime franken-engine
-  --console-only`.
+  --console-only`. Parse negatives request the native JSON failure envelope
+  so a guest exception or resource limit cannot stand in for a parser error.
 - Negative tests require non-zero exit AND a matching error class (never
   counting capability denials or panics as passing SyntaxError/TypeError tests).
 - Never claims full-suite conformance (`full_suite_claim_allowed: false`).
@@ -103,15 +106,26 @@ def parse_frontmatter(source: str) -> dict[str, Any] | None:
 def discover_and_select_cases(
     test262_root: Path,
     target_cases: int,
+    *,
+    module_cases: int = 0,
+    builtin_cases: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int]]:
     lang_root = test262_root / "test" / "language"
     if not lang_root.is_dir():
         raise SystemExit(f"ERROR: missing test/language directory under {test262_root}")
 
     skipped_by_reason: Counter[str] = Counter()
-    eligible_by_dir: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if target_cases <= 0 or module_cases < 0 or builtin_cases < 0:
+        raise SystemExit("ERROR: language cases must be positive and supplemental quotas non-negative")
+    quotas = {"language": target_cases, "module": module_cases, "built-ins": builtin_cases}
+    pools = {category: defaultdict(list) for category in quotas}
 
     all_files = sorted(lang_root.rglob("*.js"))
+    if builtin_cases:
+        builtin_root = test262_root / "test" / "built-ins"
+        if not builtin_root.is_dir():
+            raise SystemExit(f"ERROR: missing test/built-ins directory under {test262_root}")
+        all_files.extend(sorted(builtin_root.rglob("*.js")))
     for path in all_files:
         rel = path.relative_to(test262_root / "test").as_posix()
         if path.name.endswith("_FIXTURE.js"):
@@ -135,7 +149,13 @@ def discover_and_select_cases(
             skipped_by_reason["malformed_negative"] += 1
             continue
 
-        bad_flag = next((f for f in flags if f in UNSUPPORTED_FLAGS), None)
+        category = "built-ins" if rel.startswith("built-ins/") else (
+            "module" if "module" in flags else "language"
+        )
+        bad_flag = next(
+            (f for f in flags if f in UNSUPPORTED_FLAGS and not (f == "module" and quotas[category])),
+            None,
+        )
         if bad_flag is not None:
             skipped_by_reason[f"flag:{bad_flag}"] += 1
             continue
@@ -151,9 +171,12 @@ def discover_and_select_cases(
             continue
 
         top_subdir = rel.split("/")[1] if len(rel.split("/")) > 2 else "root"
-        eligible_by_dir[top_subdir].append(
+        if category != "language":
+            top_subdir = f"{category}/{top_subdir}"
+        pools[category][top_subdir].append(
             {
                 "test_id": rel,
+                "category": category,
                 "subdir": top_subdir,
                 "path": path,
                 "flags": flags,
@@ -163,19 +186,33 @@ def discover_and_select_cases(
             }
         )
 
+    selected = []
+    pool_counts = {}
+    for category, quota in quotas.items():
+        if quota:
+            pool = pools[category]
+            selected.extend(select_stratified(pool, quota, category))
+            pool_counts.update({d: len(pool[d]) for d in sorted(pool)})
+    return selected, dict(sorted(skipped_by_reason.items())), pool_counts
+
+
+def select_stratified(
+    eligible_by_dir: dict[str, list[dict[str, Any]]], target_cases: int, category: str
+) -> list[dict[str, Any]]:
     total_eligible = sum(len(v) for v in eligible_by_dir.values())
     if total_eligible < target_cases:
         raise SystemExit(
-            f"ERROR: only {total_eligible} eligible test/language cases found, need >= {target_cases}"
+            f"ERROR: only {total_eligible} eligible {category} cases found, need >= {target_cases}"
         )
 
     # Deterministic, pass/fail-blind stratified allocation across all subdirectories.
     subdirs = sorted(eligible_by_dir.keys())
     alloc: dict[str, int] = {}
     remaining = target_cases
-    # Guarantee every subdirectory gets at least min(len, 5) cases.
+    # Preserve the historical five-case floor in the original sample.
+    floor = 5 if category == "language" else min(5, target_cases // len(subdirs))
     for d in subdirs:
-        base = min(len(eligible_by_dir[d]), 5)
+        base = min(len(eligible_by_dir[d]), floor)
         alloc[d] = base
         remaining -= base
 
@@ -218,8 +255,7 @@ def discover_and_select_cases(
             chosen = [pool[(i * len(pool)) // k] for i in range(k)]
         selected.extend(chosen)
 
-    pool_counts = {d: len(eligible_by_dir[d]) for d in subdirs}
-    return selected, dict(sorted(skipped_by_reason.items())), pool_counts
+    return selected
 
 
 def load_harness_cache(test262_root: Path) -> dict[str, str]:
@@ -281,7 +317,11 @@ def classify_error(returncode: int | None, stderr: str, stdout: str, timed_out: 
         return "capability_or_policy_denied"
     if "err_module_registry_incomplete" in lower:
         return "frozen_module_registry_incomplete"
-    if "err_module_engine_parse" in lower or "native execution failed: parse:" in lower:
+    if "err_module_engine_parse_limit" in lower or (
+        "native execution failed: parse:" in lower and "effective parser limits:" in lower
+    ):
+        return "parser_limit"
+    if re.search(r"\berr_module_engine_parse\b", lower) or "native execution failed: parse:" in lower:
         return "SyntaxError"
     for err_type in (
         "SyntaxError",
@@ -344,7 +384,7 @@ def evaluate_outcome(
         if returncode == 0:
             return False, f"unexpected_exit_0_expected_{expected_type}"
         observed = classify_error(returncode, stderr, stdout, False)
-        if observed in ("panic", "capability_or_policy_denied", "cli_or_harness_error"):
+        if observed in ("panic", "capability_or_policy_denied", "cli_or_harness_error", "parser_limit"):
             return False, f"invalid_negative_failure:{observed}"
         if expected_type and observed == expected_type:
             return True, f"negative_matched:{phase}:{expected_type}"
@@ -356,6 +396,96 @@ def evaluate_outcome(
     if "async" in flags and ASYNC_DONE_SENTINEL not in stdout:
         return False, "async_missing_done_sentinel"
     return True, "ok"
+
+
+def native_failure_envelope(stdout: str) -> dict[str, Any]:
+    try:
+        body = json.loads(stdout)
+    except (ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def evaluate_native_parse_negative(
+    case: dict[str, Any],
+    returncode: int | None,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+) -> tuple[bool, str]:
+    """Require a native parser refusal before considering the reported error class."""
+    if timed_out or returncode == 0:
+        return evaluate_outcome(case, returncode, stdout, stderr, timed_out)
+    if "panicked at" in stderr or "RUST_BACKTRACE" in stderr:
+        return False, "invalid_negative_failure:panic"
+    body = native_failure_envelope(stdout)
+    if not body or returncode != 1:
+        return False, "invalid_negative_failure:cli_or_harness_error"
+    dispatch = body.get("dispatch")
+    receipt = body.get("receipt")
+    error = body.get("error")
+    if not (
+        body.get("schema_version") == "franken-node/run-failure-effect-evidence/v2"
+        and body.get("success") is False
+        and isinstance(dispatch, dict)
+        and isinstance(receipt, dict)
+        and isinstance(error, str)
+        and error
+        and receipt.get("execution_failure") == error
+        and receipt.get("runtime_used") == dispatch.get("runtime") == "franken_engine"
+        and receipt.get("exit_code") == dispatch.get("exit_code") == returncode
+        and dispatch.get("used_fallback_runtime") is False
+        and dispatch.get("terminated_by_signal") is False
+    ):
+        return False, "invalid_negative_failure:inconsistent_native_failure"
+    stage = body.get("refusal_stage")
+    if stage in ("frozen_module_parse_limit", "entry_parse_limit", "traced_entry_parse_limit"):
+        return False, "invalid_negative_failure:parser_limit"
+    matched, detail = evaluate_outcome(case, returncode, "", error, False)
+    if not matched:
+        return False, detail
+    if stage == "frozen_module_parse" and not re.search(r"\bERR_MODULE_ENGINE_PARSE\b", error):
+        return False, "invalid_negative_failure:inconsistent_parser_stage"
+    if stage in ("entry_parse", "traced_entry_parse") and "Native execution failed: parse:" not in error:
+        return False, "invalid_negative_failure:inconsistent_parser_stage"
+    settings = dispatch.get("invocation_settings")
+    empty_console = {"stdout": "", "stderr": ""}
+    ledger = body.get("host_effect_ledger")
+    if stage == "traced_entry_parse":
+        # The parent validates the ledger signature against the protected
+        # session identity. Check that the CLI preserved that exact empty
+        # ledger in both views. This runner does not verify signatures itself.
+        if not (
+            isinstance(ledger, dict)
+            and ledger == dispatch.get("host_effect_ledger")
+            and ledger.get("schema_version") == "host-effect-ledger-v3.0"
+            and isinstance(ledger.get("trace_id"), str)
+            and ledger["trace_id"].strip()
+            and ledger.get("chain_head_hash") == "sha256:" + "0" * 64
+            and ledger.get("entries") == []
+            and all(type(ledger.get(k)) is int and ledger[k] == 0 for k in (
+                "effect_count", "allowed_count", "denied_count", "failed_count"
+            ))
+            and isinstance(ledger.get("signature"), dict)
+            and ledger["signature"].get("signature")
+        ):
+            return False, "invalid_negative_failure:invalid_traced_parser_ledger"
+    elif ledger is not None or dispatch.get("host_effect_ledger") is not None:
+        return False, "invalid_negative_failure:unexpected_parser_ledger"
+    if not (
+        stage in ("frozen_module_parse", "entry_parse", "traced_entry_parse")
+        and isinstance(settings, dict)
+        and settings.get("parser_refusal") == stage
+        and isinstance(receipt.get("parser_budget"), dict)
+        and receipt["parser_budget"] == settings.get("parser_budget")
+        and body.get("captured_output") == dispatch.get("captured_output") == empty_console
+        and dispatch.get("engine_decision") is None
+        and dispatch.get("native_replay") is None
+        and receipt.get("interruption_evidence") is None
+        and receipt.get("native_replay_payload_sha256") is None
+    ):
+        return False, "invalid_negative_failure:missing_native_parser_refusal"
+    return True, detail
 
 
 def get_franken_provenance(franken_bin: Path) -> dict[str, Any]:
@@ -379,12 +509,29 @@ def get_franken_provenance(franken_bin: Path) -> dict[str, Any]:
         "build_version": health.get("build_version"),
         "health_check_pass": health.get("pass"),
         "franken_node_git_sha": health.get("git_sha") or health.get("source_git_sha"),
+        "franken_engine_commit": (health.get("sibling_git_shas") or {}).get("franken_engine"),
         "health_summary": {
             k: health.get(k)
             for k in ("pass", "git_sha", "build_version", "pass_source")
             if k in health
         },
     }
+
+
+def engine_revision(embedded: str | None, declared: str) -> tuple[str | None, str]:
+    """Keep operator declarations distinguishable from compiled source pins."""
+    if embedded == "unknown":
+        embedded = None
+    for revision in (embedded, declared):
+        if revision and not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise ValueError("invalid engine revision")
+    if declared and embedded and declared != embedded:
+        raise ValueError("engine revision mismatch with the binary's embedded pin")
+    if embedded:
+        return embedded, "binary"
+    if declared:
+        return declared, "operator_declaration"
+    return None, "unknown"
 
 
 def main() -> int:
@@ -404,6 +551,8 @@ def main() -> int:
     parser.add_argument("--node-bin", default=shutil.which("node") or "node")
     parser.add_argument("--profile", default="balanced", choices=["balanced", "legacy-risky", "strict"])
     parser.add_argument("--target-cases", type=int, default=1200)
+    parser.add_argument("--module-cases", type=int, default=0, help="Additional language module cases")
+    parser.add_argument("--built-in-cases", type=int, default=0, help="Additional test/built-ins cases")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout-secs", type=float, default=5.0)
     parser.add_argument(
@@ -442,24 +591,21 @@ def main() -> int:
         text=True,
         check=True,
     ).stdout.strip()
-    franken_engine_commit = args.franken_engine_commit.strip()
-    if not franken_engine_commit:
-        sibling_engine = ROOT.parent / "franken_engine"
-        if sibling_engine.is_dir():
-            proc = subprocess.run(
-                ["git", "-C", str(sibling_engine), "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0:
-                franken_engine_commit = proc.stdout.strip()
     franken_prov = get_franken_provenance(franken_bin)
-    if franken_engine_commit:
-        franken_prov["franken_engine_commit"] = franken_engine_commit
+    # A sibling checkout can advance independently of the executable.
+    # Keep an explicit build declaration distinguishable from an embedded pin.
+    try:
+        franken_prov["franken_engine_commit"], franken_prov["engine_pin_source"] = engine_revision(
+            franken_prov["franken_engine_commit"], args.franken_engine_commit.strip()
+        )
+    except ValueError as error:
+        parser.error(str(error))
     harness = load_harness_cache(args.test262_root)
     selected, skipped_by_reason, pool_counts = discover_and_select_cases(
-        args.test262_root, args.target_cases
+        args.test262_root,
+        args.target_cases,
+        module_cases=args.module_cases,
+        builtin_cases=args.built_in_cases,
     )
 
     print(
@@ -507,20 +653,30 @@ def main() -> int:
     def run_one(case: dict[str, Any]) -> dict[str, Any]:
         ctx = get_worker_ctx()
         script = assemble_script(case, harness)
-        script_path = ctx["proj"] / f"case_{ctx['count']}.js"
-        script_path.write_text(script, encoding="utf-8")
+        module = "module" in case["flags"]
+        extension = "mjs" if module else "js"
+        script_path = ctx["proj"] / f"case_{ctx['count']}.{extension}"
+        source_bytes = script.encode("utf-8")
+        source_digest = hashlib.sha256(source_bytes).hexdigest()
+        script_path.write_bytes(source_bytes)
+        parse_negative = (case["negative"] or {}).get("phase") == "parse"
 
-        # 1. Live Node reference oracle (real Script-goal evaluation via vm.runInThisContext,
-        # not CommonJS module wrapper, so global-code and strict/sloppy script tests run faithfully).
+        # Node compiles parse negatives without invoking their bodies. Module
+        # goals use .mjs on both sides, scripts use the reference VM Script goal.
+        if module:
+            node_args = ["--check", script_path.name] if parse_negative else [script_path.name]
+        else:
+            node_args = [
+                "-e",
+                "const fs=require('fs'),vm=require('vm'); "
+                + ("new vm.Script" if parse_negative else "vm.runInThisContext")
+                + "(fs.readFileSync(process.argv[1],'utf8'), {filename: process.argv[1]});",
+                script_path.name,
+            ]
         node_timed_out = False
         try:
             node_proc = subprocess.run(
-                [
-                    args.node_bin,
-                    "-e",
-                    "const fs=require('fs'),vm=require('vm'); vm.runInThisContext(fs.readFileSync(process.argv[1],'utf8'), {filename: process.argv[1]});",
-                    script_path.name,
-                ],
+                [args.node_bin, *node_args],
                 cwd=str(ctx["proj"]),
                 capture_output=True,
                 text=True,
@@ -544,7 +700,7 @@ def main() -> int:
                     args.profile,
                     "--runtime",
                     "franken-engine",
-                    "--console-only",
+                    "--json" if parse_negative else "--console-only",
                     script_path.name,
                 ],
                 cwd=str(ctx["proj"]),
@@ -558,10 +714,21 @@ def main() -> int:
             fn_timed_out = True
             fn_rc, fn_out, fn_err = None, "", "timeout"
         fn_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        fn_pass, fn_detail = evaluate_outcome(case, fn_rc, fn_out, fn_err, fn_timed_out)
+        evaluate = evaluate_native_parse_negative if parse_negative else evaluate_outcome
+        fn_pass, fn_detail = evaluate(case, fn_rc, fn_out, fn_err, fn_timed_out)
+        failure = native_failure_envelope(fn_out) if parse_negative else {}
+        diagnostic = failure.get("error") or fn_err
+        trace = hashlib.sha256(
+            f"{test262_commit}:{case['test_id']}:{source_digest}:{franken_prov['binary_sha256']}".encode()
+        ).hexdigest()
 
         return {
             "test_id": case["test_id"],
+            "trace_id": trace,
+            "category": case["category"],
+            "goal": "module" if module else "script",
+            "source_sha256": source_digest,
+            "refusal_stage": failure.get("refusal_stage"),
             "subdir": case["subdir"],
             "flags": case["flags"],
             "negative": case["negative"],
@@ -572,7 +739,7 @@ def main() -> int:
             "franken_exit_code": fn_rc,
             "franken_timed_out": fn_timed_out,
             "franken_ms": fn_ms,
-            "franken_stderr_excerpt": fn_err.strip()[:240] if not fn_pass else "",
+            "franken_stderr_excerpt": str(diagnostic).strip()[:240] if not fn_pass else "",
         }
 
     try:
@@ -647,11 +814,22 @@ def main() -> int:
             **franken_prov,
         },
         "selection_policy": {
-            "scope": "test/language/**/*.js",
+            "scope": "test/language/**/*.js" + (", test/built-ins/**/*.js" if args.built_in_cases else ""),
             "stratification": "deterministic_uniform_stride_per_top_level_subdir_blind_to_outcome",
             "target_cases": args.target_cases,
+            "additional_module_cases": args.module_cases,
+            "additional_builtin_cases": args.built_in_cases,
+            "by_category": {
+                category: {
+                    "executed": len(group),
+                    "node_passed": sum(row["node_pass"] for row in group),
+                    "franken_passed": sum(row["franken_pass"] for row in group),
+                }
+                for category in sorted({row["category"] for row in results})
+                if (group := [row for row in results if row["category"] == category])
+            },
             "executed_cases": executed,
-            "total_eligible_in_language": sum(pool_counts.values()),
+            "total_eligible_in_language": sum(n for d, n in pool_counts.items() if not d.startswith("built-ins/")),
             "skipped_by_reason": skipped_by_reason,
             "harness_preloaded": ["sta.js", "assert.js", "frontmatter includes", "$DONE (async)"],
         },
@@ -677,17 +855,18 @@ def main() -> int:
         if args.output_jsonl.resolve().is_relative_to(ROOT)
         else str(args.output_jsonl),
         "limitations": [
-            "Stratified slice of test/language/* (non-module, non-$262-host-API script tests), not the full official Test262 suite.",
-            "full_suite_claim_allowed is strictly false; built-ins/*, annexB/*, intl402/*, and module-graph tests are outside this slice.",
+            "Stratified language sample with optional standalone modules and built-ins.",
+            "Host API tests, sibling fixtures, annexB and intl402 remain outside this slice.",
         ],
     }
 
     args.output_json.parent.mkdir(parents=True, exist_ok=True)
     args.output_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    args.output_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     with args.output_jsonl.open("w", encoding="utf-8") as f:
         for r in results:
             f.write(json.dumps(r, separators=(",", ":")) + "\n")
+    summary["case_log_sha256"] = sha256_file(args.output_jsonl)
+    args.output_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     print(
         f"[test262] DONE in {elapsed_s}s: executed={executed}, "

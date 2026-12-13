@@ -6991,6 +6991,27 @@ pub struct NativeModuleGraphSummary {
     pub publisher_artifact: Option<PublisherArtifactIdentity>,
 }
 
+/// A typed refusal from source preparation, before any guest instruction.
+/// Parsing an import during execution is deliberately outside this category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeParserRefusal {
+    FrozenModuleParse,
+    FrozenModuleParseLimit,
+    EntryParse,
+    EntryParseLimit,
+    /// The orchestrator allocated a trace before checking the entry. Its
+    /// authenticated empty ledger must survive the normal run-record path.
+    TracedEntryParse,
+    TracedEntryParseLimit,
+}
+
+impl NativeParserRefusal {
+    pub fn requires_empty_ledger(self) -> bool {
+        matches!(self, Self::TracedEntryParse | Self::TracedEntryParseLimit)
+    }
+}
+
 /// Settings supplied to native source preparation or an orchestrator invocation.
 /// Captured source can exceed a parser limit before the orchestrator is
 /// constructed; neither that refusal nor a lowering failure proves guest execution.
@@ -7001,6 +7022,8 @@ pub struct NativeInvocationSettings {
     pub parser_budget: RuntimeParseBudget,
     pub execution_limits: EngineExecutionLimitsReport,
     pub process_shape_read_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parser_refusal: Option<NativeParserRefusal>,
 }
 
 impl NativeInvocationSettings {
@@ -7011,8 +7034,83 @@ impl NativeInvocationSettings {
             parser_budget: decision.parser_budget,
             execution_limits,
             process_shape_read_allowed: decision.process_shape_read_allowed?,
+            parser_refusal: None,
         })
     }
+}
+
+/// Verify an individual product decision against a separately retained receipt.
+/// The returned session identity is bound by the receipt key. Its product root
+/// and the supervisor journal must still be checked in protected storage.
+#[cfg(feature = "engine")]
+pub fn verify_parser_refusal_receipt(
+    entry: &crate::observability::evidence_ledger::EvidenceEntry,
+    receipt: &serde_json::Value,
+    trusted_key: &ed25519_dalek::VerifyingKey,
+) -> Result<RuntimeEvidenceIdentityCapture> {
+    use crate::observability::evidence_ledger::{
+        DecisionKind, evidence_entry_has_chained_signature, verify_evidence_entry,
+    };
+
+    verify_evidence_entry(entry, trusted_key)?;
+    let payload = &entry.payload;
+    anyhow::ensure!(
+        evidence_entry_has_chained_signature(entry)
+            && entry.schema_version == "franken-node/run-decision-evidence/v1"
+            && entry.decision_kind == DecisionKind::Deny
+            && payload["evidence_origin"] == "native_parser_refusal"
+            && payload["run_receipt_snapshot"] == *receipt
+            && receipt["schema_version"] == "franken-node/run-execution-receipt/v1"
+            && receipt["receipt_id"] == entry.decision_id
+            && !entry.decision_id.is_empty()
+            && receipt["receipt_hash"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && receipt["receipt_hash"] == payload["receipt_hash"]
+            && receipt["execution_failure"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && receipt["execution_failure"] == payload["execution_failure"]
+            && receipt["runtime_used"] == "franken_engine"
+            && payload["runtime"] == "franken_engine"
+            && receipt["exit_code"] == 1
+            && payload["exit_code"] == 1,
+        "parser refusal does not bind this failed native receipt"
+    );
+    let settings: NativeInvocationSettings =
+        serde_json::from_value(payload["invocation_settings"].clone())?;
+    anyhow::ensure!(
+        settings
+            .parser_refusal
+            .is_some_and(|stage| !stage.requires_empty_ledger())
+            && payload["refusal_stage"] == serde_json::to_value(settings.parser_refusal)?
+            && receipt["parser_budget"] == serde_json::to_value(settings.parser_budget)?
+            && receipt["process_shape_read_allowed"] == settings.process_shape_read_allowed
+            && receipt["execution_limits"] == serde_json::to_value(settings.execution_limits)?
+            && settings.execution_limits.selected_lane.is_none(),
+        "parser refusal settings do not match the receipt"
+    );
+    anyhow::ensure!(
+        payload["guest_execution_started"] == false
+            && payload["replay_certified"] == false
+            && [
+                "host_effect_chain_head",
+                "host_effects_allowed",
+                "host_effects_denied"
+            ]
+            .iter()
+            .all(|field| payload.get(field).is_some_and(serde_json::Value::is_null))
+            && payload["verified_final_host_effect_ledger"].is_null()
+            && payload["interruption_evidence"].is_null()
+            && payload["host_effect_ledger"].is_null()
+            && payload["native_replay"].is_null()
+            && receipt["native_replay_payload_sha256"].is_null()
+            && receipt["interruption_evidence"].is_null()
+            && receipt["incident_capture"].is_null(),
+        "parser refusal conflicts with guest execution evidence"
+    );
+    serde_json::from_value(payload["runtime_evidence_identity_capture"].clone())
+        .context("parser refusal lacks a session identity")
 }
 
 /// Effective native limits after applying product overrides and engine lane
@@ -7728,6 +7826,19 @@ pub fn load_verified_recorded_host_effect_identity(
     ledger: &HostEffectLedger,
     capture_path: &Path,
 ) -> Result<RuntimeEvidenceIdentityCapture> {
+    let capture = load_verified_recorded_session_identity(project_root, capture_path)?;
+    validate_host_effect_ledger(ledger, &capture.evidence_verification_identity)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(capture)
+}
+
+/// Authenticate a recorded session even when preparation stopped before a
+/// host-effect ledger could be produced. This verifies only the identity.
+#[cfg(feature = "engine")]
+pub fn load_verified_recorded_session_identity(
+    project_root: &Path,
+    capture_path: &Path,
+) -> Result<RuntimeEvidenceIdentityCapture> {
     let (product_root_path, capture_directory, protected_state_root) =
         prepare_runtime_evidence_directories(project_root)?;
     let capture_directory =
@@ -7738,15 +7849,12 @@ pub fn load_verified_recorded_host_effect_identity(
                     capture_directory.display()
                 )
             })?;
-    let capture = load_recorded_runtime_evidence_identity_at(
+    load_recorded_runtime_evidence_identity_at(
         &protected_state_root,
         &product_root_path,
         &capture_directory,
         capture_path,
-    )?;
-    validate_host_effect_ledger(ledger, &capture.evidence_verification_identity)
-        .map_err(|error| anyhow::anyhow!(error))?;
-    Ok(capture)
+    )
 }
 
 #[cfg(feature = "engine")]
@@ -10100,7 +10208,7 @@ fn apply_publisher_runtime_authority(
 #[derive(Debug)]
 struct FrozenModulePreparationError {
     message: String,
-    parser_settings_applied: bool,
+    parser_refusal: Option<NativeParserRefusal>,
 }
 
 #[cfg(feature = "engine")]
@@ -10108,7 +10216,7 @@ impl From<String> for FrozenModulePreparationError {
     fn from(message: String) -> Self {
         Self {
             message,
-            parser_settings_applied: false,
+            parser_refusal: None,
         }
     }
 }
@@ -10238,10 +10346,13 @@ fn prepare_native_frozen_modules(
                 orchestrator_config.parser_options.clone(),
             )
             .map_err(|error| {
-                let parser_settings_applied = matches!(
-                    error.code,
-                    "ERR_MODULE_ENGINE_PARSE" | "ERR_MODULE_ENGINE_PARSE_LIMIT"
-                );
+                let parser_refusal = match error.code {
+                    "ERR_MODULE_ENGINE_PARSE" => Some(NativeParserRefusal::FrozenModuleParse),
+                    "ERR_MODULE_ENGINE_PARSE_LIMIT" => {
+                        Some(NativeParserRefusal::FrozenModuleParseLimit)
+                    }
+                    _ => None,
+                };
                 let message = if error.code == "ERR_MODULE_ENGINE_PARSE_LIMIT" {
                     let budget = &orchestrator_config.parser_options.budget;
                     format!(
@@ -10262,7 +10373,7 @@ fn prepare_native_frozen_modules(
                 };
                 FrozenModulePreparationError {
                     message,
-                    parser_settings_applied,
+                    parser_refusal,
                 }
             })?,
         );
@@ -10813,6 +10924,18 @@ fn native_execution_failure_message(
         )
     } else {
         match error.primary_error() {
+            OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                if matches!(
+                    capability.as_str(),
+                    frankenengine_engine::capability::UTIL_PROCESS_EXEC_ARGV_CAPABILITY
+                        | frankenengine_engine::capability::UTIL_PROCESS_ARGV_CAPABILITY
+                ) =>
+            {
+                format!(
+                    "{detail}; ambient authority violation: util.parseArgs needs process arguments \
+                     when args is omitted. Pass an explicit args array"
+                )
+            }
             OrchestratorError::Interpreter(InterpreterError::MemoryBudgetExceeded { .. }) => {
                 format!(
                     "{detail}; configure runtime.max_heap_objects / runtime.max_total_memory_bytes \
@@ -14957,6 +15080,25 @@ impl EngineDispatcher {
                 validate_envelope(&schema_version, &response_nonce).map_err(|error| {
                     protocol_failure(&mut session_inventory, error, "worker protocol")
                 })?;
+                // Check the raw response before any invalid evidence or console
+                // bytes can be withheld and mistaken for an empty attempt.
+                let refusal = invocation_settings.and_then(|settings| settings.parser_refusal);
+                if let Some(stage) = refusal
+                    && (!no_host_effects_admitted
+                        || stage.requires_empty_ledger() != host_effect_ledger.is_some()
+                        || host_effect_ledger
+                            .as_ref()
+                            .is_some_and(|ledger| ledger.effect_count != 0)
+                        || native_replay.is_some()
+                        || !stdout_base64.is_empty()
+                        || !stderr_base64.is_empty())
+                {
+                    return Err(protocol_failure(
+                        &mut session_inventory,
+                        "parser refusal conflicts with guest activity".to_string(),
+                        "worker protocol",
+                    ));
+                }
                 // bd-muy9u: evidence recovered from a failed run is held to the
                 // same integrity bar as a successful run's ledger. A ledger the
                 // parent cannot verify is discarded rather than surfaced, and
@@ -14970,6 +15112,13 @@ impl EngineDispatcher {
                         &expected_evidence_capture.evidence_verification_identity,
                     ) {
                         Ok(()) => (Some(ledger), String::new()),
+                        Err(rejection) if refusal.is_some() => {
+                            return Err(protocol_failure(
+                                &mut session_inventory,
+                                format!("invalid traced parser refusal ledger: {rejection}"),
+                                "worker protocol",
+                            ));
+                        }
                         Err(rejection) => (
                             None,
                             format!(
@@ -16091,6 +16240,7 @@ impl EngineDispatcher {
         let invocation_settings = NativeInvocationSettings {
             parser_budget,
             execution_limits,
+            parser_refusal: None,
             process_shape_read_allowed: ambient_authority_grant
                 == AmbientAuthorityGrant::TrustedProcessShape,
         };
@@ -16116,8 +16266,11 @@ impl EngineDispatcher {
                         error.message,
                         &mut telemetry_guard,
                     );
-                    if error.parser_settings_applied {
-                        failure.with_invocation_settings(invocation_settings)
+                    if error.parser_refusal.is_some() {
+                        failure.with_invocation_settings(NativeInvocationSettings {
+                            parser_refusal: error.parser_refusal,
+                            ..invocation_settings
+                        })
                     } else {
                         failure
                     }
@@ -16640,11 +16793,60 @@ impl EngineDispatcher {
                         }
                         _ => None,
                     };
+                    let mut settings = invocation_settings;
+                    if let frankenengine_engine::execution_orchestrator::OrchestratorError::Parse(
+                        failure,
+                    ) = &error
+                        && orchestrator.last_failed_trace_id().is_some()
+                            == host_effect_ledger.is_some()
+                        && orchestrator.last_failed_host_effect_journal().is_empty()
+                        && orchestrator
+                            .last_failed_host_effect_journal_records()
+                            .is_empty()
+                        && stdout.is_empty()
+                        && stderr.is_empty()
+                        && native_replay.is_none()
+                    {
+                        use frankenengine_engine::parser::ParseErrorCode;
+                        let limited = matches!(
+                            failure.code,
+                            ParseErrorCode::BudgetExceeded | ParseErrorCode::SourceTooLarge
+                        );
+                        settings.parser_refusal =
+                            Some(match (host_effect_ledger.is_some(), limited) {
+                                (true, true) => NativeParserRefusal::TracedEntryParseLimit,
+                                (true, false) => NativeParserRefusal::TracedEntryParse,
+                                (false, true) => NativeParserRefusal::EntryParseLimit,
+                                (false, false) => NativeParserRefusal::EntryParse,
+                            });
+                    }
+                    let mut message = native_execution_failure_message(&error, parser_budget);
+                    // A flow rejection has no accessor in its diagnostic. Only
+                    // add a separate authority finding for an actual resolved
+                    // environment read without a corresponding grant.
+                    if matches!(
+                        error.primary_error(),
+                        frankenengine_engine::execution_orchestrator::OrchestratorError::Lowering(reason)
+                            if matches!(reason.as_ref(), frankenengine_engine::lowering_pipeline::LoweringPipelineError::UnauthorizedFlow { .. })
+                    ) && !package.capabilities.iter().any(|grant| grant == "env_read")
+                        && crate::supply_chain::project_scanner::scan_text(
+                            execution_app_path,
+                            &package.source,
+                            &Default::default(),
+                        )
+                        .iter()
+                        .any(|site| site.api_family == "process" && site.api_name == "env")
+                    {
+                        message.push_str(
+                            "; ambient authority violation: source accesses process.env without \
+                             env_read. Process shape access does not grant environment access",
+                        );
+                    }
                     return Err(native_engine_spawn_error_with_telemetry_cleanup(
-                        native_execution_failure_message(&error, parser_budget),
+                        message,
                         &mut telemetry_guard,
                     )
-                    .with_invocation_settings(invocation_settings)
+                    .with_invocation_settings(settings)
                     .with_host_effect_ledger(host_effect_ledger)
                     .with_native_replay(native_replay)
                     .with_guest_output(stdout, stderr));
@@ -18680,7 +18882,7 @@ mod tests {
         )
         .err()
         .expect("custom operator file must not become a module or replay source");
-        assert!(!error.parser_settings_applied);
+        assert!(error.parser_refusal.is_none());
         assert!(
             error.message.contains("protected operator state"),
             "{error:?}"
@@ -21982,6 +22184,7 @@ mod tests {
                 selected_lane: None,
             },
             process_shape_read_allowed: true,
+            parser_refusal: None,
         }
     }
 
@@ -22179,7 +22382,11 @@ mod tests {
         )
         .err()
         .expect("the engine must enforce the one-token parser budget");
-        assert!(parse_failure.parser_settings_applied, "{parse_failure:?}");
+        assert_eq!(
+            parse_failure.parser_refusal,
+            Some(NativeParserRefusal::FrozenModuleParseLimit),
+            "{parse_failure:?}"
+        );
         assert!(
             parse_failure
                 .message
@@ -22205,7 +22412,7 @@ mod tests {
         .err()
         .expect("independently pinned source identity must be checked first");
         assert!(
-            !source_failure.parser_settings_applied,
+            source_failure.parser_refusal.is_none(),
             "{source_failure:?}"
         );
         assert!(
@@ -22232,7 +22439,11 @@ mod tests {
         )
         .err()
         .expect("source bytes must be bounded before parsing");
-        assert!(size_failure.parser_settings_applied, "{size_failure:?}");
+        assert_eq!(
+            size_failure.parser_refusal,
+            Some(NativeParserRefusal::FrozenModuleParseLimit),
+            "{size_failure:?}"
+        );
         assert!(
             size_failure
                 .message

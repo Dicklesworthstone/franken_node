@@ -702,10 +702,18 @@ impl Resolver {
                         self.entries.insert(path.into(), Rc::clone(&entry));
                         return Ok(entry);
                     }
+                    if kind == FileType::Symlink {
+                        // Under Reject we have not read the target. Explain the
+                        // containment rule without claiming to know its location.
+                        return Err(error(
+                            "ERR_UNSUPPORTED_MODULE_FILE",
+                            "module symlink refused to prevent escape from the project root",
+                        ));
+                    }
                     if !matches!(kind, FileType::RegularFile | FileType::Directory) {
                         return Err(error(
                             "ERR_UNSUPPORTED_MODULE_FILE",
-                            format!("symlink or nonregular resolution input: {path:?}"),
+                            format!("nonregular resolution input: {path:?}"),
                         ));
                     }
                     let mut flags =

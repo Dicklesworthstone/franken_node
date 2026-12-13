@@ -15473,6 +15473,44 @@ fn build_run_decision_evidence_payload(
         payload["execution_failure"] = serde_json::Value::String(failure.clone());
     }
     #[cfg(feature = "engine")]
+    if let Some(settings) = dispatch.invocation_settings
+        && let Some(stage) = settings.parser_refusal
+    {
+        anyhow::ensure!(
+            dispatch.runtime == "franken_engine"
+                && !dispatch.used_fallback_runtime
+                && dispatch.exit_code == Some(1)
+                && receipt.core.execution_failure.is_some()
+                && receipt.core.interruption_evidence.is_none()
+                && stage.requires_empty_ledger() == ledger.is_some()
+                && ledger.is_none_or(|ledger| ledger.effect_count == 0)
+                && dispatch.engine_decision.is_none()
+                && dispatch.native_replay.is_none()
+                && dispatch.captured_output.stdout.is_empty()
+                && dispatch.captured_output.stderr.is_empty()
+                && settings.execution_limits.selected_lane.is_none(),
+            "cannot sign a parser refusal with conflicting execution evidence"
+        );
+        let capture = dispatch
+            .runtime_evidence_identity_capture
+            .as_ref()
+            .context("parser refusal has no supervised session identity")?;
+        payload["evidence_origin"] = if let Some(ledger) = ledger {
+            // This run also has a separately verifiable signed run record.
+            // It must never qualify for the ledgerless refusal verifier.
+            payload["verified_final_host_effect_ledger"] = serde_json::to_value(ledger)?;
+            serde_json::json!("native_traced_parser_refusal")
+        } else {
+            serde_json::json!("native_parser_refusal")
+        };
+        payload["refusal_stage"] = serde_json::to_value(stage)?;
+        payload["invocation_settings"] = serde_json::to_value(settings)?;
+        payload["guest_execution_started"] = serde_json::Value::Bool(false);
+        payload["replay_certified"] = serde_json::Value::Bool(false);
+        payload["run_receipt_snapshot"] = serde_json::to_value(receipt)?;
+        payload["runtime_evidence_identity_capture"] = serde_json::to_value(capture)?;
+    }
+    #[cfg(feature = "engine")]
     if let Some(interruption) = &receipt.core.interruption_evidence {
         payload["interruption_evidence"] = serde_json::to_value(interruption)
             .context("failed serializing the parent-observed interruption journal")?;
@@ -16503,6 +16541,7 @@ fn incident_coverage_run_session(
 fn reconcile_incident_coverage_sessions(
     project_root: &Path,
     runs: &BTreeMap<String, IncidentCoverageRunSession>,
+    refusals: &BTreeMap<String, ops::engine_dispatcher::RuntimeEvidenceIdentityCapture>,
     observed: &mut BTreeMap<String, Option<(String, String, String)>>,
     source_errors: &mut Vec<serde_json::Value>,
 ) -> (serde_json::Value, usize) {
@@ -16539,6 +16578,7 @@ fn reconcile_incident_coverage_sessions(
         }));
     }
     let mut reconciled = BTreeSet::new();
+    let mut verified_refusals = 0_usize;
     let mut admitted_sessions = BTreeSet::new();
     let mut unresolved = Vec::new();
     let mut denied_sessions = 0_usize;
@@ -16557,6 +16597,45 @@ fn reconcile_incident_coverage_sessions(
                     .is_some_and(|scopes| scopes.iter().any(|scope| scope.project_root == *project))
         });
         let run = runs.get(nonce);
+        // A signed preparation failure can explain an empty journal. It does
+        // not turn the supervisor's Unknown effect status into a final ledger
+        // or remove that admission from the unresolved coverage population.
+        if let Some(capture) = refusals.get(nonce) {
+            let matches_refusal = project_attributed
+                && run.is_none()
+                && capture.product_root_key_id == admission.product_root_key_id
+                && capture
+                    .evidence_verification_identity
+                    .key_provenance
+                    .activation_epoch
+                    .as_u64()
+                    == admission.security_epoch
+                && record.outcome.as_ref().is_some_and(|outcome| {
+                    outcome.process == Process::WorkerReaped
+                        && outcome.kind == Kind::ExecutionFailed
+                        && matches!(&outcome.effects, Effects::Unknown)
+                })
+                && record.durable_journal.as_ref().is_some_and(|journal| {
+                    journal.record_count == 1
+                        && journal.event_count == 0
+                        && journal.admitted_provider_calls == 0
+                        && journal.returned_provider_calls == 0
+                        && journal.indeterminate_provider_calls == 0
+                        && !journal.trailing_partial_record
+                });
+            let identity = ops::engine_dispatcher::load_verified_recorded_session_identity(
+                project_root,
+                &admission.identity_capture_path,
+            );
+            if matches_refusal && identity.as_ref().is_ok_and(|identity| identity == capture) {
+                verified_refusals = verified_refusals.saturating_add(1);
+            } else {
+                source_errors.push(serde_json::json!({
+                    "session_nonce": nonce,
+                    "error": "parser refusal lacks a matching protected identity, failed worker outcome and empty provider journal",
+                }));
+            }
+        }
         let matches_run = project_attributed
             && run.is_some_and(|run| {
                 run.product_root_key_id == admission.product_root_key_id
@@ -16605,6 +16684,8 @@ fn reconcile_incident_coverage_sessions(
                     "legacy admission does not authenticate this project's control scope"
                 } else if run.is_some() {
                     "authenticated run and supervisor outcome do not establish the same completed session"
+                } else if refusals.contains_key(nonce) {
+                    "parser refusal has no finalized guest ledger"
                 } else {
                     "admitted session has no authenticated completed run record"
                 },
@@ -16624,6 +16705,15 @@ fn reconcile_incident_coverage_sessions(
             }));
         }
     }
+    for nonce in refusals.keys() {
+        if !admitted_sessions.contains(nonce.as_str()) {
+            source_errors.push(serde_json::json!({
+                "scope": "operator_protected_state",
+                "session_nonce": nonce,
+                "error": "parser refusal has no authenticated native-session admission",
+            }));
+        }
+    }
     // Identity-only captures have no authenticated project attribution. Keep
     // them separate, but do not allow a project filter to silently erase the
     // unresolved population from a coverage gate.
@@ -16638,6 +16728,7 @@ fn reconcile_incident_coverage_sessions(
             "store_present": report.store_present,
             "authenticated_admissions": report.records.len(),
             "reconciled_run_sessions": reconciled.len(),
+            "verified_parser_refusals": verified_refusals,
             "denied_effect_sessions": denied_sessions,
             "unresolved_sessions": unresolved,
             "untracked_identity_captures_scope": "unknown_project",
@@ -16721,6 +16812,8 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
     let mut observed: BTreeMap<String, Option<(String, String, String)>> = BTreeMap::new();
     #[cfg(feature = "engine")]
     let mut session_runs = BTreeMap::new();
+    #[cfg(feature = "engine")]
+    let mut parser_sessions = BTreeMap::new();
     // Only a replay payload authenticated against its original run receipt
     // can make a retained bundle eligible for native re-execution.
     let mut native_replay_payloads = BTreeMap::new();
@@ -16742,6 +16835,23 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                 &material.signing_key.verifying_key(),
             )
         });
+    #[cfg(feature = "engine")]
+    let mut parser_decisions = BTreeMap::new();
+    #[cfg(feature = "engine")]
+    if let Ok(runs) = &inventory {
+        let mut ids = BTreeSet::new();
+        for run in runs {
+            if !ids.insert(&run.decision_id) {
+                source_errors.push(serde_json::json!({
+                    "receipt_id": run.decision_id,
+                    "error": "ambiguous durable decisions for the same run receipt",
+                }));
+            }
+            if run.payload["evidence_origin"] == "native_parser_refusal" {
+                parser_decisions.insert(run.decision_id.as_str(), run);
+            }
+        }
+    }
     // Only independently signed successful non-native decisions can exclude a
     // receipt from native-ledger verification. An editable runtime label alone
     // never grants that exemption, and these receipts are not counted as fully
@@ -16794,6 +16904,39 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
         };
         if let Some(receipt_id) = receipt["receipt_id"].as_str() {
             receipt_ids.insert(receipt_id.to_string());
+            #[cfg(feature = "engine")]
+            if let Some(decision) = parser_decisions.get(receipt_id)
+                && let Ok(Some(material)) = &signing
+            {
+                let verified = ops::engine_dispatcher::verify_parser_refusal_receipt(
+                    decision,
+                    &receipt,
+                    &material.signing_key.verifying_key(),
+                );
+                match verified {
+                    Ok(capture) => {
+                        let nonce = capture.session_nonce.clone();
+                        if find_dated_record(
+                            &project_root.join(RUN_LEDGER_RELATIVE_DIR),
+                            receipt_id,
+                            true,
+                        )?
+                        .is_some()
+                            || parser_sessions.insert(nonce, capture).is_some()
+                        {
+                            source_errors.push(serde_json::json!({
+                                "receipt_id": receipt_id,
+                                "error": "parser refusal conflicts with a run record or duplicate session",
+                            }));
+                        }
+                    }
+                    Err(error) => source_errors.push(serde_json::json!({
+                        "receipt_id": receipt_id,
+                        "error": format!("parser refusal verification failed: {error:#}"),
+                    })),
+                }
+                continue;
+            }
             if clean_non_native_runs
                 .get(receipt_id)
                 .is_some_and(|expected_hash| {
@@ -16920,6 +17063,7 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
         reconcile_incident_coverage_sessions(
             &project_root,
             &session_runs,
+            &parser_sessions,
             &mut observed,
             &mut source_errors,
         );
@@ -16933,6 +17077,9 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
         }),
         0_usize,
     );
+    let authenticated_parser_refusals = native_session_inventory["verified_parser_refusals"]
+        .as_u64()
+        .unwrap_or_default();
     let retained_population_complete =
         cfg!(feature = "engine") && source_errors.is_empty() && unresolved_native_sessions == 0;
     let trusted_key_id = signing
@@ -17026,6 +17173,7 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
         "receipts_scanned": receipts.len(),
         "unreadable_receipts": unreadable_receipts,
         "authenticated_receipts": authenticated_receipts,
+        "authenticated_parser_refusals": authenticated_parser_refusals,
         "excluded_non_native_receipts": excluded_non_native_receipts,
         "inventory_runs": inventory_runs,
         "population_scope": "retained_run_decisions_records_and_protected_native_sessions",
@@ -17072,6 +17220,11 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
             unresolved_native_sessions,
             retained_population_complete,
         );
+        if authenticated_parser_refusals > 0 {
+            println!(
+                "  authenticated_parser_refusals={authenticated_parser_refusals} (empty provider journals, no guest replay)"
+            );
+        }
         if unresolved_native_sessions > 0 {
             println!(
                 "  unresolved native admissions remain outside completed-run replay evidence; inspect with `franken-node incident sessions`"
@@ -18547,6 +18700,13 @@ fn emit_failed_run_effect_evidence(
         });
         if let Some(output) = persisted {
             evidence["success"] = serde_json::Value::Bool(false);
+            if let Some(stage) = output
+                .dispatch
+                .invocation_settings
+                .and_then(|settings| settings.parser_refusal)
+            {
+                evidence["refusal_stage"] = serde_json::to_value(stage)?;
+            }
             evidence["preflight"] = serde_json::to_value(&output.preflight)?;
             evidence["dispatch"] = serde_json::to_value(&output.dispatch)?;
             evidence["receipt"] = serde_json::to_value(&output.receipt)?;
@@ -56795,6 +56955,7 @@ mod run_trust_gate_tests {
                 &runtime.execution,
             ),
             process_shape_read_allowed: true,
+            parser_refusal: None,
         };
         let failure = anyhow::anyhow!("guest failed after invocation");
 
