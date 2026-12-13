@@ -1,6 +1,7 @@
-"""Executable runner tests. The candidate and Bun wrappers are NOT native evidence."""
+"""Runner tests with command adapters and a separate opt-in native file check."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
+NATIVE_BIN = os.environ.get("FRANKEN_NODE_BIN")
 sys.path.insert(0, str(ROOT))
 from scripts import project_compat_runner as runner
 
@@ -72,6 +74,20 @@ class OfflinePackageProbeTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_bun_consumes_only_an_immediate_separator_after_the_entry(self):
+        value = case()
+        value["conditions"] = ["development"]
+        for args in ([], ["--flag"], ["a", "--", "b"], ["--"], ["--", "--", "a b"]):
+            with self.subTest(args=args):
+                value["args"] = args
+                binary = Path("renamed-runtime")
+                prefix = [str(binary), "--conditions=development", "./main.js"]
+                self.assertEqual(runner.reference_command(binary, value), prefix + args)
+                command = runner.reference_command(binary, value, bun=True)
+                self.assertEqual(command[:3], prefix)
+                self.assertEqual(command[3:], (["--"] if args and args[0] == "--" else []) + args)
+                self.assertEqual(value["args"], args)
+
     def test_entry_traverses_workspace_and_private_dependency_links(self):
         value = case()
         value["files"].update({"packages/app/package.json": "{}",
@@ -798,6 +814,8 @@ console.log(42);
         self.assertEqual(observed["status"], "incomplete")
         self.assertIn("byte limit", observed["detail"])
         self.assertNotIn("sha256", observed)
+        self.assertEqual(report["transcript"]["phase_counts"]["balanced"],
+                         {"reference_observation": 1, "match": 1})
 
     def test_real_node_multifile_reference_and_candidate_command(self):
         report = self.run_cases(case())
@@ -855,6 +873,13 @@ console.log(42);
         self.assertFalse(report["source_probe"]["matched"])
         self.assertEqual(report["results"], [])
         self.assertFalse((self.root / "artifacts/answer").exists())
+        record = json.loads((self.root / "artifacts/observations.jsonl").read_bytes())
+        self.assertEqual((record["phase"], record["verdict"]), ("not_run", "NOT_RUN"))
+        self.assertEqual(record["campaign_verdict"], "FAIL")
+        self.assertTrue(record["provenance_error_count"])
+        self.assertIsNone(record["source"])
+        self.assertNotIn("candidate", record)
+        self.assertEqual(record["references"], {})
 
     def test_missing_embedded_pair_cannot_qualify_by_git_sha_alone(self):
         self.native.write_text(self.native.read_text().replace('"source_revision": {', '"ignored": {'))
@@ -1014,6 +1039,14 @@ else:
         self.assertEqual(summaries["balanced"]["categories"]["commonjs"]["passed"], 1)
         row = report["results"][0]
         self.assertEqual(row["verdict"], "FAIL")
+        records = [json.loads(line) for line in (artifacts / "observations.jsonl").read_bytes().splitlines()]
+        self.assertEqual([(r["policy"], r["verdict"], r["phase"]) for r in records], [
+            ("balanced", "PASS", "match"), ("strict", "FAIL", "candidate_comparison"),
+            ("legacy-risky", "PASS", "match"),
+        ])
+        for item in records:
+            self.assertEqual(item["candidate"]["stdout_sha256"],
+                             row["profiles"][item["policy"]]["candidate"]["stdout_sha256"])
         for profile, measurement in row["profiles"].items():
             receipt = json.loads(Path(measurement["candidate"]["receipt_path"]).read_text())
             self.assertEqual(receipt["command"][3:8], ["--policy", profile, "--runtime", "franken-engine", "--console-only"])
@@ -1039,6 +1072,7 @@ else:
         balanced = row["profiles"]["balanced"]
         self.assertEqual((balanced["verdict"], balanced["setup"]["exit_code"]), ("ERROR", 7))
         self.assertNotIn("candidate", balanced)
+        self.assertEqual(report["transcript"]["phase_counts"]["balanced"], {"setup": 1})
         self.assertEqual(row["profiles"]["strict"]["verdict"], "PASS")
         self.assertEqual(row["profiles"]["legacy-risky"]["verdict"], "PASS")
 
@@ -1052,6 +1086,8 @@ else:
         self.assertEqual(report["results"][0]["reference_disagreements"], ["stdout"])
         self.assertTrue(all(row["inconclusive_cases"] == 1 and row["verdict"] == "INCONCLUSIVE"
                             for row in report["policy_summaries"].values()))
+        self.assertEqual(report["transcript"]["phase_counts"],
+                         {policy: {"reference_disagreement": 1} for policy in runner.POLICIES})
 
     def test_matrix_requires_complete_campaign_and_valid_final_binary_identity(self):
         self.native.write_text(f"#!{sys.executable}\nimport sys\n"
@@ -1069,6 +1105,11 @@ else:
         self.assertIn("candidate binary changed during campaign", second["provenance_errors"])
         self.assertTrue(all(row["verdict"] == "FAIL" for row in second["policy_summaries"].values()))
         self.assertEqual(second["results"][0]["verdict"], "PASS")
+        for line in (self.root / "changed/observations.jsonl").read_bytes().splitlines():
+            record = json.loads(line)
+            self.assertEqual(record["verdict"], "PASS")
+            self.assertEqual(record["campaign_verdict"], "FAIL")
+            self.assertEqual(record["provenance_error_count"], 1)
 
     def test_bun_reference_disagreement_is_inconclusive_not_native_failure(self):
         disagreeing = self.root / "bun-disagreement-test-double"
@@ -1154,6 +1195,7 @@ else:
         self.assertEqual(result["verdict"], "FAIL")
         self.assertEqual(result["candidate"]["outcome"], "wrapper_timeout")
         self.assertIn("execution_incomplete", result["candidate"]["differences"])
+        self.assertEqual(report["transcript"]["phase_counts"]["balanced"], {"candidate_execution": 1})
 
     def test_output_quota_fails_closed(self):
         report = self.run_cases(case(entry="flood.js"), max_output_bytes=64)
@@ -1214,6 +1256,145 @@ else:
         self.assertEqual(report["corpus_case_count"], 2)
         self.assertEqual(report["selected_case_count"], 1)
         self.assertEqual([row["id"] for row in report["results"]], ["second"])
+
+    def test_selection_pin_rejects_same_size_substitutions_before_staging(self):
+        fixtures = corpus(case("first"), case("second"), case("third"))
+        report = runner.run_corpus(fixtures, self.native, self.node, self.root / "original",
+                                   selected=["second", "first"])
+        self.assertEqual([entry["id"] for entry in report["selection"]], ["first", "second"])
+        pin = report["selection_sha256"]
+        repeat = runner.run_corpus(fixtures, self.native, self.node, self.root / "repeat",
+                                   selected=["first", "second"], expected_selection_sha256=pin)
+        self.assertEqual(repeat["verdict"], "PASS")
+        for selected in (["first", "third"], ["first", "first"]):
+            with self.subTest(selected=selected), self.assertRaisesRegex(ValueError, "selection"):
+                runner.run_corpus(fixtures, self.native, self.node, self.root / "wrong",
+                                  selected=selected, expected_selection_sha256=pin)
+            self.assertFalse((self.root / "wrong").exists())
+        fixtures["cases"][1]["files"]["answer.js"] = "module.exports = 41;"
+        with self.assertRaisesRegex(ValueError, "selection digest"):
+            runner.run_corpus(fixtures, self.native, self.node, self.root / "edited",
+                              selected=["first", "second"], expected_selection_sha256=pin)
+        self.assertFalse((self.root / "edited").exists())
+
+    def test_output_authority_is_explicit_and_scoped_to_selected_cases(self):
+        selected = case()
+        selected["expected"]["files"] = {"result.txt": "ok\n", "temp.txt": None}
+        self.assertEqual(runner.requested_outputs([selected], []), {})
+        for grants in ([("second", "result.txt")], [("answer", "../outside")],
+                       [("answer", "main.js")], [("answer", "result.txt")] * 2):
+            with self.subTest(grants=grants), self.assertRaises(ValueError):
+                self.run_cases(selected, case("second"), selected=["answer"], grant_outputs=grants)
+            self.assertFalse((self.root / "artifacts").exists())
+        selected["files"]["franken_node.toml"] = 'profile = "strict"\n'
+        with self.assertRaisesRegex(ValueError, "captured project configuration"):
+            self.run_cases(selected, grant_outputs=[("answer", "result.txt")])
+        self.assertFalse((self.root / "artifacts").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_missing_private_config_stops_only_the_case_requesting_grants(self):
+        selected = case()
+        selected["expected"]["files"] = {"requested.txt": None}
+        # This command adapter returns success at init without creating a config.
+        report = self.run_cases(selected, case("second"), grant_outputs=[("answer", "requested.txt")])
+        first, second = report["results"]
+        self.assertEqual(first["verdict"], "ERROR")
+        self.assertIn("output configuration failed", first["detail"])
+        self.assertNotIn("candidate", first)
+        self.assertEqual(second["verdict"], "PASS")
+        records = (self.root / "artifacts/observations.jsonl").read_text()
+        self.assertNotIn("requested.txt", records)
+        self.assertEqual([json.loads(r)["requested_output_count"] for r in records.splitlines()], [1, 0])
+
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_output_config_does_not_follow_links_or_modify_shared_files(self):
+        private = self.root / "franken_node.toml"
+        shared = self.root / "shared"
+        shared.write_bytes(b"untouched")
+        private.symlink_to(shared)
+        with self.assertRaises(OSError):
+            runner.configure_outputs(self.root, "balanced", ["output.txt"])
+        other = self.root / "other"
+        other.mkdir()
+        (other / "franken_node.toml").hardlink_to(shared)
+        with self.assertRaises(ValueError):
+            runner.configure_outputs(other, "balanced", ["output.txt"])
+        self.assertEqual(shared.read_bytes(), b"untouched")
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN,
+                         "set FRANKEN_NODE_BIN for real Unix output admission")
+    def test_native_named_file_grant_leaves_unlisted_outputs_denied(self):
+        binary = runner.executable(NATIVE_BIN)
+        project = case()
+        project["files"]["main.js"] = (
+            "const fs = require('node:fs'); fs.writeFileSync('report.txt', 'done'); console.log(42);")
+        project["expected"]["files"] = {"report.txt": "done", "other.txt": None}
+        for label, paths in (("default", []), ("other", ["other.txt"]), ("exact", ["report.txt"])):
+            with self.subTest(label=label):
+                artifacts = self.root / label
+                report = runner.run_corpus(corpus(project), binary, self.node, artifacts,
+                                           grant_outputs=[("answer", name) for name in paths],
+                                           compare_filesystem=True)
+                row = report["results"][0]
+                self.assertEqual(row["reference"]["differences"], [])
+                record = json.loads((artifacts / "observations.jsonl").read_bytes())
+                self.assertEqual(record["requested_output_count"], len(paths))
+                if paths:
+                    self.assertEqual(report["output_grants"], {"answer": paths})
+                    digest = hashlib.sha256(runner.encoded({"answer": paths})).hexdigest()
+                    self.assertEqual(record["output_grants_sha256"], "sha256:" + digest)
+                else:
+                    self.assertIsNone(record["output_grants_sha256"])
+                self.assertEqual(row["candidate"]["files"]["other.txt"]["status"], "absent")
+                if label == "exact":
+                    self.assertEqual(report["verdict"], "PASS", row["candidate"]["differences"])
+                    self.assertEqual((artifacts / "answer/candidate/project/report.txt").read_bytes(), b"done")
+                else:
+                    self.assertEqual(report["verdict"], "FAIL")
+                    self.assertIn("file:report.txt", row["candidate"]["differences"])
+                    stderr = (artifacts / "answer/candidate/execution/stderr.log").read_bytes()
+                    self.assertIn(b"fs:write", stderr)
+
+    def test_transcript_reconciles_every_policy_with_measured_streams_and_effects(self):
+        sample = case()
+        sample["args"] = ["private-argument"]
+        sample["files"]["main.js"] = (
+            "require('node:fs').writeFileSync('private-file', 'private-content'); console.log(42);")
+        report = self.run_cases(sample, case("second"), policy="all", compare_filesystem=True,
+                                expected_source=["1" * 40, "2" * 40])
+        info = report["transcript"]
+        data = (self.root / "artifacts" / info["file"]).read_bytes()
+        self.assertEqual(info["sha256"], "sha256:" + hashlib.sha256(data).hexdigest())
+        self.assertTrue(data.endswith(b"\n"))
+        for secret in (str(self.root).encode(), b"private-argument", b"private-file", b"private-content"):
+            self.assertNotIn(secret, data)
+        records = [json.loads(line) for line in data.splitlines()]
+        self.assertEqual(info["rows"], 6)
+        self.assertEqual([(r["id"], r["policy"]) for r in records],
+                         [(name, policy) for name in ("answer", "second") for policy in runner.POLICIES])
+        for item in records:
+            row = next(row for row in report["results"] if row["id"] == item["id"])
+            self.assertEqual(item["case_sha256"], row["case_sha256"])
+            self.assertEqual(item["source"]["franken_node_commit"], "1" * 40)
+            self.assertEqual(item["selection_sha256"], report["selection_sha256"])
+            self.assertEqual(item["runtime_sha256"]["reference"], report["reference"]["sha256"])
+            self.assertEqual(item["references"]["reference"]["stdout_sha256"],
+                             "sha256:" + hashlib.sha256(b"42\n").hexdigest())
+            # The default command adapter requires balanced at init. The
+            # other policies must retain that refusal and no candidate run.
+            if item["policy"] != "balanced":
+                self.assertEqual((item["phase"], item["verdict"]), ("setup", "ERROR"))
+                self.assertNotEqual(item["setup"]["exit_code"], 0)
+                self.assertNotIn("candidate", item)
+                continue
+            expected = row["profiles"][item["policy"]]["candidate"]
+            self.assertEqual(item["candidate"]["filesystem_sha256"], expected["filesystem_delta"]["sha256"])
+            self.assertEqual(item["candidate"]["elapsed_ms"], expected["elapsed_ms"])
+            if item["id"] == "answer":
+                self.assertEqual((item["phase"], item["verdict"]), ("candidate_comparison", "FAIL"))
+                self.assertIn("filesystem_delta", item["candidate"]["differences"])
+            else:
+                self.assertEqual((item["phase"], item["verdict"]), ("match", "PASS"))
 
     def test_runtime_metadata_cannot_collide_with_a_valid_case_id(self):
         report = self.run_cases(case("versions"))

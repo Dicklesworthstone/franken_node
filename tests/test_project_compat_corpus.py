@@ -44,6 +44,21 @@ NPM_PINS = {
 }
 
 
+def node_reference_expectation(case: dict, major: int) -> dict:
+    """Exact bytes for single-Node tests only. Live campaigns compare the actual references."""
+    expected = dict(case["expected"])
+    # Node 25 changed Blob iterable conversion order and the prototype
+    # of util.parseEnv's result. Each release line accepts one byte string.
+    if major >= 25:
+        if case["id"] == "blob-iterable-part-snapshots":
+            expected["stdout"] = "67,67,68 3\n"
+        elif case["id"] == "esm-dotenv-validation-and-isolation":
+            expected["stdout"] = (
+                '[false,true,"ordinary","A,Z,__proto__,constructor","second","TypeError:ERR_INVALID_ARG_TYPE"]\n'
+            )
+    return expected
+
+
 class CorpusTests(unittest.TestCase):
     def setUp(self):
         overrides = {key: "" for key in os.environ if key.startswith("FRANKEN_NODE_")}
@@ -153,16 +168,6 @@ class CorpusTests(unittest.TestCase):
         node = runner.executable("node")
         ver_out = subprocess.run([str(node), "--version"], capture_output=True, text=True, check=True).stdout.strip()
         node_major = int(ver_out.lstrip("v").split(".", 1)[0])
-        # Corpus fixtures pin Node 22/24 LTS (dist.yml NODE_VERSION=22.14.0).
-        # Node 25+ changed two upstream behaviors (WHATWG Blob iterable part
-        # conversion order and util.parseEnv null-prototype object return);
-        # pin exact byte-for-byte expectations for both LTS and Node 25+.
-        node_25_plus_stdout = {
-            "blob-iterable-part-snapshots": "67,67,68 3\n",
-            "esm-dotenv-validation-and-isolation": (
-                '[false,true,"ordinary","A,Z,__proto__,constructor","second","TypeError:ERR_INVALID_ARG_TYPE"]\n'
-            ),
-        }
         corpus = runner.load_corpus_directory(ROOT / "fixtures/compatibility/projects")
         with tempfile.TemporaryDirectory() as tmp:
             for case in corpus["cases"]:
@@ -174,9 +179,7 @@ class CorpusTests(unittest.TestCase):
                                                base / "execution", cwd=workspace, wall_time_ms=10000,
                                                max_output_bytes=1024 * 1024,
                                                stdin_data=runner.content_bytes(case["stdin"], "stdin") if "stdin" in case else None)
-                    expected = dict(case["expected"])
-                    if node_major >= 25 and case["id"] in node_25_plus_stdout:
-                        expected["stdout"] = node_25_plus_stdout[case["id"]]
+                    expected = node_reference_expectation(case, node_major)
                     self.assertEqual(runner.differences(receipt, expected), [],
                                      Path(receipt["stderr_path"]).read_text(errors="replace"))
                     for name, expected in case["expected"].get("files", {}).items():

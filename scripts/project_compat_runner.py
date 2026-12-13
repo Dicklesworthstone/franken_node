@@ -24,6 +24,9 @@ Select --policy all to compare balanced, strict and legacy-risky against the
 same reference observations. Each policy receives a fresh native project and
 state directory. The matrix reports the balanced result separately and exits
 successfully only when every selected project passes under every policy.
+For a separate scoped run, repeat --grant-output CASE_ID PATH for reviewed
+file names. This enables filesystem comparison. No fixture
+can authorize a write by declaring an expected file.
 
 The artifact directory must be new. Exit 0 means every selected case passed;
 1 means a case/setup/reference failure or inconclusive reference disagreement;
@@ -67,6 +70,7 @@ SCHEMA = "franken-node/project-compat-corpus/v1"
 CAPTURE_SCHEMA = "franken-node/project-compat-capture/v1"
 REPORT_SCHEMA = "franken-node/project-compat-report/v1"
 MATRIX_REPORT_SCHEMA = "franken-node/project-compat-matrix-report/v1"
+TRANSCRIPT_SCHEMA = "franken-node/project-compat-observation/v1"
 POLICIES = ("balanced", "strict", "legacy-risky")
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_PROJECT_BYTES = 1024 * 1024
@@ -504,6 +508,7 @@ def observation(receipt: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {
         "outcome": receipt["outcome"],
         "exit_code": receipt["runtime_exit_code"],
+        "elapsed_ms": receipt["elapsed_ms"],
         "output_complete": receipt["output_complete"],
         "stdin_delivery_complete": receipt["stdin_delivery_complete"],
         "receipt_path": str(Path(receipt["stdout_path"]).parent / "watchdog.json"),
@@ -737,9 +742,45 @@ def observe_project(case: dict[str, Any], command: list[str], directory: Path,
     return observed
 
 
+def requested_outputs(cases: list[dict], grants: Sequence[Sequence[str]]) -> dict[str, list[str]]:
+    """Keep operator authority separate from the captured project and its expectations."""
+    selected = {case["id"]: case for case in cases}
+    outputs: dict[str, list[str]] = {}
+    for case_id, path in grants:
+        if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+            raise ValueError("--grant-output requires Unix file admission")
+        case = selected.get(case_id)
+        if case is None:
+            raise ValueError(f"--grant-output requires a selected case: {case_id!r}")
+        if relative_path(path) in case["files"] and path not in case["expected"].get("files", {}):
+            raise ValueError("--grant-output requires an expected file assertion to overwrite an input")
+        if "franken_node.toml" in case["files"]:
+            raise ValueError("--grant-output cannot modify a captured project configuration")
+        files = outputs.setdefault(case_id, [])
+        if len(files) >= 64:
+            raise ValueError(f"--grant-output permits at most 64 file names for {case_id}")
+        if path in files:
+            raise ValueError(f"duplicate --grant-output for {case_id}: {path!r}")
+        files.append(path)
+    return {key: sorted(files) for key, files in sorted(outputs.items())}
+
+
+def configure_outputs(workspace: Path, policy: str, paths: Sequence[str]) -> None:
+    """Append only to the private config produced by init. Native admission validates the scope."""
+    path = workspace / "franken_node.toml"
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "ab") as config:
+        metadata = os.fstat(config.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise ValueError("expected a private regular configuration from init")
+        names = json.dumps(list(paths), ensure_ascii=False)
+        config.write(f"\n[profiles.{policy}.runtime]\nfilesystem_write_files = {names}\n".encode())
+
+
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
                       policy: str, limits: dict[str, Any], reference_verdict: str,
-                      frozen_module_symlinks: bool, reference: dict) -> dict[str, Any]:
+                      frozen_module_symlinks: bool, reference: dict,
+                      output_files: Sequence[str] = ()) -> dict[str, Any]:
     candidate = directory / "candidate"
     workspace = candidate / "project"
     stage(case, workspace)
@@ -762,6 +803,12 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         if not link.is_symlink() or os.readlink(link) != package_link_text(name, target):
             result["detail"] = f"candidate initialization changed fixture package link: {name}"
             return result
+    if output_files:
+        try:
+            configure_outputs(workspace, policy, output_files)
+        except (OSError, ValueError) as error:
+            result["detail"] = f"candidate output configuration failed: {error}"
+            return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
     apply_link_override = frozen_module_symlinks and bool(case.get("package_links"))
     if apply_link_override:
@@ -782,15 +829,116 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     return result
 
 
-def reference_command(executable: Path, case: dict[str, Any]) -> list[str]:
+def reference_command(executable: Path, case: dict[str, Any], *, bun: bool = False) -> list[str]:
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     conditions = [f"--conditions={name}" for name in case.get("conditions", [])]
-    return [str(executable), *conditions, entry, *case.get("args", [])]
+    args = case.get("args", [])
+    # Bun consumes one separator immediately after the entry. Preserve a
+    # literal leading "--" just as the migration validation suite does.
+    separator = ["--"] if bun and args[:1] == ["--"] else []
+    return [str(executable), *conditions, entry, *separator, *args]
+
+
+def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
+    """Keep process and effect evidence without exporting host paths, arguments or output."""
+    result = {key: leg[key] for key in (
+        "outcome", "exit_code", "elapsed_ms", "output_complete", "stdin_delivery_complete",
+        "stdout_sha256", "stdout_bytes", "stderr_sha256", "stderr_bytes",
+    )}
+    result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
+    if "files" in leg:
+        # A file error can contain an absolute workspace path. Bind the
+        # measured statuses and content digests without that local detail.
+        files = {path: {k: v for k, v in state.items() if k != "error"}
+                 for path, state in leg["files"].items()}
+        result["declared_files_sha256"] = digest(encoded(files))
+    if "filesystem_delta" in leg:
+        effects = leg["filesystem_delta"]
+        result["filesystem_status"] = effects["status"]
+        if effects["status"] == "complete":
+            result["filesystem_sha256"] = effects["sha256"]
+            result["comparison_sha256"] = effects["comparison_delta"]["sha256"]
+            result["scope_sha256"] = digest(encoded(effects["comparison_scope"]))
+    return result
+
+
+def comparison_phase(row: dict, native: dict, references: dict) -> str:
+    """Explain a runner verdict. Never infer engine internals from a stderr substring."""
+    if not native:
+        return "not_run"
+    if not references:
+        return "staging"
+    if "candidate" not in native:
+        return "setup" if "setup" in native else "staging"
+    candidate = native["candidate"]
+    for role, legs in (("reference", references.values()), ("candidate", [candidate])):
+        if any("execution_incomplete" in leg["differences"] for leg in legs):
+            return role + "_execution"
+        if any("filesystem_observation_incomplete" in leg["differences"] for leg in legs):
+            return role + "_observation"
+    if row.get("reference_disagreements"):
+        return "reference_disagreement"
+    if native["verdict"] == "REFERENCE_FAILED":
+        return "reference_expectation"
+    return "match" if native["verdict"] == "PASS" else "candidate_comparison"
+
+
+def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
+    """One bounded record per selected case and policy, including unstarted work."""
+    path = artifacts / "observations.jsonl"
+    hasher = hashlib.sha256()
+    rows = {row["id"]: row for row in report["results"]}
+    policies = report.get("policies", [report["policy"]])
+    counts = {policy: {} for policy in policies}
+    binding = {
+        "schema_version": TRANSCRIPT_SCHEMA,
+        "corpus_sha256": report["corpus_sha256"],
+        "selection_sha256": report["selection_sha256"],
+        "runtime_sha256": {role: identity["sha256"] for role, identity in identities.items()},
+        "campaign_verdict": report["verdict"],
+        "provenance_error_count": len(report["provenance_errors"]),
+        "source_binding": report["candidate_source_binding"],
+        "source": report.get("source_probe", {}).get("expected")
+        if report["candidate_source_binding"] == "matched_embedded_revisions" else None,
+        "frozen_module_symlinks_requested": report["frozen_module_symlinks_requested"],
+        "filesystem_comparison": "filesystem_comparison" in report,
+        "output_grants_sha256": report.get("output_grants_sha256"),
+    }
+    with path.open("xb") as output:
+        for case in report["selection"]:
+            row = rows.get(case["id"], {})
+            references = {role: transcript_leg(row[role]) for role in identities
+                          if role != "candidate" and role in row}
+            for policy in policies:
+                native = row["profiles"].get(policy, {}) if "profiles" in row else row
+                phase = comparison_phase(row, native, references)
+                counts[policy][phase] = counts[policy].get(phase, 0) + 1
+                record = {
+                    **binding, **case, "policy": policy, "phase": phase,
+                    "verdict": native.get("verdict", "NOT_RUN"),
+                    "requested_output_count": len(report.get("output_grants", {}).get(case["id"], ())),
+                    "references": references,
+                    "reference_disagreements": row.get("reference_disagreements", []),
+                    "frozen_module_symlinks_override":
+                        native.get("candidate", {}).get("frozen_module_symlinks_override"),
+                }
+                for role in ("setup", "candidate"):
+                    if role in native:
+                        record[role] = transcript_leg(native[role])
+                data = (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                        + "\n").encode("utf-8")
+                output.write(data)
+                hasher.update(data)
+        output.flush()
+        os.fsync(output.fileno())
+    return {"file": path.name, "sha256": "sha256:" + hasher.hexdigest(),
+            "rows": len(report["selection"]) * len(policies), "phase_counts": counts}
 
 
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              directory: Path, policy: str, limits: dict[str, Any],
-             frozen_module_symlinks: bool = False, compare_filesystem: bool = False) -> dict[str, Any]:
+             frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
+             output_files: Sequence[str] = ()) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
@@ -799,7 +947,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     reference_verdict = "PASS"
     for role, executable in references.items():
         stage(case, directory / role / "project")
-        command = reference_command(executable, case)
+        command = reference_command(executable, case, bun=role == "bun")
         result[role] = observe_project(case, command, directory / role, limits,
                                        compare_filesystem=compare_filesystem)
         if result[role]["differences"]:
@@ -821,7 +969,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     # stores common observations once and isolates every native setup and run.
     if policy != "all":
         result.update(observe_candidate(case, binary, entry, directory, policy, limits,
-                                        reference_verdict, frozen_module_symlinks, result["reference"]))
+                                        reference_verdict, frozen_module_symlinks, result["reference"], output_files))
     else:
         profiles = result["profiles"] = {}
         for profile in POLICIES:
@@ -830,7 +978,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             try:
                 profiles[profile] = observe_candidate(
                     case, binary, entry, directory / profile, profile, limits,
-                    reference_verdict, frozen_module_symlinks, result["reference"])
+                    reference_verdict, frozen_module_symlinks, result["reference"], output_files)
             except (OSError, ValueError) as error:
                 profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         if limits["cancellation"].signum is not None:
@@ -842,13 +990,59 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     return result
 
 
+def select_cases(corpus: dict, selected: Sequence[str], expected_digest: str | None
+                 ) -> tuple[list[dict], list[dict], str]:
+    """Bind the execution order, independent of the order of --case options."""
+    ids = set(selected)
+    unknown = ids - {case["id"] for case in corpus["cases"]}
+    if unknown:
+        raise ValueError(f"unknown case ids: {sorted(unknown)}")
+    if len(ids) != len(selected):
+        raise ValueError("duplicate --case selection")
+    cases = [case for case in corpus["cases"] if not ids or case["id"] in ids]
+    selection = [{"id": case["id"], "case_sha256": digest(encoded(case))} for case in cases]
+    selection_sha256 = digest(encoded(selection))
+    if expected_digest is not None and not hmac.compare_digest(
+            expected_digest.encode("utf-8"), selection_sha256.encode("ascii")):
+        raise ValueError("selection digest does not match --expect-selection-sha256")
+    return cases, selection, selection_sha256
+
+
+def summarize(report: dict, cancellation: Cancellation, profile: str | None = None) -> dict[str, Any]:
+    categories: dict[str, dict[str, int]] = {}
+    passed = failed = inconclusive = 0
+    for row in report["results"]:
+        # A shared reference/staging error applies to every profile. A
+        # missing profile within an interrupted case has no observation.
+        verdict = row["verdict"]
+        if profile is not None and "profiles" in row:
+            if profile not in row["profiles"]:
+                continue
+            verdict = row["profiles"][profile]["verdict"]
+        counts = categories.setdefault(row["category"], {"total": 0, "passed": 0, "inconclusive": 0})
+        counts["total"] += 1
+        counts["passed"] += verdict == "PASS"
+        counts["inconclusive"] += verdict == "INCONCLUSIVE"
+        passed += verdict == "PASS"
+        failed += verdict in ("FAIL", "REFERENCE_FAILED", "ERROR")
+        inconclusive += verdict == "INCONCLUSIVE"
+    verdict = ("CANCELLED" if cancellation.signum is not None else
+               "FAIL" if failed or report["provenance_errors"] else
+               "INCONCLUSIVE" if inconclusive else
+               "PASS" if passed == report["selected_case_count"] else "FAIL")
+    return {"verdict": verdict, "passing_cases": passed, "failing_cases": failed,
+            "inconclusive_cases": inconclusive, "categories": categories}
+
+
 def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path, *,
                bun: Path | None = None, node_current: Path | None = None,
                policy: str = "balanced", selected: Sequence[str] = (),
                frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
+               grant_outputs: Sequence[Sequence[str]] = (),
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                expected_corpus_sha256: str | None = None,
+               expected_selection_sha256: str | None = None,
                expected_source: Sequence[str] | None = None,
                baseline_report: Path | None = None,
                reference_change: str | None = None) -> dict[str, Any]:
@@ -866,9 +1060,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     if expected_corpus_sha256 is not None and not hmac.compare_digest(
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
-    unknown = set(selected) - {case["id"] for case in corpus["cases"]}
-    if unknown:
-        raise ValueError(f"unknown case ids: {sorted(unknown)}")
+    cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    outputs = requested_outputs(cases, grant_outputs)
+    compare_filesystem = compare_filesystem or bool(outputs)
     if policy not in (*POLICIES, "all"):
         raise ValueError("invalid policy")
     positive_ms(str(wall_time_ms))
@@ -898,13 +1092,13 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     artifacts = artifacts.resolve()
     artifacts.mkdir(parents=True, exist_ok=False)
     (artifacts / "corpus.json").write_bytes(encoded(corpus))
-    cases = [case for case in corpus["cases"] if not selected or case["id"] in selected]
     report: dict[str, Any] = {
         "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
         "verdict": "RUNNING", "policy": policy,
         "frozen_module_symlinks_requested": frozen_module_symlinks,
         "oracle": oracle_name(bun is not None, node_current is not None),
         "corpus_sha256": corpus_sha256, "corpus_case_count": len(corpus["cases"]),
+        "selection_sha256": selection_sha256, "selection": selection,
         "selected_case_count": len(cases), "candidate": identities["candidate"],
         "reference": identities["reference"], "results": [],
         "runner": fingerprint(Path(__file__)),
@@ -919,6 +1113,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         "environment_scope": "inherited; loader overrides rejected; not a hermetic environment replay",
         "claim_scope": "selected project cases only; not the micro-corpus compatibility score",
     }
+    if outputs:
+        report["output_grants"] = outputs
+        report["output_grants_sha256"] = digest(encoded(outputs))
+        report["claim_scope"] += "; explicit output grants, not default profile behavior"
     if compare_filesystem:
         report["filesystem_comparison"] = {
             "scope": "final project delta from immediately before each guest invocation",
@@ -946,6 +1144,42 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
               "cancellation": cancellation}
     report_path = artifacts / "report.json"
     publish_report(report_path, report)
+    probe_runtimes(report, report_path, identities, limits, revision, baseline, reference_change)
+    publish_report(report_path, report)
+    for current_case in cases:
+        if cancellation.signum is not None or report["provenance_errors"]:
+            break
+        try:
+            result = run_case(current_case, binary, references,
+                              artifacts / current_case["id"], policy, limits, frozen_module_symlinks,
+                              compare_filesystem, outputs.get(current_case["id"], ()))
+        except (OSError, ValueError) as error:
+            result = {"id": current_case["id"], "category": current_case["category"],
+                      "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
+        report["results"].append(result)
+        publish_report(report_path, report)
+    for role, identity in identities.items():
+        try:
+            if fingerprint(Path(identity["path"])) != identity:
+                report["provenance_errors"].append(f"{role} binary changed during campaign")
+        except OSError as error:
+            report["provenance_errors"].append(f"{role} binary unavailable after campaign: {error}")
+    report["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+    report.update(summarize(report, cancellation))
+    if policy == "all":
+        report["policy_summaries"] = {profile: summarize(report, cancellation, profile)
+                                      for profile in POLICIES}
+    report["transcript"] = write_transcript(artifacts, report, identities)
+    publish_report(report_path, report)
+    return report
+
+
+def probe_runtimes(report: dict, report_path: Path, identities: dict, limits: dict,
+                   revision: dict | None, baseline: dict | None, reference_change: str | None) -> None:
+    """Record all admission failures before staging the first project."""
+    artifacts = report_path.parent
+    cancellation = limits["cancellation"]
     for role, identity in identities.items():
         if cancellation.signum is not None:
             break
@@ -957,7 +1191,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         if not version["valid"]:
             report["provenance_errors"].append(f"{role} version probe failed")
         publish_report(report_path, report)
-    if node_current is not None and cancellation.signum is None and not report["provenance_errors"]:
+    if "node_current" in identities and cancellation.signum is None and not report["provenance_errors"]:
         # Distinct binaries alone can be two builds of the same Node release.
         versions = report["runtime_versions"]
         pattern = r"v(0|[1-9][0-9]{0,5})\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?"
@@ -968,7 +1202,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     if revision is not None and cancellation.signum is None:
         report["candidate_source_binding"] = "unverified"
         try:
-            probe = probe_source_revision(binary, artifacts / ".candidate-source", revision, limits)
+            probe = probe_source_revision(Path(identities["candidate"]["path"]),
+                                          artifacts / ".candidate-source", revision, limits)
             report["source_probe"] = probe
             if probe["matched"]:
                 report["candidate_source_binding"] = "matched_embedded_revisions"
@@ -995,57 +1230,6 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                 report["provenance_errors"].append(f"{role} binary changed during version probe")
         except OSError as error:
             report["provenance_errors"].append(f"{role} binary unavailable: {error}")
-    publish_report(report_path, report)
-    for current_case in cases:
-        if cancellation.signum is not None or report["provenance_errors"]:
-            break
-        try:
-            result = run_case(current_case, binary, references,
-                              artifacts / current_case["id"], policy, limits, frozen_module_symlinks,
-                              compare_filesystem)
-        except (OSError, ValueError) as error:
-            result = {"id": current_case["id"], "category": current_case["category"],
-                      "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
-        report["results"].append(result)
-        publish_report(report_path, report)
-    for role, identity in identities.items():
-        try:
-            if fingerprint(Path(identity["path"])) != identity:
-                report["provenance_errors"].append(f"{role} binary changed during campaign")
-        except OSError as error:
-            report["provenance_errors"].append(f"{role} binary unavailable after campaign: {error}")
-    report["finished_at"] = datetime.now(timezone.utc).isoformat()
-
-    def summarize(profile: str | None = None) -> dict[str, Any]:
-        categories: dict[str, dict[str, int]] = {}
-        passed = failed = inconclusive = 0
-        for row in report["results"]:
-            # A shared reference/staging error applies to every profile. A
-            # missing profile within an interrupted case has no observation.
-            verdict = row["verdict"]
-            if profile is not None and "profiles" in row:
-                if profile not in row["profiles"]:
-                    continue
-                verdict = row["profiles"][profile]["verdict"]
-            counts = categories.setdefault(row["category"], {"total": 0, "passed": 0, "inconclusive": 0})
-            counts["total"] += 1
-            counts["passed"] += verdict == "PASS"
-            counts["inconclusive"] += verdict == "INCONCLUSIVE"
-            passed += verdict == "PASS"
-            failed += verdict in ("FAIL", "REFERENCE_FAILED", "ERROR")
-            inconclusive += verdict == "INCONCLUSIVE"
-        verdict = ("CANCELLED" if cancellation.signum is not None else
-                   "FAIL" if failed or report["provenance_errors"] else
-                   "INCONCLUSIVE" if inconclusive else
-                   "PASS" if passed == len(cases) else "FAIL")
-        return {"verdict": verdict, "passing_cases": passed, "failing_cases": failed,
-                "inconclusive_cases": inconclusive, "categories": categories}
-
-    report.update(summarize())
-    if policy == "all":
-        report["policy_summaries"] = {profile: summarize(profile) for profile in POLICIES}
-    publish_report(report_path, report)
-    return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1061,6 +1245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--node-current", help="additional Node reference from a newer major release")
     parser.add_argument("--bun", help="optional Bun reference; disagreements make the case inconclusive")
     parser.add_argument("--expect-corpus-sha256", help="require this digest when rerunning a retained corpus")
+    parser.add_argument("--expect-selection-sha256", help="require exactly these ordered case IDs and contents")
     parser.add_argument("--expect-source", nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
                         help="require these full embedded commits before executing any project")
     parser.add_argument("--baseline-report", type=Path, help="require unchanged reference hashes and versions")
@@ -1070,6 +1255,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="one native policy, or all three with shared Node/Bun references")
     parser.add_argument("--compare-filesystem", action="store_true",
                         help="compare final project file, directory and symlink changes across runtimes")
+    parser.add_argument("--grant-output", action="append", nargs=2, metavar=("CASE_ID", "PATH"), default=[],
+                        help="request a named output for this case only (repeatable, Unix). "
+                             "Implies --compare-filesystem. Applies to every selected native policy.")
     parser.add_argument("--frozen-module-symlinks", action="store_true",
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected")
@@ -1092,8 +1280,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 node_current=executable(args.node_current) if args.node_current else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
+                grant_outputs=args.grant_output,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
+                expected_selection_sha256=args.expect_selection_sha256,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)
     except (OSError, ValueError) as error:
         schema = MATRIX_REPORT_SCHEMA if args.policy == "all" else REPORT_SCHEMA

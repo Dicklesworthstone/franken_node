@@ -13,6 +13,7 @@ They do not certify native execution, Bun parity, npm installs or performance.
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,7 +21,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 from scripts import project_compat_runner as runner
+from test_project_compat_corpus import node_reference_expectation
 
 CORPUS = ROOT / "fixtures" / "compatibility" / "projects" / "dotenv.corpus.json"
 
@@ -42,6 +45,8 @@ class DotenvProjectTests(unittest.TestCase):
         with patch.dict(os.environ, overrides):
             runner.reject_runtime_overrides()
             node = runner.executable("node")
+            version = subprocess.check_output([node, "--version"], text=True, timeout=5)
+            node_major = int(version.strip().removeprefix("v").split(".", 1)[0])
             corpus = runner.load_corpus(CORPUS)
             with tempfile.TemporaryDirectory() as tmp:
                 for case in corpus["cases"]:
@@ -52,8 +57,12 @@ class DotenvProjectTests(unittest.TestCase):
                         receipt = runner.supervise([str(node), "./" + case["entry"]],
                                                    base / "execution", cwd=workspace,
                                                    wall_time_ms=10000, max_output_bytes=1024 * 1024)
-                        self.assertEqual(runner.differences(receipt, case["expected"]), [],
+                        expected = node_reference_expectation(case, node_major)
+                        self.assertEqual(runner.differences(receipt, expected), [],
                                          Path(receipt["stderr_path"]).read_text(errors="replace"))
+                        if case["id"] == "esm-dotenv-validation-and-isolation":
+                            other = node_reference_expectation(case, 24 if node_major >= 25 else 26)
+                            self.assertEqual(runner.differences(receipt, other), ["stdout"])
                         for name, expected in case["expected"].get("files", {}).items():
                             observed = runner.inspect_output_file(workspace, name, expected)
                             self.assertTrue(observed["matches"], (name, observed))
