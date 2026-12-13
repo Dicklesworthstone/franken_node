@@ -761,6 +761,7 @@ fn is_native_addon_package(name: &str) -> bool {
 struct Bindings<'source, 'tree> {
     source: &'source str,
     declarations: BTreeMap<(usize, &'source str), Binding<'tree>>,
+    reassigned: BTreeSet<(usize, &'source str)>,
 }
 
 impl<'source, 'tree> Bindings<'source, 'tree> {
@@ -861,23 +862,52 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
         }
     }
 
-    fn lookup(&self, mut n: Node<'tree>) -> Option<Binding<'tree>> {
+    fn key(&self, mut n: Node<'tree>) -> (usize, &'source str) {
         let name = self.text(n);
         while let Some(parent) = n.parent() {
-            if let Some(binding) = self.declarations.get(&(parent.id(), name)) {
-                return Some(*binding);
+            if self.declarations.contains_key(&(parent.id(), name)) {
+                return (parent.id(), name);
             }
             n = parent;
         }
-        None
+        (n.id(), name)
+    }
+
+    // This is a lexical analysis. Neither source order nor the nearest
+    // preceding assignment proves which value reaches a call in a closure.
+    fn mark_written(&mut self, pattern: Node<'tree>) {
+        match pattern.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                self.reassigned.insert(self.key(pattern));
+            }
+            "pair_pattern" => {
+                if let Some(value) = pattern.child_by_field_name("value") {
+                    self.mark_written(value);
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = pattern.child_by_field_name("left") {
+                    self.mark_written(left);
+                }
+            }
+            "object_pattern" | "array_pattern" | "rest_pattern" | "parenthesized_expression" => {
+                let mut cursor = pattern.walk();
+                for child in pattern.named_children(&mut cursor) {
+                    self.mark_written(child);
+                }
+            }
+            // A property assignment does not rebind the object.
+            _ => {}
+        }
     }
 
     fn loader(&self, n: Node<'tree>) -> bool {
         n.child_by_field_name("function").is_some_and(|f| {
-            f.kind() == "import"
-                || (f.kind() == "identifier"
-                    && self.text(f) == "require"
-                    && self.lookup(f).is_none())
+            if f.kind() != "identifier" || self.text(f) != "require" {
+                return f.kind() == "import";
+            }
+            let key = self.key(f);
+            !self.declarations.contains_key(&key) && !self.reassigned.contains(&key)
         })
     }
 
@@ -898,22 +928,31 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
         };
         match n.kind() {
             "identifier" => {
-                let (base, key) = match self.lookup(n) {
+                let binding = self.key(n);
+                let (base, key) = match self.declarations.get(&binding).copied() {
                     Some(Binding::Import(src, key)) => {
                         let module = static_literal(self.source, src);
                         (builtin(module.as_deref().unwrap_or("")), key)
                     }
                     Some(Binding::Alias(value, key)) => (nested(value), key),
-                    Some(Binding::Local) => return Target::Local,
+                    Some(Binding::Local) => (Target::Local, None),
                     None => {
-                        return match self.text(n) {
+                        let global = match self.text(n) {
                             "eval" => Target::Operation("unsafe", "eval"),
                             "Function" => Target::Operation("unsafe", "Function"),
                             other => builtin(other),
                         };
+                        (global, None)
                     }
                 };
-                key.map_or(base, |k| property(base, k))
+                let target = key.map_or(base, |k| property(base, k));
+                if self.reassigned.contains(&binding)
+                    && !matches!(target, Target::Operation("unsafe", _))
+                {
+                    Target::Dynamic
+                } else {
+                    target
+                }
             }
             "parenthesized_expression"
             | "as_expression"
@@ -954,16 +993,29 @@ fn scan_operations(
     let mut bindings = Bindings {
         source,
         declarations: BTreeMap::new(),
+        reassigned: BTreeSet::new(),
     };
     // Collect declarations before resolving calls. Later declarations in a
     // block can shadow imports even at earlier sites in that same block.
     let mut stack = vec![(root, root.id(), root.id(), 0)];
     let mut sites = Vec::new();
+    let mut writes = Vec::new();
     while let Some((n, scope, function, depth)) = stack.pop() {
-        if depth > 128 || sites.len() >= 65_536 || Instant::now() >= deadline {
+        if depth > 128
+            || sites.len() >= 65_536
+            || writes.len() >= 65_536
+            || Instant::now() >= deadline
+        {
             return false;
         }
         bindings.declare(n, scope, function);
+        if matches!(
+            n.kind(),
+            "assignment_expression" | "augmented_assignment_expression"
+        ) && let Some(left) = n.child_by_field_name("left")
+        {
+            writes.push(left);
+        }
         let (scope, function) = match n.kind() {
             "function_declaration"
             | "function_expression"
@@ -988,6 +1040,12 @@ fn scan_operations(
         );
         stack[offset..].reverse();
     }
+    for left in writes {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        bindings.mark_written(left);
+    }
     for site in sites {
         if Instant::now() >= deadline {
             return false;
@@ -999,6 +1057,24 @@ fn scan_operations(
                 record("process", name, Some(site));
             }
             continue;
+        }
+        if let Some(args) = site.child_by_field_name("arguments") {
+            // Passing a built-in as a value does not prove a call. It can
+            // still be invoked through a parameter we cannot resolve here.
+            let mut cursor = args.walk();
+            for arg in args.named_children(&mut cursor) {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                match bindings.resolve(arg, 0) {
+                    Target::Operation("process", "env" | "argv")
+                    | Target::Local
+                    | Target::Dynamic => {}
+                    Target::Module(_) | Target::Operation(_, _) => {
+                        record("unresolved", "builtin_argument", Some(arg));
+                    }
+                }
+            }
         }
         if bindings.loader(site) {
             if matches!(bindings.resolve(site, 0), Target::Dynamic) {
@@ -1144,6 +1220,41 @@ mod tests {
             let invalid = scan_text(&file, "const x = (", &registry());
             assert_eq!(invalid[0].api_family, "unresolved");
         }
+    }
+
+    #[test]
+    fn mutable_aliases_and_builtin_arguments_are_not_proven_calls() {
+        for statement in [
+            "let f = fs.readFileSync; f = fs.writeFileSync; f();",
+            "let f; function pick() { f = fs.writeFileSync; } pick(); f();",
+            "let f; ({writeFileSync:f} = fs); f();",
+            "let f; [f] = [fs.writeFileSync]; f();",
+            "let f; f ||= fs.writeFileSync; f();",
+            "function invoke(f) { f(); } invoke(fs.writeFileSync);",
+        ] {
+            let source = format!("const fs = require('node:fs'); {statement}");
+            let calls = scan_text("entry.cjs", &source, &registry());
+            assert_eq!(calls.len(), 1, "{source}");
+            assert_eq!(calls[0].api_family, "unresolved", "{source}");
+            let span = calls[0].byte_range.clone().unwrap();
+            let expected = if statement.starts_with("function") {
+                "fs.writeFileSync"
+            } else {
+                "f()"
+            };
+            assert_eq!(&source[span], expected);
+        }
+        let calls = scan_text(
+            "entry.cjs",
+            "const fs = require('fs'); let f = fs.readFileSync;
+             { let f; f = fs.writeFileSync; } f('input');
+             let i = 0; i = 1; console.log(i);
+             let execute = eval; execute('1'); execute = local;",
+            &registry(),
+        );
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].api_name, "readFileSync");
+        assert_eq!(calls[1].risk_level, RiskLevel::Critical);
     }
 
     #[test]

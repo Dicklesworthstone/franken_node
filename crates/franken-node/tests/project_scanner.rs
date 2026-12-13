@@ -91,6 +91,38 @@ fn kit_plan_distinguishes_configured_scopes_from_grants() {
 
 #[cfg(all(feature = "engine", target_os = "linux"))]
 #[test]
+fn kit_plan_never_certifies_an_indirect_write_as_a_read() {
+    let project = tempdir().unwrap();
+    for source in [
+        "let save=fs.readFileSync; save=fs.writeFileSync; save('marker','ok')",
+        "let save; if (true) save=fs.writeFileSync; save('marker','ok')",
+        "function invoke(save){save('marker','ok')} invoke(fs.writeFileSync)",
+    ] {
+        std::fs::write(
+            project.path().join("app.cjs"),
+            format!("const fs=require('node:fs'); {source}"),
+        )
+        .unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_franken-node"))
+            .args(["migrate", "kit-plan", "--project-path", ".", "--json"])
+            .env("FRANKEN_NODE_PROFILE", "balanced")
+            .current_dir(project.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let scan = &result["project_scanner"];
+        assert_eq!(scan["readiness"], "partial", "{scan}");
+        assert_eq!(scan["apis_detected"], 0);
+        assert_eq!(scan["policy"]["status"], "unresolved");
+        assert_eq!(scan["policy"]["unresolved_sites"], 1);
+        assert_eq!(scan["policy"]["executed"], false);
+        assert!(!project.path().join("marker").exists());
+    }
+}
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
+#[test]
 fn kit_plan_distinguishes_static_risk_from_native_file_authority() {
     use sha2::{Digest, Sha256};
     use std::process::Command;
