@@ -222,6 +222,7 @@ impl From<RawCloseConditionReceipt> for CloseConditionReceipt {
             ci_output_ref: raw.release_policy_linkage.ci_output_ref,
             consumed_oracles: raw.release_policy_linkage.consumed_oracles,
             blocking_findings: raw.release_policy_linkage.blocking_findings,
+            dsr_linkage: None,
         };
 
         let signature = CloseConditionReceiptSignature {

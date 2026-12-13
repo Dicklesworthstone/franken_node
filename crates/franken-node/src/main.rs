@@ -10773,6 +10773,9 @@ fn handle_doctor_close_condition(
     if args.release_mode
         && receipt.core.composite_verdict != ops::close_condition::OracleColor::Green
     {
+        if args.json || parent_json {
+            fail_closed_after_json();
+        }
         return Err(ActionableError::new(
             format!(
                 "release-mode close-condition verdict is {:?} (failing: [{}])",

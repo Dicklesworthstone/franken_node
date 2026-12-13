@@ -5046,6 +5046,7 @@ mod tests {
                         "L2_engine_boundary_oracle".to_string(),
                     ],
                     blocking_findings: Vec::new(),
+                    dsr_linkage: None,
                 },
                 composite_verdict,
                 failing_dimensions,
