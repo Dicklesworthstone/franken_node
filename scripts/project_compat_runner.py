@@ -865,6 +865,77 @@ def output_arguments(workspace: Path, files: Sequence[str], roots: Sequence[str]
             *(f"--grant-output-root={name}" for name in roots)]
 
 
+def scoped_run_receipt(workspace: Path) -> tuple[str, bytes] | None:
+    """A fresh init has an empty receipt store. One native invocation may add one record."""
+    def only_child(parent: int) -> str | None:
+        with os.scandir(parent) as entries:
+            first = next(entries, None)
+            if next(entries, None) is not None:
+                raise ValueError("ambiguous native execution receipts")
+            return first.name if first else None
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = None
+        for component in (workspace, ".franken-node", "state", "execution-receipts"):
+            parent = os.open(component, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        day = only_child(parent)
+        if day is None:
+            return None
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+            raise ValueError("invalid native receipt directory")
+        dated = os.open(day, flags, dir_fd=parent)
+        stack.callback(os.close, dated)
+        name = only_child(dated)
+        if not name or not re.fullmatch(r"[0-9a-f-]{36}\.json", name):
+            raise ValueError("invalid native receipt name")
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                               dir_fd=dated), "rb") as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > MAX_MANIFEST_BYTES:
+                raise ValueError("expected one private bounded execution receipt")
+            raw = source.read(MAX_MANIFEST_BYTES + 1)
+            after = os.stat(name, dir_fd=dated, follow_symlinks=False)
+            if (not os.path.samestat(before, after) or before.st_size != len(raw)
+                    or before.st_ctime_ns != after.st_ctime_ns):
+                raise ValueError("native execution receipt changed during observation")
+            return name, raw
+
+
+def observe_output_grant(workspace: Path, entry: str, policy: str, exit_code: int | None,
+                         files: Sequence[str], roots: Sequence[str]) -> dict[str, str]:
+    """Check receipt consistency and scope. This is not a signature or publisher check."""
+    try:
+        record = scoped_run_receipt(workspace)
+        if record is None:
+            return {"status": "missing"}
+        name, raw = record
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+        if not isinstance(doc, dict):
+            return {"status": "invalid"}
+        # Match compute_run_execution_receipt_hash in main.rs. The v1 core
+        # retains field order, unlike the sorted campaign manifest.
+        advertised = doc.pop("receipt_hash", None)
+        core = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        actual = digest(b"run_execution_receipt_v1:" + core)
+        if not isinstance(advertised, str) or not hmac.compare_digest(advertised.encode(), actual.encode()):
+            return {"status": "invalid", "sha256": digest(raw)}
+        expected = {"granted": True, "roots": sorted(roots)}
+        if files:
+            expected["files"] = sorted(files)
+        scope = doc.get("filesystem_write_policy")
+        matches = (doc.get("schema_version") == "franken-node/run-execution-receipt/v1"
+                   and doc.get("receipt_id") == name[:-5] and doc.get("app_path") == entry
+                   and doc.get("runtime_used") == "franken_engine"
+                   and doc.get("policy_mode") == doc.get("profile") == policy
+                   and type(doc.get("exit_code")) is int and doc["exit_code"] == exit_code
+                   and scope == expected and scope["granted"] is True)
+        return {"status": "matched" if matches else "mismatch", "sha256": digest(raw)}
+    except (OSError, ValueError, RecursionError, OverflowError):
+        return {"status": "invalid"}
+
+
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
                       policy: str, limits: dict[str, Any], reference_verdict: str,
                       frozen_module_symlinks: bool, reference: dict,
@@ -898,6 +969,8 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
             if path.resolve(strict=True) != workspace.resolve() / name or any(path.iterdir()):
                 raise ValueError("candidate initialization changed a staged output directory")
         grants = output_arguments(workspace, output_files, output_roots)
+        if grants and scoped_run_receipt(workspace) is not None:
+            raise ValueError("expected an empty receipt store after init")
     except (OSError, ValueError) as error:
         result["detail"] = f"candidate output configuration failed: {error}"
         return result
@@ -913,6 +986,12 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                                           compare_filesystem="filesystem_delta" in reference)
     if filesystem_mismatch(reference, result["candidate"]):
         result["candidate"]["differences"].append("filesystem_delta")
+    if grants:
+        candidate = result["candidate"]
+        grant = observe_output_grant(workspace, entry, policy, candidate["exit_code"], output_files, output_roots)
+        candidate["output_grant_receipt"] = grant
+        if grant["status"] != "matched":
+            candidate["differences"].append("output_grant_receipt")
     result["candidate"]["frozen_module_symlinks_override"] = apply_link_override
     result["verdict"] = reference_verdict
     if "filesystem_observation_incomplete" in result["candidate"]["differences"]:
@@ -939,6 +1018,8 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
         "stdout_sha256", "stdout_bytes", "stderr_sha256", "stderr_bytes",
     )}
     result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
+    if "output_grant_receipt" in leg:
+        result["output_grant_receipt"] = leg["output_grant_receipt"]
     if "files" in leg:
         # A file error can contain an absolute workspace path. Bind the
         # measured statuses and content digests without that local detail.

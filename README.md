@@ -582,6 +582,29 @@ verdict. Add `--emit-fixtures` to retain the invocation and delta evidence
 under `fixtures/lockstep` in the original project. That explicit export
 becomes part of subsequent captures.
 
+##### Compare a build that needs to write
+
+For a build that writes `report.txt` and publishes assets under an
+existing `dist/`, add `--grant-output report.txt --grant-output-root dist`
+to the staged comparison. The native leg receives both options. Node
+and Bun get their own copies of the inputs and their usual host access.
+The [publication example](#publish-a-file-and-an-asset-tree-in-one-invocation)
+below runs this comparison before touching any real build outputs.
+
+Read `workspace.requested_native_outputs` alongside the three deltas.
+Its `files` and `roots` arrays describe the operator's request. The
+input digest identifies the captured tree, so two runs can have the
+same input digest and different permissions. A divergence fixture
+retains the flags in `input.args` and the workspace in
+`expected_output.workspace`. Keep both when reproducing a mismatch.
+
+The command refuses grant options for in-place comparisons and for
+reference-only comparisons. A native policy refusal can stop execution
+before the harness has comparable guest results. In that case the JSON
+error has no workspace verdict. A completed comparison with differing
+results yields `BlockRelease`. Check which happened before interpreting
+a nonzero exit.
+
 ### Day 5 — Pre-production validation
 
 ```bash
@@ -4790,8 +4813,8 @@ jq '{output_grants, output_grants_sha256,
 ```
 
 The runner records which case may write which path. After `init` it
-appends the names to the selected profile's `runtime.filesystem_write_files`
-in the generated configuration. It leaves the source project, captured
+passes the names to `run` as individual `--grant-output` arguments.
+Grant options leave the generated configuration, source project, captured
 corpus, reference workspaces and other cases alone. In this example all
 three native profiles can publish the same report. An authorization for
 `unexpected.txt` alone leaves `result.json` unwritable under `balanced`.
@@ -4829,6 +4852,95 @@ the requested file grants even though the destination was never
 published. If a parent directory was missing during admission, a
 failure receipt can omit the policy entirely. A configuration error
 can stop the command before it creates any execution receipt.
+
+##### What counts as a scoped match
+
+A program can produce the right bytes with far more authority than it
+needs. For each native case with an explicit grant, the runner starts
+with an empty execution receipt store and checks the single record left
+by the command. It reads through directory descriptors, refuses links,
+bounds the record size and rejects duplicate JSON keys. It removes
+`receipt_hash` and hashes the compact v1 payload in field order with
+the prefix `run_execution_receipt_v1:`. The separate SHA-256 in
+`candidate.output_grant_receipt` identifies the bytes on disk, including
+the embedded hash.
+
+| Receipt status | What to check |
+|---|---|
+| `matched` | The native engine, entry, policy, profile, exit code and exact scope agree. Check guest results and final file changes separately. |
+| `mismatch` | A readable record has a different identity, outcome or scope. A failed admission may omit the scope. |
+| `missing` | The receipt store is empty. Consult the candidate's stderr and the setup result. |
+| `invalid` | Inspect the store for extra records, links, an unreadable or oversized file, malformed JSON or a failed integrity check. |
+
+Only `matched` can satisfy the grant check. Missing or invalid setup
+can also prevent a candidate observation entirely. This check detects
+inconsistency in a local run. Anyone able to fabricate the whole record
+can recompute an unkeyed hash. Verify signed evidence separately when
+the producer is outside your trust boundary.
+
+##### Start the same build with and without a writable directory
+
+The [directory discovery project](fixtures/compatibility/projects/corpus.json)
+walks `templates/` recursively and copies the two text files into
+`generated/`. It leaves a third, non-text input alone. A file grant
+cannot create the missing parent. Prepare that directory on every leg,
+then vary just the native permission. Run from the repository root with
+the three executables on your path.
+
+```bash
+trial="$(mktemp -d)"
+case_id=directory-discovery-copy-build
+python3 scripts/project_compat_runner.py \
+  --corpus-dir fixtures/compatibility/projects --case "$case_id" \
+  --bin "$(command -v franken-node)" --node node --bun bun \
+  --policy balanced --stage-output-dir "$case_id" generated \
+  --expect-output-grants-sha256 none --artifacts-dir "$trial/control" \
+  > "$trial/control.json" || test "$?" -eq 1
+control="$trial/control/report.json"
+jq -e '.results[0] | .verdict == "FAIL" and .reference.differences == []
+  and .bun.differences == [] and .candidate.exit_code == 1' "$control"
+python3 scripts/project_compat_runner.py \
+  --corpus "$trial/control/corpus.json" --case "$case_id" \
+  --bin "$(command -v franken-node)" --node node --bun bun \
+  --baseline-report "$control" --policy balanced \
+  --expect-corpus-sha256 "$(jq -r .corpus_sha256 "$control")" \
+  --expect-selection-sha256 "$(jq -r .selection_sha256 "$control")" \
+  --expect-staged-output-dirs-sha256 "$(jq -r .staged_output_dirs_sha256 "$control")" \
+  --stage-output-dir "$case_id" generated --grant-output-root "$case_id" generated \
+  --artifacts-dir "$trial/writable" > "$trial/writable.json"
+jq '{verdict, requested_root_count, staged_output_dir_count,
+     receipt: .candidate.output_grant_receipt}' "$trial/writable/observations.jsonl"
+```
+
+In the control, the reference builds succeed and the balanced native
+run lacks write authority. In the second run, look for a matched
+receipt, one prepared directory, one requested root and a passing
+comparison. Inspect `generated/a.txt` and `generated/b.txt` under
+`$trial/writable/$case_id/candidate/project`. The two trees start with
+an empty directory, so creating the directory itself contributes no
+change to either delta.
+
+Use `--stage-output-dir CASE_ID DIR` for fresh empty directories only.
+It grants nothing. A root must be either explicitly prepared or present
+in the captured inputs. In the latter case the contract must assert the
+final state of every captured file under it. A directory grant covers
+new names too, so check the entire observed delta for stray files.
+The runner rejects overlaps between file and directory grants. Both
+preparation and permission options enable filesystem comparison.
+The per-case transcript counts file requests in `requested_output_count`,
+directory permissions in `requested_root_count` and extra empty
+directories in `staged_output_dir_count`. A case can have a count of zero
+even when another case contributes to a campaign digest.
+
+To repeat a scoped result, supply `--expect-output-grants-sha256` from
+`output_grants_sha256` as well. Either output digest option accepts
+`none` to require an empty request of that kind. The runner checks these
+pins before probing the executables. Each map keys sorted paths by case
+ID. File-only requests hash the file map. When roots are present the
+hash covers an object with `files` and `roots` maps. The staging digest
+always covers its own map. All three use the runner's sorted, two-space
+indented ASCII JSON with a final newline. This separation lets you
+change authority deliberately while pinning the starting layout.
 
 An import failure can also leave expected output files missing.
 In [the Unicode buffer fixture](fixtures/compatibility/projects/buffer-validation.corpus.json),
@@ -5664,6 +5776,51 @@ condition again before a path-based data write. This allows creation on
 the first run and replacement of the contents on later runs. Symlinks,
 hard-linked outputs and protected operator paths fail admission. On hosts
 without the Unix identity checks, the worker refuses exact file grants.
+
+#### Publish a file and an asset tree in one invocation
+
+Use `--grant-output FILE` and `--grant-output-root DIR` when the next
+invocation needs specific outputs. Repeat either option as needed.
+**Supplying either option replaces both configured lists for that run.**
+For example, a file-only invocation drops any inherited directory
+grants. A later invocation without these options uses the resolved
+configuration again. The flags leave `franken_node.toml` untouched.
+Deployment runs with an admitted configuration pin refuse overrides.
+
+This example puts the temporary asset and its destination under the
+same directory. The guest can rename the asset there. The summary
+only needs a content write. Start in a fresh directory on Linux with
+Node, Bun, `strace`, `jq` and the native CLI available.
+
+```bash
+mkdir publication-example && cd publication-example
+franken-node init --profile balanced
+mkdir dist
+cat > publish.cjs <<'JS'
+const fs = require('node:fs');
+fs.writeFileSync('dist/page.tmp', 'hello\n');
+fs.renameSync('dist/page.tmp', 'dist/page.txt');
+fs.writeFileSync('report.txt', 'one page\n');
+console.log('published');
+JS
+franken-node verify lockstep publish.cjs --runtimes node,bun,franken-node \
+  --compare-filesystem --grant-output report.txt --grant-output-root dist --json |
+  jq '{verdict, request: .workspace.requested_native_outputs,
+       changed: (.workspace.deltas | map_values(.changed_paths))}'
+test ! -e dist/page.txt && test ! -e report.txt
+franken-node run publish.cjs --runtime franken-engine \
+  --grant-output report.txt --grant-output-root dist --json |
+  jq '.receipt.filesystem_write_policy'
+cat report.txt dist/page.txt
+```
+
+Expect two changed paths on each leg. The temporary name is gone
+before the final snapshot. Only the direct run publishes into your
+working directory. Its receipt lists `["report.txt"]` under `files`
+and `["dist"]` under `roots`. Put host options before the `--` separator.
+For a name beginning with a dash, use the single argument
+`--grant-output=--report`. After the separator the same text is a guest
+argument and conveys no authority.
 
 #### Diagnose a refused write
 

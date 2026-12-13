@@ -1307,6 +1307,33 @@ else:
         self.assertEqual([json.loads(r)["requested_output_count"] for r in records.splitlines()], [1, 0])
 
     @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_correct_bytes_without_a_native_grant_receipt_cannot_pass(self):
+        # A command adapter can write the right file by ignoring every
+        # permission option. Exercise that failure with the actual Node guest.
+        self.native.write_text(f"""#!{sys.executable}
+import os, pathlib, sys
+if sys.argv[1] == '--version':
+    print('no receipt adapter')
+elif sys.argv[1] == 'init':
+    pathlib.Path('franken_node.toml').touch()
+    pathlib.Path('.franken-node/state/execution-receipts').mkdir(parents=True)
+else:
+    os.execv({str(self.node)!r}, ['node', sys.argv[2]])
+""")
+        project = case()
+        project["files"]["main.js"] = "require('fs').writeFileSync('report','ok'); console.log(42);"
+        project["expected"]["files"] = {"report": "ok"}
+        report = self.run_cases(project, grant_outputs=[("answer", "report")])
+        self.assertEqual(report["verdict"], "FAIL")
+        result = report["results"][0]["candidate"]
+        self.assertTrue(result["files"]["report"]["matches"])
+        self.assertEqual(result["differences"], ["output_grant_receipt"])
+        self.assertEqual(result["output_grant_receipt"], {"status": "missing"})
+        record = json.loads((self.root / "artifacts/observations.jsonl").read_bytes())
+        self.assertEqual(record["candidate"]["output_grant_receipt"], {"status": "missing"})
+        self.assertEqual(record["phase"], "candidate_comparison")
+
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
     def test_output_config_does_not_follow_links_or_modify_shared_files(self):
         private = self.root / "franken_node.toml"
         shared = self.root / "shared"
@@ -1433,6 +1460,7 @@ else:
             self.assertEqual(row["requested_root_count"], 1)
             self.assertEqual(row["requested_output_count"], 0)
             self.assertEqual(row["output_grants_sha256"], report["output_grants_sha256"])
+            self.assertEqual(row["candidate"]["output_grant_receipt"]["status"], "matched")
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN,
                          "set FRANKEN_NODE_BIN for real Unix output admission")
@@ -1456,12 +1484,42 @@ else:
                     self.assertEqual(report["output_grants"], {"answer": paths})
                     digest = hashlib.sha256(runner.encoded({"answer": paths})).hexdigest()
                     self.assertEqual(record["output_grants_sha256"], "sha256:" + digest)
+                    self.assertEqual(record["candidate"]["output_grant_receipt"]["status"], "matched")
                 else:
                     self.assertIsNone(record["output_grants_sha256"])
+                    self.assertNotIn("output_grant_receipt", record["candidate"])
                 self.assertEqual(row["candidate"]["files"]["other.txt"]["status"], "absent")
                 if label == "exact":
                     self.assertEqual(report["verdict"], "PASS", row["candidate"]["differences"])
                     self.assertEqual((artifacts / "answer/candidate/project/report.txt").read_bytes(), b"done")
+                    project_root = artifacts / "answer/candidate/project"
+                    store = Path(".franken-node/state/execution-receipts")
+                    receipt, = (project_root / store).glob("*/*.json")
+                    raw = receipt.read_bytes()
+                    self.assertEqual(record["candidate"]["output_grant_receipt"]["sha256"],
+                                     "sha256:" + hashlib.sha256(raw).hexdigest())
+                    for entry, policy, code, names in [
+                            ("./other.js", "balanced", 0, paths), ("./main.js", "strict", 0, paths),
+                            ("./main.js", "balanced", 7, paths), ("./main.js", "balanced", 0, ["other.txt"])]:
+                        observed = runner.observe_output_grant(project_root, entry, policy, code, names, [])
+                        self.assertEqual(observed["status"], "mismatch")
+                    for kind in ("tamper", "symlink", "ambiguous", "duplicate-key"):
+                        copy = self.root / kind
+                        dest = copy / receipt.relative_to(project_root)
+                        dest.parent.mkdir(parents=True)
+                        if kind == "tamper":
+                            changed = json.loads(raw)
+                            changed["duration_ms"] += 1
+                            dest.write_text(json.dumps(changed))
+                        elif kind == "symlink":
+                            dest.symlink_to(receipt)
+                        elif kind == "ambiguous":
+                            dest.write_bytes(raw)
+                            dest.with_name("another.json").write_bytes(raw)
+                        else:
+                            dest.write_bytes(b'{"profile":"balanced",' + raw[1:])
+                        observed = runner.observe_output_grant(copy, "./main.js", "balanced", 0, paths, [])
+                        self.assertEqual(observed["status"], "invalid", kind)
                 else:
                     self.assertEqual(report["verdict"], "FAIL")
                     self.assertIn("file:report.txt", row["candidate"]["differences"])
