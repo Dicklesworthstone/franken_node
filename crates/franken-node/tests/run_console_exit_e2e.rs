@@ -5044,6 +5044,49 @@ fn native_empty_file_modules_execute_as_entries_and_dependencies() {
 }
 
 #[test]
+fn native_passive_eval_metadata_cannot_open_an_execution_or_loading_path() {
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("app.js", source)], "app.js", |_, command| {
+            command.arg("--script");
+        })
+    };
+    let probe = run(
+        "console.log(typeof (eval), eval === eval, null !== eval, void eval);
+         console.log(eval.name, eval['length'], eval.prototype);",
+    );
+    assert_eq!(probe.exit_code, Some(0), "{}", probe.stderr);
+    assert_eq!(
+        probe.stdout,
+        "function true true undefined\neval 1 undefined\n"
+    );
+
+    for (source, expected) in [
+        (
+            "if (typeof eval === 'function') eval('42');",
+            "DYNAMIC_CODE_OR_LOADER",
+        ),
+        (
+            "eval === null || (0, eval)('42');",
+            "DYNAMIC_CODE_OR_LOADER",
+        ),
+        ("const copy = eval; void copy;", "DYNAMIC_CODE_OR_LOADER"),
+        (
+            "console.log(eval.name); require(target);",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+    ] {
+        let refusal = run(source);
+        assert_ne!(refusal.exit_code, Some(0), "{source}");
+        assert!(refusal.stdout.is_empty(), "{source}: {}", refusal.stdout);
+        assert!(
+            refusal.stderr.contains(expected),
+            "{source}: {}",
+            refusal.stderr
+        );
+    }
+}
+
+#[test]
 fn native_passive_import_meta_keeps_the_frozen_module_goal() {
     let run = |source: &str| {
         run_project_target_with_setup(&[("app.mjs", source)], "app.mjs", |_, command| {

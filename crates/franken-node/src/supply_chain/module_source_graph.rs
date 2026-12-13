@@ -3751,7 +3751,9 @@ fn scan(
                             "dynamic code or loader factory requires runtime analysis",
                         ));
                     }
-                } else if matches!(spelling, "eval" | "createRequire") {
+                } else if spelling == "createRequire"
+                    || (spelling == "eval" && !passive_eval_inspection(node, text))
+                {
                     issue = Some((
                         "DYNAMIC_CODE_OR_LOADER",
                         "dynamic code or loader factory requires runtime analysis",
@@ -5214,6 +5216,55 @@ fn loader_typeof_probe(mut node: Node<'_>) -> bool {
         } else {
             return false;
         }
+    }
+    false
+}
+
+/// The inert eval function can be inspected without transferring the function
+/// itself. Match the consuming expression, including which operand it reads.
+/// A call, alias, mutation or computed property is still unproved. Each sibling
+/// expression (including the other side of a comparison) is scanned normally.
+fn passive_eval_inspection(mut node: Node<'_>, source: &str) -> bool {
+    let mut metadata = false;
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if wrapper_operand(parent).is_some_and(|operand| operand.id() == node.id()) {
+            node = parent;
+            continue;
+        }
+        let field_is = |field| {
+            parent
+                .child_by_field_name(field)
+                .is_some_and(|child| child.id() == node.id())
+        };
+        if !metadata
+            && matches!(parent.kind(), "member_expression" | "subscript_expression")
+            && field_is("object")
+            && !passive_method_optional(parent)
+            && ["name", "length", "prototype"]
+                .iter()
+                .any(|property| named_member(parent, property, source))
+        {
+            metadata = true;
+            node = parent;
+            continue;
+        }
+        return match parent.kind() {
+            "unary_expression" => {
+                field_is("argument") && (keyword(parent, "typeof") || keyword(parent, "void"))
+            }
+            "binary_expression" => {
+                (field_is("left") || field_is("right"))
+                    && parent.child_by_field_name("operator").is_some_and(|op| {
+                        matches!(op.kind(), "===" | "!==") || (metadata && op.kind() == "+")
+                    })
+            }
+            "arguments" | "return_statement" | "template_substitution" => metadata,
+            "variable_declarator" => metadata && field_is("value"),
+            _ => false,
+        };
     }
     false
 }
@@ -14205,6 +14256,59 @@ else{module.exports=load('./library.cjs');}
                         .iter()
                         .any(|edge| edge.state == EdgeState::NonLiteral),
                 "method recognition must not hide an unproved loader: {source}",
+            );
+        }
+    }
+
+    #[test]
+    fn passive_eval_inspections_accept_metadata_but_no_dynamic_code_or_alias() {
+        for source in [
+            "console.log(typeof (eval), void eval, eval === eval, null !== (eval));",
+            "const arity = eval['length']; console.log(eval.name, arity, (eval).prototype);",
+            "if (eval.length !== 1) throw Error('arity ' + eval.length);",
+            "function probe() { return eval['name']; }",
+        ] {
+            let (requests, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed && notices.is_empty(), "{source}: {notices:?}");
+            assert!(requests.is_empty(), "{source}");
+        }
+
+        for source in [
+            "typeof eval('code');",
+            "typeof (0, eval)('code');",
+            "eval === eval('code');",
+            "eval == 'code';",
+            "const saved = eval;",
+            "let eval = 2; typeof eval;",
+            "function f(eval) { return typeof eval; }",
+            "consume(eval);",
+            "throw new Error('inert ' + eval);",
+            "eval.name = 'code';",
+            "delete eval.length;",
+            "eval.prototype++;",
+            "eval.prototype('code');",
+            "eval.prototype.constructor('code');",
+            "eval['call'](null, 'code');",
+            "typeof eval[key];",
+            "eval?.name === 'eval';",
+            "typeof createRequire;",
+        ] {
+            let (_, notices, _) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(
+                notices.iter().any(|d| d.code == "DYNAMIC_CODE_OR_LOADER"),
+                "{source}: {notices:?}"
             );
         }
     }
