@@ -1,0 +1,44 @@
+{
+  "bead_id": "bd-reality-20260923-26n9r.76",
+  "corpus_version": "compat-corpus-v2-7b86e9d21758c6d06b8ae0cbc4d79c1b",
+  "dashboard_artifact": "artifacts/dashboard/compatibility_dashboard.json",
+  "dashboard_digest": "sha256:fb4ac365d82acfb33be4161bde5e31dd4f03d1744eeef2eb933b82105ad3f573",
+  "generated_at": "2026-12-13T20:10:17Z",
+  "live_corpus_families": 16,
+  "live_corpus_total_cases": 1046,
+  "policy_summaries": {
+    "balanced": {
+      "reason": "no live corpus observation supplied for policy balanced; never inferred from another policy",
+      "status": "missing_policy_observation"
+    },
+    "legacy-risky": {
+      "core_100_passed": false,
+      "core_losses": 5,
+      "core_passing": 249,
+      "core_total": 254,
+      "errored": 0,
+      "failed": 15,
+      "l1_passed": false,
+      "passed": 545,
+      "skipped": 0,
+      "status": "observed",
+      "total": 560,
+      "view_digest": "sha256:5612977e191456a38b5f27c8e6c7212277f387ad909927d531e678081cbc176d"
+    },
+    "strict": {
+      "reason": "no live corpus observation supplied for policy strict; never inferred from another policy",
+      "status": "missing_policy_observation"
+    }
+  },
+  "release_blocked": true,
+  "release_blockers": [
+    "unresolved_registry_stubs:2",
+    "apis_below_3_fixture_floor:compat:http:createServer",
+    "l1_floor_failed:legacy-risky:band:core",
+    "core_100_contract_failed:legacy-risky:core_losses=5",
+    "missing_policy_observation:balanced",
+    "missing_policy_observation:strict"
+  ],
+  "release_qualification_verdict": "RED",
+  "schema_version": "franken-node/compatibility-scoreboard/v1"
+}

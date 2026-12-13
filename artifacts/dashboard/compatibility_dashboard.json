@@ -1,0 +1,719 @@
+{
+  "bead_id": "bd-reality-20260923-26n9r.76",
+  "corpus_version": "compat-corpus-v2-7b86e9d21758c6d06b8ae0cbc4d79c1b",
+  "dashboard_digest": "sha256:fb4ac365d82acfb33be4161bde5e31dd4f03d1744eeef2eb933b82105ad3f573",
+  "decision_split": {
+    "classification": "old_only",
+    "new_release_pass": false,
+    "old_structural_pass": true,
+    "sets": {
+      "both": [
+        "all_3_policies_observed_l1_and_core100_green_signed_divergences_and_3_fixtures_per_api"
+      ],
+      "neither": [
+        "malformed_schema_duplicate_fixture_ids_unknown_status_or_tampered_divergence_signature"
+      ],
+      "new_only": [],
+      "old_only": [
+        "structural_docs_green_with_5row_template_null_fixtures_and_red_core_band",
+        "single_policy_legacy_risky_without_balanced_or_strict_denominators",
+        "core_98pct_failing_both_99pct_l1_and_100pct_bd80g_contracts"
+      ]
+    }
+  },
+  "divergence_ledger_binding": {
+    "behavior_binding_status": "PASS",
+    "bound_entries": 6,
+    "signature_status": "PASS",
+    "verified_signatures": 6
+  },
+  "generated_at": "2026-12-13T20:10:17Z",
+  "live_corpus_1046_contract": {
+    "bands": {
+      "core": 571,
+      "edge": 98,
+      "high-value": 377
+    },
+    "ceiling_thresholds": {
+      "core_100_dashboard_min_passing": 571,
+      "core_99_l1_min_passing": 566,
+      "edge_90_min_passing": 89,
+      "family_80_min_passing": {
+        "buffer": 56,
+        "child_process": 40,
+        "cluster": 24,
+        "crypto": 60,
+        "events": 52,
+        "fs": 72,
+        "http": 68,
+        "net": 52,
+        "os": 44,
+        "path": 61,
+        "querystring": 40,
+        "stream": 80,
+        "timers": 48,
+        "tls": 48,
+        "url": 52,
+        "zlib": 40
+      },
+      "high_value_95_min_passing": 359,
+      "overall_95_min_passing": 994
+    },
+    "families": {
+      "buffer": {
+        "core": 45,
+        "edge": 6,
+        "high-value": 19,
+        "total": 70
+      },
+      "child_process": {
+        "core": 29,
+        "edge": 5,
+        "high-value": 16,
+        "total": 50
+      },
+      "cluster": {
+        "core": 17,
+        "edge": 3,
+        "high-value": 10,
+        "total": 30
+      },
+      "crypto": {
+        "core": 45,
+        "edge": 7,
+        "high-value": 23,
+        "total": 75
+      },
+      "events": {
+        "core": 41,
+        "edge": 6,
+        "high-value": 18,
+        "total": 65
+      },
+      "fs": {
+        "core": 53,
+        "edge": 9,
+        "high-value": 28,
+        "total": 90
+      },
+      "http": {
+        "core": 46,
+        "edge": 7,
+        "high-value": 32,
+        "total": 85
+      },
+      "net": {
+        "core": 32,
+        "edge": 9,
+        "high-value": 24,
+        "total": 65
+      },
+      "os": {
+        "core": 35,
+        "edge": 5,
+        "high-value": 15,
+        "total": 55
+      },
+      "path": {
+        "core": 48,
+        "edge": 7,
+        "high-value": 21,
+        "total": 76
+      },
+      "querystring": {
+        "core": 32,
+        "edge": 5,
+        "high-value": 13,
+        "total": 50
+      },
+      "stream": {
+        "core": 20,
+        "edge": 3,
+        "high-value": 77,
+        "total": 100
+      },
+      "timers": {
+        "core": 37,
+        "edge": 5,
+        "high-value": 18,
+        "total": 60
+      },
+      "tls": {
+        "core": 19,
+        "edge": 11,
+        "high-value": 30,
+        "total": 60
+      },
+      "url": {
+        "core": 41,
+        "edge": 5,
+        "high-value": 19,
+        "total": 65
+      },
+      "zlib": {
+        "core": 31,
+        "edge": 5,
+        "high-value": 14,
+        "total": 50
+      }
+    },
+    "family_count": 16,
+    "fixture_count_unique": 1046,
+    "total_cases": 1046
+  },
+  "policies": {
+    "balanced": {
+      "policy_mode": "balanced",
+      "reason": "no live corpus observation supplied for policy balanced; never inferred from another policy",
+      "status": "missing_policy_observation"
+    },
+    "legacy-risky": {
+      "corpus_version": "compat-corpus-v2-7b86e9d21758c6d06b8ae0cbc4d79c1b",
+      "dashboard_core_100": {
+        "apis_below_fixture_floor": [
+          "compat:http:createServer"
+        ],
+        "contract_passed": false,
+        "core_100_passed": false,
+        "core_losses": 5,
+        "core_passing": 249,
+        "core_total": 254,
+        "min_fixtures_per_api": 3,
+        "required_core_passing": 254
+      },
+      "dashboard_v1": {
+        "by_band": [
+          {
+            "band": "core",
+            "failing": 5,
+            "meets_target": false,
+            "pass_rate": 0.980315,
+            "passing": 249,
+            "target": 1.0,
+            "total_fixtures": 254
+          },
+          {
+            "band": "edge",
+            "failing": 0,
+            "meets_target": true,
+            "pass_rate": 1.0,
+            "passing": 56,
+            "target": 0.9,
+            "total_fixtures": 56
+          },
+          {
+            "band": "high-value",
+            "failing": 10,
+            "meets_target": true,
+            "pass_rate": 0.96,
+            "passing": 240,
+            "target": 0.95,
+            "total_fixtures": 250
+          }
+        ],
+        "by_family": [
+          {
+            "failing": 0,
+            "family": "buffer",
+            "pass_rate": 1.0,
+            "passing": 30,
+            "tested": 30,
+            "total_behaviors": 30
+          },
+          {
+            "failing": 0,
+            "family": "child_process",
+            "pass_rate": 1.0,
+            "passing": 30,
+            "tested": 30,
+            "total_behaviors": 30
+          },
+          {
+            "failing": 3,
+            "family": "cluster",
+            "pass_rate": 0.85,
+            "passing": 17,
+            "tested": 20,
+            "total_behaviors": 20
+          },
+          {
+            "failing": 9,
+            "family": "crypto",
+            "pass_rate": 0.8,
+            "passing": 36,
+            "tested": 45,
+            "total_behaviors": 45
+          },
+          {
+            "failing": 0,
+            "family": "events",
+            "pass_rate": 1.0,
+            "passing": 30,
+            "tested": 30,
+            "total_behaviors": 30
+          },
+          {
+            "failing": 0,
+            "family": "fs",
+            "pass_rate": 1.0,
+            "passing": 50,
+            "tested": 50,
+            "total_behaviors": 50
+          },
+          {
+            "failing": 0,
+            "family": "http",
+            "pass_rate": 1.0,
+            "passing": 50,
+            "tested": 50,
+            "total_behaviors": 50
+          },
+          {
+            "failing": 1,
+            "family": "net",
+            "pass_rate": 0.975,
+            "passing": 39,
+            "tested": 40,
+            "total_behaviors": 40
+          },
+          {
+            "failing": 0,
+            "family": "os",
+            "pass_rate": 1.0,
+            "passing": 30,
+            "tested": 30,
+            "total_behaviors": 30
+          },
+          {
+            "failing": 0,
+            "family": "path",
+            "pass_rate": 1.0,
+            "passing": 35,
+            "tested": 35,
+            "total_behaviors": 35
+          },
+          {
+            "failing": 0,
+            "family": "querystring",
+            "pass_rate": 1.0,
+            "passing": 20,
+            "tested": 20,
+            "total_behaviors": 20
+          },
+          {
+            "failing": 1,
+            "family": "stream",
+            "pass_rate": 0.984615,
+            "passing": 64,
+            "tested": 65,
+            "total_behaviors": 65
+          },
+          {
+            "failing": 0,
+            "family": "timers",
+            "pass_rate": 1.0,
+            "passing": 30,
+            "tested": 30,
+            "total_behaviors": 30
+          },
+          {
+            "failing": 0,
+            "family": "tls",
+            "pass_rate": 1.0,
+            "passing": 40,
+            "tested": 40,
+            "total_behaviors": 40
+          },
+          {
+            "failing": 1,
+            "family": "url",
+            "pass_rate": 0.96,
+            "passing": 24,
+            "tested": 25,
+            "total_behaviors": 25
+          },
+          {
+            "failing": 0,
+            "family": "zlib",
+            "pass_rate": 1.0,
+            "passing": 20,
+            "tested": 20,
+            "total_behaviors": 20
+          }
+        ],
+        "overall": {
+          "failing": 15,
+          "pass_rate": 0.973214,
+          "passing": 545,
+          "tested": 560,
+          "total_behaviors": 560
+        },
+        "regressions": [],
+        "schema_version": "1.0",
+        "timestamp": "2026-11-18T17:10:22.324477969+00:00"
+      },
+      "first_failures": [
+        {
+          "band": "core",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::cluster::0012",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::cluster::0015",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::cluster::0016",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "core",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0022",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "core",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0024",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0025",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "core",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0026",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0027",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0028",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0041",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "core",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0042",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::crypto::0043",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::net::0032",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::stream::0023",
+          "now": "fail",
+          "previously": "pass"
+        },
+        {
+          "band": "high-value",
+          "first_failed": "2026-11-18T17:10:22.324477969+00:00",
+          "fixture_id": "tc::url::0024",
+          "now": "fail",
+          "previously": "pass"
+        }
+      ],
+      "l1_floors": {
+        "core": {
+          "deficit": 3,
+          "passed": false,
+          "passing": 249,
+          "required_min_passing": 252,
+          "scope": "band:core",
+          "total": 254
+        },
+        "edge": {
+          "deficit": 0,
+          "passed": true,
+          "passing": 56,
+          "required_min_passing": 51,
+          "scope": "band:edge",
+          "total": 56
+        },
+        "failing_scopes": [
+          "band:core"
+        ],
+        "families": [
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 30,
+            "required_min_passing": 24,
+            "scope": "family:buffer",
+            "total": 30
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 30,
+            "required_min_passing": 24,
+            "scope": "family:child_process",
+            "total": 30
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 17,
+            "required_min_passing": 16,
+            "scope": "family:cluster",
+            "total": 20
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 36,
+            "required_min_passing": 36,
+            "scope": "family:crypto",
+            "total": 45
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 30,
+            "required_min_passing": 24,
+            "scope": "family:events",
+            "total": 30
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 50,
+            "required_min_passing": 40,
+            "scope": "family:fs",
+            "total": 50
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 50,
+            "required_min_passing": 40,
+            "scope": "family:http",
+            "total": 50
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 39,
+            "required_min_passing": 32,
+            "scope": "family:net",
+            "total": 40
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 30,
+            "required_min_passing": 24,
+            "scope": "family:os",
+            "total": 30
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 35,
+            "required_min_passing": 28,
+            "scope": "family:path",
+            "total": 35
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 20,
+            "required_min_passing": 16,
+            "scope": "family:querystring",
+            "total": 20
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 64,
+            "required_min_passing": 52,
+            "scope": "family:stream",
+            "total": 65
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 30,
+            "required_min_passing": 24,
+            "scope": "family:timers",
+            "total": 30
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 40,
+            "required_min_passing": 32,
+            "scope": "family:tls",
+            "total": 40
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 24,
+            "required_min_passing": 20,
+            "scope": "family:url",
+            "total": 25
+          },
+          {
+            "deficit": 0,
+            "passed": true,
+            "passing": 20,
+            "required_min_passing": 16,
+            "scope": "family:zlib",
+            "total": 20
+          }
+        ],
+        "high_value": {
+          "deficit": 0,
+          "passed": true,
+          "passing": 240,
+          "required_min_passing": 238,
+          "scope": "band:high-value",
+          "total": 250
+        },
+        "l1_passed": false,
+        "overall": {
+          "deficit": 0,
+          "passed": true,
+          "passing": 545,
+          "required_min_passing": 532,
+          "scope": "overall",
+          "total": 560
+        }
+      },
+      "overlapping_gains": {
+        "dashboard_core_100_deficit": 5,
+        "edge_deficit": 0,
+        "family_deficits": {},
+        "gains_inferred": false,
+        "high_value_additional_gains_required": 0,
+        "high_value_deficit": 0,
+        "l1_core_deficit": 3,
+        "min_joint_gains_l1_plus_core100_no_regression": 5,
+        "min_targeted_l1_gains_no_regression": 3,
+        "non_core_family_additional_gains_for_joint": 0,
+        "overall_deficit": 0
+      },
+      "policy_mode": "legacy-risky",
+      "raw_counts": {
+        "errored": 0,
+        "failed": 15,
+        "missing_or_skipped_reasons": {},
+        "passed": 545,
+        "skipped": 0,
+        "total": 560
+      },
+      "reference_runtime_versions": {
+        "bun": "1.4.4",
+        "node": "v26.3.0"
+      },
+      "status": "observed",
+      "trend_30d": {
+        "avg_pass_rate": 0.973214,
+        "comparable_points": 1,
+        "delta_from_previous": null,
+        "skipped_incomparable_points": 0,
+        "window_days": 30
+      },
+      "trend_7d": {
+        "avg_pass_rate": 0.973214,
+        "comparable_points": 1,
+        "delta_from_previous": null,
+        "skipped_incomparable_points": 0,
+        "window_days": 7
+      },
+      "view_digest": "sha256:5612977e191456a38b5f27c8e6c7212277f387ad909927d531e678081cbc176d"
+    },
+    "strict": {
+      "policy_mode": "strict",
+      "reason": "no live corpus observation supplied for policy strict; never inferred from another policy",
+      "status": "missing_policy_observation"
+    }
+  },
+  "registry_binding": {
+    "behavior_count": 25,
+    "below_three_fixture_floor": [
+      {
+        "band": "high-value",
+        "fixture_count": 1,
+        "id": "compat:http:createServer"
+      }
+    ],
+    "scope_counts": {
+      "actual_stub": 2,
+      "measured_subset": 17,
+      "policy_diverged_unsafe": 6
+    },
+    "status": "PASS",
+    "unresolved_stubs": [
+      {
+        "band": "core",
+        "id": "compat:process:env",
+        "oracle_status": "pending"
+      },
+      {
+        "band": "core",
+        "id": "compat:module:resolve",
+        "oracle_status": "pending"
+      }
+    ],
+    "whole_api_certified_count": 0
+  },
+  "release_blocked": true,
+  "release_blockers": [
+    "unresolved_registry_stubs:2",
+    "apis_below_3_fixture_floor:compat:http:createServer",
+    "l1_floor_failed:legacy-risky:band:core",
+    "core_100_contract_failed:legacy-risky:core_losses=5",
+    "missing_policy_observation:balanced",
+    "missing_policy_observation:strict"
+  ],
+  "release_qualification_verdict": "RED",
+  "schema_version": "franken-node/compatibility-dashboard/v2"
+}

@@ -68,6 +68,32 @@
           "reviewer": {
             "type": ["string", "null"],
             "description": "Who approved the divergence."
+          },
+          "spec_ref": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Versioned spec or contract citation justifying this divergence."
+          },
+          "policy_profiles": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": ["strict", "balanced", "legacy-risky"]
+            },
+            "description": "Runtime policies governed by this divergence entry."
+          },
+          "signature": {
+            "type": "object",
+            "required": ["algorithm", "signer_key_id", "signer_public_key_hex", "signature_hex"],
+            "properties": {
+              "algorithm": {"const": "ed25519"},
+              "signer_key_id": {"type": "string", "minLength": 1},
+              "signer_public_key_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "signature_hex": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": false

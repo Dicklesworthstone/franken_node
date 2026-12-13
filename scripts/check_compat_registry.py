@@ -400,6 +400,138 @@ def check_error_parity_table() -> dict:
     return check
 
 
+def _load_corpus_fixture_ids() -> set[str]:
+    corpus_root = ROOT / "crates" / "franken-node" / "tests" / "fixtures" / "compat_corpus"
+    ids: set[str] = set()
+    if not corpus_root.is_dir():
+        return ids
+    for path in sorted(corpus_root.rglob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        cases = payload.get("cases") or payload.get("tests") or (payload if isinstance(payload, list) else [])
+        if isinstance(cases, list):
+            for case in cases:
+                if isinstance(case, dict):
+                    tid = case.get("id") or case.get("test_id")
+                    if isinstance(tid, str) and tid:
+                        ids.add(tid)
+    return ids
+
+
+def check_corpus_and_divergence_bindings(
+    registry_data: dict | None = None,
+    ledger_data: dict | None = None,
+    corpus_ids: set[str] | None = None,
+) -> dict:
+    """REG-BINDINGS: Bind operations to specs, policies, real corpus fixture IDs,
+    runtime versions, and signed divergences; flag unresolved stubs and <3-fixture APIs."""
+    check = {
+        "id": "REG-BINDINGS",
+        "status": "PASS",
+        "details": {
+            "errors": [],
+            "unresolved_stubs": [],
+            "below_three_fixture_floor": [],
+            "scope_counts": {"measured_subset": 0, "actual_stub": 0, "policy_diverged_unsafe": 0},
+        },
+    }
+    if registry_data is None:
+        registry_data, err = load_registry()
+        if err:
+            check["status"] = "FAIL"
+            check["details"]["error"] = err
+            return check
+    if ledger_data is None:
+        ledger_path = ROOT / "docs" / "DIVERGENCE_LEDGER.json"
+        ledger_data = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.is_file() else {"entries": []}
+    if corpus_ids is None:
+        corpus_ids = _load_corpus_fixture_ids()
+
+    ledger_by_id = {
+        e.get("id"): e for e in ledger_data.get("entries", []) if isinstance(e, dict) and e.get("id")
+    }
+    valid_scopes = {"measured_subset", "actual_stub", "policy_diverged_unsafe"}
+    required_policies = {"legacy-risky", "balanced", "strict"}
+
+    for entry in registry_data.get("behaviors", []):
+        bid = entry.get("id", "<missing>")
+        scope = entry.get("implementation_scope")
+        if scope not in valid_scopes:
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: invalid or missing implementation_scope={scope!r}")
+            continue
+        check["details"]["scope_counts"][scope] += 1
+
+        # A passing fixture subset must NEVER certify an entire API
+        if entry.get("whole_api_certified") is not False:
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: whole_api_certified must be explicitly false")
+
+        if not str(entry.get("spec_version", "")).strip():
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: missing spec_version")
+
+        pol_sup = entry.get("policy_support")
+        if not isinstance(pol_sup, dict) or set(pol_sup.keys()) != required_policies:
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: policy_support must cover {sorted(required_policies)}")
+
+        obs_ver = entry.get("observed_runtime_versions")
+        if not isinstance(obs_ver, dict) or not {"node", "bun", "franken_node"}.issubset(obs_ver.keys()):
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: observed_runtime_versions must pin node/bun/franken_node")
+
+        fids = entry.get("fixture_ids")
+        if not isinstance(fids, list) or len(fids) != len(set(fids)):
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: fixture_ids must be a list of unique IDs")
+            fids = []
+
+        unknown_fids = [fid for fid in fids if corpus_ids and fid not in corpus_ids]
+        if unknown_fids:
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: unknown corpus fixture_ids={unknown_fids}")
+
+        fref = entry.get("fixture_ref")
+        if fref is not None and not (ROOT / fref).is_file():
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: fixture_ref path missing: {fref}")
+
+        if scope == "measured_subset":
+            if not fids or fref is None:
+                check["status"] = "FAIL"
+                check["details"]["errors"].append(f"{bid}: measured_subset requires non-empty fixture_ids and fixture_ref")
+            if entry.get("band") in ("core", "high-value") and len(fids) < 3:
+                check["details"]["below_three_fixture_floor"].append(
+                    {"id": bid, "band": entry.get("band"), "fixture_count": len(fids)}
+                )
+        elif scope == "actual_stub":
+            check["details"]["unresolved_stubs"].append(
+                {"id": bid, "band": entry.get("band"), "oracle_status": entry.get("oracle_status")}
+            )
+            if entry.get("oracle_status") == "validated":
+                check["status"] = "FAIL"
+                check["details"]["errors"].append(f"{bid}: actual_stub cannot claim oracle_status=validated")
+        elif scope == "policy_diverged_unsafe":
+            div_ids = entry.get("divergence_ids") or []
+            if not div_ids:
+                check["status"] = "FAIL"
+                check["details"]["errors"].append(f"{bid}: policy_diverged_unsafe must cite reviewed divergence_ids")
+            for did in div_ids:
+                if did not in ledger_by_id:
+                    check["status"] = "FAIL"
+                    check["details"]["errors"].append(f"{bid}: unknown divergence_id={did}")
+                elif ledger_by_id[did].get("behavior_id") != bid:
+                    check["status"] = "FAIL"
+                    check["details"]["errors"].append(
+                        f"{bid}: divergence {did} links to {ledger_by_id[did].get('behavior_id')!r}"
+                    )
+
+    return check
+
+
 def build_report(timestamp: str) -> dict:
     checks = [
         check_registry_exists(),
@@ -410,6 +542,7 @@ def build_report(timestamp: str) -> dict:
         check_band_coverage(),
         check_first_tranche_contracts(),
         check_error_parity_table(),
+        check_corpus_and_divergence_bindings(),
     ]
 
     failing = [c for c in checks if c["status"] == "FAIL"]

@@ -2191,6 +2191,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--max-age-hours", type=float)
     parser.add_argument("--section-14-report", type=Path)
     parser.add_argument("--candidate-qualification-report", type=Path)
+    parser.add_argument("--compat-dashboard", type=Path)
+    parser.add_argument("--compat-scoreboard", type=Path)
     parser.add_argument("--jsonl-out", type=Path)
     args = parser.parse_args(argv)
 
@@ -2457,6 +2459,32 @@ def verify_candidate_qualification_for_dsr(
     }
 
 
+def verify_compat_dashboard_digest_for_dsr(
+    dashboard_path: Path,
+    scoreboard_path: Path,
+    *,
+    require_green: bool = False,
+) -> dict:
+    """Route /dsr release verification and public scoreboard to the exact same dashboard_digest."""
+    from scripts import check_compat_dashboard as cd
+
+    routing = cd.verify_dashboard_and_scoreboard_digest(dashboard_path, scoreboard_path)
+    errors = list(routing.get("details", {}).get("errors") or [])
+    rel_verdict = routing.get("details", {}).get("release_qualification_verdict") or "RED"
+    if require_green and rel_verdict != "GREEN":
+        errors.append(f"compat dashboard release_qualification_verdict={rel_verdict} (expected GREEN)")
+    ok = routing.get("status") == "PASS" and len(errors) == 0
+    return {
+        "present": dashboard_path.is_file() and scoreboard_path.is_file(),
+        "digest_match": routing.get("status") == "PASS",
+        "dashboard_digest": routing.get("details", {}).get("dashboard_digest"),
+        "scoreboard_digest": routing.get("details", {}).get("scoreboard_digest"),
+        "release_qualification_verdict": rel_verdict,
+        "qualified": ok,
+        "errors": errors,
+    }
+
+
 def main(argv: list[str] | None = None):
     logger = configure_test_logging("check_oracle_close_condition")
     args = _parse_args(sys.argv[1:] if argv is None else argv)
@@ -2709,6 +2737,22 @@ def main(argv: list[str] | None = None):
                 }
             )
 
+    compat_dashboard_routing = None
+    if args.compat_dashboard is not None or args.compat_scoreboard is not None:
+        dash_p = args.compat_dashboard or (ROOT / "artifacts" / "dashboard" / "compatibility_dashboard.json")
+        board_p = args.compat_scoreboard or (ROOT / "artifacts" / "dashboard" / "compatibility_scoreboard.json")
+        compat_dashboard_routing = verify_compat_dashboard_digest_for_dsr(
+            dash_p, board_p, require_green=bool(args.release_mode)
+        )
+        if not compat_dashboard_routing["qualified"]:
+            failing.append(
+                {
+                    "dimension": "compat_dashboard_digest",
+                    "label": "Compatibility Dashboard & Public Scoreboard Digest Routing",
+                    "reason": "; ".join(compat_dashboard_routing["errors"]),
+                }
+            )
+
     verdict = "PASS" if not failing else "FAIL"
 
     report = {
@@ -2738,6 +2782,7 @@ def main(argv: list[str] | None = None):
         "dsr_verification": dsr_verification if args.release_mode else None,
         "section_14_qualification": section_14_qualification,
         "candidate_qualification": candidate_qualification,
+        "compat_dashboard_routing": compat_dashboard_routing,
         "dimensions": {
             k: {
                 "present": v["present"],

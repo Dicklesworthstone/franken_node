@@ -1,0 +1,20 @@
+{
+  "id": "fixture:module:resolve:relative-file",
+  "api_family": "module",
+  "api_name": "resolve",
+  "band": "core",
+  "description": "Resolve extensionless relative CommonJS module specifier to .js file",
+  "input": {
+    "args": ["./helper"],
+    "files": {
+      "helper.js": "module.exports = { ok: true };\n"
+    }
+  },
+  "expected_output": {
+    "return_value": "helper.js",
+    "error": null,
+    "side_effects": null
+  },
+  "oracle_source": "node-v26.3.0",
+  "tags": ["core", "module", "resolve", "relative"]
+}

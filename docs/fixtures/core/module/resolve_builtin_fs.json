@@ -1,0 +1,18 @@
+{
+  "id": "fixture:module:resolve:builtin-fs",
+  "api_family": "module",
+  "api_name": "resolve",
+  "band": "core",
+  "description": "Resolve Node.js core builtin module specifier 'fs'",
+  "input": {
+    "args": ["fs"],
+    "env": {}
+  },
+  "expected_output": {
+    "return_value": "fs",
+    "error": null,
+    "side_effects": null
+  },
+  "oracle_source": "node-v26.3.0",
+  "tags": ["core", "module", "resolve", "builtin"]
+}

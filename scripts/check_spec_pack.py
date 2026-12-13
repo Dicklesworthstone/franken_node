@@ -69,14 +69,21 @@ def check_feature_parity_content() -> dict:
     if not path.exists():
         check["status"] = "FAIL"
         return check
-    text = path.read_text().lower()
-    has_family = "api family" in text or "by api" in text
-    has_band = "band" in text
-    has_status = "stub" in text or "native" in text
+    text = path.read_text()
+    lower = text.lower()
+    has_family = "api family" in lower or "by api" in lower
+    has_band = "band" in lower
+    has_status = "stub" in lower or "native" in lower
+    is_stale_template = "| total tracked behaviors | 5 |" in lower or "status**: template" in lower
+    has_1046_cut = "1046" in text and "571" in text and "377" in text and "98" in text
+    has_dual_floor = "566/571" in text and "571/571" in text and "42" in text
     check["details"]["has_family_tracking"] = has_family
     check["details"]["has_band_tracking"] = has_band
     check["details"]["has_status_tracking"] = has_status
-    if not all([has_family, has_band, has_status]):
+    check["details"]["is_stale_five_row_template"] = is_stale_template
+    check["details"]["has_1046_corpus_reconciliation"] = has_1046_cut
+    check["details"]["has_dual_l1_and_core100_reconciliation"] = has_dual_floor
+    if not all([has_family, has_band, has_status, not is_stale_template, has_1046_cut, has_dual_floor]):
         check["status"] = "FAIL"
     return check
 

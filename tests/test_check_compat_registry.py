@@ -154,3 +154,19 @@ def test_checked_in_evidence_cites_primary_registry_implementation():
     assert evidence["evidence_paths"]["primary_registry"] == "docs/COMPATIBILITY_REGISTRY.json"
     assert evidence["evidence_paths"]["verifier"] == "scripts/check_compat_registry.py"
     assert evidence["evidence_paths"]["regression_tests"] == "tests/test_check_compat_registry.py"
+
+
+def test_registry_bindings_flag_stubs_and_reject_whole_api_claim():
+    from check_compat_registry import check_corpus_and_divergence_bindings
+
+    res = check_corpus_and_divergence_bindings()
+    assert res["status"] == "PASS"
+    assert len(res["details"]["unresolved_stubs"]) == 2
+    assert any(x["id"] == "compat:http:createServer" for x in res["details"]["below_three_fixture_floor"])
+
+    # Negative: whole_api_certified=True must fail closed
+    bad = json.loads((ROOT / "docs" / "COMPATIBILITY_REGISTRY.json").read_text(encoding="utf-8"))
+    bad["behaviors"][0]["whole_api_certified"] = True
+    bad_res = check_corpus_and_divergence_bindings(registry_data=bad)
+    assert bad_res["status"] == "FAIL"
+

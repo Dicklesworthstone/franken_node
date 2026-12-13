@@ -155,6 +155,59 @@
               "enum": ["capability", "ssrf", "profile"]
             },
             "description": "Policy gates that must pass before invoking this operation."
+          },
+          "spec_version": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pinned specification/contract revision binding this operation."
+          },
+          "fixture_ids": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^tc::[a-z_]+::[0-9]{4,}$"
+            },
+            "description": "Explicit committed compat-corpus fixture IDs backing this operation."
+          },
+          "implementation_scope": {
+            "type": "string",
+            "enum": ["measured_subset", "actual_stub", "policy_diverged_unsafe"],
+            "description": "Distinguishes measured fixture subsets from actual stubs and unsafe policy divergences. Never implies whole-API certification."
+          },
+          "whole_api_certified": {
+            "type": "boolean",
+            "const": false,
+            "description": "A passing fixture subset never certifies an entire API surface."
+          },
+          "policy_support": {
+            "type": "object",
+            "required": ["legacy-risky", "balanced", "strict"],
+            "properties": {
+              "legacy-risky": {"type": "string"},
+              "balanced": {"type": "string"},
+              "strict": {"type": "string"}
+            },
+            "additionalProperties": false
+          },
+          "observed_runtime_versions": {
+            "type": "object",
+            "required": ["node", "bun", "franken_node"],
+            "properties": {
+              "node": {"type": "string"},
+              "bun": {"type": "string"},
+              "franken_node": {"type": "string"}
+            },
+            "additionalProperties": false
+          },
+          "divergence_ids": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^DIV-\\d{3,}$"
+            },
+            "description": "Reviewed divergence ledger entries linked to this operation."
           }
         },
         "additionalProperties": false

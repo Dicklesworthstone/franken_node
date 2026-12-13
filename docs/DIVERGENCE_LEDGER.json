@@ -3,7 +3,7 @@
   "entries": [
     {
       "id": "DIV-001",
-      "behavior_id": null,
+      "behavior_id": "compat:process:binding",
       "api_family": "process",
       "api_name": "process.binding",
       "band": "unsafe",
@@ -13,11 +13,19 @@
       "risk_tier": "low",
       "status": "accepted",
       "timestamp": "2025-01-15T00:00:00+00:00",
-      "reviewer": "Dicklesworthstone"
+      "reviewer": "Dicklesworthstone",
+      "spec_ref": "docs/specs/section_10_2/bd-38l_contract.md#DIV-001",
+      "policy_profiles": ["strict", "balanced", "legacy-risky"],
+      "signature": {
+        "algorithm": "ed25519",
+        "signer_key_id": "franken-node-divergence-ledger-review-v1",
+        "signer_public_key_hex": "488e69d1721a3d1d1fdb019d9244f5a2c76ca4a0a93906759774ea35fa834d40",
+        "signature_hex": "a735aabd2d60e496fa79f879b78db8cd6d0e25ad11e8352affaf67ee93b3da904815da29217768cdd6ecceb16c93d622ce90181e3773f885f5b57ea4d048cd03"
+      }
     },
     {
       "id": "DIV-002",
-      "behavior_id": null,
+      "behavior_id": "compat:vm:runInNewContext",
       "api_family": "vm",
       "api_name": "vm.runInNewContext",
       "band": "unsafe",
@@ -27,11 +35,19 @@
       "risk_tier": "medium",
       "status": "accepted",
       "timestamp": "2025-01-15T00:00:00+00:00",
-      "reviewer": "Dicklesworthstone"
+      "reviewer": "Dicklesworthstone",
+      "spec_ref": "docs/specs/section_10_2/bd-38l_contract.md#DIV-002",
+      "policy_profiles": ["strict", "balanced", "legacy-risky"],
+      "signature": {
+        "algorithm": "ed25519",
+        "signer_key_id": "franken-node-divergence-ledger-review-v1",
+        "signer_public_key_hex": "488e69d1721a3d1d1fdb019d9244f5a2c76ca4a0a93906759774ea35fa834d40",
+        "signature_hex": "4836923295a180a3bd63cfd5dab7a1a77fe1edaa97001966708e09c7e77931490d0b8ec1853fcab083330f0d1a9ba8b6a087442a64a9b4a659d20953d1885e08"
+      }
     },
     {
       "id": "DIV-003",
-      "behavior_id": null,
+      "behavior_id": "compat:child_process:exec",
       "api_family": "child_process",
       "api_name": "child_process.exec",
       "band": "unsafe",
@@ -41,11 +57,19 @@
       "risk_tier": "high",
       "status": "accepted",
       "timestamp": "2026-05-13T00:00:00+00:00",
-      "reviewer": "SnowyBeaver"
+      "reviewer": "SnowyBeaver",
+      "spec_ref": "docs/specs/section_10_2/bd-38l_contract.md#DIV-003",
+      "policy_profiles": ["strict", "balanced", "legacy-risky"],
+      "signature": {
+        "algorithm": "ed25519",
+        "signer_key_id": "franken-node-divergence-ledger-review-v1",
+        "signer_public_key_hex": "488e69d1721a3d1d1fdb019d9244f5a2c76ca4a0a93906759774ea35fa834d40",
+        "signature_hex": "6c5663173a7984a8162a8dd38814752d325d68525af60f8a907fd11bd355c46e0953f73f8271b7229c8f24e46eea8d1197446e64719ea64ceab8d7ca48d0220e"
+      }
     },
     {
       "id": "DIV-004",
-      "behavior_id": null,
+      "behavior_id": "compat:child_process:spawn",
       "api_family": "child_process",
       "api_name": "child_process.spawn",
       "band": "unsafe",
@@ -55,11 +79,19 @@
       "risk_tier": "high",
       "status": "accepted",
       "timestamp": "2026-05-13T00:00:00+00:00",
-      "reviewer": "SnowyBeaver"
+      "reviewer": "SnowyBeaver",
+      "spec_ref": "docs/specs/section_10_2/bd-38l_contract.md#DIV-004",
+      "policy_profiles": ["strict", "balanced", "legacy-risky"],
+      "signature": {
+        "algorithm": "ed25519",
+        "signer_key_id": "franken-node-divergence-ledger-review-v1",
+        "signer_public_key_hex": "488e69d1721a3d1d1fdb019d9244f5a2c76ca4a0a93906759774ea35fa834d40",
+        "signature_hex": "8524a44871409acc74521c2b60fe8ec36b8c91903811af0e5db3ca666b922ad541c08c1c9909652834a85d107a29e5fba2abac871884529d134fb4eda4ee6107"
+      }
     },
     {
       "id": "DIV-005",
-      "behavior_id": null,
+      "behavior_id": "compat:javascript:eval",
       "api_family": "javascript",
       "api_name": "eval",
       "band": "unsafe",
@@ -69,11 +101,19 @@
       "risk_tier": "high",
       "status": "accepted",
       "timestamp": "2026-05-13T00:00:00+00:00",
-      "reviewer": "SnowyBeaver"
+      "reviewer": "SnowyBeaver",
+      "spec_ref": "docs/specs/section_10_2/bd-38l_contract.md#DIV-005",
+      "policy_profiles": ["strict", "balanced", "legacy-risky"],
+      "signature": {
+        "algorithm": "ed25519",
+        "signer_key_id": "franken-node-divergence-ledger-review-v1",
+        "signer_public_key_hex": "488e69d1721a3d1d1fdb019d9244f5a2c76ca4a0a93906759774ea35fa834d40",
+        "signature_hex": "b6e4b287d0a33a4a96090b8d06ae5027cc16473b24237862c318260847bc65c4d63e0d52cc7d50b0f430f92a0e02d999058dbeaed11805e36a65259e908e0f05"
+      }
     },
     {
       "id": "DIV-006",
-      "behavior_id": null,
+      "behavior_id": "compat:native_addons:require_native_addon",
       "api_family": "native_addons",
       "api_name": "require_native_addon",
       "band": "unsafe",
@@ -83,7 +123,15 @@
       "risk_tier": "critical",
       "status": "accepted",
       "timestamp": "2026-05-13T00:00:00+00:00",
-      "reviewer": "SnowyBeaver"
+      "reviewer": "SnowyBeaver",
+      "spec_ref": "docs/specs/section_10_2/bd-38l_contract.md#DIV-006",
+      "policy_profiles": ["strict", "balanced", "legacy-risky"],
+      "signature": {
+        "algorithm": "ed25519",
+        "signer_key_id": "franken-node-divergence-ledger-review-v1",
+        "signer_public_key_hex": "488e69d1721a3d1d1fdb019d9244f5a2c76ca4a0a93906759774ea35fa834d40",
+        "signature_hex": "5daa3ec6b74dc5aea9aeab135e7c2f52e0a4cc0219c06e1f18b8775b22419da67b6c0ae232dbff3d51b219e2545e118b0a345b6b141ccc14b4c57cae32cf370a"
+      }
     }
   ]
 }

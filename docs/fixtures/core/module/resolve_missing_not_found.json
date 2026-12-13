@@ -1,0 +1,21 @@
+{
+  "id": "fixture:module:resolve:missing-not-found",
+  "api_family": "module",
+  "api_name": "resolve",
+  "band": "core",
+  "description": "Throw MODULE_NOT_FOUND when resolving nonexistent relative module",
+  "input": {
+    "args": ["./definitely-missing-module-xyz"],
+    "env": {}
+  },
+  "expected_output": {
+    "return_value": null,
+    "error": {
+      "code": "MODULE_NOT_FOUND",
+      "name": "Error"
+    },
+    "side_effects": null
+  },
+  "oracle_source": "node-v26.3.0",
+  "tags": ["core", "module", "resolve", "error"]
+}

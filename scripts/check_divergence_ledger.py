@@ -263,6 +263,98 @@ def check_unique_ids() -> dict:
     return check
 
 
+DIV_SIGNATURE_DOMAIN = b"frankenengine-verifier-sdk:divergence-ledger-entry:v1:"
+DIV_SEED_PREIMAGE = b"frankenengine-verifier-sdk:divergence-ledger-review-key:v1"
+DIV_SIGNER_KEY_ID = "franken-node-divergence-ledger-review-v1"
+
+
+def _expected_divergence_public_key_hex() -> str:
+    import hashlib
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.from_private_bytes(hashlib.sha256(DIV_SEED_PREIMAGE).digest())
+    return priv.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ).hex()
+
+
+def check_behavior_id_bindings(ledger_data: dict | None = None, registry_data: dict | None = None) -> dict:
+    """DIV-BEHAVIOR-BINDINGS: Accepted divergences must bind to real registry behavior_ids."""
+    check = {"id": "DIV-BEHAVIOR-BINDINGS", "status": "PASS", "details": {"errors": [], "bound": 0}}
+    if ledger_data is None:
+        ledger_data, err = load_ledger()
+        if err:
+            check["status"] = "FAIL"
+            check["details"]["error"] = err
+            return check
+    if registry_data is None:
+        reg_path = ROOT / "docs" / "COMPATIBILITY_REGISTRY.json"
+        registry_data = json.loads(reg_path.read_text(encoding="utf-8")) if reg_path.is_file() else {"behaviors": []}
+
+    reg_ids = {b.get("id") for b in registry_data.get("behaviors", []) if isinstance(b, dict) and b.get("id")}
+    for entry in ledger_data.get("entries", []):
+        did = entry.get("id", "<missing>")
+        bid = entry.get("behavior_id")
+        if entry.get("status") == "accepted":
+            if not isinstance(bid, str) or not bid.strip():
+                check["status"] = "FAIL"
+                check["details"]["errors"].append(f"{did}: accepted divergence has null/empty behavior_id")
+            elif bid not in reg_ids:
+                check["status"] = "FAIL"
+                check["details"]["errors"].append(f"{did}: behavior_id {bid!r} not found in COMPATIBILITY_REGISTRY.json")
+            else:
+                check["details"]["bound"] += 1
+    return check
+
+
+def check_signed_divergences(ledger_data: dict | None = None) -> dict:
+    """DIV-SIGNATURES: Accepted divergences must carry valid Ed25519 review signatures."""
+    import hmac
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    check = {"id": "DIV-SIGNATURES", "status": "PASS", "details": {"errors": [], "verified": 0}}
+    if ledger_data is None:
+        ledger_data, err = load_ledger()
+        if err:
+            check["status"] = "FAIL"
+            check["details"]["error"] = err
+            return check
+
+    expected_pub = _expected_divergence_public_key_hex()
+    for entry in ledger_data.get("entries", []):
+        did = entry.get("id", "<missing>")
+        if entry.get("status") != "accepted":
+            continue
+        sig = entry.get("signature")
+        if not isinstance(sig, dict):
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{did}: missing Ed25519 signature block")
+            continue
+        if sig.get("algorithm") != "ed25519" or sig.get("signer_key_id") != DIV_SIGNER_KEY_ID:
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{did}: invalid signature algorithm or signer_key_id")
+            continue
+        pub_hex = str(sig.get("signer_public_key_hex", ""))
+        if not hmac.compare_digest(pub_hex, expected_pub):
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{did}: signer public key mismatch")
+            continue
+        unsigned = {k: v for k, v in entry.items() if k != "signature"}
+        canon = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        msg = DIV_SIGNATURE_DOMAIN + len(canon).to_bytes(8, "little") + canon
+        try:
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex)).verify(
+                bytes.fromhex(str(sig.get("signature_hex", ""))), msg
+            )
+            check["details"]["verified"] += 1
+        except (InvalidSignature, ValueError):
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{did}: invalid Ed25519 signature")
+    return check
+
+
 def main():
     configure_test_logging("check_divergence_ledger")
     json_output = "--json" in sys.argv
@@ -277,6 +369,8 @@ def main():
         check_entry_fields(),
         check_rationale_present(),
         check_unique_ids(),
+        check_behavior_id_bindings(),
+        check_signed_divergences(),
     ]
 
     failing = [c for c in checks if c["status"] == "FAIL"]

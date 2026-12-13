@@ -28,6 +28,7 @@ LEGACY_FIXTURE_DIR = ROOT / "docs" / "fixtures"
 CAPTURE_DIR = ROOT / "scripts" / "captures"
 SCHEMA_PATH = ROOT / "schemas" / "compatibility_fixture.schema.json"
 REGISTRY_PATH = ROOT / "docs" / "COMPATIBILITY_REGISTRY.json"
+LEDGER_PATH = ROOT / "docs" / "DIVERGENCE_LEDGER.json"
 
 ID_PATTERN = re.compile(r"^fixture:[a-z_]+:[a-zA-Z_]+:[a-z0-9_-]+$")
 VALID_BANDS = {"core", "high-value", "edge", "unsafe"}
@@ -146,9 +147,62 @@ def check_band_coverage(fixtures: list[dict]) -> dict:
     return check
 
 
+def _load_manifest_case_ids(manifest_path: Path) -> set[str]:
+    """Load verified case IDs (whose fixture .js files exist) from a compat_corpus manifest."""
+    if not manifest_path.is_file():
+        return set()
+    try:
+        data = json.loads(manifest_path.read_text())
+    except json.JSONDecodeError:
+        return set()
+    cases = data.get("cases", []) if isinstance(data, dict) else []
+    verified: set[str] = set()
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        cid = case.get("id")
+        rel_file = case.get("file")
+        if isinstance(cid, str) and cid:
+            if isinstance(rel_file, str) and rel_file:
+                if (manifest_path.parent / rel_file).is_file():
+                    verified.add(cid)
+            else:
+                verified.add(cid)
+    return verified
+
+
+def _load_ledger_index() -> dict[str, dict]:
+    """Load divergence ledger entries indexed by divergence id."""
+    if not LEDGER_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(LEDGER_PATH.read_text())
+    except json.JSONDecodeError:
+        return {}
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        entries = data.get("divergences", [])
+    return {
+        entry["id"]: entry
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+
+
 def check_registry_alignment(fixtures: list[dict]) -> dict:
-    """Verify core registry entries have corresponding fixtures."""
-    check = {"id": "CORPUS-REGISTRY", "status": "PASS", "details": {"covered": [], "missing": []}}
+    """Verify registry entries align with docs/fixtures, compat_corpus manifests, or divergence ledger."""
+    check = {
+        "id": "CORPUS-REGISTRY",
+        "status": "PASS",
+        "details": {
+            "covered": [],
+            "doc_fixture_covered": [],
+            "corpus_covered": [],
+            "diverged_unsafe": [],
+            "broken_corpus_bindings": [],
+            "missing": [],
+        },
+    }
     if not REGISTRY_PATH.exists():
         check["status"] = "FAIL"
         check["details"]["registry_exists"] = False
@@ -157,15 +211,66 @@ def check_registry_alignment(fixtures: list[dict]) -> dict:
     registry = json.loads(REGISTRY_PATH.read_text())
     entries = registry.get("behaviors", [])
     fixture_apis = {(fx["api_family"], fx["api_name"]) for fx in fixtures}
+    ledger_index = _load_ledger_index()
+    manifest_cache: dict[Path, set[str]] = {}
 
     for entry in entries:
         family = entry.get("api_family", "")
         api = entry.get("api_name", "")
-        if (family, api) in fixture_apis:
-            check["details"]["covered"].append(f"{family}:{api}")
+        key = f"{family}:{api}"
+        band = entry.get("band", "")
+        fixture_ref = entry.get("fixture_ref")
+        fixture_ids = entry.get("fixture_ids")
+
+        corpus_ok = False
+        if isinstance(fixture_ref, str) and fixture_ref.strip():
+            manifest_path = ROOT / fixture_ref
+            if manifest_path not in manifest_cache:
+                manifest_cache[manifest_path] = _load_manifest_case_ids(manifest_path)
+            known_ids = manifest_cache[manifest_path]
+            if isinstance(fixture_ids, list) and fixture_ids:
+                missing_ids = [fid for fid in fixture_ids if fid not in known_ids]
+                if not missing_ids:
+                    corpus_ok = True
+                else:
+                    check["details"]["broken_corpus_bindings"].append(
+                        {"behavior": key, "fixture_ref": fixture_ref, "missing_ids": missing_ids}
+                    )
+                    check["details"]["missing"].append(key)
+                    check["status"] = "FAIL"
+                    continue
+            else:
+                check["details"]["broken_corpus_bindings"].append(
+                    {"behavior": key, "fixture_ref": fixture_ref, "missing_ids": ["<empty fixture_ids>"]}
+                )
+                check["details"]["missing"].append(key)
+                check["status"] = "FAIL"
+                continue
+
+        if band == "unsafe":
+            div_ids = entry.get("divergence_ids") or []
+            if div_ids and all(
+                did in ledger_index and ledger_index[did].get("behavior_id") == entry.get("id")
+                for did in div_ids
+            ):
+                check["details"]["diverged_unsafe"].append(key)
+                if corpus_ok:
+                    check["details"]["covered"].append(key)
+                    check["details"]["corpus_covered"].append(key)
+            else:
+                check["details"]["missing"].append(key)
+                check["status"] = "FAIL"
+            continue
+
+        if corpus_ok:
+            check["details"]["covered"].append(key)
+            check["details"]["corpus_covered"].append(key)
+        elif (family, api) in fixture_apis:
+            check["details"]["covered"].append(key)
+            check["details"]["doc_fixture_covered"].append(key)
         else:
-            check["details"]["missing"].append(f"{family}:{api}")
-            if entry.get("band") == "core":
+            check["details"]["missing"].append(key)
+            if band == "core":
                 check["status"] = "FAIL"
     return check
 
