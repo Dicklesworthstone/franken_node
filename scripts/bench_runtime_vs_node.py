@@ -17,8 +17,9 @@ Rules:
   * Each runtime records cold-start latency + RSS, warm-dispatch p50/p95/p99
     with exact distribution-free binomial order-statistic confidence intervals,
     and per-invocation peak RSS (`ru_maxrss` via `os.wait4`).
-  * The overall HC-003 `verdict` is PASS only if every workload PASSes. A
-    missing binary or reference `node` runtime is ERROR, never PASS.
+  * A PASS requires all workloads, distinct runtimes, and a candidate with
+    embedded source revisions. A failed trial preserves the other observations
+    and excludes the incomplete workload from latency comparisons.
   * `--enforce-cold-start-budget <profile>` additionally enforces
     `perf/budgets.toml` (`min_iterations`, `warmup_iterations`, and
     `profiles.<profile>.cold_start_ms` on `hello`) for canary CI while keeping
@@ -29,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import math
 import os
@@ -43,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +57,7 @@ BOOTSTRAP_RESAMPLES = 2000
 BOOTSTRAP_SEED = 20260924
 INTERLEAVE_SEED = 20261118
 RUN_TIMEOUT_SECONDS = 60
-LOOPBACK_PORT_TOKEN = "__LOOPBACK_PORT__"
+LOOPBACK_PORT_PLACEHOLDER = "__LOOPBACK_PORT__"
 LOOPBACK_RESPONSE_BODY = b"loopback-bench-ok:42"
 
 # Each workload prints a deterministic result so all runtimes are verified for
@@ -85,7 +87,7 @@ WORKLOADS: dict[str, str] = {
     ),
     "loopback_http": (
         "const http = require('http');\n"
-        f"http.get('http://127.0.0.1:{LOOPBACK_PORT_TOKEN}/ping', (res) => {{\n"
+        f"http.get('http://127.0.0.1:{LOOPBACK_PORT_PLACEHOLDER}/ping', (res) => {{\n"
         "  let body = '';\n"
         "  res.on('data', (chunk) => { body += chunk; });\n"
         "  res.on('end', () => { console.log(body); });\n"
@@ -347,7 +349,7 @@ def _run_once_with_rusage(
     if not hasattr(os, "wait4"):
         start = time.perf_counter_ns()
         completed = subprocess.run(
-            argv, cwd=cwd, env=env, capture_output=True, timeout=RUN_TIMEOUT_SECONDS
+            argv, cwd=cwd, env=env, capture_output=True, timeout=RUN_TIMEOUT_SECONDS, check=False
         )
         elapsed_ms = (time.perf_counter_ns() - start) / 1e6
         return elapsed_ms, 0, completed
@@ -412,6 +414,7 @@ def _setup_workspace(
         env=env,
         capture_output=True,
         timeout=RUN_TIMEOUT_SECONDS,
+        check=False,
     )
     if init.returncode != 0:
         raise RuntimeError(f"franken-node init failed: {init.stderr.decode(errors='replace')}")
@@ -436,25 +439,47 @@ def _setup_workspace(
     (pkg_dir / "index.js").write_text(VENDORED_BENCH_PKG_INDEX, encoding="utf-8")
 
     for name, source in WORKLOADS.items():
-        rendered = source.replace(LOOPBACK_PORT_TOKEN, str(loopback_port))
+        rendered = source.replace(LOOPBACK_PORT_PLACEHOLDER, str(loopback_port))
         (workspace / f"{name}.js").write_text(rendered, encoding="utf-8")
     (workspace / "bench-data.txt").write_text("x" * FS_READ_BYTES, encoding="utf-8")
 
 
-def _git_head_sha(repo_dir: Path) -> str | None:
-    if not repo_dir.is_dir():
-        return None
-    try:
+def _compiled_revisions(binary: Path) -> tuple[str | None, str | None]:
+    """The executable may have been built on a different worker or checkout."""
+    with tempfile.TemporaryDirectory(prefix="fn-bench-probe-") as directory:
         completed = subprocess.run(
-            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            [str(binary), "ops", "health-check", "--json"],
+            cwd=directory,
             capture_output=True,
-            text=True,
-            timeout=10,
+            timeout=RUN_TIMEOUT_SECONDS,
+            check=False,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-    sha = completed.stdout.strip()
-    return sha if completed.returncode == 0 and len(sha) == 40 else None
+    if completed.returncode:
+        return None, None
+    try:
+        health = json.loads(completed.stdout)
+    except (ValueError, RecursionError):
+        return None, None
+    if (
+        not isinstance(health, dict)
+        or health.get("command") != "ops.health-check"
+        or health.get("schema_version") != "franken-node/ops-health-check-cli/v1"
+    ):
+        return None, None
+    revision = health.get("source_revision")
+    if (
+        not isinstance(revision, dict)
+        or revision.get("schema_version") != "franken-node/source-revision/v1"
+    ):
+        return None, None
+    product = revision.get("franken_node_commit")
+    engine = revision.get("franken_engine_commit")
+    if health.get("git_sha") != product or not all(
+        isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) and sha != "0" * 40
+        for sha in (product, engine)
+    ):
+        return None, None
+    return product, engine
 
 
 def _validate_git_sha(value: str | None) -> str | None:
@@ -473,15 +498,32 @@ def _host_fingerprint(
     franken_engine_commit: str | None = None,
 ) -> dict[str, Any]:
     def version_of(argv: list[str]) -> str:
-        return subprocess.run(
-            argv, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS
-        ).stdout.strip()
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS, check=False
+        )
+        if result.returncode or not result.stdout.strip():
+            raise ValueError(f"{argv[0]} returned no usable version")
+        return result.stdout.strip()
 
     explicit_engine_commit = _validate_git_sha(
         franken_engine_commit
         if franken_engine_commit is not None
         else os.environ.get("FRANKEN_ENGINE_COMMIT")
     )
+    hashes = {
+        "franken_node_sha256": sha256_file(binary),
+        "node_sha256": sha256_file(Path(node)),
+    }
+    if bun:
+        hashes["bun_sha256"] = sha256_file(Path(bun))
+    if len(set(hashes.values())) != len(hashes):
+        raise ValueError("the candidate and incumbent runtimes must be distinct executables")
+    product, engine = _compiled_revisions(binary)
+    if explicit_engine_commit is not None and explicit_engine_commit != engine:
+        raise ValueError(
+            f"requested engine commit {explicit_engine_commit} does not match the "
+            f"executable's compiled revision {engine!r}"
+        )
 
     fp: dict[str, Any] = {
         "platform": platform.platform(),
@@ -491,13 +533,9 @@ def _host_fingerprint(
         "bun_version": version_of([bun, "--version"]) if bun else None,
         "franken_node_version": version_of([str(binary), "--version"]),
         "franken_node_binary": str(binary),
-        "franken_node_sha256": sha256_file(binary),
-        "franken_node_commit": _git_head_sha(ROOT),
-        "franken_engine_commit": (
-            explicit_engine_commit
-            if explicit_engine_commit is not None
-            else _git_head_sha(ROOT.parent / "franken_engine")
-        ),
+        **hashes,
+        "franken_node_commit": product,
+        "franken_engine_commit": engine,
     }
     return fp
 
@@ -614,21 +652,28 @@ def sign_report_ed25519(report: dict[str, Any], raw_key: bytes) -> dict[str, str
 
 def verify_report_ed25519(report: dict[str, Any]) -> bool:
     sig = report.get("signature")
-    if not isinstance(sig, dict) or sig.get("scheme") != "ed25519":
+    if (
+        not isinstance(sig, dict)
+        or sig.get("scheme") != "ed25519"
+        or sig.get("domain") != REPORT_SIGNATURE_DOMAIN.decode("ascii")
+    ):
         return False
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        return False
 
+    try:
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(sig["signer_public_key_hex"]))
         signature_bytes = bytes.fromhex(sig["signature_hex"])
         message = _canonical_signing_payload(report)
         expected_digest = "sha256:" + hashlib.sha256(message).hexdigest()
-        if sig.get("payload_sha256") != expected_digest:
+        if not hmac.compare_digest(sig["payload_sha256"], expected_digest):
             return False
         pub.verify(signature_bytes, message)
         return True
-    except (ImportError, KeyError, ValueError, InvalidSignature):
+    except (KeyError, TypeError, ValueError, InvalidSignature):
         return False
 
 
@@ -647,7 +692,11 @@ def measure(
         workspace = Path(tmp)
         state_home = Path(state_tmp)
         os.chmod(state_home, 0o700)
-        franken_env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
+        franken_env = {
+            **os.environ,
+            "XDG_STATE_HOME": str(state_home),
+            "XDG_CACHE_HOME": str(state_home / "cache"),
+        }
         with ThreadingHTTPServer(("127.0.0.1", 0), _QuietLoopbackHandler) as httpd:
             loopback_port = int(httpd.server_address[1])
             server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -699,10 +748,26 @@ def _measure_in(
             argvs["bun"] = [bun, script]
 
         cold_order = rng.sample(active_runtimes, k=len(active_runtimes))
+        # Draw the entire schedule up front so a failed sample cannot change
+        # the interleaving for a subsequent workload.
+        schedule = [
+            rng.sample(active_runtimes, k=len(active_runtimes)) for _ in range(warmup + runs)
+        ]
         cold_runs: dict[str, tuple[float, int, subprocess.CompletedProcess[bytes]]] = {}
         for runtime in cold_order:
             rt_env = franken_env if runtime == "franken-node" else None
-            cold_runs[runtime] = _run_once_with_rusage(argvs[runtime], workspace, env=rt_env)
+            try:
+                cold_runs[runtime] = _run_once_with_rusage(argvs[runtime], workspace, env=rt_env)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                results[name] = {
+                    "verdict": "INVALID",
+                    "detail": f"{runtime} {script} failed at cold start ({exc})",
+                    "failed_runtime": runtime,
+                    "failed_phase": "cold",
+                }
+                break
+        if name in results:
+            continue
 
         _, _, reference = cold_runs["node"]
         _, _, candidate = cold_runs["franken-node"]
@@ -736,26 +801,42 @@ def _measure_in(
 
         samples_ms: dict[str, list[float]] = {rt: [] for rt in active_runtimes}
         samples_rss_kb: dict[str, list[int]] = {rt: [] for rt in active_runtimes}
-        interleave_schedule: list[list[str]] = []
-
-        for iteration in range(warmup + runs):
+        for iteration, perm in enumerate(schedule):
             # Randomized permutation per iteration prevents drift/periodic host
             # load from systematically favoring any runtime in the triad.
-            perm = rng.sample(active_runtimes, k=len(active_runtimes))
-            if iteration >= warmup:
-                interleave_schedule.append(perm)
             for runtime in perm:
                 rt_env = franken_env if runtime == "franken-node" else None
-                elapsed_ms, maxrss_kb, completed = _run_once_with_rusage(
-                    argvs[runtime], workspace, env=rt_env
-                )
-                if completed.returncode != 0 or completed.stdout != reference.stdout:
-                    raise RuntimeError(
-                        f"{runtime} {script} failed or drifted mid-measurement (exit {completed.returncode})"
+                try:
+                    elapsed_ms, maxrss_kb, completed = _run_once_with_rusage(
+                        argvs[runtime], workspace, env=rt_env
                     )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    entry["detail"] = f"{runtime} {script} failed mid-measurement ({exc})"
+                    break
+                if completed.returncode != 0 or completed.stdout != reference.stdout:
+                    entry.update({
+                        "detail": f"{runtime} {script} failed or drifted mid-measurement (exit {completed.returncode})",
+                        "failed_exit_code": completed.returncode,
+                        "failed_stderr_tail": completed.stderr[-600:].decode(errors="replace"),
+                        "failed_stdout_sha256": hashlib.sha256(completed.stdout).hexdigest(),
+                        "reference_stdout_sha256": hashlib.sha256(reference.stdout).hexdigest(),
+                    })
+                    break
                 if iteration >= warmup:
                     samples_ms[runtime].append(elapsed_ms)
                     samples_rss_kb[runtime].append(maxrss_kb)
+            if "detail" in entry:
+                entry.update({
+                    "verdict": "INVALID",
+                    "failed_runtime": runtime,
+                    "failed_phase": "warmup" if iteration < warmup else "measurement",
+                    "failed_iteration": iteration + 1 if iteration < warmup else iteration - warmup + 1,
+                    "completed_samples": {rt: len(samples) for rt, samples in samples_ms.items()},
+                })
+                break
+        if entry.get("verdict") == "INVALID":
+            results[name] = entry
+            continue
 
         ci_low, ci_high = bootstrap_ratio_ci(samples_ms["franken-node"], samples_ms["node"])
         runtimes_summary = {
@@ -848,8 +929,8 @@ def main() -> int:
     parser.add_argument(
         "--franken-engine-commit",
         help=(
-            "optional 40-hex git SHA of sibling franken_engine compiled into --bin "
-            "(defaults to $FRANKEN_ENGINE_COMMIT, then ../franken_engine HEAD)"
+            "require --bin to report this compiled franken_engine SHA "
+            "(defaults to $FRANKEN_ENGINE_COMMIT if set)"
         ),
     )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
@@ -879,6 +960,10 @@ def main() -> int:
     binary = resolve_binary(args.bin)
     node = shutil.which(args.node)
     bun = None if args.no_bun else resolve_bun(args.bun)
+    if node:
+        node = os.path.abspath(node)
+    if bun:
+        bun = os.path.abspath(bun)
 
     signing_key_bytes: bytes | None = None
     if args.signing_key:
@@ -913,18 +998,32 @@ def main() -> int:
             )
             measured, workspace_key = measure(binary, node, args.policy, runs, warmup, bun=bun)
             report.update(measured)
+            for label, path in (("franken_node", binary), ("node", node), ("bun", bun)):
+                if path and report["host"][f"{label}_sha256"] != sha256_file(Path(path)):
+                    raise ValueError(f"{label} executable changed during measurement")
             report["verdict"] = overall_verdict(
                 [w["verdict"] for w in report["workloads"].values()]
             )
             report["cold_start_budget"] = evaluate_cold_start_budget(
                 report["workloads"], budgets, effective_budget_profile, runs, warmup
             )
+            failures = [w["detail"] for w in report["workloads"].values() if "failed_phase" in w]
+            if failures:
+                report["verdict"] = "ERROR"
+                report["detail"] = " | ".join(failures)
+            elif report["host"]["franken_node_commit"] is None and (
+                report["verdict"] == "PASS" or args.enforce_cold_start_budget
+            ):
+                report["verdict"] = "ERROR"
+                report["detail"] = "candidate returned no verifiable compiled source revisions"
             effective_key = signing_key_bytes if signing_key_bytes is not None else workspace_key
             if effective_key is not None:
                 sig = sign_report_ed25519(report, effective_key)
                 if sig is not None:
                     report["signature"] = sig
-        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                elif signing_key_bytes is not None:
+                    raise ValueError("the explicitly requested report signature could not be produced")
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             report["verdict"] = "ERROR"
             report["detail"] = str(exc)
 

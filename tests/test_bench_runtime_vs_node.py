@@ -34,6 +34,7 @@ def run_script(*args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         cwd=str(ROOT),
         timeout=300,
+        check=False,
     )
 
 
@@ -117,6 +118,9 @@ def test_ed25519_report_signing_and_tamper_rejection():
     assert sig is not None
     signed = dict(sample_report, signature=sig)
     assert bench.verify_report_ed25519(signed) is True
+    for field, value in (("domain", "other"), ("signature_hex", None), ("payload_sha256", 0)):
+        malformed = dict(signed, signature={**sig, field: value})
+        assert bench.verify_report_ed25519(malformed) is False
 
     # Tampered metric must fail verification.
     tampered = json.loads(json.dumps(signed))
@@ -198,6 +202,8 @@ def test_wrong_output_is_invalid_and_never_timed(tmp_path):
     report = json.loads(result.stdout)
     assert result.returncode == 1
     assert report["verdict"] == "FAIL"
+    assert report["host"]["franken_node_commit"] is None
+    assert report["host"]["franken_engine_commit"] is None
     assert set(report["workloads"]) == set(bench.WORKLOADS)
     for entry in report["workloads"].values():
         assert entry["verdict"] == "INVALID"
@@ -289,3 +295,75 @@ def test_franken_engine_commit_override_and_rejection(tmp_path):
     assert result.returncode == 2
     assert report["verdict"] == "ERROR"
     assert "40-char" in report["detail"]
+
+
+def test_runtime_identity_comes_from_binary_and_requires_distinct_incumbents(tmp_path):
+    # A previous build kept in another directory can have two different
+    # revisions from the checkout which runs the experiment.
+    binary = tmp_path / "candidate"
+    health = {
+        "command": "ops.health-check",
+        "schema_version": "franken-node/ops-health-check-cli/v1",
+        "git_sha": "1" * 40,
+        "source_revision": {
+            "schema_version": "franken-node/source-revision/v1",
+            "franken_node_commit": "1" * 40,
+            "franken_engine_commit": "2" * 40,
+        },
+    }
+    binary.write_text(
+        "#!/bin/sh\n"
+        '[ "$*" = "ops health-check --json" ] || { echo version; exit; }\n'
+        f"echo '{json.dumps(health)}'\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    fp = bench._host_fingerprint(binary, sys.executable, franken_engine_commit="2" * 40)
+    assert fp["franken_node_commit"] == "1" * 40
+    assert fp["franken_engine_commit"] == "2" * 40
+    assert fp["node_sha256"] != fp["franken_node_sha256"]
+    with pytest.raises(ValueError, match="does not match"):
+        bench._host_fingerprint(binary, sys.executable, franken_engine_commit="3" * 40)
+    with pytest.raises(ValueError, match="distinct"):
+        bench._host_fingerprint(binary, sys.executable, bun=sys.executable)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="reference runtime node not installed")
+def test_intermittent_failure_keeps_other_workloads_and_rejects_partial_times(tmp_path):
+    candidate = tmp_path / "candidate"
+    candidate.write_text(
+        """#!/bin/sh
+case "$1" in
+    --version) echo test-version ;;
+    run)
+        if [ "$2" = "fs_read.js" ]; then
+            if [ -f second ]; then
+                echo "read failed" >&2
+                exit 41
+            fi
+            if [ -f first ]; then touch second; fi
+            touch first
+        fi
+        exec node "$2"
+        ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    candidate.chmod(0o700)
+    result = run_script("--bin", str(candidate), "--no-bun", "--runs", "3", "--warmup", "0", "--json")
+    report = json.loads(result.stdout)
+    assert result.returncode == 2
+    assert report["verdict"] == "ERROR"
+    assert set(report["workloads"]) == set(bench.WORKLOADS)
+    failed = report["workloads"]["fs_read"]
+    assert failed["verdict"] == "INVALID"
+    assert failed["failed_runtime"] == "franken-node"
+    assert failed["failed_exit_code"] == 41
+    assert failed["failed_stderr_tail"] == "read failed\n"
+    assert failed["failed_stdout_sha256"] != failed["reference_stdout_sha256"]
+    assert failed["failed_phase"] == "measurement" and failed["failed_iteration"] == 2
+    assert failed["completed_samples"]["franken-node"] == 1
+    assert "franken_samples_ms" not in failed and "median_ratio" not in failed
+    for name in ("hello", "loopback_http"):
+        assert len(report["workloads"][name]["franken_samples_ms"]) == 3
