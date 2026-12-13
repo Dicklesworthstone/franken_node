@@ -319,25 +319,32 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             } else {
                 relative.as_str()
             };
+            let role = if file {
+                "output parent directory"
+            } else {
+                "filesystem write root"
+            };
             let mut path = gate.root.clone();
             for part in Path::new(directory) {
                 path.push(part);
                 gate.check_operator_path(&path).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "filesystem write root reaches protected operator state",
+                        format!("{role} reaches protected operator state"),
                     )
                 })?;
                 let metadata = fs::symlink_metadata(&path).map_err(|error| {
                     io::Error::new(
                         error.kind(),
-                        format!("filesystem write root {relative:?} must already exist as an ordinary directory: {error}"),
+                        format!("{role} {directory:?} must already exist as an ordinary directory: {error}"),
                     )
                 })?;
                 if !metadata.is_dir() || metadata.file_type().is_symlink() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "filesystem write roots require existing directories without symlink ancestors",
+                        format!(
+                            "{role} {directory:?} requires existing directories without symlink ancestors"
+                        ),
                     ));
                 }
                 gate.write_root_ancestors.insert(path.clone(), metadata);
@@ -400,8 +407,13 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             ));
         }
         if !self.write_roots.iter().any(|root| path.starts_with(root)) {
+            if self.write_files.contains(path) {
+                return Err(denied(
+                    "individual output grants allow content writes only. This operation requires a declared write directory",
+                ));
+            }
             return Err(denied(
-                "filesystem mutation is outside the declared write roots",
+                "filesystem mutation is outside the declared write scope",
             ));
         }
         Ok(())
@@ -867,7 +879,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                         };
                         if !allowed {
                             return Err(denied(
-                                "descriptor has no mutation authority within the declared write roots",
+                                "descriptor lacks authority for this mutation within the declared write scope",
                             ));
                         }
                         Ok(())
@@ -1157,6 +1169,11 @@ mod tests {
         .unwrap();
         gate.perform(&write("./result"), GRANTS).unwrap();
         gate.perform(&write("out/side"), GRANTS).unwrap();
+        assert!(matches!(
+            gate.perform(&meta(FsOperation::Rename, "result", &["empty"]), GRANTS),
+            Err(HostIoError::Denied { reason }) if reason.starts_with("operator_state:")
+                && reason.contains("content writes only")
+        ));
         for request in [
             write("result.bak"),
             write("result/other"),
@@ -1216,6 +1233,12 @@ mod tests {
         let soft = admit("soft").unwrap();
         let hard = admit("hard").unwrap();
         let nested = admit("reports/result").unwrap();
+        let error = admit("missing/result.json").err().unwrap().to_string();
+        assert!(
+            error.contains(r#"output parent directory "missing""#),
+            "{error}"
+        );
+        assert!(!error.contains("result.json"), "{error}");
         symlink("private", dir.join("soft")).unwrap();
         symlink("reports", dir.join("redirect")).unwrap();
         fs::hard_link(dir.join("private"), dir.join("hard")).unwrap();
