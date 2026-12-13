@@ -4520,6 +4520,27 @@ fn process_shape_opt_in_runs_entrypoint_arguments_and_binds_the_grant_to_receipt
     assert_eq!(report["receipt"]["process_shape_read_allowed"], false);
 }
 
+#[test]
+fn native_data_scopes_preserve_lookup_order_and_module_boundaries() {
+    let (_, outcome) = run_app(
+        "var n = 1; var obj = {n: 40}; with (obj) { n += 2; } console.log(n, obj.n);",
+        &["--json"],
+    );
+    assert_eq!(outcome.exit_code, Some(0), "{}", outcome.stderr);
+    let report = last_json_document(&outcome.stdout);
+    assert_eq!(report["dispatch"]["captured_output"]["stdout"], "1 42\n");
+    assert_eq!(report["dispatch"]["host_effect_ledger"]["effect_count"], 0);
+    assert_eq!(report["receipt"]["exit_code"], 0);
+
+    let (_, refusal) = run_app(
+        "const name = 'fs'; with ({name:'path'}) { require(name); }",
+        &["--console-only"],
+    );
+    assert_ne!(refusal.exit_code, Some(0));
+    assert!(refusal.stderr.contains("ERR_MODULE_REGISTRY_INCOMPLETE"));
+    assert!(refusal.stderr.contains("UNSUPPORTED_JAVASCRIPT_SURFACE"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {

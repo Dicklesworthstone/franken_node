@@ -3312,6 +3312,70 @@ impl<'tree, 'source> ResolvedFilenameBindings<'tree, 'source> {
     }
 }
 
+/// A sloppy script can use `with` for data lookup without changing the
+/// module graph. Check the *whole* script: a binding written inside the scope
+/// can select a request outside it, and an earlier alias can be shadowed.
+/// Do not try to resolve a call or computed access through a dynamic scope.
+/// This proof runs at most once, and only for JavaScript containing `with`.
+fn loader_independent_scopes(root: Node<'_>, bytes: &[u8], budget: &mut Budget) -> Result<bool> {
+    let mut cursor = root.walk();
+    let mut scope_end = 0;
+    loop {
+        budget.ast_nodes += 1;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return Err(limit());
+        }
+        let node = cursor.node();
+        match node.kind() {
+            "with_statement" => scope_end = scope_end.max(node.end_byte()),
+            "import" | "import_statement" | "export_statement" | "meta_property" => {
+                return Ok(false);
+            }
+            "call_expression" | "new_expression" | "subscript_expression" | "tagged_template"
+                if node.start_byte() < scope_end =>
+            {
+                return Ok(false);
+            }
+            "identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern" => {
+                let Ok(name) = node.utf8_text(bytes) else {
+                    return Ok(false);
+                };
+                if name.contains('\\')
+                    || matches!(
+                        name,
+                        "module"
+                            | "exports"
+                            | "require"
+                            | "createRequire"
+                            | "__filename"
+                            | "__dirname"
+                            | "arguments"
+                            | "global"
+                            | "globalThis"
+                            | "process"
+                            | "eval"
+                            | "Function"
+                    )
+                {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(true);
+            }
+        }
+    }
+}
+
 fn scan(
     parser: &mut Parser,
     bytes: &[u8],
@@ -3431,6 +3495,7 @@ fn scan(
     let mut directory_origin_stable = None;
     let mut path_bindings = None;
     let mut function_methods = None;
+    let mut isolated_scopes = None;
     let mut loads = Vec::new();
     let mut notices = Vec::new();
     let mut cursor = tree.walk();
@@ -3737,6 +3802,25 @@ fn scan(
                     "INDIRECT_REQUIRE",
                     "computed module members require an exact property name to exclude hidden loader use",
                 ));
+                None
+            }
+            "with_statement" if language == SourceLanguage::JavaScript => {
+                let isolated = match isolated_scopes {
+                    Some(value) => value,
+                    None => {
+                        let value = loader_independent_scopes(tree.root_node(), bytes, budget)?;
+                        isolated_scopes = Some(value);
+                        value
+                    }
+                };
+                if isolated {
+                    budget.site()?;
+                } else {
+                    issue = Some((
+                        "UNSUPPORTED_JAVASCRIPT_SURFACE",
+                        "JSX or dynamic scope requires a separate analysis",
+                    ));
+                }
                 None
             }
             "jsx_element" | "jsx_self_closing_element" | "with_statement" if !erased => {
@@ -10166,6 +10250,72 @@ console.log(require(request));
                     .code,
                 "ERR_MODULE_REGISTRY_ROUTE"
             );
+        }
+    }
+
+    #[test]
+    fn data_only_with_scopes_are_analyzed_once_and_keep_the_original_budget() {
+        let script = b"var total=0; with ({x:20}) { with ({y:22}) { total=x+y; } }";
+        let mut budget = Budget::default();
+        let (loads, notices, analyzed) = scan(
+            &mut Parser::new(),
+            script,
+            SourceLanguage::JavaScript,
+            &mut budget,
+        )
+        .unwrap();
+        assert!(analyzed && notices.is_empty(), "{notices:?}");
+        assert!(loads.is_empty());
+        assert_eq!(budget.sites, 2);
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(script, None).unwrap();
+        assert_eq!(budget.ast_nodes, 2 * tree.root_node().descendant_count());
+        let mut exhausted = Budget {
+            ast_nodes: MAX_AST_NODES - 1,
+            ..Budget::default()
+        };
+        assert!(loader_independent_scopes(tree.root_node(), script, &mut exhausted).is_err());
+    }
+
+    #[test]
+    fn with_scopes_cannot_change_a_load_before_inside_or_after_the_scope() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports=1;");
+        for source in [
+            "const m = require('./dep.cjs'); with({x:1}) { x++; }",
+            "with({x:1}) { x++; } import('./dep.cjs');",
+            "with({x:1}) { x++; } module.require('./dep.cjs');",
+            "with({x:1}) { x++; } const probe = typeof require;",
+            r"with({x:1}) { x++; } const f = requ\u0069re;",
+            "with({x:1}) { x++; } const load = arguments[1];",
+            "with({x:1}) { x++; } const indirect = globalThis;",
+            "with({x:1}) { x++; } const fn = Function;",
+            "with({x:1}) { x++; } const indirect = eval;",
+            "with({x:1}) { with({y:2}) { x+y; } invoke(); }",
+            "with({x:1}) { const obj = new Loader(); }",
+            "with({x:1}) { value = scope[key]; }",
+            "with({x:1}) { tag`computed`; }",
+        ] {
+            put(root.path(), "app.cjs", source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{source}");
+            assert!(
+                graph
+                    .report()
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "UNSUPPORTED_JAVASCRIPT_SURFACE"),
+                "{source}: {:?}",
+                graph.report().diagnostics
+            );
+            let pin = graph.report().input_hash.clone();
+            let refusal = registry::PinnedModuleRegistry::new(graph, &pin)
+                .err()
+                .unwrap();
+            assert_eq!(refusal.code, "ERR_MODULE_REGISTRY_INCOMPLETE", "{source}");
         }
     }
 
