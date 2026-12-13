@@ -15752,7 +15752,7 @@ impl EngineDispatcher {
     fn map_config_to_runtime_config(config: &Config) -> EngineRuntimeConfig {
         use frankenengine_engine::runtime_config::{
             ContainmentConfig, DecisionThresholdsConfig, ExecutionConfig, ExtensionHostConfig,
-            GatesConfig, GovernanceConfig, GuardplaneConfig, OptimizationConfig,
+            GatesConfig, GovernanceConfig, GuardplaneConfig, NodeBuiltinTarget, OptimizationConfig,
             OrchestratorConfig as RuntimeOrchestratorConfig,
         };
 
@@ -15784,10 +15784,9 @@ impl EngineDispatcher {
                 ..ExecutionConfig::default()
             },
         };
-        // Node 26 and Bun return a single pending raw byte chunk for read().
-        // Persist this semantic choice in the runtime settings so offline
-        // replay uses the same rule, independent of the installed references.
-        execution.preserve_readable_chunks = true;
+        // Keep byte-stream reads and the Atomics namespace stable across
+        // profiles and replay, independent of any installed reference runtime.
+        execution.node_builtins = NodeBuiltinTarget::Node26;
         // Runtime execution and fleet-policy intersection share one definition
         // of the effective local ceiling, including operator overrides.
         let max_instructions = config.runtime.effective_instruction_budget(config.profile);
@@ -20430,14 +20429,18 @@ mod tests {
     #[cfg(feature = "engine")]
     #[test]
     fn runtime_config_projection_validates_all_profiles_and_audit_modes() {
-        use frankenengine_engine::runtime_config::GovernanceConfig;
+        use frankenengine_engine::runtime_config::{GovernanceConfig, NodeBuiltinTarget};
 
         for profile in [Profile::Strict, Profile::Balanced, Profile::LegacyRisky] {
             for structured_audit in [false, true] {
                 let mut config = Config::for_profile(profile);
                 config.observability.emit_structured_audit_events = structured_audit;
                 let runtime = EngineDispatcher::map_config_to_runtime_config(&config);
-                assert!(runtime.execution.preserve_readable_chunks, "{profile}");
+                assert_eq!(
+                    runtime.execution.node_builtins,
+                    NodeBuiltinTarget::Node26,
+                    "{profile}"
+                );
                 runtime
                     .validate()
                     .expect("projected runtime settings must be valid for replay capture");

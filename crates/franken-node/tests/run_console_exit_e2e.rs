@@ -4639,6 +4639,121 @@ console.log(from.name, from.length, from(90));
 }
 
 #[test]
+fn native_socket_duplex_inheritance_preserves_loopback_events_and_constructor_identity() {
+    let project = profile_selection_workspace(Some("balanced"));
+    let cases = [
+        (
+            "socket.cjs",
+            include_str!("fixtures/compat_corpus/net/0032_net_socket_instanceof_duplex.js"),
+            "duplex:true readable-prop:true\n",
+        ),
+        (
+            "listener.cjs",
+            r#"const net = require('node:net');
+const socket = new net.Socket();
+const stream = require('node:stream');
+console.log(socket instanceof stream.Duplex, socket instanceof stream.Readable, socket instanceof net.Socket);
+console.log(Object.getPrototypeOf(net.Socket.prototype) === stream.Duplex.prototype);
+let count = 0;
+socket.on('x', function (value) { count += value; });
+socket.once('x', function (value) { count += value; });
+socket.emit('x', 10);
+socket.emit('x', 22);
+console.log(count);
+socket.destroy();
+"#,
+            "true true true\ntrue\n42\n",
+        ),
+        (
+            "replace.cjs",
+            r#"const stream = require('node:stream');
+const Original = stream.Duplex;
+const net = require('node:net');
+const socket = new net.Socket();
+stream.Duplex = function Replacement() {};
+const original = socket instanceof Original;
+const replaced = socket instanceof stream.Duplex;
+const parent = Object.getPrototypeOf(net.Socket.prototype) === Original.prototype;
+stream.Duplex = Original;
+console.log(original, replaced);
+console.log(parent);
+socket.destroy();
+"#,
+            "true false\ntrue\n",
+        ),
+        (
+            "reparent.cjs",
+            r#"const net = require('net');
+const parent = Object.create(Object.getPrototypeOf(net.Socket.prototype));
+Object.setPrototypeOf(net.Socket.prototype, parent);
+require('stream');
+console.log(Object.getPrototypeOf(net.Socket.prototype) === parent);
+"#,
+            "true\n",
+        ),
+    ];
+    for (name, source, expected) in cases {
+        std::fs::write(project.path().join(name), source).unwrap();
+        let (run, report) = run_workspace_json(
+            project.path(),
+            &["run", name, "--runtime", "franken-engine", "--json"],
+        );
+        assert_eq!(run.exit_code, Some(0), "{name}: {report}");
+        assert_eq!(report["dispatch"]["captured_output"]["stdout"], expected);
+    }
+}
+
+#[test]
+fn native_atomics_pause_and_reflect_tag_use_the_recorded_builtin_target() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("intrinsics.js"),
+        r#"const own = Object.getOwnPropertyDescriptor(Atomics, 'pause');
+console.log(typeof Atomics.pause, Atomics.pause.name, Atomics.pause.length);
+console.log(own.enumerable, own.configurable, own.writable);
+const pause = Atomics.pause;
+let accepted = 0, rejected = 0, coerced = 0;
+for (const n of [undefined, 42, -7, 0, -0, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE]) {
+    if (pause(n) === undefined) accepted++;
+}
+for (const n of [true, false, null, 1.5, -1.5, NaN, Infinity, -Infinity, '2', /x/, 2n,
+                 Symbol(), [], {}, {valueOf() {coerced++; return 0;}}]) {
+    try { pause(n); } catch (e) { if (e instanceof TypeError) rejected++; }
+}
+console.log(accepted, rejected, coerced, pause() === undefined);
+try { new Atomics.pause(); } catch (e) { console.log(e instanceof TypeError); }
+const tag = Object.getOwnPropertyDescriptor(Reflect, Symbol.toStringTag);
+console.log(Object.prototype.toString.call(Reflect));
+console.log(tag.value, tag.configurable, tag.enumerable, tag.writable);
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "intrinsics.js",
+            "--script",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "function pause 0\nfalse true true\n7 15 0 true\ntrue\n[object Reflect]\nReflect true false false\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let payload: Value = serde_json::from_str(&capture.payload_json).unwrap();
+    assert_eq!(payload["runtime"]["execution"]["node_builtins"], "node26");
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_readable_chunk_boundaries_match_current_node_and_bun_in_replay() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
@@ -4695,10 +4810,7 @@ console.log(objects.read() === a, objects.read(10) === b);
         let capture: NativeReplayCapture =
             serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
         let payload: Value = serde_json::from_str(&capture.payload_json).unwrap();
-        assert_eq!(
-            payload["runtime"]["execution"]["preserve_readable_chunks"],
-            true
-        );
+        assert_eq!(payload["runtime"]["execution"]["node_builtins"], "node26");
         let replay = reexecute(&capture).unwrap();
         assert!(replay.matched && replay.host_effects_match && replay.console_match);
     }
