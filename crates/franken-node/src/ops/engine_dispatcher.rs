@@ -337,6 +337,9 @@ struct NativeSessionRequest {
     /// cannot enforce these roots must reject this top-level field.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     filesystem_write_roots: std::collections::BTreeSet<String>,
+    /// Also require older workers to reject unknown exact-file restrictions.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    filesystem_write_files: std::collections::BTreeSet<String>,
     /// Supervisor-retained frozen source-graph pin carried outside `config` so
     /// pinning the admitted source graph never mutates an operator-signed
     /// `[security.child_process_spawn]` policy subject.
@@ -380,6 +383,9 @@ impl NativeSessionRequest {
         self.config.runtime.validate_filesystem_write_roots()?;
         if self.filesystem_write_roots != self.config.runtime.filesystem_write_roots {
             anyhow::bail!("native-session filesystem write roots do not match their configuration");
+        }
+        if self.filesystem_write_files != self.config.runtime.filesystem_write_files {
+            anyhow::bail!("native-session output files do not match their configuration");
         }
         if let Some(pin) = self.admitted_source_graph_hash.as_deref() {
             anyhow::ensure!(
@@ -6824,7 +6830,7 @@ pub struct EngineContainmentDecision {
     /// ProcessShapeRead grant. Absent in historical decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_shape_read_allowed: Option<bool>,
-    /// Explicit output-directory restriction actually installed for this
+    /// Explicit output restrictions actually installed for this
     /// completed invocation. The grant reflects publisher attenuation too.
     /// Absent for historical decisions and runs without an explicit restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6854,12 +6860,14 @@ pub struct EngineContainmentDecision {
 }
 
 /// The narrow write authority installed for a completed native invocation.
-/// Roots are portable project-relative names, not ambient host directories.
+/// Roots and individual files use portable project-relative names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilesystemWritePolicyReport {
     pub granted: bool,
     pub roots: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub files: std::collections::BTreeSet<String>,
 }
 
 /// Basis explaining how a recorded host effect was attributed across loaded packages.
@@ -10887,6 +10895,7 @@ fn native_execution_failure_message(
     budget: RuntimeParseBudget,
 ) -> String {
     use frankenengine_engine::baseline_interpreter::InterpreterError;
+    use frankenengine_engine::capability::RuntimeCapability;
     use frankenengine_engine::execution_orchestrator::OrchestratorError;
     use frankenengine_engine::parser::ParseErrorCode;
 
@@ -10924,6 +10933,16 @@ fn native_execution_failure_message(
         )
     } else {
         match error.primary_error() {
+            OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+                if RuntimeCapability::from_tag_str(capability)
+                    == Some(RuntimeCapability::FsWrite) =>
+            {
+                format!(
+                    "{detail}. For intended outputs, review runtime.filesystem_write_files \
+                     for individual files on Unix or runtime.filesystem_write_roots for \
+                     existing output directories. Publisher limits still apply"
+                )
+            }
             OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
                 if matches!(
                     capability.as_str(),
@@ -13940,6 +13959,7 @@ impl EngineDispatcher {
             frozen_modules: config.runtime.frozen_modules.filter(|enabled| *enabled),
             module_conditions: config.runtime.module_conditions.clone(),
             filesystem_write_roots: config.runtime.filesystem_write_roots.clone(),
+            filesystem_write_files: config.runtime.filesystem_write_files.clone(),
             admitted_source_graph_hash,
             #[cfg(unix)]
             admitted_source_snapshot,
@@ -15367,7 +15387,7 @@ impl EngineDispatcher {
             .map_err(|error| {
                 ActionableError::new(
                     error.to_string(),
-                    "Configure existing project-relative output directories in runtime.filesystem_write_roots",
+                    "Configure project-relative runtime.filesystem_write_roots or runtime.filesystem_write_files",
                 )
             })?;
         let configured = config.security.child_process_spawn.is_some();
@@ -15378,7 +15398,7 @@ impl EngineDispatcher {
             ));
         }
         let mut capabilities = Self::map_profile_to_capabilities(config.profile);
-        if !config.runtime.filesystem_write_roots.is_empty()
+        if config.runtime.has_scoped_filesystem_writes()
             && !capabilities
                 .iter()
                 .any(|capability| capability == "fs_write")
@@ -16549,11 +16569,12 @@ impl EngineDispatcher {
                     run_egress_trace.clone(),
                 );
                 let gated =
-                    crate::ops::operator_state_gated_host_io::OperatorStateGatedHostIo::with_write_roots(
+                    crate::ops::operator_state_gated_host_io::OperatorStateGatedHostIo::with_write_scope(
                         gated,
                         sandbox_root,
                         trust_requirements.operator_protected_paths(),
                         &config.runtime.filesystem_write_roots,
+                        &config.runtime.filesystem_write_files,
                     )
                     .map_err(|error| {
                         native_engine_spawn_error_with_telemetry_cleanup(
@@ -16991,17 +17012,17 @@ impl EngineDispatcher {
             ambient_authority_grant,
         );
         engine_decision.frozen_modules = frozen_module_summary;
-        engine_decision.filesystem_write_policy = (!config
+        engine_decision.filesystem_write_policy = config
             .runtime
-            .filesystem_write_roots
-            .is_empty())
-        .then(|| FilesystemWritePolicyReport {
-            granted: package.capabilities.iter().any(|capability| {
-                frankenengine_engine::capability::RuntimeCapability::from_tag_str(capability)
-                    == Some(frankenengine_engine::capability::RuntimeCapability::FsWrite)
-            }),
-            roots: config.runtime.filesystem_write_roots.clone(),
-        });
+            .has_scoped_filesystem_writes()
+            .then(|| FilesystemWritePolicyReport {
+                granted: package.capabilities.iter().any(|capability| {
+                    frankenengine_engine::capability::RuntimeCapability::from_tag_str(capability)
+                        == Some(frankenengine_engine::capability::RuntimeCapability::FsWrite)
+                }),
+                roots: config.runtime.filesystem_write_roots.clone(),
+                files: config.runtime.filesystem_write_files.clone(),
+            });
         engine_decision.clock_epoch_ms = resolved_clock_epoch_ms;
         engine_decision.package_attribution = attribution_tracker.as_ref().map(|tracker| {
             tracker.finalize(
@@ -22767,6 +22788,40 @@ mod tests {
                 .get("execution_limits")
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn filesystem_write_files_hint_requires_the_actual_write_capability_denial() {
+        use frankenengine_engine::baseline_interpreter::InterpreterError;
+        use frankenengine_engine::execution_orchestrator::OrchestratorError;
+
+        let budget = Config::default()
+            .runtime
+            .effective_parse_budget(Profile::Balanced);
+        let describe = |error| {
+            native_execution_failure_message(&OrchestratorError::Interpreter(error), budget)
+        };
+        for capability in ["fs:write", "fs.write", "fs_write"] {
+            let message = describe(InterpreterError::CapabilityDenied {
+                capability: capability.into(),
+            });
+            assert!(message.contains("runtime.filesystem_write_files"));
+            assert!(message.contains("runtime.filesystem_write_roots"));
+        }
+        for other in [
+            InterpreterError::CapabilityDenied {
+                capability: "fs:write:confidentiality".into(),
+            },
+            InterpreterError::CapabilityDenied {
+                capability: "fs:read".into(),
+            },
+            InterpreterError::UncaughtException {
+                value: "capability denied: fs:write".into(),
+            },
+        ] {
+            assert!(!describe(other).contains("runtime.filesystem_write_"));
+        }
     }
 
     #[cfg(feature = "engine")]
@@ -32165,6 +32220,7 @@ exec "$2" pinned-worker-image"#,
             frozen_modules: None,
             module_conditions: Vec::new(),
             filesystem_write_roots: std::collections::BTreeSet::new(),
+            filesystem_write_files: std::collections::BTreeSet::new(),
             admitted_source_graph_hash: None,
             #[cfg(unix)]
             admitted_source_snapshot: None,
@@ -32316,6 +32372,29 @@ exec "$2" pinned-worker-image"#,
         );
         let mut scoped: NativeSessionRequest =
             decode_native_session_frame(&frame, NATIVE_SESSION_MAX_REQUEST_BYTES, false).unwrap();
+        assert!(
+            serde_json::to_value(&scoped)
+                .unwrap()
+                .get("filesystem_write_files")
+                .is_none()
+        );
+        scoped.filesystem_write_files.insert("result.json".into());
+        assert!(scoped.validate_module_requirements().is_err());
+        scoped.config.runtime.filesystem_write_files = scoped.filesystem_write_files.clone();
+        scoped.validate_module_requirements().unwrap();
+        let file_frame =
+            encode_native_session_frame(&scoped, NATIVE_SESSION_MAX_REQUEST_BYTES).unwrap();
+        let file_request: NativeSessionRequest =
+            decode_native_session_frame(&file_frame, NATIVE_SESSION_MAX_REQUEST_BYTES, false)
+                .unwrap();
+        file_request.validate_module_requirements().unwrap();
+        assert_eq!(
+            serde_json::to_value(file_request).unwrap()["filesystem_write_files"],
+            serde_json::json!(["result.json"])
+        );
+        scoped.filesystem_write_files.clear();
+        assert!(scoped.validate_module_requirements().is_err());
+        scoped.config.runtime.filesystem_write_files.clear();
         scoped
             .config
             .runtime

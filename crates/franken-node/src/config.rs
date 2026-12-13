@@ -1593,6 +1593,18 @@ impl Config {
                     MAX_MERGE_DECISIONS,
                 );
             }
+            if let Some(value) = &section.filesystem_write_files {
+                self.runtime.filesystem_write_files.clone_from(value);
+                push_bounded(
+                    decisions,
+                    MergeDecision::new(
+                        stage.clone(),
+                        "runtime.filesystem_write_files",
+                        serde_json::to_string(value).expect("output file names serialize"),
+                    ),
+                    MAX_MERGE_DECISIONS,
+                );
+            }
             if let Some(value) = section.max_instructions {
                 self.runtime.max_instructions = Some(value);
                 push_bounded(
@@ -3591,6 +3603,7 @@ struct RuntimeOverrides {
     pub module_conditions: Option<Vec<String>>,
     pub environment_allowlist: Option<BTreeSet<String>>,
     pub filesystem_write_roots: Option<BTreeSet<String>>,
+    pub filesystem_write_files: Option<BTreeSet<String>>,
     pub max_instructions: Option<u64>,
     pub max_registers: Option<u32>,
     pub max_call_depth: Option<usize>,
@@ -4766,6 +4779,10 @@ pub struct RuntimeConfig {
     /// not authorize subprocess filesystem access or weaken publisher ceilings.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub filesystem_write_roots: BTreeSet<String>,
+    /// Exact project-relative data outputs. Each parent must exist at admission.
+    /// These grant content writes only, without granting a whole directory.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub filesystem_write_files: BTreeSet<String>,
     /// Instruction budget for one `run` of guest code in the native engine,
     /// replacing the profile's default (strict 200M, balanced 1B,
     /// legacy-risky 5B). The wall-clock timeout still applies.
@@ -4920,6 +4937,38 @@ pub fn validate_filesystem_write_roots_shape(roots: &BTreeSet<String>) -> Result
     Ok(())
 }
 
+/// Validate the complete scope at both configuration and provider admission.
+/// A file cannot also denote a subtree or sit beneath a writable directory.
+pub(crate) fn validate_filesystem_write_scope(
+    roots: &BTreeSet<String>,
+    files: &BTreeSet<String>,
+) -> Result<(), String> {
+    validate_filesystem_write_roots_shape(roots)?;
+    if roots.len().saturating_add(files.len()) > 64 {
+        return Err("runtime.filesystem_write_files and roots allow 64 grants in total".into());
+    }
+    validate_filesystem_write_roots_shape(files).map_err(|_| {
+        "runtime.filesystem_write_files requires normalized project-relative output names outside control paths"
+            .to_owned()
+    })?;
+    for file in files {
+        let path = Path::new(file);
+        if file.split('/').any(|part| part.starts_with('.'))
+            || roots
+                .iter()
+                .any(|root| path.starts_with(root) || Path::new(root).starts_with(path))
+            || files
+                .iter()
+                .any(|other| other != file && path.starts_with(other))
+        {
+            return Err(
+                "runtime.filesystem_write_files requires non-hidden files disjoint from directory grants and other output paths".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_module_condition_names(conditions: &[String]) -> Result<(), ConfigError> {
     if conditions.len() > 62
         || conditions.iter().any(|condition| {
@@ -5000,8 +5049,13 @@ impl RuntimeConfig {
     /// them against the selected project. Filesystem identity and containment
     /// remain checks at the host-I/O boundary, not assumptions from this text.
     pub fn validate_filesystem_write_roots(&self) -> Result<(), ConfigError> {
-        validate_filesystem_write_roots_shape(&self.filesystem_write_roots)
+        validate_filesystem_write_scope(&self.filesystem_write_roots, &self.filesystem_write_files)
             .map_err(ConfigError::ValidationFailed)
+    }
+
+    #[must_use]
+    pub fn has_scoped_filesystem_writes(&self) -> bool {
+        !self.filesystem_write_roots.is_empty() || !self.filesystem_write_files.is_empty()
     }
 
     /// Effective per-lane instruction ceiling, shared by native execution and
@@ -5190,6 +5244,7 @@ impl RuntimeConfig {
             module_conditions: Vec::new(),
             environment_allowlist: BTreeSet::new(),
             filesystem_write_roots: BTreeSet::new(),
+            filesystem_write_files: BTreeSet::new(),
             max_instructions: None,
             max_registers: None,
             max_call_depth: None,
@@ -5235,6 +5290,7 @@ impl RuntimeConfig {
             module_conditions: Vec::new(),
             environment_allowlist: BTreeSet::new(),
             filesystem_write_roots: BTreeSet::new(),
+            filesystem_write_files: BTreeSet::new(),
             max_instructions: None,
             max_registers: None,
             max_call_depth: None,
@@ -5280,6 +5336,7 @@ impl RuntimeConfig {
             module_conditions: Vec::new(),
             environment_allowlist: BTreeSet::new(),
             filesystem_write_roots: BTreeSet::new(),
+            filesystem_write_files: BTreeSet::new(),
             max_instructions: None,
             max_registers: None,
             max_call_depth: None,
@@ -7945,10 +8002,69 @@ registry_signing_key = "x8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8c="
     }
 
     #[test]
+    fn filesystem_write_files_replace_by_profile_and_remain_bounded() {
+        let (_dir, path) = security_baseline_file();
+        let baseline = std::fs::read_to_string(&path).unwrap();
+        for selected in [vec!["result.json", "sub/file"], vec![]] {
+            std::fs::write(
+                &path,
+                format!(
+                    "{baseline}\n[runtime]\nfilesystem_write_files = [\"old.txt\"]\n\
+                     [profiles.balanced.runtime]\nfilesystem_write_files = {selected:?}\n"
+                ),
+            )
+            .unwrap();
+            let resolved = Config::resolve_with_env(
+                Some(&path),
+                CliOverrides::default(),
+                &map_lookup(BTreeMap::new()),
+            )
+            .unwrap();
+            assert!(resolved.decisions.iter().any(|d| {
+                d.field == "runtime.filesystem_write_files" && d.stage == MergeStage::Profile
+            }));
+            let restored: Config = toml::from_str(&resolved.config.to_toml().unwrap()).unwrap();
+            assert_eq!(
+                restored.runtime.filesystem_write_files,
+                selected.into_iter().map(str::to_owned).collect()
+            );
+        }
+        let mut runtime = Config::for_profile(Profile::Balanced).runtime;
+        runtime.filesystem_write_roots.insert("out".into());
+        for bad in [
+            "",
+            ".",
+            ".env",
+            "out",
+            "out/x",
+            "a/.git/x",
+            "a/.npmrc",
+            "a/../b",
+            "/data",
+            "pkg/Package.JSON",
+            "node_modules/x",
+            "file:stream",
+            "a//b",
+            "trailing.",
+        ] {
+            runtime.filesystem_write_files = BTreeSet::from([bad.into()]);
+            assert!(runtime.validate_filesystem_write_roots().is_err(), "{bad}");
+        }
+        runtime.filesystem_write_files = BTreeSet::from(["a".into(), "a/b".into()]);
+        assert!(runtime.validate_filesystem_write_roots().is_err());
+        runtime.filesystem_write_files = (0..63).map(|i| format!("file{i}")).collect();
+        runtime.validate_filesystem_write_roots().unwrap();
+        runtime.filesystem_write_files.insert("extra".into());
+        assert!(runtime.validate_filesystem_write_roots().is_err());
+    }
+
+    #[test]
     fn filesystem_write_roots_merge_by_profile_and_roundtrip_without_default_grants() {
         for profile in [Profile::Strict, Profile::Balanced, Profile::LegacyRisky] {
             let config = Config::for_profile(profile);
             assert!(config.runtime.filesystem_write_roots.is_empty());
+            assert!(!config.runtime.has_scoped_filesystem_writes());
+            assert!(!config.to_toml().unwrap().contains("filesystem_write_files"));
             assert!(!config.to_toml().unwrap().contains("filesystem_write_roots"));
         }
         let (_dir, path) = security_baseline_file();

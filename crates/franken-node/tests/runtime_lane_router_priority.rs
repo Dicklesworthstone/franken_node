@@ -52,6 +52,7 @@ fn runtime_config(max_concurrent: usize) -> RuntimeConfig {
         module_conditions: Vec::new(),
         environment_allowlist: Default::default(),
         filesystem_write_roots: Default::default(),
+        filesystem_write_files: Default::default(),
         max_instructions: None,
         max_registers: None,
         max_call_depth: None,

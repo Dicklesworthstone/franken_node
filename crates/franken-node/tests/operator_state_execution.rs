@@ -359,6 +359,101 @@ console.log(fs.readFileSync('output/nested/result.txt', 'utf8'));
 
 #[cfg(feature = "engine")]
 #[test]
+fn exact_output_allows_the_dependency_write_and_replay_without_sibling_authority() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    for profile in [Profile::Balanced, Profile::Strict, Profile::LegacyRisky] {
+        let mut project = Project::new();
+        project.config = Config::for_profile(profile);
+        project.config.synthesize_init_security_defaults();
+        project
+            .config
+            .runtime
+            .filesystem_write_files
+            .insert("result.json".into());
+        project.write_config();
+        let source = project.root.join("app.cjs");
+        let result = project.root.join("result.json");
+        let input = project.root.join("input.json");
+        fs::write(&source, "require('./writer.cjs')(); console.log('wrote');").unwrap();
+        fs::write(&input, r#"{"value":21}"#).unwrap();
+        fs::write(
+            project.root.join("writer.cjs"),
+            r#"const fs = require('node:fs');
+module.exports = function() {
+  const data = JSON.parse(fs.readFileSync('input.json', 'utf8'));
+  fs.writeFileSync('result.json', JSON.stringify({answer: data.value * 2}));
+  fs.appendFileSync('result.json', '\n');
+};"#,
+        )
+        .unwrap();
+        let output = project.run(&["--json", "--capture-replay"]);
+        assert!(output.status.success(), "{profile}: {}", combined(&output));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(fs::read(&result).unwrap(), b"{\"answer\":42}\n");
+        assert_eq!(report["dispatch"]["captured_output"]["stdout"], "wrote\n");
+        let policy = serde_json::json!({"granted":true,"roots":[],"files":["result.json"]});
+        assert_eq!(report["receipt"]["filesystem_write_policy"], policy);
+        assert_eq!(
+            report["dispatch"]["engine_decision"]["filesystem_write_policy"],
+            policy
+        );
+        let capture: NativeReplayCapture =
+            serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+        fs::write(&result, "after").unwrap();
+        let replay = reexecute(&capture).unwrap();
+        assert!(replay.matched && replay.host_effects_match && replay.console_match);
+        assert_eq!(fs::read(&result).unwrap(), b"after");
+
+        fs::write(
+            &source,
+            "require('fs').writeFileSync('input.json','denied'); console.log('AFTER_WRITE');",
+        )
+        .unwrap();
+        let denied = project.run(&["--json"]);
+        let text = combined(&denied);
+        assert!(!denied.status.success(), "{profile}: {text}");
+        assert!(text.contains("operator_state"), "{profile}: {text}");
+        assert!(!text.contains("AFTER_WRITE"), "{profile}: {text}");
+        assert_eq!(fs::read(&input).unwrap(), br#"{"value":21}"#);
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn exact_output_rejects_an_existing_alias_or_active_config_before_guest_code() {
+    use std::os::unix::fs::symlink;
+
+    for name in ["result.txt", "hard.txt", "config/operator.toml"] {
+        let mut project = Project::new();
+        project
+            .config
+            .runtime
+            .filesystem_write_files
+            .insert(name.into());
+        let operator = project.write_config();
+        fs::write(project.root.join("app.cjs"), "console.log('GUEST_RAN');").unwrap();
+        fs::write(project.root.join("input.txt"), "unchanged").unwrap();
+        symlink("input.txt", project.root.join("result.txt")).unwrap();
+        fs::hard_link(
+            project.root.join("input.txt"),
+            project.root.join("hard.txt"),
+        )
+        .unwrap();
+        let output = project.run(&["--json"]);
+        let text = combined(&output);
+        assert!(!output.status.success(), "{name}: {text}");
+        assert!(text.contains("declared output"), "{name}: {text}");
+        assert!(!text.contains("GUEST_RAN"), "{name}: {text}");
+        assert_eq!(
+            fs::read_to_string(project.root.join("config/operator.toml")).unwrap(),
+            operator
+        );
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
 fn strict_and_balanced_defaults_still_refuse_ordinary_guest_writes() {
     for profile in [Profile::Strict, Profile::Balanced] {
         let mut project = Project::new();
@@ -371,13 +466,29 @@ fn strict_and_balanced_defaults_still_refuse_ordinary_guest_writes() {
             "require('fs').writeFileSync('output/result.txt', 'UNAUTHORIZED');\n",
         )
         .unwrap();
-        let output = project.run(&["--json"]);
-        let text = combined(&output);
-        assert!(!output.status.success(), "{profile}: {text}");
-        assert!(
-            !project.root.join("output/result.txt").exists(),
-            "{profile}: {text}"
-        );
+        for mode in ["--json", "--console-only"] {
+            let output = project.run(&[mode]);
+            let text = combined(&output);
+            assert!(!output.status.success(), "{profile}: {text}");
+            let diagnostic = if mode == "--json" {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                report["error"].as_str().expect("JSON run error").to_owned()
+            } else {
+                assert!(output.stdout.is_empty());
+                String::from_utf8(output.stderr).unwrap()
+            };
+            for expected in [
+                "capability denied: fs:write",
+                "runtime.filesystem_write_files",
+                "runtime.filesystem_write_roots",
+            ] {
+                assert!(diagnostic.contains(expected), "{profile}: {text}");
+            }
+            assert!(
+                !project.root.join("output/result.txt").exists(),
+                "{profile}: {text}"
+            );
+        }
     }
 }
 

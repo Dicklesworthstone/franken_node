@@ -81,6 +81,18 @@ fn kit_plan_distinguishes_configured_scopes_from_grants() {
     );
     assert_eq!(policy["missing_capabilities"], serde_json::json!([]));
     assert!(!path.join("out/x").exists());
+    std::fs::write(
+        path.join("franken_node.toml"),
+        "[profiles.balanced.runtime]\nfilesystem_write_files = [\"result.json\"]\n",
+    )
+    .unwrap();
+    for name in ["result.json", "other.json"] {
+        let report = scan(&format!("require('fs').writeFileSync('{name}', 'data')"));
+        assert_eq!(report["policy"], *policy, "{name}");
+        assert_eq!(report["policy"]["executed"], false);
+        assert_eq!(report["readiness"], "partial");
+        assert!(!path.join(name).exists());
+    }
     let missing = scan("const {spawn}=require('node:child_process'); spawn(process.env.TOOL)");
     assert_eq!(missing["policy"]["status"], "missing_grants");
     assert_eq!(

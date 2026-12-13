@@ -916,9 +916,9 @@ struct RunExecutionReceiptCore {
     /// Missing historical or unreported settings do not imply a denied grant.
     #[serde(skip_serializing_if = "Option::is_none")]
     process_shape_read_allowed: Option<bool>,
-    /// Actual filesystem write capability and the operator's declared roots.
+    /// Actual filesystem write capability and the operator's declared scope.
     /// Missing historical or incomplete decisions do not imply unrestricted
-    /// authority; reported roots and grant participate in receipt identity.
+    /// authority. The grant, roots and individual files bind receipt identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     filesystem_write_policy: Option<ops::engine_dispatcher::FilesystemWritePolicyReport>,
     /// Effective native limits. A selected lane is present only when reported
@@ -50405,7 +50405,7 @@ fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         let runtime = &resolved.config.runtime;
         let (scoped, unscoped): (Vec<_>, Vec<_>) =
             required.iter().copied().partition(|&cap| match cap {
-                "fs_write" => !runtime.filesystem_write_roots.is_empty(),
+                "fs_write" => runtime.has_scoped_filesystem_writes(),
                 "env_read" => !runtime.environment_allowlist.is_empty(),
                 "process_spawn" => resolved.config.security.child_process_spawn.is_some(),
                 _ => false,
@@ -57042,22 +57042,37 @@ mod run_trust_gate_tests {
             Some(FilesystemWritePolicyReport {
                 granted: false,
                 roots: BTreeSet::new(),
+                files: BTreeSet::new(),
             }),
             Some(FilesystemWritePolicyReport {
                 granted: true,
                 roots: BTreeSet::new(),
+                files: BTreeSet::new(),
             }),
             Some(FilesystemWritePolicyReport {
                 granted: true,
                 roots: BTreeSet::from(["out".to_owned()]),
+                files: BTreeSet::new(),
             }),
             Some(FilesystemWritePolicyReport {
                 granted: true,
                 roots: BTreeSet::from(["cache".to_owned()]),
+                files: BTreeSet::new(),
             }),
             Some(FilesystemWritePolicyReport {
                 granted: false,
                 roots: BTreeSet::from(["out".to_owned()]),
+                files: BTreeSet::new(),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::new(),
+                files: BTreeSet::from(["out".to_owned()]),
+            }),
+            Some(FilesystemWritePolicyReport {
+                granted: true,
+                roots: BTreeSet::new(),
+                files: BTreeSet::from(["cache".to_owned()]),
             }),
         ] {
             core.filesystem_write_policy = policy;
@@ -57068,12 +57083,12 @@ mod run_trust_gate_tests {
         }
         assert_eq!(
             hashes.len(),
-            6,
+            8,
             "scope removal, replacement and grant changes must alter the signed content"
         );
         assert_eq!(
             ids.len(),
-            6,
+            8,
             "different effective filesystem authority must not reuse a run identity"
         );
     }

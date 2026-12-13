@@ -19,6 +19,8 @@
 //! Read-only descriptors may still read ordinary project inputs outside those
 //! write roots. Each descriptor retains its admitted mutation authority so a
 //! later metadata or data operation cannot turn that read into a scoped write.
+//! Exact output grants cover only file contents, with an existing parent and
+//! a checked leaf. Namespace and metadata operations need directory authority.
 
 use frankenengine_extension_host::host_io::{
     FsMetaResult, FsOperation, HostIoCapability, HostIoControl, HostIoError,
@@ -38,8 +40,6 @@ const MAX_SYMLINKS: usize = 40;
 const MAX_INSPECTED_ENTRIES: usize = 16_384;
 const MAX_INSPECTION_TIME: Duration = Duration::from_secs(2);
 const MAX_DESCRIPTORS: usize = 4096;
-const MAX_WRITE_ROOTS: usize = 64;
-const MAX_WRITE_ROOT_COMPONENTS: usize = 64;
 const WRITE_CONTROL_NAMES: &[&str] = &[
     ".git",
     ".hg",
@@ -207,8 +207,10 @@ fn protected_destination_under_root(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct GuestDescriptor {
-    mutation_allowed: bool,
+enum GuestDescriptor {
+    ReadOnly,
+    FileContents,
+    Full,
 }
 
 #[derive(Debug, Default)]
@@ -227,6 +229,7 @@ pub struct OperatorStateGatedHostIo<P> {
     root_identity: fs::Metadata,
     protected_paths: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
+    write_files: BTreeSet<PathBuf>,
     write_root_ancestors: BTreeMap<PathBuf, fs::Metadata>,
     files: Mutex<GuestFiles>,
 }
@@ -284,45 +287,40 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             root_identity,
             protected_paths: protected,
             write_roots: Vec::new(),
+            write_files: BTreeSet::new(),
             write_root_ancestors: BTreeMap::new(),
             files: Mutex::new(GuestFiles::default()),
         })
     }
 
-    /// Apply explicit project-relative directory grants to the existing
-    /// operator-state boundary. Empty grants retain the profile's filesystem
-    /// behavior; they do not themselves grant `FsWrite`. Nonempty grants only
-    /// admit writes beneath real directories already present at admission.
-    pub fn with_write_roots(
+    /// Pin the existing ancestors of both directory grants and exact outputs.
+    /// Empty grants retain the profile's existing filesystem behavior.
+    pub fn with_write_scope(
         inner: P,
         root: &Path,
         protected_paths: &[PathBuf],
         write_roots: &BTreeSet<String>,
+        write_files: &BTreeSet<String>,
     ) -> io::Result<Self> {
         let mut gate = Self::new(inner, root, protected_paths)?;
-        if write_roots.len() > MAX_WRITE_ROOTS {
+        crate::config::validate_filesystem_write_scope(write_roots, write_files)
+            .map_err(|detail| io::Error::new(io::ErrorKind::InvalidInput, detail))?;
+        #[cfg(not(unix))]
+        if !write_files.is_empty() {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "filesystem write root count exceeds the admission bound",
+                io::ErrorKind::Unsupported,
+                "exact output grants require Unix file identity and link counts",
             ));
         }
-        for relative in write_roots {
-            if relative.is_empty()
-                || relative.len() > MAX_PATH_BYTES
-                || relative.contains(['\\', ':'])
-                || relative.chars().any(char::is_control)
-                || relative.split('/').count() > MAX_WRITE_ROOT_COMPONENTS
-                || relative.split('/').any(|part| {
-                    matches!(part, "" | "." | "..") || write_control_name(OsStr::new(part))
-                })
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "filesystem write roots must be normalized project-relative directories outside control namespaces",
-                ));
-            }
+        for relative in write_roots.iter().chain(write_files) {
+            let file = write_files.contains(relative);
+            let directory = if file {
+                relative.rsplit_once('/').map_or("", |(parent, _)| parent)
+            } else {
+                relative.as_str()
+            };
             let mut path = gate.root.clone();
-            for part in relative.split('/') {
+            for part in Path::new(directory) {
                 path.push(part);
                 gate.check_operator_path(&path).map_err(|_| {
                     io::Error::new(
@@ -344,7 +342,18 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                 }
                 gate.write_root_ancestors.insert(path.clone(), metadata);
             }
-            gate.write_roots.push(path);
+            if file {
+                let output = gate.root.join(relative);
+                gate.check_output_file(&output).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "declared output must be absent or a single-link regular file outside operator state",
+                    )
+                })?;
+                gate.write_files.insert(output);
+            } else {
+                gate.write_roots.push(path);
+            }
         }
         gate.check_write_root_ancestors().map_err(|_| {
             io::Error::new(
@@ -376,7 +385,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
     }
 
     fn check_write_scope(&self, path: &Path) -> Result<(), HostIoError> {
-        if self.write_roots.is_empty() {
+        if self.write_roots.is_empty() && self.write_files.is_empty() {
             return Ok(());
         }
         let relative = path
@@ -396,6 +405,42 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             ));
         }
         Ok(())
+    }
+
+    /// Check the final component without following links. The parent chain is
+    /// pinned separately and rechecked for every request under the guest lock.
+    fn check_output_file(&self, path: &Path) -> Result<(), HostIoError> {
+        self.check_operator_path(path)?;
+        self.check_mutated_ancestor(path)?;
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            #[cfg(unix)]
+            Ok(metadata) if metadata.is_file() => {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(denied("output file has unproven link isolation"));
+                }
+                Ok(())
+            }
+            _ => Err(denied("output file is not an ordinary file")),
+        }
+    }
+
+    /// Only byte operations may use an exact grant. Namespace and metadata
+    /// operations must still satisfy the directory scope on both operands.
+    fn inspect_data_write(&self, raw: &str) -> Result<GuestDescriptor, HostIoError> {
+        if !self.write_files.is_empty() {
+            let mut spelled = self.root.clone();
+            for part in Self::components(raw)? {
+                spelled.push(part);
+            }
+            if self.write_files.contains(&spelled) {
+                self.check_output_file(&spelled)?;
+                return Ok(GuestDescriptor::FileContents);
+            }
+        }
+        self.inspect_mutation(raw, false, false)?;
+        Ok(GuestDescriptor::Full)
     }
 
     fn check_root(&self) -> Result<(), HostIoError> {
@@ -663,10 +708,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
             .find_map(|argument| argument.strip_prefix("flags="))
             .unwrap_or("r");
         if !matches!(flags, "r" | "rs" | "sr") {
-            self.inspect_mutation(raw, false, false)?;
-            return Ok(GuestDescriptor {
-                mutation_allowed: true,
-            });
+            return self.inspect_data_write(raw);
         }
         let (path, _) = self.inspect_path(raw)?;
         let mut spelled = self.root.clone();
@@ -678,10 +720,13 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         // crossed the same write boundary as a mutating open. Read-only inputs
         // gain no mutation authority, even when a later request supplies an
         // unrelated allowed pathname. Existing unscoped behavior is preserved.
-        Ok(GuestDescriptor {
-            mutation_allowed: self.check_mutation_namespace(&spelled, false).is_ok()
-                && self.check_mutation_namespace(&path, false).is_ok(),
-        })
+        if self.check_mutation_namespace(&spelled, false).is_ok()
+            && self.check_mutation_namespace(&path, false).is_ok()
+        {
+            Ok(GuestDescriptor::Full)
+        } else {
+            Ok(GuestDescriptor::ReadOnly)
+        }
     }
 
     fn descriptor(arguments: &[String]) -> Result<u64, HostIoError> {
@@ -790,7 +835,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         self.check_write_root_ancestors()?;
         match request {
             HostIoRequest::FsRead { path } => self.inspect_path(path).map(|_| ()),
-            HostIoRequest::FsWrite { path, .. } => self.inspect_mutation(path, false, false),
+            HostIoRequest::FsWrite { path, .. } => self.inspect_data_write(path).map(|_| ()),
             HostIoRequest::FsMeta {
                 operation,
                 path,
@@ -815,9 +860,12 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                                 detail: "descriptor was not admitted through the operator-state boundary".into(),
                             });
                         };
-                        if !matches!(operation, Op::ReadFd | Op::Fstat | Op::CloseFd)
-                            && !authority.mutation_allowed
-                        {
+                        let allowed = match operation {
+                            Op::ReadFd | Op::Fstat | Op::CloseFd => true,
+                            Op::Fchmod | Op::Futimes => matches!(authority, GuestDescriptor::Full),
+                            _ => !matches!(authority, GuestDescriptor::ReadOnly),
+                        };
+                        if !allowed {
                             return Err(denied(
                                 "descriptor has no mutation authority within the declared write roots",
                             ));
@@ -873,9 +921,10 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                     | Op::ReadLink
                     | Op::Access
                     | Op::Realpath => self.inspect_path(path).map(|_| ()),
-                    Op::Write | Op::Append | Op::Unlink | Op::Truncate | Op::Utimes => {
-                        self.inspect_mutation(path, false, false)
+                    Op::Write | Op::Append | Op::Truncate => {
+                        self.inspect_data_write(path).map(|_| ())
                     }
+                    Op::Unlink | Op::Utimes => self.inspect_mutation(path, false, false),
                 }
             }
             _ => Ok(()),
@@ -1051,11 +1100,12 @@ mod tests {
             controlled: Arc::new(AtomicUsize::new(0)),
         };
         (
-            OperatorStateGatedHostIo::with_write_roots(
+            OperatorStateGatedHostIo::with_write_scope(
                 provider,
                 root,
                 protected,
                 &roots.iter().map(|root| (*root).to_owned()).collect(),
+                &BTreeSet::new(),
             )
             .unwrap(),
             calls,
@@ -1089,6 +1139,103 @@ mod tests {
             ),
             "{request:?}",
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exact_outputs_allow_bytes_but_never_directory_or_descriptor_metadata_authority() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        fs::write(root.path().join("input"), b"original").unwrap();
+        let gate = OperatorStateGatedHostIo::with_write_scope(
+            SandboxedHostIo::with_root(root.path()).unwrap(),
+            root.path(),
+            &[],
+            &BTreeSet::from(["out".into()]),
+            &BTreeSet::from(["result".into(), "empty".into()]),
+        )
+        .unwrap();
+        gate.perform(&write("./result"), GRANTS).unwrap();
+        gate.perform(&write("out/side"), GRANTS).unwrap();
+        for request in [
+            write("result.bak"),
+            write("result/other"),
+            write("input"),
+            meta(FsOperation::Unlink, "result", &[]),
+            meta(FsOperation::Rename, "out/side", &["result"]),
+            meta(FsOperation::Rename, "result", &["out/side"]),
+            meta(FsOperation::Symlink, "input", &["empty"]),
+            meta(FsOperation::Mkdir, "empty", &[]),
+            meta(FsOperation::Mkdtemp, "empty", &[]),
+            meta(FsOperation::Chmod, "result", &[]),
+        ] {
+            assert_refused(&gate, &request);
+        }
+        let opened = gate
+            .perform(&meta(FsOperation::Open, "result", &["flags=w"]), GRANTS)
+            .unwrap();
+        let HostIoResponse::FsMeta {
+            result: FsMetaResult::Unsigned(fd),
+        } = opened
+        else {
+            panic!("missing descriptor");
+        };
+        let fd_arg = format!("fd={fd}");
+        for op in [FsOperation::Fchmod, FsOperation::Futimes] {
+            assert_refused(&gate, &meta(op, "out/side", &[&fd_arg]));
+        }
+        for op in [
+            FsOperation::WriteFd,
+            FsOperation::Fsync,
+            FsOperation::CloseFd,
+        ] {
+            gate.perform(&meta(op, "", &[&fd_arg]), GRANTS).unwrap();
+        }
+        assert_eq!(fs::read(root.path().join("input")).unwrap(), b"original");
+        assert_eq!(fs::read(root.path().join("result")).unwrap(), b"changed");
+        assert!(!root.path().join("empty").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exact_outputs_recheck_parent_identity_and_refuse_aliases() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::create_dir(dir.join("reports")).unwrap();
+        fs::write(dir.join("private"), b"original").unwrap();
+        let admit = |path: &str| {
+            OperatorStateGatedHostIo::with_write_scope(
+                SandboxedHostIo::with_root(dir).unwrap(),
+                dir,
+                &[dir.join("operator.cfg")],
+                &BTreeSet::new(),
+                &BTreeSet::from([path.into()]),
+            )
+        };
+        let soft = admit("soft").unwrap();
+        let hard = admit("hard").unwrap();
+        let nested = admit("reports/result").unwrap();
+        symlink("private", dir.join("soft")).unwrap();
+        symlink("reports", dir.join("redirect")).unwrap();
+        fs::hard_link(dir.join("private"), dir.join("hard")).unwrap();
+        for name in [
+            "soft",
+            "hard",
+            "redirect/x",
+            "reports",
+            "missing/x",
+            "operator.cfg",
+        ] {
+            assert!(admit(name).is_err(), "{name}");
+        }
+        assert_refused(&soft, &write("soft"));
+        assert_refused(&hard, &write("hard"));
+        fs::rename(dir.join("reports"), dir.join("old")).unwrap();
+        fs::create_dir(dir.join("reports")).unwrap();
+        assert_refused(&nested, &write("reports/result"));
+        assert_eq!(fs::read(dir.join("private")).unwrap(), b"original");
+        assert!(!dir.join("reports/result").exists());
     }
 
     #[test]
@@ -1585,25 +1732,25 @@ mod tests {
             "out/package.json",
         ] {
             assert!(
-                OperatorStateGatedHostIo::with_write_roots(
+                OperatorStateGatedHostIo::with_write_scope(
                     SandboxedHostIo::with_root(root.path()).unwrap(),
                     root.path(),
                     &[],
                     &BTreeSet::from([path.to_owned()]),
+                    &BTreeSet::new(),
                 )
                 .is_err(),
                 "must refuse invalid root {path:?}"
             );
         }
-        let too_many = (0..=MAX_WRITE_ROOTS)
-            .map(|index| format!("out/{index}"))
-            .collect();
+        let too_many = (0..=64).map(|index| format!("out/{index}")).collect();
         assert!(
-            OperatorStateGatedHostIo::with_write_roots(
+            OperatorStateGatedHostIo::with_write_scope(
                 SandboxedHostIo::with_root(root.path()).unwrap(),
                 root.path(),
                 &[],
                 &too_many,
+                &BTreeSet::new(),
             )
             .is_err()
         );
@@ -1611,11 +1758,12 @@ mod tests {
         {
             std::os::unix::fs::symlink("out", root.path().join("alias")).unwrap();
             assert!(
-                OperatorStateGatedHostIo::with_write_roots(
+                OperatorStateGatedHostIo::with_write_scope(
                     SandboxedHostIo::with_root(root.path()).unwrap(),
                     root.path(),
                     &[],
                     &BTreeSet::from(["alias".to_owned()]),
+                    &BTreeSet::new(),
                 )
                 .is_err()
             );

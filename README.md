@@ -1095,7 +1095,7 @@ every leaf command available in the current build.
 | `franken-node migrate rollback <path>` | Inspect retained native rewrite transactions or restore one by its explicit identity. `--transaction <ID>` selects the transaction; without `--apply` the command is preview-only, and there is no latest-ID inference. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Flags: `--transaction`, `--apply`, `--json`. |
 | `franken-node migrate validate <path>` | Rerun static migration checks and enforce the resolved migration policy. With `require_lockstep_validation=true` (strict/balanced defaults), execute captured tests on Node, Bun and native franken-node and compare outputs and workspace effects. Captured three-runtime validation currently requires Linux. Missing tests/runtimes or inconclusive evidence cannot fall back to a passing smoke test. `--static-only` reports static scope without executing code; it does not satisfy runtime validation. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1`. Flags include `--format` (json\|text), `--json`, `--static-only`, and `--bun-bin` (explicit three-runtime selection). |
 | `franken-node migrate rollout <path>` | Drive the progressive rollout state machine (shadow → canary → ramp → default) with fail-closed gates. `--action` is `promote` (default), `rollback`, or `status`; `--stage` overrides the target stage; `--ramp-pct` applies in ramp stage. The state machine records stages and evidence; it does not start or route traffic to instances. Leaving Shadow requires `--lockstep-report <path>`, the JSON printed by `franken-node verify lockstep <project> --json`. The report must have verdict Pass, include a franken leg and a reference leg, and match the project's current input. Without it the promotion fails closed. `--force` bypasses the confidence and evidence checks but never records `lockstep_verified`. `--no-auto-rollback` disables automatic rollback on verification failure. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Flags: `--migration-id`, `--action`, `--stage`, `--ramp-pct`, `--lockstep-report`, `--force`, `--no-auto-rollback`, `--json`. |
-| `franken-node migrate kit-plan` | Generate archetype migration plans, activation transcripts, and optional source-fix / product minimization reports. With `--project-path`, inspect `project_scanner.static_readiness`, `policy`, and the first 64 operation sites. The scan reports missing profile grants without executing the application. Configured write roots, environment allowlists and process policies appear under `policy.scoped_capabilities` when relevant. Native execution must still check the specific operation. Flags include `--archetype`, `--project-path`, `--transaction-id`, `--capsule`, `--capsule-sha256`, `--minimize`, `--bun-bin`, `--minimized-output`, and `--json`. |
+| `franken-node migrate kit-plan` | Generate archetype migration plans, activation transcripts, and optional source-fix / product minimization reports. With `--project-path`, inspect `project_scanner.static_readiness`, `policy`, and the first 64 operation sites. The scan reports missing profile grants without executing the application. Configured write roots or output files, environment allowlists and process policies appear under `policy.scoped_capabilities` when relevant. Native execution must still check the specific operation. Flags include `--archetype`, `--project-path`, `--transaction-id`, `--capsule`, `--capsule-sha256`, `--minimize`, `--bun-bin`, `--minimized-output`, and `--json`. |
 | `franken-node migrate scan-sources --json` | Parse captured JS/TS text from stdin as a JSON array, for example `[{"extension":"js","text":"process.env.MODE"}]`. Each response row carries the UTF-8 input digest and operation spans. Batches accept 1–128 sources, up to 8 MiB and 65,536 sites. Use `python3 scripts/project_scanner.py ./app --franken-node /absolute/path/to/franken-node --json` for the same parser with Python's dependency inventory. Without an explicit binary the standalone Python scanner labels its results `regex_estimate`. |
 | `franken-node migrate-report <path>` | Export one-command migration assessment with the same resolved runtime validation policy and explicit static scope as `migrate validate`. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1`. Flags: `--format` (json\|html), `--json` (alias for `--format json`), `--output`, `--static-only`, `--bun-bin`. |
 
@@ -2011,6 +2011,9 @@ bulkhead_retry_after_ms = 50
 # Nonempty roots grant fs_write in strict/balanced and restrict writes in every
 # profile, including legacy-risky. Omission preserves the profile default.
 # filesystem_write_roots = ["out", "cache"]
+# Optional individual data outputs on Unix. Parent directories must exist.
+# The two lists share a 64-grant limit. Keep file names outside write roots.
+# filesystem_write_files = ["result.json", "summary.txt"]
 # Instruction budget for one `run` in the native engine (optional; default
 # strict 200M, balanced 1B, legacy-risky 5B). Also
 # FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS. The wall-clock timeout still applies.
@@ -4489,6 +4492,11 @@ with an error. The absence check for `unexpected.txt` still passes.
 The comparator keeps the failed verdict because the application contract
 requires the file. The policy decision can be correct at the same time.
 
+If the project owner intends this dependency to publish `result.json`,
+[grant that one output](#write-one-result-beside-the-input) and check the
+receipt. The default comparison above remains reproducible because each
+candidate starts with a fresh project and the selected profile's defaults.
+
 An import failure can also leave expected output files missing.
 In [the Unicode buffer fixture](fixtures/compatibility/projects/buffer-validation.corpus.json),
 `buffer-validation-esm-unicode-window` starts with an import of `node:fs`.
@@ -5250,11 +5258,11 @@ Profile selection changes concrete behavior. The salient differences:
 | `registry.require_signatures` | required | required | may be relaxed |
 | `registry.require_provenance` | required | required | may be relaxed |
 | Compatibility mode | tightest | balanced | permissive |
-| Guest file writes (`fs.writeFileSync` and friends; confined to the project root) | denied unless `runtime.filesystem_write_roots` is declared | denied unless `runtime.filesystem_write_roots` is declared | allowed; declared write roots narrow the authority |
+| Guest file writes (`fs.writeFileSync` and friends, confined to the project root) | denied unless scoped by `runtime.filesystem_write_files` or `runtime.filesystem_write_roots` | denied unless scoped by either list | allowed by default, confined to the declared scope when either list is nonempty |
 | Allowlisted process metadata reads in native entrypoint code (`process.argv`, `process.platform`) | denied unless `runtime.allow_process_shape=true` | denied unless `runtime.allow_process_shape=true` | allowed unless `runtime.allow_process_shape=false` |
 | `process.env` reads | denied | denied | denied (no profile grants them yet) |
 | Pure builtins (JSON, Error, Number, `path` string operations) | allowed | allowed | allowed |
-| Compatibility corpus pass rate (560 cases; committed `artifacts/13/compatibility_corpus_results.json` is `legacy-risky` on 2026-11-18; back-to-back 3-profile comparison was last measured 2026-09-26) | 70.71% (2026-09-26 snapshot; `http` 3/50 because `strict` denies network egress) | 78.93% (2026-09-26 snapshot; `fs` 2/50 because guest writes require `filesystem_write_roots`) | **97.32% (545/560, 2026-11-18 committed triad; RED because `core` is 249/254 = 98.03% < 99.0%)** (up from 86.61% on 2026-09-26) |
+| Compatibility corpus pass rate (560 cases; committed `artifacts/13/compatibility_corpus_results.json` is `legacy-risky` on 2026-11-18; back-to-back 3-profile comparison was last measured 2026-09-26) | 70.71% (2026-09-26 snapshot; `http` 3/50 because `strict` denies network egress) | 78.93% (2026-09-26 snapshot, `fs` 2/50 because guest writes require explicit authority) | **97.32% (545/560, 2026-11-18 committed triad; RED because `core` is 249/254 = 98.03% < 99.0%)** (up from 86.61% on 2026-09-26) |
 | SSRF default | block | block | block |
 | Safe-mode auto-entry on crash-loop | after 3 validated native engine panics for one entrypoint in 60 s; a `deploy` policy can then roll back to a verified known-good release | same | same |
 | Camouflage severity threshold for risk bump (`trust scan --deep` release-history drift) | 0.50 | 0.67 | 0.90 (`trust observe` findings use the card's fixed 0.50) |
@@ -5262,6 +5270,69 @@ Profile selection changes concrete behavior. The salient differences:
 The profile string is canonicalized at load time and recorded in every
 decision receipt; replays under a different profile produce a
 counterfactual diff, not a bug.
+
+#### Write one result beside the input
+
+Suppose a build reads `input.json` and produces `result.json` beside it.
+Giving the build a writable project root would put the input and the
+program itself in reach. On Unix, `runtime.filesystem_write_files` lets
+the operator name the result directly. The permission covers code loaded
+by the application, including dependencies. Choose destinations you are
+willing to let that code create, overwrite, append to or truncate.
+
+Run this example in a fresh directory with `franken-node` and `jq` on
+your path. The profile section adds the permission only to `balanced`.
+
+```bash
+mkdir output-example && cd output-example
+franken-node init --profile balanced
+cat >> franken_node.toml <<'TOML'
+
+[profiles.balanced.runtime]
+filesystem_write_files = ["result.json"]
+TOML
+printf '%s\n' '{"value":21}' > input.json
+cat > build.cjs <<'JS'
+const fs = require('node:fs');
+const input = JSON.parse(fs.readFileSync('input.json', 'utf8'));
+fs.writeFileSync('result.json', JSON.stringify({answer: input.value * 2}) + '\n');
+JS
+franken-node run build.cjs --runtime franken-engine --json |
+  jq '.receipt.filesystem_write_policy'
+cat result.json
+```
+
+The receipt shows `{"granted":true,"roots":[],"files":["result.json"]}`.
+The file contains `{"answer":42}` followed by a newline. A write to
+`input.json`, `result.json.bak` or `result.json/part` falls outside the
+grant. To inspect the project without running it, use
+`franken-node migrate kit-plan --project-path . --json`. A detected
+`fs_write` under `project_scanner.policy.scoped_capabilities` means the
+worker still has to check the destination at execution time.
+
+| What the program does | Scope to choose |
+|---|---|
+| Overwrites a known report beside its inputs | Name the report in `filesystem_write_files`. Its parent must already exist. |
+| Writes a temporary file and renames it into place | Put both names inside a dedicated directory in `filesystem_write_roots`. Listing two files grants no rename permission. |
+| Creates subdirectories, copies templates, removes stale files or adjusts permissions | Give it an existing output directory. A file grant covers contents only. |
+| Produces a root-level summary and a tree of assets | Combine `filesystem_write_files = ["summary.json"]` with `filesystem_write_roots = ["assets"]`. |
+
+Use normalized project-relative names with at most 64 components and
+4,096 bytes per name. The two lists share a limit of 64 distinct grants.
+File declarations cannot contain hidden components, overlap a directory
+grant or name an ancestor of another output. A profile override replaces
+the corresponding list. Check both lists when narrowing inherited settings.
+With both lists empty, each profile uses its default write authority.
+
+The worker checks the parent directories at admission and compares their
+device and inode numbers on subsequent requests. The final name may be
+absent or refer to a single-link regular file. The worker checks that
+condition again before a path-based data write. This allows creation on
+the first run and replacement of the contents on later runs. Symlinks,
+hard-linked outputs and protected operator paths fail admission. On hosts
+without the Unix identity checks, the worker refuses exact file grants.
+
+#### Work inside an output directory
 
 Projects that need generated files can declare output directories while keeping
 the `balanced` profile. Create the directories before execution, then add them
@@ -5274,14 +5345,15 @@ filesystem_write_roots = ["out", "cache"]
 
 Each root is a normalized project-relative directory, with at most 64 roots and
 64 path components per root. The native worker refuses missing directories,
-symlink roots or ancestors, and replaced directory identities. The default
-empty list preserves the profile's existing authority. A nonempty list grants
-the filesystem write capability in `strict` and `balanced` and confines writes
-in every profile, including `legacy-risky`, to those subtrees. Publisher
-capability ceilings still apply.
+symlink roots or ancestors, and replaced directory identities. A nonempty
+list of roots or files grants the filesystem write capability in `strict`
+and `balanced` and confines writes in every profile, including `legacy-risky`,
+to the declared subtrees and individual outputs. Publisher capability
+ceilings still apply.
 
-Writes, appends, truncation, directory creation, metadata mutations, and both
-rename operands must stay within the declared roots. Copying a readable source
+For directory grants, writes, appends, truncation, directory creation,
+metadata mutations and both rename operands must stay within the declared
+roots. Copying a readable source
 into an output directory is allowed. Symlinks cannot redirect a write outside
 the roots; multiply linked files are refused. Declared roots cannot be renamed
 or removed, while recursive creation of an already-existing root is allowed.
@@ -5291,19 +5363,27 @@ directory. Recursive mutations also check existing descendants. Checks run
 before write-ahead effect admission and preserve the engine's filesystem errors
 for permitted operations.
 
-All descriptor opens, including read-only opens, must be inside the write roots
-when this opt-in is active: the engine classifies opening a descriptor as write
-authority, and descriptor metadata operations can mutate a read-only file.
+The engine requires the write capability to open a descriptor, even for
+reading. With scoped writes active, a read-only open can still consume an
+ordinary readable input outside the output directories. The worker records
+the authority at open time against the descriptor number. Passing a writable
+path to a later descriptor operation cannot authorize changes to that input.
+A writable descriptor for an individual output can write, truncate and sync
+the file. Changing its mode or timestamps requires directory authority.
 Ordinary path-based reads retain their existing read permissions. Signed child
 processes keep their separately admitted filesystem policy. These checks do
 not provide an atomic boundary against an independent host process concurrently
 changing the filesystem.
 
 Completed native decisions and run receipts for explicitly scoped runs expose
-`filesystem_write_policy` with the effective `granted` flag and exact `roots`; the receipt hash and
-identity bind both. An absent report denotes historical or unreported state.
+`filesystem_write_policy` with the effective `granted` flag, exact `roots`
+and a sorted `files` list when individual outputs are declared. The receipt
+hash and identity bind the full report. An absent report denotes historical
+or unreported state.
 Offline native replay continues to consume captured outcomes without repeating
 host writes; it does not certify unrecorded filesystem policy state.
+
+#### Read process metadata
 
 For entrypoint scripts that need their arguments while retaining balanced
 policy, set `[runtime] allow_process_shape = true` or run:
