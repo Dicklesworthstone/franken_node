@@ -1638,6 +1638,36 @@ franken-node fleet status --json   # transport=http, live_control_plane=true
 | `franken-node incident sessions` | Discover authenticated retained native-session admissions, outcomes and provider journals. Includes signed admissions whose inventory database or row is missing or safely readable but corrupt; source errors remain explicit. Flags: `--project`, `--session`, `--json`. |
 | `franken-node incident capture` | `--from-run <receipt-id\|receipt-path>` verifies the product-signed run record, receipt snapshot, engine ledger and session identity before sealing incident evidence. An existing source is returned as `already_captured` only after its signature and run bindings authenticate. Alternatively, `--from-session <UUID>` exports original signed supervisor observations, including interrupted, panicked and pending sessions, to a private `.fnforensics.json` artifact for independent offline verification. Session exports accept `--out`; run captures accept `--severity`. Both accept `--json`; session exports use `franken-node/incident-forensics-cli/v1`, run captures use `franken-node/incident-capture-cli/v1`. |
 
+#### How a run receipt identifies a failed attempt
+
+Two invocations can print the same output under different permissions.
+For example, one build can write only `report.txt` while a second can
+write any ordinary file inside `reports/`. When the worker installs an
+explicit scope, the receipt records the effective write grant and the
+sorted directory and file names. Those fields participate in both the
+receipt ID and its content hash, including when a later operation fails.
+
+The [receipt builder](crates/franken-node/src/main.rs) computes these
+values in order for `franken-node/run-execution-receipt/v1`.
+
+1. Serialize the receipt core as compact JSON in field order with an empty
+   `receipt_id`. Omit absent optional fields according to the schema.
+   At this point the core has no `incident_capture` or `receipt_hash`.
+2. Hash the bytes prefixed by `run_execution_receipt_identity_v1:` with
+   SHA-256. Hash the resulting `sha256:<lowercase hex>` string again and
+   take its first 16 digest bytes. Set the UUID version to 8 and the RFC
+   variant bits to obtain the receipt ID.
+3. Insert that ID. If a tripped control qualifies for automatic incident
+   capture, include the incident ID and evidence path. Hash the resulting
+   core with the separate prefix `run_execution_receipt_v1:`. The final
+   `receipt_hash` covers the incident reference as well.
+
+Start with the original serialized record when checking these values.
+Sorting JSON keys or inserting `null` for an omitted field changes the
+bytes. Matching a digest alone cannot establish who produced the record.
+`incident capture --from-run` checks the receipt against the authenticated
+snapshot, so editing just the declared output list breaks verification.
+
 ### Long-term verifiability (LTV)
 
 | Command | Purpose |
@@ -5551,8 +5581,9 @@ franken-node ops compat-corpus-run \
   --corpus-root "$corpus" --policy balanced --require-node-reference \
   --out "$out/results.json" --json
 jq '{policy: .corpus.policy_mode, totals, blocked: .ci_gate.release_blocked}' "$out/results.json"
-jq 'first(.per_test_results[] | select(.status == "fail") |
-    {test_id, failure_reason, runtime_observations})' "$out/results.json"
+jq '.failing_tests_tracking[0] as $failure | .per_test_results[] |
+    select(.test_id == $failure.test_id) |
+    {test_id, reason: $failure.reason, runtime_observations}' "$out/results.json"
 ```
 
 The runner stages the captured inputs separately for each runtime. With
@@ -5562,6 +5593,15 @@ stderr separately. Moving bytes from stdout to stderr changes the observation.
 A Bun disagreement can coexist with a passing Node match, but a timeout or
 truncated stream on **any** of the three legs prevents a pass. Elapsed time
 helps diagnose a slow case and stays out of the equality comparison.
+
+Join the failure explanation to the observations by `test_id`, as the last
+query does. The `engine_crash` category in `failing_tests_tracking` also
+includes policy refusals. For example, `tc::fs::0001` writes `greet.txt`
+before reading it back. Under the default `balanced` policy, look for
+`capability denied: fs:write` in the reason and an ordinary exit with code 1
+in the native observation. The case still fails the comparison. To test
+the application with permission to write that file, use a separate
+[scoped run](#write-one-result-beside-the-input).
 
 The command reports whether it produced a results file. Check the file
 against the case count, family and band thresholds before interpreting a
