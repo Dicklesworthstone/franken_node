@@ -33,6 +33,44 @@ def contract(path: Path, sources: list[str]) -> Path:
     return path
 
 
+class OfflinePackageProbeTests(unittest.TestCase):
+    def test_refuses_bad_inputs_before_running_any_package_or_installer(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            packages = root / "node_modules"
+            package = packages / "ms"
+            package.mkdir(parents=True)
+            output = root / "observations.jsonl"
+
+            def refuse(reason, *, target=output, **overrides):
+                result = subprocess.run(
+                    ["bash", str(ROOT / "scripts/probe_npm_ecosystem.sh"),
+                     "--bin", sys.executable, "--node-modules-dir", str(packages),
+                     "--out-jsonl", str(target)],
+                    cwd=root, env={"PATH": os.environ["PATH"], **overrides},
+                    text=True, capture_output=True, timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(target.exists())
+
+            refuse("cannot read ms@2.1.3 manifest")
+            refuse("outside the package tree", target=package / "results.jsonl")
+            refuse("unset ambient runtime overrides", NODE_OPTIONS="--expose-gc")
+            (package / "package.json").write_text('{"name":"ms","version":"2.1.2"}')
+            refuse("expected ms@2.1.3")
+            # A normal executable link is safe to copy. Its target must stay
+            # within the fixture even when the file is outside the direct pins.
+            executables = packages / ".bin"
+            executables.mkdir()
+            (package / "cli.js").write_text("console.log('unreachable');")
+            (executables / "cli").symlink_to("../ms/cli.js")
+            refuse("expected ms@2.1.3")
+            (root / "outside.js").write_text("console.log('outside');")
+            (executables / "escape").symlink_to("../../outside.js")
+            refuse("unsafe symbolic link")
+
+
 class ValidationTests(unittest.TestCase):
     def test_entry_traverses_workspace_and_private_dependency_links(self):
         value = case()
