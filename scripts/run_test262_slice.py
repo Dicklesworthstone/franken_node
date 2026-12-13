@@ -13,7 +13,7 @@ Purpose (bd-reality-20260923-26n9r.6):
   displace a case from the original language sample.
 - Every selected case runs against BOTH live `node` (verifying harness
   validity) and `franken-node run --policy <profile> --runtime franken-engine
-  --console-only`. Parse negatives request the native JSON failure envelope
+  --frozen-modules --console-only`. Parse negatives request the native JSON failure envelope
   so a guest exception or resource limit cannot stand in for a parser error.
 - Negative tests require non-zero exit AND a matching error class (never
   counting capability denials or panics as passing SyntaxError/TypeError tests).
@@ -296,6 +296,21 @@ def assemble_script(case: dict[str, Any], harness: dict[str, str]) -> str:
     parts.append("// --- test case ---\n")
     parts.append(source)
     return "\n".join(parts)
+
+
+def stage_case(project: Path, number: int, case: dict[str, Any], source: bytes) -> str:
+    """Return the same project-relative entry for both engines."""
+    if "module" in case["flags"]:
+        # A self-import must resolve to the entry itself, including during
+        # instantiation. Renaming it or adding a second copy breaks that identity.
+        directory = project / f"module_{number}"
+        directory.mkdir()
+        (directory / "package.json").write_bytes(b'{"type":"module"}\n')
+        entry = directory / case["path"].name
+    else:
+        entry = project / f"case_{number}.js"
+    entry.write_bytes(source)
+    return entry.relative_to(project).as_posix()
 
 
 def classify_error(returncode: int | None, stderr: str, stdout: str, timed_out: bool) -> str:
@@ -759,24 +774,22 @@ def main() -> int:
         ctx = get_worker_ctx()
         script = assemble_script(case, harness)
         module = "module" in case["flags"]
-        extension = "mjs" if module else "js"
-        script_path = ctx["proj"] / f"case_{ctx['count']}.{extension}"
         source_bytes = script.encode("utf-8")
         source_digest = hashlib.sha256(source_bytes).hexdigest()
-        script_path.write_bytes(source_bytes)
+        entry = stage_case(ctx["proj"], ctx["count"], case, source_bytes)
         parse_negative = (case["negative"] or {}).get("phase") == "parse"
 
         # Node compiles parse negatives without invoking their bodies. Module
-        # goals use .mjs on both sides, scripts use the reference VM Script goal.
+        # goals use a private ESM package, scripts use the reference VM Script goal.
         if module:
-            node_args = ["--check", script_path.name] if parse_negative else [script_path.name]
+            node_args = ["--check", entry] if parse_negative else [entry]
         else:
             node_args = [
                 "-e",
                 "const fs=require('fs'),vm=require('vm'); "
                 + ("new vm.Script" if parse_negative else "vm.runInThisContext")
                 + "(fs.readFileSync(process.argv[1],'utf8'), {filename: process.argv[1]});",
-                script_path.name,
+                entry,
             ]
         node_timed_out = False
         try:
@@ -805,8 +818,12 @@ def main() -> int:
                     args.profile,
                     "--runtime",
                     "franken-engine",
+                    # A module's private package can be a guest root distinct
+                    # from the initialized worker. Keep the same closed graph
+                    # requirement regardless of where operator files reside.
+                    "--frozen-modules",
                     "--json" if parse_negative else "--console-only",
-                    script_path.name,
+                    entry,
                 ],
                 cwd=str(ctx["proj"]),
                 capture_output=True,
@@ -929,6 +946,7 @@ def main() -> int:
             "node_sha256": node_sha256,
             "profile": args.profile,
             "runtime": "franken-engine",
+            "frozen_modules": True,
             **franken_prov,
         },
         "selection_policy": {

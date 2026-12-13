@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -39,6 +40,45 @@ def test_assembly_preserves_line_terminators_in_tests_and_harness(
     assert assembled.startswith(b'"use strict";\n')
     assert prelude in assembled
     assert assembled.endswith(ordinary)
+
+
+def test_module_staging_preserves_bytes_and_isolates_equal_basenames(tmp_path: Path) -> None:
+    entries = []
+    for number, parent in enumerate(("a", "b"), 1):
+        case = {"flags": ["module"], "path": Path(parent) / "same.js"}
+        source = f"// {parent}\rexport {{}};\r\n".encode()
+        entry = MOD.stage_case(tmp_path, number, case, source)
+        path = tmp_path / entry
+        assert not Path(entry).is_absolute()
+        assert path.name == "same.js"
+        assert json.loads((path.parent / "package.json").read_bytes()) == {"type": "module"}
+        entries.append((path, source))
+    assert entries[0][0].parent != entries[1][0].parent
+    for path, source in entries:
+        assert path.read_bytes() == source
+    script = MOD.stage_case(tmp_path, 3, {"flags": []}, b"const x = 1;")
+    assert script == "case_3.js"
+    assert (tmp_path / script).read_bytes() == b"const x = 1;"
+    assert not (tmp_path / "package.json").exists()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="live Node reference required")
+def test_module_entry_can_import_its_own_live_binding(tmp_path: Path) -> None:
+    case = {"flags": ["module"], "path": Path("test/language/module-code/self.js")}
+    source = (
+        b"import { value as imported } from './self.js';\n"
+        b"export let value = 40; value += 2; console.log(imported);\n"
+    )
+    entry = MOD.stage_case(tmp_path, 1, case, source)
+    result = subprocess.run(
+        ["node", entry], cwd=tmp_path, timeout=10, capture_output=True, check=True
+    )
+    assert result.stdout == b"42\n"
+    broken = MOD.stage_case(tmp_path, 2, case, b"export const = 1;")
+    refusal = subprocess.run(
+        ["node", "--check", broken], cwd=tmp_path, timeout=10, capture_output=True
+    )
+    assert refusal.returncode != 0 and b"SyntaxError" in refusal.stderr
 
 
 def test_parse_frontmatter_extracts_flags_includes_and_negative() -> None:
