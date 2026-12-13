@@ -114,17 +114,17 @@ debug = "line-tables-only"
 strip = false
 
 # Packaging size-budget profiles (bd-reality-20260923-26n9r.56 / packaging/profiles.toml).
-# Keeps panic = "unwind" because catch_unwind is used across runtime/engine boundaries.
+# Keeps panic = "unwind" because catch_unwind is used across runtime/engine boundaries,
+# and retains parallel codegen-units with ThinLTO so release builds stay within RCH/CI
+# wall-clock budgets while eliminating symbol/inlining bloat.
 [profile.release-enterprise]
 inherits = "release"
 opt-level = "s"
 lto = "thin"
-codegen-units = 1
 strip = "symbols"
 
 [profile.release-local]
 inherits = "release"
 opt-level = "z"
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 strip = "symbols"
