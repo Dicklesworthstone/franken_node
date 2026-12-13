@@ -3,7 +3,7 @@
   "bead_id": "bd-3u2o",
   "section": "10.16",
   "title": "Adjacent substrate conformance gate",
-  "generated_at": "2026-02-22T00:00:00Z",
+  "generated_at": "2026-12-13T00:00:00Z",
   "policy_manifest": "artifacts/10.16/adjacent_substrate_policy_manifest.json",
   "waiver_registry": "artifacts/10.16/waiver_registry.json",
   "changed_modules": [
@@ -14,9 +14,9 @@
       "module": "crates/franken-node/src/cli.rs",
       "substrate": "frankentui",
       "rule": "adjacent-substrate.mandatory.frankentui.ansi-literal",
-      "status": "pass",
+      "status": "fail",
       "remediation_hint": "Remove raw ANSI escape literals and route presentation through frankentui theming.",
-      "waiver_id": ""
+      "waiver_id": null
     },
     {
       "module": "crates/franken-node/src/cli.rs",
@@ -29,19 +29,26 @@
   ],
   "summary": {
     "total_checks": 2,
-    "passed": 2,
-    "failed": 0,
+    "passed": 1,
+    "failed": 1,
     "waived": 0
   },
-  "gate_verdict": "pass",
+  "gate_verdict": "fail",
   "events": [
     {
       "code": "SUBSTRATE_GATE_START",
       "detail": "evaluating 1 changed modules"
     },
     {
-      "code": "SUBSTRATE_GATE_PASS",
-      "detail": "gate_verdict=pass"
+      "code": "SUBSTRATE_GATE_VIOLATION",
+      "module": "crates/franken-node/src/cli.rs",
+      "substrate": "frankentui",
+      "rule": "adjacent-substrate.mandatory.frankentui.ansi-literal",
+      "detail": "Remove raw ANSI escape literals and route presentation through frankentui theming."
+    },
+    {
+      "code": "SUBSTRATE_GATE_FAIL",
+      "detail": "gate_verdict=fail"
     }
   ]
 }

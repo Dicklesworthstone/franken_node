@@ -2,8 +2,8 @@
 
 - Section: `16`
 - Verdict: `FAIL`
-- Contributions passing: `7/8`
-- Publication checklist passing: `4/4`
+- Contributions passing: `8/8`
+- Publication checklist passing: `0/4`
 
 ## Artifacts
 
