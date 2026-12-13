@@ -5304,6 +5304,80 @@ fn verify_lockstep_compares_private_workspace_effects_even_when_streams_match() 
 
 #[cfg(target_os = "linux")]
 #[test]
+fn verify_lockstep_applies_command_output_grants_only_to_the_staged_native_leg() {
+    use std::fs;
+
+    let dir = profile_selection_workspace(Some("balanced"));
+    let root = dir.path();
+    let config = fs::read(root.join("franken_node.toml")).unwrap();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(
+        root.join("index.cjs"),
+        "const fs=require('fs'); fs.writeFileSync('dist/a','A'); fs.writeFileSync('one=two','B'); console.log(7);",
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        root,
+        &[
+            "verify",
+            "lockstep",
+            "index.cjs",
+            "--compare-filesystem",
+            "--grant-output-root=dist",
+            "--grant-output=one=two",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report} {}", run.stderr);
+    assert_eq!(report["verdict"], "Pass");
+    let workspace = &report["workspace"];
+    assert_eq!(
+        workspace["requested_native_outputs"],
+        serde_json::json!({"files":["one=two"],"roots":["dist"]})
+    );
+    assert_eq!(workspace["deltas"]["franken-node"]["changed_paths"], 2);
+    assert_eq!(
+        workspace["deltas"]["franken-node"],
+        workspace["deltas"]["bun"]
+    );
+    assert!(!root.join("dist/a").exists());
+    assert!(!root.join("one=two").exists());
+    assert_eq!(fs::read(root.join("franken_node.toml")).unwrap(), config);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_lockstep_rejects_unusable_output_grants_before_starting_any_guest() {
+    let dir = profile_selection_workspace(Some("balanced"));
+    let root = dir.path();
+    let marker = root.join("ran");
+    let source = format!("require('fs').writeFileSync({marker:?}, 'yes');");
+    std::fs::write(root.join("entry.cjs"), source).unwrap();
+    for extra in [
+        vec!["--grant-output", "file.txt"],
+        vec!["--compare-filesystem", "--grant-output-root", "../dir"],
+        vec![
+            "--compare-filesystem",
+            "--grant-output",
+            "f",
+            "--runtimes=node,bun",
+        ],
+    ] {
+        let mut args = vec!["verify", "lockstep", "entry.cjs", "--json"];
+        args.extend(extra);
+        let (run, report) = run_workspace_json(root, &args);
+        assert_eq!(run.exit_code, Some(1), "{report}");
+        assert_eq!(
+            report["schema_version"],
+            "franken-node/verify-lockstep-error-cli/v1"
+        );
+        assert!(report.get("checks").is_none());
+        assert!(!marker.exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn verify_lockstep_refuses_uncapturable_workspace_before_running_references() {
     let dir = profile_selection_workspace(Some("balanced"));
     let root = dir.path();

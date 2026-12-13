@@ -1,5 +1,6 @@
 #![allow(clippy::doc_markdown)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -278,6 +279,39 @@ impl InitArgs {
 
 // -- run --
 
+#[derive(Debug, Default, Clone, clap::Args, Serialize)]
+pub struct OutputGrants {
+    /// Allow a single project-relative output file on Unix (repeatable).
+    /// Its parent must exist. Either output option replaces BOTH configured
+    /// write lists for this native invocation. Lockstep requires --compare-filesystem.
+    #[arg(long = "grant-output", value_name = "FILE")]
+    pub files: Vec<String>,
+
+    /// Allow writes within an existing project-relative output directory
+    /// (repeatable). Combine with --grant-output to select files as well.
+    /// Applies to the native runtime only, including its loaded dependencies.
+    #[arg(long = "grant-output-root", value_name = "DIR")]
+    pub roots: Vec<String>,
+}
+
+impl OutputGrants {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.roots.is_empty()
+    }
+
+    /// Reject duplicate requests before converting them to policy sets.
+    /// The common configuration validator checks the complete scope.
+    pub fn sets(&self) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let files = self.files.iter().cloned().collect::<BTreeSet<_>>();
+        let roots = self.roots.iter().cloned().collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            files.len() == self.files.len() && roots.len() == self.roots.len(),
+            "duplicate --grant-output or --grant-output-root path"
+        );
+        Ok((files, roots))
+    }
+}
+
 #[derive(Debug, Parser)]
 pub struct RunArgs {
     /// Path to the application entry point.
@@ -423,6 +457,9 @@ pub struct RunArgs {
     #[arg(long = "conditions", short = 'C')]
     pub module_conditions: Vec<String>,
 
+    #[command(flatten)]
+    pub output_grants: OutputGrants,
+
     /// Arguments for the program itself, after `--`
     /// (`franken-node run app.js -- a b`). They become `process.argv[2..]`
     /// where the policy lets the program read `process.argv` (bd-my9hk).
@@ -522,7 +559,8 @@ impl RunArgs {
                     && self.engine_bin.is_none()
                     && self.frozen_module_symlinks.is_none()
                     && self.frozen_module_graph_hash.is_none()
-                    && self.module_conditions.is_empty(),
+                    && self.module_conditions.is_empty()
+                    && self.output_grants.is_empty(),
                 "an admitted deployment run cannot override its configuration"
             );
         }
@@ -2231,6 +2269,9 @@ pub struct VerifyLockstepArgs {
     /// For trusted code only. Copies do not sandbox access to the host.
     #[arg(long)]
     pub compare_filesystem: bool,
+
+    #[command(flatten)]
+    pub output_grants: OutputGrants,
 
     /// Suppress the human stderr banner. The lockstep oracle report is
     /// always JSON on stdout; `--json` makes stderr stay empty on success.
@@ -5616,6 +5657,38 @@ mod parser_contract_extra_tests {
 
         assert_eq!(args.runtimes, "bun,franken-node");
         assert!(args.module_conditions.is_empty());
+        assert!(args.output_grants.is_empty());
+    }
+
+    #[test]
+    fn output_grants_are_native_options_only_before_the_guest_separator() {
+        let cli = parse(&[
+            "franken-node",
+            "run",
+            "app.js",
+            "--grant-output",
+            "summary.txt",
+            "--grant-output=--verbose",
+            "--grant-output-root",
+            "out",
+            "--",
+            "--grant-output",
+            "input.json",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(args.output_grants.files, ["summary.txt", "--verbose"]);
+        assert_eq!(args.output_grants.roots, ["out"]);
+        assert_eq!(args.app_args, ["--grant-output", "input.json"]);
+        for flag in ["--grant-output", "--grant-output-root"] {
+            let cli = parse(&["franken-node", "run", "app.js", flag, "x", flag, "x"]).unwrap();
+            let Command::Run(args) = cli.command else {
+                panic!("expected run");
+            };
+            assert!(args.output_grants.sets().is_err());
+        }
     }
 
     #[test]
@@ -6149,6 +6222,8 @@ mod parser_contract_extra_tests {
             vec!["--policy", "legacy-risky"],
             vec!["--engine-bin", "/bin/another-engine"],
             vec!["--conditions", "development"],
+            vec!["--grant-output", "single.txt"],
+            vec!["--grant-output-root", "out"],
             vec!["--frozen-module-symlinks"],
             vec!["--frozen-module-graph-hash", &commitment],
         ] {

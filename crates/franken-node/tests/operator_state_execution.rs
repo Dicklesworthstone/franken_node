@@ -452,6 +452,102 @@ module.exports = function() {
 
 #[cfg(feature = "engine")]
 #[test]
+fn command_output_grants_replace_both_lists_for_just_one_invocation() {
+    let mut project = Project::for_replay(Profile::Balanced);
+    let root = &project.root;
+    for dir in ["prior", "out"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    project
+        .config
+        .runtime
+        .filesystem_write_roots
+        .insert("prior".into());
+    project
+        .config
+        .runtime
+        .filesystem_write_files
+        .insert("old.txt".into());
+    let config = project.write_config();
+    let entry = root.join("app.cjs");
+    fs::write(
+        &entry,
+        "const fs=require('node:fs'); fs.writeFileSync('out/page.txt','one'); fs.writeFileSync('index.txt','two');",
+    )
+    .unwrap();
+    let result = project.run(&[
+        "--grant-output-root=out",
+        "--grant-output",
+        "index.txt",
+        "--json",
+        "--capture-replay",
+    ]);
+    assert!(result.status.success(), "{}", combined(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let expected = serde_json::json!({"granted":true,"roots":["out"],"files":["index.txt"]});
+    assert_eq!(report["receipt"]["filesystem_write_policy"], expected);
+    assert_eq!(
+        report["dispatch"]["engine_decision"]["filesystem_write_policy"],
+        expected
+    );
+    assert_eq!(fs::read(root.join("out/page.txt")).unwrap(), b"one");
+    assert_eq!(fs::read(root.join("index.txt")).unwrap(), b"two");
+
+    for (flag, value, target) in [
+        ("--grant-output", "index.txt", "prior/not-authorized.txt"),
+        ("--grant-output-root", "out", "old.txt"),
+    ] {
+        fs::write(
+            &entry,
+            format!("require('fs').writeFileSync('{target}', 'published');"),
+        )
+        .unwrap();
+        let denied = project.run(&[flag, value, "--json"]);
+        assert!(!denied.status.success());
+        assert!(combined(&denied).contains("outside the declared write scope"));
+        assert!(!root.join(target).exists());
+        let ordinary = project.run(&["--console-only"]);
+        assert!(ordinary.status.success(), "{}", combined(&ordinary));
+        assert_eq!(fs::read(root.join(target)).unwrap(), b"published");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("config/operator.toml")).unwrap(),
+        config
+    );
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn command_output_grants_reject_invalid_scope_and_operator_paths_before_execution() {
+    let project = Project::new();
+    let config = project.write_config();
+    fs::create_dir(project.root.join("out")).unwrap();
+    fs::write(project.root.join("app.cjs"), "console.log('GUEST_RAN');").unwrap();
+    for extra in [
+        vec!["--grant-output", "../outside"],
+        vec!["--grant-output-root", "."],
+        vec!["--grant-output", "a", "--grant-output", "a"],
+        vec!["--grant-output-root", "out", "--grant-output", "out/a"],
+        vec!["--grant-output", "missing/child.txt"],
+        vec!["--grant-output", "config/operator.toml"],
+    ] {
+        let mut args = extra.clone();
+        args.push("--json");
+        let result = project.run(&args);
+        assert!(!result.status.success(), "{extra:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(report["error"].is_string(), "{extra:?}: {report}");
+        assert!(!combined(&result).contains("GUEST_RAN"), "{extra:?}");
+        assert_eq!(
+            fs::read_to_string(project.root.join("config/operator.toml")).unwrap(),
+            config
+        );
+    }
+    assert!(!project.root.join("missing").exists());
+}
+
+#[cfg(feature = "engine")]
+#[test]
 fn exact_output_rejects_an_existing_alias_or_active_config_before_guest_code() {
     use std::os::unix::fs::symlink;
 

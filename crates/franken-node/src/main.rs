@@ -52192,6 +52192,7 @@ fn main() -> Result<()> {
                 registry_artifact,
                 publisher_public_key,
                 module_conditions,
+                output_grants,
                 app_args,
             } = args;
 
@@ -52252,6 +52253,22 @@ fn main() -> Result<()> {
             }
             if !module_conditions.is_empty() {
                 resolved.config.runtime.module_conditions = module_conditions;
+            }
+            if !output_grants.is_empty() {
+                // Replace both lists before preflight, publisher checks and
+                // worker admission. A file-only request must drop inherited
+                // writable directories, even under legacy-risky.
+                let (files, roots) = match output_grants.sets() {
+                    Ok(scope) => scope,
+                    Err(err) => {
+                        return named_cli_fail("franken-node/run-error-cli/v1", "run", json, err);
+                    }
+                };
+                resolved.config.runtime.filesystem_write_files = files;
+                resolved.config.runtime.filesystem_write_roots = roots;
+                if let Err(error) = resolved.config.runtime.validate_filesystem_write_roots() {
+                    return named_cli_fail("franken-node/run-error-cli/v1", "run", json, error);
+                }
             }
             let capture_replay = EngineDispatcher::apply_replay_capture_defaults(
                 &mut resolved.config,
@@ -53696,6 +53713,7 @@ fn main() -> Result<()> {
                     .collect();
                 let harness = runtime::lockstep_harness::LockstepHarness::new(runtimes)
                     .with_module_conditions(args.module_conditions)
+                    .with_output_grants(args.output_grants)
                     .with_filesystem_comparison(args.compare_filesystem);
                 // The oracle report is always JSON on stdout. `--json` means
                 // "do not mix a human progress banner into stderr" so agent

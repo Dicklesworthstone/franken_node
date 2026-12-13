@@ -1,3 +1,4 @@
+use crate::cli::OutputGrants;
 use crate::runtime::nversion_oracle::{
     BoundaryScope, CheckOutcome, DivergenceReport, OracleVerdict, RiskTier, RuntimeEntry,
     RuntimeOracle, SemanticDivergence,
@@ -113,6 +114,7 @@ impl Drop for DivergenceFixturePersistLockGuard {
 pub struct LockstepHarness {
     runtimes: Vec<String>,
     module_conditions: Vec<String>,
+    output_grants: OutputGrants,
     compare_filesystem: bool,
 }
 
@@ -148,6 +150,7 @@ impl LockstepHarness {
         Self {
             runtimes: Self::normalize_runtimes(&runtimes),
             module_conditions: Vec::new(),
+            output_grants: OutputGrants::default(),
             compare_filesystem: false,
         }
     }
@@ -160,6 +163,24 @@ impl LockstepHarness {
     pub fn with_filesystem_comparison(mut self, enabled: bool) -> Self {
         self.compare_filesystem = enabled;
         self
+    }
+
+    pub fn with_output_grants(mut self, grants: OutputGrants) -> Self {
+        self.output_grants = grants;
+        self
+    }
+
+    fn output_flags(grants: &OutputGrants) -> impl Iterator<Item = String> {
+        grants
+            .files
+            .iter()
+            .map(|file| format!("--grant-output={file}"))
+            .chain(
+                grants
+                    .roots
+                    .iter()
+                    .map(|root| format!("--grant-output-root={root}")),
+            )
     }
 
     fn normalize_runtimes(runtimes: &[String]) -> Vec<String> {
@@ -486,6 +507,16 @@ impl LockstepHarness {
     pub fn verify_lockstep(&self, app_path: &Path, emit_fixtures: bool) -> Result<()> {
         self.validate_runtimes()?;
         crate::config::validate_module_condition_names(&self.module_conditions)?;
+        if !self.output_grants.is_empty() {
+            anyhow::ensure!(
+                self.compare_filesystem
+                    && self.runtimes.iter().any(|rt| Self::is_franken_runtime(rt)),
+                "output grants require --compare-filesystem and a native franken-node leg"
+            );
+            let (files, roots) = self.output_grants.sets()?;
+            crate::config::validate_filesystem_write_scope(&roots, &files)
+                .map_err(anyhow::Error::msg)?;
+        }
         if !self.module_conditions.is_empty() {
             for runtime in &self.runtimes {
                 anyhow::ensure!(
@@ -783,7 +814,7 @@ impl LockstepHarness {
                 &staged,
                 &[scope],
                 &self.module_conditions,
-                Some(original),
+                Some((original, &self.output_grants)),
             )
             .with_context(|| format!("execute staged {rt} lockstep leg"))?;
             original.enforce_reference_execution()?;
@@ -805,11 +836,14 @@ impl LockstepHarness {
             "lockstep project changed during execution. Re-run with stable input"
         );
         original.enforce_reference_execution()?;
-        let workspace = serde_json::json!({
+        let mut workspace = serde_json::json!({
             "input_sha256": input_sha256,
             "exclusions": workspace_effects::EXCLUSIONS,
             "deltas": deltas,
         });
+        if !self.output_grants.is_empty() {
+            workspace["requested_native_outputs"] = serde_json::to_value(&self.output_grants)?;
+        }
         Ok((legs, workspace))
     }
 
@@ -909,7 +943,7 @@ impl LockstepHarness {
                 &report,
                 &syscall_audits,
                 &self.module_conditions,
-                workspace.as_ref(),
+                workspace.as_ref().map(|value| (value, &self.output_grants)),
             )? {
                 eprintln!("lockstep divergence fixture written: {}", path.display());
             }
@@ -975,7 +1009,7 @@ impl LockstepHarness {
         report: &DivergenceReport,
         syscall_audits: &BTreeMap<String, Vec<u8>>,
         module_conditions: &[String],
-        workspace: Option<&serde_json::Value>,
+        workspace: Option<(&serde_json::Value, &OutputGrants)>,
     ) -> Result<Vec<PathBuf>> {
         let output_dir = Self::fixture_output_dir(app_path);
         std::fs::create_dir_all(&output_dir).with_context(|| {
@@ -1157,7 +1191,7 @@ impl LockstepHarness {
         divergence: &SemanticDivergence,
         syscall_audits: &BTreeMap<String, Vec<u8>>,
         module_conditions: &[String],
-        workspace: Option<&serde_json::Value>,
+        workspace: Option<(&serde_json::Value, &OutputGrants)>,
     ) -> serde_json::Value {
         let runtime_outputs = divergence
             .runtime_outputs
@@ -1196,8 +1230,9 @@ impl LockstepHarness {
                     .map(|name| format!("--conditions={name}")),
             )
             .collect();
-        if workspace.is_some() {
+        if let Some((_, grants)) = workspace {
             args.push("--compare-filesystem".to_string());
+            args.extend(Self::output_flags(grants));
         }
         let mut fixture = serde_json::json!({
             "id": format!(
@@ -1234,7 +1269,7 @@ impl LockstepHarness {
                 divergence.risk_tier.label(),
             ],
         });
-        if let Some(workspace) = workspace {
+        if let Some((workspace, _)) = workspace {
             fixture["expected_output"]["workspace"] = workspace.clone();
         }
         fixture
@@ -1401,7 +1436,10 @@ impl LockstepHarness {
         app_path: &Path,
         scopes: &[crate::runtime::safe_mode::AdmittedSafeModeProject],
         module_conditions: &[String],
-        original: Option<&crate::runtime::safe_mode::AdmittedSafeModeProject>,
+        staged: Option<(
+            &crate::runtime::safe_mode::AdmittedSafeModeProject,
+            &OutputGrants,
+        )>,
     ) -> Result<RuntimeLegOutput> {
         anyhow::ensure!(
             !scopes.is_empty(),
@@ -1422,7 +1460,7 @@ impl LockstepHarness {
         );
         let target_scope = Self::capture_input_scope(&runtime_target)?;
         let mut cmd = Command::new("strace");
-        let original_entry = if let Some(project) = original {
+        let original_entry = if let Some((project, _)) = staged {
             let cwd = scopes[0].root();
             cmd.current_dir(cwd).env("PWD", cwd);
             // Native directory dispatch and the Node leg share the CommonJS
@@ -1482,6 +1520,9 @@ impl LockstepHarness {
             &runtime_target,
             module_conditions,
         )?;
+        if native_cli && let Some((_, grants)) = staged {
+            cmd.args(Self::output_flags(grants));
+        }
         // Both the caller's project and the resolved per-runtime entrypoint
         // remain authoritative. Temporary files and reference runtimes do not
         // exempt guest execution from persisted operator containment.
