@@ -38,7 +38,7 @@ impl Project {
         contents
     }
 
-    fn run(&self, extra: &[&str]) -> Output {
+    fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_franken-node"));
         command
             .current_dir(&self.root)
@@ -52,6 +52,26 @@ impl Project {
             }
         }
         command
+    }
+
+    #[cfg(feature = "engine")]
+    fn for_replay(profile: Profile) -> Self {
+        // Capture persists a signed run record. Provision a real project key
+        // and trust anchor just as an operator does before the first run.
+        let mut project = Self::new();
+        let init = project
+            .command()
+            .args(["init", "--profile", &profile.to_string(), "--out-dir", "."])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{}", combined(&init));
+        project.config = Config::for_profile(profile);
+        project.config.synthesize_init_security_defaults();
+        project
+    }
+
+    fn run(&self, extra: &[&str]) -> Output {
+        self.command()
             .args([
                 "run",
                 "app.cjs",
@@ -363,9 +383,7 @@ fn exact_output_allows_the_dependency_write_and_replay_without_sibling_authority
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
     for profile in [Profile::Balanced, Profile::Strict, Profile::LegacyRisky] {
-        let mut project = Project::new();
-        project.config = Config::for_profile(profile);
-        project.config.synthesize_init_security_defaults();
+        let mut project = Project::for_replay(profile);
         project
             .config
             .runtime
@@ -612,9 +630,7 @@ fn native_write_root_admission_requires_existing_nonsymlink_directories() {
 fn scoped_write_capture_replays_outcomes_without_mutating_the_original_output() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
-    let mut project = Project::new();
-    project.config = Config::for_profile(Profile::Balanced);
-    project.config.synthesize_init_security_defaults();
+    let mut project = Project::for_replay(Profile::Balanced);
     project
         .config
         .runtime
