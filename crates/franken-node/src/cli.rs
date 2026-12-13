@@ -457,8 +457,9 @@ pub struct RunArgs {
     #[arg(long = "conditions", short = 'C')]
     pub module_conditions: Vec<String>,
 
+    // Keep the two repeatable lists off the common Command enum's stack footprint.
     #[command(flatten)]
-    pub output_grants: OutputGrants,
+    pub output_grants: Box<OutputGrants>,
 
     /// Arguments for the program itself, after `--`
     /// (`franken-node run app.js -- a b`). They become `process.argv[2..]`
