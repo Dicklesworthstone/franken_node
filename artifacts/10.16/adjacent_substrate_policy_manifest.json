@@ -9,16 +9,54 @@
       "version": "^0.1.0",
       "plane": "presentation",
       "mandatory_modules": [
-        "crates/franken-node/src/cli.rs"
+        "crates/franken-node/src/cli.rs",
+        "crates/franken-node/src/tools/operator_screens.rs"
       ],
       "should_use_modules": [
         "crates/franken-node/src/main.rs",
+        "crates/franken-node/src/product_cli.rs",
+        "crates/franken-node/src/trust_observe_cli.rs",
+        "crates/franken-node/src/operator_json_contracts.rs",
+        "crates/franken-node/src/ops/close_condition.rs",
         "crates/franken-node/src/api/**",
         "crates/franken-node/src/tools/**",
         "crates/franken-node/src/testing/**"
       ],
       "optional_modules": [
-        "crates/franken-node/src/**"
+        "crates/franken-node/src/atc/**",
+        "crates/franken-node/src/bin/**",
+        "crates/franken-node/src/capacity_defaults.rs",
+        "crates/franken-node/src/claims/**",
+        "crates/franken-node/src/config.rs",
+        "crates/franken-node/src/config/**",
+        "crates/franken-node/src/conformance/**",
+        "crates/franken-node/src/connector/**",
+        "crates/franken-node/src/control_plane/**",
+        "crates/franken-node/src/crypto/**",
+        "crates/franken-node/src/dgis/**",
+        "crates/franken-node/src/encoding/**",
+        "crates/franken-node/src/extensions/**",
+        "crates/franken-node/src/federation/**",
+        "crates/franken-node/src/lib.rs",
+        "crates/franken-node/src/migration/**",
+        "crates/franken-node/src/observability/**",
+        "crates/franken-node/src/ops/**",
+        "crates/franken-node/src/perf/**",
+        "crates/franken-node/src/policy/**",
+        "crates/franken-node/src/registry/**",
+        "crates/franken-node/src/remote/**",
+        "crates/franken-node/src/repair/**",
+        "crates/franken-node/src/replay/**",
+        "crates/franken-node/src/runtime/**",
+        "crates/franken-node/src/schema_versions.rs",
+        "crates/franken-node/src/schema_versions_byte_layout_golden.rs",
+        "crates/franken-node/src/sdk/**",
+        "crates/franken-node/src/security/**",
+        "crates/franken-node/src/storage/**",
+        "crates/franken-node/src/supply_chain/**",
+        "crates/franken-node/src/test_strategies/**",
+        "crates/franken-node/src/vef/**",
+        "crates/franken-node/src/verifier_economy/**"
       ]
     },
     {
@@ -29,16 +67,57 @@
         "crates/franken-node/src/connector/**",
         "crates/franken-node/src/control_plane/**",
         "crates/franken-node/src/observability/**",
-        "crates/franken-node/src/storage/**"
+        "crates/franken-node/src/storage/**",
+        "crates/franken-node/src/ops/evidence_index.rs",
+        "crates/franken-node/src/ops/native_session_inventory.rs",
+        "crates/franken-node/src/ops/native_session_journal.rs",
+        "crates/franken-node/src/ops/telemetry_bridge.rs",
+        "crates/franken-node/src/supply_chain/trust_card_registry_store.rs"
       ],
       "should_use_modules": [
+        "crates/franken-node/src/main.rs",
         "crates/franken-node/src/runtime/**",
         "crates/franken-node/src/supply_chain/**",
         "crates/franken-node/src/remote/**",
-        "crates/franken-node/src/repair/**"
+        "crates/franken-node/src/repair/**",
+        "crates/franken-node/src/ops/**",
+        "crates/franken-node/src/migration/**",
+        "crates/franken-node/src/replay/**",
+        "crates/franken-node/src/registry/**",
+        "crates/franken-node/src/tools/**",
+        "crates/franken-node/src/vef/evidence_capsule.rs",
+        "crates/franken-node/src/vef/receipt_chain.rs",
+        "crates/franken-node/src/vef/verification_state.rs"
       ],
       "optional_modules": [
-        "crates/franken-node/src/**"
+        "crates/franken-node/src/api/**",
+        "crates/franken-node/src/atc/**",
+        "crates/franken-node/src/bin/**",
+        "crates/franken-node/src/capacity_defaults.rs",
+        "crates/franken-node/src/claims/**",
+        "crates/franken-node/src/cli.rs",
+        "crates/franken-node/src/config.rs",
+        "crates/franken-node/src/config/**",
+        "crates/franken-node/src/conformance/**",
+        "crates/franken-node/src/crypto/**",
+        "crates/franken-node/src/dgis/**",
+        "crates/franken-node/src/encoding/**",
+        "crates/franken-node/src/extensions/**",
+        "crates/franken-node/src/federation/**",
+        "crates/franken-node/src/lib.rs",
+        "crates/franken-node/src/operator_json_contracts.rs",
+        "crates/franken-node/src/perf/**",
+        "crates/franken-node/src/policy/**",
+        "crates/franken-node/src/product_cli.rs",
+        "crates/franken-node/src/schema_versions.rs",
+        "crates/franken-node/src/schema_versions_byte_layout_golden.rs",
+        "crates/franken-node/src/sdk/**",
+        "crates/franken-node/src/security/**",
+        "crates/franken-node/src/test_strategies/**",
+        "crates/franken-node/src/testing/**",
+        "crates/franken-node/src/trust_observe_cli.rs",
+        "crates/franken-node/src/vef/**",
+        "crates/franken-node/src/verifier_economy/**"
       ]
     },
     {
@@ -47,21 +126,54 @@
       "plane": "model",
       "mandatory_modules": [
         "crates/franken-node/src/config.rs",
+        "crates/franken-node/src/config/**",
         "crates/franken-node/src/storage/models.rs",
+        "crates/franken-node/src/schema_versions.rs",
+        "crates/franken-node/src/connector/schema_migration.rs",
         "crates/franken-node/src/policy/**"
       ],
       "should_use_modules": [
+        "crates/franken-node/src/main.rs",
+        "crates/franken-node/src/cli.rs",
+        "crates/franken-node/src/operator_json_contracts.rs",
+        "crates/franken-node/src/trust_observe_cli.rs",
+        "crates/franken-node/src/bin/collect_production_metrics.rs",
         "crates/franken-node/src/connector/**",
         "crates/franken-node/src/control_plane/**",
+        "crates/franken-node/src/observability/**",
+        "crates/franken-node/src/storage/**",
         "crates/franken-node/src/runtime/**",
         "crates/franken-node/src/security/**",
         "crates/franken-node/src/supply_chain/**",
         "crates/franken-node/src/api/**",
         "crates/franken-node/src/remote/**",
-        "crates/franken-node/src/migration/**"
+        "crates/franken-node/src/migration/**",
+        "crates/franken-node/src/ops/**",
+        "crates/franken-node/src/tools/**",
+        "crates/franken-node/src/dgis/**",
+        "crates/franken-node/src/vef/**",
+        "crates/franken-node/src/federation/**",
+        "crates/franken-node/src/claims/**",
+        "crates/franken-node/src/atc/**",
+        "crates/franken-node/src/extensions/**",
+        "crates/franken-node/src/registry/**",
+        "crates/franken-node/src/replay/**",
+        "crates/franken-node/src/repair/**",
+        "crates/franken-node/src/sdk/**",
+        "crates/franken-node/src/verifier_economy/**"
       ],
       "optional_modules": [
-        "crates/franken-node/src/**"
+        "crates/franken-node/src/bin/**",
+        "crates/franken-node/src/capacity_defaults.rs",
+        "crates/franken-node/src/conformance/**",
+        "crates/franken-node/src/crypto/**",
+        "crates/franken-node/src/encoding/**",
+        "crates/franken-node/src/lib.rs",
+        "crates/franken-node/src/perf/**",
+        "crates/franken-node/src/product_cli.rs",
+        "crates/franken-node/src/schema_versions_byte_layout_golden.rs",
+        "crates/franken-node/src/test_strategies/**",
+        "crates/franken-node/src/testing/**"
       ]
     },
     {
@@ -69,7 +181,8 @@
       "version": "^0.1.0",
       "plane": "service",
       "mandatory_modules": [
-        "crates/franken-node/src/api/**"
+        "crates/franken-node/src/api/**",
+        "crates/franken-node/src/control_plane/fleet_http_server.rs"
       ],
       "should_use_modules": [
         "crates/franken-node/src/main.rs",
@@ -79,10 +192,42 @@
         "crates/franken-node/src/security/**",
         "crates/franken-node/src/supply_chain/**",
         "crates/franken-node/src/remote/**",
-        "crates/franken-node/src/tools/**"
+        "crates/franken-node/src/tools/**",
+        "crates/franken-node/src/federation/**",
+        "crates/franken-node/src/sdk/**",
+        "crates/franken-node/src/verifier_economy/**"
       ],
       "optional_modules": [
-        "crates/franken-node/src/**"
+        "crates/franken-node/src/atc/**",
+        "crates/franken-node/src/bin/**",
+        "crates/franken-node/src/capacity_defaults.rs",
+        "crates/franken-node/src/claims/**",
+        "crates/franken-node/src/cli.rs",
+        "crates/franken-node/src/config.rs",
+        "crates/franken-node/src/config/**",
+        "crates/franken-node/src/conformance/**",
+        "crates/franken-node/src/crypto/**",
+        "crates/franken-node/src/dgis/**",
+        "crates/franken-node/src/encoding/**",
+        "crates/franken-node/src/extensions/**",
+        "crates/franken-node/src/lib.rs",
+        "crates/franken-node/src/migration/**",
+        "crates/franken-node/src/observability/**",
+        "crates/franken-node/src/operator_json_contracts.rs",
+        "crates/franken-node/src/ops/**",
+        "crates/franken-node/src/perf/**",
+        "crates/franken-node/src/product_cli.rs",
+        "crates/franken-node/src/registry/**",
+        "crates/franken-node/src/repair/**",
+        "crates/franken-node/src/replay/**",
+        "crates/franken-node/src/runtime/**",
+        "crates/franken-node/src/schema_versions.rs",
+        "crates/franken-node/src/schema_versions_byte_layout_golden.rs",
+        "crates/franken-node/src/storage/**",
+        "crates/franken-node/src/test_strategies/**",
+        "crates/franken-node/src/testing/**",
+        "crates/franken-node/src/trust_observe_cli.rs",
+        "crates/franken-node/src/vef/**"
       ]
     }
   ],
@@ -90,31 +235,43 @@
     {
       "module": "crates/franken-node/src/encoding/**",
       "substrate": "frankentui",
+      "owner": "platform-runtime",
+      "basis": "Deterministic codec internals (canonical serializer, framing, CBOR/base64 helpers) do not own presentation, persistence, or service surfaces.",
       "reason": "Deterministic codec internals do not own presentation surfaces.",
-      "waiver_required": false
+      "waiver_required": false,
+      "expiry": "2027-06-30T00:00:00Z"
     },
     {
       "module": "crates/franken-node/src/conformance/**",
       "substrate": "fastapi_rust",
+      "owner": "verification-eng",
+      "basis": "Conformance harness modules execute in-process to validate runtime/storage/connector invariants and do not expose public HTTP service endpoints.",
       "reason": "Conformance harness modules execute in-process and do not expose service APIs.",
-      "waiver_required": false
+      "waiver_required": false,
+      "expiry": "2027-06-30T00:00:00Z"
     },
     {
       "module": "crates/franken-node/src/verifier_economy/**",
       "substrate": "frankensqlite",
+      "owner": "trust-verification",
+      "basis": "Verifier economy package remains model-first while durable SQLite persistence integration is staged under bd-159q.",
       "reason": "Verifier economy package remains model-first while persistence integration is staged.",
-      "waiver_required": true
+      "waiver_required": true,
+      "expiry": "2027-06-30T00:00:00Z"
     },
     {
       "module": "crates/franken-node/src/repair/**",
       "substrate": "fastapi_rust",
+      "owner": "storage-recovery",
+      "basis": "Repair orchestration logic is invoked through internal control-plane/storage coordinators rather than public service routes under bd-159q.",
       "reason": "Repair logic is currently consumed via internal orchestrators rather than public service routes.",
-      "waiver_required": true
+      "waiver_required": true,
+      "expiry": "2027-06-30T00:00:00Z"
     }
   ],
   "metadata": {
     "schema_version": "1.0.0",
-    "created_at": "2026-02-22T00:00:00Z",
-    "policy_hash": "sha256:50d65df5663a61811f3a363417e78113d69cb932895aed1797ba6f9debf3751d"
+    "created_at": "2026-12-13T00:00:00Z",
+    "policy_hash": "sha256:15f2f907bf40c1a4f6e1197f6c638c1abaf2db494978df7915d2b9e1c152eb3a"
   }
 }

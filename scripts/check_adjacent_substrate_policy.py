@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime as dt
 import fnmatch
 import hashlib
 import json
@@ -107,6 +108,55 @@ def compute_policy_hash(manifest: dict[str, Any]) -> str:
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
+
+
+def find_blanket_optional_wildcards(manifest: dict[str, Any]) -> list[str]:
+    module_root = str(manifest.get("module_root", "")).rstrip("/")
+    forbidden = {"**", "*"}
+    if module_root:
+        forbidden.add(f"{module_root}/**")
+        forbidden.add(f"{module_root}/*")
+    violations: list[str] = []
+    substrates = manifest.get("substrates")
+    if not isinstance(substrates, list):
+        return violations
+    for substrate in substrates:
+        if not isinstance(substrate, dict):
+            continue
+        name = str(substrate.get("name", "<unknown>"))
+        optional_modules = substrate.get("optional_modules")
+        if not isinstance(optional_modules, list):
+            continue
+        for pattern in optional_modules:
+            if isinstance(pattern, str) and pattern.strip() in forbidden:
+                violations.append(f"{name}.optional_modules contains blanket catch-all `{pattern}`")
+    return violations
+
+
+def validate_exception_governance(manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    exceptions = manifest.get("exceptions")
+    if not isinstance(exceptions, list):
+        return ["exceptions must be a list"]
+    for idx, entry in enumerate(exceptions):
+        if not isinstance(entry, dict):
+            errors.append(f"exceptions[{idx}] must be an object")
+            continue
+        if not isinstance(entry.get("owner"), str) or not entry["owner"].strip():
+            errors.append(f"exceptions[{idx}] missing non-empty owner")
+        if not isinstance(entry.get("basis"), str) or not entry["basis"].strip():
+            errors.append(f"exceptions[{idx}] missing non-empty basis")
+        expiry = entry.get("expiry")
+        if not isinstance(expiry, str) or not expiry.strip():
+            errors.append(f"exceptions[{idx}] missing RFC3339 expiry")
+        else:
+            try:
+                parsed = dt.datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    errors.append(f"exceptions[{idx}].expiry missing timezone: {expiry}")
+            except ValueError:
+                errors.append(f"exceptions[{idx}].expiry invalid RFC3339 timestamp: {expiry}")
+    return errors
 
 
 def validate_manifest_schema(manifest: dict[str, Any]) -> list[str]:
@@ -526,6 +576,28 @@ def run_all() -> dict[str, Any]:
         )
     )
 
+    blanket_violations = find_blanket_optional_wildcards(manifest)
+    checks.append(
+        _check(
+            "no_blanket_optional_wildcards",
+            len(blanket_violations) == 0,
+            "no blanket optional catch-all wildcards present"
+            if not blanket_violations
+            else f"violations={blanket_violations}",
+        )
+    )
+
+    exception_gov_errors = validate_exception_governance(manifest)
+    checks.append(
+        _check(
+            "exception_governance_complete",
+            len(exception_gov_errors) == 0,
+            "all exceptions specify owner, basis, and RFC3339 expiry"
+            if not exception_gov_errors
+            else f"errors={exception_gov_errors}",
+        )
+    )
+
     assignment_totals = {
         substrate: len(mapping) for substrate, mapping in assignments.items()
     }
@@ -601,6 +673,14 @@ def self_test() -> bool:
         raise RuntimeError("expected embedded policy contract JSON to parse")
     if parsed.get("policy_id") != "sample":
         raise RuntimeError(f"unexpected policy_id in parsed contract: {parsed!r}")
+
+    if not find_blanket_optional_wildcards(sample_manifest):
+        raise RuntimeError("expected blanket optional catch-all wildcard to be detected")
+
+    explicit_manifest = copy.deepcopy(sample_manifest)
+    explicit_manifest["substrates"][0]["optional_modules"] = ["crates/franken-node/src/crypto/**"]
+    if find_blanket_optional_wildcards(explicit_manifest):
+        raise RuntimeError("explicit family optional pattern should not be flagged as blanket")
 
     result = run_all()
     if result["bead_id"] != BEAD_ID:

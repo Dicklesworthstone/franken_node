@@ -35,15 +35,33 @@ At minimum, policy classification covers:
 - `crates/franken-node/src/cli.rs`
 - `crates/franken-node/src/config.rs`
 
-The sidecar manifest extends this to the full `crates/franken-node/src/**/*.rs` inventory.
+The sidecar manifest explicitly enumerates the complete `crates/franken-node/src/**/*.rs` inventory (539 source files across 40 directories, including `api/`, `atc/`, `bin/`, `claims/`, `config/`, `crypto/`, `dgis/`, `encoding/`, `extensions/`, `federation/`, `migration/`, `observability/`, `ops/`, `perf/`, `policy/`, `registry/`, `remote/`, `repair/`, `replay/`, `sdk/`, `storage/`, `test_strategies/`, `testing/`, `tools/`, `vef/`, `verifier_economy/`, and top-level files).
+
+### Prohibition On Blanket Catch-All Wildcards
+
+- Blanket catch-all patterns such as `crates/franken-node/src/**` or `**` are **forbidden** in `optional_modules`.
+- Every module family and top-level `.rs` file must be explicitly enumerated in `mandatory_modules`, `should_use_modules`, or `optional_modules` so any newly added unreviewed module family or top-level source file fails `SUBSTRATE_POLICY_MODULE_UNMAPPED` immediately.
+- Every file-level tier in `artifacts/10.16/substrate_dependency_matrix.json` is reconciled with zero mismatches against `artifacts/10.16/adjacent_substrate_policy_manifest.json` (`bd-reality-20260923-26n9r.78`).
 
 ## Exceptions And Waivers
 
-Exceptions are declared in manifest `exceptions[]` entries:
+Exceptions are declared in manifest `exceptions[]` entries with explicit governance metadata:
 - `module`
 - `substrate`
+- `owner`
+- `basis`
 - `reason`
 - `waiver_required`
+- `expiry` (RFC 3339 UTC timestamp)
+
+Preserved approved exceptions (aligned with `artifacts/10.16/substrate_dependency_matrix.json`):
+
+| Module Pattern | Substrate | Owner | Waiver Required | Expiry | Basis |
+|---|---|---|---|---|---|
+| `crates/franken-node/src/encoding/**` | `frankentui` | `platform-runtime` | `false` | `2027-06-30T00:00:00Z` | Deterministic codec internals do not own presentation, persistence, or service surfaces. |
+| `crates/franken-node/src/conformance/**` | `fastapi_rust` | `verification-eng` | `false` | `2027-06-30T00:00:00Z` | Conformance harness modules execute in-process and do not expose public HTTP service endpoints. |
+| `crates/franken-node/src/verifier_economy/**` | `frankensqlite` | `trust-verification` | `true` | `2027-06-30T00:00:00Z` | Verifier economy package remains model-first while durable SQLite persistence integration is staged under `bd-159q`. |
+| `crates/franken-node/src/repair/**` | `fastapi_rust` | `storage-recovery` | `true` | `2027-06-30T00:00:00Z` | Repair orchestration logic is invoked via internal coordinators rather than public service routes under `bd-159q`. |
 
 Waiver workflow reference: `bd-159q`.
 
@@ -101,6 +119,6 @@ Required waiver metadata fields:
       "plane": "service"
     }
   ],
-  "policy_hash": "sha256:50d65df5663a61811f3a363417e78113d69cb932895aed1797ba6f9debf3751d"
+  "policy_hash": "sha256:15f2f907bf40c1a4f6e1197f6c638c1abaf2db494978df7915d2b9e1c152eb3a"
 }
 <!-- POLICY_CONTRACT_END -->

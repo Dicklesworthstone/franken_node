@@ -160,6 +160,55 @@ class TestContractConsistency(unittest.TestCase):
             self.manifest["metadata"]["policy_hash"],
         )
 
+    def test_no_blanket_optional_wildcards_on_real_manifest(self):
+        self.assertEqual(mod.find_blanket_optional_wildcards(self.manifest), [])
+        tampered = copy.deepcopy(self.manifest)
+        tampered["substrates"][0]["optional_modules"].append("crates/franken-node/src/**")
+        self.assertTrue(mod.find_blanket_optional_wildcards(tampered))
+
+    def test_new_unreviewed_module_family_is_unmapped(self):
+        synthetic_new = [
+            "crates/franken-node/src/brand_new_unreviewed_family/mod.rs",
+            "crates/franken-node/src/new_top_level_module.rs",
+        ]
+        _, unmapped = mod.classify_modules(synthetic_new, self.manifest["substrates"])
+        self.assertEqual(len(unmapped), len(synthetic_new) * len(self.manifest["substrates"]))
+
+    def test_exception_governance_metadata_complete(self):
+        self.assertEqual(mod.validate_exception_governance(self.manifest), [])
+        tampered = copy.deepcopy(self.manifest)
+        tampered["exceptions"][0]["owner"] = ""
+        tampered["exceptions"][0]["expiry"] = "invalid"
+        errors = mod.validate_exception_governance(tampered)
+        self.assertTrue(any("owner" in err for err in errors))
+        self.assertTrue(any("expiry" in err for err in errors))
+
+    def test_matrix_tiers_reconciled_with_policy_manifest(self):
+        matrix_path = ROOT / "artifacts" / "10.16" / "substrate_dependency_matrix.json"
+        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+        tier_short = {
+            "mandatory_modules": "mandatory",
+            "should_use_modules": "should_use",
+            "optional_modules": "optional",
+        }
+        mismatches = []
+        for entry in matrix["modules"]:
+            if entry.get("kind") != "file":
+                continue
+            path = entry["path"]
+            mat_tiers = {spec["name"]: spec["integration_type"] for spec in entry["substrates"]}
+            for sub in self.manifest["substrates"]:
+                sname = sub["name"]
+                ptier, _ = mod.classify_module(path, sub)
+                self.assertIsNotNone(ptier, f"policy failed to classify {path} for {sname}")
+                pshort = tier_short[ptier]
+                mtier = mat_tiers.get(sname)
+                if mtier is not None and mtier != pshort:
+                    mismatches.append((path, sname, mtier, pshort))
+                if pshort == "mandatory" and mtier != "mandatory":
+                    mismatches.append((path, sname, mtier, "mandatory"))
+        self.assertEqual(mismatches, [])
+
 
 if __name__ == "__main__":
     unittest.main()
