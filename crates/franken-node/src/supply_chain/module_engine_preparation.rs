@@ -548,6 +548,7 @@ fn captured_kind(module: &SourceModule) -> Result<Option<ModuleKind>> {
     match (module.source_language, module.format_hint.as_str()) {
         (SourceLanguage::JavaScript, "module") => Ok(Some(ModuleKind::EsModule)),
         (SourceLanguage::JavaScript, "commonjs") => Ok(Some(ModuleKind::CommonJs)),
+        (SourceLanguage::JavaScript, "script") => Ok(Some(ModuleKind::Script)),
         (SourceLanguage::JavaScript, "javascript_unspecified") => Ok(None),
         (SourceLanguage::Json, "json") if module.id.path.ends_with(".json") => {
             Ok(Some(ModuleKind::Json))
@@ -723,6 +724,12 @@ pub fn detect_kind_with_options(
         ));
     }
     let parser = CanonicalEs2020Parser;
+    if explicit == Some(ModuleKind::Script) {
+        return parser
+            .parse_module_file_with_options(source, ParseGoal::Script, options)
+            .map(|_| ModuleKind::Script)
+            .map_err(|failure| parser_failure(failure.code));
+    }
     if explicit != Some(ModuleKind::EsModule) {
         let wrapper = format!(
             "(function(exports, require, module, __filename, __dirname) {{\n{source}\n}});"

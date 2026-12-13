@@ -4744,6 +4744,10 @@ pub struct RuntimeConfig {
     /// loads are refused. This does not grant authority or retain replay data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_modules: Option<bool>,
+    /// CLI-selected global ECMAScript Script entry. Travel with the native
+    /// worker request so the supervisor and worker capture the same goal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub script_entry: bool,
     /// Opt into relative symlinks contained within the admitted project while
     /// capturing frozen modules, including npm/Bun workspace links. Every path
     /// component is resolved through the descriptor-relative bounded reader;
@@ -5239,6 +5243,7 @@ impl RuntimeConfig {
             allow_process_shape: None,
             capture_replay: None,
             frozen_modules: None,
+            script_entry: false,
             frozen_module_symlinks: None,
             frozen_module_graph_hash: None,
             module_conditions: Vec::new(),
@@ -5285,6 +5290,7 @@ impl RuntimeConfig {
             allow_process_shape: None,
             capture_replay: None,
             frozen_modules: None,
+            script_entry: false,
             frozen_module_symlinks: None,
             frozen_module_graph_hash: None,
             module_conditions: Vec::new(),
@@ -5331,6 +5337,7 @@ impl RuntimeConfig {
             allow_process_shape: None,
             capture_replay: None,
             frozen_modules: None,
+            script_entry: false,
             frozen_module_symlinks: None,
             frozen_module_graph_hash: None,
             module_conditions: Vec::new(),

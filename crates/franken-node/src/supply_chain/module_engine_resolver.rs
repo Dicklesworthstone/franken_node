@@ -221,6 +221,7 @@ impl CapturedEngineResolver {
             let explicit = match module.format_hint.as_str() {
                 "module" => Some(ModuleKind::EsModule),
                 "commonjs" => Some(ModuleKind::CommonJs),
+                "script" => Some(ModuleKind::Script),
                 _ => None,
             };
             if let Err(parse_err) = detect_kind_with_options(source, explicit, parser_options)
@@ -274,6 +275,7 @@ impl CapturedEngineResolver {
                 Ok(match module.source_language {
                     SourceLanguage::Json => ModuleKind::Json,
                     _ if module.format_hint == "module" => ModuleKind::EsModule,
+                    _ if module.format_hint == "script" => ModuleKind::Script,
                     _ => ModuleKind::CommonJs,
                 })
             },
@@ -366,6 +368,7 @@ impl CapturedEngineResolver {
                 Ok(match module.source_language {
                     SourceLanguage::Json => ModuleKind::Json,
                     _ if module.format_hint == "module" => ModuleKind::EsModule,
+                    _ if module.format_hint == "script" => ModuleKind::Script,
                     _ => ModuleKind::CommonJs,
                 })
             },
@@ -893,6 +896,7 @@ impl CapturedEngineResolver {
         let syntax = match module.kind() {
             ModuleKind::EsModule => ModuleSyntax::EsModule,
             ModuleKind::CommonJs => ModuleSyntax::CommonJs,
+            ModuleKind::Script => ModuleSyntax::Script,
             ModuleKind::Json => ModuleSyntax::Json,
             ModuleKind::NativeBuiltin => {
                 return NativeBuiltinModule::from_specifier(&module.origin().path)

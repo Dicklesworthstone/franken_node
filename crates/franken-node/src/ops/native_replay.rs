@@ -3691,11 +3691,11 @@ mod engine {
             if modules.is_some() && uses_closed_world_lowering_only_builtins {
                 return Err("native module restrictions require runtime resolver execution".into());
             }
-            let commonjs = entry.module.record.syntax == ModuleSyntax::CommonJs;
-            let goal = if commonjs {
-                ParseGoal::Script
-            } else {
-                ParseGoal::Module
+            let syntax = entry.module.record.syntax;
+            let commonjs = syntax == ModuleSyntax::CommonJs;
+            let goal = match syntax {
+                ModuleSyntax::Script | ModuleSyntax::CommonJs => ParseGoal::Script,
+                _ => ParseGoal::Module,
             };
             if entry.module.record.source != package.source
                 || commonjs != settings.commonjs_entry
@@ -7749,22 +7749,30 @@ mod engine {
                 label: effective_source_label.to_string(),
                 text: source_text.to_string(),
             };
-            let syntax_tree = parser
-                .parse_with_options(
-                    parser_source,
-                    payload.orchestrator.parse_goal,
-                    &payload.orchestrator.parser_options,
-                )
-                .map_err(|error| {
-                    format!("offline state reconstruction failed to parse entry source: {error}")
-                })?;
-            let ir0 = Ir0Module::from_syntax_tree_with_source(
-                syntax_tree,
-                expected.ir4_witness.header.source_label.as_str(),
-                source_text,
-            );
-            let commonjs_entry = payload.orchestrator.commonjs_entry
-                && payload.orchestrator.parse_goal == ParseGoal::Script;
+            let goal = payload.orchestrator.parse_goal;
+            let options = &payload.orchestrator.parser_options;
+            let commonjs_entry = payload.orchestrator.commonjs_entry && goal == ParseGoal::Script;
+            let file_entry = modules.is_some()
+                || ((commonjs_entry || goal == ParseGoal::Module)
+                    && payload
+                        .package
+                        .source_file
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty()));
+            let syntax_tree = if file_entry {
+                parser.parse_module_file_with_options(parser_source, goal, options)
+            } else {
+                parser.parse_with_options(parser_source, goal, options)
+            }
+            .map_err(|error| {
+                format!("offline state reconstruction failed to parse entry source: {error}")
+            })?;
+            let label = expected.ir4_witness.header.source_label.as_str();
+            let ir0 = if file_entry {
+                Ir0Module::from_module_file_with_source(syntax_tree, label, source_text)
+            } else {
+                Ir0Module::from_syntax_tree_with_source(syntax_tree, label, source_text)
+            };
             let mut lowering_ctx = LoweringContext::new(
                 expected.trace_id.as_str(),
                 "native-time-travel",

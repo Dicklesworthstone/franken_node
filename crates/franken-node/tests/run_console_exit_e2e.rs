@@ -4673,8 +4673,141 @@ console.log(objects.read() === a, objects.read(10) === b);
 }
 
 #[test]
+fn native_script_goal_binds_global_scope_to_the_graph_and_replay() {
+    use frankenengine_node::ops::native_replay::{
+        NativeReplayCapture, NativeTimeTravelRequest, reexecute, time_travel_inspect,
+    };
+    use sha2::{Digest, Sha256};
+
+    let workspace = profile_selection_workspace(Some("balanced"));
+    let source = r#""use strict";
+var score = 42;
+function value() { return score; }
+console.log(this === globalThis, globalThis.score, typeof globalThis.value);
+"#;
+    std::fs::write(workspace.path().join("scope.js"), source).unwrap();
+    let (wrapped, node_mode) = run_workspace_json(
+        workspace.path(),
+        &[
+            "run",
+            "scope.js",
+            "--runtime",
+            "franken-engine",
+            "--frozen-modules",
+            "--json",
+        ],
+    );
+    assert_eq!(wrapped.exit_code, Some(0), "{node_mode}");
+    assert_eq!(
+        node_mode["dispatch"]["captured_output"]["stdout"],
+        "false undefined undefined\n"
+    );
+    let (script, report) = run_workspace_json(
+        workspace.path(),
+        &["run", "scope.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(script.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "true 42 function\n"
+    );
+    let graph = &report["receipt"]["native_module_graph"];
+    assert_eq!(graph["script_entry"], true);
+    let pin = graph["graph_input_hash"].as_str().unwrap();
+    assert_ne!(
+        node_mode["receipt"]["native_module_graph"]["graph_input_hash"]
+            .as_str()
+            .unwrap(),
+        pin
+    );
+    let (verified, manifest) = run_workspace_json(
+        workspace.path(),
+        &[
+            "verify",
+            "source-graph",
+            ".",
+            "scope.js",
+            "--script",
+            "--json",
+        ],
+    );
+    assert_eq!(verified.exit_code, Some(0), "{manifest}");
+    assert_eq!(manifest["input_hash"], pin);
+    let wrong_goal = Command::new(franken_node_bin())
+        .current_dir(workspace.path())
+        .args([
+            "run",
+            "scope.js",
+            "--runtime",
+            "franken-engine",
+            "--frozen-modules",
+            "--frozen-module-graph-hash",
+            pin,
+            "--console-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_goal.status.success());
+    assert!(wrong_goal.stdout.is_empty());
+    let refusal = String::from_utf8_lossy(&wrong_goal.stderr);
+    assert!(
+        refusal.contains("operator pin before native-session admission"),
+        "{refusal}"
+    );
+    let mut capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    std::fs::write(workspace.path().join("scope.js"), "throw 123;").unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+    let inspect = time_travel_inspect(&capture, &NativeTimeTravelRequest::default()).unwrap();
+    assert!(inspect.state_snapshot_verified);
+    let edited = capture.payload_json.replacen(
+        r#""parse_goal":"Script","commonjs_entry":false"#,
+        r#""parse_goal":"Script","commonjs_entry":true"#,
+        1,
+    );
+    assert_ne!(edited, capture.payload_json);
+    capture.payload_json = edited;
+    capture.payload_sha256 = hex::encode(Sha256::digest(&capture.payload_json));
+    let failure = reexecute(&capture)
+        .err()
+        .expect("reject changed Script goal");
+    assert!(
+        failure.contains("prepared source or syntax differs"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
+    for (name, source, expected) in [
+        ("bad.js", "console.log(123); return;", "parse"),
+        (
+            "load.js",
+            "console.log(123); require(name);",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+        ("data.json", "{}", "JavaScript source file"),
+    ] {
+        let run = run_project_target_with_setup(&[(name, source)], name, |_, command| {
+            command.arg("--script");
+        });
+        assert_ne!(run.exit_code, Some(0), "{name}");
+        assert!(run.stdout.is_empty(), "{}", run.stdout);
+        assert!(run.stderr.contains(expected), "{name}: {}", run.stderr);
+    }
+    let run = run_project_target_with_setup(&[("empty.js", "")], "empty.js", |_, command| {
+        command.arg("--script");
+    });
+    assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+}
+
+#[test]
 fn native_empty_file_modules_run_and_replay_the_exact_frozen_source() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+    use frankenengine_node::ops::native_replay::{
+        NativeReplayCapture, NativeTimeTravelRequest, reexecute, time_travel_inspect,
+    };
     use sha2::{Digest, Sha256};
 
     let project = profile_selection_workspace(Some("balanced"));
@@ -4707,6 +4840,9 @@ fn native_empty_file_modules_run_and_replay_the_exact_frozen_source() {
         assert!(payload["module_sources"].is_object());
         let replay = reexecute(&capture).unwrap();
         assert!(replay.matched && replay.host_effects_match && replay.console_match);
+        let inspect = time_travel_inspect(&capture, &NativeTimeTravelRequest::default()).unwrap();
+        assert!(inspect.state_snapshot_verified, "{name}");
+        assert!(inspect.state_snapshot.is_some(), "{name}");
         if name == "empty.mjs" {
             // Preserve canonical field order and recompute the outer digest
             // so the semantic checks see each inconsistent payload.

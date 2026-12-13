@@ -7060,6 +7060,9 @@ pub struct NativeModuleGraphSummary {
     /// Historical summaries used the rejecting policy.
     #[serde(default)]
     pub contained_symlinks: bool,
+    /// True for a global ECMAScript Script selected at capture time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub script_entry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_artifact: Option<PublisherArtifactIdentity>,
 }
@@ -9467,6 +9470,12 @@ fn validate_native_frozen_modules(config: &Config) -> Result<(), ActionableError
             )
         })?;
     if config.runtime.frozen_modules != Some(true) {
+        if config.runtime.script_entry {
+            return Err(ActionableError::new(
+                "A standalone Script requires frozen source capture.",
+                "Use run --script to capture the entry and its dependencies",
+            ));
+        }
         if config.runtime.frozen_module_graph_hash.is_some() {
             return Err(ActionableError::new(
                 "A frozen module graph pin requires frozen modules.",
@@ -10301,6 +10310,22 @@ impl From<String> for FrozenModulePreparationError {
     }
 }
 
+#[cfg(all(unix, feature = "engine"))]
+fn native_graph_options(runtime: &crate::config::RuntimeConfig) -> source_graph::GraphOptions {
+    use crate::supply_chain::module_resolution_graph::file_resolution::SymlinkPolicy;
+
+    source_graph::GraphOptions {
+        symlink_policy: if runtime.frozen_module_symlinks == Some(true) {
+            SymlinkPolicy::Contained
+        } else {
+            SymlinkPolicy::Reject
+        },
+        script_entry: runtime.script_entry,
+        additional_conditions: runtime.module_conditions.clone(),
+        ..source_graph::GraphOptions::default()
+    }
+}
+
 /// Prepare source only after the worker's project, trust and fleet-policy
 /// rechecks. Publisher runs consume the authenticated capsule directly; other
 /// frozen runs capture the live project. Neither retains loader disk authority.
@@ -10310,7 +10335,7 @@ fn prepare_native_frozen_modules(
     project_paths: &RunProjectPaths,
     orchestrator_config: &OrchestratorConfig,
     capabilities: &[String],
-    contained_symlinks: bool,
+    runtime: &crate::config::RuntimeConfig,
     capture_replay: bool,
     expected_graph_hash: Option<&str>,
     publisher_approval: Option<&PublisherSourceGraphApproval>,
@@ -10325,7 +10350,7 @@ fn prepare_native_frozen_modules(
             project_paths,
             orchestrator_config,
             capabilities,
-            contained_symlinks,
+            runtime,
             capture_replay,
             expected_graph_hash,
             publisher_approval,
@@ -10335,14 +10360,11 @@ fn prepare_native_frozen_modules(
     }
     #[cfg(unix)]
     {
-        use crate::supply_chain::module_resolution_graph::file_resolution::SymlinkPolicy;
-        use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
-            GraphOptions, engine_resolver::CapturedEngineResolver,
-        };
         use frankenengine_engine::capability::RuntimeCapability;
         use frankenengine_engine::module_resolver::{
             CapabilityPolicyHook, ModuleResolver, ResolutionContext,
         };
+        use source_graph::engine_resolver::CapturedEngineResolver;
 
         let root = project_paths.project_root();
         let entrypoint = project_paths
@@ -10351,6 +10373,14 @@ fn prepare_native_frozen_modules(
             .map_err(|_| "Frozen module entrypoint escapes the admitted project root".to_string())?
             .to_str()
             .ok_or_else(|| "Frozen module entrypoint is not valid UTF-8".to_string())?;
+        let contained_symlinks = runtime.frozen_module_symlinks == Some(true);
+        if runtime.module_conditions != orchestrator_config.module_conditions {
+            return Err(
+                "Frozen module conditions disagree with runtime configuration"
+                    .to_string()
+                    .into(),
+            );
+        }
         let graph = if let Some(approval) = publisher_approval {
             approval
                 .validate_run(
@@ -10365,15 +10395,7 @@ fn prepare_native_frozen_modules(
                 .revalidate_source_graph()
                 .map_err(|error| format!("Publisher module source admission failed: {error:#}"))?
         } else {
-            let options = GraphOptions {
-                symlink_policy: if contained_symlinks {
-                    SymlinkPolicy::Contained
-                } else {
-                    SymlinkPolicy::Reject
-                },
-                additional_conditions: orchestrator_config.module_conditions.clone(),
-                ..GraphOptions::default()
-            };
+            let options = native_graph_options(runtime);
             if let Some(verified) = admitted_source_snapshot.and_then(|snapshot| {
                 snapshot
                     .verify_live_and_reconstruct(root, entrypoint, &options, expected_graph_hash)
@@ -10393,6 +10415,11 @@ fn prepare_native_frozen_modules(
                     .map_err(|error| format!("Frozen module graph capture failed: {error:#}"))?
             }
         };
+        if graph.report().options.script_entry != runtime.script_entry {
+            return Err("Frozen entry goal differs from the admitted graph"
+                .to_string()
+                .into());
+        }
         trust_requirements
             .verify_operator_module_paths_under_canonical_root(
                 root,
@@ -10504,6 +10531,7 @@ fn prepare_native_frozen_modules(
             modules: resolver.summary().modules,
             routes: resolver.summary().routes,
             contained_symlinks,
+            script_entry: runtime.script_entry,
             publisher_artifact: publisher_approval.map(|approval| approval.identity().clone()),
         };
         let resolver = if capture_replay {
@@ -13820,9 +13848,6 @@ impl EngineDispatcher {
         // inside the worker, and carry the supervisor pin out-of-band.
         #[cfg(unix)]
         let admitted_source_graph = if config.runtime.frozen_modules == Some(true) {
-            use crate::supply_chain::module_resolution_graph::file_resolution::SymlinkPolicy;
-            use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::GraphOptions;
-
             let root = project_paths.project_root();
             let entrypoint = project_paths
                 .entrypoint()
@@ -13845,19 +13870,15 @@ impl EngineDispatcher {
                 project_paths
                     .capture_frozen_source(
                         entrypoint,
-                        GraphOptions {
-                            symlink_policy: if config.runtime.frozen_module_symlinks == Some(true) {
-                                SymlinkPolicy::Contained
-                            } else {
-                                SymlinkPolicy::Reject
-                            },
-                            additional_conditions: config.runtime.module_conditions.clone(),
-                            ..GraphOptions::default()
-                        },
+                        native_graph_options(&config.runtime),
                         config.runtime.frozen_module_graph_hash.as_deref(),
                     )
                     .context("capture frozen source before native-session admission")?
             };
+            anyhow::ensure!(
+                graph.report().options.script_entry == config.runtime.script_entry,
+                "the requested entry goal differs from the approved source graph"
+            );
             trust_requirements.verify_operator_module_paths_under_canonical_root(
                 root,
                 graph
@@ -16364,7 +16385,7 @@ impl EngineDispatcher {
                     &project_paths,
                     &orchestrator_config,
                     &capabilities,
-                    config.runtime.frozen_module_symlinks == Some(true),
+                    &config.runtime,
                     capture_replay,
                     expected_frozen_graph_hash,
                     trust_requirements.registry_artifact_approval.as_ref(),
@@ -16405,12 +16426,12 @@ impl EngineDispatcher {
             .as_ref()
             .and_then(|modules| modules.replay_sources.clone());
         let source_code = if let Some(modules) = &frozen_modules {
-            orchestrator_config.commonjs_entry = modules.entry.module.record.syntax
-                == frankenengine_engine::module_resolver::ModuleSyntax::CommonJs;
-            orchestrator_config.parse_goal = if orchestrator_config.commonjs_entry {
-                ParseGoal::Script
-            } else {
-                ParseGoal::Module
+            use frankenengine_engine::module_resolver::ModuleSyntax;
+            let syntax = modules.entry.module.record.syntax;
+            orchestrator_config.commonjs_entry = syntax == ModuleSyntax::CommonJs;
+            orchestrator_config.parse_goal = match syntax {
+                ModuleSyntax::Script | ModuleSyntax::CommonJs => ParseGoal::Script,
+                _ => ParseGoal::Module,
             };
             modules.entry.module.record.source.clone()
         } else {
@@ -19020,7 +19041,7 @@ mod tests {
             &paths,
             &orchestrator,
             &capabilities,
-            false,
+            &config.runtime,
             true,
             None,
             None,
@@ -22522,7 +22543,7 @@ mod tests {
             &paths,
             &orchestrator,
             &capabilities,
-            false,
+            &config.runtime,
             false,
             None,
             None,
@@ -22551,7 +22572,7 @@ mod tests {
             &paths,
             &orchestrator,
             &capabilities,
-            false,
+            &config.runtime,
             false,
             Some(&wrong_pin),
             None,
@@ -22579,7 +22600,7 @@ mod tests {
             &paths,
             &source_limited,
             &capabilities,
-            false,
+            &config.runtime,
             false,
             None,
             None,
@@ -22605,7 +22626,7 @@ mod tests {
                 &paths,
                 &admitted,
                 &capabilities,
-                false,
+                &config.runtime,
                 false,
                 None,
                 None,
@@ -23459,7 +23480,7 @@ mod tests {
                 &paths,
                 &orchestrator,
                 &capabilities,
-                false,
+                &config.runtime,
                 true,
                 None,
                 Some(&fixture.approval),
@@ -23492,7 +23513,7 @@ mod tests {
                 &paths,
                 &orchestrator,
                 &capabilities,
-                false,
+                &config.runtime,
                 false,
                 None,
                 Some(&fixture.approval),

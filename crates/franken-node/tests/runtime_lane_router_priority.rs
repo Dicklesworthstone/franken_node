@@ -47,6 +47,7 @@ fn runtime_config(max_concurrent: usize) -> RuntimeConfig {
         allow_process_shape: None,
         capture_replay: None,
         frozen_modules: None,
+        script_entry: false,
         frozen_module_symlinks: None,
         frozen_module_graph_hash: None,
         module_conditions: Vec::new(),

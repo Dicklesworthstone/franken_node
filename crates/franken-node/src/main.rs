@@ -7242,6 +7242,7 @@ fn verified_deploy_launch_operand(release: &runtime::deployment::ReleaseRecord) 
                         SymlinkPolicy::Reject
                     },
                     additional_conditions: runtime.module_conditions.clone(),
+                    script_entry: runtime.script_entry,
                     ..GraphOptions::default()
                 },
             )
@@ -41468,6 +41469,7 @@ fn handle_verify_source_graph(args: &VerifySourceGraphArgs) -> Result<i32> {
                         SymlinkPolicy::Reject
                     },
                     additional_conditions: args.module_conditions.clone(),
+                    script_entry: args.script,
                     ..GraphOptions::default()
                 },
             )?
@@ -52856,6 +52858,7 @@ fn main() -> Result<()> {
                 compat_preflight,
                 capture_replay,
                 frozen_modules,
+                script,
                 frozen_module_symlinks,
                 frozen_module_graph_hash,
                 registry_artifact,
@@ -52911,9 +52914,10 @@ fn main() -> Result<()> {
             // profile. Use the resolved selection consistently for execution,
             // containment, receipts, and incident evidence.
             let policy = resolved.selected_profile.to_string();
-            if frozen_modules {
+            if frozen_modules || script {
                 resolved.config.runtime.frozen_modules = Some(true);
             }
+            resolved.config.runtime.script_entry = script;
             if let Some(allowed) = frozen_module_symlinks {
                 resolved.config.runtime.frozen_module_symlinks = Some(allowed);
             }
@@ -53165,6 +53169,17 @@ fn main() -> Result<()> {
             }
 
             let requested_runtime = match parse_runtime_override(runtime.as_deref()) {
+                Ok(Some(config::PreferredRuntime::Node | config::PreferredRuntime::Bun))
+                    if script =>
+                {
+                    return named_cli_fail(
+                        "franken-node/run-error-cli/v1",
+                        "run",
+                        json,
+                        anyhow::anyhow!("--script requires the native franken-engine runtime"),
+                    );
+                }
+                Ok(_) if script => config::PreferredRuntime::FrankenEngine,
                 Ok(requested) => requested.unwrap_or(resolved.config.runtime.preferred),
                 Err(err) => {
                     return named_cli_fail("franken-node/run-error-cli/v1", "run", json, err);
@@ -57880,6 +57895,7 @@ mod run_trust_gate_tests {
             modules: 2,
             routes: 1,
             contained_symlinks: false,
+            script_entry: false,
             publisher_artifact: Some(PublisherArtifactIdentity {
                 publisher_key_id: "publisher-key-id".to_string(),
                 publisher_id: "publisher".to_string(),

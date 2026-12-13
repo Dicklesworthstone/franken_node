@@ -157,7 +157,11 @@ impl SourceLanguage {
             Some("ts" | "mts" | "cts") => Self::TypeScript,
             Some("tsx") => Self::Tsx,
             _ if format == "json" => Self::Json,
-            _ if matches!(format, "module" | "commonjs" | "javascript_unspecified") => {
+            _ if matches!(
+                format,
+                "module" | "commonjs" | "script" | "javascript_unspecified"
+            ) =>
+            {
                 Self::JavaScript
             }
             _ => Self::Unsupported,
@@ -266,6 +270,10 @@ pub struct SourceDiagnostic {
 #[serde(deny_unknown_fields)]
 pub struct GraphOptions {
     pub symlink_policy: SymlinkPolicy,
+    /// Execute only the selected entry as a global ECMAScript Script. This
+    /// choice participates in the graph pin and the offline capsule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub script_entry: bool,
     /// None uses node+import or node+require per load site. Some replaces the
     /// complete active condition set for every edge, including an empty set.
     pub conditions: Option<Vec<String>>,
@@ -279,6 +287,7 @@ impl Default for GraphOptions {
     fn default() -> Self {
         Self {
             symlink_policy: SymlinkPolicy::Reject,
+            script_entry: false,
             conditions: None,
             additional_conditions: Vec::new(),
         }
@@ -674,6 +683,18 @@ fn build(
             require_extension_fallbacks.insert(id.clone());
         }
         let source_language = SourceLanguage::for_module(&id.path, &format_hint);
+        if options.script_entry && id == first {
+            // Choose the execution goal after classifying the original file.
+            // JSON, typed inputs and unsupported formats retain their own
+            // ingestion requirements. Imports keep ordinary package semantics.
+            if source_language != SourceLanguage::JavaScript {
+                return Err(error(
+                    "ERR_MODULE_REGISTRY_FORMAT",
+                    "a standalone Script entry requires a JavaScript source file",
+                ));
+            }
+            format_hint = "script".into();
+        }
         let (loads, notices, analyzed) = if require_extension_fallback {
             // The same physical file may also have unsupported import URL
             // instances. Do not put the require-specific language choice in
@@ -8749,6 +8770,49 @@ if (false) { import.meta.resolve('./unused.node'); }
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn script_entry_commits_the_goal_and_preserves_import_formats_and_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "var answer = 42; import('./helper.js');";
+        put(root.path(), "package.json", r#"{"type":"module"}"#);
+        put(root.path(), "entry.js", source);
+        put(root.path(), "helper.js", "export const total = 42;");
+        let ordinary = capture(root.path(), "entry.js", GraphOptions::default()).unwrap();
+        let script = GraphOptions {
+            script_entry: true,
+            ..GraphOptions::default()
+        };
+        let captured = capture(root.path(), "entry.js", script.clone()).unwrap();
+        assert!(captured.report.fully_resolved);
+        assert_eq!(ordinary.report.edges, captured.report.edges);
+        assert_ne!(ordinary.report.input_hash, captured.report.input_hash);
+        let capsule = capsule::encode(&captured).unwrap();
+        put(root.path(), "entry.js", "throw 'not part of the capture';");
+        let restored = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        assert_eq!(restored.report, captured.report);
+        assert!(restored.report.options.script_entry);
+        assert_eq!(
+            restored.source_bytes(&restored.report.resolved_entrypoint),
+            Some(source.as_bytes())
+        );
+        assert_eq!(restored.report.modules.len(), 2);
+        for module in &restored.report.modules {
+            let expected = if module.id == restored.report.resolved_entrypoint {
+                "script"
+            } else {
+                "module"
+            };
+            assert_eq!(module.format_hint, expected);
+        }
+        for (name, text) in [("data.json", "{}"), ("typed.ts", "const n: number = 1;")] {
+            put(root.path(), name, text);
+            let error = capture(root.path(), name, script.clone())
+                .err()
+                .expect("a Script flag cannot recategorize typed data");
+            assert_eq!(error.code, "ERR_MODULE_REGISTRY_FORMAT");
+        }
     }
 
     #[test]

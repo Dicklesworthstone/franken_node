@@ -76,6 +76,8 @@ impl RequestStyle {
 pub enum ModuleKind {
     EsModule,
     CommonJs,
+    /// Standalone ECMAScript Script with a global environment.
+    Script,
     /// Original captured JSON text; the engine creates its value intrinsically.
     Json,
     /// Engine-owned terminal descriptor; it has no captured source file.
@@ -86,7 +88,9 @@ impl ModuleKind {
     pub fn entry_style(self) -> RequestStyle {
         match self {
             Self::EsModule => RequestStyle::Import,
-            Self::CommonJs | Self::Json | Self::NativeBuiltin => RequestStyle::Require,
+            Self::CommonJs | Self::Script | Self::Json | Self::NativeBuiltin => {
+                RequestStyle::Require
+            }
         }
     }
 }
@@ -342,6 +346,7 @@ impl PinnedModuleRegistry {
             |module, _, _| match (module.source_language, module.format_hint.as_str()) {
                 (SourceLanguage::JavaScript, "module") => Ok(ModuleKind::EsModule),
                 (SourceLanguage::JavaScript, "commonjs") => Ok(ModuleKind::CommonJs),
+                (SourceLanguage::JavaScript, "script") => Ok(ModuleKind::Script),
                 _ => Err(error(
                     "ERR_MODULE_REGISTRY_FORMAT",
                     format!(

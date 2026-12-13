@@ -13,7 +13,8 @@ Purpose (bd-reality-20260923-26n9r.6):
   displace a case from the original language sample.
 - Every selected case runs against BOTH live `node` (verifying harness
   validity) and `franken-node run --policy <profile> --runtime franken-engine
-  --frozen-modules --console-only`. Parse negatives request the native JSON failure envelope
+  --frozen-modules --console-only`. Script cases also select `--script` so
+  both engines use a global environment. Parse negatives request the native JSON failure envelope
   so a guest exception or resource limit cannot stand in for a parser error.
 - Negative tests require non-zero exit AND a matching error class (never
   counting capability denials or panics as passing SyntaxError/TypeError tests).
@@ -560,6 +561,15 @@ def evaluate_native_parse_negative(
 
 def get_franken_provenance(franken_bin: Path) -> dict[str, Any]:
     binary_sha256 = sha256_file(franken_bin)
+    help_text = subprocess.run(
+        [str(franken_bin), "run", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=SETUP_TIMEOUT_SECS,
+    ).stdout
+    if "--script" not in help_text.split():
+        raise ValueError("the measured binary must support run --script for ECMAScript Script cases")
     out = subprocess.run(
         [str(franken_bin), "ops", "health-check", "--json"],
         capture_output=True,
@@ -822,6 +832,7 @@ def main() -> int:
                     # from the initialized worker. Keep the same closed graph
                     # requirement regardless of where operator files reside.
                     "--frozen-modules",
+                    *([] if module else ["--script"]),
                     "--json" if parse_negative else "--console-only",
                     entry,
                 ],
@@ -947,6 +958,7 @@ def main() -> int:
             "profile": args.profile,
             "runtime": "franken-engine",
             "frozen_modules": True,
+            "script_goal": "ecmascript-script",
             **franken_prov,
         },
         "selection_policy": {

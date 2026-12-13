@@ -424,6 +424,12 @@ pub struct RunArgs {
     #[arg(long)]
     pub frozen_modules: bool,
 
+    /// Run JavaScript as a standalone ECMAScript Script in the native engine.
+    /// Top-level var and function declarations use the global environment.
+    /// This implies frozen modules and omits the CommonJS wrapper.
+    #[arg(long)]
+    pub script: bool,
+
     /// Allow project-contained relative symlinks, including npm/Bun workspace
     /// links, when frozen modules are enabled by flag or configuration. Absolute
     /// links, paths outside the project and link cycles remain refused. Pass
@@ -557,6 +563,7 @@ impl RunArgs {
             );
             anyhow::ensure!(
                 self.policy.is_none()
+                    && !self.script
                     && self.engine_bin.is_none()
                     && self.frozen_module_symlinks.is_none()
                     && self.frozen_module_graph_hash.is_none()
@@ -2165,6 +2172,10 @@ pub struct VerifySourceGraphArgs {
     #[arg(long)]
     pub allow_contained_symlinks: bool,
 
+    /// Pin the entry as a global ECMAScript Script, matching run --script.
+    #[arg(long)]
+    pub script: bool,
+
     /// Additional package conditions, matching run --conditions. Repeat for
     /// multiple conditions; each load retains its own import/require defaults.
     #[arg(long = "conditions", short = 'C')]
@@ -2205,10 +2216,11 @@ impl VerifySourceGraphArgs {
                 self.project_path.as_os_str().is_empty()
                     && self.entrypoint.is_empty()
                     && !self.allow_contained_symlinks
+                    && !self.script
                     && self.module_conditions.is_empty()
                     && self.write_source_capsule.is_none(),
                 "--replay-source-capsule cannot be combined with a project, entrypoint, \
-                 --allow-contained-symlinks, --conditions or --write-source-capsule; \
+                 --allow-contained-symlinks, --script, --conditions or --write-source-capsule; \
                  replay retains the capsule's original capture options"
             );
             let pin = self.expected_capsule_hash.as_deref().ok_or_else(|| {
