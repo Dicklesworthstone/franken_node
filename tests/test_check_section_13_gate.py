@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +30,21 @@ class TestGateConstants(TestCase):
         bead_ids = [entry.bead for entry in mod.SECTION_ENTRIES]
         self.assertIn("bd-2f43", bead_ids)
         self.assertIn("bd-whxp", bead_ids)
+
+    def test_replication_target_cannot_use_an_unsigned_core_count(self) -> None:
+        from scripts import check_independent_replications_gate as replications
+        entry = next(item for item in mod.SECTION_ENTRIES if item.bead == "bd-whxp")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            replications.write_sample_evidence(root)
+            path = root / "report.json"
+            path.write_text(json.dumps(replications.sample_report()), encoding="utf-8")
+            for require_publication in (False, True):
+                result = replications.run_checks(report_path=path, require_publication=require_publication)
+                self.assertEqual(result["core_verdict"], "PASS")
+                row = mod.extract_quantitative_target(entry, result, {})
+                self.assertFalse(row["pass"])
+                self.assertEqual(row["measured"], 0 if require_publication else None)
 
 
 class TestHelpers(TestCase):

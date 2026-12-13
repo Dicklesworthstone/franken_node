@@ -807,6 +807,118 @@ mod tests {
     }
 
     #[test]
+    fn catalog_hash_matches_independent_v1_byte_vectors() {
+        // Independently encoded with Python struct.pack("<QQ", ...) and
+        // length-prefixed UTF-8 fields, compact sorted JSON and hashlib.
+        // Exercise the real producer before varying each input in isolation.
+        let mut engine = RedTeamEvaluations::default();
+        let verify = |case: &str, observed: &str, expected: &str| {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "vector": case, "expected": expected, "observed": observed,
+                    "build": option_env!("RCH_BUILD_SOURCE"),
+                })
+            );
+            assert_eq!(observed, expected, "{case}");
+        };
+        verify(
+            "empty",
+            &engine.generate_catalog(&trace()).content_hash,
+            "78a695018102feb7fa77596bb721d65b53218d07ba6cc52acb359260acdaa326",
+        );
+        engine
+            .create_engagement(sample_engagement("a"), &trace())
+            .unwrap();
+        engine
+            .add_finding(
+                "a",
+                sample_finding("f", FindingSeverity::Critical),
+                &trace(),
+            )
+            .unwrap();
+        let catalog = engine.generate_catalog(&trace());
+        verify(
+            "generated",
+            &catalog.content_hash,
+            "9d8431a606b0199a1825ccf4825d1164ee6fb1aac15e729a3acff2f99427386a",
+        );
+        let types = &catalog.by_type;
+        let severities = &catalog.by_severity;
+        let audit = BTreeMap::from([("security_audit".to_owned(), 1)]);
+        let low = BTreeMap::from([("low".to_owned(), 1)]);
+        for (case, engagements, findings, version, kinds, levels, expected) in [
+            (
+                "engagements",
+                2,
+                1,
+                "rte-v1.0",
+                types,
+                severities,
+                "da23ef36055042a6d3f4be7b5880a1ae9367586dff70201ba6af646b46ed13b2",
+            ),
+            (
+                "findings",
+                1,
+                2,
+                "rte-v1.0",
+                types,
+                severities,
+                "570105a7ce45e72283507b72b52243924ffa27803507b040faa2d75b1ffb5a69",
+            ),
+            (
+                "schema",
+                1,
+                1,
+                "rte-β",
+                types,
+                severities,
+                "b8446ff6dcee4c00c5937d5129db85c1d4647b4737f02d8f66a892d4a7c57c86",
+            ),
+            (
+                "type",
+                1,
+                1,
+                "rte-v1.0",
+                &audit,
+                severities,
+                "be06460b67d7db666d3fe43f158a37586bc7d56e7615ba020173bf703e96f260",
+            ),
+            (
+                "severity",
+                1,
+                1,
+                "rte-v1.0",
+                types,
+                &low,
+                "e8b40732d5b65570610a8c58be7dd408ee68dcf96a657e18eb92783c82c2a50d",
+            ),
+        ] {
+            let actual =
+                compute_catalog_content_hash(engagements, findings, version, kinds, levels);
+            verify(case, &actual, expected);
+        }
+        let mut kinds = [("红".to_owned(), 1), ("a".to_owned(), 1)];
+        let mut levels = [("low".to_owned(), 1), ("critical".to_owned(), 1)];
+        for case in ["ordered", "reordered"] {
+            let actual = compute_catalog_content_hash(
+                2,
+                2,
+                "rte-v1.0",
+                &BTreeMap::from(kinds.clone()),
+                &BTreeMap::from(levels.clone()),
+            );
+            verify(
+                case,
+                &actual,
+                "16f62895079274b4af0d97a9845417fa843774c9f52e788baa040791d616f0ab",
+            );
+            kinds.reverse();
+            levels.reverse();
+        }
+    }
+
+    #[test]
     fn catalog_hash_changes_with_type_distribution() {
         let mut red_team = RedTeamEvaluations::default();
         let mut penetration = RedTeamEvaluations::default();

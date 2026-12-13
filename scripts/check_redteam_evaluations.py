@@ -8,6 +8,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
+from scripts.check_placeholder_surface_inventory import _advance_rust_non_code
 IMPL = os.path.join(ROOT, "crates", "franken-node", "src", "tools",
                      "redteam_evaluations.rs")
 MOD_RS = os.path.join(ROOT, "crates", "franken-node", "src", "tools", "mod.rs")
@@ -31,17 +32,65 @@ def _read(p):
         return f.read()
 
 
+def _catalog_hash_wiring(src: str) -> bool:
+    """Static protocol check. Runtime byte vectors exercise the actual producer."""
+    code = []
+    pos = 0
+    while pos < len(src):
+        end = _advance_rust_non_code(src, pos)
+        if end is None:
+            code.append(src[pos])
+            pos += 1
+        else:
+            # Retain exactly the domain separator. Comments and arbitrary
+            # string literals cannot supply missing operations or fields.
+            literal = src[pos:end]
+            if literal == '"redteam_evaluations_hash_v1:"':
+                code.append(literal)
+            else:
+                code.append(" " if literal.startswith("/") else "<?>")
+            pos = end
+    production = "".join(code)
+    production = re.split(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", production, maxsplit=1)[0]
+    compact = "".join(production.split())
+    signature = "fncompute_catalog_content_hash("
+    if compact.count(signature) != 1 or compact.count("fngenerate_catalog(") != 1:
+        return False
+    caller = compact.split("fngenerate_catalog(", 1)[1].split("fn", 1)[0]
+    if ("letcontent_hash=compute_catalog_content_hash(self.engagements.len(),"
+            "total_findings,&self.schema_version,&by_type,&by_severity,);" not in caller
+            or "by_type,by_severity,content_hash," not in caller):
+        return False
+    helper = compact.split(signature, 1)[1]
+    params, _, tail = helper.partition("{")
+    if not all(f"{name}:&BTreeMap<String,usize>" in params for name in ("by_type", "by_severity")):
+        return False
+    body = tail.partition("}")[0]
+    updates = [
+        'b"redteam_evaluations_hash_v1:"',
+        "(total_engagementsasu64).to_le_bytes()",
+        "(total_findingsasu64).to_le_bytes()",
+    ]
+    for field in ("schema_version", "by_type_json", "by_severity_json"):
+        updates.extend([
+            f"(u64::try_from({field}.len()).unwrap_or(u64::MAX)).to_le_bytes()",
+            f"{field}.as_bytes()",
+        ])
+    return (
+        body.startswith("letmuthasher=Sha256::new();")
+        and body.endswith("hex::encode(hasher.finalize())")
+        and all(f"let{field}_json=serde_json::to_string({field}).unwrap_or_default();" in body
+                for field in ("by_type", "by_severity"))
+        and re.findall(r"hasher\.update\(([^;]*)\);", body) == updates
+    )
+
+
 def _checks():
     results = []
     def ok(name, passed, detail=""):
         results.append({"check": name, "passed": passed, "detail": detail})
 
     src = _read(IMPL)
-    catalog_hash_region = src
-    if "fn compute_catalog_content_hash" in src and "#[cfg(test)]" in src:
-        catalog_hash_region = src.split("fn compute_catalog_content_hash", 1)[1].split(
-            "#[cfg(test)]", 1
-        )[0]
 
     ok("source_exists", os.path.isfile(IMPL), IMPL)
     ok("module_wiring", "pub mod redteam_evaluations;" in _read(MOD_RS), "tools/mod.rs")
@@ -66,13 +115,8 @@ def _checks():
     ok("catalog_generation", "generate_catalog" in src and "EvaluationCatalog" in src, "Catalog with by_type/by_severity")
     ok(
         "catalog_hashing",
-        all(token in catalog_hash_region for token in [
-            '"by_type"',
-            '"by_severity"',
-            '"total_engagements"',
-            '"total_findings"',
-        ]),
-        "Catalog hash covers totals plus type/severity distributions",
+        _catalog_hash_wiring(src),
+        "Static v1 catalog wiring for both totals, schema and ordered type/severity distributions",
     )
 
     found_codes = [c for c in REQUIRED_CODES if c in src]

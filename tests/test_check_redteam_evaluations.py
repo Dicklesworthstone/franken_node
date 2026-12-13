@@ -15,6 +15,38 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 
+@pytest.mark.parametrize("operation", [
+    'hasher.update(b"redteam_evaluations_hash_v1:");',
+    "hasher.update((total_engagements as u64).to_le_bytes());",
+    "hasher.update((total_findings as u64).to_le_bytes());",
+    "hasher.update(schema_version.as_bytes());",
+    "hasher.update(by_type_json.as_bytes());",
+    "hasher.update(by_severity_json.as_bytes());",
+    "hasher.update((u64::try_from(schema_version.len()).unwrap_or(u64::MAX)).to_le_bytes());",
+    "hasher.update((u64::try_from(by_type_json.len()).unwrap_or(u64::MAX)).to_le_bytes());",
+    "hasher.update((u64::try_from(by_severity_json.len()).unwrap_or(u64::MAX)).to_le_bytes());",
+])
+def test_missing_hash_inputs_cannot_hide_in_comments_or_strings(operation):
+    source = mod._read(mod.IMPL)
+    assert source.count(operation) == 1
+    for decoy in [f"/* /* nested */ {operation} */", f'let _ = r###"{operation}"###;']:
+        damaged = source.replace(operation, decoy)
+        assert not mod._catalog_hash_wiring(damaged)
+
+
+@pytest.mark.parametrize(("original", "replacement"), [
+    ("self.engagements.len(),\n            total_findings,", "total_findings,\n            self.engagements.len(),"),
+    ("serde_json::to_string(by_type)", "serde_json::to_string(by_severity)"),
+    ("serde_json::to_string(by_severity)", "serde_json::to_string(by_type)"),
+    ("(total_findings as u64).to_le_bytes()", "(total_findings as u64).to_be_bytes()"),
+    ("hex::encode(hasher.finalize())", "hex::encode([0; 32])"),
+])
+def test_catalog_wiring_rejects_misdirected_fields(original, replacement):
+    source = mod._read(mod.IMPL)
+    assert original in source
+    assert not mod._catalog_hash_wiring(source.replace(original, replacement))
+
+
 class TestSelfTest:
     def test_self_test_passes(self):
         assert mod.self_test() is True

@@ -53,13 +53,66 @@ headline section-13 claims before release readiness.
   - `independent_replications_passing`
   - `verdict`
 
+## Signed publication evidence, version 2
+
+The three claims above define the CLAIM-022 core result and its summary.
+The Section 13 command and Section 16 publication gate also require the
+original bd-whxp compatibility and hardened performance measurements. A core
+pass alone cannot qualify a publication. The same two or more independent
+parties must each reproduce all five claims against one published baseline.
+
+| Claim | Measurement | Passing value |
+|---|---|---|
+| `migration_velocity_3x` | speedup | at least `3x` |
+| `compromise_reduction_10x` | reduction factor | at least `10x` |
+| `replay_coverage_100pct` | replay coverage | exactly `100%` |
+| `compatibility_corpus_95pct` | compatibility corpus pass rate, bd-28sz | at least `95%` |
+| `hardened_latency_ratio` | hardened API latency divided by live Node latency, HC-003 | positive and at most `1.10x` |
+
+Each measurement is an unsigned decimal string with the unit shown above.
+Both the observation and the baseline must meet the product threshold.
+Require `10 * abs(observed - baseline) <= abs(baseline)` without rounding.
+A zero baseline permits only zero, which fails the current product thresholds.
+These checks do not replace the per-band corpus or live benchmark gates.
+
+1. A maintainer independently reviews the published baseline and external
+   identities. The trusted configuration at `config/replication_trust.json`
+   pins `baseline_sha256` and an `evaluators` object keyed by evaluator hash.
+   Each entry supplies `organization`, `public_key_hex` (raw Ed25519 public key)
+   and optional `revoked`. Missing trust data fails publication. Never import
+   trust anchors from a submitted reproduction.
+2. Set `publication_version` to `franken-node/independent-replication/v2`
+   and `baseline_uri` to a report-relative file. The baseline binds
+   `source_commit`, `published_at_utc`, and `claims` keyed by all five names.
+   Each value supplies `measured_value`, `input_uri`, and `input_sha256`.
+   All file references resolve beneath the report directory. Hash exact
+   bytes with SHA-256 and encode digests in lowercase hexadecimal.
+3. Each reproducer includes `methodology`, `baseline_sha256`, and
+   `source_sha256` for its local `source_url` report. Its `claim_results`
+   must cover all five claims, each with `input_sha256` and `evidence_sha256`
+   for that claim's `evidence_uri`. A URL without locally verifiable evidence
+   earns no credit. Use distinct observation files and evaluator keys.
+   UTC execution times must fall between baseline publication and report
+   generation. Withdrawn evidence earns no credit.
+4. Sign the UTF-8 bytes of the version string, one zero byte, then the
+   entire replication row without `signature_hex`, encoded with Python
+   `json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`
+   in UTF-8. Store the Ed25519 signature as `signature_hex`. Reordering
+   the outer records preserves each signature.
+5. Inspect `core_verdict` and `publication.verified` separately. The
+   latter counts complete campaigns. `publication.observations` identifies
+   checked claims by evaluator and evidence digest. A signed statement
+   establishes what the evaluator attested. Independent review still needs
+   the public kit and raw results to reproduce the measurements.
+
 ## Determinism and Adversarial Checks
 
 - Gate recomputes independent/passing counts from raw replication records.
 - Gate verifies summary values match recomputed values.
 - Gate recomputes verdict on reordered entries and requires identical result.
-- Gate applies adversarial perturbation (demote one independent pass) and
-  requires verdict to flip to FAIL.
+- Gate demotes enough passing parties to leave exactly one fewer than
+  the required minimum and requires the threshold verdict to flip to FAIL.
+  The evidence root stays fixed.
 
 ## Required Scenarios
 
@@ -71,7 +124,8 @@ headline section-13 claims before release readiness.
 4. **Claim-fail scenario**: independent replication with a failed claim does not
    count toward the threshold.
 5. **Determinism scenario**: reordered inputs produce same verdict.
-6. **Adversarial scenario**: demoting one independent pass flips verdict.
+6. **Adversarial scenario**: the minimum passes and one fewer fails, including
+   when the original report contained more parties than required.
 
 ## Structured Event Codes
 

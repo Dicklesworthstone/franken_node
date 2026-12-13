@@ -41,7 +41,8 @@ def _checks():
     ok("audit_log", "SeoAuditRecord" in src and "export_audit_log_jsonl" in src, "JSONL export")
     ok("schema_version", "seo-v1.0" in src, "seo-v1.0")
     ok("spec_alignment", os.path.isfile(SPEC), SPEC)
-    ok("test_coverage", len(re.findall(r"#\[test\]", src)) >= 20, f"{len(re.findall(r'#[test]', src))} tests")
+    declared = len(re.findall(r"#\[test\]", src))
+    ok("test_coverage", declared >= 20, f"{declared} declared #[test] attributes (static)")
     return r
 
 def self_test():

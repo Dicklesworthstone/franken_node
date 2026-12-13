@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
+from scripts.check_independent_replications_gate import PUBLICATION_CLAIMS, PUBLICATION_VERSION
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -447,13 +448,22 @@ def extract_quantitative_target(entry: SectionEntry, script_payload: dict[str, A
         return result
 
     if entry.bead == "bd-whxp":
-        measured = computed.get("independent_replications_passing")
+        publication = script_payload.get("publication")
+        if (not isinstance(publication, dict) or publication.get("schema") != PUBLICATION_VERSION
+                or publication.get("claims") != sorted(PUBLICATION_CLAIMS)
+                or script_payload.get("scope") != "publication"):
+            result["detail"] = "signed five-claim replication result unavailable"
+            return result
+        measured = publication.get("verified")
+        core = computed.get("independent_replications_passing")
         required = computed.get("required_minimum_replications")
-        if isinstance(measured, int) and isinstance(required, int):
+        if all(type(n) is int for n in (measured, core, required)) and 0 <= measured <= core and required >= 2:
             result["measured"] = measured
             result["required"] = required
-            result["pass"] = measured >= required
-            result["detail"] = f"independent_passing={measured} required={required}"
+            result["pass"] = (measured >= required and publication.get("errors") == []
+                              and script_payload.get("verdict") == "PASS"
+                              and script_payload.get("core_verdict") == "PASS")
+            result["detail"] = f"signed_campaigns={measured} core_passing={core} required={required}"
         return result
 
     return result

@@ -14,6 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
+from scripts import check_independent_replications_gate as replications
+from scripts import check_report_output_contract as reports
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,9 +30,6 @@ SUMMARY_PATH = ROOT / "artifacts" / "section_16" / "section_16_verification_summ
 REPORT_OUTPUT_PATH = ROOT / "artifacts" / "section_16" / BEAD_ID / "check_report.json"
 VERIFICATION_EVIDENCE_PATH = ROOT / "artifacts" / "section_16" / BEAD_ID / "verification_evidence.json"
 VERIFICATION_SUMMARY_PATH = ROOT / "artifacts" / "section_16" / BEAD_ID / "verification_summary.md"
-
-EXTERNAL_REPLICATION_IMPL = ROOT / "crates" / "franken-node" / "src" / "tools" / "external_replication_claims.rs"
-BENCHMARK_METHODOLOGY_IMPL = ROOT / "crates" / "franken-node" / "src" / "tools" / "benchmark_methodology.rs"
 
 
 @dataclass(frozen=True)
@@ -139,6 +138,8 @@ def has_self_test(script_path: Path) -> bool:
 
 def evidence_passed(payload: dict[str, Any]) -> bool:
     verdict = str(payload.get("verdict", "")).upper()
+    if verdict == "FAIL" or payload.get("withdrawn", False) is not False:
+        return False
     if verdict == "PASS":
         return True
 
@@ -313,86 +314,139 @@ def load_evidence(entry: SectionEntry) -> dict[str, Any]:
     return result
 
 
-def _parse_count_from_detail(detail: str) -> int | None:
-    match = re.search(r"(\d+)", detail)
-    if not match:
+def _artifact_digest(relative: Any) -> str | None:
+    if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
         return None
-    return int(match.group(1))
+    try:
+        path = (ROOT / relative).resolve()
+        if not path.is_relative_to(ROOT) or not path.is_file() or not path.stat().st_size:
+            return None
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
-def _reports_count_from_evidence(payload: dict[str, Any]) -> int | None:
-    checks = payload.get("checks")
-    if not isinstance(checks, list):
-        return None
-    for check in checks:
-        if not isinstance(check, dict):
+def _report_counts() -> tuple[int, int]:
+    """Distinguish a registered bundle from a successful reproduction."""
+    try:
+        registry = _read_json(Path(reports.REPORT_REGISTRY))
+    except (OSError, ValueError):
+        return 0, 0
+    rows = registry.get("reports")
+    if not isinstance(rows, list):
+        return 0, 0
+    ids, digests = set(), set()
+    reproduced = 0
+    for row in rows:
+        if not isinstance(row, dict) or row.get("withdrawn", False) is not False:
             continue
-        if str(check.get("check")) == "publishable_report_count":
-            return _parse_count_from_detail(str(check.get("detail", "")))
-    for check in checks:
-        if not isinstance(check, dict):
+        key, artifact = row.get("report_id"), row.get("report_artifact")
+        digest = _artifact_digest(artifact)
+        if not isinstance(key, str) or not key.strip() or not digest:
             continue
-        if str(check.get("check")) == "report_types":
-            return _parse_count_from_detail(str(check.get("detail", "")))
-    return None
+        if key in ids or digest in digests:
+            return 0, 0
+        if not reports._report_text_has_required_headings(artifact):
+            continue
+        if not all(isinstance(row.get(k), list) and row[k] and all(_artifact_digest(p) for p in row[k])
+                   for k in ("data_artifacts", "scripts")):
+            continue
+        ids.add(key)
+        digests.add(digest)
+        # A command that invokes this aggregate cannot independently prove
+        # the aggregate's own PASS. Never execute commands from a registry.
+        command = row.get("reproduction_command")
+        expected = row.get("expected_results")
+        rerun = row.get("external_reproduction")
+        if not (isinstance(command, str) and command.strip() and "check_section_16_gate.py" not in command
+                and isinstance(expected, dict) and expected and row.get("tolerance_bounds")
+                and row.get("reproduction_status") in {"internally_reproduced", "externally_reproduced"}
+                and isinstance(rerun, dict) and rerun.get("within_tolerance") is True):
+            continue
+        result_digest = _artifact_digest(rerun.get("artifact"))
+        if not result_digest or result_digest != rerun.get("content_hash"):
+            continue
+        try:
+            result = _read_json(ROOT / rerun["artifact"])
+        except (OSError, ValueError):
+            continue
+        if (result.get("report_id") == key and result.get("report_sha256") == digest
+                and result.get("command") == command and result.get("results") == expected):
+            reproduced += 1
+    return len(ids), reproduced
 
 
-def _min_replications_from_source() -> int | None:
-    if not EXTERNAL_REPLICATION_IMPL.is_file():
-        return None
-    src = EXTERNAL_REPLICATION_IMPL.read_text(encoding="utf-8")
-    match = re.search(r"MIN_REPLICATIONS\s*:\s*usize\s*=\s*(\d+)", src)
-    if not match:
-        return None
-    return int(match.group(1))
-
-
-def _redteam_engagement_capacity(redteam_payload: dict[str, Any]) -> int | None:
-    caps = redteam_payload.get("capabilities_verified")
-    if isinstance(caps, dict):
-        eval_types = caps.get("evaluation_types")
-        if isinstance(eval_types, list):
-            return len(eval_types)
-
-    checks = redteam_payload.get("checks")
-    if isinstance(checks, list):
-        for check in checks:
-            if not isinstance(check, dict):
+def _publication_records(payload: dict[str, Any], field: str) -> int:
+    """Count distinct completed, content-bound records, never capability names."""
+    rows = payload.get(field)
+    if not isinstance(rows, list) or not evidence_passed(payload):
+        return 0
+    ids, digests, parties, reviews = set(), set(), set(), set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("withdrawn", False) is not False:
+            continue
+        digest = _artifact_digest(row.get("artifact"))
+        if not digest or digest != row.get("content_hash"):
+            continue
+        if field == "engagements":
+            key, party = row.get("engagement_id"), row.get("evaluator")
+            review = _artifact_digest(row.get("external_review"))
+            if (row.get("status") != "completed" or row.get("independent") is not True
+                    or row.get("disclosed_funding_conflict") is not False
+                    or not review or review == digest or review != row.get("review_sha256")):
                 continue
-            if str(check.get("check")) == "evaluation_types":
-                return _parse_count_from_detail(str(check.get("detail", "")))
-
-    return None
-
-
-def _dataset_doi_count(dataset_payload: dict[str, Any], methodology_payload: dict[str, Any]) -> int:
-    # Section 16 models DOI readiness via INV-BMP-CITABLE and a passing dataset publication gate.
-    dataset_ok = evidence_passed(dataset_payload)
-    invs = methodology_payload.get("invariants_verified")
-    citable = isinstance(invs, list) and "INV-BMP-CITABLE" in invs
-
-    if dataset_ok and citable:
-        return 1
-
-    # Fallback: detect DOI-style invariant directly in methodology source.
-    if BENCHMARK_METHODOLOGY_IMPL.is_file():
-        src = BENCHMARK_METHODOLOGY_IMPL.read_text(encoding="utf-8")
-        if "INV-BMP-CITABLE" in src and dataset_ok:
-            return 1
-
-    return 0
+            if review in reviews:
+                return 0
+            reviews.add(review)
+            timestamp = row.get("completed_at")
+        else:
+            key, party = row.get("dataset_id"), row.get("doi")
+            if (not isinstance(party, str) or not re.fullmatch(r"10\.[0-9]{4,9}/[^\s]+", party)
+                    or not row.get("schema_version") or not isinstance(row.get("provenance"), dict)
+                    or not row["provenance"].get("source_system")):
+                continue
+            timestamp = row.get("published_at")
+            # Validate the archived resolver response against the dataset.
+            # This offline check does not contact the DOI service.
+            if not _artifact_digest(row.get("doi_metadata")):
+                continue
+            try:
+                metadata = _read_json(ROOT / row["doi_metadata"])
+            except (OSError, ValueError):
+                continue
+            if (metadata.get("doi") != party or metadata.get("sha256") != digest
+                    or metadata.get("version") != row.get("schema_version") or metadata.get("withdrawn") is not False):
+                continue
+        if not all(isinstance(v, str) and v.strip() for v in (key, party, timestamp)):
+            continue
+        try:
+            replications._parse_iso8601(timestamp)
+        except ValueError:
+            continue
+        party = " ".join(party.casefold().split())
+        if key in ids or digest in digests or party in parties:
+            return 0
+        ids.add(key)
+        digests.add(digest)
+        parties.add(party)
+    return len(ids)
 
 
 def _publication_checklist(
     evidence_by_bead: dict[str, dict[str, Any]],
+    replication_report: Path = replications.REPORT,
+    trust_path: Path = replications.TRUST,
 ) -> list[dict[str, Any]]:
-    reports_count = _reports_count_from_evidence(evidence_by_bead.get("bd-1sgr", {}))
-    replications_count = _min_replications_from_source()
-    redteam_count = _redteam_engagement_capacity(evidence_by_bead.get("bd-3id1", {}))
-    dataset_doi_count = _dataset_doi_count(
-        evidence_by_bead.get("bd-2ad0", {}),
-        evidence_by_bead.get("bd-nbh7", {}),
+    reports_count, reproduced = _report_counts()
+    replication_result = replications.run_checks(
+        report_path=replication_report, require_publication=True, trust_path=trust_path,
     )
+    computed = replication_result.get("computed", {})
+    replications_count = replication_result.get("publication", {}).get("verified", 0)
+    minimum = computed.get("required_minimum_replications", 2)
+    redteam_count = _publication_records(evidence_by_bead.get("bd-3id1", {}), "engagements")
+    dataset_doi_count = _publication_records(evidence_by_bead.get("bd-2ad0", {}), "datasets")
 
     checklist = [
         {
@@ -400,32 +454,36 @@ def _publication_checklist(
             "target": ">= 3 reproducible reports",
             "measured": reports_count,
             "required": 3,
-            "pass": isinstance(reports_count, int) and reports_count >= 3,
+            "reproduced": reproduced,
+            "pass": reproduced >= 3 and evidence_passed(evidence_by_bead.get("bd-1sgr", {})),
             "source": "bd-1sgr publishable_report_count",
         },
         {
             "id": "PUB-16-REPLICATIONS",
             "target": ">= 2 external replications",
             "measured": replications_count,
-            "required": 2,
-            "pass": isinstance(replications_count, int) and replications_count >= 2,
-            "source": "external_replication_claims::MIN_REPLICATIONS",
+            "required": minimum,
+            "core_count": computed.get("independent_replications_passing", 0),
+            "core_verdict": replication_result.get("core_verdict", "FAIL"),
+            "pass": replication_result["verdict"] == "PASS" and replications_count >= minimum,
+            "source": "bd-whxp independent_replication_report.json",
+            "claims": sorted(replications.PUBLICATION_CLAIMS),
         },
         {
             "id": "PUB-16-REDTEAM",
             "target": ">= 2 red-team engagements",
             "measured": redteam_count,
             "required": 2,
-            "pass": isinstance(redteam_count, int) and redteam_count >= 2,
-            "source": "bd-3id1 evaluation_types capacity",
+            "pass": redteam_count >= 2,
+            "source": "bd-3id1 completed engagements with external review",
         },
         {
             "id": "PUB-16-DATASET-DOI",
             "target": ">= 1 dataset publication with DOI-style identifier",
             "measured": dataset_doi_count,
             "required": 1,
-            "pass": dataset_doi_count >= 1,
-            "source": "bd-2ad0 + INV-BMP-CITABLE",
+            "pass": dataset_doi_count >= 1 and evidence_passed(evidence_by_bead.get("bd-nbh7", {})),
+            "source": "bd-2ad0 published datasets with DOI and matching digest",
         },
     ]
 
@@ -478,7 +536,7 @@ def write_section_summary(report: dict[str, Any]) -> None:
             "| {id} | {target} | {measured} | {required} | {source} | {status} |".format(
                 id=check["id"],
                 target=check["target"],
-                measured=check["measured"],
+                measured=check.get("reproduced", check["measured"]),
                 required=check["required"],
                 source=check["source"],
                 status="PASS" if check["pass"] else "FAIL",
@@ -624,7 +682,7 @@ def build_report(execute: bool = True, write_outputs: bool = True) -> dict[str, 
             gaps.append(
                 {
                     "id": check["id"],
-                    "detail": f"{check['target']} measured={check['measured']} required={check['required']}.",
+                    "detail": f"{check['target']} measured={check.get('reproduced', check['measured'])} required={check['required']}.",
                 }
             )
 

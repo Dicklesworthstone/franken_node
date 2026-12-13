@@ -37,7 +37,8 @@ def _checks():
     ok("audit_log", "PlpAuditRecord" in src and "export_audit_log_jsonl" in src, "JSONL export")
     ok("schema_version", "plp-v1.0" in src, "plp-v1.0")
     ok("spec_alignment", os.path.isfile(SPEC), SPEC)
-    ok("test_coverage", len(re.findall(r"#\[test\]", src)) >= 22, f"{len(re.findall(r'#[test]', src))} tests")
+    declared = len(re.findall(r"#\[test\]", src))
+    ok("test_coverage", declared >= 22, f"{declared} declared #[test] attributes (static)")
     return r
 
 def self_test():

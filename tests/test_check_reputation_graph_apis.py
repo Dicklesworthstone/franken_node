@@ -45,6 +45,12 @@ class TestJsonOutput:
         d = json.loads(r.stdout)
         assert isinstance(d["checks"], list)
         assert len(d["checks"]) >= 16
+        coverage = next(c for c in d["checks"] if c["check"] == "test_coverage")
+        with open(mod.IMPL, encoding="utf-8") as source:
+            declared = source.read().count("#[test]")
+        assert declared >= 22
+        assert coverage["passed"] is True
+        assert coverage["detail"] == f"{declared} declared #[test] attributes (static)"
 
     def test_each_check_has_fields(self):
         r = subprocess.run([sys.executable, SCRIPT, "--json"], capture_output=True, text=True)

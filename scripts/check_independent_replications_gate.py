@@ -8,13 +8,15 @@ import hashlib
 import json
 import re
 import tempfile
+from collections import Counter
 from datetime import datetime
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import sys
-from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
@@ -26,11 +28,17 @@ TITLE = "Concrete target gate: >=2 independent replications"
 SPEC = ROOT / "docs" / "specs" / "section_13" / "bd-whxp_contract.md"
 REPORT = ROOT / "artifacts" / "13" / "independent_replication_report.json"
 
-REQUIRED_CLAIMS = {
-    "migration_velocity_3x",
-    "compromise_reduction_10x",
-    "replay_coverage_100pct",
+CLAIM_TARGETS = {
+    "migration_velocity_3x": ("x", 3),
+    "compromise_reduction_10x": ("x", 10),
+    "replay_coverage_100pct": ("%", 100),
 }
+REQUIRED_CLAIMS = set(CLAIM_TARGETS)
+# CLAIM-022 is a subset of the original bd-whxp publication requirement.
+# The two additional floors come from bd-28sz and HC-003 respectively.
+PUBLICATION_CLAIMS = REQUIRED_CLAIMS | {"compatibility_corpus_95pct", "hardened_latency_ratio"}
+PUBLICATION_VERSION = "franken-node/independent-replication/v2"
+TRUST = ROOT / "config" / "replication_trust.json"
 
 REQUIRED_EVENT_CODES = {
     "IRG-001",
@@ -70,7 +78,34 @@ def _safe_rel(path: Path) -> str:
 
 
 def _parse_iso8601(value: str) -> datetime:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)", value):
+        raise ValueError("expected an RFC-3339 UTC timestamp")
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _meets_target(claim: str, measurement: Any) -> bool | None:
+    """Return None for malformed observations, False for a measured miss."""
+    if not isinstance(measurement, str) or len(measurement) > 128:
+        return None
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(x|%)", measurement)
+    if claim == "hardened_latency_ratio":
+        if not match or match[2] != "x":
+            return None
+        return 0 < Decimal(match[1]) <= Decimal("1.10")
+    unit, threshold = ("%", 95) if claim == "compatibility_corpus_95pct" else CLAIM_TARGETS[claim]
+    if not match or match[2] != unit:
+        return None
+    value = Decimal(match[1])
+    if unit == "%" and value > 100:
+        return None
+    return value >= threshold
+
+
+def _within_tolerance(value: str, baseline: str) -> bool:
+    # Called only after checking both units. Fractions avoid rounding an
+    # out-of-bounds decimal onto the 10% boundary. Zero allows only zero.
+    observed, original = Fraction(value[:-1]), Fraction(baseline[:-1])
+    return abs(observed - original) * 10 <= abs(original)
 
 
 # Hosts reserved for documentation and testing (RFC 2606, RFC 6761). A
@@ -87,9 +122,12 @@ def _evidence_ref_problem(ref: str, evidence_base: Path | None) -> str | None:
     A remote reference must not use a reserved placeholder host. A relative
     reference names evidence shipped with the report and must exist beside it.
     """
-    parsed = urlparse(ref)
+    try:
+        parsed = urlparse(ref)
+    except ValueError:
+        return "invalid evidence reference"
     if parsed.scheme in {"http", "https"}:
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
             return f"{ref}: no host"
         if host in PLACEHOLDER_HOSTS or host.endswith(PLACEHOLDER_HOST_SUFFIXES):
@@ -100,8 +138,13 @@ def _evidence_ref_problem(ref: str, evidence_base: Path | None) -> str | None:
     relative = Path(ref)
     if relative.is_absolute() or ".." in relative.parts:
         return f"{ref}: evidence path must be relative to the report"
-    if evidence_base is not None and not (evidence_base / relative).is_file():
-        return f"{ref}: evidence file not found beside the report"
+    if evidence_base is not None:
+        try:
+            path = (evidence_base / relative).resolve()
+            if not path.is_relative_to(evidence_base.resolve()) or not path.is_file() or not path.stat().st_size:
+                return f"{ref}: missing, empty or out-of-scope evidence"
+        except (OSError, ValueError, RuntimeError):
+            return "unreadable evidence path"
     return None
 
 
@@ -196,11 +239,19 @@ def _evaluate_replications(
     duplicate_evaluators: set[str] = set()
 
     independent_count = 0
-    independent_passing = 0
+    candidates = []
+    replication_ids = Counter(
+        row["replication_id"].strip() for row in replications
+        if isinstance(row.get("replication_id"), str)
+    )
     independent_with_conflicts = 0
     missing_claim_records = 0
 
     for idx, repl in enumerate(replications):
+        start_errors = len(validation_errors)
+        evidence_ids: set[str] = set()
+        if repl.get("withdrawn", False) is not False or repl.get("status") in ("withdrawn", "revoked"):
+            validation_errors.append(f"replications[{idx}] withdrawn or revoked")
         for field in (
             "replication_id",
             "organization",
@@ -219,6 +270,17 @@ def _evaluate_replications(
         organization = repl.get("organization")
         if not isinstance(organization, str) or not organization.strip():
             validation_errors.append(f"replications[{idx}].organization must be non-empty string")
+        else:
+            organization = " ".join(organization.casefold().split())
+
+        replication_id = repl.get("replication_id")
+        if not isinstance(replication_id, str) or not replication_id.strip():
+            validation_errors.append(f"replications[{idx}].replication_id required")
+        elif replication_ids[replication_id.strip()] > 1:
+            validation_errors.append(f"replications[{idx}] duplicate replication_id")
+        environment = repl.get("environment_fingerprint")
+        if not isinstance(environment, str) or not environment.strip():
+            validation_errors.append(f"replications[{idx}].environment_fingerprint required")
 
         independent = repl.get("independent")
         if not isinstance(independent, bool):
@@ -261,13 +323,17 @@ def _evaluate_replications(
             if problem:
                 replication_passes_all_claims = False
                 validation_errors.append(f"replications[{idx}].source_url {problem}")
-        for claim in required_claims:
+        else:
+            validation_errors.append(f"replications[{idx}].source_url required")
+        for claim in sorted(required_claims):
             claim_payload = claim_results.get(claim, {})
             if not isinstance(claim_payload, dict):
                 replication_passes_all_claims = False
                 validation_errors.append(f"replications[{idx}].claim_results.{claim} must be object")
                 continue
             claim_pass = claim_payload.get("pass")
+            if claim_payload.get("withdrawn", False) is not False:
+                validation_errors.append(f"replications[{idx}].claim_results.{claim} withdrawn")
             evidence_uri = claim_payload.get("evidence_uri")
             measured_value = claim_payload.get("measured_value")
             if not isinstance(claim_pass, bool):
@@ -285,9 +351,25 @@ def _evaluate_replications(
                     validation_errors.append(
                         f"replications[{idx}].claim_results.{claim}.evidence_uri {problem}"
                     )
-            if not isinstance(measured_value, str) or not measured_value.strip():
+                elif evidence_base is not None and urlparse(evidence_uri).scheme:
+                    # This checker is offline. An arbitrary URL alone neither
+                    # supplies the claimed bytes nor establishes independence.
+                    validation_errors.append(f"replications[{idx}] {claim} needs locally verifiable evidence")
+                elif evidence_base is not None:
+                    try:
+                        with (evidence_base / evidence_uri).open("rb") as evidence:
+                            evidence_ids.add(hashlib.file_digest(evidence, "sha256").hexdigest())
+                    except OSError:
+                        validation_errors.append(f"replications[{idx}] unreadable {claim} evidence")
+                else:
+                    evidence_ids.add(evidence_uri)
+            measured_pass = _meets_target(claim, measured_value)
+            if measured_pass is not True:
                 replication_passes_all_claims = False
-                validation_errors.append(f"replications[{idx}].claim_results.{claim}.measured_value required")
+            if measured_pass is None:
+                validation_errors.append(f"replications[{idx}].claim_results.{claim}.measured_value invalid")
+            elif claim_pass is not measured_pass:
+                validation_errors.append(f"replications[{idx}].claim_results.{claim}.pass contradicts measured_value")
 
         disclosed_conflict = repl.get("disclosed_funding_conflict")
         if not isinstance(disclosed_conflict, bool):
@@ -309,13 +391,31 @@ def _evaluate_replications(
                     duplicate_evaluators.add(evaluator_hash)
                 evaluator_hashes.add(evaluator_hash)
 
-            if replication_passes_all_claims and not disclosed_conflict:
-                independent_passing += 1
+            if replication_passes_all_claims and not disclosed_conflict and len(validation_errors) == start_errors:
+                candidates.append((replication_id, idx, organization, evaluator_hash, evidence_ids))
+
+    # A renamed copy of a claim file cannot establish an independent result.
+    # Keep the choice of a representative independent of the input order.
+    used_evidence: set[str] = set()
+    used_orgs: set[str] = set()
+    used_evaluators: set[str] = set()
+    passing_indices = []
+    for _, idx, org, evaluator, evidence in sorted(candidates):
+        if used_evidence.intersection(evidence):
+            validation_errors.append(f"replications[{idx}] reuses independent claim evidence")
+            continue
+        if org in used_orgs or evaluator in used_evaluators:
+            continue
+        used_evidence.update(evidence)
+        used_orgs.add(org)
+        used_evaluators.add(evaluator)
+        passing_indices.append(idx)
 
     return {
         "validation_errors": validation_errors,
         "independent_count": independent_count,
-        "independent_passing": independent_passing,
+        "independent_passing": len(passing_indices),
+        "passing_indices": passing_indices,
         "independent_with_conflicts": independent_with_conflicts,
         "duplicate_organizations": sorted(duplicate_organizations),
         "duplicate_evaluators": sorted(duplicate_evaluators),
@@ -323,7 +423,102 @@ def _evaluate_replications(
     }
 
 
-def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, Any]:
+def _local_digest(root: Path, ref: Any) -> str:
+    if (not isinstance(ref, str) or not ref.strip() or _evidence_ref_problem(ref, root)
+            or urlparse(ref).scheme):
+        raise ValueError("unavailable local file")
+    with (root / ref).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _publication_evidence(
+    report: dict[str, Any], passing: list[dict[str, Any]], root: Path, trust_path: Path,
+) -> dict[str, Any]:
+    """Only credit a complete, signed campaign by an independently pinned party.
+
+    The operator's trust file pins the baseline digest and maps evaluator hashes
+    to organizations and Ed25519 public keys. Neither comes from the submitter.
+    Signatures cover the entire record except signature_hex, including the
+    source, methodology, baseline, input and observation digests.
+    """
+    result = {"schema": PUBLICATION_VERSION, "claims": sorted(PUBLICATION_CLAIMS),
+              "verified": 0, "observations": [], "errors": []}
+    if report.get("publication_version") != PUBLICATION_VERSION:
+        result["errors"].append("signed v2 publication evidence required")
+        return result
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        result["errors"].append("Ed25519 verification unavailable")
+        return result
+    try:
+        trust = json.loads(trust_path.read_text(encoding="utf-8"))
+        baseline_path = report["baseline_uri"]
+        digest = _local_digest(root, baseline_path)
+        if digest != trust["baseline_sha256"]:
+            raise ValueError("untrusted baseline")
+        raw = (root / baseline_path).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("changed baseline")
+        baseline = json.loads(raw)
+        published = _parse_iso8601(baseline["published_at_utc"])
+        generated = _parse_iso8601(report["generated_at_utc"])
+        if baseline.get("withdrawn", False) is not False or set(baseline["claims"]) != PUBLICATION_CLAIMS:
+            raise ValueError("invalid baseline")
+        for claim, target in baseline["claims"].items():
+            if (_meets_target(claim, target["measured_value"]) is not True
+                    or _local_digest(root, target["input_uri"]) != target["input_sha256"]):
+                raise ValueError("invalid baseline claim or input")
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        result["errors"].append("missing or invalid trusted baseline, inputs or timestamps")
+        return result
+
+    used_keys, used_artifacts = set(), set()
+    for row in sorted(passing, key=lambda r: r["replication_id"]):
+        party = row["evaluator_hash"]
+        try:
+            identity = trust["evaluators"][party]
+            key = bytes.fromhex(identity["public_key_hex"])
+            statement = dict(row)
+            signature = bytes.fromhex(statement.pop("signature_hex"))
+            message = PUBLICATION_VERSION.encode() + b"\0" + _canonical_json(statement).encode()
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            if (identity["organization"] != row["organization"] or identity.get("revoked", False) is not False
+                    or key in used_keys or row["source_commit"] != baseline["source_commit"]
+                    or row["baseline_sha256"] != digest or not isinstance(row["methodology"], str)
+                    or not row["methodology"].strip() or not published <= _parse_iso8601(row["executed_at_utc"]) <= generated
+                    or _local_digest(root, row["source_url"]) != row["source_sha256"]
+                    or set(row["claim_results"]) != PUBLICATION_CLAIMS):
+                raise ValueError("unbound source, signer or campaign")
+            artifacts = {row["source_sha256"]}
+            complete = True
+            for claim in sorted(PUBLICATION_CLAIMS):
+                observation = row["claim_results"][claim]
+                target = baseline["claims"][claim]
+                measured = observation["measured_value"]
+                actual = _local_digest(root, observation["evidence_uri"])
+                ok = (observation.get("withdrawn", False) is False and observation["pass"] is True
+                      and observation["input_sha256"] == target["input_sha256"]
+                      and actual == observation["evidence_sha256"] and actual not in artifacts
+                      and actual not in used_artifacts and _meets_target(claim, measured) is True
+                      and _within_tolerance(measured, target["measured_value"]))
+                artifacts.add(actual)
+                result["observations"].append({"evaluator_hash": party, "claim": claim,
+                                               "evidence_sha256": actual, "pass": ok})
+                complete &= ok
+            if not complete or used_artifacts.intersection(artifacts):
+                raise ValueError("incomplete or reused measurements")
+            used_keys.add(key)
+            used_artifacts.update(artifacts)
+            result["verified"] += 1
+        except (InvalidSignature, OSError, TypeError, KeyError, AttributeError, ValueError):
+            result["errors"].append(f"{party}: invalid signature, identity, evidence or observation")
+    return result
+
+
+def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT, *,
+               require_publication: bool = False, trust_path: Path = TRUST) -> dict[str, Any]:
     CHECKS.clear()
     events: list[dict[str, Any]] = []
 
@@ -352,7 +547,7 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
             report = json.loads(report_path.read_text(encoding="utf-8"))
             if not isinstance(report, dict):
                 parse_error = "report root must be object"
-        except json.JSONDecodeError as exc:
+        except (OSError, ValueError) as exc:
             parse_error = f"invalid report JSON: {exc}"
     _check("report parse", parse_error == "", parse_error or "ok")
 
@@ -368,7 +563,7 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
             "total": total,
             "passed": passed,
             "failed": failed,
-            "checks": CHECKS,
+            "checks": list(CHECKS),
             "events": [],
         }
 
@@ -406,8 +601,9 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
 
     required_claims = report.get("required_claims", [])
     _check("required_claims list", isinstance(required_claims, list))
-    claim_set = {claim for claim in required_claims if isinstance(claim, str)}
-    _check("required claims exact", claim_set == REQUIRED_CLAIMS, f"seen={sorted(claim_set)}")
+    claim_set = {claim for claim in required_claims if isinstance(claim, str)} if isinstance(required_claims, list) else set()
+    _check("required claims exact", claim_set == REQUIRED_CLAIMS and len(required_claims) == len(REQUIRED_CLAIMS),
+           f"seen={sorted(claim_set)}")
 
     required_min = report.get("required_minimum_replications")
     required_min_ok = isinstance(required_min, int) and required_min >= 2
@@ -416,7 +612,7 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
         required_min = 2
 
     replications_raw = report.get("replications", [])
-    _check("replications list", isinstance(replications_raw, list))
+    _check("replications list", isinstance(replications_raw, list) and all(isinstance(row, dict) for row in replications_raw))
     replications: list[dict[str, Any]] = [
         item for item in replications_raw if isinstance(item, dict)
     ] if isinstance(replications_raw, list) else []
@@ -461,6 +657,11 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
             "verdict",
         )
     )
+    if summary_fields_ok:
+        summary_fields_ok = all(
+            type(summary[key]) is int and summary[key] >= 0
+            for key in ("replication_count", "independent_replication_count", "independent_replications_passing")
+        )
     _check("summary fields present", summary_fields_ok)
     if not summary_fields_ok:
         summary = {}
@@ -486,30 +687,34 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
     )
 
     # Determinism check: order should not change computed threshold result.
-    reversed_eval = _evaluate_replications(list(reversed(replications)), REQUIRED_CLAIMS)
+    reversed_eval = _evaluate_replications(list(reversed(replications)), REQUIRED_CLAIMS, report_path.parent)
     reversed_threshold_pass = reversed_eval["independent_passing"] >= int(required_min)
     _check(
         "determinism under replication reorder",
-        reversed_threshold_pass == threshold_pass,
+        reversed_threshold_pass == threshold_pass
+        and evaluation["independent_passing"] == reversed_eval["independent_passing"],
         f"forward={threshold_pass} reversed={reversed_threshold_pass}",
     )
 
     # Adversarial perturbation: reduce independent passing count below threshold.
     adversarial_ok = False
-    if replications:
-        perturbed = json.loads(json.dumps(replications))
-        turned_off = 0
-        for item in perturbed:
-            if item.get("independent") is True and turned_off < int(required_min):
-                item["independent"] = False
-                turned_off += 1
-        perturbed_eval = _evaluate_replications(perturbed, REQUIRED_CLAIMS)
-        perturbed_pass = perturbed_eval["independent_passing"] >= int(required_min)
-        adversarial_ok = not perturbed_pass
-    _check("adversarial perturbation flips verdict", adversarial_ok)
+    perturbed_count = None
+    if threshold_pass:
+        # Test the boundary even when there are more valid parties than
+        # required. A failed or dependent record cannot be the demoted pass.
+        perturbed = [dict(row) for row in replications]
+        for index in evaluation["passing_indices"][required_min - 1:]:
+            perturbed[index]["independent"] = False
+        perturbed_eval = _evaluate_replications(perturbed, REQUIRED_CLAIMS, report_path.parent)
+        perturbed_count = perturbed_eval["independent_passing"]
+        adversarial_ok = perturbed_count == required_min - 1 and not perturbed_eval["validation_errors"]
+    _check("adversarial perturbation flips verdict", adversarial_ok,
+           f"passing={evaluation['independent_passing']} perturbed={perturbed_count} required={required_min}")
 
-    report_event_codes = set(report.get("event_codes", [])) if isinstance(report.get("event_codes"), list) else set()
-    _check("report event code coverage", report_event_codes == REQUIRED_EVENT_CODES, f"seen={sorted(report_event_codes)}")
+    codes = report.get("event_codes")
+    report_event_codes = {code for code in codes if isinstance(code, str)} if isinstance(codes, list) else set()
+    _check("report event code coverage", report_event_codes == REQUIRED_EVENT_CODES and len(codes) == len(REQUIRED_EVENT_CODES),
+           f"seen={sorted(report_event_codes)}")
 
     trace = report.get("trace_id")
     if not isinstance(trace, str) or re.fullmatch(r"[0-9a-f]{64}", trace) is None:
@@ -527,6 +732,14 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
     )
     events.append({"event_code": "IRG-006", "trace_id": trace, "message": "Determinism/adversarial checks executed."})
 
+    core_verdict = "PASS" if all(check["pass"] for check in CHECKS) else "FAIL"
+    publication = _publication_evidence(
+        report, [replications[i] for i in evaluation["passing_indices"]], report_path.parent, trust_path,
+    )
+    if require_publication:
+        _check("signed five-claim publication",
+               publication["verified"] >= required_min and not publication["errors"],
+               f"verified={publication['verified']} required={required_min} errors={publication['errors']}")
     verdict = "PASS" if all(check["pass"] for check in CHECKS) else "FAIL"
     total = len(CHECKS)
     passed = sum(1 for check in CHECKS if check["pass"])
@@ -538,6 +751,9 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
         "section": SECTION,
         "trace_id": trace,
         "verdict": verdict,
+        "scope": "publication" if require_publication else "CLAIM-022",
+        "core_verdict": core_verdict,
+        "publication": publication,
         "total": total,
         "passed": passed,
         "failed": failed,
@@ -548,7 +764,7 @@ def run_checks(spec_path: Path = SPEC, report_path: Path = REPORT) -> dict[str, 
             "independent_replications_passing": evaluation["independent_passing"],
             "required_claims": sorted(REQUIRED_CLAIMS),
         },
-        "checks": CHECKS,
+        "checks": list(CHECKS),
         "events": events,
     }
 
@@ -619,7 +835,7 @@ def main() -> int:
             print(payload["self_test"])
         return 0 if ok else 1
 
-    result = run_checks()
+    result = run_checks(require_publication=True)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
