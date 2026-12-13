@@ -6859,7 +6859,7 @@ pub struct EngineContainmentDecision {
     pub declassification_receipts: Vec<crate::security::lineage_tracker::DeclassificationReceipt>,
 }
 
-/// The narrow write authority installed for a completed native invocation.
+/// The narrow write authority installed for a native invocation.
 /// Roots and individual files use portable project-relative names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -7025,11 +7025,15 @@ impl NativeParserRefusal {
 /// constructed; neither that refusal nor a lowering failure proves guest execution.
 /// Lane selection and completed security decisions belong to the execution
 /// outcome; the limits here therefore keep `selected_lane` absent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeInvocationSettings {
     pub parser_budget: RuntimeParseBudget,
     pub execution_limits: EngineExecutionLimitsReport,
     pub process_shape_read_allowed: bool,
+    /// Only present after the scoped provider was installed. An attempted
+    /// operation can still fail, including a write outside this scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem_write_policy: Option<FilesystemWritePolicyReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser_refusal: Option<NativeParserRefusal>,
 }
@@ -7042,6 +7046,7 @@ impl NativeInvocationSettings {
             parser_budget: decision.parser_budget,
             execution_limits,
             process_shape_read_allowed: decision.process_shape_read_allowed?,
+            filesystem_write_policy: decision.filesystem_write_policy.clone(),
             parser_refusal: None,
         })
     }
@@ -7094,6 +7099,8 @@ pub fn verify_parser_refusal_receipt(
             && payload["refusal_stage"] == serde_json::to_value(settings.parser_refusal)?
             && receipt["parser_budget"] == serde_json::to_value(settings.parser_budget)?
             && receipt["process_shape_read_allowed"] == settings.process_shape_read_allowed
+            && receipt["filesystem_write_policy"]
+                == serde_json::to_value(&settings.filesystem_write_policy)?
             && receipt["execution_limits"] == serde_json::to_value(settings.execution_limits)?
             && settings.execution_limits.selected_lane.is_none(),
         "parser refusal settings do not match the receipt"
@@ -15102,7 +15109,9 @@ impl EngineDispatcher {
                 })?;
                 // Check the raw response before any invalid evidence or console
                 // bytes can be withheld and mistaken for an empty attempt.
-                let refusal = invocation_settings.and_then(|settings| settings.parser_refusal);
+                let refusal = invocation_settings
+                    .as_ref()
+                    .and_then(|settings| settings.parser_refusal);
                 if let Some(stage) = refusal
                     && (!no_host_effects_admitted
                         || stage.requires_empty_ledger() != host_effect_ledger.is_some()
@@ -16257,10 +16266,11 @@ impl EngineDispatcher {
         };
         let execution_limits =
             EngineExecutionLimitsReport::from_execution_config(&runtime_config.execution);
-        let invocation_settings = NativeInvocationSettings {
+        let mut invocation_settings = NativeInvocationSettings {
             parser_budget,
             execution_limits,
             parser_refusal: None,
+            filesystem_write_policy: None,
             process_shape_read_allowed: ambient_authority_grant
                 == AmbientAuthorityGrant::TrustedProcessShape,
         };
@@ -16289,7 +16299,7 @@ impl EngineDispatcher {
                     if error.parser_refusal.is_some() {
                         failure.with_invocation_settings(NativeInvocationSettings {
                             parser_refusal: error.parser_refusal,
-                            ..invocation_settings
+                            ..invocation_settings.clone()
                         })
                     } else {
                         failure
@@ -16629,11 +16639,30 @@ impl EngineDispatcher {
                     None => host_io,
                 };
                 orchestrator.set_host_io(host_io, Some(recorder));
+                if config.runtime.has_scoped_filesystem_writes() {
+                    use frankenengine_engine::capability::RuntimeCapability;
+                    let granted = package.capabilities.iter().any(|capability| {
+                        RuntimeCapability::from_tag_str(capability)
+                            == Some(RuntimeCapability::FsWrite)
+                    });
+                    invocation_settings.filesystem_write_policy =
+                        Some(FilesystemWritePolicyReport {
+                            granted,
+                            roots: config.runtime.filesystem_write_roots.clone(),
+                            files: config.runtime.filesystem_write_files.clone(),
+                        });
+                }
                 tracing::info!(
                     execution_mode = "native",
                     sandbox_root = %sandbox_root.display(),
                     "Installed flow-gated + SSRF-gated sandboxed host-I/O provider for effect ledger"
                 );
+            }
+            Err(err) if config.runtime.has_scoped_filesystem_writes() => {
+                return Err(native_engine_spawn_error_with_telemetry_cleanup(
+                    format!("Could not install the declared filesystem write scope: {err}"),
+                    &mut telemetry_guard,
+                ));
             }
             Err(err) => {
                 tracing::warn!(
@@ -16739,7 +16768,7 @@ impl EngineDispatcher {
                                     ),
                                     &mut telemetry_guard,
                                 )
-                                .with_invocation_settings(invocation_settings)
+                                .with_invocation_settings(invocation_settings.clone())
                             })?,
                         ),
                         (Some(_), Err(reason)) => {
@@ -16942,7 +16971,7 @@ impl EngineDispatcher {
                 format!("Failed signing native host-effect ledger: {error}"),
                 &mut telemetry_guard,
             )
-            .with_invocation_settings(invocation_settings)
+            .with_invocation_settings(invocation_settings.clone())
         })?;
         if process_spawn_admission.is_some()
             && let Some(emitter) = effect_wal.as_ref()
@@ -16995,7 +17024,7 @@ impl EngineDispatcher {
                             format!("Native replay capture failed: {error}"),
                             &mut telemetry_guard,
                         )
-                        .with_invocation_settings(invocation_settings)
+                        .with_invocation_settings(invocation_settings.clone())
                         .with_host_effect_ledger(Some(host_effect_ledger))
                         .with_guest_output(stdout, stderr));
                     }
@@ -17036,17 +17065,7 @@ impl EngineDispatcher {
             ambient_authority_grant,
         );
         engine_decision.frozen_modules = frozen_module_summary;
-        engine_decision.filesystem_write_policy = config
-            .runtime
-            .has_scoped_filesystem_writes()
-            .then(|| FilesystemWritePolicyReport {
-                granted: package.capabilities.iter().any(|capability| {
-                    frankenengine_engine::capability::RuntimeCapability::from_tag_str(capability)
-                        == Some(frankenengine_engine::capability::RuntimeCapability::FsWrite)
-                }),
-                roots: config.runtime.filesystem_write_roots.clone(),
-                files: config.runtime.filesystem_write_files.clone(),
-            });
+        engine_decision.filesystem_write_policy = invocation_settings.filesystem_write_policy;
         engine_decision.clock_epoch_ms = resolved_clock_epoch_ms;
         engine_decision.package_attribution = attribution_tracker.as_ref().map(|tracker| {
             tracker.finalize(
@@ -22229,6 +22248,7 @@ mod tests {
                 selected_lane: None,
             },
             process_shape_read_allowed: true,
+            filesystem_write_policy: None,
             parser_refusal: None,
         }
     }
@@ -22281,7 +22301,7 @@ mod tests {
                 .selected_lane,
             Some(EngineExecutionLane::Throughput)
         );
-        let serialized = serde_json::to_value(settings).expect("serialize invocation settings");
+        let serialized = serde_json::to_value(&settings).expect("serialize invocation settings");
         assert!(
             serialized["execution_limits"]
                 .get("selected_lane")
@@ -22343,7 +22363,7 @@ mod tests {
         let mut current = historical;
         current["message"] = serde_json::json!("typed parser failure during invocation");
         current["invocation_settings"] =
-            serde_json::to_value(settings).expect("serialize invocation settings");
+            serde_json::to_value(&settings).expect("serialize invocation settings");
         let response: NativeSessionResponse =
             serde_json::from_value(current).expect("decode failed invocation settings");
         let encoded = encode_native_session_frame(&response, NATIVE_SESSION_MAX_RESPONSE_BYTES)
@@ -22383,7 +22403,7 @@ mod tests {
             "typed parser failure during invocation".to_string(),
             &mut None,
         )
-        .with_invocation_settings(settings);
+        .with_invocation_settings(settings.clone());
         assert!(matches!(
             execution_error,
             EngineProcessError::Spawn {
@@ -25076,7 +25096,7 @@ exec "$2" pinned-worker-image"#,
         let invocation_settings = native_invocation_settings_for_test();
         let mut failure = NativeRunFailure {
             actionable,
-            invocation_settings: Some(invocation_settings),
+            invocation_settings: Some(invocation_settings.clone()),
             host_effect_ledger: Some(Box::new(ledger)),
             native_replay: Some(Box::new(replay_capture.clone())),
             guest_output: CapturedProcessOutput {
@@ -25111,6 +25131,7 @@ exec "$2" pinned-worker-image"#,
         assert_eq!(
             report
                 .invocation_settings
+                .as_ref()
                 .expect("failed invocation settings")
                 .execution_limits
                 .selected_lane,
@@ -25172,7 +25193,7 @@ exec "$2" pinned-worker-image"#,
         ] {
             let mut failure = NativeRunFailure {
                 actionable: ActionableError::new(message, "check the entrypoint"),
-                invocation_settings,
+                invocation_settings: invocation_settings.clone(),
                 host_effect_ledger: None,
                 native_replay: None,
                 guest_output: CapturedProcessOutput::default(),

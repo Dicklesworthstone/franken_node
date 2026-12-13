@@ -433,6 +433,12 @@ module.exports = function() {
         assert!(!denied.status.success(), "{profile}: {text}");
         assert!(text.contains("operator_state"), "{profile}: {text}");
         let refusal: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+        assert!(refusal["dispatch"]["engine_decision"].is_null());
+        assert_eq!(
+            refusal["dispatch"]["invocation_settings"]["filesystem_write_policy"],
+            policy
+        );
+        assert_eq!(refusal["receipt"]["filesystem_write_policy"], policy);
         let detail = refusal["error"].as_str().unwrap();
         assert!(
             detail.contains("outside the declared write scope"),
@@ -470,6 +476,8 @@ fn exact_output_rejects_an_existing_alias_or_active_config_before_guest_code() {
         assert!(!output.status.success(), "{name}: {text}");
         assert!(text.contains("declared output"), "{name}: {text}");
         assert!(!text.contains("GUEST_RAN"), "{name}: {text}");
+        let refusal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(refusal["receipt"]["filesystem_write_policy"].is_null());
         assert_eq!(
             fs::read_to_string(project.root.join("config/operator.toml")).unwrap(),
             operator

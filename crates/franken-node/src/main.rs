@@ -13031,6 +13031,7 @@ fn build_run_execution_receipt(
             .or_else(|| {
                 dispatch
                     .invocation_settings
+                    .as_ref()
                     .map(|settings| settings.parser_budget)
             }),
         process_shape_read_allowed: dispatch
@@ -13040,6 +13041,7 @@ fn build_run_execution_receipt(
             .or_else(|| {
                 dispatch
                     .invocation_settings
+                    .as_ref()
                     .map(|settings| settings.process_shape_read_allowed)
             }),
         execution_limits: dispatch
@@ -13049,12 +13051,19 @@ fn build_run_execution_receipt(
             .or_else(|| {
                 dispatch
                     .invocation_settings
+                    .as_ref()
                     .map(|settings| settings.execution_limits)
             }),
         filesystem_write_policy: dispatch
             .engine_decision
             .as_ref()
-            .and_then(|decision| decision.filesystem_write_policy.clone()),
+            .and_then(|decision| decision.filesystem_write_policy.clone())
+            .or_else(|| {
+                dispatch
+                    .invocation_settings
+                    .as_ref()
+                    .and_then(|settings| settings.filesystem_write_policy.clone())
+            }),
         native_replay_payload_sha256: dispatch
             .native_replay
             .as_ref()
@@ -15473,7 +15482,7 @@ fn build_run_decision_evidence_payload(
         payload["execution_failure"] = serde_json::Value::String(failure.clone());
     }
     #[cfg(feature = "engine")]
-    if let Some(settings) = dispatch.invocation_settings
+    if let Some(settings) = &dispatch.invocation_settings
         && let Some(stage) = settings.parser_refusal
     {
         anyhow::ensure!(
@@ -18703,6 +18712,7 @@ fn emit_failed_run_effect_evidence(
             if let Some(stage) = output
                 .dispatch
                 .invocation_settings
+                .as_ref()
                 .and_then(|settings| settings.parser_refusal)
             {
                 evidence["refusal_stage"] = serde_json::to_value(stage)?;
@@ -56955,6 +56965,11 @@ mod run_trust_gate_tests {
                 &runtime.execution,
             ),
             process_shape_read_allowed: true,
+            filesystem_write_policy: Some(ops::engine_dispatcher::FilesystemWritePolicyReport {
+                granted: false,
+                roots: BTreeSet::new(),
+                files: BTreeSet::from(["report.txt".to_owned()]),
+            }),
             parser_refusal: None,
         };
         let failure = anyhow::anyhow!("guest failed after invocation");
@@ -56967,7 +56982,7 @@ mod run_trust_gate_tests {
                 None,
             );
             dispatch.exit_code = Some(1);
-            dispatch.invocation_settings = settings;
+            dispatch.invocation_settings = settings.clone();
             assert!(dispatch.engine_decision.is_none());
             let receipt = build_run_execution_receipt(
                 tmp.path(),
@@ -56990,15 +57005,21 @@ mod run_trust_gate_tests {
             );
             assert_eq!(
                 receipt.core.parser_budget,
-                settings.map(|value| value.parser_budget)
+                settings.as_ref().map(|value| value.parser_budget)
             );
             assert_eq!(
                 receipt.core.execution_limits,
-                settings.map(|value| value.execution_limits)
+                settings.as_ref().map(|value| value.execution_limits)
             );
             assert_eq!(
                 receipt.core.process_shape_read_allowed,
-                settings.map(|value| value.process_shape_read_allowed)
+                settings
+                    .as_ref()
+                    .map(|value| value.process_shape_read_allowed)
+            );
+            assert_eq!(
+                receipt.core.filesystem_write_policy,
+                settings.and_then(|value| value.filesystem_write_policy)
             );
             assert!(
                 receipt

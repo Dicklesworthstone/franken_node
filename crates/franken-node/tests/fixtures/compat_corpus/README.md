@@ -1,12 +1,16 @@
 # Compatibility corpus
 
-Each family directory contains a `manifest.json`. Each case contributes one result to its declared API family. Run the corpus against Node, Bun, and the native engine with the release configuration.
+Each family directory contains a `manifest.json`. Each case contributes one result to its declared API family. Run the corpus against Node, Bun and the native engine from the repository root. Both paths must be relative. Use a fresh output directory so the command starts without metadata from an earlier report.
 
 ```sh
+out=$(mktemp -d compat-run.XXXXXXXX) || exit 1
 franken-node ops compat-corpus-run \
   --corpus-root crates/franken-node/tests/fixtures/compat_corpus \
-  --require-node-reference --out /tmp/compatibility-corpus-results.json
+  --policy legacy-risky --require-node-reference \
+  --out "$out/results.json" --json
 ```
+
+The historical report uses `legacy-risky`. Choose `--policy balanced` to measure the default application profile. The JSON printed to the terminal summarizes the run. The file retains each runtime's observations. See [Reading an API corpus run](../../../../../README.md#reading-an-api-corpus-run) for the comparison rule and release checks.
 
 ## Project cases
 

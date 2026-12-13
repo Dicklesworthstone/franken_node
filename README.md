@@ -5355,6 +5355,14 @@ capability failure. The worker includes the terminal filesystem denial in
 that error without copying the requested path or the file contents into the
 policy explanation.
 
+For a failed write, compare `receipt.filesystem_write_policy` with
+`dispatch.invocation_settings.filesystem_write_policy`. A value of
+`granted: true` means the application received the write capability.
+The installed scope still decides whether it may write this destination.
+A failed invocation can therefore show a grant and a denied effect
+together without a completed `engine_decision`. If admission stops before
+the provider is installed, the receipt omits the scope.
+
 #### Work inside an output directory
 
 Projects that need generated files can declare output directories while keeping
@@ -5513,8 +5521,64 @@ the evidence ledger so a later audit can verify exactly which inputs
 produced the verdict. Live L1 is currently RED: `artifacts/13/compatibility_corpus_results.json`
 records **`545/560` (`97.32%`)** overall (`0` IFC refusals, `11/16` families at `100%`
 including `child_process 30/30` and `tls 40/40`, all `16/16` families `>= 80%`), but the
-`core` band is `249/254` (`98.03% < 99.00%` threshold) and `dist.yml` requires `--min-cases 1000`;
-do not read a GREEN L1 from backfill artifacts.
+`core` band is `249/254` (`98.03% < 99.00%` threshold) and release checks require `--min-cases 1000`.
+Do not read a GREEN L1 from backfill artifacts.
+
+### Reading an API corpus run
+
+The [API fixtures](crates/franken-node/tests/fixtures/compat_corpus/README.md)
+and the [application projects](fixtures/compatibility/projects) answer
+different questions. An API case isolates one behavior, such as what
+`fs.readFileSync` returns after a write. A project can also require the
+right output files and check for other changes to the working tree.
+Equal console output alone cannot establish that a build published its
+result. Use the project comparison for that question.
+
+The checkout contains 1,046 API cases across 16 families. Several directories
+can contribute to one family. For instance, `path_projects` exercises package
+resolution inside the `path` family. Count the inputs separately from the rows
+in the historical report. To measure the default application profile, run
+this from the repository root with Node, Bun, `franken-node` and `jq` on
+your path. The CLI accepts relative input and output paths. A fresh directory
+also prevents a previous report from supplying its thresholds and metadata.
+
+```bash
+corpus=crates/franken-node/tests/fixtures/compat_corpus
+jq -s '{cases: (map(.cases | length) | add), families: (map(.api_family) | unique | length)}' \
+  "$corpus"/*/manifest.json
+out=$(mktemp -d compat-run.XXXXXXXX) || exit 1
+franken-node ops compat-corpus-run \
+  --corpus-root "$corpus" --policy balanced --require-node-reference \
+  --out "$out/results.json" --json
+jq '{policy: .corpus.policy_mode, totals, blocked: .ci_gate.release_blocked}' "$out/results.json"
+jq 'first(.per_test_results[] | select(.status == "fail") |
+    {test_id, failure_reason, runtime_observations})' "$out/results.json"
+```
+
+The runner stages the captured inputs separately for each runtime. With
+`--require-node-reference`, the native run and Node must both exit successfully.
+They must agree on termination and the byte counts and digests of stdout and
+stderr separately. Moving bytes from stdout to stderr changes the observation.
+A Bun disagreement can coexist with a passing Node match, but a timeout or
+truncated stream on **any** of the three legs prevents a pass. Elapsed time
+helps diagnose a slow case and stays out of the equality comparison.
+
+The command reports whether it produced a results file. Check the file
+against the case count, family and band thresholds before interpreting a
+high percentage. For example, a single successful package case scores 100%
+and leaves entire bands unmeasured. Use the same shell and output directory
+to evaluate the report.
+
+```bash
+python3 scripts/check_compatibility_corpus_pass_gate.py \
+  --report "$out/results.json" --min-cases 1000 --json
+```
+
+This checks a local report. Release qualification also requires the bound
+charter summary, engine evidence and authenticated release linkage. The
+historical artifact uses `legacy-risky`, the default for `ops compat-corpus-run`.
+Keep `--policy balanced` explicit when investigating the behavior of an
+ordinary `franken-node run`.
 
 ---
 
@@ -6578,7 +6642,7 @@ families at `100%` (including `child_process 30/30` and `tls 40/40`), and all
 `249/254` (`98.03% < 99.00%`), default `balanced` profile still denies guest
 file writes and `process.platform` by policy (`bd-bpmb2`), multi-file project
 qualification remains open (`bd-reality-20260923-26n9r.12`), and release
-certification (`dist.yml`) requires `--min-cases 1000`.
+certification requires [a measured run of at least 1,000 cases](#reading-an-api-corpus-run).
 `verify lockstep` defaults to a Bun+franken dyad for hosts without real
 Node.js; that dyad is not the spec. When `--runtimes` includes `node` as
 real Node.js, Node is the spec and matching only Bun stays fail. Inspect
