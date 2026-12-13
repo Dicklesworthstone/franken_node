@@ -24,9 +24,11 @@ Select --policy all to compare balanced, strict and legacy-risky against the
 same reference observations. Each policy receives a fresh native project and
 state directory. The matrix reports the balanced result separately and exits
 successfully only when every selected project passes under every policy.
-For a separate scoped run, repeat --grant-output CASE_ID PATH for reviewed
-file names. This enables filesystem comparison. No fixture
-can authorize a write by declaring an expected file.
+For a separate scoped run, use --grant-output CASE_ID PATH for a file or
+--grant-output-root CASE_ID DIR for an existing directory. To start every
+leg with a new empty directory, use --stage-output-dir CASE_ID DIR. Each
+option enables filesystem comparison. Neither staging nor expected file
+assertions authorize a write.
 
 The artifact directory must be new. Exit 0 means every selected case passed;
 1 means a case/setup/reference failure or inconclusive reference disagreement;
@@ -491,13 +493,17 @@ def probe_source_revision(binary: Path, directory: Path, expected: dict[str, str
     return probe
 
 
-def stage(case: dict[str, Any], workspace: Path) -> None:
+def stage(case: dict[str, Any], workspace: Path, output_dirs: Sequence[str] = ()) -> None:
     workspace.mkdir(parents=True, exist_ok=False)
     for name, content in sorted(case["files"].items()):
         target = workspace / name
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as output:
             output.write(content_bytes(content, name))
+    # Create reviewed empty directories on every leg before installing any
+    # package links. Their existence alone never gives the candidate a grant.
+    for name in output_dirs:
+        (workspace / relative_path(name)).mkdir(parents=True, exist_ok=False)
     for name, target in sorted(case.get("package_links", {}).items()):
         link = workspace / name
         link.parent.mkdir(parents=True, exist_ok=True)
@@ -755,7 +761,7 @@ def requested_outputs(cases: list[dict], grants: Sequence[Sequence[str]]) -> dic
         if relative_path(path) in case["files"] and path not in case["expected"].get("files", {}):
             raise ValueError("--grant-output requires an expected file assertion to overwrite an input")
         if "franken_node.toml" in case["files"]:
-            raise ValueError("--grant-output cannot modify a captured project configuration")
+            raise ValueError("--grant-output requires init, not a captured project configuration")
         files = outputs.setdefault(case_id, [])
         if len(files) >= 64:
             raise ValueError(f"--grant-output permits at most 64 file names for {case_id}")
@@ -765,25 +771,108 @@ def requested_outputs(cases: list[dict], grants: Sequence[Sequence[str]]) -> dic
     return {key: sorted(files) for key, files in sorted(outputs.items())}
 
 
-def configure_outputs(workspace: Path, policy: str, paths: Sequence[str]) -> None:
-    """Append only to the private config produced by init. Native admission validates the scope."""
+def requested_output_directories(
+    cases: list[dict], files: dict[str, list[str]], staged: Sequence[Sequence[str]],
+    granted: Sequence[Sequence[str]],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Keep initial directory layout independent of native mutation authority."""
+    selected = {case["id"]: case for case in cases}
+    directories: dict[str, list[str]] = {}
+    roots: dict[str, list[str]] = {}
+    for preparing, requests in ((True, staged), (False, granted)):
+        option = "--stage-output-dir" if preparing else "--grant-output-root"
+        result = directories if preparing else roots
+        for case_id, name in requests:
+            case = selected.get(case_id)
+            if case is None:
+                raise ValueError(f"{option} requires a selected case: {case_id!r}")
+            path = PurePosixPath(relative_path(name))
+            if (len(path.parts) > 64 or any(
+                    part.startswith(".") or part.endswith((".", " "))
+                    or part.lower() in {"node_modules", "franken_node.toml", "package.json",
+                                        "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
+                                        "bun.lock", "bun.lockb", "pnpm-lock.yaml", "pnpm-workspace.yaml"}
+                    for part in path.parts)):
+                raise ValueError(f"{option} requires a project output directory: {name!r}")
+            names = result.setdefault(case_id, [])
+            file_grants = files.get(case_id, ())
+            if len(names) + (0 if preparing else len(file_grants)) >= 64:
+                raise ValueError(f"{option} exceeds the 64-entry limit for {case_id}")
+            if any(path.is_relative_to(n) or PurePosixPath(n).is_relative_to(path) for n in names):
+                raise ValueError(f"duplicate or overlapping {option} for {case_id}")
+            if (any(path.is_relative_to(n) for n in case["files"])
+                    or any(path.is_relative_to(n) or PurePosixPath(n).is_relative_to(path)
+                           for n in case.get("package_links", {}))):
+                raise ValueError(f"{option} conflicts with a file or package link")
+            children = {n for n in case["files"] if PurePosixPath(n).is_relative_to(path)}
+            if preparing:
+                if children:
+                    raise ValueError("--stage-output-dir must name a new empty directory")
+                if any(path.is_relative_to(n) for n in file_grants):
+                    raise ValueError("--stage-output-dir conflicts with a file grant")
+            else:
+                if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+                    raise ValueError("--grant-output-root requires Unix directory admission")
+                if "franken_node.toml" in case["files"]:
+                    raise ValueError("--grant-output-root requires init, not a captured project configuration")
+                if not children and name not in directories.get(case_id, ()):
+                    raise ValueError("--grant-output-root needs a captured directory or --stage-output-dir")
+                if children.difference(case["expected"].get("files", {})):
+                    raise ValueError("--grant-output-root requires an expected file assertion for every input inside")
+                if any(path.is_relative_to(n) or PurePosixPath(n).is_relative_to(path)
+                       for n in file_grants):
+                    raise ValueError("--grant-output-root overlaps a file grant")
+            names.append(name)
+    return ({k: sorted(v) for k, v in sorted(directories.items())},
+            {k: sorted(v) for k, v in sorted(roots.items())})
+
+
+def output_scope(cases: list[dict], grant_outputs: Sequence[Sequence[str]],
+                 stage_output_dirs: Sequence[Sequence[str]], grant_output_roots: Sequence[Sequence[str]],
+                 expected_grants: str | None, expected_dirs: str | None) -> dict[str, Any]:
+    """Validate the same permission and workspace maps we use for execution and reporting."""
+    files = requested_outputs(cases, grant_outputs)
+    directories, roots = requested_output_directories(cases, files, stage_output_dirs, grant_output_roots)
+    scope: dict[str, Any] = {}
+    if directories:
+        scope["staged_output_dirs"] = directories
+        scope["staged_output_dirs_sha256"] = digest(encoded(directories))
+    if files or roots:
+        scope["output_grants"] = files
+        if roots:
+            scope["output_roots"] = roots
+        # A file-only run retains the digest of the original file map.
+        request = {"files": files, "roots": roots} if roots else files
+        scope["output_grants_sha256"] = digest(encoded(request))
+    for key, expected in (("output_grants_sha256", expected_grants),
+                          ("staged_output_dirs_sha256", expected_dirs)):
+        if expected is not None and expected != scope.get(key, "none"):
+            raise ValueError(f"output scope does not match --expect-{key.replace('_', '-')}")
+    return scope
+
+
+def output_arguments(workspace: Path, files: Sequence[str], roots: Sequence[str]) -> list[str]:
+    """Check the private config from init without modifying its bytes."""
+    if not files and not roots:
+        return []
     path = workspace / "franken_node.toml"
-    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path, flags), "ab") as config:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as config:
         metadata = os.fstat(config.fileno())
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise ValueError("expected a private regular configuration from init")
-        names = json.dumps(list(paths), ensure_ascii=False)
-        config.write(f"\n[profiles.{policy}.runtime]\nfilesystem_write_files = {names}\n".encode())
+    return [*(f"--grant-output={name}" for name in files),
+            *(f"--grant-output-root={name}" for name in roots)]
 
 
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
                       policy: str, limits: dict[str, Any], reference_verdict: str,
                       frozen_module_symlinks: bool, reference: dict,
-                      output_files: Sequence[str] = ()) -> dict[str, Any]:
+                      output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
+                      output_roots: Sequence[str] = ()) -> dict[str, Any]:
     candidate = directory / "candidate"
     workspace = candidate / "project"
-    stage(case, workspace)
+    stage(case, workspace, output_dirs)
     state_home = (candidate / "state").resolve()
     state_home.mkdir(mode=0o700)
     env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
@@ -803,13 +892,17 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         if not link.is_symlink() or os.readlink(link) != package_link_text(name, target):
             result["detail"] = f"candidate initialization changed fixture package link: {name}"
             return result
-    if output_files:
-        try:
-            configure_outputs(workspace, policy, output_files)
-        except (OSError, ValueError) as error:
-            result["detail"] = f"candidate output configuration failed: {error}"
-            return result
+    try:
+        for name in output_dirs:
+            path = workspace / name
+            if path.resolve(strict=True) != workspace.resolve() / name or any(path.iterdir()):
+                raise ValueError("candidate initialization changed a staged output directory")
+        grants = output_arguments(workspace, output_files, output_roots)
+    except (OSError, ValueError) as error:
+        result["detail"] = f"candidate output configuration failed: {error}"
+        return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
+    command.extend(grants)
     apply_link_override = frozen_module_symlinks and bool(case.get("package_links"))
     if apply_link_override:
         command.extend(["--frozen-modules", "--frozen-module-symlinks"])
@@ -903,6 +996,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "frozen_module_symlinks_requested": report["frozen_module_symlinks_requested"],
         "filesystem_comparison": "filesystem_comparison" in report,
         "output_grants_sha256": report.get("output_grants_sha256"),
+        "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
     with path.open("xb") as output:
         for case in report["selection"]:
@@ -917,6 +1011,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                     **binding, **case, "policy": policy, "phase": phase,
                     "verdict": native.get("verdict", "NOT_RUN"),
                     "requested_output_count": len(report.get("output_grants", {}).get(case["id"], ())),
+                    "requested_root_count": len(report.get("output_roots", {}).get(case["id"], ())),
+                    "staged_output_dir_count": len(report.get("staged_output_dirs", {}).get(case["id"], ())),
                     "references": references,
                     "reference_disagreements": row.get("reference_disagreements", []),
                     "frozen_module_symlinks_override":
@@ -938,7 +1034,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              directory: Path, policy: str, limits: dict[str, Any],
              frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
-             output_files: Sequence[str] = ()) -> dict[str, Any]:
+             output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
+             output_roots: Sequence[str] = ()) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
@@ -946,7 +1043,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     reference_verdict = "PASS"
     for role, executable in references.items():
-        stage(case, directory / role / "project")
+        stage(case, directory / role / "project", output_dirs)
         command = reference_command(executable, case, bun=role == "bun")
         result[role] = observe_project(case, command, directory / role, limits,
                                        compare_filesystem=compare_filesystem)
@@ -969,7 +1066,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     # stores common observations once and isolates every native setup and run.
     if policy != "all":
         result.update(observe_candidate(case, binary, entry, directory, policy, limits,
-                                        reference_verdict, frozen_module_symlinks, result["reference"], output_files))
+                                        reference_verdict, frozen_module_symlinks, result["reference"],
+                                        output_files, output_dirs, output_roots))
     else:
         profiles = result["profiles"] = {}
         for profile in POLICIES:
@@ -978,7 +1076,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             try:
                 profiles[profile] = observe_candidate(
                     case, binary, entry, directory / profile, profile, limits,
-                    reference_verdict, frozen_module_symlinks, result["reference"], output_files)
+                    reference_verdict, frozen_module_symlinks, result["reference"],
+                    output_files, output_dirs, output_roots)
             except (OSError, ValueError) as error:
                 profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         if limits["cancellation"].signum is not None:
@@ -1039,10 +1138,14 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                policy: str = "balanced", selected: Sequence[str] = (),
                frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
                grant_outputs: Sequence[Sequence[str]] = (),
+               stage_output_dirs: Sequence[Sequence[str]] = (),
+               grant_output_roots: Sequence[Sequence[str]] = (),
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                expected_corpus_sha256: str | None = None,
                expected_selection_sha256: str | None = None,
+               expected_output_grants_sha256: str | None = None,
+               expected_staged_output_dirs_sha256: str | None = None,
                expected_source: Sequence[str] | None = None,
                baseline_report: Path | None = None,
                reference_change: str | None = None) -> dict[str, Any]:
@@ -1061,8 +1164,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
-    outputs = requested_outputs(cases, grant_outputs)
-    compare_filesystem = compare_filesystem or bool(outputs)
+    scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
+                         expected_output_grants_sha256, expected_staged_output_dirs_sha256)
+    compare_filesystem = compare_filesystem or bool(scope)
     if policy not in (*POLICIES, "all"):
         raise ValueError("invalid policy")
     positive_ms(str(wall_time_ms))
@@ -1113,9 +1217,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         "environment_scope": "inherited; loader overrides rejected; not a hermetic environment replay",
         "claim_scope": "selected project cases only; not the micro-corpus compatibility score",
     }
-    if outputs:
-        report["output_grants"] = outputs
-        report["output_grants_sha256"] = digest(encoded(outputs))
+    report.update(scope)
+    if "staged_output_dirs" in scope:
+        report["claim_scope"] += "; extra empty directories staged on every leg"
+    if "output_grants" in scope:
         report["claim_scope"] += "; explicit output grants, not default profile behavior"
     if compare_filesystem:
         report["filesystem_comparison"] = {
@@ -1150,9 +1255,12 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         if cancellation.signum is not None or report["provenance_errors"]:
             break
         try:
-            result = run_case(current_case, binary, references,
-                              artifacts / current_case["id"], policy, limits, frozen_module_symlinks,
-                              compare_filesystem, outputs.get(current_case["id"], ()))
+            case_id = current_case["id"]
+            result = run_case(current_case, binary, references, artifacts / case_id, policy, limits,
+                              frozen_module_symlinks, compare_filesystem,
+                              output_files=scope.get("output_grants", {}).get(case_id, ()),
+                              output_dirs=scope.get("staged_output_dirs", {}).get(case_id, ()),
+                              output_roots=scope.get("output_roots", {}).get(case_id, ()))
         except (OSError, ValueError) as error:
             result = {"id": current_case["id"], "category": current_case["category"],
                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
@@ -1246,6 +1354,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bun", help="optional Bun reference; disagreements make the case inconclusive")
     parser.add_argument("--expect-corpus-sha256", help="require this digest when rerunning a retained corpus")
     parser.add_argument("--expect-selection-sha256", help="require exactly these ordered case IDs and contents")
+    parser.add_argument("--expect-output-grants-sha256",
+                        help="require this digest of requested native permissions, or 'none' for no requests")
+    parser.add_argument("--expect-staged-output-dirs-sha256",
+                        help="require this digest of prepared directories, or 'none' for no extra directories")
     parser.add_argument("--expect-source", nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
                         help="require these full embedded commits before executing any project")
     parser.add_argument("--baseline-report", type=Path, help="require unchanged reference hashes and versions")
@@ -1258,6 +1370,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--grant-output", action="append", nargs=2, metavar=("CASE_ID", "PATH"), default=[],
                         help="request a named output for this case only (repeatable, Unix). "
                              "Implies --compare-filesystem. Applies to every selected native policy.")
+    parser.add_argument("--stage-output-dir", action="append", nargs=2, metavar=("CASE_ID", "DIR"), default=[],
+                        help="create a fresh empty directory on every leg before comparison. Grants no access.")
+    parser.add_argument("--grant-output-root", action="append", nargs=2, metavar=("CASE_ID", "DIR"), default=[],
+                        help="allow native writes inside a captured or explicitly staged output directory. "
+                             "Every captured file inside must have an expected file assertion.")
     parser.add_argument("--frozen-module-symlinks", action="store_true",
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected")
@@ -1280,10 +1397,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 node_current=executable(args.node_current) if args.node_current else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
-                grant_outputs=args.grant_output,
+                grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
+                grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 expected_selection_sha256=args.expect_selection_sha256,
+                expected_output_grants_sha256=args.expect_output_grants_sha256,
+                expected_staged_output_dirs_sha256=args.expect_staged_output_dirs_sha256,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)
     except (OSError, ValueError) as error:
         schema = MATRIX_REPORT_SCHEMA if args.policy == "all" else REPORT_SCHEMA

@@ -1313,13 +1313,126 @@ else:
         shared.write_bytes(b"untouched")
         private.symlink_to(shared)
         with self.assertRaises(OSError):
-            runner.configure_outputs(self.root, "balanced", ["output.txt"])
+            runner.output_arguments(self.root, ["output.txt"], [])
         other = self.root / "other"
         other.mkdir()
         (other / "franken_node.toml").hardlink_to(shared)
         with self.assertRaises(ValueError):
-            runner.configure_outputs(other, "balanced", ["output.txt"])
+            runner.output_arguments(other, ["output.txt"], [])
         self.assertEqual(shared.read_bytes(), b"untouched")
+
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_command_output_arguments_keep_the_original_config_and_literal_values(self):
+        private = self.root / "franken_node.toml"
+        private.write_bytes(b'profile = "strict"\n')
+        self.assertEqual(
+            runner.output_arguments(self.root, ["--other", "x=y", "final output"], ["dist"]),
+            ["--grant-output=--other", "--grant-output=x=y", "--grant-output=final output",
+             "--grant-output-root=dist"],
+        )
+        self.assertEqual(private.read_bytes(), b'profile = "strict"\n')
+
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_output_directory_scope_rejects_conflicts_before_launch(self):
+        selected = case()
+        selected["files"]["src/input.txt"] = "untouched"
+        selected["files"]["packages/a/package.json"] = '{"name":"a"}'
+        selected["files"]["packages/a/index.js"] = "module.exports=1;"
+        selected["package_links"] = {"node_modules/a": "packages/a"}
+        runner.validate_corpus(corpus(selected))
+        for staged, roots, files in [
+                (["../outside"], [], []), (["out"], ["out"], ["out/report"]),
+                (["main.js/x"], [], []), (["src"], [], []), (["dist"], ["other"], []),
+                (["out", "out/sub"], [], []), (["out", "out"], [], []),
+                ([".franken-node"], [], []), (["no/node_modules/pkg"], [], []),
+                (["node_modules/a/new"], [], []), (["franken_node.toml"], [], []),
+                (["out"], ["out", "out"], []), (["out/sub"], [], ["out"]),
+                ([], ["src"], []), (["out"], ["out"], [f"file{i}" for i in range(64)])]:
+            with self.subTest(staged=staged, roots=roots, files=files), self.assertRaises(ValueError):
+                self.run_cases(selected, stage_output_dirs=[("answer", d) for d in staged],
+                               grant_output_roots=[("answer", d) for d in roots],
+                               grant_outputs=[("answer", f) for f in files])
+            self.assertFalse((self.root / "artifacts").exists())
+        with self.assertRaisesRegex(ValueError, "selected case"):
+            self.run_cases(selected, stage_output_dirs=[("missing", "out")])
+        selected["expected"]["files"] = {"src/input.txt": "untouched"}
+        self.assertEqual(runner.requested_output_directories(
+            [selected], {}, [], [("answer", "src")]), ({}, {"answer": ["src"]}))
+
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_output_scope_drift_stops_before_probing_executables(self):
+        unknown = self.root / "no-executable"
+        artifacts = self.root / "artifacts"
+        planned = [("answer", "out")]
+        for option, kwargs in [
+                ("output-grants", dict(grant_outputs=[("answer", "result.txt")], expected_output_grants_sha256="none")),
+                ("output-grants", dict(stage_output_dirs=planned, grant_output_roots=planned,
+                                expected_output_grants_sha256="none")),
+                ("output-grants", dict(expected_output_grants_sha256="sha256:" + "0" * 64)),
+                ("staged-output-dirs", dict(stage_output_dirs=planned, expected_staged_output_dirs_sha256="none")),
+                ("staged-output-dirs", dict(expected_staged_output_dirs_sha256="sha256:" + "0" * 64))]:
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, f"--expect-{option}-sha256"):
+                runner.run_corpus(corpus(), unknown, unknown, artifacts, **kwargs)
+            self.assertFalse(artifacts.exists())
+
+    def test_empty_output_directory_is_shared_but_does_not_grant_authority(self):
+        project = case()
+        project["files"]["main.js"] = (
+            "const fs=require('fs'); console.log(fs.readdirSync('out').length===0?42:0);")
+        expected = "sha256:" + hashlib.sha256(b'{\n  "answer": [\n    "out"\n  ]\n}\n').hexdigest()
+        report = self.run_cases(project, case("second"), stage_output_dirs=[("answer", "out")],
+                                expected_output_grants_sha256="none", expected_staged_output_dirs_sha256=expected)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["staged_output_dirs_sha256"], expected)
+        self.assertEqual(report["staged_output_dirs"], {"answer": ["out"]})
+        self.assertNotIn("output_grants", report)
+        base = self.root / "artifacts"
+        for role in ["reference", "candidate"]:
+            self.assertTrue((base / "answer" / role / "project/out").is_dir())
+            self.assertFalse((base / "second" / role / "project/out").exists())
+        rows = [json.loads(l) for l in (base / "observations.jsonl").read_text().splitlines()]
+        self.assertEqual([r["staged_output_dir_count"] for r in rows], [1, 0])
+        self.assertTrue(all(r["requested_root_count"] == 0 for r in rows))
+        self.assertTrue(all(r["output_grants_sha256"] is None for r in rows))
+        self.assertTrue(all(r["filesystem_comparison"] for r in rows))
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN,
+                         "set FRANKEN_NODE_BIN for real Unix directory admission")
+    def test_native_output_root_grants_authority_separately_from_workspace_preparation(self):
+        binary = runner.executable(NATIVE_BIN)
+        project = case()
+        project["files"]["main.js"] = (
+            "const fs=require('fs'); fs.writeFileSync('out/new.txt','ok'); "
+            "fs.renameSync('out/new.txt','out/final.txt'); console.log(42);")
+        project["expected"]["files"] = {"out/new.txt": None, "out/final.txt": "ok"}
+        staged = [("answer", "out")]
+        control = runner.run_corpus(corpus(project), binary, self.node, self.root / "control",
+                                    stage_output_dirs=staged)
+        self.assertEqual(control["verdict"], "FAIL", control["results"])
+        self.assertEqual(control["results"][0]["reference"]["differences"], [])
+        self.assertFalse((self.root / "control/answer/candidate/project/out/final.txt").exists())
+        artifacts = self.root / "authorized"
+        report = runner.run_corpus(corpus(project), binary, self.node, artifacts,
+                                   stage_output_dirs=staged, grant_output_roots=staged,
+                                   policy="all", wall_time_ms=10000)
+        self.assertEqual(report["staged_output_dirs_sha256"], control["staged_output_dirs_sha256"])
+        self.assertEqual(report["selection_sha256"], control["selection_sha256"])
+        self.assertEqual(report["output_roots"], {"answer": ["out"]})
+        self.assertEqual(report["verdict"], "PASS", report["policy_summaries"])
+        for policy in runner.POLICIES:
+            root = artifacts / "answer" / policy / "candidate/project"
+            self.assertEqual((root / "out/final.txt").read_bytes(), b"ok")
+            self.assertFalse((root / "out/new.txt").exists())
+            records = list((root / ".franken-node/state/execution-receipts").glob("*/*.json"))
+            self.assertEqual(len(records), 1)
+            self.assertEqual(json.loads(records[0].read_bytes())["filesystem_write_policy"],
+                             {"granted": True, "roots": ["out"]})
+        rows = [json.loads(l) for l in (artifacts / "observations.jsonl").read_text().splitlines()]
+        self.assertEqual({r["policy"] for r in rows}, set(runner.POLICIES))
+        for row in rows:
+            self.assertEqual(row["requested_root_count"], 1)
+            self.assertEqual(row["requested_output_count"], 0)
+            self.assertEqual(row["output_grants_sha256"], report["output_grants_sha256"])
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN,
                          "set FRANKEN_NODE_BIN for real Unix output admission")
