@@ -139,7 +139,7 @@ def discover_and_select_cases(
             skipped_by_reason["fixture_file"] += 1
             continue
         try:
-            source = path.read_text(encoding="utf-8")
+            source = path.read_bytes().decode("utf-8")
         except UnicodeDecodeError:
             skipped_by_reason["non_utf8"] += 1
             continue
@@ -259,12 +259,14 @@ def load_harness_cache(test262_root: Path) -> dict[str, str]:
     harness_dir = test262_root / "harness"
     cache: dict[str, str] = {}
     for p in harness_dir.glob("*.js"):
-        cache[p.name] = p.read_text(encoding="utf-8")
+        cache[p.name] = p.read_bytes().decode("utf-8")
     return cache
 
 
 def assemble_script(case: dict[str, Any], harness: dict[str, str]) -> str:
-    source = case["path"].read_text(encoding="utf-8")
+    # CR and CRLF can be the syntax under test. Universal newline mode
+    # would silently change the program before either runtime sees it.
+    source = case["path"].read_bytes().decode("utf-8")
     flags = set(case["flags"])
     if "raw" in flags:
         return source

@@ -21,6 +21,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
@@ -3376,6 +3377,31 @@ fn loader_independent_scopes(root: Node<'_>, bytes: &[u8], budget: &mut Budget) 
     }
 }
 
+// The tree-sitter hash_bang_line token consumes through the next LF. A
+// JavaScript hashbang also ends at CR, LS or PS. Expose the first such
+// boundary to both parser passes without shifting a byte range. The last
+// byte is the LF so the first token on line two starts at column one.
+// The graph, resolver and engine still receive the original captured bytes.
+fn hashbang_parser_source(source: &str) -> Cow<'_, str> {
+    let first = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if first.starts_with("#!") {
+        let Some(end) = source.find(['\n', '\r', '\u{2028}', '\u{2029}']) else {
+            return Cow::Borrowed(source);
+        };
+        let tail = &source[end..];
+        if !tail.starts_with('\n') && !tail.starts_with("\r\n") {
+            let mut input = source.to_owned();
+            if tail.starts_with('\r') {
+                input.replace_range(end..end + 1, "\n");
+            } else {
+                input.replace_range(end..end + 3, "  \n");
+            }
+            return Cow::Owned(input);
+        }
+    }
+    Cow::Borrowed(source)
+}
+
 fn scan(
     parser: &mut Parser,
     bytes: &[u8],
@@ -3446,12 +3472,13 @@ fn scan(
     parser
         .set_language(&grammar.into())
         .map_err(|e| error("ERR_MODULE_GRAPH_PARSER", e.to_string()))?;
+    let input = hashbang_parser_source(text);
     let mut tree = parser
-        .parse(bytes, None)
+        .parse(input.as_bytes(), None)
         .ok_or_else(|| error("ERR_MODULE_GRAPH_PARSER", "parser did not return a tree"))?;
     let mut reexport_attributes = BTreeMap::new();
     if tree.root_node().has_error() {
-        match import_attributes::recover_reexports(parser, &tree, text, budget) {
+        match import_attributes::recover_reexports(parser, &tree, &input, budget) {
             Ok(Some((reparsed, attributes))) => {
                 tree = reparsed;
                 reexport_attributes = attributes;
@@ -10250,6 +10277,66 @@ console.log(require(request));
                     .code,
                 "ERR_MODULE_REGISTRY_ROUTE"
             );
+        }
+    }
+
+    #[test]
+    fn hashbang_boundaries_keep_original_bytes_and_dependency_sites() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports=42;");
+        let call = "require('./dep.cjs')";
+        let mut pins = BTreeSet::new();
+        for ending in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            let prefix = format!("#! 🧪 require('./ignored.cjs'){ending}");
+            let source = format!("{prefix}{call};");
+            put(root.path(), "app.cjs", &source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(
+                report.fully_resolved,
+                "{ending:?}: {:?}",
+                report.diagnostics
+            );
+            assert!(pins.insert(report.input_hash.clone()));
+            let entry = report
+                .modules
+                .iter()
+                .find(|m| m.id.path == "app.cjs")
+                .unwrap();
+            assert_eq!(entry.content_bytes, source.len());
+            assert_eq!(
+                entry.content_sha256,
+                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+            );
+            let [edge] = report.edges.as_slice() else {
+                panic!("expected one runtime edge after {ending:?}");
+            };
+            assert_eq!(edge.specifier.as_deref(), Some("./dep.cjs"));
+            assert_eq!(edge.state, EdgeState::Resolved);
+            assert_eq!(edge.site.start_byte, prefix.len());
+            assert_eq!(&source[edge.site.start_byte..edge.site.end_byte], call);
+            assert_eq!((edge.site.line, edge.site.column), (2, 1));
+            let capsule = capsule::encode(&graph).unwrap();
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
+    fn hashbang_cannot_consume_dynamic_code_or_a_missing_dependency() {
+        let root = tempfile::tempdir().unwrap();
+        for script in [
+            "#! interpreter\rrequire(compute());",
+            "#! interpreter\u{2028}eval(source);",
+            "#! interpreter\u{2029}require('./missing.cjs');",
+            "#! interpreter\r{\n",
+        ] {
+            put(root.path(), "app.cjs", script);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{script:?}");
+        }
+        for script in ["#! no terminator", "#!\ntext", "// #! comment\rtext", ""] {
+            assert!(matches!(hashbang_parser_source(script), Cow::Borrowed(_)));
         }
     }
 

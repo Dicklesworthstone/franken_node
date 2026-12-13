@@ -4521,6 +4521,19 @@ fn process_shape_opt_in_runs_entrypoint_arguments_and_binds_the_grant_to_receipt
 }
 
 #[test]
+fn native_hashbang_terminators_preserve_actual_commonjs_loads() {
+    for ending in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let entry = format!("#! /usr/bin/env node{ending}console.log(require('./dep.cjs'));\n");
+        let outcome = run_directory_target(
+            &[("app.cjs", &entry), ("dep.cjs", "module.exports = 42;")],
+            "app.cjs",
+        );
+        assert_eq!(outcome.exit_code, Some(0), "{ending:?}: {}", outcome.stderr);
+        assert_eq!(outcome.stdout, "42\n");
+    }
+}
+
+#[test]
 fn native_data_scopes_preserve_lookup_order_and_module_boundaries() {
     let (_, outcome) = run_app(
         "var n = 1; var obj = {n: 40}; with (obj) { n += 2; } console.log(n, obj.n);",

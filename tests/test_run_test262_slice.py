@@ -15,6 +15,32 @@ sys.path.insert(0, str(ROOT))
 from scripts import run_test262_slice as MOD
 
 
+@pytest.mark.parametrize("ending", ["\n", "\r", "\r\n", "\u2028", "\u2029"])
+def test_assembly_preserves_line_terminators_in_tests_and_harness(
+    tmp_path: Path, ending: str
+) -> None:
+    directory = tmp_path / "harness"
+    directory.mkdir()
+    prelude = f"// helper{ending}var helper = 42;".encode()
+    (directory / "sta.js").write_bytes(prelude)
+    (directory / "assert.js").write_bytes(b"")
+    script = tmp_path / "test.js"
+    raw = f"#! interpreter{ending}{{\n}}\n".encode()
+    script.write_bytes(raw)
+    cache = MOD.load_harness_cache(tmp_path)
+    assert cache["sta.js"].encode() == prelude
+    assert MOD.assemble_script({"path": script, "flags": ["raw"]}, cache).encode() == raw
+
+    ordinary = f"var value = helper; // comment{ending}value++;".encode()
+    script.write_bytes(ordinary)
+    assembled = MOD.assemble_script(
+        {"path": script, "flags": ["onlyStrict"], "includes": []}, cache
+    ).encode()
+    assert assembled.startswith(b'"use strict";\n')
+    assert prelude in assembled
+    assert assembled.endswith(ordinary)
+
+
 def test_parse_frontmatter_extracts_flags_includes_and_negative() -> None:
     src = """// header
 /*---
