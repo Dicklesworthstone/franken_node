@@ -15763,6 +15763,10 @@ impl EngineDispatcher {
                 ..ExecutionConfig::default()
             },
         };
+        // Node 26 and Bun return a single pending raw byte chunk for read().
+        // Persist this semantic choice in the runtime settings so offline
+        // replay uses the same rule, independent of the installed references.
+        execution.preserve_readable_chunks = true;
         // Runtime execution and fleet-policy intersection share one definition
         // of the effective local ceiling, including operator overrides.
         let max_instructions = config.runtime.effective_instruction_budget(config.profile);
@@ -20412,6 +20416,7 @@ mod tests {
                 let mut config = Config::for_profile(profile);
                 config.observability.emit_structured_audit_events = structured_audit;
                 let runtime = EngineDispatcher::map_config_to_runtime_config(&config);
+                assert!(runtime.execution.preserve_readable_chunks, "{profile}");
                 runtime
                     .validate()
                     .expect("projected runtime settings must be valid for replay capture");

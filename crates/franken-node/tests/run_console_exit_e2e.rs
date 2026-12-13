@@ -4534,6 +4534,72 @@ fn native_hashbang_terminators_preserve_actual_commonjs_loads() {
 }
 
 #[test]
+fn native_readable_chunk_boundaries_match_current_node_and_bun_in_replay() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    let cases = [
+        (
+            "events.cjs",
+            include_str!("fixtures/compat_corpus/stream_ext/0023_stream_readable_read.js"),
+            "r1,r2\n",
+        ),
+        (
+            "prefix.cjs",
+            r#"const { Readable } = require('node:stream');
+const r = new Readable({ read() {} });
+const a = Buffer.from('ab'), b = Buffer.from('cd'), c = Buffer.from('ef');
+r.push(a);
+r.push(b);
+r.push(c);
+r.push(null);
+console.log(r.read(0), r.readableLength);
+console.log(String(r.read(3)), r.readableLength);
+b[1] = 90;
+console.log(String(r.read()), r.readableLength, r.read() === c, r.read());
+const text = new Readable({ read() {} });
+text.setEncoding('utf8');
+text.push('ab');
+text.push('cd');
+text.push(null);
+console.log(text.read());
+const objects = new Readable({ objectMode: true, read() {} });
+objects.push(a);
+objects.push(b);
+objects.push(null);
+console.log(objects.read() === a, objects.read(10) === b);
+"#,
+            "null 6\nabc 3\nZ 2 true null\nabcd\ntrue true\n",
+        ),
+    ];
+    for (name, source, expected) in cases {
+        std::fs::write(project.path().join(name), source).unwrap();
+        let (run, report) = run_workspace_json(
+            project.path(),
+            &[
+                "run",
+                name,
+                "--runtime",
+                "franken-engine",
+                "--capture-replay",
+                "--json",
+            ],
+        );
+        assert_eq!(run.exit_code, Some(0), "{name}: {report}");
+        assert_eq!(report["dispatch"]["captured_output"]["stdout"], expected);
+        let capture: NativeReplayCapture =
+            serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+        let payload: Value = serde_json::from_str(&capture.payload_json).unwrap();
+        assert_eq!(
+            payload["runtime"]["execution"]["preserve_readable_chunks"],
+            true
+        );
+        let replay = reexecute(&capture).unwrap();
+        assert!(replay.matched && replay.host_effects_match && replay.console_match);
+    }
+}
+
+#[test]
 fn native_empty_file_modules_run_and_replay_the_exact_frozen_source() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
     use sha2::{Digest, Sha256};
