@@ -4189,12 +4189,39 @@ pub struct OpsContractAndTransportAuditArgs {
 
 #[derive(Debug, Parser)]
 pub struct OpsIncidentCoverageArgs {
-    /// Fail when authenticated native replay input coverage is below this fraction (0.0-1.0).
+    /// Fail when authenticated replay coverage is below this fraction (0.0-1.0).
     /// Signed trace-only bundles do not count as native replay inputs.
     #[arg(long)]
     pub min_coverage: Option<f64>,
 
-    /// Emit `franken-node/ops-incident-coverage-cli/v2` JSON.
+    /// Execute authenticated original-policy native replay verification for every
+    /// bundled eligible high-severity incident and require matching replay results.
+    #[arg(long)]
+    pub verify_replay: bool,
+
+    /// Maximum permitted age (in hours) for eligible incident timestamps.
+    /// Fails closed on stale, future-skewed, or missing timestamps.
+    #[arg(long)]
+    pub max_age_hours: Option<f64>,
+
+    /// Inclusive RFC3339 UTC lower bound for the time-bounded incident window.
+    #[arg(long)]
+    pub since: Option<String>,
+
+    /// Inclusive RFC3339 UTC upper bound for the time-bounded incident window.
+    #[arg(long)]
+    pub until: Option<String>,
+
+    /// Per-incident native replay execution timeout in milliseconds (used with --verify-replay).
+    #[arg(long, default_value_t = 15_000)]
+    pub timeout_ms: u64,
+
+    /// Append a redacted structured JSONL audit record (identity digests, inclusion/exclusion
+    /// reasons, distinct counts, failed stages, freshness, and verdict) to this file.
+    #[arg(long)]
+    pub jsonl_out: Option<PathBuf>,
+
+    /// Emit `franken-node/ops-incident-coverage-cli/v3` JSON.
     #[arg(long)]
     pub json: bool,
 }

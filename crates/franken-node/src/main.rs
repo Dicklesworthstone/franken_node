@@ -15728,6 +15728,7 @@ struct RunIncidentSource<'a> {
     ended_at: &'a str,
     execution_failure: Option<&'a str>,
     severity: tools::replay_bundle::IncidentSeverity,
+    severity_declared_explicitly: bool,
     detector: &'a str,
     title: String,
     tags: Vec<String>,
@@ -15823,6 +15824,7 @@ fn build_run_incident_evidence(
             "record_json": source.run_origin_record_json,
         },
         "runtime_evidence_identity_capture": source.runtime_evidence_identity_capture,
+        "severity_declared_explicitly": source.severity_declared_explicitly,
     });
     if let Some(failure) = source.execution_failure {
         initial_state_snapshot["execution_failure"] =
@@ -15895,6 +15897,7 @@ fn maybe_capture_run_incident(
         ended_at: &receipt.core.end_time_utc,
         execution_failure: receipt.core.execution_failure.as_deref(),
         severity: tools::replay_bundle::IncidentSeverity::High,
+        severity_declared_explicitly: false,
         detector: "franken-node run (automatic capture)",
         title: format!(
             "Run of {} tripped a runtime security control",
@@ -16366,6 +16369,7 @@ fn handle_incident_capture_command(args: &cli::IncidentCaptureArgs) -> Result<()
              run with --capture-replay to retain a pure program's execution"
         );
     }
+    let severity_declared_explicitly = args.severity.is_some();
     let severity = match args.severity.as_deref() {
         None => tools::replay_bundle::IncidentSeverity::High,
         Some(raw) => match normalize_incident_severity_label(raw) {
@@ -16404,6 +16408,7 @@ fn handle_incident_capture_command(args: &cli::IncidentCaptureArgs) -> Result<()
                 "existing captured incident does not belong to authenticated run {receipt_id}"
             );
         }
+        let mut upgraded = false;
         match existing
             .initial_state_snapshot
             .get("runtime_evidence_identity_capture")
@@ -16413,20 +16418,44 @@ fn handle_incident_capture_command(args: &cli::IncidentCaptureArgs) -> Result<()
                     capture == &runtime_evidence_identity_capture,
                     "existing captured runtime identity differs from the authenticated run"
                 );
-                "already_captured"
             }
             None => {
-                // Older signed sources did not export the public session
-                // capture. Enrich only after re-verifying the original record
-                // and ledger, then sign the changed source afresh. Previously
-                // exported bundles retain their original narrower scope.
                 existing.initial_state_snapshot["runtime_evidence_identity_capture"] =
                     runtime_evidence_identity_capture.clone();
-                write_captured_incident_evidence(&evidence_path, &existing)?;
-                "upgraded"
+                upgraded = true;
             }
         }
+        if severity_declared_explicitly
+            && (existing.severity != severity
+                || existing.initial_state_snapshot["severity_declared_explicitly"] != true)
+        {
+            existing.severity = severity;
+            existing.initial_state_snapshot["severity_declared_explicitly"] =
+                serde_json::Value::Bool(true);
+            if !existing
+                .metadata
+                .tags
+                .iter()
+                .any(|tag| tag == "operator-severity-explicit")
+            {
+                existing
+                    .metadata
+                    .tags
+                    .push("operator-severity-explicit".to_string());
+            }
+            upgraded = true;
+        }
+        if upgraded {
+            write_captured_incident_evidence(&evidence_path, &existing)?;
+            "upgraded"
+        } else {
+            "already_captured"
+        }
     } else {
+        let mut tags = vec!["operator-captured".to_string(), "run".to_string()];
+        if severity_declared_explicitly {
+            tags.push("operator-severity-explicit".to_string());
+        }
         let package = build_run_incident_evidence(&RunIncidentSource {
             incident_id: &incident_id,
             policy_mode: &record.policy_mode,
@@ -16448,9 +16477,10 @@ fn handle_incident_capture_command(args: &cli::IncidentCaptureArgs) -> Result<()
                 .get("execution_failure")
                 .and_then(serde_json::Value::as_str),
             severity,
+            severity_declared_explicitly,
             detector: "franken-node incident capture --from-run (operator)",
             title: format!("Operator capture of the run of {}", record.app_path),
-            tags: vec!["operator-captured".to_string(), "run".to_string()],
+            tags,
         })?;
         write_captured_incident_evidence(&evidence_path, &package)?;
         "captured"
@@ -16595,7 +16625,7 @@ fn reconcile_incident_coverage_sessions(
     project_root: &Path,
     runs: &BTreeMap<String, IncidentCoverageRunSession>,
     refusals: &BTreeMap<String, ops::engine_dispatcher::RuntimeEvidenceIdentityCapture>,
-    observed: &mut BTreeMap<String, Option<(String, String, String)>>,
+    reconciler: &mut tools::replay_bundle::HighSeverityPopulationReconciler,
     source_errors: &mut Vec<serde_json::Value>,
 ) -> (serde_json::Value, usize) {
     use ops::native_session_inventory::{
@@ -16718,12 +16748,17 @@ fn reconcile_incident_coverage_sessions(
         {
             denied_sessions = denied_sessions.saturating_add(1);
             // Preserve the product's canonical incident identity, including
-            // when only a signed supervisor summary survived. No run binding
-            // means no captured/bundled/replayable credit. A chain-head join
-            // never resolves the distinct session obligation below.
-            observed
-                .entry(run_incident_id(chain_head_hash))
-                .or_insert(None);
+            // when only a signed supervisor summary survived, while reconciling
+            // cleanly onto any already-admitted run with the same non-genesis
+            // chain head so the same execution is never double-counted.
+            reconciler.admit_event(
+                &run_incident_id(chain_head_hash),
+                None,
+                None,
+                Some(chain_head_hash),
+                None,
+                &["supervisor_denied_effect_session"],
+            );
         }
         if matches_run {
             reconciled.insert(nonce.clone());
@@ -16850,19 +16885,77 @@ fn authenticated_run_decision_inventory(
     Ok(runs)
 }
 
-/// Measure replay availability from authenticated retained run decisions and
-/// discoverable run records. Derive incident identities from the authenticated
-/// effect chain and receipt identity instead of trusting an editable receipt's
-/// capture pointer. An empty chain still identifies a distinct native run.
+fn collect_captured_incident_evidence_paths(project_root: &Path) -> Result<Vec<PathBuf>> {
+    let incidents_dir = project_root.join(INCIDENT_EVIDENCE_RELATIVE_DIR);
+    if !incidents_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&incidents_dir)
+        .with_context(|| format!("failed reading {}", incidents_dir.display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let candidate = entry.path().join(INCIDENT_EVIDENCE_FILE_NAME);
+            if candidate.is_file() {
+                paths.push(candidate);
+            }
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Measure replay availability from authenticated retained run decisions,
+/// discoverable run records, protected native sessions, and explicit operator-promoted
+/// high-severity incidents without double counting (bd-reality-20260923-26n9r.64).
+///
+/// The high-severity denominator is independent of capture success: early security/capability
+/// denials (e.g., `capability denied: fs:write`) are admitted automatically alongside denied
+/// host effects, SSRF violations, and Sentinel/containment escalations. When `--verify-replay`
+/// is enabled, every bundled eligible high-severity incident is re-executed natively under its
+/// original policy and must match (`completed` or certified `engine_failure_prefix`).
 fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<()> {
+    use observability::evidence_ledger::DecisionKind;
+    use tools::replay_bundle::{
+        HighSeverityPopulationReconciler, check_incident_time_window, evaluate_incident_freshness,
+        is_manual_high_severity_incident, is_security_denial_execution_failure,
+        parse_incident_rfc3339_utc,
+    };
+
     let project_root = std::env::current_dir().context("failed resolving the project directory")?;
     if let Some(min) = args.min_coverage
         && !(0.0..=1.0).contains(&min)
     {
         anyhow::bail!("--min-coverage must be within 0.0..=1.0 (got {min})");
     }
+    if let Some(max_age) = args.max_age_hours
+        && (!max_age.is_finite() || max_age <= 0.0)
+    {
+        anyhow::bail!("--max-age-hours must be finite and greater than zero (got {max_age})");
+    }
+    let since_utc = args
+        .since
+        .as_deref()
+        .map(parse_incident_rfc3339_utc)
+        .transpose()
+        .map_err(|err| anyhow::anyhow!("invalid --since: {err}"))?;
+    let until_utc = args
+        .until
+        .as_deref()
+        .map(parse_incident_rfc3339_utc)
+        .transpose()
+        .map_err(|err| anyhow::anyhow!("invalid --until: {err}"))?;
+    if let (Some(lower), Some(upper)) = (since_utc, until_utc)
+        && upper < lower
+    {
+        anyhow::bail!("--until precedes --since");
+    }
+    let now_utc = chrono::Utc::now();
+    let generated_at_utc = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+
     let receipts = list_all_run_receipts(&project_root)?;
-    let mut observed: BTreeMap<String, Option<(String, String, String)>> = BTreeMap::new();
+    let mut reconciler = HighSeverityPopulationReconciler::new();
     #[cfg(feature = "engine")]
     let mut session_runs = BTreeMap::new();
     #[cfg(feature = "engine")]
@@ -16870,6 +16963,10 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
     // Only a replay payload authenticated against its original run receipt
     // can make a retained bundle eligible for native re-execution.
     let mut native_replay_payloads = BTreeMap::new();
+    // Authenticated run lookup by receipt_id so explicit manual promotions reconcile
+    // cleanly against the verified run record (never accepting forged/unauthenticated origins).
+    let mut authenticated_run_bindings: BTreeMap<String, (String, String, String, Option<String>)> =
+        BTreeMap::new();
     let mut receipt_ids = BTreeSet::new();
     let mut unreadable_receipts = 0_usize;
     let mut authenticated_receipts = 0_usize;
@@ -16997,6 +17094,11 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                 })
             {
                 excluded_non_native_receipts = excluded_non_native_receipts.saturating_add(1);
+                reconciler.record_excluded(
+                    receipt_id,
+                    "clean_non_native_run",
+                    receipt["end_time_utc"].as_str(),
+                );
                 continue;
             }
         }
@@ -17010,10 +17112,10 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                         }
                         std::collections::btree_map::Entry::Occupied(_) => {
                             source_errors.push(serde_json::json!({
-                                    "session_nonce": nonce,
-                                    "receipt_id": binding.receipt_id,
-                                    "error": "multiple run receipts claim the same authenticated native session",
-                                }));
+                                "session_nonce": nonce,
+                                "receipt_id": binding.receipt_id,
+                                "error": "multiple run receipts claim the same authenticated native session",
+                            }));
                         }
                     },
                     Err(error) => source_errors.push(serde_json::json!({
@@ -17026,22 +17128,84 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                 let ledger = &record.host_effect_ledger;
                 let incident_id =
                     run_execution_incident_id(&ledger.chain_head_hash, &record.receipt_id);
+                let event_ts = receipt["end_time_utc"]
+                    .as_str()
+                    .or_else(|| {
+                        record
+                            .receipt_snapshot
+                            .as_ref()
+                            .and_then(|snap| snap["end_time_utc"].as_str())
+                    })
+                    .map(str::to_string);
                 if let Some(capture) = &record.native_replay {
                     native_replay_payloads
                         .insert(incident_id.clone(), capture.payload_sha256.clone());
                 }
-                let tripped_control = ledger.denied_count > 0
-                    || !record.ssrf_violations.is_empty()
-                    || record.sentinel_enforced;
-                if tripped_control {
-                    observed.insert(
-                        incident_id,
-                        Some((
-                            record.receipt_id,
-                            record.receipt_hash,
-                            ledger.chain_head_hash.clone(),
-                        )),
-                    );
+                authenticated_run_bindings.insert(
+                    record.receipt_id.clone(),
+                    (
+                        incident_id.clone(),
+                        record.receipt_hash.clone(),
+                        ledger.chain_head_hash.clone(),
+                        event_ts.clone(),
+                    ),
+                );
+                let execution_failure = receipt
+                    .get("execution_failure")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        record
+                            .receipt_snapshot
+                            .as_ref()
+                            .and_then(|snap| snap["execution_failure"].as_str())
+                    });
+                let mut reasons: Vec<&str> = Vec::new();
+                if ledger.denied_count > 0 {
+                    reasons.push("denied_host_effect");
+                }
+                if !record.ssrf_violations.is_empty() {
+                    reasons.push("ssrf_violation");
+                }
+                if record.sentinel_enforced {
+                    reasons.push("sentinel_or_containment_escalation");
+                }
+                if execution_failure.is_some_and(is_security_denial_execution_failure) {
+                    reasons.push("early_security_or_capability_denial");
+                }
+                if !reasons.is_empty() {
+                    match check_incident_time_window(event_ts.as_deref(), since_utc, until_utc) {
+                        Ok(true) => {
+                            reconciler.admit_event(
+                                &incident_id,
+                                Some(&record.receipt_id),
+                                Some(&record.receipt_hash),
+                                Some(&ledger.chain_head_hash),
+                                event_ts.as_deref(),
+                                &reasons,
+                            );
+                        }
+                        Ok(false) => {
+                            reconciler.record_excluded(
+                                &record.receipt_id,
+                                "outside_time_window",
+                                event_ts.as_deref(),
+                            );
+                        }
+                        Err(err) => {
+                            source_errors.push(serde_json::json!({
+                                "receipt_id": record.receipt_id,
+                                "stage": "time_window",
+                                "error": err,
+                            }));
+                        }
+                    }
+                } else {
+                    let exclusion = if execution_failure.is_some_and(|f| !f.is_empty()) {
+                        "non_security_runtime_failure"
+                    } else {
+                        "clean_native_run_no_high_severity_signal"
+                    };
+                    reconciler.record_excluded(&record.receipt_id, exclusion, event_ts.as_deref());
                 }
             }
             Err(err) => {
@@ -17075,24 +17239,65 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                         "error": "authenticated durable run decision has no discoverable readable receipt",
                     }));
                 }
-                let high_severity = run.payload["violation_count"].as_u64().unwrap_or(0) > 0
-                    || run.payload["host_effects_denied"].as_u64().unwrap_or(0) > 0
-                    || !run.payload["containment_verdict"].is_null();
-                if high_severity {
+                let mut reasons: Vec<&str> = Vec::new();
+                if run.payload["violation_count"].as_u64().unwrap_or(0) > 0 {
+                    reasons.push("ssrf_violation");
+                }
+                if run.payload["host_effects_denied"].as_u64().unwrap_or(0) > 0 {
+                    reasons.push("denied_host_effect");
+                }
+                if !run.payload["containment_verdict"].is_null() {
+                    reasons.push("sentinel_or_containment_escalation");
+                }
+                let decision_failure = run.payload["execution_failure"].as_str();
+                if decision_failure.is_some_and(is_security_denial_execution_failure)
+                    || matches!(
+                        run.decision_kind,
+                        DecisionKind::Deny
+                            | DecisionKind::Escalate
+                            | DecisionKind::Quarantine
+                            | DecisionKind::Revoke
+                    )
+                {
+                    reasons.push("early_security_or_capability_denial");
+                }
+                let decision_ts = if run.decision_time.trim().is_empty() {
+                    None
+                } else {
+                    Some(run.decision_time.as_str())
+                };
+                if !reasons.is_empty() {
                     match (
                         run.payload["host_effect_chain_head"].as_str(),
                         run.payload["receipt_hash"].as_str(),
                     ) {
                         (Some(chain_head), Some(receipt_hash)) => {
-                            observed
-                                .entry(run_execution_incident_id(chain_head, &run.decision_id))
-                                .or_insert_with(|| {
-                                    Some((
-                                        run.decision_id.clone(),
-                                        receipt_hash.to_string(),
-                                        chain_head.to_string(),
-                                    ))
-                                });
+                            match check_incident_time_window(decision_ts, since_utc, until_utc) {
+                                Ok(true) => {
+                                    reconciler.admit_event(
+                                        &run_execution_incident_id(chain_head, &run.decision_id),
+                                        Some(&run.decision_id),
+                                        Some(receipt_hash),
+                                        Some(chain_head),
+                                        decision_ts,
+                                        &reasons,
+                                    );
+                                }
+                                Ok(false) => {
+                                    reconciler.record_excluded(
+                                        &run.decision_id,
+                                        "outside_time_window",
+                                        decision_ts,
+                                    );
+                                }
+                                Err(err) => {
+                                    source_errors.push(serde_json::json!({
+                                        "receipt_id": run.decision_id,
+                                        "stage": "time_window",
+                                        "error": err,
+                                    }));
+                                }
+                            }
                         }
                         _ => {
                             source_errors.push(serde_json::json!({
@@ -17111,13 +17316,100 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
             }));
         }
     }
+
+    // Reconcile explicit operator-promoted high/critical incident captures without double counting.
+    for ev_path in collect_captured_incident_evidence_paths(&project_root)? {
+        let package = match read_captured_incident_evidence(&ev_path) {
+            Ok(pkg) => pkg,
+            Err(err) => {
+                source_errors.push(serde_json::json!({
+                    "path": project_relative_display(&project_root, &ev_path),
+                    "stage": "capture",
+                    "error": format!("unreadable captured incident evidence: {err:#}"),
+                }));
+                continue;
+            }
+        };
+        if !is_manual_high_severity_incident(&package) {
+            if matches!(
+                package.severity,
+                tools::replay_bundle::IncidentSeverity::Low
+                    | tools::replay_bundle::IncidentSeverity::Medium
+            ) {
+                reconciler.record_excluded(
+                    &package.incident_id,
+                    "low_or_medium_manual_incident",
+                    Some(&package.collected_at),
+                );
+            }
+            continue;
+        }
+        let Some(run_rid) = package.initial_state_snapshot["run_receipt_id"].as_str() else {
+            source_errors.push(serde_json::json!({
+                "incident_id": package.incident_id,
+                "path": project_relative_display(&project_root, &ev_path),
+                "stage": "origin_authentication",
+                "error": "explicit high-severity manual capture lacks run_receipt_id origin binding",
+            }));
+            continue;
+        };
+        let Some((canon_id, auth_hash, auth_head, auth_ts)) =
+            authenticated_run_bindings.get(run_rid)
+        else {
+            source_errors.push(serde_json::json!({
+                "incident_id": package.incident_id,
+                "receipt_id": run_rid,
+                "path": project_relative_display(&project_root, &ev_path),
+                "stage": "origin_authentication",
+                "error": "explicit high-severity manual capture references an unauthenticated or missing run receipt",
+            }));
+            continue;
+        };
+        if package.initial_state_snapshot["run_receipt_hash"].as_str() != Some(auth_hash.as_str())
+            || package.initial_state_snapshot["host_effect_chain_head"].as_str()
+                != Some(auth_head.as_str())
+        {
+            source_errors.push(serde_json::json!({
+                "incident_id": package.incident_id,
+                "receipt_id": run_rid,
+                "path": project_relative_display(&project_root, &ev_path),
+                "stage": "origin_authentication",
+                "error": "explicit high-severity manual capture origin hashes disagree with authenticated run record",
+            }));
+            continue;
+        }
+        let ts = auth_ts.as_deref().or(Some(package.collected_at.as_str()));
+        match check_incident_time_window(ts, since_utc, until_utc) {
+            Ok(true) => {
+                reconciler.admit_event(
+                    canon_id,
+                    Some(run_rid),
+                    Some(auth_hash),
+                    Some(auth_head),
+                    ts,
+                    &["manual_high_severity_promotion"],
+                );
+            }
+            Ok(false) => {
+                reconciler.record_excluded(&package.incident_id, "outside_time_window", ts);
+            }
+            Err(err) => {
+                source_errors.push(serde_json::json!({
+                    "incident_id": package.incident_id,
+                    "stage": "time_window",
+                    "error": err,
+                }));
+            }
+        }
+    }
+
     #[cfg(feature = "engine")]
     let (native_session_inventory, unresolved_native_sessions) =
         reconcile_incident_coverage_sessions(
             &project_root,
             &session_runs,
             &parser_sessions,
-            &mut observed,
+            &mut reconciler,
             &mut source_errors,
         );
     #[cfg(not(feature = "engine"))]
@@ -17133,52 +17425,73 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
     let authenticated_parser_refusals = native_session_inventory["verified_parser_refusals"]
         .as_u64()
         .unwrap_or_default();
-    let retained_population_complete =
-        cfg!(feature = "engine") && source_errors.is_empty() && unresolved_native_sessions == 0;
-    let trusted_key_id = signing
-        .ok()
-        .flatten()
-        .map(|material| signing_material_key_id(&material));
-    let mut verified_bundles = Vec::new();
+    let signing_material_opt = signing.ok().flatten();
+    let trusted_key_id = signing_material_opt.as_ref().map(signing_material_key_id);
+    let trusted_verifying_key = signing_material_opt
+        .as_ref()
+        .map(|material| material.signing_key.verifying_key());
+
+    let mut verified_bundles: Vec<(PathBuf, tools::replay_bundle::ReplayBundle)> = Vec::new();
+    let mut invalid_bundle_errors: BTreeMap<String, String> = BTreeMap::new();
     if let Some(key_id) = trusted_key_id.as_deref() {
         for path in collect_incident_bundle_paths(&project_root)? {
-            if let Ok(bundle) = read_bundle_from_path_with_trusted_key(&path, Some(key_id)) {
-                verified_bundles.push(bundle);
+            match read_bundle_from_path_with_trusted_key(&path, Some(key_id)) {
+                Ok(bundle) => verified_bundles.push((path, bundle)),
+                Err(err) => {
+                    if let Ok(raw) = bounded_read_to_string(&path, MAX_GENERAL_FILE_BYTES)
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(inc_id) = val["incident_id"].as_str()
+                    {
+                        invalid_bundle_errors.insert(inc_id.to_string(), format!("{err:#}"));
+                    }
+                }
             }
         }
     }
+
     let mut captured = Vec::new();
     let mut uncaptured = Vec::new();
     let mut bundled = Vec::new();
     let mut unbundled = Vec::new();
     let mut replayable = Vec::new();
     let mut unreplayable = Vec::new();
-    for (incident_id, run_binding) in &observed {
+    let mut verified_replays = Vec::new();
+    let mut unverified_replays = Vec::new();
+    let mut eligible_incident_reports = Vec::new();
+    let mut failed_stages_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut freshness_errors: Vec<serde_json::Value> = Vec::new();
+    let replay_timeout = std::time::Duration::from_millis(args.timeout_ms);
+
+    let observed = reconciler.eligible();
+    for (incident_id, entry) in observed {
         let evidence_path = project_root.join(run_incident_evidence_relative_path(incident_id));
-        let expected_bundle =
-            run_binding
-                .as_ref()
-                .and_then(|(receipt_id, receipt_hash, chain_head)| {
-                    read_captured_incident_evidence(&evidence_path)
-                        .ok()
-                        .filter(|package| {
-                            &package.incident_id == incident_id
-                                && package.initial_state_snapshot["run_receipt_id"]
-                                    == receipt_id.as_str()
-                                && package.initial_state_snapshot["run_receipt_hash"]
-                                    == receipt_hash.as_str()
-                                && package.initial_state_snapshot["host_effect_chain_head"]
-                                    == chain_head.as_str()
-                        })
-                        .and_then(|package| generate_replay_bundle_from_evidence(&package).ok())
-                });
+        let expected_bundle = match (
+            entry.run_receipt_id.as_deref(),
+            entry.receipt_hash.as_deref(),
+            entry.chain_head_hash.as_deref(),
+        ) {
+            (Some(receipt_id), Some(receipt_hash), Some(chain_head)) => {
+                read_captured_incident_evidence(&evidence_path)
+                    .ok()
+                    .filter(|package| {
+                        package.incident_id == *incident_id
+                            && package.initial_state_snapshot["run_receipt_id"] == receipt_id
+                            && package.initial_state_snapshot["run_receipt_hash"] == receipt_hash
+                            && package.initial_state_snapshot["host_effect_chain_head"]
+                                == chain_head
+                    })
+                    .and_then(|package| generate_replay_bundle_from_evidence(&package).ok())
+            }
+            _ => None,
+        };
         let is_captured = expected_bundle.is_some();
-        let is_bundled = expected_bundle.as_ref().is_some_and(|expected| {
-            verified_bundles.iter().any(|bundle| {
-                &bundle.incident_id == incident_id
+        let matching_bundle = expected_bundle.as_ref().and_then(|expected| {
+            verified_bundles.iter().find(|(_, bundle)| {
+                bundle.incident_id == *incident_id
                     && bundle.integrity_hash == expected.integrity_hash
             })
         });
+        let is_bundled = matching_bundle.is_some();
         // A signed recorded trace alone is not executable replay evidence.
         // Bind the exact native inputs in the exported bundle back to the
         // already authenticated run record, rather than trusting presence of
@@ -17194,10 +17507,116 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                     &capture.payload_sha256 == expected_payload && capture.validate().is_ok()
                 })
             });
+
+        let mut replay_executed = false;
+        let mut replay_matched = false;
+        let mut replay_verification_scope: Option<String> = None;
+        let mut replay_error: Option<String> = None;
+
+        if args.verify_replay
+            && is_bundled
+            && has_native_inputs
+            && let Some((bundle_path, _)) = matching_bundle
+            && let Some(key_id) = trusted_key_id.as_deref()
+        {
+            replay_executed = true;
+            let key_ids = [key_id.to_string()];
+            match incident_replay_cli_summary(
+                bundle_path,
+                &key_ids,
+                true,
+                false,
+                trusted_verifying_key.as_ref(),
+                None,
+                replay_timeout,
+            ) {
+                Ok(summary) => {
+                    if let Some(exec) = summary.execution_result.as_ref() {
+                        replay_verification_scope = Some(exec.verification_scope.clone());
+                        let scope_ok = exec.verification_scope == "completed"
+                            || exec.satisfies_certified_engine_failure_prefix();
+                        replay_matched = summary.matched && exec.matched && scope_ok;
+                        if !replay_matched {
+                            replay_error = Some(format!(
+                                "replay mismatch or uncertified scope (matched={}, scope={})",
+                                summary.matched && exec.matched,
+                                exec.verification_scope
+                            ));
+                        }
+                    } else {
+                        replay_error =
+                            Some("native replay produced no execution_result".to_string());
+                    }
+                }
+                Err(err) => {
+                    replay_error = Some(format!("{err:#}"));
+                }
+            }
+        }
+
+        let freshness_age_seconds = if let Some(max_age) = args.max_age_hours {
+            match evaluate_incident_freshness(
+                entry.event_timestamp_utc.as_deref(),
+                now_utc,
+                max_age,
+            ) {
+                Ok(age) => Some(age),
+                Err(err) => {
+                    freshness_errors.push(serde_json::json!({
+                        "incident_id": incident_id,
+                        "error": err,
+                    }));
+                    None
+                }
+            }
+        } else {
+            entry
+                .event_timestamp_utc
+                .as_deref()
+                .and_then(|raw| parse_incident_rfc3339_utc(raw).ok())
+                .map(|dt| {
+                    let secs = now_utc.signed_duration_since(dt).num_seconds();
+                    let clamped =
+                        i32::try_from(secs.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX);
+                    f64::from(clamped)
+                })
+        };
+
+        let failed_stage: Option<&str> = if !is_captured {
+            Some("capture")
+        } else if !is_bundled {
+            if invalid_bundle_errors.contains_key(incident_id) {
+                Some("bundle_verification")
+            } else {
+                Some("bundle")
+            }
+        } else if !has_native_inputs {
+            Some("native_inputs")
+        } else if args.verify_replay && !replay_executed {
+            Some("replay_execution")
+        } else if args.verify_replay && !replay_matched {
+            if replay_verification_scope.is_some() {
+                Some("replay_divergence")
+            } else {
+                Some("replay_execution")
+            }
+        } else {
+            None
+        };
+
+        if let Some(stage) = failed_stage {
+            *failed_stages_counts.entry(stage.to_string()).or_insert(0) += 1;
+        }
+
         if is_bundled && has_native_inputs {
             replayable.push(incident_id.clone());
         } else {
             unreplayable.push(incident_id.clone());
+        }
+        if args.verify_replay && replay_matched {
+            verified_replays.push(incident_id.clone());
+        } else if args.verify_replay {
+            unverified_replays.push(incident_id.clone());
         }
         if is_captured {
             captured.push(incident_id.clone());
@@ -17209,20 +17628,92 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
         } else {
             unbundled.push(incident_id.clone());
         }
+
+        eligible_incident_reports.push(serde_json::json!({
+            "incident_id": incident_id,
+            "run_receipt_id": entry.run_receipt_id,
+            "identity_digest": entry.identity_digest(),
+            "inclusion_reasons": entry.inclusion_reasons.iter().cloned().collect::<Vec<_>>(),
+            "merged_source_count": entry.merged_source_count,
+            "event_timestamp_utc": entry.event_timestamp_utc,
+            "freshness_age_seconds": freshness_age_seconds,
+            "captured": is_captured,
+            "bundled": is_bundled,
+            "native_inputs_bound": has_native_inputs,
+            "replay_executed": replay_executed,
+            "replay_matched": replay_matched,
+            "replay_verification_scope": replay_verification_scope,
+            "replay_error": replay_error,
+            "bundle_error": invalid_bundle_errors.get(incident_id),
+            "failed_stage": failed_stage,
+        }));
     }
+
+    let population_fresh = freshness_errors.is_empty();
+    let retained_population_complete =
+        cfg!(feature = "engine") && source_errors.is_empty() && unresolved_native_sessions == 0;
     let ratio = |count: usize| {
         if observed.is_empty() {
             None
         } else {
-            Some(count as f64 / observed.len() as f64)
+            let num = f64::from(u32::try_from(count).unwrap_or(u32::MAX));
+            let den = f64::from(u32::try_from(observed.len()).unwrap_or(u32::MAX));
+            Some(num / den)
         }
     };
     let capture_coverage = ratio(captured.len());
     let bundle_coverage = ratio(bundled.len());
-    let replay_coverage = ratio(replayable.len());
+    let replay_input_coverage = ratio(replayable.len());
+    let replay_verified_coverage = if args.verify_replay {
+        ratio(verified_replays.len())
+    } else {
+        None
+    };
+    let replay_coverage = if args.verify_replay {
+        replay_verified_coverage
+    } else {
+        replay_input_coverage
+    };
+    let replay_scope = if args.verify_replay {
+        "authenticated_original_policy_replay_execution"
+    } else {
+        "authenticated_native_guest_execution_inputs"
+    };
+    let excluded_events_json: Vec<serde_json::Value> = reconciler
+        .excluded_events()
+        .into_iter()
+        .map(|ev| {
+            serde_json::json!({
+                "source_id": ev.source_id,
+                "exclusion_reason": ev.exclusion_reason,
+                "event_timestamp_utc": ev.event_timestamp_utc,
+            })
+        })
+        .collect();
+
+    let min_coverage_failed = args.min_coverage.is_some_and(|min| {
+        !retained_population_complete
+            || !population_fresh
+            || !incident_coverage_meets_minimum(
+                replay_coverage,
+                min,
+                source_errors.len(),
+                unresolved_native_sessions,
+            )
+    });
+    let verify_replay_failed = args.verify_replay
+        && (!retained_population_complete
+            || !population_fresh
+            || observed.is_empty()
+            || verified_replays.len() != observed.len()
+            || !source_errors.is_empty()
+            || unresolved_native_sessions > 0);
+    let gate_passed = !min_coverage_failed && !verify_replay_failed;
+
     let report = serde_json::json!({
         "schema_version": OPS_INCIDENT_COVERAGE_CLI_SCHEMA_VERSION,
         "command": "ops.incident-coverage",
+        "generated_at_utc": generated_at_utc,
         "receipts_scanned": receipts.len(),
         "unreadable_receipts": unreadable_receipts,
         "authenticated_receipts": authenticated_receipts,
@@ -17231,25 +17722,83 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
         "inventory_runs": inventory_runs,
         "population_scope": "retained_run_decisions_records_and_protected_native_sessions",
         "population_authenticated": source_errors.is_empty(),
+        "population_fresh": population_fresh,
+        "max_age_hours": args.max_age_hours,
+        "since_utc": args.since,
+        "until_utc": args.until,
+        "freshness_errors": freshness_errors,
         "retained_population_complete": retained_population_complete,
         "historical_completeness": false,
         "unresolved_native_sessions": unresolved_native_sessions,
         "native_session_inventory": native_session_inventory,
         "source_errors": source_errors,
         "high_severity_events": observed.len(),
+        "distinct_eligible_count": observed.len(),
+        "duplicate_events_deduplicated": reconciler.duplicate_events_deduplicated(),
         "captured": captured.len(),
         "bundled": bundled.len(),
         "replayable": replayable.len(),
+        "verified_replays": verified_replays.len(),
         "capture_coverage": capture_coverage,
         "bundle_coverage": bundle_coverage,
+        "replay_input_coverage": replay_input_coverage,
+        "replay_verified_coverage": replay_verified_coverage,
         "replay_coverage": replay_coverage,
-        "replay_scope": "authenticated_native_guest_execution_inputs",
-        "native_reexecution_performed": false,
+        "replay_scope": replay_scope,
+        "native_reexecution_performed": args.verify_replay,
+        "eligible_incidents": eligible_incident_reports,
+        "excluded_events": excluded_events_json,
+        "failed_stages": failed_stages_counts,
         "uncaptured_incidents": uncaptured,
         "unbundled_incidents": unbundled,
-        "unreplayable_incidents": unreplayable,
+        "unreplayable_incidents": if args.verify_replay { &unverified_replays } else { &unreplayable },
+        "unverified_replay_incidents": unverified_replays,
         "min_coverage": args.min_coverage,
+        "verdict": if gate_passed && !observed.is_empty() && (!args.verify_replay || verified_replays.len() == observed.len()) && source_errors.is_empty() && population_fresh && retained_population_complete {
+            "PASS"
+        } else {
+            "FAIL"
+        },
     });
+
+    if let Some(jsonl_path) = args.jsonl_out.as_deref() {
+        if let Some(parent) = jsonl_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating JSONL directory {}", parent.display()))?;
+        }
+        let audit_line = serde_json::json!({
+            "timestamp_utc": generated_at_utc,
+            "schema_version": OPS_INCIDENT_COVERAGE_CLI_SCHEMA_VERSION,
+            "command": "ops.incident-coverage",
+            "verify_replay": args.verify_replay,
+            "distinct_eligible_count": observed.len(),
+            "duplicate_events_deduplicated": reconciler.duplicate_events_deduplicated(),
+            "captured": captured.len(),
+            "bundled": bundled.len(),
+            "replayable": replayable.len(),
+            "verified_replays": verified_replays.len(),
+            "replay_coverage": replay_coverage,
+            "population_authenticated": source_errors.is_empty(),
+            "population_fresh": population_fresh,
+            "retained_population_complete": retained_population_complete,
+            "max_age_hours": args.max_age_hours,
+            "failed_stages": failed_stages_counts,
+            "identity_digests": observed.values().map(tools::replay_bundle::EligibleIncidentEntry::identity_digest).collect::<Vec<_>>(),
+            "eligible_incidents": report["eligible_incidents"],
+            "excluded_events": report["excluded_events"],
+            "verdict": report["verdict"],
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(jsonl_path)
+            .with_context(|| format!("failed opening JSONL output {}", jsonl_path.display()))?;
+        use std::io::Write as _;
+        writeln!(file, "{}", serde_json::to_string(&audit_line)?)?;
+    }
+
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -17260,18 +17809,21 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
             )
         };
         println!(
-            "incident coverage: high_severity_events={} captured={} ({}) bundled={} ({}) native_replay_inputs={} ({}) receipts_scanned={} source_errors={} unresolved_native_sessions={} retained_population_complete={}",
+            "incident coverage: high_severity_events={} captured={} ({}) bundled={} ({}) native_replay_inputs={} ({}) verified_replays={} ({}) receipts_scanned={} source_errors={} unresolved_native_sessions={} retained_population_complete={} fresh={}",
             observed.len(),
             captured.len(),
             percent(capture_coverage),
             bundled.len(),
             percent(bundle_coverage),
             replayable.len(),
-            percent(replay_coverage),
+            percent(replay_input_coverage),
+            verified_replays.len(),
+            percent(replay_verified_coverage),
             receipts.len(),
             source_errors.len(),
             unresolved_native_sessions,
             retained_population_complete,
+            population_fresh,
         );
         if authenticated_parser_refusals > 0 {
             println!(
@@ -17295,23 +17847,23 @@ fn handle_ops_incident_coverage(args: &cli::OpsIncidentCoverageArgs) -> Result<(
                 );
             }
         }
+        for incident_id in &unverified_replays {
+            println!("  replay verification failed: {incident_id}");
+        }
     }
-    if let Some(min) = args.min_coverage
-        && (!retained_population_complete
-            || !incident_coverage_meets_minimum(
-                replay_coverage,
-                min,
-                source_errors.len(),
-                unresolved_native_sessions,
-            ))
-    {
+    if !gate_passed {
         if args.json {
             fail_closed_after_json();
         }
         anyhow::bail!(
-            "cannot establish --min-coverage {min}: native replay input coverage {} with {} unauthenticated source(s) and {unresolved_native_sessions} unresolved native session(s); retained population complete={retained_population_complete}",
+            "incident coverage gate failed: replay_coverage={} verified_replays={}/{} source_errors={} unresolved_native_sessions={} retained_population_complete={} fresh={}",
             replay_coverage.map_or_else(|| "n/a".to_string(), |value| format!("{value:.3}")),
-            source_errors.len()
+            verified_replays.len(),
+            observed.len(),
+            source_errors.len(),
+            unresolved_native_sessions,
+            retained_population_complete,
+            population_fresh,
         );
     }
     Ok(())

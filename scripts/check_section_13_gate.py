@@ -438,13 +438,48 @@ def extract_quantitative_target(entry: SectionEntry, script_payload: dict[str, A
         return result
 
     if entry.bead == "bd-2l1k":
-        measured = computed.get("coverage_ratio")
-        required = computed.get("minimum_required_coverage_ratio")
-        if isinstance(measured, (int, float)) and isinstance(required, (int, float)):
+        auth = script_payload.get("authenticated_coverage")
+        if (
+            script_payload.get("qualifies_for_section_13") is not True
+            or script_payload.get("mode") != "authenticated_section_13"
+            or not isinstance(auth, dict)
+            or auth.get("qualifies_for_section_13") is not True
+        ):
+            reason = (
+                "; ".join(auth.get("errors", [])[:3])
+                if isinstance(auth, dict) and auth.get("errors")
+                else "superseded legacy fixture matrix does not qualify; authenticated original-policy replay coverage unavailable"
+            )
+            result["required"] = 1.0
+            result["measured"] = auth.get("coverage_ratio") if isinstance(auth, dict) else None
+            result["pass"] = False
+            result["detail"] = reason
+            return result
+        measured = auth.get("coverage_ratio")
+        distinct = auth.get("distinct_eligible_count")
+        verified = auth.get("verified_replays")
+        required = computed.get("minimum_required_coverage_ratio", 1.0)
+        if (
+            isinstance(measured, (int, float))
+            and isinstance(required, (int, float))
+            and isinstance(distinct, int)
+            and isinstance(verified, int)
+            and distinct > 0
+            and verified == distinct
+            and auth.get("population_authenticated") is True
+            and auth.get("population_fresh") is True
+            and auth.get("retained_population_complete") is True
+            and auth.get("native_reexecution_performed") is True
+            and auth.get("errors") == []
+            and script_payload.get("verdict") == "PASS"
+        ):
             result["measured"] = float(measured)
             result["required"] = float(required)
             result["pass"] = float(measured) >= float(required)
-            result["detail"] = f"coverage_ratio={measured} required={required}"
+            result["detail"] = (
+                f"authenticated_verified_replays={verified}/{distinct} "
+                f"coverage_ratio={measured} required={required}"
+            )
         return result
 
     if entry.bead == "bd-whxp":

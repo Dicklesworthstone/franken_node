@@ -5099,3 +5099,232 @@ fn native_incident_replay_time_travel_inspect_tick_and_robot_e2e() {
     );
     assert!(!effect_path.exists(), "--robot must not repeat live writes");
 }
+
+#[cfg(feature = "engine")]
+#[test]
+fn incident_coverage_counts_early_fs_write_denial_once_and_verifies_original_policy_replay_r64() {
+    let state_home = tempfile::tempdir().expect("isolated XDG_STATE_HOME");
+    let workspace = config_only_workspace();
+    configure_replay_bundle_signing_key(workspace.path());
+    let invoke = |args: &[&str]| {
+        Command::new(franken_node_bin())
+            .current_dir(workspace.path())
+            .env("XDG_STATE_HOME", state_home.path())
+            .env(
+                "FRANKEN_NODE_RECEIPT_SIGNING_KEY",
+                workspace
+                    .path()
+                    .join(".franken-node/keys/receipt-signing.key"),
+            )
+            .args(args)
+            .output()
+            .expect("run franken-node CLI")
+    };
+
+    fs::write(
+        workspace.path().join("deny_write.js"),
+        "const fs = require('fs'); fs.writeFileSync('blocked.txt', 'nope');\n",
+    )
+    .expect("write deny_write.js");
+
+    // 1. Denied fs:write under strict policy with --capture-replay halts with early capability denial.
+    let run_out = invoke(&[
+        "run",
+        "deny_write.js",
+        "--policy",
+        "strict",
+        "--capture-replay",
+        "--json",
+    ]);
+    assert_eq!(
+        run_out.status.code(),
+        Some(1),
+        "strict fs:write must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // Find the persisted execution receipt ID.
+    let receipt_dir = workspace
+        .path()
+        .join(".franken-node/state/execution-receipts");
+    let mut receipt_id = None;
+    for day in fs::read_dir(&receipt_dir).expect("read receipt dir") {
+        let day_path = day.expect("day entry").path();
+        if day_path.is_dir() {
+            for entry in fs::read_dir(&day_path).expect("read day receipts") {
+                let p = entry.expect("receipt entry").path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&p).expect("read receipt")).unwrap();
+                    receipt_id = v["receipt_id"].as_str().map(str::to_string);
+                }
+            }
+        }
+    }
+    let receipt_id = receipt_id.expect("persisted denied fs:write receipt_id");
+
+    // 2. Denominator is independent of capture success: BEFORE manual capture, high_severity_events == 1!
+    let pre_cap = invoke(&["ops", "incident-coverage", "--min-coverage", "1", "--json"]);
+    assert!(
+        !pre_cap.status.success(),
+        "uncaptured early denial must fail --min-coverage 1"
+    );
+    let pre_doc: serde_json::Value = serde_json::from_slice(&pre_cap.stdout).expect("pre-cap JSON");
+    assert_eq!(pre_doc["high_severity_events"], 1, "{pre_doc}");
+    assert_eq!(pre_doc["distinct_eligible_count"], 1, "{pre_doc}");
+    assert_eq!(pre_doc["captured"], 0, "{pre_doc}");
+    assert_eq!(pre_doc["failed_stages"]["capture"], 1, "{pre_doc}");
+    assert!(
+        pre_doc["eligible_incidents"][0]["inclusion_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "early_security_or_capability_denial"),
+        "{pre_doc}"
+    );
+
+    // 3. Explicit manual high-severity capture + verified bundle reconciles onto the SAME incident (counted ONCE!).
+    let cap = invoke(&[
+        "incident",
+        "capture",
+        "--from-run",
+        &receipt_id,
+        "--severity",
+        "high",
+        "--json",
+    ]);
+    assert!(
+        cap.status.success(),
+        "capture failed: {}",
+        String::from_utf8_lossy(&cap.stderr)
+    );
+    let cap_doc: serde_json::Value = serde_json::from_slice(&cap.stdout).expect("capture JSON");
+    let inc_id = cap_doc["incident_id"].as_str().expect("incident_id");
+
+    let bun = invoke(&["incident", "bundle", "--id", inc_id, "--verify", "--json"]);
+    assert!(
+        bun.status.success(),
+        "bundle failed: {}",
+        String::from_utf8_lossy(&bun.stderr)
+    );
+    let bun_doc: serde_json::Value = serde_json::from_slice(&bun.stdout).expect("bundle JSON");
+    let bun_path = workspace
+        .path()
+        .join(bun_doc["bundle_path"].as_str().expect("bundle_path"));
+
+    // 4. Live original-policy replay verification via `ops incident-coverage --verify-replay` PASSES!
+    let jsonl_path = workspace.path().join("coverage_audit.jsonl");
+    let verified = invoke(&[
+        "ops",
+        "incident-coverage",
+        "--verify-replay",
+        "--min-coverage",
+        "1",
+        "--max-age-hours",
+        "6",
+        "--jsonl-out",
+        jsonl_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        verified.status.success(),
+        "verified original-policy replay coverage must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let ver_doc: serde_json::Value =
+        serde_json::from_slice(&verified.stdout).expect("verified JSON");
+    assert_eq!(ver_doc["high_severity_events"], 1, "{ver_doc}");
+    assert_eq!(ver_doc["distinct_eligible_count"], 1, "{ver_doc}");
+    assert!(
+        ver_doc["duplicate_events_deduplicated"].as_u64().unwrap() >= 1,
+        "automatic + durable decision + manual high capture must deduplicate without double counting: {ver_doc}"
+    );
+    assert_eq!(ver_doc["captured"], 1);
+    assert_eq!(ver_doc["bundled"], 1);
+    assert_eq!(ver_doc["verified_replays"], 1);
+    assert_eq!(ver_doc["replay_verified_coverage"], 1.0);
+    assert_eq!(ver_doc["replay_coverage"], 1.0);
+    assert_eq!(ver_doc["native_reexecution_performed"], true);
+    assert_eq!(
+        ver_doc["replay_scope"],
+        "authenticated_original_policy_replay_execution"
+    );
+    assert_eq!(ver_doc["population_fresh"], true);
+    assert_eq!(ver_doc["verdict"], "PASS");
+    assert_eq!(
+        ver_doc["eligible_incidents"][0]["replay_verification_scope"],
+        "engine_failure_prefix"
+    );
+    assert_eq!(ver_doc["eligible_incidents"][0]["replay_matched"], true);
+    assert!(ver_doc["eligible_incidents"][0]["failed_stage"].is_null());
+    assert!(
+        ver_doc["eligible_incidents"][0]["identity_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+    let jsonl_row: serde_json::Value = serde_json::from_str(
+        fs::read_to_string(&jsonl_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .expect("JSONL audit row");
+    assert_eq!(jsonl_row["verdict"], "PASS");
+    assert_eq!(jsonl_row["distinct_eligible_count"], 1);
+    assert_eq!(jsonl_row["verified_replays"], 1);
+
+    // 5. Empty time window (--since in future) must fail closed on --verify-replay.
+    let empty_window = invoke(&[
+        "ops",
+        "incident-coverage",
+        "--verify-replay",
+        "--since",
+        "2099-01-01T00:00:00Z",
+        "--json",
+    ]);
+    assert!(
+        !empty_window.status.success(),
+        "empty time-bounded window cannot pass --verify-replay"
+    );
+    let empty_doc: serde_json::Value =
+        serde_json::from_slice(&empty_window.stdout).expect("empty window JSON");
+    assert_eq!(empty_doc["high_severity_events"], 0);
+    assert!(
+        empty_doc["excluded_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["exclusion_reason"] == "outside_time_window"),
+        "{empty_doc}"
+    );
+
+    // 6. Tampered bundle fails closed at bundle_verification stage.
+    let orig_bundle = fs::read(&bun_path).expect("read original bundle");
+    let mut tampered_bundle: serde_json::Value = serde_json::from_slice(&orig_bundle).unwrap();
+    tampered_bundle["integrity_hash"] = json!("0".repeat(64));
+    fs::write(&bun_path, serde_json::to_vec(&tampered_bundle).unwrap()).expect("tamper bundle");
+    let tampered_out = invoke(&[
+        "ops",
+        "incident-coverage",
+        "--verify-replay",
+        "--min-coverage",
+        "1",
+        "--json",
+    ]);
+    assert!(
+        !tampered_out.status.success(),
+        "tampered bundle must fail closed"
+    );
+    let tampered_doc: serde_json::Value =
+        serde_json::from_slice(&tampered_out.stdout).expect("tampered JSON");
+    assert_eq!(tampered_doc["verified_replays"], 0);
+    assert_eq!(
+        tampered_doc["eligible_incidents"][0]["failed_stage"],
+        "bundle_verification"
+    );
+    fs::write(&bun_path, orig_bundle).expect("restore bundle");
+}

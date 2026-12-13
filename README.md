@@ -5063,6 +5063,42 @@ A successful parse leaves the original graph refusal in force. This
 explains why two programs containing `eval` can have different outcomes
 in a [Test262 case log](#interpret-the-case-log).
 
+#### Where the first line ends
+
+An executable script can begin with a hashbang. In JavaScript, the first
+LF, CR, line separator (U+2028) or paragraph separator (U+2029) ends that
+comment. CRLF counts as a single line ending. This matters even when the
+script runs through `franken-node run` and the operating system never
+interprets the hashbang.
+
+Consider a command that starts with `#!/usr/bin/env node`, a lone CR and
+then `require('./settings.cjs')`. A scanner that waits for LF can mistake
+the entire request for a comment. The engine would see a dependency that
+the captured graph omitted. The [scanner](crates/franken-node/src/supply_chain/module_source_graph.rs)
+gives its parser a view in which the first line ends in LF. For either
+three-byte Unicode separator it uses two spaces and LF. The first token
+on the second line stays at column one and every subsequent byte offset
+still indexes the original file. The graph digest, source capsule and
+engine input retain the original bytes. A missing dependency on line
+two is still a missing dependency.
+
+#### When a dynamic scope only looks up data
+
+In a non-strict JavaScript script, `with (point) { x += 1 }` can change
+which object receives the write. A source graph only needs to know
+whether that lookup can change a module request. The scanner checks
+the entire script once when it encounters a `with` statement. It looks
+on both sides of the statement because an earlier alias or a later
+request can depend on a binding changed inside the block.
+
+The analysis admits simple data lookups while refusing loader references,
+dynamic code, escaped identifier spellings and calls, construction or
+computed access through the dynamic scope. Nested scopes share the same
+analysis. The extra traversal counts against the AST budget and every
+admitted scope consumes a site. The native parser still enforces the
+language rules for strict code and modules. For new source, ordinary
+property access such as `point.x += 1` makes the intended receiver explicit.
+
 #### Check dependency policy
 
 Under `strict`, distinguish an untracked dependency from stale revocation
@@ -5210,8 +5246,22 @@ and the test body. `source_sha256` covers the assembled bytes. Each selected
 file runs once per engine. The runner does not expand every eligible script
 into both strict and non-strict variants.
 
+**Why module filenames matter.** Some modules import their own bindings.
+If `self.js` contains `import { value as imported } from "./self.js"`,
+both names must refer to the same binding even when `value` changes after
+initialization. Each module runs under its original basename in a separate
+directory with a `{"type":"module"}` package manifest. Both engines receive
+the same relative path. The native command always specifies `--frozen-modules`
+so a nested package boundary cannot change the graph requirement. Look for
+`provenance.frozen_modules` in the summary.
+
+A second copy would create a second module instance,
+and two unrelated tests named `self.js` must never resolve to each other.
+This arrangement handles self-imports. Cases requiring sibling fixtures
+still appear in the selection exclusions.
+
 Node compiles parse negatives with `vm.Script` for scripts and `--check`
-on an `.mjs` file for modules. The native leg requests the
+on the module entry for modules. The native leg requests the
 [structured parser refusal](#read-a-native-parser-refusal). A passing native
 parse negative requires the expected error class, a matching refusal stage,
 consistent receipt and dispatch settings and empty guest streams. A parser
@@ -5232,6 +5282,13 @@ before interpreting a changed result. The runner checks the selected
 JavaScript trees for local edits and records both executable digests.
 It checks the checkout revision and binary digests again after execution.
 These checks do not attest how the binaries were built.
+
+Source hashes cover the UTF-8 bytes sent to each runtime. The runner
+preserves CR, CRLF, LF and Unicode separators in both tests and harness
+includes. For a `raw` case, compare the hash directly with the original
+file. For other cases the hash includes the assembled harness and any
+strict-mode directive. Opening a line-terminator test in a text editor
+that normalizes newlines can change the program under investigation.
 
 `provenance.engine_pin_source` distinguishes a revision embedded in the
 binary (`binary`) from an explicit `--franken-engine-commit` supplied for a
@@ -6174,6 +6231,84 @@ Hot-path discipline is enforced by `tests/hot_path_perf_budget_contract.rs`
 (feature `policy-engine`): performance budgets for the most-traveled
 paths are encoded as conformance assertions, and a regression fails CI.
 
+### What a second invocation can reuse
+
+A command-line tool that opens a file pays for more than the read. The
+worker may first have to parse the engine's implementation of `fs`, lower
+it to instructions, derive information-flow limits and determine which
+CommonJS names it exports. For a tool that reads a few bytes that work
+can dominate the entire command.
+
+On Linux the supervisor can give the worker a private directory for
+compiled **engine builtins**. The engine stores an immutable module
+factory in its third intermediate representation (IR3). The key binds
+the builtin, its syntax, the semantic lowering context, the import bounds
+and an executable fingerprint. A record also carries the IR schema,
+instruction locations, static flow ceilings and the work and memory
+accounting for the CommonJS export scan. A hit saves compilation. The
+worker still instantiates the module in the current realm, checks the
+import and capabilities, charges the guest budget and performs the read.
+
+Try reading a file, changing it, and reading it again. Each command
+launches its own worker. The output should progress from `a` to `ab`,
+with two different receipt IDs and one allowed effect in each ledger.
+
+```bash
+(
+  set -eu
+  bin="$(command -v franken-node)"
+  lab="$(mktemp -d)"
+  export XDG_STATE_HOME="$lab/state"
+  mkdir "$lab/project"
+  cd "$lab/project"
+  "$bin" init --profile balanced --out-dir . --json > "$lab/init.json"
+  cat > read.cjs <<'JS'
+const fs = require('fs');
+console.log(fs.readFileSync('input.txt', 'utf8'));
+JS
+  printf a > input.txt
+  "$bin" run read.cjs --policy balanced --runtime franken-engine --json > "$lab/first.json"
+  printf b >> input.txt
+  "$bin" run read.cjs --policy balanced --runtime franken-engine --json > "$lab/second.json"
+  jq '{output: .dispatch.captured_output.stdout, receipt: .receipt.receipt_id,
+       effects: .dispatch.host_effect_ledger.effect_count,
+       decision: .dispatch.host_effect_ledger.entries[0].receipt.policy_outcome.outcome}' \
+    "$lab/first.json" "$lab/second.json"
+)
+```
+
+The directory is `$XDG_STATE_HOME/franken-node/runtime-evidence/native-ir3-v1`
+when `XDG_STATE_HOME` is set. It must be an owned directory with mode
+`0700` under the protected state root. The supervisor ignores a caller's
+`FRANKEN_NATIVE_CACHE_DIR` when choosing this location. A checksum can
+detect a torn write. The directory's isolation is what keeps a project
+from supplying executable instructions.
+
+Set `FRANKEN_NATIVE_CACHE=0` on a run to measure with disk reuse disabled.
+Replay capture, independent replay and workers using child-process
+containment bypass disk reuse. An unavailable directory or a damaged
+record sends the worker through normal compilation. Application sources,
+live exports, file contents, permission decisions and receipts stay out
+of these records.
+
+### Why a short script opens the session inventory
+
+The supervisor checks whether an operator has fenced the project or
+an enclosing directory. It records an obligation before the worker can
+start, then records what happened when the worker stopped. This is how
+an operator can distinguish a finished script from one whose supervisor
+disappeared.
+
+The [admission transaction](crates/franken-node/src/ops/native_session_inventory.rs)
+reads the table names and kinds with `PRAGMA table_list`. In the ordinary
+three-table inventory this answers the schema question directly. Building
+a temporary representation of `sqlite_master` in the pinned storage
+engine can require looking through occupied database pages to find an
+unused root. A partial schema, a view or an extra table takes the full
+catalog query. Both paths still inspect the applicable drain rows and
+enforce capacity. The private file checks, signed records and durable
+commit remain part of the launch time.
+
 ### Live runtime benchmarks
 
 On Linux, `bench run` executes the current `franken-node` binary, Node.js
@@ -6222,6 +6357,57 @@ A verifier can recompute the hash over the report body; independently
 authenticating the producer or asserting a headline performance advantage
 requires additional evidence. Fixture reports remain explicitly labeled
 `fixture_only` and are not live runtime measurements.
+
+### Comparing a command with Node and Bun
+
+The [six-workload runner](scripts/bench_runtime_vs_node.py) measures
+separate process launches. Start at the repository root with three
+distinct executables on `PATH`. Use the same policy for each comparison.
+
+```bash
+out="$(mktemp -d)"
+python3 scripts/bench_runtime_vs_node.py \
+  --bin "$(command -v franken-node)" --node "$(command -v node)" \
+  --bun "$(command -v bun)" --require-bun --policy balanced \
+  --warmup 5 --runs 30 --out "$out/timings.json"
+jq -r '.workloads | to_entries[] | [.key, .value.verdict,
+  .value.franken_median_ms, .value.node_median_ms, .value.bun_median_ms,
+  .value.franken_vs_bun_median_ratio] | @tsv' "$out/timings.json"
+```
+
+| Workload | What the program does | Useful comparison |
+|---|---|---|
+| `hello` | Prints one line | Startup, admission and finalization |
+| `json_roundtrip` | Repeatedly serializes and parses 2,000 records | Object allocation, string handling and JSON processing |
+| `compute_loop` | Accumulates a modular sum over a million iterations | Arithmetic and interpreter dispatch |
+| `fs_read` | Loads `fs` and reads a 1 MiB UTF-8 file | Builtin compilation, filesystem effects and decoding |
+| `require_pkg` | Loads a local package and computes a checksum | CommonJS resolution and execution |
+| `loopback_http` | Gets a response from a local server | Network admission, callbacks and response handling |
+
+The first launch for each workload has its own `cold_start_ms` in
+`runtimes`. The workspace and private state belong to one campaign.
+Operating-system caches may already be warm. After the warmups the
+runner shuffles the three programs' launch order within every round
+using a recorded seed. It compares exact stdout bytes and requires
+successful exits. A failed warmup or measured attempt identifies the
+runtime, phase, iteration and completed sample counts. An invalid
+workload receives no speed ratio.
+
+Read `franken_vs_bun_median_ratio` as native time divided by Bun time.
+A value of 1.5 means a command took 50% longer than Bun at the median.
+Check `franken_vs_bun_ratio_ci95` to see how tightly the samples constrain
+that estimate. The HC-003 verdict uses the upper end of the **Node**
+median-ratio bootstrap interval, with a ceiling of 1.10 on every workload.
+The runner writes the report even when the ratio fails and returns exit
+code 1 in that case. An execution or provenance error can return 2.
+
+Compare the executable hashes and both compiled source revisions in
+`host` before comparing reports. The runner probes the product binary
+in an empty directory and checks executable hashes again after timing.
+`--franken-engine-commit` asserts the revision you expect to measure.
+A conflicting pin stops the measurement. The script can sign its
+report with the temporary workspace's receipt key or a caller-supplied
+`--signing-key`. Trust in the signer requires an independently known key.
 
 ---
 

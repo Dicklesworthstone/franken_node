@@ -3209,6 +3209,342 @@ pub(crate) fn canonicalize_value(value: &Value, path: &str) -> Result<Value, Rep
     }
 }
 
+/// Domain separator for canonical high-severity incident identity digests (bd-reality-20260923-26n9r.64).
+/// Mirrored byte-for-byte in `scripts/check_replay_coverage_gate.py`.
+pub const INCIDENT_IDENTITY_DIGEST_DOMAIN: &[u8] = b"franken_node_incident_identity_v1:";
+
+/// Maximum permitted future clock skew (seconds) for freshness-checked incident timestamps.
+pub const INCIDENT_COVERAGE_FUTURE_SKEW_SECS: i64 = 300;
+
+/// Deterministic classifier for early security/capability/policy denial failures that halt
+/// execution before a denied host-effect ledger entry is emitted (e.g., `capability denied: fs:write`).
+/// Ordinary non-security guest exceptions (e.g., `throw new Error('pure failure')`) return `false`.
+#[must_use]
+pub fn is_security_denial_execution_failure(failure: &str) -> bool {
+    let lower = failure.to_ascii_lowercase();
+    const SECURITY_DENIAL_MARKERS: &[&str] = &[
+        "capability denied",
+        "policy denied",
+        "permission denied",
+        "sandbox denied",
+        "sandbox violation",
+        "sandbox escape",
+        "egress denied",
+        "egress blocked",
+        "ssrf",
+        "information flow",
+        "ifc violation",
+        "ifc denied",
+        "trust gate",
+        "blocked by policy",
+        "quarantine",
+        "unauthorized",
+        "capability missing",
+        "host capability",
+        "forbidden by policy",
+    ];
+    SECURITY_DENIAL_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Canonical domain-separated SHA-256 identity digest binding an incident ID to its
+/// authenticated run receipt, receipt hash, and host-effect chain head.
+/// Mirrored byte-for-byte in `scripts/check_replay_coverage_gate.py`.
+#[must_use]
+pub fn compute_incident_identity_digest(
+    incident_id: &str,
+    run_receipt_id: Option<&str>,
+    receipt_hash: Option<&str>,
+    chain_head_hash: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(INCIDENT_IDENTITY_DIGEST_DOMAIN);
+    for field in [
+        incident_id,
+        run_receipt_id.unwrap_or(""),
+        receipt_hash.unwrap_or(""),
+        chain_head_hash.unwrap_or(""),
+    ] {
+        let bytes = field.as_bytes();
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_le_bytes());
+        hasher.update(bytes);
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// Returns true only when a captured incident package explicitly carries operator-declared
+/// `High` or `Critical` severity (never silently promoting unlabelled clean captures).
+#[must_use]
+pub fn is_manual_high_severity_incident(package: &IncidentEvidencePackage) -> bool {
+    if !matches!(
+        package.severity,
+        IncidentSeverity::High | IncidentSeverity::Critical
+    ) {
+        return false;
+    }
+    package
+        .initial_state_snapshot
+        .get("severity_declared_explicitly")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || package
+            .metadata
+            .tags
+            .iter()
+            .any(|tag| tag == "operator-severity-explicit")
+}
+
+/// Parse an RFC3339 UTC timestamp for incident window and freshness checks.
+pub fn parse_incident_rfc3339_utc(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("timestamp must be non-empty RFC3339 UTC".to_string());
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|err| format!("invalid RFC3339 timestamp `{trimmed}`: {err}"))
+}
+
+/// Check whether an optional incident timestamp falls inside `[since, until]`.
+pub fn check_incident_time_window(
+    timestamp_utc: Option<&str>,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<bool, String> {
+    if since.is_none() && until.is_none() {
+        return Ok(true);
+    }
+    let raw = timestamp_utc
+        .ok_or_else(|| "time-bounded evaluation requires a valid event timestamp".to_string())?;
+    let observed = parse_incident_rfc3339_utc(raw)?;
+    if let Some(lower) = since
+        && observed < lower
+    {
+        return Ok(false);
+    }
+    if let Some(upper) = until
+        && observed > upper
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Evaluate freshness against `now_utc` and `max_age_hours`. Rejects missing/malformed
+/// timestamps, future skew > 300s, and stale timestamps older than `max_age_hours`.
+pub fn evaluate_incident_freshness(
+    timestamp_utc: Option<&str>,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    max_age_hours: f64,
+) -> Result<f64, String> {
+    if !max_age_hours.is_finite() || max_age_hours <= 0.0 {
+        return Err(format!(
+            "max_age_hours must be finite and > 0 (got {max_age_hours})"
+        ));
+    }
+    let raw = timestamp_utc
+        .ok_or_else(|| "freshness check requires a valid event timestamp".to_string())?;
+    let observed = parse_incident_rfc3339_utc(raw)?;
+    let delta_secs = now_utc.signed_duration_since(observed).num_seconds();
+    if delta_secs < -INCIDENT_COVERAGE_FUTURE_SKEW_SECS {
+        return Err(format!(
+            "event timestamp `{raw}` is more than {INCIDENT_COVERAGE_FUTURE_SKEW_SECS}s in the future"
+        ));
+    }
+    let clamped_secs = i32::try_from(delta_secs.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX);
+    let age_secs = f64::from(clamped_secs);
+    let max_secs = max_age_hours * 3600.0;
+    if age_secs > max_secs {
+        return Err(format!(
+            "event timestamp `{raw}` is stale: age {:.2}h exceeds max_age_hours {:.2}h",
+            age_secs / 3600.0,
+            max_age_hours
+        ));
+    }
+    Ok(age_secs)
+}
+
+/// One distinct, deduplicated high-severity incident admitted into the coverage denominator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EligibleIncidentEntry {
+    pub incident_id: String,
+    pub run_receipt_id: Option<String>,
+    pub receipt_hash: Option<String>,
+    pub chain_head_hash: Option<String>,
+    pub event_timestamp_utc: Option<String>,
+    pub inclusion_reasons: std::collections::BTreeSet<String>,
+    pub merged_source_count: usize,
+}
+
+impl EligibleIncidentEntry {
+    #[must_use]
+    pub fn identity_digest(&self) -> String {
+        compute_incident_identity_digest(
+            &self.incident_id,
+            self.run_receipt_id.as_deref(),
+            self.receipt_hash.as_deref(),
+            self.chain_head_hash.as_deref(),
+        )
+    }
+}
+
+/// An authenticated event explicitly excluded from the high-severity denominator with reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedIncidentEvent {
+    pub source_id: String,
+    pub exclusion_reason: String,
+    pub event_timestamp_utc: Option<String>,
+}
+
+/// Canonical deduplicating population reconciler for `ops incident-coverage` (bd-reality-20260923-26n9r.64).
+///
+/// Guarantees that automatic run/decision signals, supervisor-observed denied sessions, and
+/// explicit manual high-severity captures/bundles for the same underlying execution reconcile
+/// onto ONE canonical denominator entry without double counting.
+#[derive(Debug, Default)]
+pub struct HighSeverityPopulationReconciler {
+    eligible: std::collections::BTreeMap<String, EligibleIncidentEntry>,
+    receipt_to_incident: std::collections::BTreeMap<String, String>,
+    chain_head_to_incident: std::collections::BTreeMap<String, String>,
+    excluded: std::collections::BTreeMap<String, ExcludedIncidentEvent>,
+    duplicate_events_deduplicated: usize,
+}
+
+impl HighSeverityPopulationReconciler {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn genesis_chain_head() -> String {
+        format!("sha256:{}", "0".repeat(64))
+    }
+
+    /// Admit or reconcile an eligible high-severity event into the canonical population.
+    pub fn admit_event(
+        &mut self,
+        canonical_incident_id: &str,
+        run_receipt_id: Option<&str>,
+        receipt_hash: Option<&str>,
+        chain_head_hash: Option<&str>,
+        event_timestamp_utc: Option<&str>,
+        reasons: &[&str],
+    ) {
+        let genesis = Self::genesis_chain_head();
+        let non_genesis_head = chain_head_hash.filter(|h| !h.is_empty() && *h != genesis);
+
+        // Resolve existing canonical entry by receipt_id, then non-genesis chain_head, then incident_id.
+        let resolved_id = run_receipt_id
+            .and_then(|rid| self.receipt_to_incident.get(rid).cloned())
+            .or_else(|| {
+                non_genesis_head.and_then(|head| self.chain_head_to_incident.get(head).cloned())
+            })
+            .unwrap_or_else(|| canonical_incident_id.to_string());
+
+        if let Some(rid) = run_receipt_id {
+            self.excluded.remove(rid);
+        }
+        self.excluded.remove(&resolved_id);
+
+        if let Some(existing) = self.eligible.get_mut(&resolved_id) {
+            self.duplicate_events_deduplicated =
+                self.duplicate_events_deduplicated.saturating_add(1);
+            existing.merged_source_count = existing.merged_source_count.saturating_add(1);
+            if existing.run_receipt_id.is_none()
+                && let Some(rid) = run_receipt_id
+            {
+                existing.run_receipt_id = Some(rid.to_string());
+            }
+            if existing.receipt_hash.is_none()
+                && let Some(hash) = receipt_hash
+            {
+                existing.receipt_hash = Some(hash.to_string());
+            }
+            if existing.chain_head_hash.is_none()
+                && let Some(head) = chain_head_hash
+            {
+                existing.chain_head_hash = Some(head.to_string());
+            }
+            if existing.event_timestamp_utc.is_none()
+                && let Some(ts) = event_timestamp_utc
+            {
+                existing.event_timestamp_utc = Some(ts.to_string());
+            }
+            for reason in reasons {
+                existing.inclusion_reasons.insert((*reason).to_string());
+            }
+        } else {
+            let mut inclusion_reasons = std::collections::BTreeSet::new();
+            for reason in reasons {
+                inclusion_reasons.insert((*reason).to_string());
+            }
+            self.eligible.insert(
+                resolved_id.clone(),
+                EligibleIncidentEntry {
+                    incident_id: resolved_id.clone(),
+                    run_receipt_id: run_receipt_id.map(str::to_string),
+                    receipt_hash: receipt_hash.map(str::to_string),
+                    chain_head_hash: chain_head_hash.map(str::to_string),
+                    event_timestamp_utc: event_timestamp_utc.map(str::to_string),
+                    inclusion_reasons,
+                    merged_source_count: 1,
+                },
+            );
+        }
+
+        if let Some(rid) = run_receipt_id {
+            self.receipt_to_incident
+                .insert(rid.to_string(), resolved_id.clone());
+        }
+        if let Some(head) = non_genesis_head {
+            self.chain_head_to_incident
+                .insert(head.to_string(), resolved_id);
+        }
+    }
+
+    /// Record an explicitly excluded event (ignored if that source_id is already admitted).
+    pub fn record_excluded(
+        &mut self,
+        source_id: &str,
+        exclusion_reason: &str,
+        event_timestamp_utc: Option<&str>,
+    ) {
+        if self.receipt_to_incident.contains_key(source_id) || self.eligible.contains_key(source_id)
+        {
+            return;
+        }
+        self.excluded
+            .entry(source_id.to_string())
+            .or_insert_with(|| ExcludedIncidentEvent {
+                source_id: source_id.to_string(),
+                exclusion_reason: exclusion_reason.to_string(),
+                event_timestamp_utc: event_timestamp_utc.map(str::to_string),
+            });
+    }
+
+    #[must_use]
+    pub fn eligible(&self) -> &std::collections::BTreeMap<String, EligibleIncidentEntry> {
+        &self.eligible
+    }
+
+    #[must_use]
+    pub fn excluded_events(&self) -> Vec<&ExcludedIncidentEvent> {
+        self.excluded.values().collect()
+    }
+
+    #[must_use]
+    pub fn duplicate_events_deduplicated(&self) -> usize {
+        self.duplicate_events_deduplicated
+    }
+
+    #[must_use]
+    pub fn canonical_incident_id_for_receipt(&self, receipt_id: &str) -> Option<&str> {
+        self.receipt_to_incident.get(receipt_id).map(String::as_str)
+    }
+}
+
 /// Hardening: bounded push to prevent unbounded growth of struct-field Vecs
 #[cfg(test)]
 pub(crate) fn push_bounded<T>(items: &mut Vec<T>, item: T, cap: usize) {
@@ -6394,5 +6730,163 @@ mod proptest_replay_bundle_invariants {
         assert!(final_guard.contains(&0), "data should include 0");
         assert!(final_guard.contains(&1), "data should include 1");
         assert!(final_guard.contains(&2), "data should include 2");
+    }
+
+    #[test]
+    fn incident_identity_digest_cross_language_parity_pin_r64() {
+        let digest = compute_incident_identity_digest(
+            "INC-RUN-r64-pin",
+            Some("rcpt-001"),
+            Some("sha256:aaaa"),
+            Some("sha256:0000"),
+        );
+        assert_eq!(
+            digest, "sha256:d3ee3e2f790ad2c6210f864ee13cf112f14c3cc7b2d493e1b321132da41a4739",
+            "incident identity digest must match Python cross-language pin"
+        );
+    }
+
+    #[test]
+    fn incident_eligibility_classifies_early_fs_write_denial_and_excludes_pure_js_error_r64() {
+        assert!(is_security_denial_execution_failure(
+            "Engine execution failed during execution: Native execution failed: interpreter: capability denied: fs:write"
+        ));
+        assert!(is_security_denial_execution_failure(
+            "policy denied outbound egress to metadata endpoint"
+        ));
+        assert!(is_security_denial_execution_failure(
+            "sandbox violation: write outside root"
+        ));
+        assert!(!is_security_denial_execution_failure(
+            "Uncaught Error: pure failure"
+        ));
+        assert!(!is_security_denial_execution_failure(
+            "ReferenceError: foo is not defined"
+        ));
+    }
+
+    #[test]
+    fn incident_reconciler_deduplicates_automatic_manual_and_supervisor_events_r64() {
+        let mut reconciler = HighSeverityPopulationReconciler::new();
+        let genesis = format!("sha256:{}", "0".repeat(64));
+        let nonempty_head = format!("sha256:{}", "ab".repeat(32));
+
+        // 1. Clean native run excluded initially, then explicitly promoted by operator -> admitted ONCE, removed from excluded.
+        reconciler.record_excluded(
+            "rcpt-clean-promoted",
+            "clean_native_run_no_high_severity_signal",
+            Some("2026-12-13T15:00:00Z"),
+        );
+        assert_eq!(reconciler.excluded_events().len(), 1);
+        reconciler.admit_event(
+            "INC-RUN-clean-promoted",
+            Some("rcpt-clean-promoted"),
+            Some("sha256:cleanhash"),
+            Some(&genesis),
+            Some("2026-12-13T15:00:00Z"),
+            &["manual_high_severity_promotion"],
+        );
+        assert_eq!(reconciler.excluded_events().len(), 0);
+        assert_eq!(reconciler.eligible().len(), 1);
+
+        // 2. Early fs:write denial seen across receipt, durable decision, AND explicit manual high capture -> counted ONCE.
+        reconciler.admit_event(
+            "INC-RUN-fswrite",
+            Some("rcpt-fswrite"),
+            Some("sha256:fshash"),
+            Some(&genesis),
+            Some("2026-12-13T15:05:00Z"),
+            &["early_security_or_capability_denial"],
+        );
+        reconciler.admit_event(
+            "INC-RUN-fswrite",
+            Some("rcpt-fswrite"),
+            Some("sha256:fshash"),
+            Some(&genesis),
+            Some("2026-12-13T15:05:00Z"),
+            &["early_security_or_capability_denial"],
+        );
+        reconciler.admit_event(
+            "INC-MANUAL-ALIAS-fswrite",
+            Some("rcpt-fswrite"),
+            Some("sha256:fshash"),
+            Some(&genesis),
+            Some("2026-12-13T15:05:00Z"),
+            &["manual_high_severity_promotion"],
+        );
+
+        // 3. Denied host effect seen across receipt + supervisor observation (different incident_id helper) -> counted ONCE.
+        reconciler.admit_event(
+            "INC-RUN-abababababababab",
+            Some("rcpt-ssrf"),
+            Some("sha256:ssrfhash"),
+            Some(&nonempty_head),
+            Some("2026-12-13T15:10:00Z"),
+            &["denied_host_effect", "ssrf_violation"],
+        );
+        reconciler.admit_event(
+            "INC-RUN-abababababababab",
+            None,
+            None,
+            Some(&nonempty_head),
+            None,
+            &["supervisor_denied_effect_session"],
+        );
+
+        // 4. Genuine excluded non-security failure remains excluded.
+        reconciler.record_excluded(
+            "rcpt-pure-fail",
+            "non_security_runtime_failure",
+            Some("2026-12-13T15:12:00Z"),
+        );
+
+        assert_eq!(reconciler.eligible().len(), 3);
+        assert_eq!(reconciler.duplicate_events_deduplicated(), 3);
+        assert_eq!(reconciler.excluded_events().len(), 1);
+        let fswrite = reconciler
+            .eligible()
+            .get("INC-RUN-fswrite")
+            .expect("fs:write reconciled under canonical id");
+        assert!(
+            fswrite
+                .inclusion_reasons
+                .contains("early_security_or_capability_denial")
+        );
+        assert!(
+            fswrite
+                .inclusion_reasons
+                .contains("manual_high_severity_promotion")
+        );
+        assert_eq!(fswrite.merged_source_count, 3);
+    }
+
+    #[test]
+    fn incident_time_window_and_freshness_reject_stale_future_and_missing_timestamps_r64() {
+        let now = parse_incident_rfc3339_utc("2026-12-13T16:00:00Z").expect("now");
+        let since = parse_incident_rfc3339_utc("2026-12-13T12:00:00Z").expect("since");
+        let until = parse_incident_rfc3339_utc("2026-12-13T16:30:00Z").expect("until");
+
+        assert_eq!(
+            check_incident_time_window(Some("2026-12-13T15:00:00Z"), Some(since), Some(until)),
+            Ok(true)
+        );
+        assert_eq!(
+            check_incident_time_window(Some("2026-12-13T11:59:59Z"), Some(since), Some(until)),
+            Ok(false)
+        );
+        assert!(check_incident_time_window(None, Some(since), None).is_err());
+
+        assert!(evaluate_incident_freshness(Some("2026-12-13T14:00:00Z"), now, 6.0).is_ok());
+        assert!(
+            evaluate_incident_freshness(Some("2026-12-13T08:00:00Z"), now, 6.0)
+                .unwrap_err()
+                .contains("stale")
+        );
+        assert!(
+            evaluate_incident_freshness(Some("2026-12-13T16:10:00Z"), now, 6.0)
+                .unwrap_err()
+                .contains("in the future")
+        );
+        assert!(evaluate_incident_freshness(None, now, 6.0).is_err());
     }
 }
