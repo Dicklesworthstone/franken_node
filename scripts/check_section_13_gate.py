@@ -826,6 +826,12 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Output JSON")
     parser.add_argument("--self-test", action="store_true", help="Run gate self-test")
     parser.add_argument("--no-exec", action="store_true", help="Skip executing scripts/unit tests")
+    parser.add_argument("--no-write", action="store_true", help="Do not overwrite Section 13 report/summary files")
+    parser.add_argument(
+        "--candidate-qualification",
+        action="store_true",
+        help="Join Section 13 with Sections 14-16, Charter H1-H7, /dsr identity, and all 23 claims (bd-reality-20260923-26n9r.90)",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -845,7 +851,18 @@ def main() -> int:
             print(f"self_test verdict: {payload['verdict']}")
         return 0 if ok else 1
 
-    report = build_report(execute=not args.no_exec, write_outputs=True)
+    report = build_report(execute=not args.no_exec, write_outputs=not args.no_write)
+    gate_ok = bool(report["gate_pass"])
+    if args.candidate_qualification:
+        from scripts import check_candidate_qualification as cq
+
+        decision = cq.build_candidate_decision(
+            section_13_report=report,
+            execute_sections=False,
+        )
+        report["candidate_qualification"] = decision
+        gate_ok = gate_ok and bool(decision["candidate_qualified"])
+
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -854,13 +871,21 @@ def main() -> int:
             f"({report['section_beads_verified']}/{report['section_beads_expected']} beads, "
             f"quantitative {report['quantitative_targets_passing']}/{report['quantitative_targets_total']})"
         )
+        if "candidate_qualification" in report:
+            cq_dec = report["candidate_qualification"]
+            print(
+                f"Candidate qualification: {cq_dec['decision_verdict']} "
+                f"(headlines={cq_dec['headline_outcomes_qualified']}/{cq_dec['headline_outcomes_total']}, "
+                f"sections={cq_dec['sections_qualified']}/{cq_dec['sections_total']}, "
+                f"claims={cq_dec['claims_reconciled_total']}/23)"
+            )
         for gate in report["gate_checks"]:
             print(f"- {gate['id']}: {gate['status']}")
         if report["gaps"]:
             print("Open gaps:")
             for gap in report["gaps"]:
                 print(f"  - {gap['bead']}: {gap['remediation']}")
-    return 0 if report["gate_pass"] else 1
+    return 0 if gate_ok else 1
 
 
 if __name__ == "__main__":

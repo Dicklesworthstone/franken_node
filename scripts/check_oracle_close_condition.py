@@ -2190,6 +2190,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--expected-release-run-url")
     parser.add_argument("--max-age-hours", type=float)
     parser.add_argument("--section-14-report", type=Path)
+    parser.add_argument("--candidate-qualification-report", type=Path)
     parser.add_argument("--jsonl-out", type=Path)
     args = parser.parse_args(argv)
 
@@ -2382,6 +2383,76 @@ def verify_section_14_benchmark_report(
         "classification": classification,
         "same_version_different_digest_families": same_version_different_digest_families,
         "dsr_view": dsr_view,
+        "errors": errors,
+    }
+
+
+def verify_candidate_qualification_for_dsr(
+    report_path: Path,
+    *,
+    expected_binary_sha256: str | None = None,
+    expected_commit: str | None = None,
+) -> dict:
+    """Authenticate a unified candidate-qualification decision report for /dsr release consumers."""
+    from scripts import check_candidate_qualification as cq
+
+    if not report_path.is_file():
+        return {
+            "present": False,
+            "decision_verdict": "BLOCKED",
+            "candidate_qualified": False,
+            "errors": [f"candidate qualification report not found: {report_path}"],
+        }
+    try:
+        decision = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        return {
+            "present": True,
+            "decision_verdict": "BLOCKED",
+            "candidate_qualified": False,
+            "errors": [f"candidate qualification report malformed JSON: {err}"],
+        }
+    if not isinstance(decision, dict):
+        return {
+            "present": True,
+            "decision_verdict": "BLOCKED",
+            "candidate_qualified": False,
+            "errors": ["candidate qualification report root must be JSON object"],
+        }
+
+    errors = list(cq.verify_decision_integrity(decision))
+    cand = ((decision.get("paths") or {}).get("candidate")) or {}
+    if expected_binary_sha256:
+        actual_sha = cand.get("binary_sha256")
+        if not actual_sha or str(actual_sha).lower() != str(expected_binary_sha256).lower():
+            errors.append(
+                f"candidate binary_sha256 ({actual_sha}) != expected /dsr ({expected_binary_sha256})"
+            )
+    if expected_commit:
+        actual_commit = cand.get("product_commit")
+        if not actual_commit or not str(expected_commit).lower().startswith(str(actual_commit).lower()):
+            errors.append(
+                f"candidate product_commit ({actual_commit}) != expected /dsr ({expected_commit})"
+            )
+    if decision.get("rollback_detected"):
+        errors.append(f"rollback detected: {decision.get('rollback_reasons')}")
+    if decision.get("contradictions"):
+        errors.append(f"contradictions detected: {decision.get('contradictions')}")
+    if not decision.get("candidate_qualified"):
+        errors.append(
+            f"candidate qualification blocked: required_failures={decision.get('required_failures')}"
+        )
+
+    qualified = len(errors) == 0 and bool(decision.get("candidate_qualified"))
+    return {
+        "present": True,
+        "schema_version": decision.get("schema_version"),
+        "report_digest": decision.get("report_digest"),
+        "decision_verdict": "QUALIFIED" if qualified else "BLOCKED",
+        "candidate_qualified": qualified,
+        "headline_outcomes_qualified": decision.get("headline_outcomes_qualified"),
+        "sections_qualified": decision.get("sections_qualified"),
+        "claims_reconciled_total": decision.get("claims_reconciled_total"),
         "errors": errors,
     }
 
@@ -2622,6 +2693,22 @@ def main(argv: list[str] | None = None):
                 }
             )
 
+    candidate_qualification = None
+    if args.candidate_qualification_report is not None:
+        candidate_qualification = verify_candidate_qualification_for_dsr(
+            args.candidate_qualification_report,
+            expected_binary_sha256=args.expected_binary_sha256,
+            expected_commit=expected_node,
+        )
+        if not candidate_qualification["candidate_qualified"]:
+            failing.append(
+                {
+                    "dimension": "candidate_qualification",
+                    "label": "Unified Charter H1-H7 + Sections 13-16 Candidate Qualification",
+                    "reason": "; ".join(candidate_qualification["errors"]),
+                }
+            )
+
     verdict = "PASS" if not failing else "FAIL"
 
     report = {
@@ -2650,6 +2737,7 @@ def main(argv: list[str] | None = None):
         "dsr_receipt": str(args.dsr_receipt) if args.release_mode else None,
         "dsr_verification": dsr_verification if args.release_mode else None,
         "section_14_qualification": section_14_qualification,
+        "candidate_qualification": candidate_qualification,
         "dimensions": {
             k: {
                 "present": v["present"],
