@@ -4534,6 +4534,79 @@ fn native_hashbang_terminators_preserve_actual_commonjs_loads() {
 }
 
 #[test]
+fn native_bounded_fs_imports_record_and_replay_only_authorized_reads() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let workspace = profile_selection_workspace(Some("balanced"));
+    let data = workspace.path().join("input.txt");
+    for (name, source) in [
+        (
+            "default.mjs",
+            "import fs from 'node:fs'; console.log(fs.readFileSync('input.txt', 'utf8'));",
+        ),
+        (
+            "named.mjs",
+            "import { readFileSync as read } from 'fs'; console.log(read('input.txt', 'utf8'));",
+        ),
+    ] {
+        std::fs::write(&data, name).unwrap();
+        std::fs::write(workspace.path().join(name), source).unwrap();
+        let (run, report) = run_workspace_json(
+            workspace.path(),
+            &[
+                "run",
+                name,
+                "--runtime",
+                "franken-engine",
+                "--frozen-modules",
+                "--capture-replay",
+                "--json",
+            ],
+        );
+        assert_eq!(run.exit_code, Some(0), "{name}: {report}");
+        assert_eq!(
+            report["dispatch"]["captured_output"]["stdout"],
+            format!("{name}\n")
+        );
+        let ledger = &report["dispatch"]["host_effect_ledger"];
+        assert_eq!(ledger["effect_count"], 1);
+        assert_eq!(
+            ledger["entries"][0]["receipt"]["policy_outcome"]["outcome"],
+            "allowed"
+        );
+        let capture: NativeReplayCapture =
+            serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+        std::fs::write(&data, "different live bytes").unwrap();
+        let replay = reexecute(&capture).unwrap();
+        assert!(replay.matched && replay.host_effects_match && replay.console_match);
+    }
+
+    std::fs::write(
+        workspace.path().join("deny.mjs"),
+        "import fs from 'node:fs'; fs.writeFileSync('input.txt', 'unexpected');",
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        workspace.path(),
+        &[
+            "run",
+            "deny.mjs",
+            "--runtime",
+            "franken-engine",
+            "--frozen-modules",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(1), "{report}");
+    assert_eq!(report["success"], false);
+    assert!(report["error"].as_str().unwrap().contains("fs:write"));
+    assert_eq!(
+        std::fs::read_to_string(data).unwrap(),
+        "different live bytes"
+    );
+}
+
+#[test]
 fn native_readable_chunk_boundaries_match_current_node_and_bun_in_replay() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
