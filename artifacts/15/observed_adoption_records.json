@@ -1,0 +1,20 @@
+{
+  "schema_version": "franken-node/section-15-observed-adoption/v1",
+  "bead_id": "bd-reality-20260923-26n9r.82",
+  "section": "15",
+  "generated_at": "2026-12-13T00:00:00Z",
+  "production_outcome_owner": {
+    "bead_id": "bd-tenx3.6",
+    "artifact_path": "artifacts/adoption/ibd_production_use.json",
+    "note": "Three independent production operators using three distinct capabilities each remain owned separately by bd-tenx3.6."
+  },
+  "honesty_policy": [
+    "Counts are derived exclusively from distinct, consented, non-revoked, non-fixture observed participant records.",
+    "Rust enum definitions, partner-tier templates, synthetic github.com/example/* cohort fixtures, and template case-study summaries never qualify.",
+    "Never fabricate or solicit external participant records as a test; empty arrays honestly report zero observed participants until real signed records arrive."
+  ],
+  "signed_extensions": [],
+  "cohort_migrations": [],
+  "active_partners": [],
+  "case_studies": []
+}

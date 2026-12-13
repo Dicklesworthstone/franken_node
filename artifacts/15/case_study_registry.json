@@ -1,17 +1,23 @@
 {
   "schema_version": "csc-v1.0",
-  "generated_at": "2026-02-22T00:00:00Z",
+  "reconciliation_bead": "bd-reality-20260923-26n9r.82",
+  "generated_at": "2026-12-13T00:00:00Z",
+  "evidence_note": "The three historical 2026-02-22 case studies below are anonymized template summaries retained for bd-cv49 schema contract continuity (evidence_class=template_fixture_summary, consent.granted=false). Observed consented external case studies are tracked separately in artifacts/15/observed_adoption_records.json; production operator adoption remains owned by bd-tenx3.6 (artifacts/adoption/ibd_production_use.json).",
   "summary": {
     "total_case_studies": 3,
+    "observed_consented_case_studies": 0,
     "security_improvement_case_studies": 2,
     "reviewed_case_studies": 3,
     "website_published_case_studies": 3,
     "industry_submissions": 1,
+    "conference_proposals": 1,
     "overall_verdict": true
   },
   "case_studies": [
     {
       "case_study_id": "cs-001",
+      "evidence_class": "template_fixture_summary",
+      "event_type": "case_study_summary_fixture",
       "title": "FinTech SaaS Control Plane Hardening",
       "organization_type": "SaaS",
       "industry": "FinTech",
@@ -29,17 +35,42 @@
       "security_improvement_bps": 6111,
       "incident_response_improvement_bps": 6071,
       "deployment_frequency_improvement_bps": 16666,
+      "consent": {
+        "granted": false,
+        "revoked": false,
+        "scope": "none",
+        "consent_record_id": null,
+        "consented_at": null
+      },
+      "publication_evidence": {
+        "reviewed_by_featured_org": true,
+        "reviewed_at": "2026-02-01T15:00:00Z",
+        "published_on_project_website": true,
+        "url": "https://franken-node.dev/case-studies/fintech-control-plane",
+        "publication_digest": null
+      },
+      "venue_evidence": {
+        "submission_kind": "industry_publication",
+        "submitted": true,
+        "venue_name": "SRE Journal",
+        "venue_type": "industry_journal",
+        "submission_receipt_digest": null
+      },
       "publication_status": {
         "reviewed_by_featured_org": true,
         "reviewed_at": "2026-02-01T15:00:00Z",
         "published_on_project_website": true,
         "submitted_to_industry_publication": true,
-        "industry_publication_name": "SRE Journal"
+        "industry_publication_name": "SRE Journal",
+        "submitted_to_conference_cfp": false,
+        "conference_cfp_venue": null
       },
       "url": "https://franken-node.dev/case-studies/fintech-control-plane"
     },
     {
       "case_study_id": "cs-002",
+      "evidence_class": "template_fixture_summary",
+      "event_type": "case_study_summary_fixture",
       "title": "Marketplace Runtime Migration Under Active Threat Model",
       "organization_type": "Platform Team",
       "industry": "E-commerce",
@@ -57,17 +88,42 @@
       "security_improvement_bps": 5217,
       "incident_response_improvement_bps": 5833,
       "deployment_frequency_improvement_bps": 12500,
+      "consent": {
+        "granted": false,
+        "revoked": false,
+        "scope": "none",
+        "consent_record_id": null,
+        "consented_at": null
+      },
+      "publication_evidence": {
+        "reviewed_by_featured_org": true,
+        "reviewed_at": "2026-02-04T11:30:00Z",
+        "published_on_project_website": true,
+        "url": "https://franken-node.dev/case-studies/marketplace-threat-model",
+        "publication_digest": null
+      },
+      "venue_evidence": {
+        "submission_kind": "conference_cfp_proposal",
+        "submitted": true,
+        "venue_name": "Conference CFP (unassigned venue)",
+        "venue_type": "conference_cfp",
+        "submission_receipt_digest": null
+      },
       "publication_status": {
         "reviewed_by_featured_org": true,
         "reviewed_at": "2026-02-04T11:30:00Z",
         "published_on_project_website": true,
         "submitted_to_industry_publication": false,
-        "industry_publication_name": null
+        "industry_publication_name": null,
+        "submitted_to_conference_cfp": true,
+        "conference_cfp_venue": "Conference CFP (unassigned venue)"
       },
       "url": "https://franken-node.dev/case-studies/marketplace-threat-model"
     },
     {
       "case_study_id": "cs-003",
+      "evidence_class": "template_fixture_summary",
+      "event_type": "case_study_summary_fixture",
       "title": "Healthcare Integrations: Deterministic Incident Replay Adoption",
       "organization_type": "Enterprise Integration",
       "industry": "Healthcare",
@@ -85,12 +141,35 @@
       "security_improvement_bps": 0,
       "incident_response_improvement_bps": 4666,
       "deployment_frequency_improvement_bps": 15000,
+      "consent": {
+        "granted": false,
+        "revoked": false,
+        "scope": "none",
+        "consent_record_id": null,
+        "consented_at": null
+      },
+      "publication_evidence": {
+        "reviewed_by_featured_org": true,
+        "reviewed_at": "2026-02-07T09:10:00Z",
+        "published_on_project_website": true,
+        "url": "https://franken-node.dev/case-studies/healthcare-replay-adoption",
+        "publication_digest": null
+      },
+      "venue_evidence": {
+        "submission_kind": "none",
+        "submitted": false,
+        "venue_name": null,
+        "venue_type": null,
+        "submission_receipt_digest": null
+      },
       "publication_status": {
         "reviewed_by_featured_org": true,
         "reviewed_at": "2026-02-07T09:10:00Z",
         "published_on_project_website": true,
         "submitted_to_industry_publication": false,
-        "industry_publication_name": null
+        "industry_publication_name": null,
+        "submitted_to_conference_cfp": false,
+        "conference_cfp_venue": null
       },
       "url": "https://franken-node.dev/case-studies/healthcare-replay-adoption"
     }

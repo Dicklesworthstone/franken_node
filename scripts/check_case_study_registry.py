@@ -168,6 +168,36 @@ def _checks():
     summary_verdict = registry.get("summary", {}).get("overall_verdict")
     add("summary_verdict_true", summary_verdict is True, str(summary_verdict))
 
+    separated_fields = {"event_type", "consent", "publication_evidence", "venue_evidence"}
+    all_separated = bool(case_studies) and all(
+        separated_fields.issubset(set(cs.keys())) for cs in case_studies
+    )
+    add(
+        "separated_consent_publication_venue_fields",
+        all_separated,
+        "event_type, consent, publication_evidence, venue_evidence separated on all case studies",
+    )
+
+    doc_text = _read(DOC_PAGE) if os.path.isfile(DOC_PAGE) else ""
+    cs002 = next(
+        (cs for cs in case_studies if str(cs.get("case_study_id", "")).lower() == "cs-002"),
+        None,
+    )
+    cs002_ok = (
+        isinstance(cs002, dict)
+        and cs002.get("publication_status", {}).get("submitted_to_industry_publication") is False
+        and cs002.get("publication_status", {}).get("submitted_to_conference_cfp") is True
+        and cs002.get("venue_evidence", {}).get("submission_kind") == "conference_cfp_proposal"
+        and bool(str(cs002.get("venue_evidence", {}).get("venue_name") or "").strip())
+        and "conference_cfp_proposal" in doc_text
+        and "submitted_to_industry_publication = false" in doc_text
+    )
+    add(
+        "cs002_doc_registry_reconciled",
+        cs002_ok,
+        "CS-002 conference CFP proposal and industry flag reconciled between doc and registry",
+    )
+
     rust_test_count = len(re.findall(r"#\[test\]", src))
     add("rust_test_coverage", rust_test_count >= 24, f"{rust_test_count} tests")
 

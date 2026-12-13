@@ -1,58 +1,403 @@
 {
+  "schema_version": "franken-node/section-15-gate/v2",
   "bead_id": "bd-2nre",
   "section": "15",
-  "title": "Section-wide verification gate: comprehensive unit+e2e+logging",
-  "generated_at": "2026-03-09T07:46:38.360235+00:00",
-  "verdict": "PASS",
-  "gate_pass": true,
+  "title": "Section-wide verification gate: readiness vs observed ecosystem adoption",
+  "generated_at": "2026-12-13T19:27:44Z",
+  "verdict": "FAIL",
+  "gate_pass": false,
+  "readiness_verdict": "PASS",
+  "readiness_pass": true,
+  "observed_adoption_verdict": "FAIL",
+  "observed_adoption_pass": false,
   "beads_expected": 8,
   "beads_verified": 8,
   "beads_passing": 8,
-  "pillar_checks_passing": 7,
+  "pillar_checks_passing": 5,
   "pillar_checks_total": 7,
-  "adoption_metrics_passing": 4,
-  "adoption_metrics_total": 4,
+  "adoption_metrics_passing": 0,
+  "adoption_metrics_total": 5,
   "adoption_metrics": [
     {
       "id": "ADOPT-15-EXTENSION-COUNT",
       "metric": "extension_count",
-      "target": ">= 1 extension unit tracked by signed registry",
-      "measured": 4,
+      "target": ">= 1 distinct consented signed extension with traced activation and monitoring",
+      "measured": 0,
       "required": 1,
-      "pass": true,
-      "source": "bd-209w check `extension_statuses`"
+      "pass": false,
+      "source": "observed_adoption_records.json signed_extensions (deduplicated, consented, non-revoked)"
     },
     {
       "id": "ADOPT-15-MIGRATION-KIT-USAGE",
       "metric": "migration_kit_usage",
-      "target": ">= 5 cohort migrations represented",
-      "measured": 10,
+      "target": ">= 5 distinct consented cohort migrations with migration-kit completion evidence",
+      "measured": 0,
       "required": 5,
-      "pass": true,
-      "source": "artifacts/15/migration_cohort_results.json aggregate.cohort_size"
+      "pass": false,
+      "source": "observed_adoption_records.json cohort_migrations (non-fixture, kit-verified)"
+    },
+    {
+      "id": "ADOPT-15-OBSERVED-ARCHETYPES",
+      "metric": "observed_archetypes",
+      "target": ">= 5 distinct archetypes across completed consented cohort migrations",
+      "measured": 0,
+      "required": 5,
+      "pass": false,
+      "source": "distinct archetypes across qualifying cohort_migrations"
     },
     {
       "id": "ADOPT-15-PARTNER-COUNT",
       "metric": "partner_count",
-      "target": ">= 1 active partner program unit tracked",
-      "measured": 5,
+      "target": ">= 1 active independent consented partner",
+      "measured": 0,
       "required": 1,
-      "pass": true,
-      "source": "bd-31tg check `partner_tiers`"
+      "pass": false,
+      "source": "observed_adoption_records.json active_partners (independent, active, non-revoked)"
     },
     {
       "id": "ADOPT-15-CASE-STUDY-COUNT",
       "metric": "case_study_count",
-      "target": ">= 3 published case studies",
-      "measured": 3,
+      "target": ">= 3 reviewed published consented case studies (>= 2 measured improvements, >= 1 documented external submission)",
+      "measured": 0,
       "required": 3,
-      "pass": true,
-      "source": "artifacts/15/case_study_registry.json summary.total_case_studies"
+      "measured_improvements_ge2_studies": 0,
+      "required_improvements_ge2_studies": 2,
+      "documented_external_submissions": 0,
+      "required_documented_external_submissions": 1,
+      "industry_submissions": 0,
+      "conference_proposals": 0,
+      "pass": false,
+      "source": "observed_adoption_records.json + case_study_registry.json (consented, reviewed, non-fixture)"
     }
   ],
+  "observed_adoption": {
+    "ledger_path": "/data/projects/franken_node/artifacts/15/observed_adoption_records.json",
+    "ledger_digest": "sha256:f81d2199ab2960173059a5b7309642366861dc31e46949984119c7d957666902",
+    "ledger_errors": [],
+    "counts": {
+      "signed_extensions": 0,
+      "cohort_migrations": 0,
+      "observed_archetypes": 0,
+      "active_partners": 0,
+      "published_case_studies": 0,
+      "studies_with_two_plus_improvements": 0,
+      "documented_external_submissions": 0,
+      "industry_submissions": 0,
+      "conference_proposals": 0
+    },
+    "qualifying_extensions": [],
+    "qualifying_migrations": [],
+    "qualifying_archetypes": [],
+    "qualifying_partners": [],
+    "qualifying_case_studies": [],
+    "metrics": [
+      {
+        "id": "ADOPT-15-EXTENSION-COUNT",
+        "metric": "extension_count",
+        "target": ">= 1 distinct consented signed extension with traced activation and monitoring",
+        "measured": 0,
+        "required": 1,
+        "pass": false,
+        "source": "observed_adoption_records.json signed_extensions (deduplicated, consented, non-revoked)"
+      },
+      {
+        "id": "ADOPT-15-MIGRATION-KIT-USAGE",
+        "metric": "migration_kit_usage",
+        "target": ">= 5 distinct consented cohort migrations with migration-kit completion evidence",
+        "measured": 0,
+        "required": 5,
+        "pass": false,
+        "source": "observed_adoption_records.json cohort_migrations (non-fixture, kit-verified)"
+      },
+      {
+        "id": "ADOPT-15-OBSERVED-ARCHETYPES",
+        "metric": "observed_archetypes",
+        "target": ">= 5 distinct archetypes across completed consented cohort migrations",
+        "measured": 0,
+        "required": 5,
+        "pass": false,
+        "source": "distinct archetypes across qualifying cohort_migrations"
+      },
+      {
+        "id": "ADOPT-15-PARTNER-COUNT",
+        "metric": "partner_count",
+        "target": ">= 1 active independent consented partner",
+        "measured": 0,
+        "required": 1,
+        "pass": false,
+        "source": "observed_adoption_records.json active_partners (independent, active, non-revoked)"
+      },
+      {
+        "id": "ADOPT-15-CASE-STUDY-COUNT",
+        "metric": "case_study_count",
+        "target": ">= 3 reviewed published consented case studies (>= 2 measured improvements, >= 1 documented external submission)",
+        "measured": 0,
+        "required": 3,
+        "measured_improvements_ge2_studies": 0,
+        "required_improvements_ge2_studies": 2,
+        "documented_external_submissions": 0,
+        "required_documented_external_submissions": 1,
+        "industry_submissions": 0,
+        "conference_proposals": 0,
+        "pass": false,
+        "source": "observed_adoption_records.json + case_study_registry.json (consented, reviewed, non-fixture)"
+      }
+    ],
+    "audit_records": [
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:213a45500794b263",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:c78ef1cef1360a6a",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:a3fdf5a01d37c869",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:130b7388fc0a59dd",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:10c17a5f21a8893d",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:2ba354a8613235e0",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:28b97b4ca4bc44be",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:f349aeaf1e59d334",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:24aae2362abd3e94",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "cohort_migration",
+        "pseudonymous_id": "anon:84ee4fff6c28f162",
+        "event_type": null,
+        "version": "unknown",
+        "observed_at": "2026-02-22T00:52:00Z",
+        "source_digest": "sha256:79de48271fad47608931febd2668086ca5b1e52a7f5cda43771863464b3922b2",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:None",
+          "missing_consent_object",
+          "fixture_or_example_repo",
+          "missing_kit_completion_evidence"
+        ]
+      },
+      {
+        "record_kind": "published_case_study",
+        "pseudonymous_id": "anon:6c6f90a488da961c",
+        "event_type": "case_study_summary_fixture",
+        "version": "csc-v1.0",
+        "observed_at": "2026-02-01T15:00:00Z",
+        "source_digest": "sha256:75a342bf73004be2f48ad046c78b9c66d75184c88baf47071e961d1d51ac628e",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:case_study_summary_fixture",
+          "disallowed_evidence_class:template_fixture_summary",
+          "consent_not_granted",
+          "missing_consent_record_id",
+          "invalid_date:consent.consented_at",
+          "missing_publication_digest"
+        ]
+      },
+      {
+        "record_kind": "published_case_study",
+        "pseudonymous_id": "anon:80dc154ac66932a7",
+        "event_type": "case_study_summary_fixture",
+        "version": "csc-v1.0",
+        "observed_at": "2026-02-04T11:30:00Z",
+        "source_digest": "sha256:75a342bf73004be2f48ad046c78b9c66d75184c88baf47071e961d1d51ac628e",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:case_study_summary_fixture",
+          "disallowed_evidence_class:template_fixture_summary",
+          "consent_not_granted",
+          "missing_consent_record_id",
+          "invalid_date:consent.consented_at",
+          "missing_publication_digest"
+        ]
+      },
+      {
+        "record_kind": "published_case_study",
+        "pseudonymous_id": "anon:be0b2a94a4491b56",
+        "event_type": "case_study_summary_fixture",
+        "version": "csc-v1.0",
+        "observed_at": "2026-02-07T09:10:00Z",
+        "source_digest": "sha256:75a342bf73004be2f48ad046c78b9c66d75184c88baf47071e961d1d51ac628e",
+        "outcome": "rejected",
+        "rejection_reasons": [
+          "disallowed_event_type:case_study_summary_fixture",
+          "disallowed_evidence_class:template_fixture_summary",
+          "consent_not_granted",
+          "missing_consent_record_id",
+          "invalid_date:consent.consented_at",
+          "missing_publication_digest"
+        ]
+      }
+    ]
+  },
+  "case_study_reconciliation": {
+    "pass": true,
+    "errors": [],
+    "registry_digest": "sha256:75a342bf73004be2f48ad046c78b9c66d75184c88baf47071e961d1d51ac628e",
+    "doc_digest": "sha256:4128bb3da22bb9ded754a87525a485b0edd8353483a1234782d9b174cc2ae13f",
+    "template_case_studies_count": 3
+  },
+  "production_outcome_owner": {
+    "owner_bead": "bd-tenx3.6",
+    "artifact_path": "artifacts/adoption/ibd_production_use.json",
+    "artifact_digest": "sha256:1de7b931739e44fd166d1bf90b33d3306da3278c22c49af8d11210618e23c691",
+    "present": true,
+    "verdict": "pending",
+    "production_operator_count": 0,
+    "required_operator_count": 3,
+    "required_capabilities_per_operator": 3
+  },
+  "before_vs_after": {
+    "before": {
+      "commit": "c970b31da",
+      "schema_version": "legacy-unversioned-v1",
+      "verdict": "PASS",
+      "gate_pass": true,
+      "extension_count_method": "bd-209w Rust enum variant count (4)",
+      "partner_count_method": "bd-31tg Rust enum tier count (5)",
+      "migration_usage_method": "fixture cohort_size (10 github.com/example/* rows)",
+      "case_study_count_method": "template summary count (3 unconsented summaries; CS-002 mismatch)",
+      "observed_participants_verified": false
+    },
+    "after": {
+      "schema_version": "franken-node/section-15-gate/v2",
+      "verdict": "FAIL",
+      "readiness_verdict": "PASS",
+      "observed_adoption_verdict": "FAIL",
+      "observed_counts": {
+        "signed_extensions": 0,
+        "cohort_migrations": 0,
+        "observed_archetypes": 0,
+        "active_partners": 0,
+        "published_case_studies": 0,
+        "studies_with_two_plus_improvements": 0,
+        "documented_external_submissions": 0,
+        "industry_submissions": 0,
+        "conference_proposals": 0
+      }
+    }
+  },
   "pillar_checklist": [
     {
       "id": "PILLAR-15-REGISTRY-SIGNED",
+      "scope": "readiness",
       "target": "signed extension registry with signing enforcement",
       "measured": "pass",
       "required": "pass",
@@ -61,14 +406,16 @@
     },
     {
       "id": "PILLAR-15-MIGRATION-KITS",
-      "target": "migration kits for >= 5 archetypes",
+      "scope": "readiness",
+      "target": "migration kits implemented for >= 5 archetypes",
       "measured": 5,
       "required": 5,
       "pass": true,
-      "source": "bd-wpck check `archetypes`"
+      "source": "bd-wpck check `archetypes` (readiness definition)"
     },
     {
       "id": "PILLAR-15-ENTERPRISE-INTEGRATIONS",
+      "scope": "readiness",
       "target": "enterprise integrations tested",
       "measured": "pass",
       "required": "pass",
@@ -77,6 +424,7 @@
     },
     {
       "id": "PILLAR-15-REPUTATION-API-SPEC",
+      "scope": "readiness",
       "target": "reputation API spec published",
       "measured": "pass",
       "required": "pass",
@@ -85,14 +433,16 @@
     },
     {
       "id": "PILLAR-15-PARTNER-PROGRAM-ACTIVE",
-      "target": "partner program active",
-      "measured": 5,
+      "scope": "observed_adoption",
+      "target": ">= 1 active independent observed partner (not tier enum definitions)",
+      "measured": 0,
       "required": 1,
-      "pass": true,
-      "source": "bd-31tg partner_tiers proxy metric"
+      "pass": false,
+      "source": "observed_adoption_records.json active_partners"
     },
     {
       "id": "PILLAR-15-ONBOARDING-E2E",
+      "scope": "readiness",
       "target": "onboarding pathway tested end-to-end",
       "measured": "pass",
       "required": "pass",
@@ -101,19 +451,25 @@
     },
     {
       "id": "PILLAR-15-NETWORK-EFFECT-SIGNAL",
-      "target": "at least one measurable ecosystem network-effect signal",
+      "scope": "observed_adoption",
+      "target": "measurable observed ecosystem network-effect signal across extensions, migrations, archetypes, partners, and case studies",
       "measured": {
-        "migration_kit_usage": 10,
-        "partner_count": 5,
-        "case_study_count": 3
+        "signed_extensions": 0,
+        "cohort_migrations": 0,
+        "observed_archetypes": 0,
+        "active_partners": 0,
+        "published_case_studies": 0,
+        "documented_external_submissions": 0
       },
       "required": {
-        "migration_kit_usage": ">=5",
-        "partner_count": ">=1",
-        "case_study_count": ">=3"
+        "signed_extensions": ">=1",
+        "cohort_migrations": ">=5",
+        "observed_archetypes": ">=5",
+        "active_partners": ">=1",
+        "published_case_studies": ">=3 (>=2 w/ >=2 improvements, >=1 external venue)"
       },
-      "pass": true,
-      "source": "bd-sxt5 cohort usage + bd-31tg partner metric + bd-cv49 case-study registry"
+      "pass": false,
+      "source": "observed_adoption_records.json distinct consented records"
     }
   ],
   "per_bead_results": [
@@ -135,13 +491,119 @@
         "exit_code": 0,
         "payload": {
           "bead_id": "bd-209w",
+          "replacement_bead_id": "bd-3hdn",
           "title": "Signed extension registry with provenance and revocation",
           "section": "15",
           "verdict": "PASS",
           "overall_pass": true,
-          "total": 15,
-          "passed": 15,
+          "summary": {
+            "passing": 19,
+            "failing": 0,
+            "total": 19
+          },
+          "total": 19,
+          "passed": 19,
           "failed": 0,
+          "completion_debt": {
+            "parent_bead": "bd-3hdn",
+            "completion_bead": "bd-3hdn.1",
+            "required_spec_items": [
+              "telemetry.primary",
+              "tests.e2e.primary",
+              "tests.golden.primary",
+              "tests.integration.primary",
+              "tests.unit.primary"
+            ],
+            "coverage_obligations": [
+              {
+                "spec_item": "tests.unit.primary",
+                "category": "unit",
+                "status": "covered",
+                "description": "source checker and Python tests cover the signed admission kernel, no-shape-shortcut regression checks, evidence-pack drift, and completion-debt contract",
+                "evidence_paths": [
+                  "scripts/check_signed_extension_registry.py",
+                  "tests/test_check_signed_extension_registry.py",
+                  "crates/franken-node/src/supply_chain/extension_registry.rs"
+                ],
+                "commands": [
+                  "python3 scripts/check_signed_extension_registry.py --json",
+                  "python3 scripts/check_signed_extension_registry.py --self-test",
+                  "python3 -m pytest -q tests/test_check_signed_extension_registry.py"
+                ]
+              },
+              {
+                "spec_item": "tests.integration.primary",
+                "category": "integration",
+                "status": "covered",
+                "description": "cargo-visible integration and conformance suites exercise registry admission receipts, adversarial poisoning failures, claims lifecycle boundaries, and deterministic replay vectors",
+                "evidence_paths": [
+                  "crates/franken-node/tests/supply_chain_registry_attestation_receipt_conformance.rs",
+                  "crates/franken-node/tests/adversarial_supply_chain_poisoning.rs",
+                  "crates/franken-node/tests/supply_chain_registry_claims_e2e_integration.rs",
+                  "crates/franken-node/tests/fixtures/supply_chain_registry_attestation_receipt_vectors.json"
+                ],
+                "commands": [
+                  "rch exec -- cargo test -p frankenengine-node --test supply_chain_registry_attestation_receipt_conformance",
+                  "rch exec -- cargo test -p frankenengine-node --test adversarial_supply_chain_poisoning",
+                  "rch exec -- cargo test -p frankenengine-node --test supply_chain_registry_claims_e2e_integration"
+                ]
+              },
+              {
+                "spec_item": "tests.e2e.primary",
+                "category": "e2e",
+                "status": "covered",
+                "description": "operator shell harness runs the registry checker end to end and emits structured extension-admission telemetry artifacts",
+                "evidence_paths": [
+                  "tests/e2e/extension_registry_operator_suite.sh",
+                  "artifacts/replacement_gap/bd-3hdn/operator_e2e_log.jsonl",
+                  "artifacts/replacement_gap/bd-3hdn/operator_e2e_summary.json",
+                  "artifacts/replacement_gap/bd-3hdn/operator_e2e_summary.md"
+                ],
+                "commands": [
+                  "tests/e2e/extension_registry_operator_suite.sh"
+                ]
+              },
+              {
+                "spec_item": "tests.golden.primary",
+                "category": "golden",
+                "status": "covered",
+                "description": "signed extension manifest serialization is frozen as a golden artifact so schema or signature-material drift requires review",
+                "evidence_paths": [
+                  "crates/franken-node/tests/supply_chain_attestation_manifest_golden.rs",
+                  "artifacts/golden/supply_chain_attestation_manifest.json",
+                  "artifacts/replacement_gap/bd-3hdn/adversarial_fixture_index.json"
+                ],
+                "commands": [
+                  "rch exec -- cargo test -p frankenengine-node --test supply_chain_attestation_manifest_golden"
+                ]
+              },
+              {
+                "spec_item": "telemetry.primary",
+                "category": "telemetry",
+                "status": "covered",
+                "description": "EXT_REG_ADMISSION_* and EXT_REG_PROVENANCE_* operator events expose stable trace, artifact, publisher, decision, reason, transparency, and attestation fields",
+                "evidence_paths": [
+                  "tests/e2e/extension_registry_operator_suite.sh",
+                  "artifacts/replacement_gap/bd-3hdn/operator_e2e_log.jsonl",
+                  "artifacts/replacement_gap/bd-3hdn/operator_e2e_summary.json",
+                  "crates/franken-node/src/supply_chain/extension_registry.rs"
+                ],
+                "required_fields": [
+                  "trace_id",
+                  "artifact_id",
+                  "publisher_key_id",
+                  "decision",
+                  "reason_code",
+                  "transparency_checkpoint",
+                  "attestation_digest"
+                ],
+                "commands": [
+                  "tests/e2e/extension_registry_operator_suite.sh",
+                  "python3 scripts/check_signed_extension_registry.py --json"
+                ]
+              }
+            ]
+          },
           "checks": [
             {
               "check": "source_exists",
@@ -174,14 +636,19 @@
               "detail": "Registry operations: 7/7 functions"
             },
             {
+              "check": "admission_kernel",
+              "passed": true,
+              "detail": "Admission kernel controls: 8/8 checks"
+            },
+            {
               "check": "signature_verification",
               "passed": true,
-              "detail": "Signature verification: 4/4 checks"
+              "detail": "Cryptographic signature verification: 4/4 checks"
             },
             {
               "check": "provenance_validation",
               "passed": true,
-              "detail": "Provenance validation: 6/6 checks"
+              "detail": "Canonical provenance validation: 6/6 checks"
             },
             {
               "check": "monotonic_revocation",
@@ -191,7 +658,7 @@
             {
               "check": "event_codes",
               "passed": true,
-              "detail": "Event codes: 13/13"
+              "detail": "Event codes: 22/22"
             },
             {
               "check": "invariants",
@@ -216,7 +683,22 @@
             {
               "check": "test_coverage",
               "passed": true,
-              "detail": "Rust unit tests: 42 (target >= 25)"
+              "detail": "Rust unit tests: 73 (target >= 25)"
+            },
+            {
+              "check": "bd_3hdn_evidence_files",
+              "passed": true,
+              "detail": "All 12 bd-3hdn evidence files present"
+            },
+            {
+              "check": "bd_3hdn_telemetry_contract",
+              "passed": true,
+              "detail": "Extension registry telemetry contract present"
+            },
+            {
+              "check": "bd_3hdn_1_completion_debt",
+              "passed": true,
+              "detail": "all bd-3hdn.1 completion-debt obligations covered"
             }
           ]
         },
@@ -227,7 +709,7 @@
         "test": "tests/test_check_signed_extension_registry.py",
         "exists": true,
         "status": "PASS",
-        "tests_ran": 20,
+        "tests_ran": 28,
         "tests_failed": 0,
         "exit_code": 0
       },
@@ -328,8 +810,8 @@
           "bead_id": "bd-wpck",
           "section": "15",
           "gate_script": "check_migration_kit.py",
-          "checks_passed": 20,
-          "checks_total": 20,
+          "checks_passed": 22,
+          "checks_total": 22,
           "verdict": "PASS",
           "checks": [
             {
@@ -398,6 +880,16 @@
               "detail": "SHA-256 content hashing"
             },
             {
+              "check": "content_hash_surface",
+              "passed": true,
+              "detail": "4/4 compat fields in kit hash"
+            },
+            {
+              "check": "nan_inf_guard",
+              "passed": true,
+              "detail": "Non-finite api_coverage_pct rejection"
+            },
+            {
               "check": "kit_versioning",
               "passed": true,
               "detail": "mke-v1.0"
@@ -430,7 +922,7 @@
             {
               "check": "test_coverage",
               "passed": true,
-              "detail": "30 tests (>=26)"
+              "detail": "55 tests (>=29)"
             }
           ]
         },
@@ -441,7 +933,7 @@
         "test": "tests/test_check_migration_kit.py",
         "exists": true,
         "status": "PASS",
-        "tests_ran": 25,
+        "tests_ran": 27,
         "tests_failed": 0,
         "exit_code": 0
       },
@@ -533,8 +1025,8 @@
           "bead_id": "bd-3mj9",
           "section": "15",
           "gate_script": "check_enterprise_governance.py",
-          "checks_passed": 20,
-          "checks_total": 20,
+          "checks_passed": 21,
+          "checks_total": 21,
           "verdict": "PASS",
           "checks": [
             {
@@ -598,6 +1090,11 @@
               "detail": "Per-category compliance rate"
             },
             {
+              "check": "hash_surface",
+              "passed": true,
+              "detail": "ComplianceReport hash covers category payload"
+            },
+            {
               "check": "evidence_capture",
               "passed": true,
               "detail": "Evidence-based assessments"
@@ -635,7 +1132,7 @@
             {
               "check": "test_coverage",
               "passed": true,
-              "detail": "24 tests (>=24)"
+              "detail": "49 tests (>=24)"
             }
           ]
         },
@@ -646,7 +1143,7 @@
         "test": "tests/test_check_enterprise_governance.py",
         "exists": true,
         "status": "PASS",
-        "tests_ran": 25,
+        "tests_ran": 26,
         "tests_failed": 0,
         "exit_code": 0
       },
@@ -838,7 +1335,7 @@
             {
               "check": "test_coverage",
               "passed": true,
-              "detail": "0 tests"
+              "detail": "69 declared #[test] attributes (static)"
             }
           ]
         },
@@ -1083,7 +1580,7 @@
             {
               "check": "test_coverage",
               "passed": true,
-              "detail": "0 tests"
+              "detail": "42 declared #[test] attributes (static)"
             }
           ]
         },
@@ -1094,7 +1591,7 @@
         "test": "tests/test_check_partner_lighthouse_programs.py",
         "exists": true,
         "status": "PASS",
-        "tests_ran": 27,
+        "tests_ran": 28,
         "tests_failed": 0,
         "exit_code": 0
       },
@@ -1231,8 +1728,8 @@
           "bead_id": "bd-elog",
           "section": "15",
           "gate_script": "check_safe_extension_onboarding.py",
-          "checks_passed": 17,
-          "checks_total": 17,
+          "checks_passed": 18,
+          "checks_total": 18,
           "verdict": "PASS",
           "checks": [
             {
@@ -1291,6 +1788,11 @@
               "detail": "SHA-256 hashing"
             },
             {
+              "check": "phase_stats_hash_surface",
+              "passed": true,
+              "detail": "phase stats hash covers avg_duration_seconds + gate_pass_rate"
+            },
+            {
               "check": "event_codes",
               "passed": true,
               "detail": "12/12"
@@ -1318,7 +1820,7 @@
             {
               "check": "test_coverage",
               "passed": true,
-              "detail": "0 tests"
+              "detail": "41 declared #[test] attributes (static)"
             }
           ]
         },
@@ -1329,7 +1831,7 @@
         "test": "tests/test_check_safe_extension_onboarding.py",
         "exists": true,
         "status": "PASS",
-        "tests_ran": 25,
+        "tests_ran": 27,
         "tests_failed": 0,
         "exit_code": 0
       },
@@ -1548,7 +2050,7 @@
             {
               "check": "test_coverage",
               "passed": true,
-              "detail": "0 tests"
+              "detail": "44 tests"
             }
           ]
         },
@@ -1691,8 +2193,8 @@
           "bead_id": "bd-cv49",
           "section": "15",
           "gate_script": "check_case_study_registry.py",
-          "checks_passed": 24,
-          "checks_total": 24,
+          "checks_passed": 26,
+          "checks_total": 26,
           "verdict": "PASS",
           "checks": [
             {
@@ -1811,9 +2313,19 @@
               "detail": "True"
             },
             {
+              "check": "separated_consent_publication_venue_fields",
+              "passed": true,
+              "detail": "event_type, consent, publication_evidence, venue_evidence separated on all case studies"
+            },
+            {
+              "check": "cs002_doc_registry_reconciled",
+              "passed": true,
+              "detail": "CS-002 conference CFP proposal and industry flag reconciled between doc and registry"
+            },
+            {
               "check": "rust_test_coverage",
               "passed": true,
-              "detail": "24 tests"
+              "detail": "42 tests"
             }
           ]
         },
@@ -1969,38 +2481,80 @@
   "gate_checks": [
     {
       "id": "GATE-15-SCRIPTS",
+      "scope": "readiness",
       "status": "PASS"
     },
     {
       "id": "GATE-15-TESTS",
+      "scope": "readiness",
       "status": "PASS"
     },
     {
       "id": "GATE-15-EVIDENCE",
+      "scope": "readiness",
       "status": "PASS"
     },
     {
       "id": "GATE-15-PER-BEAD",
+      "scope": "readiness",
+      "status": "PASS"
+    },
+    {
+      "id": "GATE-15-CASE-STUDY-RECONCILIATION",
+      "scope": "readiness",
       "status": "PASS"
     },
     {
       "id": "GATE-15-PILLARS",
-      "status": "PASS"
+      "scope": "combined",
+      "status": "FAIL"
     },
     {
       "id": "GATE-15-ADOPTION-METRICS",
-      "status": "PASS"
+      "scope": "observed_adoption",
+      "status": "FAIL"
     },
     {
       "id": "GATE-15-ALL-BEADS",
-      "status": "PASS"
+      "scope": "combined",
+      "status": "FAIL"
     }
   ],
-  "gaps": [],
+  "gaps": [
+    {
+      "id": "PILLAR-15-PARTNER-PROGRAM-ACTIVE",
+      "detail": ">= 1 active independent observed partner (not tier enum definitions) measured=0 required=1."
+    },
+    {
+      "id": "PILLAR-15-NETWORK-EFFECT-SIGNAL",
+      "detail": "measurable observed ecosystem network-effect signal across extensions, migrations, archetypes, partners, and case studies measured={'signed_extensions': 0, 'cohort_migrations': 0, 'observed_archetypes': 0, 'active_partners': 0, 'published_case_studies': 0, 'documented_external_submissions': 0} required={'signed_extensions': '>=1', 'cohort_migrations': '>=5', 'observed_archetypes': '>=5', 'active_partners': '>=1', 'published_case_studies': '>=3 (>=2 w/ >=2 improvements, >=1 external venue)'}."
+    },
+    {
+      "id": "ADOPT-15-EXTENSION-COUNT",
+      "detail": "extension_count measured=0 required=1."
+    },
+    {
+      "id": "ADOPT-15-MIGRATION-KIT-USAGE",
+      "detail": "migration_kit_usage measured=0 required=5."
+    },
+    {
+      "id": "ADOPT-15-OBSERVED-ARCHETYPES",
+      "detail": "observed_archetypes measured=0 required=5."
+    },
+    {
+      "id": "ADOPT-15-PARTNER-COUNT",
+      "detail": "partner_count measured=0 required=1."
+    },
+    {
+      "id": "ADOPT-15-CASE-STUDY-COUNT",
+      "detail": "case_study_count measured=0 required=3."
+    }
+  ],
   "events": [
     {
       "event_code": "GATE_15_EVALUATION_STARTED",
-      "message": "Section 15 gate evaluation started"
+      "schema_version": "franken-node/section-15-gate/v2",
+      "message": "Section 15 gate evaluation started (readiness vs observed adoption)"
     },
     {
       "event_code": "GATE_15_BEAD_CHECKED",
@@ -2044,21 +2598,36 @@
     },
     {
       "event_code": "GATE_15_ADOPTION_MEASURED",
-      "adoption_metrics_passing": 4,
-      "adoption_metrics_total": 4,
-      "pillar_checks_passing": 7,
-      "pillar_checks_total": 7
+      "readiness_verdict": "PASS",
+      "observed_adoption_verdict": "FAIL",
+      "adoption_metrics_passing": 0,
+      "adoption_metrics_total": 5,
+      "pillar_checks_passing": 5,
+      "pillar_checks_total": 7,
+      "observed_counts": {
+        "signed_extensions": 0,
+        "cohort_migrations": 0,
+        "observed_archetypes": 0,
+        "active_partners": 0,
+        "published_case_studies": 0,
+        "studies_with_two_plus_improvements": 0,
+        "documented_external_submissions": 0,
+        "industry_submissions": 0,
+        "conference_proposals": 0
+      }
     },
     {
       "event_code": "GATE_15_VERDICT_EMITTED",
-      "verdict": "PASS",
+      "verdict": "FAIL",
+      "readiness_verdict": "PASS",
+      "observed_adoption_verdict": "FAIL",
       "beads_passing": 8,
       "beads_total": 8,
-      "pillar_checks_passing": 7,
+      "pillar_checks_passing": 5,
       "pillar_checks_total": 7,
-      "adoption_metrics_passing": 4,
-      "adoption_metrics_total": 4
+      "adoption_metrics_passing": 0,
+      "adoption_metrics_total": 5
     }
   ],
-  "content_hash": "fe6f23fb083262bbf54cc96f192da9758a89bb4fbedf56dae8822a155a77d45c"
+  "content_hash": "8e133360c64e272e1dd941294ae514c5af6d348535bd2734481d1996c3a08f4f"
 }

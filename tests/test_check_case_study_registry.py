@@ -137,6 +137,12 @@ class TestIndividualChecks:
     def test_summary_verdict_true(self, checks_by_name):
         assert checks_by_name["summary_verdict_true"]["passed"]
 
+    def test_separated_consent_publication_venue_fields(self, checks_by_name):
+        assert checks_by_name["separated_consent_publication_venue_fields"]["passed"]
+
+    def test_cs002_doc_registry_reconciled(self, checks_by_name):
+        assert checks_by_name["cs002_doc_registry_reconciled"]["passed"]
+
     def test_rust_test_coverage(self, checks_by_name):
         assert checks_by_name["rust_test_coverage"]["passed"]
 

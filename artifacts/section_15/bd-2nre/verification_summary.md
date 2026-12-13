@@ -1,10 +1,12 @@
 # bd-2nre Verification Summary
 
+- Schema version: `franken-node/section-15-gate/v2`
 - Section: `15`
-- Verdict: `PASS`
-- Contributions passing: `8/8`
-- Pillar checks passing: `7/7`
-- Adoption metrics passing: `4/4`
+- Readiness verdict: `PASS` (`8/8` beads)
+- Observed adoption verdict: `FAIL` (`0/5` floors)
+- Overall verdict: `FAIL`
+- Pillar checks passing: `5/7`
+- Separate production operator owner: `bd-tenx3.6` (`artifacts/adoption/ibd_production_use.json`)
 
 ## Artifacts
 
