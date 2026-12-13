@@ -5063,6 +5063,90 @@ A successful parse leaves the original graph refusal in force. This
 explains why two programs containing `eval` can have different outcomes
 in a [Test262 case log](#interpret-the-case-log).
 
+An explicit ECMAScript module can contain two independent errors. Consider
+`import { x, y as x } from './missing.js'`. The two bindings named `x`
+conflict before the engine has anything to link. Once the source pin
+matches, the resolver can confirm an early syntax error in the entry
+itself, even when the file is absent. A well-formed
+`import './missing.js'` still requires a provider. Neither case runs
+the entry's first statement. This distinction matters to editors that
+decide whether to point at a declaration or offer to locate a package.
+
+#### Choose the environment for a JavaScript entry
+
+The same source bytes can have different meanings in a CommonJS wrapper,
+a standalone ECMAScript Script and an ECMAScript module. A command-line
+program usually wants package resolution and Node's entry behavior.
+A language test or a snippet intended to run in a global environment
+can select `run --script`.
+
+| Entry | Top-level `this` | Where `var score` lives | Top-level `return` |
+|---|---|---|---|
+| CommonJS, such as `app.cjs` | Initial exports object | Local to the wrapper | Returns from the wrapper |
+| Global Script, selected by `--script` | Global object | Global variable environment | Syntax error |
+| ECMAScript module, such as `app.mjs` | `undefined` | Module environment | Syntax error |
+
+Try both forms in a fresh directory. The strict directive applies to the
+same code in each run. Global lexical declarations such as `let` and
+`const` still do not create properties on `globalThis`.
+
+```bash
+mkdir scope-example
+cd scope-example
+franken-node init --profile balanced --out-dir .
+cat > scope.js <<'JS'
+"use strict";
+var score = 42;
+function value() { return score; }
+console.log(this === globalThis, globalThis.score, typeof globalThis.value);
+JS
+franken-node run scope.js --runtime franken-engine --frozen-modules --console-only
+# false undefined undefined
+franken-node run scope.js --script --console-only
+# true 42 function
+```
+
+The native supervisor records the entry choice before admitting the
+worker. The worker checks that choice against the graph it reconstructs.
+Imported files still follow their own package and extension rules.
+The Script goal supplies no CommonJS wrapper parameters and grants no
+extra filesystem, environment or code-generation authority. JSON data
+and TypeScript inputs keep their separate ingestion rules.
+
+You can inspect the graph without running the script. From the same
+directory, compare its pin with the receipt from a run that requires
+that exact graph.
+
+```bash
+pin=$(franken-node verify source-graph . scope.js --script --json | jq -er .input_hash)
+franken-node run scope.js --script --frozen-module-graph-hash "$pin" --json |
+  jq -e --arg pin "$pin" '
+    .receipt.native_module_graph |
+    .script_entry == true and .graph_input_hash == $pin'
+```
+
+Changing the execution goal changes this commitment even if the file
+digest stays the same. A captured replay also records the parser goal
+and whether the engine installed a CommonJS environment. During offline
+execution those settings have to agree with the captured record. A
+replay of a source capsule gets the choice from the capsule itself.
+
+#### Empty files and statements with no effect
+
+An empty JavaScript file can be a package's optional initialization
+hook. A file containing just a license comment can still be the target
+of an import. Both are valid programs with no instructions from the
+author. The parser charges the original bytes against the source limit
+and preserves the file span. For a statement-free file the compiler
+represents completion with an empty block covering that span. This
+lets the ordinary lowering, evidence and replay paths handle it without
+inventing a guest statement or editing the source bytes.
+
+An empty file, a line of spaces and a comment consequently produce
+distinct source hashes even when all three exit successfully with no
+console output. A missing file still fails resolution. A bare empty
+extension payload cannot acquire file identity just by setting a name.
+
 #### Where the first line ends
 
 An executable script can begin with a hashbang. In JavaScript, the first
@@ -5245,6 +5329,14 @@ runner assembles the strict-mode directive when required, `sta.js`,
 and the test body. `source_sha256` covers the assembled bytes. Each selected
 file runs once per engine. The runner does not expand every eligible script
 into both strict and non-strict variants.
+
+For a Script case, Node runs the bytes in `vm.runInThisContext` and
+the native command selects `--script`. This is observable even for
+programs without imports. For example, a test of the property descriptor
+for `this.Infinity` needs the global object. Running inside a Node file
+wrapper would ask the exports object for that property. The runner
+checks the executable's support for the flag before measuring and
+records `provenance.script_goal` alongside each case's `goal`.
 
 **Why module filenames matter.** Some modules import their own bindings.
 If `self.js` contains `import { value as imported } from "./self.js"`,
@@ -6231,6 +6323,118 @@ Hot-path discipline is enforced by `tests/hot_path_perf_budget_contract.rs`
 (feature `policy-engine`): performance budgets for the most-traveled
 paths are encoded as conformance assertions, and a regression fails CI.
 
+### Where compilation spends time
+
+An entry passes through the native parser, scope and binding resolution,
+effect and information-flow analysis, and bytecode generation. Large
+generated files stress each stage in different ways. A list of thousands
+of declarations can take longer to compile than to execute.
+
+* **Syntax and provenance.** The parser can return a syntax tree, or it
+  can produce a stream of parse events with locations and fingerprints.
+  Consumers asking only for the tree avoid encoding and hashing a second
+  representation of each statement. The explicit event interface retains
+  the source label, ordering and per-event evidence. The parser applies
+  its input and recursion budgets on both paths.
+* **Bindings.** Hoisting can reserve an identifier before a declaration
+  supplies its kind. Looking for the missing declaration in all previous
+  entries takes up to `n(n − 1)/2` comparisons over a flat list of `n`
+  names. The compiler stores declarations in order. When IDs are dense,
+  the ID indexes that list directly. An out-of-order insertion or removal
+  builds an ordered lookup table with logarithmic search cost. The list
+  still determines emission order. Reserved names, legal redeclarations
+  and reads in the temporal dead zone remain distinct cases.
+* **Block scope.** A generated file can have thousands of declarations
+  followed by many small blocks. Copying all visible names on entry and
+  scanning them on exit would make the work grow with the product of those
+  two counts. Each block instead records the first change in membership
+  for a name it introduces or invalidates. On exit, a block-local marker
+  disappears and an invalidated global alias stays invalidated. Inner
+  blocks can reuse the same spelling without sharing a binding ID.
+  The analysis of crypto object aliases also borrows the outer name table
+  until it discovers an alias that requires another pass.
+* **Witness hashes.** The compiler needs the exact digest of each
+  intermediate representation. The same canonical writer can send
+  bytes into a vector for export or stream them directly into SHA-256
+  for the next pass. It can visit nested operations and scopes without
+  holding a second module-sized tree of maps. A sorted binding table
+  streams in place. For unordered input the writer sorts references
+  using the canonical tie breakers. The order of operations and the
+  order of capability entries remain significant.
+
+The [encoder tests](https://github.com/Dicklesworthstone/franken_engine/blob/348ce5f6bb2896a21fdcb12570bd335453a74802/crates/franken-engine/src/ir_contract/canonical/tests.rs)
+in the sibling engine compare both output paths with an independently
+materialized representation. They exercise nested functions, duplicate
+binding IDs, unusual UTF-16 strings, negative zero and floating-point
+bit patterns. Matching console text alone would miss a changed module
+digest, which can break replay even for an otherwise correct program.
+
+#### Following a mutation through shared objects
+
+Consider two objects that hold references to the same array.
+
+```js
+const items = [];
+const cart = { items, currency: { code: "USD" } };
+const order = { lines: items };
+order.lines.push("notebook");
+console.log(cart.items.length); // 1
+```
+
+An observer of `cart.items` can see a write through `order.lines`. That
+write tells us nothing about the contents of `cart.currency`. Treating
+every object connected to the cart as an alias would also propagate the
+write into the currency object.
+
+The compiler represents a binding by its scope and binding ID. A directed
+edge points from a container to a member. An exact alias has edges in
+both directions. The analysis first follows edges down from the mutation
+targets, then follows reverse edges up to containers that can observe the
+write. It never turns back down into unrelated siblings during the second
+walk. Visit marks bound both walks in the presence of cycles.
+
+After propagating a label, the compiler remembers how much work is
+already covered for a later write. Discovering another container can make
+that information stale. If the compiler discovers `cart` after processing
+the array, for example, the next write has to reach `cart` even if the
+array's own label stays the same.
+
+Many new edges can lead into the same group of objects. The compiler
+can reuse a completed walk when it establishes the same upper bound on
+the group's remembered propagation levels. A different bound or a write
+that raises a level past the bound invalidates those marks. The bound
+applies only to the shortcut. It never lowers a data label or authorizes
+an operation. The [alias graph tests](https://github.com/Dicklesworthstone/franken_engine/blob/9204abe84f5ae556e0dbcf480e2100b5f95889c5/crates/franken-engine/src/lowering_pipeline/inline_tests.rs)
+compare each mutation against a separate implementation that walks the
+full graph.
+
+#### Looking up a builtin while JavaScript is running
+
+A program can read the name and arity of a function, save it in a
+variable, then replace the property that originally held it.
+
+```js
+const original = String.fromCharCode;
+String.fromCharCode = function custom(a, b) { return a + b; };
+console.log(String.fromCharCode.name, String.fromCharCode.length); // custom 2
+console.log(String.fromCharCode(10, 32));                        // 42
+console.log(original.name, original.length, original(90));        // fromCharCode 1 Z
+```
+
+Lowering maps a pair such as `String` and `fromCharCode` to an engine
+operation. The interpreter sometimes needs the reverse mapping. Scanning
+all combinations of constructors and member names for every call makes
+that cost proportional to the size of the builtin catalogue, even for
+a loop that calls one function.
+
+The interpreter builds an ordered index once per process from the same
+tables used by lowering. When two names map to the same operation, the
+first matching definition determines the owner used for metadata. The
+index contains fixed spellings only. Global bindings, property values,
+receivers and capabilities still come from the active execution. A
+module function can have a display name without being available as a
+global function.
+
 ### What a second invocation can reuse
 
 A command-line tool that opens a file pays for more than the read. The
@@ -6290,6 +6494,31 @@ containment bypass disk reuse. An unavailable directory or a damaged
 record sends the worker through normal compilation. Application sources,
 live exports, file contents, permission decisions and receipts stay out
 of these records.
+
+#### A filesystem import has two distinct checks
+
+```js
+import { readFileSync as read } from "node:fs";
+console.log(read("input.txt", "utf8"));
+```
+
+First, the module loader checks the information that can reach the
+importer through the builtin's exports. An object can expose data through
+a getter, and calling an arbitrary getter to find out what it returns
+could itself change the program. The filesystem namespace includes
+lazy getters for its stream constructors. The engine recognizes these
+from their original module, code and position in the namespace. Before
+using them it checks the live stream dependencies and the applicable
+information-flow limits. Moving a getter to a different property or
+substituting a constructor does not carry over that recognition.
+
+Second, the host checks the requested operation on the resolved file.
+Importing `readFileSync`, including through a local alias, supplies no
+write access. A successful import followed by an access refusal is
+therefore a different result from a refusal to expose the namespace.
+Check the stage of the error and the recorded host effects when
+diagnosing the difference. During offline replay the recorded read
+supplies the bytes even if the live file has since changed.
 
 ### Why a short script opens the session inventory
 
