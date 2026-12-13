@@ -6284,6 +6284,9 @@ mod engine {
                         authority,
                     )
                     .map_err(|error| format!("initialize native replay engine: {error}"))?;
+                // In-process callers share a process with unrelated executions.
+                // Never let an earlier disk hit seed this independent replay.
+                orchestrator.disable_native_program_cache();
                 orchestrator.set_process_argv(payload.process_argv.clone());
                 orchestrator.set_clock_epoch_ms(payload.clock_epoch_ms);
                 let replay_io: Arc<dyn HostIoRecorder> =
@@ -6666,6 +6669,7 @@ mod engine {
             authority,
         )
         .map_err(|error| format!("initialize native counterfactual engine: {error}"))?;
+        orchestrator.disable_native_program_cache();
         orchestrator.set_process_argv(payload.process_argv.clone());
         orchestrator.set_clock_epoch_ms(payload.clock_epoch_ms);
         Ok((orchestrator, entry, resolver, lowering_only, modules))
@@ -7806,6 +7810,7 @@ mod engine {
                     InterpreterConfig::throughput_from_config(&payload.runtime.execution)
                 }
             };
+            config.disable_persistent_native_cache = true;
             config.granted_capabilities = granted_capabilities;
             config.sandbox_policy = payload.orchestrator.sandbox_policy.clone();
             config.extension_id = Some(payload.package.extension_id.clone());

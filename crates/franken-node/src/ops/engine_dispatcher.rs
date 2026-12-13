@@ -16489,6 +16489,9 @@ impl EngineDispatcher {
                 &mut telemetry_guard,
             )
         })?;
+        if capture_replay {
+            orchestrator.disable_native_program_cache();
+        }
         orchestrator.set_cancellation_token(cancellation.token().clone());
         orchestrator.set_clock_epoch_ms(resolved_clock_epoch_ms);
         // `process.argv` as Node reports it: the runtime, the script's absolute

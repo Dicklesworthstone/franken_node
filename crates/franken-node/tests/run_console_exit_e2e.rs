@@ -4734,6 +4734,15 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
             !untrusted.exists(),
             "guest directory must never become a code cache"
         );
+        if capture {
+            use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+            let captured: NativeReplayCapture =
+                serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+            std::fs::write(&data, "after capture").unwrap();
+            let result = reexecute(&captured).expect("replay live filesystem transcript");
+            assert!(result.matched && result.host_effects_match && result.console_match);
+            assert_eq!(std::fs::read_to_string(&data).unwrap(), "after capture");
+        }
         report["receipt"]["receipt_id"].as_str().unwrap().to_owned()
     };
     let entries = || {
