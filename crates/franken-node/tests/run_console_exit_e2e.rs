@@ -4520,6 +4520,109 @@ fn process_shape_opt_in_runs_entrypoint_arguments_and_binds_the_grant_to_receipt
     assert_eq!(report["receipt"]["process_shape_read_allowed"], false);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = profile_selection_workspace(Some("balanced"));
+    let state = tempfile::tempdir().expect("private state home");
+    let cache = state
+        .path()
+        .join("franken-node/runtime-evidence/native-ir3-v1");
+    let untrusted = workspace.path().join("guest-cache");
+    let data = workspace.path().join("data.txt");
+    std::fs::write(
+        workspace.path().join("read.cjs"),
+        "const fs = require('fs'); console.log(fs.readFileSync('data.txt', 'utf8'));",
+    )
+    .unwrap();
+    let run = |value: &str, enabled: &str, capture: bool| {
+        std::fs::write(&data, value).unwrap();
+        let mut command = Command::new(franken_node_bin());
+        command
+            .current_dir(workspace.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("FRANKEN_NATIVE_CACHE", enabled)
+            .env("FRANKEN_NATIVE_CACHE_DIR", &untrusted)
+            .args(["run", "read.cjs", "--runtime", "franken-engine", "--json"]);
+        if capture {
+            command.arg("--capture-replay");
+        }
+        let output = command.output().expect("run actual native worker");
+        assert!(
+            output.status.success(),
+            "native read failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = last_json_document(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(report["success"], true);
+        assert_eq!(report["receipt"]["exit_code"], 0);
+        assert_eq!(
+            report["dispatch"]["captured_output"]["stdout"],
+            format!("{value}\n")
+        );
+        let ledger = &report["dispatch"]["host_effect_ledger"];
+        assert_eq!(ledger["effect_count"], 1);
+        assert_eq!(
+            ledger["entries"][0]["receipt"]["policy_outcome"]["outcome"],
+            "allowed"
+        );
+        assert!(
+            !untrusted.exists(),
+            "guest directory must never become a code cache"
+        );
+        report["receipt"]["receipt_id"].as_str().unwrap().to_owned()
+    };
+    let entries = || {
+        if !cache.try_exists().unwrap() {
+            return Vec::new();
+        }
+        std::fs::read_dir(&cache)
+            .expect("inspect private factory directory")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "frkncir3"))
+            .collect::<Vec<_>>()
+    };
+    run("disabled", "off", false);
+    run("replayed", "1", true);
+    assert!(
+        entries().is_empty(),
+        "disabled and replay paths must stay cold"
+    );
+    let first = run("first", "1", false);
+    assert_eq!(
+        std::fs::metadata(&cache).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let files = entries();
+    assert!(!files.is_empty(), "expected a compiled native fs factory");
+    let second = run("second", "1", false);
+    assert_ne!(first, second, "each read needs independent evidence");
+    std::fs::write(
+        workspace.path().join("write.cjs"),
+        "const fs = require('fs'); fs.writeFileSync('denied.txt', 'unexpected');",
+    )
+    .unwrap();
+    let denied = Command::new(franken_node_bin())
+        .current_dir(workspace.path())
+        .env("XDG_STATE_HOME", state.path())
+        .env("FRANKEN_NATIVE_CACHE", "1")
+        .args(["run", "write.cjs", "--runtime", "franken-engine", "--json"])
+        .output()
+        .expect("exercise cached fs without write authority");
+    let report = last_json_document(&String::from_utf8_lossy(&denied.stdout));
+    assert!(!denied.status.success());
+    assert_eq!(report["success"], false);
+    assert!(report["error"].as_str().unwrap().contains("fs:write"));
+    assert!(!workspace.path().join("denied.txt").try_exists().unwrap());
+
+    for path in files {
+        std::fs::write(path, b"truncated native program").unwrap();
+    }
+    run("after-corruption", "1", false);
+}
+
 #[test]
 fn named_process_environment_allowlist_is_exact_and_replayable() {
     const ALLOWED_NAME: &str = "FRANKEN_NODE_E2E_ALLOWED_ENV";
@@ -4532,6 +4635,8 @@ fn named_process_environment_allowlist_is_exact_and_replayable() {
         dir.path().join("app.js"),
         "void process.env.FRANKEN_NODE_E2E_ALLOWED_ENV;\n\
          void process.env.FRANKEN_NODE_E2E_UNLISTED_ENV;\n\
+         void process.env.FRANKEN_NATIVE_CACHE;\n\
+         void process.env.FRANKEN_NATIVE_CACHE_DIR;\n\
          console.log('environment-snapshot-complete');\n",
     )
     .expect("write environment fixture");
@@ -4544,6 +4649,10 @@ fn named_process_environment_allowlist_is_exact_and_replayable() {
         .runtime
         .environment_allowlist
         .insert(ALLOWED_NAME.to_string());
+    config.runtime.environment_allowlist.extend([
+        "FRANKEN_NATIVE_CACHE".to_owned(),
+        "FRANKEN_NATIVE_CACHE_DIR".to_owned(),
+    ]);
     std::fs::write(
         &config_path,
         config.to_toml().expect("serialize environment policy"),
@@ -4565,6 +4674,12 @@ fn named_process_environment_allowlist_is_exact_and_replayable() {
         ])
         .env(ALLOWED_NAME, ALLOWED_VALUE)
         .env(UNLISTED_NAME, UNLISTED_VALUE)
+        .env("FRANKEN_NATIVE_CACHE", "operator-control")
+        .env("FRANKEN_NATIVE_CACHE_DIR", "operator-supplied-path")
+        .env(
+            "FRANKEN_NODE_INTERNAL_GUEST_NATIVE_CACHE_DIR",
+            "forged-value",
+        )
         .env_remove("FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE")
         .current_dir(dir.path())
         .output()
@@ -4596,6 +4711,12 @@ fn named_process_environment_allowlist_is_exact_and_replayable() {
     assert!(transcript.contains(ALLOWED_NAME), "{transcript}");
     assert!(transcript.contains(ALLOWED_VALUE), "{transcript}");
     assert!(transcript.contains(UNLISTED_NAME), "{transcript}");
+    assert!(transcript.contains("operator-control"), "{transcript}");
+    assert!(
+        transcript.contains("operator-supplied-path"),
+        "{transcript}"
+    );
+    assert!(!transcript.contains("forged-value"), "{transcript}");
     assert!(
         !transcript.contains(UNLISTED_VALUE),
         "unlisted host values must never enter guest/replay inputs: {transcript}"

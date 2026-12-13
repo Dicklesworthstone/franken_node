@@ -2227,6 +2227,11 @@ mod supervised {
         drop(request);
         remaining(deadline)?;
         let mut command = Command::new("/proc/self/exe");
+        // Independently recompile authenticated builtins during replay.
+        // Neither the capture nor an ambient cache may supply executable IR.
+        command
+            .env("FRANKEN_NATIVE_CACHE", "0")
+            .env_remove("FRANKEN_NATIVE_CACHE_DIR");
         command.args([WORKER_ARG, &request_id, &std::process::id().to_string()]);
         supervise(
             &mut command,

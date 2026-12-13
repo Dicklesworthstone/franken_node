@@ -1150,6 +1150,71 @@ pub(super) fn prepare_runtime_evidence_directories(
     ))
 }
 
+// Engine disk entries contain executable IR. Their checksums detect torn
+// writes, but cannot authorize a directory chosen by a project. Use the same
+// supervisor-validated, guest-disjoint root as the session inventory. Refuse
+// to adopt an existing permissive directory, even if we could chmod it.
+#[cfg(all(feature = "engine", target_os = "linux"))]
+fn private_native_factory_directory(protected_root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let path = protected_root.join("native-ir3-v1");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+            std::fs::symlink_metadata(&path).ok()?
+        }
+        Err(_) => return None,
+    };
+    (metadata.is_dir()
+        && metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.mode() & 0o7777 == 0o700)
+        .then_some(path)
+}
+
+// The worker's cache controls are private implementation details. An exact
+// environment grant must still observe the original value or its absence.
+#[cfg(feature = "engine")]
+fn native_guest_environment_name(name: &str) -> &str {
+    match name {
+        "FRANKEN_NATIVE_CACHE" => "FRANKEN_NODE_INTERNAL_GUEST_NATIVE_CACHE",
+        "FRANKEN_NATIVE_CACHE_DIR" => "FRANKEN_NODE_INTERNAL_GUEST_NATIVE_CACHE_DIR",
+        _ => name,
+    }
+}
+
+#[cfg(feature = "engine")]
+fn configure_native_factory_cache(
+    command: &mut Command,
+    config: &Config,
+    protected_root: Option<&Path>,
+) {
+    for name in ["FRANKEN_NATIVE_CACHE", "FRANKEN_NATIVE_CACHE_DIR"] {
+        let original = native_guest_environment_name(name);
+        command.env_remove(original);
+        if config.runtime.environment_allowlist.contains(name)
+            && let Some(value) = std::env::var_os(name)
+        {
+            command.env(original, value);
+        }
+    }
+    command.env_remove("FRANKEN_NATIVE_CACHE_DIR");
+    #[cfg(target_os = "linux")]
+    if let Some(directory) = protected_root.and_then(private_native_factory_directory) {
+        // Preserve the operator's FRANKEN_NATIVE_CACHE opt-out.
+        command.env("FRANKEN_NATIVE_CACHE_DIR", directory);
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = protected_root;
+    command.env("FRANKEN_NATIVE_CACHE", "0");
+}
+
 #[cfg(all(feature = "engine", target_os = "linux"))]
 fn append_runtime_evidence_containment_mask(
     command: &mut Command,
@@ -14152,6 +14217,14 @@ impl EngineDispatcher {
                 .env_remove(CORPUS_PROCESS_AUTHORITY_SOCKET_ENV)
                 .env_remove(CORPUS_PROCESS_AUTHORITY_NONCE_ENV);
         }
+        // Process containment deliberately masks the protected root. A replay
+        // capture and its independent re-execution both take the cold path.
+        configure_native_factory_cache(
+            &mut command,
+            config,
+            (process_spawn_admission.is_none() && !capture_replay)
+                .then_some(runtime_evidence_state_root.as_path()),
+        );
         command
             .current_dir(&working_dir)
             .stdout(Stdio::piped())
@@ -16599,7 +16672,7 @@ impl EngineDispatcher {
                 } else {
                     let mut environment = std::collections::BTreeMap::new();
                     for name in &config.runtime.environment_allowlist {
-                        if let Some(value) = std::env::var_os(name) {
+                        if let Some(value) = std::env::var_os(native_guest_environment_name(name)) {
                             let value = value.into_string().map_err(|_| {
                                 native_engine_spawn_error_with_telemetry_cleanup(
                                     format!(
@@ -24867,6 +24940,34 @@ mod tests {
                 .to_string()
                 .contains("seed does not match its signed public identity")
         );
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn native_factory_directory_never_adopts_an_untrusted_path() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = private_native_factory_directory(root.path()).expect("create private directory");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(), 0o700);
+        assert_eq!(
+            private_native_factory_directory(root.path()),
+            Some(path.clone())
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(private_native_factory_directory(root.path()).is_none());
+        assert_eq!(
+            mode(),
+            0o770,
+            "must not repair and then trust stale contents"
+        );
+
+        let other = tempfile::tempdir().unwrap();
+        let guest = tempfile::tempdir().unwrap();
+        symlink(guest.path(), other.path().join("native-ir3-v1")).unwrap();
+        assert!(private_native_factory_directory(other.path()).is_none());
+        assert_eq!(std::fs::read_dir(guest.path()).unwrap().count(), 0);
     }
 
     #[cfg(all(feature = "engine", unix))]
