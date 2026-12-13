@@ -160,17 +160,33 @@ def main():
     passed = sum(1 for r in results if r["passed"])
     total = len(results)
     verdict = "PASS" if passed == total else "FAIL"
+    payload = {
+        "bead_id": BEAD,
+        "section": SECTION,
+        "gate_script": os.path.basename(__file__),
+        "proof_class": "structural_source_tokens",
+        "checks_passed": passed,
+        "checks_total": total,
+        "verdict": verdict,
+        "checks": results,
+    }
+    from scripts.check_section_14_gate import run_family_measured_cli
+    measured_out = run_family_measured_cli(BEAD, payload, sys.argv[1:])
+    if measured_out is not None:
+        combined, rc = measured_out
+        if as_json:
+            print(json.dumps(combined, indent=2))
+        else:
+            print(
+                f"{BEAD}: structural={combined['structural_verdict']} "
+                f"publication={combined['publication_verdict']} "
+                f"measured={combined['measured_verdict']} "
+                f"release={combined['release_qualification_verdict']}"
+            )
+        sys.exit(rc)
 
     if as_json:
-        print(json.dumps({
-            "bead_id": BEAD,
-            "section": SECTION,
-            "gate_script": os.path.basename(__file__),
-            "checks_passed": passed,
-            "checks_total": total,
-            "verdict": verdict,
-            "checks": results,
-        }, indent=2))
+        print(json.dumps(payload, indent=2))
     else:
         for r in results:
             mark = "PASS" if r["passed"] else "FAIL"

@@ -1,215 +1,1096 @@
 {
+  "schema_version": "franken-node/section-14-gate/v2",
   "bead_id": "bd-2l4i",
   "section": "14",
-  "title": "Section-wide verification gate: comprehensive unit+e2e+logging",
-  "verdict": "PASS",
-  "gate_pass": true,
+  "title": "Section-wide verification gate: structural publication vs measured qualification",
+  "evaluated_at_utc": "2026-12-13T19:15:59Z",
+  "expected_candidate": null,
+  "max_age_days": 30.0,
+  "verdict": "FAIL",
+  "gate_pass": false,
+  "structural_verdict": "PASS",
+  "structural_pass": true,
+  "publication_verdict": "PASS",
+  "publication_valid": true,
+  "publication_complete": false,
+  "measured_verdict": "FAIL",
+  "measured_pass": false,
+  "release_qualification_verdict": "BLOCKED",
+  "release_qualified": false,
   "beads_expected": 10,
   "beads_verified": 10,
   "beads_passing": 10,
-  "metric_families_passing": 6,
+  "structural_metric_families_passing": 6,
+  "metric_families_passing": 0,
   "metric_families_total": 6,
   "publication_beads_passing": 4,
   "publication_beads_total": 4,
+  "publication_obligations": {
+    "specs_harness_bd_3h1g": true,
+    "security_trust_cometrics_bd_wzjl": true,
+    "verifier_toolkit_bd_yz3t": true,
+    "version_standards_bd_3v8g": true
+  },
+  "measured_summary": {
+    "passing_families": [],
+    "failing_families": [
+      "bd-18ie",
+      "bd-ka0n",
+      "bd-2a6g",
+      "bd-jbp1",
+      "bd-2ps7",
+      "bd-2fkq"
+    ],
+    "valid_loss_families": [
+      "bd-18ie",
+      "bd-ka0n"
+    ],
+    "stale_or_prior_release_families": [
+      "bd-2a6g",
+      "bd-2ps7",
+      "bd-2fkq"
+    ],
+    "missing_families": [
+      "bd-jbp1"
+    ],
+    "malformed_families": []
+  },
+  "before_vs_after": {
+    "before": {
+      "commit": "c970b31da",
+      "schema_version": "legacy-unversioned-v1",
+      "verdict": "PASS",
+      "gate_pass": true,
+      "structural_beads_passing": 10,
+      "metric_families_claimed_passing": 6,
+      "measured_recomputation_performed": false,
+      "published_losses_hidden": true
+    },
+    "after": {
+      "schema_version": "franken-node/section-14-gate/v2",
+      "verdict": "FAIL",
+      "structural_verdict": "PASS",
+      "publication_verdict": "PASS",
+      "measured_verdict": "FAIL",
+      "release_qualification_verdict": "BLOCKED",
+      "measured_families_passing": 0,
+      "measured_families_total": 6,
+      "valid_loss_families": [
+        "bd-18ie",
+        "bd-ka0n"
+      ],
+      "malformed_families": [],
+      "missing_families": [
+        "bd-jbp1"
+      ],
+      "stale_or_prior_release_families": [
+        "bd-2a6g",
+        "bd-2ps7",
+        "bd-2fkq"
+      ]
+    }
+  },
   "per_bead_results": [
     {
       "bead_id": "bd-3h1g",
+      "kind": "publication",
       "title": "Publish benchmark specs/harness/datasets/scoring formulas",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-wzjl",
+      "kind": "publication",
       "title": "Include security and trust co-metrics",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-yz3t",
+      "kind": "publication",
       "title": "Publish verifier toolkit for independent validation",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-3v8g",
+      "kind": "publication",
       "title": "Version benchmark standards with migration guidance",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-18ie",
+      "kind": "metric_family",
       "title": "Metric family: compatibility correctness",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-ka0n",
+      "kind": "metric_family",
       "title": "Metric family: performance under hardening",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-2a6g",
+      "kind": "metric_family",
       "title": "Metric family: containment/revocation latency",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-jbp1",
+      "kind": "metric_family",
       "title": "Metric family: replay determinism",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-2ps7",
+      "kind": "metric_family",
       "title": "Metric family: adversarial resilience",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "bead_id": "bd-2fkq",
+      "kind": "metric_family",
       "title": "Metric family: migration speed and failure-rate",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     }
   ],
+  "measured_families": {
+    "bd-18ie": {
+      "bead_id": "bd-18ie",
+      "family_id": "compatibility_correctness",
+      "title": "Metric family: compatibility correctness",
+      "source_path": "/data/projects/franken_node/artifacts/13/compatibility_corpus_results.json",
+      "raw_input_digest": "sha256:40365859de9809a730e2c79c6af893f6a6686c04a43f95a99913e6ec86d09965",
+      "candidate": {
+        "version": "0.2.0",
+        "binary_sha256": "sha256:84381b79c79bec8ea5a354e63e697eab81e47f9e5c1aa955967ab7f4deb0c556",
+        "commit": "7d507dbeb71e",
+        "corpus_version": "compat-corpus-v2-7b86e9d21758c6d06b8ae0cbc4d79c1b"
+      },
+      "references": [
+        {
+          "name": "node",
+          "version": "v26.3.0"
+        },
+        {
+          "name": "bun",
+          "version": "1.4.4"
+        }
+      ],
+      "mode": "legacy-risky",
+      "denominator": 560,
+      "units": "percent",
+      "budget": {
+        "overall_min_pct": 95.0,
+        "per_family_min_pct": 80.0,
+        "band_min_pct": {
+          "core": 99.0,
+          "high-value": 95.0,
+          "edge": 90.0
+        }
+      },
+      "uncertainty": {
+        "overall_wilson_ci95_bp": {
+          "successes": 545,
+          "trials": 560,
+          "lower_bp": 9563,
+          "upper_bp": 9837
+        }
+      },
+      "run_window": {
+        "recorded_at_utc": "2026-11-18T17:10:22Z",
+        "age_days": 25.0872,
+        "is_epoch_sentinel": false,
+        "fresh": true,
+        "max_age_days": 30.0,
+        "status": "fresh"
+      },
+      "missing_reason": null,
+      "raw_recomputed": {
+        "total_test_cases": 560,
+        "passed_test_cases": 545,
+        "failed_test_cases": 15,
+        "errored_test_cases": 0,
+        "skipped_test_cases": 0,
+        "overall_pass_rate_pct": 97.32,
+        "bands": {
+          "core": {
+            "total": 254,
+            "passed": 249,
+            "pass_rate_pct": 98.03
+          },
+          "edge": {
+            "total": 56,
+            "passed": 56,
+            "pass_rate_pct": 100.0
+          },
+          "high-value": {
+            "total": 250,
+            "passed": 240,
+            "pass_rate_pct": 96.0
+          }
+        },
+        "api_families": {
+          "buffer": {
+            "total": 30,
+            "passed": 30,
+            "pass_rate_pct": 100.0
+          },
+          "child_process": {
+            "total": 30,
+            "passed": 30,
+            "pass_rate_pct": 100.0
+          },
+          "cluster": {
+            "total": 20,
+            "passed": 17,
+            "pass_rate_pct": 85.0
+          },
+          "crypto": {
+            "total": 45,
+            "passed": 36,
+            "pass_rate_pct": 80.0
+          },
+          "events": {
+            "total": 30,
+            "passed": 30,
+            "pass_rate_pct": 100.0
+          },
+          "fs": {
+            "total": 50,
+            "passed": 50,
+            "pass_rate_pct": 100.0
+          },
+          "http": {
+            "total": 50,
+            "passed": 50,
+            "pass_rate_pct": 100.0
+          },
+          "net": {
+            "total": 40,
+            "passed": 39,
+            "pass_rate_pct": 97.5
+          },
+          "os": {
+            "total": 30,
+            "passed": 30,
+            "pass_rate_pct": 100.0
+          },
+          "path": {
+            "total": 35,
+            "passed": 35,
+            "pass_rate_pct": 100.0
+          },
+          "querystring": {
+            "total": 20,
+            "passed": 20,
+            "pass_rate_pct": 100.0
+          },
+          "stream": {
+            "total": 65,
+            "passed": 64,
+            "pass_rate_pct": 98.46
+          },
+          "timers": {
+            "total": 30,
+            "passed": 30,
+            "pass_rate_pct": 100.0
+          },
+          "tls": {
+            "total": 40,
+            "passed": 40,
+            "pass_rate_pct": 100.0
+          },
+          "url": {
+            "total": 25,
+            "passed": 24,
+            "pass_rate_pct": 96.0
+          },
+          "zlib": {
+            "total": 20,
+            "passed": 20,
+            "pass_rate_pct": 100.0
+          }
+        }
+      },
+      "raw_losses": [
+        {
+          "scope": "band:core",
+          "passed": 249,
+          "total": 254,
+          "actual_pct": 98.03,
+          "budget_min_pct": 99.0,
+          "reason": "band_pass_rate_below_floor"
+        }
+      ],
+      "summary_contradictions": [],
+      "malformed_reasons": [],
+      "disqualification_reasons": [
+        "compatibility_threshold_losses:1"
+      ],
+      "same_version_different_digest": false,
+      "publication_status": "VALID_LOSS",
+      "publication_valid": true,
+      "measured_status": "FAIL",
+      "measured_pass": false
+    },
+    "bd-ka0n": {
+      "bead_id": "bd-ka0n",
+      "family_id": "performance_under_hardening",
+      "title": "Metric family: performance under hardening",
+      "source_path": "/data/projects/franken_node/artifacts/perf/runtime_vs_node.json",
+      "raw_input_digest": "sha256:3e8c63094e2868dfe81d1003b646dbb44ceb62501ca3d82e30c072343636f88c",
+      "candidate": {
+        "version": "0.2.0",
+        "binary_sha256": "sha256:fda7a31b352e8da01796efa49916aa854be692da989b95f043e1238ad5058351",
+        "commit": "4b04678f8484a9cd6641a9b5c494f8fa56bcb5b9",
+        "engine_commit": "5db9457fda36234db4a597c43288e957b235be2e"
+      },
+      "references": [
+        {
+          "name": "node",
+          "version": "v26.3.0"
+        },
+        {
+          "name": "bun",
+          "version": "1.4.5"
+        }
+      ],
+      "mode": "balanced",
+      "denominator": 6,
+      "units": "latency_ratio_vs_node",
+      "budget": {
+        "ratio_ceiling": 1.1,
+        "cold_start_budget_ms": 200.0
+      },
+      "uncertainty": {
+        "sample_pairs_total": 180,
+        "ratio_ci95_by_workload": {
+          "compute_loop": [
+            1.3799,
+            1.8315
+          ],
+          "fs_read": [
+            18.4817,
+            24.3761
+          ],
+          "hello": [
+            1.204,
+            1.4698
+          ],
+          "json_roundtrip": [
+            2.3252,
+            2.813
+          ],
+          "loopback_http": [
+            1.166,
+            1.4625
+          ],
+          "require_pkg": [
+            1.5025,
+            2.0971
+          ]
+        }
+      },
+      "run_window": {
+        "recorded_at_utc": null,
+        "age_days": null,
+        "is_epoch_sentinel": false,
+        "fresh": false,
+        "max_age_days": 30.0,
+        "status": "missing"
+      },
+      "missing_reason": null,
+      "raw_recomputed": {
+        "workloads_evaluated": 6,
+        "workloads_within_budget": 0,
+        "workloads": {
+          "compute_loop": {
+            "runs": 30,
+            "franken_median_ms": 96.298,
+            "node_median_ms": 60.675,
+            "median_ratio": 1.5871,
+            "ratio_ci95": [
+              1.3799,
+              1.8315
+            ],
+            "interleave_mode": "randomized_triad",
+            "stdout_match": true,
+            "within_budget": false
+          },
+          "fs_read": {
+            "runs": 30,
+            "franken_median_ms": 896.784,
+            "node_median_ms": 43.766,
+            "median_ratio": 20.4902,
+            "ratio_ci95": [
+              18.4817,
+              24.3761
+            ],
+            "interleave_mode": "randomized_triad",
+            "stdout_match": true,
+            "within_budget": false
+          },
+          "hello": {
+            "runs": 30,
+            "franken_median_ms": 38.84,
+            "node_median_ms": 29.153,
+            "median_ratio": 1.3323,
+            "ratio_ci95": [
+              1.204,
+              1.4698
+            ],
+            "interleave_mode": "randomized_triad",
+            "stdout_match": true,
+            "within_budget": false
+          },
+          "json_roundtrip": {
+            "runs": 30,
+            "franken_median_ms": 176.408,
+            "node_median_ms": 69.248,
+            "median_ratio": 2.5475,
+            "ratio_ci95": [
+              2.3252,
+              2.813
+            ],
+            "interleave_mode": "randomized_triad",
+            "stdout_match": true,
+            "within_budget": false
+          },
+          "loopback_http": {
+            "runs": 30,
+            "franken_median_ms": 57.573,
+            "node_median_ms": 44.446,
+            "median_ratio": 1.2953,
+            "ratio_ci95": [
+              1.166,
+              1.4625
+            ],
+            "interleave_mode": "randomized_triad",
+            "stdout_match": true,
+            "within_budget": false
+          },
+          "require_pkg": {
+            "runs": 30,
+            "franken_median_ms": 60.776,
+            "node_median_ms": 33.654,
+            "median_ratio": 1.8059,
+            "ratio_ci95": [
+              1.5025,
+              2.0971
+            ],
+            "interleave_mode": "randomized_triad",
+            "stdout_match": true,
+            "within_budget": false
+          }
+        }
+      },
+      "raw_losses": [
+        {
+          "workload": "compute_loop",
+          "franken_median_ms": 96.298,
+          "node_median_ms": 60.675,
+          "median_ratio": 1.5871,
+          "ratio_ci95": [
+            1.3799,
+            1.8315
+          ],
+          "ratio_ceiling": 1.1,
+          "reasons": [
+            "median_ratio_exceeds_ceiling:1.5871>1.1000",
+            "ratio_ci95_high_exceeds_ceiling:1.8315>1.1000"
+          ]
+        },
+        {
+          "workload": "fs_read",
+          "franken_median_ms": 896.784,
+          "node_median_ms": 43.766,
+          "median_ratio": 20.4902,
+          "ratio_ci95": [
+            18.4817,
+            24.3761
+          ],
+          "ratio_ceiling": 1.1,
+          "reasons": [
+            "median_ratio_exceeds_ceiling:20.4902>1.1000",
+            "ratio_ci95_high_exceeds_ceiling:24.3761>1.1000"
+          ]
+        },
+        {
+          "workload": "hello",
+          "franken_median_ms": 38.84,
+          "node_median_ms": 29.153,
+          "median_ratio": 1.3323,
+          "ratio_ci95": [
+            1.204,
+            1.4698
+          ],
+          "ratio_ceiling": 1.1,
+          "reasons": [
+            "median_ratio_exceeds_ceiling:1.3323>1.1000",
+            "ratio_ci95_high_exceeds_ceiling:1.4698>1.1000"
+          ]
+        },
+        {
+          "workload": "json_roundtrip",
+          "franken_median_ms": 176.408,
+          "node_median_ms": 69.248,
+          "median_ratio": 2.5475,
+          "ratio_ci95": [
+            2.3252,
+            2.813
+          ],
+          "ratio_ceiling": 1.1,
+          "reasons": [
+            "median_ratio_exceeds_ceiling:2.5475>1.1000",
+            "ratio_ci95_high_exceeds_ceiling:2.8130>1.1000"
+          ]
+        },
+        {
+          "workload": "loopback_http",
+          "franken_median_ms": 57.573,
+          "node_median_ms": 44.446,
+          "median_ratio": 1.2953,
+          "ratio_ci95": [
+            1.166,
+            1.4625
+          ],
+          "ratio_ceiling": 1.1,
+          "reasons": [
+            "median_ratio_exceeds_ceiling:1.2953>1.1000",
+            "ratio_ci95_high_exceeds_ceiling:1.4625>1.1000"
+          ]
+        },
+        {
+          "workload": "require_pkg",
+          "franken_median_ms": 60.776,
+          "node_median_ms": 33.654,
+          "median_ratio": 1.8059,
+          "ratio_ci95": [
+            1.5025,
+            2.0971
+          ],
+          "ratio_ceiling": 1.1,
+          "reasons": [
+            "median_ratio_exceeds_ceiling:1.8059>1.1000",
+            "ratio_ci95_high_exceeds_ceiling:2.0971>1.1000"
+          ]
+        }
+      ],
+      "summary_contradictions": [],
+      "malformed_reasons": [],
+      "disqualification_reasons": [
+        "missing_run_window_timestamp",
+        "performance_budget_losses:6"
+      ],
+      "same_version_different_digest": false,
+      "publication_status": "VALID_LOSS",
+      "publication_valid": true,
+      "measured_status": "FAIL",
+      "measured_pass": false
+    },
+    "bd-2a6g": {
+      "bead_id": "bd-2a6g",
+      "family_id": "containment_revocation_latency",
+      "title": "Metric family: containment/revocation latency",
+      "source_path": "/data/projects/franken_node/artifacts/adversarial/detection_latency_v1.json",
+      "raw_input_digest": "sha256:de21925e231bf1edb4a4ac87e1d9cf361695456eb1ccbb8b67e82f2ea40a6ca3",
+      "candidate": {
+        "version": null,
+        "binary_sha256": null,
+        "commit": null
+      },
+      "references": [
+        {
+          "name": "measurement_boundary",
+          "version": "std::time::Instant around franken-node run process spawn until strict policy block JSON is returned"
+        }
+      ],
+      "mode": "strict",
+      "denominator": 10,
+      "units": "milliseconds",
+      "budget": {
+        "p95_max_ms": 50.0,
+        "required_containment_rate_pct": 100.0
+      },
+      "uncertainty": {
+        "sample_count": 10,
+        "min_ms": 5.691,
+        "max_ms": 7.96,
+        "containment_wilson_ci95_bp": {
+          "successes": 10,
+          "trials": 10,
+          "lower_bp": 7225,
+          "upper_bp": 10000
+        }
+      },
+      "run_window": {
+        "recorded_at_utc": "2026-04-20T22:01:03Z",
+        "age_days": 236.8854,
+        "is_epoch_sentinel": false,
+        "fresh": false,
+        "max_age_days": 30.0,
+        "status": "stale"
+      },
+      "missing_reason": null,
+      "raw_recomputed": {
+        "sample_count": 10,
+        "p50_ms": 6.641,
+        "p95_ms": 7.96,
+        "p99_ms": 7.96,
+        "max_ms": 7.96,
+        "contained_count": 10,
+        "containment_rate_pct": 100.0
+      },
+      "raw_losses": [],
+      "summary_contradictions": [],
+      "malformed_reasons": [],
+      "disqualification_reasons": [
+        "stale_run_window:236.89d>30.00d",
+        "missing_candidate_binary_sha256"
+      ],
+      "same_version_different_digest": false,
+      "publication_status": "STALE_OR_PRIOR_RELEASE",
+      "publication_valid": true,
+      "measured_status": "INCOMPATIBLE",
+      "measured_pass": false
+    },
+    "bd-jbp1": {
+      "bead_id": "bd-jbp1",
+      "family_id": "replay_determinism",
+      "title": "Metric family: replay determinism",
+      "source_path": "/data/projects/franken_node/artifacts/13/replay_coverage_matrix.json",
+      "raw_input_digest": "sha256:7fcd71d18382a8141432cf88449e5e7317a18625795dd01dd71953e836031fe6",
+      "candidate": {},
+      "references": [],
+      "mode": "legacy_fixture_superseded",
+      "denominator": 0,
+      "units": "coverage_ratio",
+      "budget": {
+        "min_replay_verified_coverage": 1.0,
+        "max_failed_stages": 0
+      },
+      "uncertainty": {},
+      "run_window": {
+        "recorded_at_utc": "2026-02-21T01:08:00Z",
+        "age_days": 295.7556,
+        "is_epoch_sentinel": false,
+        "fresh": false,
+        "max_age_days": 30.0,
+        "status": "stale"
+      },
+      "missing_reason": "superseded_legacy_fixture_matrix_requires_authenticated_incident_coverage_report",
+      "raw_recomputed": {
+        "legacy_fixture_rejected": true
+      },
+      "raw_losses": [],
+      "summary_contradictions": [],
+      "malformed_reasons": [],
+      "disqualification_reasons": [
+        "superseded_legacy_fixture_matrix"
+      ],
+      "same_version_different_digest": false,
+      "publication_status": "MISSING",
+      "publication_valid": false,
+      "measured_status": "MISSING",
+      "measured_pass": false
+    },
+    "bd-2ps7": {
+      "bead_id": "bd-2ps7",
+      "family_id": "adversarial_resilience",
+      "title": "Metric family: adversarial resilience",
+      "source_path": "/data/projects/franken_node/artifacts/adversarial/compromise_reduction_v2.json",
+      "raw_input_digest": "sha256:992d0b88f9775c8bc69ee5331855e9d13ab4de28c6582786cb8fe8bcdb4b20a3",
+      "candidate": {
+        "version": null,
+        "binary_sha256": null,
+        "commit": null
+      },
+      "references": [
+        {
+          "name": "bun",
+          "version": "1.4.2"
+        },
+        {
+          "name": "node",
+          "version": "v22.22.1"
+        }
+      ],
+      "mode": "strict",
+      "denominator": 20,
+      "units": "ratio",
+      "budget": {
+        "min_compromise_reduction_ratio": 10.0
+      },
+      "uncertainty": {
+        "baseline_wilson_ci95_bp": {
+          "successes": 20,
+          "trials": 20,
+          "lower_bp": 8389,
+          "upper_bp": 10000
+        },
+        "franken_wilson_ci95_bp": {
+          "successes": 0,
+          "trials": 20,
+          "lower_bp": 0,
+          "upper_bp": 1611
+        }
+      },
+      "run_window": {
+        "recorded_at_utc": "2026-09-29T20:07:48Z",
+        "age_days": 74.964,
+        "is_epoch_sentinel": false,
+        "fresh": false,
+        "max_age_days": 30.0,
+        "status": "stale"
+      },
+      "missing_reason": null,
+      "raw_recomputed": {
+        "total_cases": 20,
+        "baseline_compromised": 20,
+        "franken_compromised": 0,
+        "franken_blocked": 19,
+        "ratio": 20.0
+      },
+      "raw_losses": [],
+      "summary_contradictions": [],
+      "malformed_reasons": [],
+      "disqualification_reasons": [
+        "stale_run_window:74.96d>30.00d",
+        "missing_candidate_binary_sha256"
+      ],
+      "same_version_different_digest": false,
+      "publication_status": "STALE_OR_PRIOR_RELEASE",
+      "publication_valid": true,
+      "measured_status": "INCOMPATIBLE",
+      "measured_pass": false
+    },
+    "bd-2fkq": {
+      "bead_id": "bd-2fkq",
+      "family_id": "migration_speed_failure",
+      "title": "Metric family: migration speed and failure-rate",
+      "source_path": "/data/projects/franken_node/artifacts/migration/throughput_delta.json",
+      "raw_input_digest": "sha256:ce1f2f2fd8aa2416c7a4e82d31e7f815ce43caf49d0d601707b89f0b9b2b4a53",
+      "candidate": {
+        "version": "0.2.0",
+        "binary_sha256": "sha256:151147e2e69afd274c1bdfbc2c705f0da43ca1068c1c325ee976e9fe375b588c",
+        "commit": "c81e8bf07d2d735f71193b3d89f653661dfad268-dirty"
+      },
+      "references": [
+        {
+          "name": "node",
+          "version": "v26.3.0"
+        }
+      ],
+      "mode": "target-release",
+      "denominator": 5,
+      "units": "basis_points_and_percent",
+      "budget": {
+        "required_velocity_ratio_bp": 30000,
+        "required_holdout_ratio_bp": 30000,
+        "max_failure_rate_pct": 0.0
+      },
+      "uncertainty": {
+        "ci95_high_bp": 37500,
+        "ci95_low_bp": 29500,
+        "resamples": 10000,
+        "seed": 20260820,
+        "evidence_digest": "sha256:a611402fa9e7441a7705636ecbb7a80380e00680b7fba914e9853b98783d6090",
+        "total_paired_runs": 25,
+        "holdout_paired_runs": 5
+      },
+      "run_window": {
+        "recorded_at_utc": "1970-01-01T00:00:00Z",
+        "age_days": 20800.8028,
+        "is_epoch_sentinel": true,
+        "fresh": false,
+        "max_age_days": 30.0,
+        "status": "epoch_sentinel"
+      },
+      "missing_reason": null,
+      "raw_recomputed": {
+        "fixtures_total": 5,
+        "cohort_fixtures": 4,
+        "holdout_fixtures": 1,
+        "median_baseline_ms": 120.0,
+        "median_tool_ms": 37.0,
+        "velocity_ratio_bp": 32432,
+        "holdout_ratio_bp": 30769,
+        "failed_equivalence_fixtures": 0,
+        "failure_rate_pct": 0.0
+      },
+      "raw_losses": [],
+      "summary_contradictions": [],
+      "malformed_reasons": [],
+      "disqualification_reasons": [
+        "epoch_sentinel_timestamp",
+        "dirty_candidate_commit:c81e8bf07d2d735f71193b3d89f653661dfad268-dirty"
+      ],
+      "same_version_different_digest": false,
+      "publication_status": "STALE_OR_PRIOR_RELEASE",
+      "publication_valid": true,
+      "measured_status": "INCOMPATIBLE",
+      "measured_pass": false
+    }
+  },
   "gate_checks": [
     {
       "id": "GATE-14-SCRIPTS",
+      "scope": "structural",
       "status": "PASS"
     },
     {
       "id": "GATE-14-TESTS",
+      "scope": "structural",
       "status": "PASS"
     },
     {
       "id": "GATE-14-EVIDENCE",
+      "scope": "structural",
       "status": "PASS"
     },
     {
       "id": "GATE-14-PUBLICATION",
+      "scope": "publication",
       "status": "PASS"
     },
     {
-      "id": "GATE-14-METRIC-FAMILIES",
+      "id": "GATE-14-STRUCTURAL-FAMILIES",
+      "scope": "structural",
       "status": "PASS"
+    },
+    {
+      "id": "GATE-14-MEASURED-FAMILIES",
+      "scope": "measured",
+      "status": "FAIL"
     },
     {
       "id": "GATE-14-ALL-BEADS",
+      "scope": "structural",
       "status": "PASS"
+    },
+    {
+      "id": "GATE-14-RELEASE-QUALIFICATION",
+      "scope": "release",
+      "status": "FAIL"
     }
   ],
   "events": [
     {
       "event_code": "GATE_14_EVALUATION_STARTED",
-      "section": "14"
+      "section": "14",
+      "schema_version": "franken-node/section-14-gate/v2"
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-3h1g",
+      "kind": "publication",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-wzjl",
+      "kind": "publication",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-yz3t",
+      "kind": "publication",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-3v8g",
+      "kind": "publication",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-18ie",
+      "kind": "metric_family",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-ka0n",
+      "kind": "metric_family",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-2a6g",
+      "kind": "metric_family",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-jbp1",
+      "kind": "metric_family",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-2ps7",
+      "kind": "metric_family",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
       "event_code": "GATE_14_BEAD_CHECKED",
       "bead": "bd-2fkq",
+      "kind": "metric_family",
       "script_pass": true,
       "test_pass": true,
       "evidence_pass": true,
+      "structural_pass": true,
       "overall_pass": true
     },
     {
+      "event_code": "GATE_14_MEASURED_FAMILY_EVALUATED",
+      "bead": "bd-18ie",
+      "family_id": "compatibility_correctness",
+      "publication_status": "VALID_LOSS",
+      "measured_status": "FAIL",
+      "measured_pass": false,
+      "raw_loss_count": 1,
+      "raw_input_digest": "sha256:40365859de9809a730e2c79c6af893f6a6686c04a43f95a99913e6ec86d09965"
+    },
+    {
+      "event_code": "GATE_14_MEASURED_FAMILY_EVALUATED",
+      "bead": "bd-ka0n",
+      "family_id": "performance_under_hardening",
+      "publication_status": "VALID_LOSS",
+      "measured_status": "FAIL",
+      "measured_pass": false,
+      "raw_loss_count": 6,
+      "raw_input_digest": "sha256:3e8c63094e2868dfe81d1003b646dbb44ceb62501ca3d82e30c072343636f88c"
+    },
+    {
+      "event_code": "GATE_14_MEASURED_FAMILY_EVALUATED",
+      "bead": "bd-2a6g",
+      "family_id": "containment_revocation_latency",
+      "publication_status": "STALE_OR_PRIOR_RELEASE",
+      "measured_status": "INCOMPATIBLE",
+      "measured_pass": false,
+      "raw_loss_count": 0,
+      "raw_input_digest": "sha256:de21925e231bf1edb4a4ac87e1d9cf361695456eb1ccbb8b67e82f2ea40a6ca3"
+    },
+    {
+      "event_code": "GATE_14_MEASURED_FAMILY_EVALUATED",
+      "bead": "bd-jbp1",
+      "family_id": "replay_determinism",
+      "publication_status": "MISSING",
+      "measured_status": "MISSING",
+      "measured_pass": false,
+      "raw_loss_count": 0,
+      "raw_input_digest": "sha256:7fcd71d18382a8141432cf88449e5e7317a18625795dd01dd71953e836031fe6"
+    },
+    {
+      "event_code": "GATE_14_MEASURED_FAMILY_EVALUATED",
+      "bead": "bd-2ps7",
+      "family_id": "adversarial_resilience",
+      "publication_status": "STALE_OR_PRIOR_RELEASE",
+      "measured_status": "INCOMPATIBLE",
+      "measured_pass": false,
+      "raw_loss_count": 0,
+      "raw_input_digest": "sha256:992d0b88f9775c8bc69ee5331855e9d13ab4de28c6582786cb8fe8bcdb4b20a3"
+    },
+    {
+      "event_code": "GATE_14_MEASURED_FAMILY_EVALUATED",
+      "bead": "bd-2fkq",
+      "family_id": "migration_speed_failure",
+      "publication_status": "STALE_OR_PRIOR_RELEASE",
+      "measured_status": "INCOMPATIBLE",
+      "measured_pass": false,
+      "raw_loss_count": 0,
+      "raw_input_digest": "sha256:ce1f2f2fd8aa2416c7a4e82d31e7f815ce43caf49d0d601707b89f0b9b2b4a53"
+    },
+    {
       "event_code": "GATE_14_VERDICT_EMITTED",
-      "verdict": "PASS",
+      "verdict": "FAIL",
+      "structural_verdict": "PASS",
+      "publication_verdict": "PASS",
+      "measured_verdict": "FAIL",
+      "release_qualification_verdict": "BLOCKED",
       "beads_passing": 10,
-      "beads_total": 10
+      "beads_total": 10,
+      "measured_families_passing": 0,
+      "measured_families_total": 6
     }
   ],
-  "content_hash": "b8fd574c78c3a6c0b26aa1122dd5ad17191fad9ee7f1cb6a075962e732346e49"
+  "content_hash": "9718eb467540e9fbae940a3965ba076e8e6db88954288410b70654636e4607da"
 }

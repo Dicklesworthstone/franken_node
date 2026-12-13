@@ -53,8 +53,18 @@ def main():
     as_json = "--json" in sys.argv
     if "--self-test" in sys.argv: self_test(); return
     results = _checks(); p = sum(1 for x in results if x["passed"]); t = len(results); v = "PASS" if p == t else "FAIL"
+    payload = {"bead_id": BEAD, "section": SECTION, "gate_script": os.path.basename(__file__), "proof_class": "structural_source_tokens", "checks_passed": p, "checks_total": t, "verdict": v, "checks": results}
+    from scripts.check_section_14_gate import run_family_measured_cli
+    measured_out = run_family_measured_cli(BEAD, payload, sys.argv[1:])
+    if measured_out is not None:
+        combined, rc = measured_out
+        if as_json:
+            print(json.dumps(combined, indent=2))
+        else:
+            print(f"{BEAD}: structural={combined['structural_verdict']} publication={combined['publication_verdict']} measured={combined['measured_verdict']} release={combined['release_qualification_verdict']}")
+        sys.exit(rc)
     if as_json:
-        print(json.dumps({"bead_id": BEAD, "section": SECTION, "gate_script": os.path.basename(__file__), "checks_passed": p, "checks_total": t, "verdict": v, "checks": results}, indent=2))
+        print(json.dumps(payload, indent=2))
     else:
         for x in results: print(f"  [{'PASS' if x['passed'] else 'FAIL'}] {x['check']}: {x['detail']}")
         print(f"\n{BEAD}: {p}/{t} checks — {v}")

@@ -75,21 +75,32 @@ def main() -> None:
     passed = sum(1 for result in results if result["passed"])
     total = len(results)
     verdict = "PASS" if passed == total else "FAIL"
-    if as_json:
-        print(
-            json.dumps(
-                {
-                    "bead_id": BEAD,
-                    "section": SECTION,
-                    "gate_script": Path(__file__).name,
-                    "checks_passed": passed,
-                    "checks_total": total,
-                    "verdict": verdict,
-                    "checks": results,
-                },
-                indent=2,
+    payload = {
+        "bead_id": BEAD,
+        "section": SECTION,
+        "gate_script": Path(__file__).name,
+        "proof_class": "structural_source_tokens",
+        "checks_passed": passed,
+        "checks_total": total,
+        "verdict": verdict,
+        "checks": results,
+    }
+    from scripts.check_section_14_gate import run_family_measured_cli
+    measured_out = run_family_measured_cli(BEAD, payload, sys.argv[1:])
+    if measured_out is not None:
+        combined, rc = measured_out
+        if as_json:
+            print(json.dumps(combined, indent=2))
+        else:
+            print(
+                f"{BEAD}: structural={combined['structural_verdict']} "
+                f"publication={combined['publication_verdict']} "
+                f"measured={combined['measured_verdict']} "
+                f"release={combined['release_qualification_verdict']}"
             )
-        )
+        sys.exit(rc)
+    if as_json:
+        print(json.dumps(payload, indent=2))
     else:
         for result in results:
             state = "PASS" if result["passed"] else "FAIL"

@@ -2189,6 +2189,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--expected-binary-sha256")
     parser.add_argument("--expected-release-run-url")
     parser.add_argument("--max-age-hours", type=float)
+    parser.add_argument("--section-14-report", type=Path)
     parser.add_argument("--jsonl-out", type=Path)
     args = parser.parse_args(argv)
 
@@ -2250,6 +2251,139 @@ def _resolve_l2_case_log(artifacts_dir: Path, explicit: Path | None) -> Path:
         except (OSError, json.JSONDecodeError):
             pass
     return DEFAULT_L2_CASE_LOG
+
+
+def verify_section_14_benchmark_report(
+    report_path: Path,
+    *,
+    expected_binary_sha256: str | None = None,
+    expected_commit: str | None = None,
+    expected_version: str | None = None,
+    dsr_receipt_path: Path | None = None,
+) -> dict:
+    """Authenticate a v2 Section 14 benchmark qualification report for /dsr consumers.
+
+    Separates structural/publication integrity from measured qualification so a valid
+    published loss, a malformed favorable summary, and a same-version different-digest
+    prior release are all explicitly distinguished and never silently qualified.
+    """
+    from scripts import check_section_14_gate as s14
+
+    if not report_path.is_file():
+        return {
+            "present": False,
+            "schema_version": None,
+            "report_digest": None,
+            "structural_verdict": "FAIL",
+            "publication_verdict": "FAIL",
+            "measured_verdict": "FAIL",
+            "release_qualification_verdict": "BLOCKED",
+            "release_qualified": False,
+            "classification": "MISSING_REPORT",
+            "errors": [f"section 14 report not found: {report_path}"],
+        }
+
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        return {
+            "present": True,
+            "schema_version": None,
+            "report_digest": None,
+            "structural_verdict": "FAIL",
+            "publication_verdict": "FAIL",
+            "measured_verdict": "FAIL",
+            "release_qualification_verdict": "BLOCKED",
+            "release_qualified": False,
+            "classification": "MALFORMED_PUBLICATION",
+            "errors": [f"section 14 report malformed JSON: {err}"],
+        }
+
+    if not isinstance(report, dict):
+        return {
+            "present": True,
+            "schema_version": None,
+            "report_digest": None,
+            "structural_verdict": "FAIL",
+            "publication_verdict": "FAIL",
+            "measured_verdict": "FAIL",
+            "release_qualification_verdict": "BLOCKED",
+            "release_qualified": False,
+            "classification": "MALFORMED_PUBLICATION",
+            "errors": ["section 14 report root must be a JSON object"],
+        }
+
+    dsr_view = s14.build_dsr_qualification_view(report, dsr_receipt_path)
+    errors = list(dsr_view["integrity_errors"]) + list(dsr_view["dsr_candidate_binding_errors"])
+    same_version_different_digest_families = []
+
+    expected_cand = None
+    if expected_binary_sha256 or expected_commit or expected_version:
+        expected_cand = {
+            "version": expected_version,
+            "binary_sha256": expected_binary_sha256,
+            "commit": expected_commit,
+        }
+
+    measured_families = report.get("measured_families")
+    if not isinstance(measured_families, dict) or len(measured_families) != 6:
+        errors.append("section 14 report missing 6 measured_families entries")
+    else:
+        for bid, fam in sorted(measured_families.items()):
+            if not isinstance(fam, dict):
+                errors.append(f"{bid}: measured family entry is not an object")
+                continue
+            if fam.get("same_version_different_digest"):
+                same_version_different_digest_families.append(bid)
+            if expected_cand is not None:
+                cand_reasons, svdd = s14._check_candidate_compatibility(
+                    fam.get("candidate") or {}, expected_cand
+                )
+                if svdd and bid not in same_version_different_digest_families:
+                    same_version_different_digest_families.append(bid)
+                for r in cand_reasons:
+                    errors.append(f"{bid}:{r}")
+
+    pub_valid = bool(report.get("publication_valid")) and not dsr_view["integrity_errors"]
+    measured_pass = bool(report.get("measured_pass"))
+    structural_pass = bool(report.get("structural_pass"))
+    release_qualified = (
+        structural_pass and pub_valid and measured_pass and len(errors) == 0 and bool(dsr_view["release_qualified"])
+    )
+
+    if not pub_valid:
+        classification = "MALFORMED_PUBLICATION"
+    elif same_version_different_digest_families:
+        classification = "PRIOR_RELEASE_SAME_VERSION_DIFFERENT_DIGEST"
+    elif not measured_pass:
+        classification = "VALID_PUBLICATION_WITH_MEASURED_LOSS_OR_UNQUALIFIED"
+    elif errors:
+        classification = "DSR_CANDIDATE_BINDING_MISMATCH"
+    else:
+        classification = "QUALIFIED"
+
+    if not release_qualified and not errors:
+        errors.append(
+            f"section 14 qualification blocked ({classification}): "
+            f"structural={report.get('structural_verdict')} "
+            f"publication={report.get('publication_verdict')} "
+            f"measured={report.get('measured_verdict')}"
+        )
+
+    return {
+        "present": True,
+        "schema_version": report.get("schema_version"),
+        "report_digest": report.get("content_hash"),
+        "structural_verdict": report.get("structural_verdict"),
+        "publication_verdict": "PASS" if pub_valid else "FAIL",
+        "measured_verdict": report.get("measured_verdict"),
+        "release_qualification_verdict": "QUALIFIED" if release_qualified else "BLOCKED",
+        "release_qualified": release_qualified,
+        "classification": classification,
+        "same_version_different_digest_families": same_version_different_digest_families,
+        "dsr_view": dsr_view,
+        "errors": errors,
+    }
 
 
 def main(argv: list[str] | None = None):
@@ -2471,6 +2605,23 @@ def main(argv: list[str] | None = None):
                     }
                 )
 
+    section_14_qualification = None
+    if args.section_14_report is not None:
+        section_14_qualification = verify_section_14_benchmark_report(
+            args.section_14_report,
+            expected_binary_sha256=args.expected_binary_sha256,
+            expected_commit=expected_node,
+            dsr_receipt_path=args.dsr_receipt if args.release_mode else None,
+        )
+        if not section_14_qualification["release_qualified"]:
+            failing.append(
+                {
+                    "dimension": "section_14_benchmarks",
+                    "label": "Section 14 Measured Benchmark Qualification",
+                    "reason": "; ".join(section_14_qualification["errors"]),
+                }
+            )
+
     verdict = "PASS" if not failing else "FAIL"
 
     report = {
@@ -2498,6 +2649,7 @@ def main(argv: list[str] | None = None):
         "close_receipt": str(args.close_receipt) if args.release_mode else None,
         "dsr_receipt": str(args.dsr_receipt) if args.release_mode else None,
         "dsr_verification": dsr_verification if args.release_mode else None,
+        "section_14_qualification": section_14_qualification,
         "dimensions": {
             k: {
                 "present": v["present"],
