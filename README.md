@@ -5332,6 +5332,29 @@ the first run and replacement of the contents on later runs. Symlinks,
 hard-linked outputs and protected operator paths fail admission. On hosts
 without the Unix identity checks, the worker refuses exact file grants.
 
+#### Diagnose a refused write
+
+The point at which a build stops matters. If `generated/README.txt` is an
+individual output and `generated` is missing, admission stops before guest
+code runs. Create the parent directory first. If the application writes a
+file and then tries to rename it, the first operation can succeed before
+the second one fails. The worker checks each operation separately. A failed
+run can therefore leave a staging file behind.
+
+For example, consider a publisher that writes `release.txt.pending` and
+renames it to `release.txt`. Even if both names appear in
+`filesystem_write_files`, a rename changes directory entries. Put the two
+names in a dedicated output directory and grant that directory if the
+publisher needs to perform the rename. Keep the final destination and the
+staging path in mind when checking a failed build.
+
+For an ungranted write capability, the native error names the two settings
+to review. For a refused filesystem operation, the signed effect ledger
+can identify the policy decision even when the interpreter reports a generic
+capability failure. The worker includes the terminal filesystem denial in
+that error without copying the requested path or the file contents into the
+policy explanation.
+
 #### Work inside an output directory
 
 Projects that need generated files can declare output directories while keeping

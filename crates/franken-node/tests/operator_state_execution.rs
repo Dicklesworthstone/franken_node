@@ -432,6 +432,13 @@ module.exports = function() {
         let text = combined(&denied);
         assert!(!denied.status.success(), "{profile}: {text}");
         assert!(text.contains("operator_state"), "{profile}: {text}");
+        let refusal: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+        let detail = refusal["error"].as_str().unwrap();
+        assert!(
+            detail.contains("outside the declared write scope"),
+            "{text}"
+        );
+        assert!(!detail.contains("input.json"), "{text}");
         assert!(!text.contains("AFTER_WRITE"), "{profile}: {text}");
         assert_eq!(fs::read(&input).unwrap(), br#"{"value":21}"#);
     }

@@ -16841,7 +16841,31 @@ impl EngineDispatcher {
                                 (false, false) => NativeParserRefusal::EntryParse,
                             });
                     }
+                    use frankenengine_engine::baseline_interpreter::InterpreterError;
+                    use frankenengine_engine::execution_orchestrator::OrchestratorError;
                     let mut message = native_execution_failure_message(&error, parser_budget);
+                    // The interpreter reduces a refused host operation to a
+                    // generic capability failure. Recover the policy reason
+                    // from the same terminal event we signed. Never search
+                    // guest exceptions, paths or earlier events for a hint.
+                    if host_effect_ledger.is_some()
+                        && matches!(
+                            error.primary_error(),
+                            OrchestratorError::Interpreter(InterpreterError::InternalError { .. })
+                        )
+                        && let Some(HostEffectJournalEntry::HostIo {
+                            request:
+                                HostIoRequest::FsRead { .. }
+                                | HostIoRequest::FsWrite { .. }
+                                | HostIoRequest::FsMeta { .. },
+                            outcome: Err(HostIoError::Denied { reason }),
+                        }) = orchestrator.last_failed_host_effect_journal().last()
+                        && let Some(detail) = reason.strip_prefix("operator_state: ")
+                    {
+                        message.push_str(". Filesystem policy denied the last operation (");
+                        message.push_str(detail);
+                        message.push(')');
+                    }
                     // A flow rejection has no accessor in its diagnostic. Only
                     // add a separate authority finding for an actual resolved
                     // environment read without a corresponding grant.

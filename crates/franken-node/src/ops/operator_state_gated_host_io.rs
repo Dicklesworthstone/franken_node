@@ -61,7 +61,9 @@ const WRITE_CONTROL_NAMES: &[&str] = &[
     "pnpm-workspace.yaml",
 ];
 
-fn denied(detail: &str) -> HostIoError {
+// The dispatcher can surface this reason in the top-level error. Never
+// interpolate a guest path, request argument or file contents here.
+fn denied(detail: &'static str) -> HostIoError {
     HostIoError::Denied {
         reason: format!("operator_state: {detail}"),
     }
