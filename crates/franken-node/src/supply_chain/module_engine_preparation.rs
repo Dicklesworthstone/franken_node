@@ -755,6 +755,26 @@ pub fn detect_kind_with_options(
     Err(parser_failure(ParseErrorCode::InvalidGoal))
 }
 
+/// A link failure may coincide with an early error in the entry module.
+/// Only a recognized grammar violation can establish that ordering. A parser
+/// limit, an unsupported feature or an unknown goal proves nothing about it.
+pub(super) fn confirmed_module_early_error(
+    source: &str,
+    options: &ParserOptions,
+) -> Option<CaptureError> {
+    let failure = CanonicalEs2020Parser
+        .parse_with_options(source, ParseGoal::Module, options)
+        .err()?;
+    matches!(
+        failure.code,
+        ParseErrorCode::InvalidSyntax
+            | ParseErrorCode::StrictModeWithStatement
+            | ParseErrorCode::AwaitOutsideAsync
+            | ParseErrorCode::InvalidClassElementName
+    )
+    .then(|| parser_failure(failure.code))
+}
+
 fn parser_failure(code: ParseErrorCode) -> CaptureError {
     if matches!(
         code,

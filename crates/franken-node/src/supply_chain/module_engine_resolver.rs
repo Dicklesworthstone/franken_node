@@ -167,15 +167,11 @@ impl CapturedEngineResolver {
         Ok(resolver)
     }
 
-    /// When a sealed graph fails closure due to `JAVASCRIPT_PARSE_ERROR` or
-    /// `DYNAMIC_CODE_OR_LOADER` diagnostics (with all edges resolved), confirm
-    /// whether the real sibling engine parser rejects the module with a genuine
-    /// ECMAScript syntax error so strict-mode early errors (e.g., binding or
-    /// assigning `eval` in strict mode) surface `ERR_MODULE_ENGINE_PARSE`
-    /// instead of masking them behind `ERR_MODULE_REGISTRY_INCOMPLETE`.
-    /// Never admits execution: if the engine parser accepts the source (such as
-    /// valid `eval(...)` calls), returns `None` so closure still fails closed
-    /// with `ERR_MODULE_REGISTRY_INCOMPLETE`.
+    /// Refine only a pin-checked closure refusal. An explicit JS module must
+    /// parse before any imports can link. Beyond that entry, only inspect
+    /// diagnosed sources when every edge resolved and the diagnostics all
+    /// concern syntax or dynamic code (e.g. a strict binding named `eval`).
+    /// A successful parse never authorizes a load.
     fn confirm_engine_parse_error(
         graph: &CapturedModuleGraph,
         parser_options: &ParserOptions,
@@ -193,7 +189,23 @@ impl CapturedEngineResolver {
                 .iter()
                 .all(|edge| edge.state == super::EdgeState::Resolved)
         {
-            return None;
+            let entry = &report.resolved_entrypoint;
+            if !report
+                .edges
+                .iter()
+                .any(|edge| &edge.importer == entry && edge.state != super::EdgeState::Resolved)
+                && !report.diagnostics.iter().any(|diag| &diag.module == entry)
+            {
+                return None;
+            }
+            let module = report.modules.iter().find(|module| &module.id == entry)?;
+            if module.source_language != SourceLanguage::JavaScript
+                || module.format_hint != "module"
+            {
+                return None;
+            }
+            let source = std::str::from_utf8(graph.source_bytes(entry)?).ok()?;
+            return preparation::confirmed_module_early_error(source, parser_options);
         }
         let mut checked_modules = BTreeSet::new();
         for diag in &report.diagnostics {
@@ -10258,6 +10270,76 @@ import('node:buffer').then(
             assert_eq!(
                 resolved.module.record.record().provenance.origin,
                 format!("franken-engine/native-builtin/v1:{canonical}")
+            );
+        }
+    }
+
+    #[test]
+    fn module_entry_early_errors_precede_linking_but_cannot_rescue_the_graph() {
+        let root = tempfile::tempdir().unwrap();
+        let load = |name| capture(root.path(), name, GraphOptions::default()).unwrap();
+        for source in [
+            "import { x, y as x } from './missing.js';",
+            "if (true) { import x from './missing.js'; }",
+            "import './missing.js'; with ({}) {}",
+        ] {
+            put(root.path(), "entry.mjs", source);
+            let graph = load("entry.mjs");
+            let pin = graph.report().input_hash.clone();
+            assert!(!graph.report().fully_resolved, "{source}");
+            assert_eq!(
+                CapturedEngineResolver::validate_source_closure(&graph, &pin)
+                    .unwrap_err()
+                    .code,
+                "ERR_MODULE_REGISTRY_INCOMPLETE"
+            );
+            let wrong_pin = format!("sha256:{}", "0".repeat(64));
+            assert_eq!(
+                CapturedEngineResolver::new(load("entry.mjs"), &wrong_pin)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ERR_MODULE_REGISTRY_PIN_MISMATCH"
+            );
+            assert_eq!(
+                CapturedEngineResolver::new(graph, &pin).err().unwrap().code,
+                "ERR_MODULE_ENGINE_PARSE",
+                "{source}"
+            );
+        }
+
+        put(
+            root.path(),
+            "entry.mjs",
+            "import './missing.js'; with ({}) {}",
+        );
+        let graph = load("entry.mjs");
+        let pin = graph.report().input_hash.clone();
+        let mut options = ParserOptions::default();
+        options.budget.max_source_bytes = 4;
+        assert_eq!(
+            CapturedEngineResolver::new_with_parser_options(graph, &pin, options)
+                .err()
+                .unwrap()
+                .code,
+            "ERR_MODULE_REGISTRY_INCOMPLETE"
+        );
+
+        // A missing file, an unresolved runtime request and an error in a
+        // different file cannot be used to manufacture an entry syntax error.
+        put(root.path(), "bad.mjs", "export const = 1;");
+        for source in [
+            "import './missing.js';",
+            "import './missing.js'; import './bad.mjs';",
+            "import(runtimeName);",
+        ] {
+            put(root.path(), "entry.mjs", source);
+            let graph = load("entry.mjs");
+            let pin = graph.report().input_hash.clone();
+            assert_eq!(
+                CapturedEngineResolver::new(graph, &pin).err().unwrap().code,
+                "ERR_MODULE_REGISTRY_INCOMPLETE",
+                "{source}"
             );
         }
     }

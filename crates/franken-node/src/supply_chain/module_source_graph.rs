@@ -5788,10 +5788,10 @@ fn immutable_filename_use(mut node: Node<'_>) -> bool {
     false
 }
 
-/// import.meta is mutable in JavaScript. Reading its origin strings is safe;
-/// letting the object escape or assigning any of those members would make a
-/// later factory call's base depend on runtime state. Bound the ancestor walk
-/// and reject assignment patterns as well as plain writes/delete/update.
+/// import.meta is mutable. Discarding it, inspecting its type or reading
+/// its origin strings cannot transfer the object to another expression.
+/// Letting it escape or assigning any of those members could make a later
+/// factory call's base depend on runtime state.
 fn immutable_import_meta_use(mut node: Node<'_>, source: &str) -> bool {
     let mut member_found = false;
     for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
@@ -5801,6 +5801,14 @@ fn immutable_import_meta_use(mut node: Node<'_>, source: &str) -> bool {
         if wrapper_operand(parent).is_some_and(|operand| operand.id() == node.id()) {
             node = parent;
             continue;
+        }
+        // Check the direct consumer. In `void f(import.meta)` the call can
+        // retain the object even though the result of the call is discarded.
+        if parent.kind() == "expression_statement"
+            || (parent.kind() == "unary_expression"
+                && (keyword(parent, "typeof") || keyword(parent, "void")))
+        {
+            return true;
         }
         if !parent
             .child_by_field_name("object")
@@ -8046,6 +8054,23 @@ if (false) { import.meta.resolve('./unused.node'); }
     }
 
     #[test]
+    fn discarded_import_meta_does_not_grant_module_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "import.meta; (import.meta); const k=typeof (import.meta); void import.meta;";
+        put(root.path(), "app.mjs", source);
+        let captured = graph(root.path());
+        assert!(captured.report.fully_resolved, "{:?}", captured.report);
+        assert!(captured.report.edges.is_empty());
+        let capsule = capsule::encode(&captured).unwrap();
+        let replayed = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        assert_eq!(replayed.report, captured.report);
+        assert_eq!(
+            replayed.source_bytes(&replayed.report.resolved_entrypoint),
+            Some(source.as_bytes())
+        );
+    }
+
+    #[test]
     fn import_meta_resolve_does_not_promote_dynamic_or_mutable_calls() {
         let root = tempfile::tempdir().unwrap();
         for source in [
@@ -8054,6 +8079,11 @@ if (false) { import.meta.resolve('./unused.node'); }
             "import.meta.resolve=()=>''; import.meta.resolve('./asset');",
             "import /* origin */ . meta.resolve=()=>''; import.meta.resolve('./asset');",
             "const origin=import.meta; origin.resolve('./asset');",
+            "void consume(import.meta);",
+            "typeof (alias=import.meta);",
+            "import.meta; const alias=(import.meta);",
+            "void (import.meta.url = 'file:///other.js');",
+            "typeof import.meta[someKey];",
         ] {
             put(root.path(), "app.mjs", source);
             let captured = graph(root.path());

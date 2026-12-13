@@ -4534,6 +4534,43 @@ fn native_hashbang_terminators_preserve_actual_commonjs_loads() {
 }
 
 #[test]
+fn native_passive_import_meta_keeps_the_frozen_module_goal() {
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("app.mjs", source)], "app.mjs", |_, command| {
+            command.arg("--frozen-modules");
+        })
+    };
+    let probe =
+        run("import.meta; (import.meta); console.log(typeof (import.meta), void import.meta);");
+    assert_eq!(probe.exit_code, Some(0), "{}", probe.stderr);
+    assert_eq!(probe.stdout, "object undefined\n");
+
+    let alias = run("function keep(x){return x;} void keep(import.meta);");
+    assert_ne!(alias.exit_code, Some(0));
+    assert!(alias.stderr.contains("UNPROVED_IMPORT_META_ACCESS"));
+}
+
+#[test]
+fn native_module_entry_early_error_and_missing_import_never_run_the_body() {
+    for (statement, expected) in [
+        (
+            "import { x, y as x } from './missing.js';",
+            "ERR_MODULE_ENGINE_PARSE",
+        ),
+        ("import './missing.js';", "ERR_MODULE_REGISTRY_INCOMPLETE"),
+    ] {
+        let source = format!("console.log('body entered'); {statement}");
+        let outcome =
+            run_project_target_with_setup(&[("app.mjs", &source)], "app.mjs", |_, command| {
+                command.arg("--frozen-modules");
+            });
+        assert_ne!(outcome.exit_code, Some(0));
+        assert!(outcome.stdout.is_empty(), "{}", outcome.stdout);
+        assert!(outcome.stderr.contains(expected), "{}", outcome.stderr);
+    }
+}
+
+#[test]
 fn native_data_scopes_preserve_lookup_order_and_module_boundaries() {
     let (_, outcome) = run_app(
         "var n = 1; var obj = {n: 40}; with (obj) { n += 2; } console.log(n, obj.n);",
