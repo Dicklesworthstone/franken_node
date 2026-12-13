@@ -277,14 +277,38 @@ The gate is invoked:
 - As part of the section-wide verification gate for 10.N
 - During the final program completion check (PLAN 10.N → canonical graph)
 
-### Consistency mode vs release/ship mode
+### Operator Modes: Consistency, Release (`/dsr`-Only), and Historical Read-Only
 
-`scripts/check_oracle_close_condition.py` has two operator modes:
+`scripts/check_oracle_close_condition.py` and `franken-node doctor close-condition` enforce three distinct operator modes under Owner Rule 0 (`/dsr` ONLY — GitHub Actions is never enabled or accepted as qualifying release evidence):
 
 | Mode | Flag | What PASS means | Used by |
 |---|---|---|---|
-| **Consistency** | `--consistency-mode` | Artifacts are well-formed and **honest**. L1 may be RED while the compatibility corpus is below 95%. Declaring L1 GREEN below the corpus floor is still FAIL. | Section 10.N CI (`scripts/verify_section_10n.py` 10N-ORACLE) so PRs can merge while the product is not yet shippable |
-| **Release / default** | `--release-mode` or no flag | All required dimensions are GREEN. This is the ship gate. | Tag publication / `franken-node doctor close-condition` |
+| **Consistency** | `--consistency-mode` (Python) / local default (Rust `doctor close-condition`) | Artifacts are well-formed and **honest**. L1/L2 may be RED while below release floors. Declaring GREEN below floor is still FAIL. | Section 10.N local consistency check (`scripts/verify_section_10n.py` 10N-ORACLE) |
+| **Release (`/dsr`-only)** | `--release-mode` (both Python & Rust) | All dimensions are GREEN **and** bound to a cryptographically verified, independently trusted `/dsr` release completion receipt (`franken-node/dsr-release-receipt/v1`), exact five-repo source pins (`franken_node`, `franken_engine`, `frankentui`, `fastapi_rust`, `sqlmodel_rust`), compiler/profile/binary metadata, `L1 >= 1,000` triad corpus with all floors, and **recomputed** L1 and L2 case-observation digests. Any GitHub Actions URL (`--expected-release-run-url` / `--release-run-url`) is rejected fail-closed. | Release candidate promotion & `/dsr` qualification |
+| **Historical Read-Only** | `--historical-mode` (both Python & Rust, mutually exclusive with `--release-mode`) | Parses legacy GitHub Actions receipts/URLs read-only for audit forensics. **Never qualifies a release** (`qualifies_for_release: false`, Python verdict `NONQUALIFYING_HISTORICAL`, Rust linkage verdict `RED`). | Forensic inspection of historical records only |
+
+#### Authenticated `/dsr` Release Completion Receipt (`franken-node/dsr-release-receipt/v1`)
+
+In `--release-mode`, release linkage NEVER trusts URL syntax or self-signed keys. Both `crates/franken-node/src/ops/close_condition.rs` and `scripts/check_oracle_close_condition.py` enforce the exact same byte-for-byte contract:
+
+1. **Independently Trusted Ed25519 Key**: `--trusted-dsr-public-key` (and `--trusted-close-receipt-public-key` in Python, defaulting to `--trusted-dsr-public-key`) must match the signer public key and derived `key_id` (`SHA-256("franken_node_artifact_signing_key_id_v1:" || u64_le(32) || pk)[0..8]`).
+2. **Domain-Separated Signed Preimage**: `b"dsr_release_receipt_v1:" || u64_le(len(canonical_core_json)) || canonical_core_json`, binding `provider == "dsr"`, `repository`, `run_id`, `attempt >= 1`, `started_at_utc <= completed_at_utc` (fresh within `--max-age-hours`, not >5m in the future), `run_status == "completed"`, exact 5-repo `source_pins`, `build.{compiler,profile,binary_path,binary_sha256}`, `oracles.{l1_product,l2_engine_boundary}`, `consumed_oracles`, and `verdict`.
+3. **Recomputed Oracle Input Digests (Cross-Language Parity Pinned)**:
+   - **L1 (`oracle_l1_case_observations_digest_v1:`)**: Recomputed directly from `compatibility_corpus_results.json` (`per_test_results` `result_digest` + `runtime_observations_digest` + `l1_product_verdict.json` verdict + total/passed/failed counts). Release qualification requires `>= 1,000` cases and triad (`node` + `bun` + `franken-engine-native`) observations.
+   - **L2 (`oracle_l2_case_observations_digest_v1:`)**: Recomputed directly from sorted per-case JSONL rows in `artifacts/compat/test262_language_slice_cases.jsonl` (or `--l2-case-log`) cross-checked against `l2_engine_boundary_verdict.json` counts (`tests_passed`, `tests_failed`, `test262_language_slice.*`). Cross-language parity is pinned in both Rust (`dsr_oracle_digests_cross_language_parity_pin_r62`) and Python (`test_dsr_oracle_digests_cross_language_parity_pin_r62`) at `sha256:1cbc121a31c45dfda70e2813b2d3340a665b50b9b9a428f1aed66ea213721694`.
+4. **Honest Authenticated RED Consumption**: When a real `/dsr` run signs and consumes measured RED oracle(s) with matching recomputed digests and honest `verdict: "RED"`, both gates report `consumption_authenticated: true`, `qualifies_for_release: false`, composite verdict `RED`/`FAIL`, and exit code `1`. Any mixed receipt claiming `verdict: "GREEN"` over a RED oracle fails closed (`consumption_authenticated: false`).
+5. **Structured JSONL Audit Log**: Both `scripts/check_oracle_close_condition.py --jsonl-out` and `franken-node doctor close-condition --structured-logs-jsonl` record run ID, attempt, receipt SHA-256, signer key ID, signer ID, recomputed L1/L2 digests, `consumption_authenticated`, `qualifies_for_release`, verdict, and reasons without leaking private key material.
+
+#### Old vs. New Release Gate Acceptance Split (`bd-reality-20260923-26n9r.62`)
+
+Enforced by `tests/test_check_oracle_close_condition.py::TestReleaseEvidenceBinding::test_exact_old_vs_new_acceptance_split_with_case_ids` (12 named cases):
+
+| Bucket | Count | Case IDs | Meaning |
+|---|---|---|---|
+| **Old-only** (narrowed / rejected now) | **3** | `R62-OLD-01` (GitHub Actions URL syntax + self-signed receipt), `R62-OLD-02` (20-case L1 corpus < 1,000 floor), `R62-OLD-03` (self-signed untrusted close-receipt key) | Unauthenticated or under-sized evidence previously accepted by legacy URL gate, now rejected fail-closed. |
+| **New-only** (admitted now) | **1** | `R62-NEW-01` (Signed `/dsr` completion receipt with trusted key, 5 source pins, `>=1,000` triad L1, recomputed L1+L2 digests, all GREEN) | Authentic `/dsr` release runs (no GitHub Actions URL required or accepted). |
+| **Both** | **2** | `R62-BOTH-01` (local 3-dimension GREEN diagnostic), `R62-BOTH-02` (`--consistency-mode` honest RED L1) | Non-release local & consistency diagnostics preserved unchanged. |
+| **Neither** | **6** | `R62-NEITHER-01` (dyad corpus), `R62-NEITHER-02` (stale receipt), `R62-NEITHER-03` (forged Ed25519 signature), `R62-NEITHER-04` (source pin mismatch), `R62-NEITHER-05` (authenticated `/dsr` consumption of measured RED L2 oracle), `R62-NEITHER-06` (mixed GREEN over RED L2) | Invalid, tampered, stale, mismatched, or RED oracle candidates remain rejected. |
 
 Consistency mode exists so an honest RED corpus does not block every `src`
 change. The committed L1 artifact (`artifacts/13/compatibility_corpus_results.json`,
@@ -298,10 +322,11 @@ on 2026-11-26) and stays **RED**. Both `scripts/check_oracle_close_condition.py`
 artifacts directly and fail closed to RED whenever either is RED, missing, or
 drifted. Always read the current artifacts rather than this prose. Consistency
 mode does **not** waive any floor for shipping. `--release-mode` remains
-fail-closed: L1 GREEN requires the measured compatibility corpus to meet all
-overall, band, and family floors plus proof-carrying effects and lockstep, and
-L2 GREEN requires both the static split contract and a passing L2 engine
-verdict artifact.
+fail-closed: L1 GREEN requires the measured compatibility corpus (`>= 1,000` cases)
+to meet all overall, band, and family floors plus proof-carrying effects and lockstep,
+L2 GREEN requires both the static split contract and a passing L2 engine verdict
+artifact, and release linkage requires an authenticated `/dsr` release completion
+receipt signed by an independently trusted Ed25519 key.
 
 Public charter metric: `artifacts/compat/corpus_pass.json` is bound to the
 same observed pass rate. `pending` / backfill notes / GREEN-while-below-floor

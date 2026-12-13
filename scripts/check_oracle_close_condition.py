@@ -47,12 +47,25 @@ L1_LOCKSTEP_VERDICT_SCHEMA = "franken-node/l1-lockstep-verdict/v1"
 # Mirrors runtime::nversion_oracle::SCHEMA_VERSION.
 NVERSION_ORACLE_REPORT_SCHEMA = "nvo-v1.0"
 DEFAULT_CLOSE_RECEIPT = DEFAULT_ARTIFACTS_DIR / "close_condition_receipt.json"
+DEFAULT_DSR_RECEIPT = DEFAULT_ARTIFACTS_DIR / "dsr_release_receipt.json"
+DEFAULT_L2_CASE_LOG = ROOT / "artifacts" / "compat" / "test262_language_slice_cases.jsonl"
+DEFAULT_SIBLINGS_TSV = ROOT / "packaging" / "source-siblings.tsv"
 SOURCE_REVISION_SCHEMA = "franken-node/source-revision/v1"
+DSR_RELEASE_RECEIPT_SCHEMA = "franken-node/dsr-release-receipt/v1"
+DSR_RELEASE_LINKAGE_SOURCE = "dsr_authenticated_release_receipt"
+HISTORICAL_GH_ACTIONS_SOURCE = "github_actions_release_certification_context"
+HISTORICAL_GH_ACTIONS_NONQUALIFYING_SOURCE = "historical_github_actions_nonqualifying"
+DEFAULT_DSR_REPOSITORY = "Dicklesworthstone/franken_node"
+RELEASE_MIN_L1_CASES = 1000
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_CANONICAL_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GITHUB_ACTIONS_RUN_URL_RE = re.compile(
     r"^https://github\.com/[^/\s]+/[^/\s]+/actions/runs/[0-9]+/attempts/[0-9]+$"
 )
 _CLOSE_RECEIPT_PREIMAGE_DOMAIN = b"close_condition_receipt_v1:"
+_DSR_RELEASE_RECEIPT_PREIMAGE_DOMAIN = b"dsr_release_receipt_v1:"
+_ORACLE_L1_CASE_DIGEST_DOMAIN = b"oracle_l1_case_observations_digest_v1:"
+_ORACLE_L2_CASE_DIGEST_DOMAIN = b"oracle_l2_case_observations_digest_v1:"
 _ED25519_SUBJECT_PUBLIC_KEY_INFO_PREFIX = bytes.fromhex("302a300506032b6570032100")
 _ARTIFACT_SIGNING_KEY_ID_DOMAIN = b"artifact_signing_keyid_v1:"
 
@@ -1066,6 +1079,12 @@ def validate_release_corpus_binding(
             now=now,
         )
     )
+    per_tests = corpus.get("per_test_results")
+    if not isinstance(per_tests, list) or len(per_tests) < RELEASE_MIN_L1_CASES:
+        observed = len(per_tests) if isinstance(per_tests, list) else 0
+        errors.append(
+            f"release-mode requires at least {RELEASE_MIN_L1_CASES} L1 corpus cases, got {observed}"
+        )
     return errors
 
 
@@ -1111,7 +1130,278 @@ def _verify_close_receipt_ed25519_signature(
     return None
 
 
-def _close_receipt_tamper_errors(receipt: dict) -> list[str]:
+def _hash_len_prefixed_str(hasher, value: str) -> None:
+    encoded = value.encode("utf-8")
+    hasher.update(len(encoded).to_bytes(8, "little"))
+    hasher.update(encoded)
+
+
+def _is_safe_workspace_rel_path(value: object) -> bool:
+    if not isinstance(value, str) or not value or "\\" in value:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    p = Path(value)
+    return not p.is_absolute() and ".." not in p.parts
+
+
+def derive_artifact_signing_key_id(public_key_bytes: bytes) -> str:
+    if len(public_key_bytes) != 32:
+        raise ValueError("Ed25519 public key must be exactly 32 bytes")
+    digest = hashlib.sha256(
+        _ARTIFACT_SIGNING_KEY_ID_DOMAIN
+        + len(public_key_bytes).to_bytes(8, "little")
+        + public_key_bytes
+    ).digest()
+    return digest[:8].hex()
+
+
+def load_trusted_ed25519_public_key(path: Path) -> bytes:
+    """Load an independently trusted 32-byte Ed25519 public key (raw 32 bytes or 64 hex)."""
+    raw = path.read_bytes()
+    if len(raw) == 32:
+        return raw
+    try:
+        trimmed = raw.decode("utf-8").strip().lower()
+    except UnicodeDecodeError as err:
+        raise ValueError(
+            f"trusted Ed25519 public key {path} must be 32 raw bytes or 64 hex chars"
+        ) from err
+    if re.fullmatch(r"[0-9a-f]{64}", trimmed) is None:
+        raise ValueError(f"trusted Ed25519 public key {path} must be 64 hex chars")
+    return bytes.fromhex(trimmed)
+
+
+def load_sibling_pins_from_tsv(tsv_path: Path) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    if not tsv_path.is_file():
+        return pins
+    for raw_line in tsv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) == 2 and _GIT_SHA_RE.fullmatch(parts[1]) is not None:
+            pins[parts[0]] = parts[1]
+    return pins
+
+
+def dsr_release_receipt_signed_preimage(core: dict) -> bytes:
+    canonical = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical_bytes = canonical.encode("utf-8")
+    return (
+        _DSR_RELEASE_RECEIPT_PREIMAGE_DOMAIN
+        + len(canonical_bytes).to_bytes(8, "little")
+        + canonical_bytes
+    )
+
+
+def compute_l1_oracle_input_digest(corpus_path: Path, l1_verdict_path: Path) -> dict:
+    """Recompute the canonical L1 oracle input digest from raw corpus rows + L1 verdict.
+
+    Mirrors `ops/close_condition.rs::compute_l1_oracle_input_digest` byte-for-byte.
+    """
+    from scripts.check_compatibility_corpus_pass_gate import (
+        compute_result_digest,
+        compute_runtime_observations_digest,
+    )
+
+    corpus_doc = json.loads(corpus_path.read_text(encoding="utf-8"))
+    verdict_doc = json.loads(l1_verdict_path.read_text(encoding="utf-8"))
+    if not isinstance(corpus_doc, dict) or not isinstance(verdict_doc, dict):
+        raise ValueError("L1 corpus results and verdict artifact must be JSON objects")
+    per_tests = corpus_doc.get("per_test_results")
+    if not isinstance(per_tests, list) or not per_tests:
+        raise ValueError("L1 corpus results per_test_results array must be non-empty")
+
+    recomputed_result_digest = compute_result_digest(per_tests)
+    declared_result_digest = (corpus_doc.get("corpus") or {}).get("result_digest")
+    if not isinstance(declared_result_digest, str) or not hmac.compare_digest(
+        recomputed_result_digest, declared_result_digest
+    ):
+        raise ValueError(
+            f"L1 corpus result_digest mismatch: declared {declared_result_digest!r} != recomputed {recomputed_result_digest!r}"
+        )
+
+    runtime_obs_digest = compute_runtime_observations_digest(corpus_doc)
+    declared_obs_digest = (corpus_doc.get("corpus") or {}).get("runtime_observations_digest")
+    if not isinstance(declared_obs_digest, str) or not hmac.compare_digest(
+        runtime_obs_digest, declared_obs_digest
+    ):
+        raise ValueError(
+            f"L1 runtime observations digest mismatch: declared {declared_obs_digest!r} != recomputed {runtime_obs_digest!r}"
+        )
+
+    verdict = verdict_doc.get("verdict")
+    if verdict not in ("GREEN", "RED"):
+        raise ValueError(f"unsupported L1 oracle verdict {verdict!r} (expected GREEN or RED)")
+
+    total_cases = len(per_tests)
+    passed_cases = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "pass")
+    failed_cases = sum(1 for row in per_tests if isinstance(row, dict) and row.get("status") == "fail")
+
+    hasher = hashlib.sha256()
+    hasher.update(_ORACLE_L1_CASE_DIGEST_DOMAIN)
+    _hash_len_prefixed_str(hasher, recomputed_result_digest)
+    _hash_len_prefixed_str(hasher, runtime_obs_digest)
+    _hash_len_prefixed_str(hasher, verdict)
+    hasher.update(total_cases.to_bytes(8, "little"))
+    hasher.update(passed_cases.to_bytes(8, "little"))
+    hasher.update(failed_cases.to_bytes(8, "little"))
+    return {
+        "digest": f"sha256:{hasher.hexdigest()}",
+        "case_count": total_cases,
+        "passed_cases": passed_cases,
+        "failed_cases": failed_cases,
+        "verdict": verdict,
+    }
+
+
+def compute_l2_oracle_input_digest(l2_verdict_path: Path, case_log_path: Path) -> dict:
+    """Recompute the canonical L2 oracle input digest from raw Test262 JSONL observations.
+
+    Mirrors `ops/close_condition.rs::compute_l2_oracle_input_digest` byte-for-byte.
+    """
+    verdict_doc = json.loads(l2_verdict_path.read_text(encoding="utf-8"))
+    if not isinstance(verdict_doc, dict):
+        raise ValueError("L2 verdict artifact must be a JSON object")
+    verdict = verdict_doc.get("verdict")
+    if verdict not in ("GREEN", "RED"):
+        raise ValueError(f"unsupported L2 oracle verdict {verdict!r} (expected GREEN or RED)")
+
+    rows = []
+    seen_ids: set[str] = set()
+    franken_passed = 0
+    franken_failed = 0
+    franken_timed_out = 0
+
+    for line_idx, raw_line in enumerate(case_log_path.read_text(encoding="utf-8").splitlines(), start=1):
+        trimmed = raw_line.strip()
+        if not trimmed:
+            continue
+        item = json.loads(trimmed)
+        if not isinstance(item, dict):
+            raise ValueError(f"L2 case row at line {line_idx} in {case_log_path} must be a JSON object")
+        test_id = item.get("test_id")
+        if not isinstance(test_id, str) or not test_id:
+            raise ValueError(f"L2 case row at line {line_idx} missing non-empty test_id")
+        if test_id in seen_ids:
+            raise ValueError(f"duplicate L2 case test_id `{test_id}` in {case_log_path}")
+        seen_ids.add(test_id)
+
+        subdir = item.get("subdir") if isinstance(item.get("subdir"), str) else ""
+        node_pass = item.get("node_pass")
+        if not isinstance(node_pass, bool):
+            raise ValueError(f"L2 case `{test_id}` missing boolean node_pass")
+        node_detail = item.get("node_detail") if isinstance(item.get("node_detail"), str) else ""
+        franken_pass = item.get("franken_pass")
+        if not isinstance(franken_pass, bool):
+            raise ValueError(f"L2 case `{test_id}` missing boolean franken_pass")
+        franken_detail = item.get("franken_detail") if isinstance(item.get("franken_detail"), str) else ""
+        exit_code = item.get("franken_exit_code")
+        if exit_code is not None and (not isinstance(exit_code, int) or isinstance(exit_code, bool)):
+            raise ValueError(f"L2 case `{test_id}` franken_exit_code must be integer or null")
+        timed_out = item.get("franken_timed_out")
+        if not isinstance(timed_out, bool):
+            raise ValueError(f"L2 case `{test_id}` missing boolean franken_timed_out")
+
+        if franken_pass:
+            franken_passed += 1
+        else:
+            franken_failed += 1
+        if timed_out:
+            franken_timed_out += 1
+        rows.append(
+            (
+                test_id,
+                subdir,
+                node_pass,
+                node_detail,
+                franken_pass,
+                franken_detail,
+                exit_code,
+                timed_out,
+            )
+        )
+
+    if not rows:
+        raise ValueError(f"L2 case log {case_log_path} contains zero case observations")
+    rows.sort(key=lambda r: r[0])
+
+    executed = len(rows)
+    evidence = verdict_doc.get("evidence") if isinstance(verdict_doc.get("evidence"), dict) else {}
+    declared_passed = evidence.get("tests_passed")
+    declared_failed = evidence.get("tests_failed")
+    if isinstance(declared_passed, int) and not isinstance(declared_passed, bool) and declared_passed != franken_passed:
+        raise ValueError(
+            f"L2 verdict tests_passed={declared_passed} disagrees with recomputed case log passed={franken_passed}"
+        )
+    if isinstance(declared_failed, int) and not isinstance(declared_failed, bool) and declared_failed != franken_failed:
+        raise ValueError(
+            f"L2 verdict tests_failed={declared_failed} disagrees with recomputed case log failed={franken_failed}"
+        )
+    slice_meta = evidence.get("test262_language_slice")
+    if isinstance(slice_meta, dict):
+        for key, actual in (
+            ("executed", executed),
+            ("franken_passed", franken_passed),
+            ("franken_failed", franken_failed),
+            ("franken_timed_out", franken_timed_out),
+        ):
+            val = slice_meta.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val != actual:
+                raise ValueError(
+                    f"L2 test262_language_slice {key}={val} disagrees with recomputed {actual}"
+                )
+
+    hasher = hashlib.sha256()
+    hasher.update(_ORACLE_L2_CASE_DIGEST_DOMAIN)
+    _hash_len_prefixed_str(hasher, verdict)
+    hasher.update(executed.to_bytes(8, "little"))
+    hasher.update(franken_passed.to_bytes(8, "little"))
+    hasher.update(franken_failed.to_bytes(8, "little"))
+    hasher.update(franken_timed_out.to_bytes(8, "little"))
+    for (
+        test_id,
+        subdir,
+        node_pass,
+        node_detail,
+        franken_pass,
+        franken_detail,
+        exit_code,
+        timed_out,
+    ) in rows:
+        hasher.update(test_id.encode("utf-8"))
+        hasher.update(b"\x1f")
+        hasher.update(subdir.encode("utf-8"))
+        hasher.update(b"\x1f")
+        hasher.update(b"1" if node_pass else b"0")
+        hasher.update(b"\x1f")
+        hasher.update(node_detail.encode("utf-8"))
+        hasher.update(b"\x1f")
+        hasher.update(b"1" if franken_pass else b"0")
+        hasher.update(b"\x1f")
+        hasher.update(franken_detail.encode("utf-8"))
+        hasher.update(b"\x1f")
+        hasher.update(str(exit_code).encode("utf-8") if exit_code is not None else b"null")
+        hasher.update(b"\x1f")
+        hasher.update(b"1" if timed_out else b"0")
+        hasher.update(b"\x1e")
+
+    return {
+        "digest": f"sha256:{hasher.hexdigest()}",
+        "case_count": executed,
+        "passed_cases": franken_passed,
+        "failed_cases": franken_failed,
+        "verdict": verdict,
+    }
+
+
+def _close_receipt_tamper_errors(
+    receipt: dict,
+    *,
+    trusted_public_key: bytes | None = None,
+) -> list[str]:
     tamper = receipt.get("tamper_evidence")
     if not isinstance(tamper, dict):
         return ["close-condition receipt tamper_evidence object is missing"]
@@ -1153,21 +1443,355 @@ def _close_receipt_tamper_errors(receipt: dict) -> list[str]:
         errors.append("close-condition receipt signature must be 64 lowercase-hex bytes")
     if public_key_valid:
         public_key_bytes = bytes.fromhex(public_key)
-        key_id_hash = hashlib.sha256(
-            _ARTIFACT_SIGNING_KEY_ID_DOMAIN
-            + len(public_key_bytes).to_bytes(8, "little")
-            + public_key_bytes
-        ).digest()
-        derived_key_id = key_id_hash[:8].hex()
+        derived_key_id = derive_artifact_signing_key_id(public_key_bytes)
         if not hmac.compare_digest(str(signature.get("key_id") or ""), derived_key_id):
             errors.append("close-condition receipt key_id does not match its public key")
+        if trusted_public_key is not None:
+            if not hmac.compare_digest(public_key, trusted_public_key.hex()):
+                errors.append(
+                    "close-condition receipt signer public key does not match trusted public key"
+                )
     if public_key_valid and signature_valid:
+        verify_key = trusted_public_key if trusted_public_key is not None else bytes.fromhex(public_key)
         signature_error = _verify_close_receipt_ed25519_signature(
-            bytes.fromhex(public_key), signed_preimage, bytes.fromhex(signature_hex)
+            verify_key, signed_preimage, bytes.fromhex(signature_hex)
         )
         if signature_error is not None:
             errors.append(signature_error)
     return errors
+
+
+def verify_dsr_release_receipt(
+    receipt_path: Path,
+    *,
+    trusted_public_key: bytes,
+    expected_repository: str,
+    expected_dsr_run_id: str,
+    expected_dsr_attempt: int,
+    expected_source_pins: dict[str, str],
+    corpus_results_path: Path,
+    l1_verdict_path: Path,
+    l2_verdict_path: Path,
+    l2_case_log_path: Path,
+    max_age: timedelta,
+    expected_compiler: str | None = None,
+    expected_profile: str | None = None,
+    expected_binary_sha256: str | None = None,
+    min_l1_cases: int = RELEASE_MIN_L1_CASES,
+    now: datetime | None = None,
+) -> dict:
+    """Authenticate a signed `/dsr` release completion receipt and both recomputed oracle digests."""
+    result: dict = {
+        "present": False,
+        "provider": None,
+        "repository": None,
+        "run_id": None,
+        "attempt": None,
+        "dsr_receipt_sha256": None,
+        "signer_key_id": None,
+        "signer_id": None,
+        "l1_recomputed_digest": None,
+        "l2_recomputed_digest": None,
+        "consumption_authenticated": False,
+        "qualifies_for_release": False,
+        "receipt_verdict": None,
+        "error": None,
+        "errors": [],
+    }
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        msg = f"/dsr release receipt not found: {receipt_path}"
+        result["error"] = msg
+        result["errors"] = [msg]
+        return result
+    except (OSError, json.JSONDecodeError) as err:
+        msg = f"/dsr release receipt is malformed: {err}"
+        result["error"] = msg
+        result["errors"] = [msg]
+        return result
+    if not isinstance(receipt, dict):
+        msg = "/dsr release receipt must be a JSON object"
+        result["error"] = msg
+        result["errors"] = [msg]
+        return result
+
+    result["present"] = True
+    errors: list[str] = []
+
+    tamper = receipt.get("tamper_evidence")
+    signature = tamper.get("signature") if isinstance(tamper, dict) else None
+    core = deepcopy(receipt)
+    core.pop("tamper_evidence", None)
+
+    signed_preimage = dsr_release_receipt_signed_preimage(core)
+    derived_sha = hashlib.sha256(signed_preimage).hexdigest()
+    expected_tamper_sha = f"sha256:{derived_sha}"
+    result["dsr_receipt_sha256"] = expected_tamper_sha
+    result["provider"] = core.get("provider")
+    result["repository"] = core.get("repository")
+    result["run_id"] = core.get("run_id")
+    result["attempt"] = core.get("attempt")
+    result["receipt_verdict"] = core.get("verdict")
+
+    trusted_pub_hex = trusted_public_key.hex()
+    trusted_key_id = derive_artifact_signing_key_id(trusted_public_key)
+
+    if not isinstance(tamper, dict) or not isinstance(signature, dict):
+        errors.append("/dsr receipt tamper_evidence.signature object is missing")
+    else:
+        result["signer_key_id"] = signature.get("key_id")
+        result["signer_id"] = signature.get("signer_id")
+        if not hmac.compare_digest(str(tamper.get("sha256") or ""), expected_tamper_sha):
+            errors.append("/dsr receipt tamper_evidence.sha256 does not match canonical core")
+        if not hmac.compare_digest(str(signature.get("signed_payload_sha256") or ""), derived_sha):
+            errors.append("/dsr receipt signed_payload_sha256 does not match canonical core")
+        if not hmac.compare_digest(str(signature.get("algorithm") or ""), "ed25519"):
+            errors.append("/dsr receipt signature algorithm must be ed25519")
+        if not hmac.compare_digest(
+            str(signature.get("trust_scope") or ""), "dsr_release_completion"
+        ):
+            errors.append("/dsr receipt trust_scope must be dsr_release_completion")
+        if not isinstance(signature.get("signer_id"), str) or not signature["signer_id"].strip():
+            errors.append("/dsr receipt signer_id must be non-empty")
+        pub_hex = signature.get("public_key_hex")
+        sig_hex = signature.get("signature_hex")
+        if not isinstance(pub_hex, str) or not hmac.compare_digest(pub_hex, trusted_pub_hex):
+            errors.append("/dsr receipt signer public key does not match trusted /dsr key")
+        if not hmac.compare_digest(str(signature.get("key_id") or ""), trusted_key_id):
+            errors.append("/dsr receipt signer key_id does not match trusted /dsr key_id")
+        if not isinstance(sig_hex, str) or re.fullmatch(r"[0-9a-f]{128}", sig_hex) is None:
+            errors.append("/dsr receipt signature_hex must be 64 lowercase-hex bytes")
+        else:
+            sig_err = _verify_close_receipt_ed25519_signature(
+                trusted_public_key, signed_preimage, bytes.fromhex(sig_hex)
+            )
+            if sig_err is not None:
+                errors.append(sig_err.replace("close-condition receipt", "/dsr receipt"))
+
+    if core.get("schema_version") != DSR_RELEASE_RECEIPT_SCHEMA:
+        errors.append(
+            f"/dsr receipt schema_version {core.get('schema_version')!r} != {DSR_RELEASE_RECEIPT_SCHEMA!r}"
+        )
+    if core.get("provider") != "dsr":
+        errors.append(
+            f"/dsr receipt provider {core.get('provider')!r} must be 'dsr' "
+            "(GitHub Actions URLs/providers are nonqualifying)"
+        )
+    repo = core.get("repository")
+    if not isinstance(repo, str) or repo != expected_repository or len(repo.split("/")) != 2:
+        errors.append(
+            f"/dsr receipt repository {repo!r} does not match expected {expected_repository!r}"
+        )
+    run_id = core.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip() or any(c.isspace() for c in run_id):
+        errors.append("/dsr receipt run_id must be a non-empty token without whitespace")
+    elif not hmac.compare_digest(run_id, expected_dsr_run_id):
+        errors.append(
+            f"/dsr receipt run_id {run_id!r} does not match expected {expected_dsr_run_id!r}"
+        )
+    attempt = core.get("attempt")
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        errors.append("/dsr receipt attempt must be an integer >= 1")
+    elif attempt != expected_dsr_attempt:
+        errors.append(
+            f"/dsr receipt attempt {attempt} does not match expected {expected_dsr_attempt}"
+        )
+    if core.get("run_status") != "completed":
+        errors.append(
+            f"/dsr receipt run_status {core.get('run_status')!r} must be 'completed'"
+        )
+
+    try:
+        started_dt = _parse_rfc3339(core.get("started_at_utc"), "/dsr receipt started_at_utc")
+        completed_dt = _parse_rfc3339(core.get("completed_at_utc"), "/dsr receipt completed_at_utc")
+        if completed_dt < started_dt:
+            errors.append("/dsr receipt completed_at_utc precedes started_at_utc")
+        errors.extend(
+            validate_evidence_freshness(
+                core.get("completed_at_utc"),
+                label="/dsr receipt completed_at_utc",
+                max_age=max_age,
+                now=now,
+            )
+        )
+    except ValueError as err:
+        errors.append(str(err))
+
+    pins = core.get("source_pins")
+    if not isinstance(pins, dict):
+        errors.append("/dsr receipt source_pins object is missing")
+    else:
+        for repo_name in (
+            "franken_node",
+            "franken_engine",
+            "frankentui",
+            "fastapi_rust",
+            "sqlmodel_rust",
+        ):
+            actual = pins.get(repo_name)
+            expected = expected_source_pins.get(repo_name)
+            if not isinstance(actual, str) or _GIT_SHA_RE.fullmatch(actual) is None:
+                errors.append(
+                    f"/dsr receipt source_pins.{repo_name} must be a lowercase 40-hex Git SHA"
+                )
+            elif expected is None or _GIT_SHA_RE.fullmatch(expected) is None:
+                errors.append(f"expected five-repo source pin missing for {repo_name}")
+            elif not hmac.compare_digest(actual, expected):
+                errors.append(
+                    f"/dsr receipt source_pins.{repo_name} {actual} does not match expected {expected}"
+                )
+
+    build = core.get("build")
+    if not isinstance(build, dict):
+        errors.append("/dsr receipt build object is missing")
+    else:
+        compiler = build.get("compiler")
+        profile = build.get("profile")
+        binary_path = build.get("binary_path")
+        binary_sha = build.get("binary_sha256")
+        if not isinstance(compiler, str) or not compiler.strip():
+            errors.append("/dsr receipt build.compiler must be non-empty")
+        elif expected_compiler is not None and compiler != expected_compiler:
+            errors.append(
+                f"/dsr receipt build.compiler {compiler!r} != expected {expected_compiler!r}"
+            )
+        if not isinstance(profile, str) or not profile.strip():
+            errors.append("/dsr receipt build.profile must be non-empty")
+        elif expected_profile is not None and profile != expected_profile:
+            errors.append(
+                f"/dsr receipt build.profile {profile!r} != expected {expected_profile!r}"
+            )
+        if not _is_safe_workspace_rel_path(binary_path):
+            errors.append(
+                f"/dsr receipt build.binary_path {binary_path!r} must be a safe workspace-relative path"
+            )
+        if not isinstance(binary_sha, str) or _CANONICAL_SHA256_RE.fullmatch(binary_sha) is None:
+            errors.append("/dsr receipt build.binary_sha256 must be canonical sha256:<64-hex>")
+        elif expected_binary_sha256 is not None and not hmac.compare_digest(
+            binary_sha, expected_binary_sha256
+        ):
+            errors.append(
+                f"/dsr receipt build.binary_sha256 {binary_sha} != expected {expected_binary_sha256}"
+            )
+
+    if core.get("consumed_oracles") != [
+        "L1_product_oracle",
+        "L2_engine_boundary_oracle",
+    ]:
+        errors.append("/dsr receipt consumed_oracles must include both L1 and L2 oracles")
+
+    oracles = core.get("oracles")
+    l1_claim = oracles.get("l1_product") if isinstance(oracles, dict) else None
+    l2_claim = oracles.get("l2_engine_boundary") if isinstance(oracles, dict) else None
+    if not isinstance(l1_claim, dict) or not isinstance(l2_claim, dict):
+        errors.append("/dsr receipt oracles.{l1_product,l2_engine_boundary} objects are required")
+    else:
+        if l1_claim.get("consumed") is not True:
+            errors.append("/dsr receipt did not consume L1_product_oracle")
+        if l2_claim.get("consumed") is not True:
+            errors.append("/dsr receipt did not consume L2_engine_boundary_oracle")
+
+        recomputed_l1_count: int | None = None
+        try:
+            recomputed_l1 = compute_l1_oracle_input_digest(corpus_results_path, l1_verdict_path)
+            result["l1_recomputed_digest"] = recomputed_l1["digest"]
+            recomputed_l1_count = recomputed_l1["case_count"]
+            if not hmac.compare_digest(
+                str(l1_claim.get("recomputed_digest") or ""), recomputed_l1["digest"]
+            ):
+                errors.append(
+                    f"/dsr receipt L1 recomputed_digest {l1_claim.get('recomputed_digest')!r} "
+                    f"does not match live recomputed {recomputed_l1['digest']!r}"
+                )
+            if l1_claim.get("case_count") != recomputed_l1["case_count"]:
+                errors.append(
+                    f"/dsr receipt L1 case_count {l1_claim.get('case_count')!r} "
+                    f"does not match live corpus count {recomputed_l1['case_count']}"
+                )
+            if l1_claim.get("verdict") != recomputed_l1["verdict"]:
+                errors.append(
+                    f"/dsr receipt L1 verdict {l1_claim.get('verdict')!r} "
+                    f"does not match live L1 artifact verdict {recomputed_l1['verdict']!r}"
+                )
+            if recomputed_l1["case_count"] < min_l1_cases and (
+                l1_claim.get("verdict") == "GREEN" or core.get("verdict") == "GREEN"
+            ):
+                errors.append(
+                    f"release-mode requires at least {min_l1_cases} L1 corpus cases, "
+                    f"got {recomputed_l1['case_count']}"
+                )
+        except Exception as err:
+            errors.append(f"failed recomputing L1 oracle input digest: {err}")
+
+        try:
+            recomputed_l2 = compute_l2_oracle_input_digest(l2_verdict_path, l2_case_log_path)
+            result["l2_recomputed_digest"] = recomputed_l2["digest"]
+            if not hmac.compare_digest(
+                str(l2_claim.get("recomputed_digest") or ""), recomputed_l2["digest"]
+            ):
+                errors.append(
+                    f"/dsr receipt L2 recomputed_digest {l2_claim.get('recomputed_digest')!r} "
+                    f"does not match live recomputed {recomputed_l2['digest']!r}"
+                )
+            if l2_claim.get("case_count") != recomputed_l2["case_count"]:
+                errors.append(
+                    f"/dsr receipt L2 case_count {l2_claim.get('case_count')!r} "
+                    f"does not match live case log count {recomputed_l2['case_count']}"
+                )
+            if l2_claim.get("verdict") != recomputed_l2["verdict"]:
+                errors.append(
+                    f"/dsr receipt L2 verdict {l2_claim.get('verdict')!r} "
+                    f"does not match live L2 artifact verdict {recomputed_l2['verdict']!r}"
+                )
+        except Exception as err:
+            errors.append(f"failed recomputing L2 oracle input digest: {err}")
+
+        expected_verdict = (
+            "GREEN"
+            if core.get("run_status") == "completed"
+            and l1_claim.get("consumed") is True
+            and l2_claim.get("consumed") is True
+            and l1_claim.get("verdict") == "GREEN"
+            and l2_claim.get("verdict") == "GREEN"
+            else "RED"
+        )
+        if core.get("verdict") != expected_verdict:
+            errors.append(
+                f"/dsr receipt verdict {core.get('verdict')!r} contradicts oracle verdicts "
+                f"(L1={l1_claim.get('verdict')!r}, L2={l2_claim.get('verdict')!r}, status={core.get('run_status')!r})"
+            )
+
+    l1_below_min = (
+        isinstance(oracles, dict)
+        and isinstance(l1_claim, dict)
+        and isinstance(l2_claim, dict)
+        and recomputed_l1_count is not None
+        and recomputed_l1_count < min_l1_cases
+    )
+    consumption_authenticated = len(errors) == 0
+    qualifies_for_release = (
+        consumption_authenticated
+        and core.get("verdict") == "GREEN"
+        and not l1_below_min
+    )
+    if l1_below_min and not any("requires at least" in e for e in errors):
+        errors.append(
+            f"release-mode requires at least {min_l1_cases} L1 corpus cases, "
+            f"got {recomputed_l1_count}"
+        )
+    if consumption_authenticated and core.get("verdict") != "GREEN":
+        errors.append(
+            f"authenticated /dsr run {core.get('run_id')!r} attempt {core.get('attempt')} "
+            f"honestly consumed measured RED oracle(s); composite release verdict remains RED"
+        )
+
+    result["consumption_authenticated"] = consumption_authenticated
+    result["qualifies_for_release"] = qualifies_for_release
+    result["errors"] = errors
+    if errors:
+        result["error"] = "; ".join(errors)
+    return result
 
 
 def check_release_receipt(
@@ -1175,17 +1799,35 @@ def check_release_receipt(
     *,
     expected_franken_node: str,
     expected_franken_engine: str,
-    expected_release_run_url: str,
     max_age: timedelta,
+    trusted_close_receipt_public_key: bytes | None = None,
+    dsr_verification: dict | None = None,
+    expected_release_run_url: str | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Validate the live, signed composite receipt consumed by tag publication."""
+    """Validate the live, signed composite receipt bound to an authenticated /dsr run."""
     result = {
         "present": False,
         "composite_verdict": None,
         "dimensions": {},
+        "signer_key_id": None,
         "error": None,
     }
+    if expected_release_run_url is not None:
+        result["error"] = (
+            "GitHub Actions release run URLs are nonqualifying under /dsr-only policy; "
+            "use verified /dsr release receipts (or --historical-mode for read-only inspection)"
+        )
+        return result
+    if dsr_verification is None:
+        result["error"] = "release-mode requires an authenticated /dsr release receipt"
+        return result
+    if trusted_close_receipt_public_key is None:
+        result["error"] = (
+            "release-mode requires an explicitly trusted Ed25519 public key for close-condition receipt verification"
+        )
+        return result
+
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1200,6 +1842,10 @@ def check_release_receipt(
 
     result["present"] = True
     result["composite_verdict"] = receipt.get("composite_verdict")
+    sig_meta = (receipt.get("tamper_evidence") or {}).get("signature")
+    if isinstance(sig_meta, dict):
+        result["signer_key_id"] = sig_meta.get("key_id")
+
     errors = validate_source_revision(
         receipt,
         label="close-condition receipt",
@@ -1214,24 +1860,21 @@ def check_release_receipt(
             now=now,
         )
     )
-    errors.extend(_close_receipt_tamper_errors(receipt))
+    errors.extend(
+        _close_receipt_tamper_errors(
+            receipt,
+            trusted_public_key=trusted_close_receipt_public_key,
+        )
+    )
 
     release_linkage = receipt.get("release_policy_linkage")
     if not isinstance(release_linkage, dict):
         errors.append("close-condition release_policy_linkage object is missing")
     else:
-        if release_linkage.get("source") != "github_actions_release_certification_context":
+        if release_linkage.get("source") != DSR_RELEASE_LINKAGE_SOURCE:
             errors.append(
-                "close-condition release_policy_linkage source is not the live "
-                "GitHub Actions certification context"
-            )
-        if release_linkage.get("ci_outputs_accessible") is not True:
-            errors.append("close-condition release_policy_linkage is not CI-accessible")
-        ci_output_ref = str(release_linkage.get("ci_output_ref") or "")
-        if not hmac.compare_digest(ci_output_ref, expected_release_run_url):
-            errors.append(
-                "close-condition release_policy_linkage run URL does not match the "
-                "current release run attempt"
+                f"close-condition release_policy_linkage source is {release_linkage.get('source')!r}, "
+                f"expected {DSR_RELEASE_LINKAGE_SOURCE!r} (GitHub Actions URL linkage is nonqualifying)"
             )
         if release_linkage.get("consumed_oracles") != [
             "L1_product_oracle",
@@ -1240,6 +1883,47 @@ def check_release_receipt(
             errors.append(
                 "close-condition release_policy_linkage must consume both release oracles"
             )
+        dsr_link = release_linkage.get("dsr_linkage")
+        if not isinstance(dsr_link, dict):
+            errors.append("close-condition release_policy_linkage.dsr_linkage object is missing")
+        else:
+            expected_ref = (
+                f"dsr://{dsr_verification.get('repository')}/runs/"
+                f"{dsr_verification.get('run_id')}/attempts/{dsr_verification.get('attempt')}"
+            )
+            if not hmac.compare_digest(str(release_linkage.get("ci_output_ref") or ""), expected_ref):
+                errors.append(
+                    f"close-condition ci_output_ref {release_linkage.get('ci_output_ref')!r} != {expected_ref!r}"
+                )
+            if not hmac.compare_digest(
+                str(dsr_link.get("dsr_receipt_sha256") or ""),
+                str(dsr_verification.get("dsr_receipt_sha256") or ""),
+            ):
+                errors.append(
+                    "close-condition dsr_linkage.dsr_receipt_sha256 does not match verified /dsr receipt"
+                )
+            if not hmac.compare_digest(
+                str(dsr_link.get("run_id") or ""), str(dsr_verification.get("run_id") or "")
+            ):
+                errors.append("close-condition dsr_linkage.run_id does not match /dsr receipt")
+            if dsr_link.get("attempt") != dsr_verification.get("attempt"):
+                errors.append("close-condition dsr_linkage.attempt does not match /dsr receipt")
+            if dsr_verification.get("l1_recomputed_digest") and not hmac.compare_digest(
+                str(dsr_link.get("l1_recomputed_digest") or ""),
+                str(dsr_verification.get("l1_recomputed_digest") or ""),
+            ):
+                errors.append(
+                    "close-condition dsr_linkage.l1_recomputed_digest does not match recomputed L1 digest"
+                )
+            if dsr_verification.get("l2_recomputed_digest") and not hmac.compare_digest(
+                str(dsr_link.get("l2_recomputed_digest") or ""),
+                str(dsr_verification.get("l2_recomputed_digest") or ""),
+            ):
+                errors.append(
+                    "close-condition dsr_linkage.l2_recomputed_digest does not match recomputed L2 digest"
+                )
+            if dsr_link.get("consumption_authenticated") is not True:
+                errors.append("close-condition dsr_linkage.consumption_authenticated is not true")
 
     if receipt.get("composite_verdict") != "GREEN":
         errors.append(
@@ -1262,6 +1946,46 @@ def check_release_receipt(
 
     if errors:
         result["error"] = "; ".join(errors)
+    return result
+
+
+def check_historical_release_receipt(receipt_path: Path) -> dict:
+    """Read-only inspection of historical GitHub Actions close-condition receipts.
+
+    Never qualifies a release under `/dsr`-only owner policy.
+    """
+    result: dict = {
+        "present": False,
+        "historical_only": True,
+        "qualifies_for_release": False,
+        "source": None,
+        "ci_output_ref": None,
+        "composite_verdict": None,
+        "signature_valid": False,
+        "error": None,
+    }
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        result["error"] = f"historical close-condition receipt not found: {receipt_path}"
+        return result
+    except (OSError, json.JSONDecodeError) as err:
+        result["error"] = f"historical close-condition receipt is malformed: {err}"
+        return result
+    if not isinstance(receipt, dict):
+        result["error"] = "historical close-condition receipt must be a JSON object"
+        return result
+
+    result["present"] = True
+    result["composite_verdict"] = receipt.get("composite_verdict")
+    linkage = receipt.get("release_policy_linkage")
+    if isinstance(linkage, dict):
+        result["source"] = linkage.get("source")
+        result["ci_output_ref"] = linkage.get("ci_output_ref")
+    tamper_errs = _close_receipt_tamper_errors(receipt, trusted_public_key=None)
+    result["signature_valid"] = len(tamper_errs) == 0
+    if tamper_errs:
+        result["error"] = "; ".join(tamper_errs)
     return result
 
 
@@ -1434,17 +2158,42 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--release-mode",
         action="store_true",
         help=(
-            "validate the live L1 artifact plus signed composite receipt consumed by "
-            "tag publication instead of trusting standalone historical L2/linkage verdict files"
+            "validate the live L1 and L2 artifacts plus signed /dsr completion receipt "
+            "and signed composite close-condition receipt (never accepts GitHub Actions URLs)"
+        ),
+    )
+    parser.add_argument(
+        "--historical-mode",
+        action="store_true",
+        help=(
+            "read-only inspection of historical close-condition receipts "
+            "(mutually exclusive with --release-mode; always nonqualifying)"
         ),
     )
     parser.add_argument("--close-receipt", type=Path, default=DEFAULT_CLOSE_RECEIPT)
+    parser.add_argument("--dsr-receipt", type=Path)
+    parser.add_argument("--trusted-dsr-public-key", type=Path)
+    parser.add_argument("--trusted-close-receipt-public-key", type=Path)
+    parser.add_argument("--expected-dsr-run-id")
+    parser.add_argument("--expected-dsr-attempt", type=int)
+    parser.add_argument("--expected-repository", default=DEFAULT_DSR_REPOSITORY)
     parser.add_argument("--expected-franken-node-revision", type=_git_sha)
     parser.add_argument("--expected-franken-engine-revision", type=_git_sha)
+    parser.add_argument("--expected-frankentui-revision", type=_git_sha)
+    parser.add_argument("--expected-fastapi-rust-revision", type=_git_sha)
+    parser.add_argument("--expected-sqlmodel-rust-revision", type=_git_sha)
+    parser.add_argument("--siblings-tsv", type=Path, default=DEFAULT_SIBLINGS_TSV)
+    parser.add_argument("--l2-case-log", type=Path)
+    parser.add_argument("--expected-compiler")
+    parser.add_argument("--expected-profile")
+    parser.add_argument("--expected-binary-sha256")
     parser.add_argument("--expected-release-run-url")
     parser.add_argument("--max-age-hours", type=float)
+    parser.add_argument("--jsonl-out", type=Path)
     args = parser.parse_args(argv)
 
+    if args.release_mode and args.historical_mode:
+        parser.error("--release-mode and --historical-mode are mutually exclusive")
     revision_args = (
         args.expected_franken_node_revision,
         args.expected_franken_engine_revision,
@@ -1454,19 +2203,53 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     if args.max_age_hours is not None and args.max_age_hours <= 0:
         parser.error("--max-age-hours must be greater than zero")
     if args.release_mode:
+        if args.expected_release_run_url is not None:
+            parser.error(
+                "--expected-release-run-url is forbidden in --release-mode under /dsr-only policy; "
+                "use --dsr-receipt, --trusted-dsr-public-key, --expected-dsr-run-id, and --expected-dsr-attempt"
+            )
         if not all(revision_args):
             parser.error("--release-mode requires both expected source revisions")
         if args.max_age_hours is None:
             parser.error("--release-mode requires --max-age-hours")
-        if (
-            args.expected_release_run_url is None
-            or _GITHUB_ACTIONS_RUN_URL_RE.fullmatch(args.expected_release_run_url) is None
-        ):
-            parser.error(
-                "--release-mode requires --expected-release-run-url for an exact "
-                "https://github.com/.../actions/runs/.../attempts/... URL"
-            )
+        if args.dsr_receipt is None:
+            parser.error("--release-mode requires --dsr-receipt")
+        if args.trusted_dsr_public_key is None:
+            parser.error("--release-mode requires --trusted-dsr-public-key")
+        if not args.expected_dsr_run_id or not args.expected_dsr_run_id.strip():
+            parser.error("--release-mode requires --expected-dsr-run-id")
+        if args.expected_dsr_attempt is None or args.expected_dsr_attempt < 1:
+            parser.error("--release-mode requires --expected-dsr-attempt >= 1")
     return args
+
+
+def _append_audit_jsonl(jsonl_path: Path | None, record: dict) -> None:
+    if jsonl_path is None:
+        return
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    with jsonl_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def _resolve_l2_case_log(artifacts_dir: Path, explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit
+    l2_path = artifacts_dir / "l2_engine_boundary_verdict.json"
+    if l2_path.is_file():
+        try:
+            doc = json.loads(l2_path.read_text(encoding="utf-8"))
+            ref = (doc.get("evidence") or {}).get("case_log_ref")
+            if isinstance(ref, str) and _is_safe_workspace_rel_path(ref):
+                candidate = ROOT / ref
+                if candidate.is_file():
+                    return candidate
+                alt = artifacts_dir / Path(ref).name
+                if alt.is_file():
+                    return alt
+                return candidate
+        except (OSError, json.JSONDecodeError):
+            pass
+    return DEFAULT_L2_CASE_LOG
 
 
 def main(argv: list[str] | None = None):
@@ -1476,13 +2259,60 @@ def main(argv: list[str] | None = None):
     artifacts_dir = args.artifacts_dir
     corpus_results_path = args.corpus_results
 
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    if args.historical_mode:
+        hist = check_historical_release_receipt(args.close_receipt)
+        hist_report = {
+            "gate": "dual_oracle_close_condition",
+            "mode": "historical_readonly",
+            "historical_only": True,
+            "qualifies_for_release": False,
+            "verdict": "NONQUALIFYING_HISTORICAL",
+            "timestamp": timestamp,
+            "close_receipt": str(args.close_receipt),
+            "historical_receipt": hist,
+            "reasons": [
+                "historical GitHub Actions release records are read-only and nonqualifying under /dsr-only policy"
+            ]
+            + ([hist["error"]] if hist.get("error") else []),
+        }
+        _append_audit_jsonl(
+            args.jsonl_out,
+            {
+                "timestamp_utc": timestamp,
+                "mode": "historical_readonly",
+                "repository": args.expected_repository,
+                "dsr_run_id": None,
+                "dsr_attempt": None,
+                "dsr_receipt_sha256": None,
+                "dsr_signer_key_id": None,
+                "dsr_signer_id": None,
+                "close_receipt_key_id": None,
+                "l1_recomputed_digest": None,
+                "l2_recomputed_digest": None,
+                "consumption_authenticated": False,
+                "qualifies_for_release": False,
+                "verdict": "NONQUALIFYING_HISTORICAL",
+                "reasons": hist_report["reasons"],
+            },
+        )
+        if json_output:
+            print(json.dumps(hist_report, indent=2))
+        else:
+            print("=== Dual-Oracle Close-Condition Gate (HISTORICAL READ-ONLY) ===")
+            print(f"Receipt: {args.close_receipt}")
+            print("Verdict: NONQUALIFYING_HISTORICAL (qualifies_for_release=false)")
+            if hist.get("error"):
+                print(f"Error: {hist['error']}")
+        sys.exit(0 if hist["present"] and hist["signature_valid"] else 1)
+
     # bd-ry7d1: on the live repo (default artifacts dir), the corpus binding
     # is enforced by default so the Rust and Python gate inputs cannot drift;
     # explicit --corpus-results opts in for custom layouts.
     if corpus_results_path is None and artifacts_dir == DEFAULT_ARTIFACTS_DIR:
         corpus_results_path = ROOT / "artifacts" / "13" / "compatibility_corpus_results.json"
 
-    timestamp = datetime.now(timezone.utc).isoformat()
     expected_node = args.expected_franken_node_revision
     expected_engine = args.expected_franken_engine_revision
     max_age = (
@@ -1492,7 +2322,7 @@ def main(argv: list[str] | None = None):
     failing = []
 
     dimensions_to_check = (
-        [REQUIRED_DIMENSIONS[0]] if args.release_mode else REQUIRED_DIMENSIONS
+        REQUIRED_DIMENSIONS[:2] if args.release_mode else REQUIRED_DIMENSIONS
     )
     for dim in dimensions_to_check:
         result = check_dimension(
@@ -1546,39 +2376,110 @@ def main(argv: list[str] | None = None):
             })
 
     release_receipt = None
+    dsr_verification = None
+    expected_five_pins = None
     if args.release_mode:
-        release_receipt = check_release_receipt(
-            args.close_receipt,
-            expected_franken_node=expected_node,
-            expected_franken_engine=expected_engine,
-            expected_release_run_url=args.expected_release_run_url,
-            max_age=max_age,
-        )
-        for dim in REQUIRED_DIMENSIONS[1:]:
-            verdict = release_receipt["dimensions"].get(dim["id"])
-            dimensions[dim["id"]] = {
-                "dimension": dim["id"],
-                "label": dim["label"],
-                "owner_track": dim["owner_track"],
-                "present": release_receipt["present"],
-                "verdict": verdict,
-                "error": release_receipt.get("error"),
+        tsv_pins = load_sibling_pins_from_tsv(args.siblings_tsv)
+        expected_five_pins = {
+            "franken_node": expected_node,
+            "franken_engine": expected_engine,
+            "frankentui": args.expected_frankentui_revision or tsv_pins.get("frankentui"),
+            "fastapi_rust": args.expected_fastapi_rust_revision or tsv_pins.get("fastapi_rust"),
+            "sqlmodel_rust": args.expected_sqlmodel_rust_revision or tsv_pins.get("sqlmodel_rust"),
+        }
+        try:
+            trusted_dsr_pub = load_trusted_ed25519_public_key(args.trusted_dsr_public_key)
+        except Exception as err:
+            trusted_dsr_pub = None
+            dsr_verification = {
+                "present": False,
+                "consumption_authenticated": False,
+                "qualifies_for_release": False,
+                "error": f"trusted /dsr public key unreadable: {err}",
+                "errors": [f"trusted /dsr public key unreadable: {err}"],
             }
-        if release_receipt.get("error") or release_receipt["composite_verdict"] != "GREEN":
+        close_key_path = args.trusted_close_receipt_public_key or args.trusted_dsr_public_key
+        try:
+            trusted_close_pub = load_trusted_ed25519_public_key(close_key_path)
+        except Exception as err:
+            trusted_close_pub = None
             failing.append(
                 {
                     "dimension": "composite_release_receipt",
                     "label": "Commit-bound Composite Release Receipt",
-                    "reason": release_receipt.get("error")
-                    or f"Verdict: {release_receipt['composite_verdict']}",
+                    "reason": f"trusted close-condition public key unreadable: {err}",
                 }
             )
+
+        l2_case_log = _resolve_l2_case_log(artifacts_dir, args.l2_case_log)
+        if trusted_dsr_pub is not None:
+            dsr_verification = verify_dsr_release_receipt(
+                args.dsr_receipt,
+                trusted_public_key=trusted_dsr_pub,
+                expected_repository=args.expected_repository,
+                expected_dsr_run_id=args.expected_dsr_run_id,
+                expected_dsr_attempt=args.expected_dsr_attempt,
+                expected_source_pins=expected_five_pins,
+                corpus_results_path=corpus_results_path
+                or (ROOT / "artifacts" / "13" / "compatibility_corpus_results.json"),
+                l1_verdict_path=artifacts_dir / "l1_product_verdict.json",
+                l2_verdict_path=artifacts_dir / "l2_engine_boundary_verdict.json",
+                l2_case_log_path=l2_case_log,
+                max_age=max_age,
+                expected_compiler=args.expected_compiler,
+                expected_profile=args.expected_profile,
+                expected_binary_sha256=args.expected_binary_sha256,
+                min_l1_cases=RELEASE_MIN_L1_CASES,
+            )
+
+        dimensions["release_policy_linkage"] = {
+            "dimension": "release_policy_linkage",
+            "label": "Release Policy Linkage",
+            "owner_track": "10.2",
+            "present": bool(dsr_verification and dsr_verification.get("present")),
+            "verdict": "GREEN"
+            if (dsr_verification and dsr_verification.get("qualifies_for_release"))
+            else "RED",
+            "error": dsr_verification.get("error") if dsr_verification else "missing /dsr receipt",
+        }
+        if not dsr_verification or not dsr_verification.get("qualifies_for_release"):
+            failing.append(
+                {
+                    "dimension": "dsr_release_receipt",
+                    "label": "Authenticated /dsr Release Completion Receipt",
+                    "reason": (dsr_verification or {}).get("error")
+                    or "/dsr release receipt did not qualify",
+                }
+            )
+
+        if trusted_close_pub is not None and dsr_verification is not None:
+            release_receipt = check_release_receipt(
+                args.close_receipt,
+                expected_franken_node=expected_node,
+                expected_franken_engine=expected_engine,
+                max_age=max_age,
+                trusted_close_receipt_public_key=trusted_close_pub,
+                dsr_verification=dsr_verification,
+            )
+            if release_receipt.get("error") or release_receipt["composite_verdict"] != "GREEN":
+                failing.append(
+                    {
+                        "dimension": "composite_release_receipt",
+                        "label": "Commit-bound Composite Release Receipt",
+                        "reason": release_receipt.get("error")
+                        or f"Verdict: {release_receipt['composite_verdict']}",
+                    }
+                )
 
     verdict = "PASS" if not failing else "FAIL"
 
     report = {
         "gate": "dual_oracle_close_condition",
+        "mode": "release_dsr"
+        if args.release_mode
+        else ("consistency" if args.consistency_mode else "local"),
         "verdict": verdict,
+        "qualifies_for_release": bool(args.release_mode and verdict == "PASS"),
         "timestamp": timestamp,
         "artifacts_dir": str(artifacts_dir),
         "corpus_results": str(corpus_results_path) if corpus_results_path else None,
@@ -1592,11 +2493,11 @@ def main(argv: list[str] | None = None):
             if expected_node is not None
             else None
         ),
+        "expected_source_pins": expected_five_pins,
         "max_age_hours": args.max_age_hours,
         "close_receipt": str(args.close_receipt) if args.release_mode else None,
-        "expected_release_run_url": (
-            args.expected_release_run_url if args.release_mode else None
-        ),
+        "dsr_receipt": str(args.dsr_receipt) if args.release_mode else None,
+        "dsr_verification": dsr_verification if args.release_mode else None,
         "dimensions": {
             k: {
                 "present": v["present"],
@@ -1607,6 +2508,30 @@ def main(argv: list[str] | None = None):
         },
         "failing_dimensions": failing,
     }
+
+    _append_audit_jsonl(
+        args.jsonl_out,
+        {
+            "timestamp_utc": timestamp,
+            "mode": report["mode"],
+            "repository": args.expected_repository,
+            "dsr_run_id": (dsr_verification or {}).get("run_id"),
+            "dsr_attempt": (dsr_verification or {}).get("attempt"),
+            "dsr_receipt_sha256": (dsr_verification or {}).get("dsr_receipt_sha256"),
+            "dsr_signer_key_id": (dsr_verification or {}).get("signer_key_id"),
+            "dsr_signer_id": (dsr_verification or {}).get("signer_id"),
+            "close_receipt_key_id": (release_receipt or {}).get("signer_key_id"),
+            "source_pins": expected_five_pins,
+            "l1_recomputed_digest": (dsr_verification or {}).get("l1_recomputed_digest"),
+            "l2_recomputed_digest": (dsr_verification or {}).get("l2_recomputed_digest"),
+            "consumption_authenticated": bool(
+                (dsr_verification or {}).get("consumption_authenticated", False)
+            ),
+            "qualifies_for_release": report["qualifies_for_release"],
+            "verdict": verdict,
+            "reasons": [f["reason"] for f in failing],
+        },
+    )
 
     if json_output:
         print(json.dumps(report, indent=2))

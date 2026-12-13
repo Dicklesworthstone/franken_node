@@ -113,7 +113,17 @@ def green_payload(dim_id):
 
 NODE_REVISION = "1" * 40
 ENGINE_REVISION = "2" * 40
-RELEASE_RUN_URL = (
+FRANKENTUI_REVISION = "3" * 40
+FASTAPI_RUST_REVISION = "4" * 40
+SQLMODEL_RUST_REVISION = "5" * 40
+DSR_REPOSITORY = "Dicklesworthstone/franken_node"
+DSR_RUN_ID = "dsr-run-20261213-001"
+DSR_ATTEMPT = 1
+DSR_COMPILER = "rustc 1.97.0-nightly (nightly-2026-09-21)"
+DSR_PROFILE = "release-enterprise"
+DSR_BINARY_PATH = "target/release-enterprise/franken-node"
+DSR_BINARY_SHA256 = f"sha256:{'7' * 64}"
+LEGACY_GH_ACTIONS_RELEASE_RUN_URL = (
     "https://github.com/Dicklesworthstone/franken_node/actions/runs/123/attempts/1"
 )
 _RELEASE_TEST_PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
@@ -122,6 +132,33 @@ MC4CAQAwBQYDK2VwBCIEIHVvAUl+RBwJjotTmYSsHtGGU1UKlx2A9uO7xYUCMeGB
 """
 _RELEASE_TEST_PUBLIC_KEY = "24fde2db8557b80e6279a658b42eddbfa84d37b28e28f3e4fb3f43d5c85955b0"
 _RELEASE_TEST_KEY_ID = "f3b8a3095b9d8911"
+_UNTRUSTED_TEST_PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEILmZdlJWD/0ly2l2Ijjvw5Wv1hxVESuJLpU8sckqplz/
+-----END PRIVATE KEY-----
+"""
+_UNTRUSTED_TEST_PUBLIC_KEY = (
+    "ec5b27c35700ac156cb1653a289dfbeba38a5a867d0d5a75fa6e92a14583cb00"
+)
+_UNTRUSTED_TEST_KEY_ID = mod.derive_artifact_signing_key_id(
+    bytes.fromhex(_UNTRUSTED_TEST_PUBLIC_KEY)
+)
+
+
+def five_repo_pins(
+    *,
+    node=NODE_REVISION,
+    engine=ENGINE_REVISION,
+    frankentui=FRANKENTUI_REVISION,
+    fastapi_rust=FASTAPI_RUST_REVISION,
+    sqlmodel_rust=SQLMODEL_RUST_REVISION,
+):
+    return {
+        "franken_node": node,
+        "franken_engine": engine,
+        "frankentui": frankentui,
+        "fastapi_rust": fastapi_rust,
+        "sqlmodel_rust": sqlmodel_rust,
+    }
 
 
 def source_revision(node=NODE_REVISION, engine=ENGINE_REVISION):
@@ -201,18 +238,18 @@ def bind_runtime_observations(document, *, topology="triad"):
     return document
 
 
-def release_corpus(proof, generated_at):
+def release_corpus(proof, generated_at, *, case_count=1000, topology="triad"):
     from scripts.check_compatibility_corpus_pass_gate import compute_result_digest
 
     rows = [
         {
-            "test_id": f"release-pass-{index}",
+            "test_id": f"release-pass-{index:04d}",
             "api_family": "fs",
             "band": "core",
             "risk_band": "low",
             "status": "pass",
         }
-        for index in range(20)
+        for index in range(case_count)
     ]
     document = {
         "corpus": {
@@ -222,8 +259,8 @@ def release_corpus(proof, generated_at):
             "source_revision": source_revision(),
         },
         "totals": {
-            "total_test_cases": 20,
-            "passed_test_cases": 20,
+            "total_test_cases": case_count,
+            "passed_test_cases": case_count,
             "failed_test_cases": 0,
             "errored_test_cases": 0,
             "skipped_test_cases": 0,
@@ -232,15 +269,15 @@ def release_corpus(proof, generated_at):
         "per_test_results": rows,
         "proof_carrying_effects": proof,
     }
-    return bind_runtime_observations(document)
+    return bind_runtime_observations(document, topology=topology)
 
 
-def sign_release_receipt(preimage):
+def sign_release_receipt(preimage, *, private_key_pem=_RELEASE_TEST_PRIVATE_KEY):
     with tempfile.TemporaryDirectory(prefix="franken-node-test-signature-") as directory:
         directory_path = Path(directory)
         private_key_path = directory_path / "private-key.pem"
         payload_path = directory_path / "signed-preimage.bin"
-        private_key_path.write_text(_RELEASE_TEST_PRIVATE_KEY, encoding="utf-8")
+        private_key_path.write_text(private_key_pem, encoding="utf-8")
         payload_path.write_bytes(preimage)
         completed = subprocess.run(
             [
@@ -261,23 +298,196 @@ def sign_release_receipt(preimage):
     return completed.stdout.hex()
 
 
-def release_receipt(generated_at, *, composite_verdict="GREEN"):
+def build_signed_dsr_receipt(
+    corpus_path,
+    l1_verdict_path,
+    l2_verdict_path,
+    l2_case_log_path,
+    generated_at,
+    *,
+    started_at=None,
+    run_id=DSR_RUN_ID,
+    attempt=DSR_ATTEMPT,
+    repository=DSR_REPOSITORY,
+    run_status="completed",
+    pins=None,
+    compiler=DSR_COMPILER,
+    profile=DSR_PROFILE,
+    binary_path=DSR_BINARY_PATH,
+    binary_sha256=DSR_BINARY_SHA256,
+    l1_consumed=True,
+    l2_consumed=True,
+    verdict_override=None,
+    private_key_pem=_RELEASE_TEST_PRIVATE_KEY,
+    public_key_hex=_RELEASE_TEST_PUBLIC_KEY,
+    key_id=_RELEASE_TEST_KEY_ID,
+    signer_id="dsr-owner-authority",
+):
+    recomputed_l1 = mod.compute_l1_oracle_input_digest(corpus_path, l1_verdict_path)
+    recomputed_l2 = mod.compute_l2_oracle_input_digest(l2_verdict_path, l2_case_log_path)
+    computed_verdict = (
+        "GREEN"
+        if (
+            run_status == "completed"
+            and l1_consumed
+            and l2_consumed
+            and recomputed_l1["verdict"] == "GREEN"
+            and recomputed_l2["verdict"] == "GREEN"
+        )
+        else "RED"
+    )
+    core = {
+        "schema_version": mod.DSR_RELEASE_RECEIPT_SCHEMA,
+        "provider": "dsr",
+        "repository": repository,
+        "run_id": run_id,
+        "attempt": attempt,
+        "started_at_utc": started_at or generated_at,
+        "completed_at_utc": generated_at,
+        "run_status": run_status,
+        "source_pins": pins or five_repo_pins(),
+        "build": {
+            "compiler": compiler,
+            "profile": profile,
+            "binary_path": binary_path,
+            "binary_sha256": binary_sha256,
+        },
+        "oracles": {
+            "l1_product": {
+                "artifact_path": "artifacts/oracle/l1_product_verdict.json",
+                "corpus_results_path": "artifacts/13/compatibility_corpus_results.json",
+                "recomputed_digest": recomputed_l1["digest"],
+                "case_count": recomputed_l1["case_count"],
+                "verdict": recomputed_l1["verdict"],
+                "consumed": l1_consumed,
+            },
+            "l2_engine_boundary": {
+                "artifact_path": "artifacts/oracle/l2_engine_boundary_verdict.json",
+                "case_log_path": "artifacts/compat/test262_language_slice_cases.jsonl",
+                "recomputed_digest": recomputed_l2["digest"],
+                "case_count": recomputed_l2["case_count"],
+                "verdict": recomputed_l2["verdict"],
+                "consumed": l2_consumed,
+            },
+        },
+        "consumed_oracles": ["L1_product_oracle", "L2_engine_boundary_oracle"],
+        "verdict": verdict_override if verdict_override is not None else computed_verdict,
+    }
+    preimage = mod.dsr_release_receipt_signed_preimage(core)
+    digest = hashlib.sha256(preimage).hexdigest()
+    return {
+        **core,
+        "tamper_evidence": {
+            "algorithm": "sha256",
+            "canonicalization": "rfc8785-sorted-compact-json",
+            "hash_scope": "core_without_tamper_evidence",
+            "sha256": f"sha256:{digest}",
+            "signature": {
+                "algorithm": "ed25519",
+                "public_key_hex": public_key_hex,
+                "key_id": key_id,
+                "signer_id": signer_id,
+                "trust_scope": "dsr_release_completion",
+                "signed_payload_sha256": digest,
+                "signature_hex": sign_release_receipt(
+                    preimage, private_key_pem=private_key_pem
+                ),
+            },
+        },
+    }
+
+
+def release_receipt(
+    generated_at,
+    *,
+    dsr_receipt=None,
+    l1_verdict="GREEN",
+    l2_verdict="GREEN",
+    composite_verdict=None,
+    historical_gh_url=None,
+    private_key_pem=_RELEASE_TEST_PRIVATE_KEY,
+    public_key_hex=_RELEASE_TEST_PUBLIC_KEY,
+    key_id=_RELEASE_TEST_KEY_ID,
+):
+    if historical_gh_url is not None:
+        linkage = {
+            "verdict": "GREEN",
+            "source": "github_actions_release_certification_context",
+            "ci_outputs_accessible": True,
+            "ci_output_ref": historical_gh_url,
+            "consumed_oracles": ["L1_product_oracle", "L2_engine_boundary_oracle"],
+        }
+        comp = composite_verdict or "GREEN"
+    else:
+        assert dsr_receipt is not None
+        dsr_verdict = dsr_receipt["verdict"]
+        linkage_verdict = "GREEN" if dsr_verdict == "GREEN" else "RED"
+        comp = (
+            composite_verdict
+            if composite_verdict is not None
+            else (
+                "GREEN"
+                if (
+                    l1_verdict == "GREEN"
+                    and l2_verdict == "GREEN"
+                    and linkage_verdict == "GREEN"
+                )
+                else "RED"
+            )
+        )
+        linkage = {
+            "verdict": linkage_verdict,
+            "source": mod.DSR_RELEASE_LINKAGE_SOURCE,
+            "ci_outputs_accessible": True,
+            "ci_output_ref": (
+                f"dsr://{dsr_receipt['repository']}/runs/"
+                f"{dsr_receipt['run_id']}/attempts/{dsr_receipt['attempt']}"
+            ),
+            "consumed_oracles": ["L1_product_oracle", "L2_engine_boundary_oracle"],
+            "dsr_linkage": {
+                "provider": dsr_receipt["provider"],
+                "repository": dsr_receipt["repository"],
+                "run_id": dsr_receipt["run_id"],
+                "attempt": dsr_receipt["attempt"],
+                "started_at_utc": dsr_receipt["started_at_utc"],
+                "completed_at_utc": dsr_receipt["completed_at_utc"],
+                "run_status": dsr_receipt["run_status"],
+                "dsr_receipt_sha256": dsr_receipt["tamper_evidence"]["sha256"],
+                "signer_key_id": dsr_receipt["tamper_evidence"]["signature"]["key_id"],
+                "signer_id": dsr_receipt["tamper_evidence"]["signature"]["signer_id"],
+                "source_pins": dsr_receipt["source_pins"],
+                "compiler": dsr_receipt["build"]["compiler"],
+                "profile": dsr_receipt["build"]["profile"],
+                "binary_path": dsr_receipt["build"]["binary_path"],
+                "binary_sha256": dsr_receipt["build"]["binary_sha256"],
+                "l1_recomputed_digest": dsr_receipt["oracles"]["l1_product"][
+                    "recomputed_digest"
+                ],
+                "l2_recomputed_digest": dsr_receipt["oracles"]["l2_engine_boundary"][
+                    "recomputed_digest"
+                ],
+                "consumption_authenticated": True,
+                "receipt_verdict": dsr_verdict,
+                "qualifies_for_release": dsr_verdict == "GREEN",
+            },
+        }
+    failing = []
+    if l1_verdict != "GREEN":
+        failing.append("L1_product_oracle")
+    if l2_verdict != "GREEN":
+        failing.append("L2_engine_boundary_oracle")
+    if linkage["verdict"] != "GREEN":
+        failing.append("release_policy_linkage")
     core = {
         "schema_version": "oracle-close-condition-receipt/v1",
         "receipt_path": "artifacts/oracle/close_condition_receipt.json",
         "generated_at_utc": generated_at,
         "source_revision": source_revision(),
-        "L1_product_oracle": {"verdict": "GREEN"},
-        "L2_engine_boundary_oracle": {"verdict": "GREEN"},
-        "release_policy_linkage": {
-            "verdict": "GREEN",
-            "source": "github_actions_release_certification_context",
-            "ci_outputs_accessible": True,
-            "ci_output_ref": RELEASE_RUN_URL,
-            "consumed_oracles": ["L1_product_oracle", "L2_engine_boundary_oracle"],
-        },
-        "composite_verdict": composite_verdict,
-        "failing_dimensions": [],
+        "L1_product_oracle": {"verdict": l1_verdict},
+        "L2_engine_boundary_oracle": {"verdict": l2_verdict},
+        "release_policy_linkage": linkage,
+        "composite_verdict": comp,
+        "failing_dimensions": failing,
     }
     canonical = json.dumps(core, sort_keys=True, separators=(",", ":"))
     preimage = (
@@ -292,27 +502,160 @@ def release_receipt(generated_at, *, composite_verdict="GREEN"):
             "sha256": f"sha256:{digest}",
             "signature": {
                 "algorithm": "ed25519",
-                "public_key_hex": _RELEASE_TEST_PUBLIC_KEY,
-                "key_id": _RELEASE_TEST_KEY_ID,
+                "public_key_hex": public_key_hex,
+                "key_id": key_id,
                 "signed_payload_sha256": digest,
-                "signature_hex": sign_release_receipt(preimage),
+                "signature_hex": sign_release_receipt(
+                    preimage, private_key_pem=private_key_pem
+                ),
             },
         },
     }
 
 
-def write_release_fixture(tmp_path, generated_at):
+def write_release_fixture(
+    tmp_path,
+    generated_at,
+    *,
+    case_count=1000,
+    topology="triad",
+    l2_green=True,
+    dsr_kwargs=None,
+):
     l1 = green_payload("l1_product")
     l1["timestamp"] = generated_at
     l1["source_revision"] = source_revision()
-    (tmp_path / "l1_product_verdict.json").write_text(json.dumps(l1))
+    l1_verdict_path = tmp_path / "l1_product_verdict.json"
+    l1_verdict_path.write_text(json.dumps(l1))
+
     corpus_path = tmp_path / "compatibility_corpus_results.json"
     corpus_path.write_text(
-        json.dumps(release_corpus(l1["evidence"]["proof_carrying_effects"], generated_at))
+        json.dumps(
+            release_corpus(
+                l1["evidence"]["proof_carrying_effects"],
+                generated_at,
+                case_count=case_count,
+                topology=topology,
+            )
+        )
     )
-    receipt_path = tmp_path / "close_condition_receipt.json"
-    receipt_path.write_text(json.dumps(release_receipt(generated_at)))
-    return corpus_path, receipt_path
+
+    l2_case_log_path = tmp_path / "test262_language_slice_cases.jsonl"
+    if l2_green:
+        l2_rows = [
+            {
+                "test_id": "language/z-case.js",
+                "subdir": "z",
+                "node_pass": True,
+                "node_detail": "ok",
+                "franken_pass": True,
+                "franken_detail": "ok",
+                "franken_exit_code": 0,
+                "franken_timed_out": False,
+            },
+            {
+                "test_id": "language/a-case.js",
+                "subdir": "a",
+                "node_pass": True,
+                "node_detail": "ok",
+                "franken_pass": True,
+                "franken_detail": "ok",
+                "franken_exit_code": 0,
+                "franken_timed_out": False,
+            },
+        ]
+        l2_verdict_val = "GREEN"
+        l2_passed, l2_failed = 2, 0
+    else:
+        l2_rows = [
+            {
+                "test_id": "language/z-case.js",
+                "subdir": "z",
+                "node_pass": True,
+                "node_detail": "ok",
+                "franken_pass": True,
+                "franken_detail": "ok",
+                "franken_exit_code": 0,
+                "franken_timed_out": False,
+            },
+            {
+                "test_id": "language/a-case.js",
+                "subdir": "a",
+                "node_pass": True,
+                "node_detail": "ok",
+                "franken_pass": False,
+                "franken_detail": "unexpected_error:TypeError",
+                "franken_exit_code": 1,
+                "franken_timed_out": False,
+            },
+        ]
+        l2_verdict_val = "RED"
+        l2_passed, l2_failed = 1, 1
+
+    l2_case_log_path.write_text(
+        "\n".join(json.dumps(row) for row in l2_rows) + "\n", encoding="utf-8"
+    )
+    l2_verdict_path = tmp_path / "l2_engine_boundary_verdict.json"
+    l2_verdict_path.write_text(
+        json.dumps(
+            {
+                "dimension": "l2_engine_boundary",
+                "verdict": l2_verdict_val,
+                "timestamp": generated_at,
+                "source_revision": source_revision(),
+                "evidence": {
+                    "tests_passed": l2_passed,
+                    "tests_failed": l2_failed,
+                    "case_log_ref": "test262_language_slice_cases.jsonl",
+                    "test262_language_slice": {
+                        "executed": 2,
+                        "franken_passed": l2_passed,
+                        "franken_failed": l2_failed,
+                        "franken_panics": 0,
+                        "franken_timed_out": 0,
+                    },
+                },
+            }
+        )
+    )
+
+    pub_path = tmp_path / "trusted_dsr.pub"
+    pub_path.write_text(f"{_RELEASE_TEST_PUBLIC_KEY}\n", encoding="utf-8")
+    untrusted_pub_path = tmp_path / "untrusted_dsr.pub"
+    untrusted_pub_path.write_text(f"{_UNTRUSTED_TEST_PUBLIC_KEY}\n", encoding="utf-8")
+
+    dsr_doc = build_signed_dsr_receipt(
+        corpus_path,
+        l1_verdict_path,
+        l2_verdict_path,
+        l2_case_log_path,
+        generated_at,
+        **(dsr_kwargs or {}),
+    )
+    dsr_receipt_path = tmp_path / "dsr_release_receipt.json"
+    dsr_receipt_path.write_text(json.dumps(dsr_doc))
+
+    close_receipt_doc = release_receipt(
+        generated_at,
+        dsr_receipt=dsr_doc,
+        l1_verdict="GREEN",
+        l2_verdict=l2_verdict_val,
+    )
+    close_receipt_path = tmp_path / "close_condition_receipt.json"
+    close_receipt_path.write_text(json.dumps(close_receipt_doc))
+
+    return {
+        "artifacts_dir": tmp_path,
+        "corpus_path": corpus_path,
+        "l1_verdict_path": l1_verdict_path,
+        "l2_verdict_path": l2_verdict_path,
+        "l2_case_log_path": l2_case_log_path,
+        "dsr_receipt_path": dsr_receipt_path,
+        "close_receipt_path": close_receipt_path,
+        "trusted_pub_path": pub_path,
+        "untrusted_pub_path": untrusted_pub_path,
+        "dsr_doc": dsr_doc,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1124,30 +1467,82 @@ class TestCorpusBinding:
 
 
 class TestReleaseEvidenceBinding:
-    def test_release_mode_accepts_fresh_source_bound_evidence(self, tmp_path):
+    @staticmethod
+    def _cli_release_args(fixture, *, extra_args=None, jsonl_out=None):
+        cmd = [
+            sys.executable,
+            str(SCRIPT),
+            "--release-mode",
+            "--artifacts-dir",
+            str(fixture["artifacts_dir"]),
+            "--corpus-results",
+            str(fixture["corpus_path"]),
+            "--close-receipt",
+            str(fixture["close_receipt_path"]),
+            "--dsr-receipt",
+            str(fixture["dsr_receipt_path"]),
+            "--trusted-dsr-public-key",
+            str(fixture["trusted_pub_path"]),
+            "--l2-case-log",
+            str(fixture["l2_case_log_path"]),
+            "--expected-dsr-run-id",
+            DSR_RUN_ID,
+            "--expected-dsr-attempt",
+            str(DSR_ATTEMPT),
+            "--expected-repository",
+            DSR_REPOSITORY,
+            "--expected-franken-node-revision",
+            NODE_REVISION,
+            "--expected-franken-engine-revision",
+            ENGINE_REVISION,
+            "--expected-frankentui-revision",
+            FRANKENTUI_REVISION,
+            "--expected-fastapi-rust-revision",
+            FASTAPI_RUST_REVISION,
+            "--expected-sqlmodel-rust-revision",
+            SQLMODEL_RUST_REVISION,
+            "--expected-compiler",
+            DSR_COMPILER,
+            "--expected-profile",
+            DSR_PROFILE,
+            "--expected-binary-sha256",
+            DSR_BINARY_SHA256,
+            "--max-age-hours",
+            "6",
+            "--json",
+        ]
+        if jsonl_out is not None:
+            cmd.extend(["--jsonl-out", str(jsonl_out)])
+        if extra_args:
+            cmd.extend(extra_args)
+        return cmd
+
+    def test_dsr_oracle_digests_cross_language_parity_pin_r62(self, tmp_path):
+        """Cross-language parity pin mirrored in Rust close_condition.rs::dsr_oracle_digests_cross_language_parity_pin_r62."""
+        generated_at = "2026-12-13T15:08:00+00:00"
+        fixture = write_release_fixture(tmp_path, generated_at, case_count=2, l2_green=False)
+        l2 = mod.compute_l2_oracle_input_digest(
+            fixture["l2_verdict_path"], fixture["l2_case_log_path"]
+        )
+        assert l2["case_count"] == 2
+        assert l2["passed_cases"] == 1
+        assert l2["failed_cases"] == 1
+        assert l2["verdict"] == "RED"
+        assert (
+            l2["digest"]
+            == "sha256:1cbc121a31c45dfda70e2813b2d3340a665b50b9b9a428f1aed66ea213721694"
+        )
+        assert (
+            mod.derive_artifact_signing_key_id(bytes.fromhex(_RELEASE_TEST_PUBLIC_KEY))
+            == _RELEASE_TEST_KEY_ID
+        )
+
+    def test_release_mode_accepts_signed_dsr_receipt_and_1000_case_triad(self, tmp_path):
         generated_at = datetime.now(timezone.utc).isoformat()
-        corpus_path, receipt_path = write_release_fixture(tmp_path, generated_at)
+        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=True)
+        jsonl_path = tmp_path / "release_audit.jsonl"
         proc = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "--release-mode",
-                "--artifacts-dir",
-                str(tmp_path),
-                "--corpus-results",
-                str(corpus_path),
-                "--close-receipt",
-                str(receipt_path),
-                "--expected-franken-node-revision",
-                NODE_REVISION,
-                "--expected-franken-engine-revision",
-                ENGINE_REVISION,
-                "--expected-release-run-url",
-                RELEASE_RUN_URL,
-                "--max-age-hours",
-                "6",
-                "--json",
-            ],
+            self._cli_release_args(fixture, jsonl_out=jsonl_path),
             cwd=ROOT,
             check=False,
             capture_output=True,
@@ -1157,47 +1552,137 @@ class TestReleaseEvidenceBinding:
         assert proc.returncode == 0, proc.stderr or proc.stdout
         report = json.loads(proc.stdout)
         assert report["verdict"] == "PASS"
+        assert report["mode"] == "release_dsr"
         assert report["release_mode"] is True
-        assert report["expected_source_revision"] == {
-            "franken_node_commit": NODE_REVISION,
-            "franken_engine_commit": ENGINE_REVISION,
-        }
+        assert report["qualifies_for_release"] is True
+        assert report["dsr_verification"]["consumption_authenticated"] is True
+        assert report["dsr_verification"]["qualifies_for_release"] is True
+        assert report["dsr_verification"]["signer_key_id"] == _RELEASE_TEST_KEY_ID
+        assert report["dsr_verification"]["signer_id"] == "dsr-owner-authority"
+        assert report["expected_source_pins"] == five_repo_pins()
+
+        rows = [json.loads(line) for line in jsonl_path.read_text().splitlines() if line.strip()]
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["dsr_run_id"] == DSR_RUN_ID
+        assert row["dsr_attempt"] == DSR_ATTEMPT
+        assert row["dsr_signer_key_id"] == _RELEASE_TEST_KEY_ID
+        assert row["dsr_signer_id"] == "dsr-owner-authority"
+        assert row["close_receipt_key_id"] == _RELEASE_TEST_KEY_ID
+        assert row["consumption_authenticated"] is True
+        assert row["qualifies_for_release"] is True
+        assert row["verdict"] == "PASS"
+        assert row["reasons"] == []
+        assert row["l1_recomputed_digest"].startswith("sha256:")
+        assert row["l2_recomputed_digest"].startswith("sha256:")
+
+    def test_release_mode_authenticates_consumption_on_measured_red_l2_oracle_and_keeps_composite_red(
+        self, tmp_path
+    ):
+        generated_at = datetime.now(timezone.utc).isoformat()
+        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=False)
+        jsonl_path = tmp_path / "red_audit.jsonl"
+        proc = subprocess.run(
+            self._cli_release_args(fixture, jsonl_out=jsonl_path),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 1
+        report = json.loads(proc.stdout)
+        assert report["verdict"] == "FAIL"
+        assert report["qualifies_for_release"] is False
+        assert report["dsr_verification"]["consumption_authenticated"] is True
+        assert report["dsr_verification"]["qualifies_for_release"] is False
+        assert report["dsr_verification"]["receipt_verdict"] == "RED"
+        assert "honestly consumed measured RED oracle" in report["dsr_verification"]["error"]
+        row = json.loads(jsonl_path.read_text().splitlines()[0])
+        assert row["consumption_authenticated"] is True
+        assert row["qualifies_for_release"] is False
+        assert row["verdict"] == "FAIL"
+        assert row["reasons"]
+
+    def test_release_mode_forbids_github_actions_url_and_historical_mode_is_readonly_nonqualifying(
+        self, tmp_path
+    ):
+        generated_at = datetime.now(timezone.utc).isoformat()
+        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=True)
+
+        # 1. Passing --expected-release-run-url in --release-mode must fail at CLI parse (exit 2).
+        proc = subprocess.run(
+            self._cli_release_args(
+                fixture,
+                extra_args=["--expected-release-run-url", LEGACY_GH_ACTIONS_RELEASE_RUN_URL],
+            ),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 2
+        assert "--expected-release-run-url is forbidden in --release-mode" in proc.stderr
+
+        # 2. Mutually exclusive --release-mode + --historical-mode must fail (exit 2).
+        proc_conflict = subprocess.run(
+            self._cli_release_args(fixture, extra_args=["--historical-mode"]),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_conflict.returncode == 2
+        assert "mutually exclusive" in proc_conflict.stderr
+
+        # 3. --historical-mode inspects a legacy GH Actions receipt read-only and NEVER qualifies.
+        legacy_path = tmp_path / "historical_gh_receipt.json"
+        legacy_path.write_text(
+            json.dumps(
+                release_receipt(generated_at, historical_gh_url=LEGACY_GH_ACTIONS_RELEASE_RUN_URL)
+            )
+        )
+        jsonl_path = tmp_path / "historical_audit.jsonl"
+        proc_hist = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--historical-mode",
+                "--close-receipt",
+                str(legacy_path),
+                "--jsonl-out",
+                str(jsonl_path),
+                "--json",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_hist.returncode == 0, proc_hist.stderr or proc_hist.stdout
+        hist_report = json.loads(proc_hist.stdout)
+        assert hist_report["mode"] == "historical_readonly"
+        assert hist_report["historical_only"] is True
+        assert hist_report["qualifies_for_release"] is False
+        assert hist_report["verdict"] == "NONQUALIFYING_HISTORICAL"
+        assert hist_report["historical_receipt"]["signature_valid"] is True
+        assert (
+            hist_report["historical_receipt"]["ci_output_ref"]
+            == LEGACY_GH_ACTIONS_RELEASE_RUN_URL
+        )
 
     def test_release_mode_rejects_dyad_corpus_even_when_other_evidence_is_green(
         self, tmp_path
     ):
         generated_at = datetime.now(timezone.utc).isoformat()
-        corpus_path, receipt_path = write_release_fixture(tmp_path, generated_at)
-        corpus = json.loads(corpus_path.read_text())
-        corpus["corpus"]["lockstep_topology"] = "dyad"
-        corpus["corpus"]["reference_runtimes"] = [
-            runtime
-            for runtime in corpus["corpus"]["reference_runtimes"]
-            if runtime["runtime_id"] == "bun"
-        ]
-        corpus_path.write_text(json.dumps(corpus))
-
+        fixture = write_release_fixture(
+            tmp_path, generated_at, case_count=1000, topology="dyad", l2_green=True
+        )
         proc = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "--release-mode",
-                "--artifacts-dir",
-                str(tmp_path),
-                "--corpus-results",
-                str(corpus_path),
-                "--close-receipt",
-                str(receipt_path),
-                "--expected-franken-node-revision",
-                NODE_REVISION,
-                "--expected-franken-engine-revision",
-                ENGINE_REVISION,
-                "--expected-release-run-url",
-                RELEASE_RUN_URL,
-                "--max-age-hours",
-                "6",
-                "--json",
-            ],
+            self._cli_release_args(fixture),
             cwd=ROOT,
             check=False,
             capture_output=True,
@@ -1211,58 +1696,264 @@ class TestReleaseEvidenceBinding:
             "l1_product"
         ]["error"]
 
-    def test_source_mismatch_fails_closed(self, tmp_path):
+    def test_release_mode_rejects_under_1000_l1_cases_even_when_signed(self, tmp_path):
         generated_at = datetime.now(timezone.utc).isoformat()
-        _, receipt_path = write_release_fixture(tmp_path, generated_at)
-        receipt = json.loads(receipt_path.read_text())
-        receipt["source_revision"]["franken_engine_commit"] = "5" * 40
-        receipt_path.write_text(json.dumps(receipt))
-        result = mod.check_release_receipt(
-            receipt_path,
-            expected_franken_node=NODE_REVISION,
-            expected_franken_engine=ENGINE_REVISION,
-            expected_release_run_url=RELEASE_RUN_URL,
+        fixture = write_release_fixture(tmp_path, generated_at, case_count=20, l2_green=True)
+        proc = subprocess.run(
+            self._cli_release_args(fixture),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 1
+        report = json.loads(proc.stdout)
+        assert report["verdict"] == "FAIL"
+        assert report["qualifies_for_release"] is False
+        assert "at least 1000 L1 corpus cases, got 20" in report["dimensions"]["l1_product"]["error"]
+        assert "at least 1000 L1 corpus cases, got 20" in report["dsr_verification"]["error"]
+
+    def test_dsr_negative_controls_fail_closed(self, tmp_path):
+        now = datetime(2026, 12, 13, 15, 30, 0, tzinfo=timezone.utc)
+        fresh = (now - timedelta(minutes=20)).isoformat()
+        fixture = write_release_fixture(tmp_path, fresh, case_count=1000, l2_green=True)
+        trusted_key = mod.load_trusted_ed25519_public_key(fixture["trusted_pub_path"])
+        untrusted_key = mod.load_trusted_ed25519_public_key(fixture["untrusted_pub_path"])
+
+        def verify(**overrides):
+            kwargs = dict(
+                receipt_path=fixture["dsr_receipt_path"],
+                trusted_public_key=trusted_key,
+                expected_repository=DSR_REPOSITORY,
+                expected_dsr_run_id=DSR_RUN_ID,
+                expected_dsr_attempt=DSR_ATTEMPT,
+                expected_source_pins=five_repo_pins(),
+                corpus_results_path=fixture["corpus_path"],
+                l1_verdict_path=fixture["l1_verdict_path"],
+                l2_verdict_path=fixture["l2_verdict_path"],
+                l2_case_log_path=fixture["l2_case_log_path"],
+                max_age=timedelta(hours=6),
+                expected_compiler=DSR_COMPILER,
+                expected_profile=DSR_PROFILE,
+                expected_binary_sha256=DSR_BINARY_SHA256,
+                now=now,
+            )
+            kwargs.update(overrides)
+            return mod.verify_dsr_release_receipt(**kwargs)
+
+        # Baseline passes.
+        ok = verify()
+        assert ok["consumption_authenticated"] is True
+        assert ok["qualifies_for_release"] is True
+        assert ok["error"] is None
+
+        # 1. Missing receipt.
+        missing = verify(receipt_path=tmp_path / "does_not_exist.json")
+        assert missing["present"] is False
+        assert missing["consumption_authenticated"] is False
+        assert "not found" in missing["error"]
+
+        # 2. Wrong / untrusted key (receipt validly self-signed by a different key).
+        wrong_key = verify(trusted_public_key=untrusted_key)
+        assert wrong_key["consumption_authenticated"] is False
+        assert "does not match trusted /dsr key" in wrong_key["error"]
+
+        # 3. Wrong run_id & wrong attempt.
+        wrong_run = verify(expected_dsr_run_id="dsr-other-run")
+        assert wrong_run["consumption_authenticated"] is False
+        assert "run_id" in wrong_run["error"]
+        wrong_attempt = verify(expected_dsr_attempt=2)
+        assert wrong_attempt["consumption_authenticated"] is False
+        assert "attempt" in wrong_attempt["error"]
+
+        # 4. Changed 5th source pin (sqlmodel_rust).
+        bad_pins = five_repo_pins(sqlmodel_rust="9" * 40)
+        wrong_pin = verify(expected_source_pins=bad_pins)
+        assert wrong_pin["consumption_authenticated"] is False
+        assert "source_pins.sqlmodel_rust" in wrong_pin["error"]
+
+        # 5. Wrong compiler / profile / binary sha256.
+        wrong_compiler = verify(expected_compiler="rustc stable")
+        assert "build.compiler" in wrong_compiler["error"]
+        wrong_profile = verify(expected_profile="debug")
+        assert "build.profile" in wrong_profile["error"]
+        wrong_bin = verify(expected_binary_sha256=f"sha256:{'a' * 64}")
+        assert "build.binary_sha256" in wrong_bin["error"]
+
+        # 6. Stale receipt & future-skewed receipt.
+        stale = verify(now=now + timedelta(hours=7))
+        assert stale["consumption_authenticated"] is False
+        assert "is stale" in stale["error"]
+        future_skew = verify(now=now - timedelta(hours=1))
+        assert future_skew["consumption_authenticated"] is False
+        assert "in the future" in future_skew["error"]
+
+        # 7. Tampered L2 case observation breaks recomputed digest even without modifying receipt.
+        l2_tampered_log = tmp_path / "l2_tampered.jsonl"
+        l2_tampered_log.write_text(
+            fixture["l2_case_log_path"].read_text().replace("language/z-case.js", "language/z-tampered.js")
+        )
+        bad_l2 = verify(l2_case_log_path=l2_tampered_log)
+        assert bad_l2["consumption_authenticated"] is False
+        assert "L2 recomputed_digest" in bad_l2["error"]
+
+        # 8. Incomplete consumption (consumed=False).
+        incomplete_path = tmp_path / "dsr_incomplete.json"
+        incomplete_path.write_text(
+            json.dumps(
+                build_signed_dsr_receipt(
+                    fixture["corpus_path"],
+                    fixture["l1_verdict_path"],
+                    fixture["l2_verdict_path"],
+                    fixture["l2_case_log_path"],
+                    fresh,
+                    l2_consumed=False,
+                )
+            )
+        )
+        incomplete = verify(receipt_path=incomplete_path)
+        assert incomplete["consumption_authenticated"] is False
+        assert "did not consume L2_engine_boundary_oracle" in incomplete["error"]
+
+        # 9. Failed run status.
+        failed_path = tmp_path / "dsr_failed.json"
+        failed_path.write_text(
+            json.dumps(
+                build_signed_dsr_receipt(
+                    fixture["corpus_path"],
+                    fixture["l1_verdict_path"],
+                    fixture["l2_verdict_path"],
+                    fixture["l2_case_log_path"],
+                    fresh,
+                    run_status="failed",
+                )
+            )
+        )
+        failed = verify(receipt_path=failed_path)
+        assert failed["consumption_authenticated"] is False
+        assert "must be 'completed'" in failed["error"]
+
+        # 10. Mixed verdict: GREEN /dsr receipt over RED L2 oracle fails closed.
+        red_dir = tmp_path / "red_mixed"
+        red_dir.mkdir()
+        red_fixture = write_release_fixture(
+            red_dir,
+            fresh,
+            case_count=1000,
+            l2_green=False,
+            dsr_kwargs={"verdict_override": "GREEN"},
+        )
+        mixed = mod.verify_dsr_release_receipt(
+            red_fixture["dsr_receipt_path"],
+            trusted_public_key=trusted_key,
+            expected_repository=DSR_REPOSITORY,
+            expected_dsr_run_id=DSR_RUN_ID,
+            expected_dsr_attempt=DSR_ATTEMPT,
+            expected_source_pins=five_repo_pins(),
+            corpus_results_path=red_fixture["corpus_path"],
+            l1_verdict_path=red_fixture["l1_verdict_path"],
+            l2_verdict_path=red_fixture["l2_verdict_path"],
+            l2_case_log_path=red_fixture["l2_case_log_path"],
+            max_age=timedelta(hours=6),
+            now=now,
+        )
+        assert mixed["consumption_authenticated"] is False
+        assert mixed["qualifies_for_release"] is False
+        assert "contradicts oracle verdicts" in mixed["error"]
+
+    def test_close_receipt_source_mismatch_stale_tampered_forged_and_untrusted_key_fail_closed(
+        self, tmp_path
+    ):
+        generated_at = datetime.now(timezone.utc).isoformat()
+        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=True)
+        trusted_key = mod.load_trusted_ed25519_public_key(fixture["trusted_pub_path"])
+        untrusted_key = mod.load_trusted_ed25519_public_key(fixture["untrusted_pub_path"])
+        dsr_ver = mod.verify_dsr_release_receipt(
+            fixture["dsr_receipt_path"],
+            trusted_public_key=trusted_key,
+            expected_repository=DSR_REPOSITORY,
+            expected_dsr_run_id=DSR_RUN_ID,
+            expected_dsr_attempt=DSR_ATTEMPT,
+            expected_source_pins=five_repo_pins(),
+            corpus_results_path=fixture["corpus_path"],
+            l1_verdict_path=fixture["l1_verdict_path"],
+            l2_verdict_path=fixture["l2_verdict_path"],
+            l2_case_log_path=fixture["l2_case_log_path"],
             max_age=timedelta(hours=6),
         )
-        assert result["error"] is not None
-        assert "does not match release source" in result["error"]
+        assert dsr_ver["qualifies_for_release"] is True
 
-    def test_stale_receipt_fails_closed(self, tmp_path):
-        generated_at = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
-        _, receipt_path = write_release_fixture(tmp_path, generated_at)
-        result = mod.check_release_receipt(
-            receipt_path,
+        # 1. GH Actions URL is refused even on direct check_release_receipt call.
+        gh_res = mod.check_release_receipt(
+            fixture["close_receipt_path"],
             expected_franken_node=NODE_REVISION,
             expected_franken_engine=ENGINE_REVISION,
-            expected_release_run_url=RELEASE_RUN_URL,
+            expected_release_run_url=LEGACY_GH_ACTIONS_RELEASE_RUN_URL,
             max_age=timedelta(hours=6),
         )
-        assert result["error"] is not None
-        assert "is stale" in result["error"]
+        assert "nonqualifying under /dsr-only policy" in gh_res["error"]
 
-    def test_tampered_receipt_fails_closed(self, tmp_path):
-        generated_at = datetime.now(timezone.utc).isoformat()
-        _, receipt_path = write_release_fixture(tmp_path, generated_at)
-        receipt = json.loads(receipt_path.read_text())
-        receipt["L2_engine_boundary_oracle"]["verdict"] = "RED"
-        receipt_path.write_text(json.dumps(receipt))
-        result = mod.check_release_receipt(
-            receipt_path,
+        # 2. Untrusted close-receipt signer key rejected (self-signed key bypass blocked).
+        untrusted_res = mod.check_release_receipt(
+            fixture["close_receipt_path"],
             expected_franken_node=NODE_REVISION,
             expected_franken_engine=ENGINE_REVISION,
-            expected_release_run_url=RELEASE_RUN_URL,
             max_age=timedelta(hours=6),
+            trusted_close_receipt_public_key=untrusted_key,
+            dsr_verification=dsr_ver,
         )
-        assert result["error"] is not None
-        assert "tamper hash does not match" in result["error"]
-        assert "L2_engine_boundary_oracle verdict is 'RED'" in result["error"]
+        assert "does not match trusted public key" in untrusted_res["error"]
 
-    def test_rehashed_but_forged_receipt_signature_fails_closed(self, tmp_path):
-        generated_at = datetime.now(timezone.utc).isoformat()
-        _, receipt_path = write_release_fixture(tmp_path, generated_at)
-        receipt = json.loads(receipt_path.read_text())
-        receipt["release_policy_linkage"]["verdict"] = "RED"
-        core = copy.deepcopy(receipt)
+        # 3. Source mismatch rejected.
+        receipt = json.loads(fixture["close_receipt_path"].read_text())
+        mismatch_path = tmp_path / "mismatch_close.json"
+        bad_src = copy.deepcopy(receipt)
+        bad_src["source_revision"]["franken_engine_commit"] = "9" * 40
+        mismatch_path.write_text(json.dumps(bad_src))
+        src_res = mod.check_release_receipt(
+            mismatch_path,
+            expected_franken_node=NODE_REVISION,
+            expected_franken_engine=ENGINE_REVISION,
+            max_age=timedelta(hours=6),
+            trusted_close_receipt_public_key=trusted_key,
+            dsr_verification=dsr_ver,
+        )
+        assert "does not match release source" in src_res["error"]
+
+        # 4. Stale close receipt rejected.
+        stale_res = mod.check_release_receipt(
+            fixture["close_receipt_path"],
+            expected_franken_node=NODE_REVISION,
+            expected_franken_engine=ENGINE_REVISION,
+            max_age=timedelta(hours=6),
+            trusted_close_receipt_public_key=trusted_key,
+            dsr_verification=dsr_ver,
+            now=datetime.now(timezone.utc) + timedelta(hours=7),
+        )
+        assert "is stale" in stale_res["error"]
+
+        # 5. Tampered close receipt rejected.
+        tampered_path = tmp_path / "tampered_close.json"
+        tampered = copy.deepcopy(receipt)
+        tampered["L2_engine_boundary_oracle"]["verdict"] = "RED"
+        tampered_path.write_text(json.dumps(tampered))
+        tamp_res = mod.check_release_receipt(
+            tampered_path,
+            expected_franken_node=NODE_REVISION,
+            expected_franken_engine=ENGINE_REVISION,
+            max_age=timedelta(hours=6),
+            trusted_close_receipt_public_key=trusted_key,
+            dsr_verification=dsr_ver,
+        )
+        assert "tamper hash does not match" in tamp_res["error"]
+        assert "L2_engine_boundary_oracle verdict is 'RED'" in tamp_res["error"]
+
+        # 6. Rehashed but forged signature rejected.
+        forged_path = tmp_path / "forged_close.json"
+        forged = copy.deepcopy(receipt)
+        forged["release_policy_linkage"]["verdict"] = "RED"
+        core = copy.deepcopy(forged)
         core.pop("tamper_evidence")
         canonical = json.dumps(
             core, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -1273,21 +1964,222 @@ class TestReleaseEvidenceBinding:
             + canonical
         )
         digest = hashlib.sha256(preimage).hexdigest()
-        receipt["tamper_evidence"]["sha256"] = f"sha256:{digest}"
-        receipt["tamper_evidence"]["signature"]["signed_payload_sha256"] = digest
-        receipt["tamper_evidence"]["signature"]["signature_hex"] = "0" * 128
-        receipt_path.write_text(json.dumps(receipt))
-
-        result = mod.check_release_receipt(
-            receipt_path,
+        forged["tamper_evidence"]["sha256"] = f"sha256:{digest}"
+        forged["tamper_evidence"]["signature"]["signed_payload_sha256"] = digest
+        forged["tamper_evidence"]["signature"]["signature_hex"] = "0" * 128
+        forged_path.write_text(json.dumps(forged))
+        forged_res = mod.check_release_receipt(
+            forged_path,
             expected_franken_node=NODE_REVISION,
             expected_franken_engine=ENGINE_REVISION,
-            expected_release_run_url=RELEASE_RUN_URL,
             max_age=timedelta(hours=6),
+            trusted_close_receipt_public_key=trusted_key,
+            dsr_verification=dsr_ver,
         )
+        assert "Ed25519 signature verification failed" in forged_res["error"]
 
-        assert result["error"] is not None
-        assert "Ed25519 signature verification failed" in result["error"]
+    def test_exact_old_vs_new_acceptance_split_with_case_ids(self, tmp_path):
+        """Publish and enforce the exact 4-bucket acceptance split (Rule 0.5 #1 & bd-reality-20260923-26n9r.62).
+
+        Buckets (12 named cases):
+          - old_only (3): accepted by legacy GH-Actions-URL gate, REJECTED by new /dsr gate:
+              R62-OLD-01: GitHub Actions URL syntax + self-signed close receipt (no /dsr receipt)
+              R62-OLD-02: 20-case L1 triad corpus + GH Actions URL (below 1000-case floor)
+              R62-OLD-03: Self-signed close receipt with untrusted Ed25519 key + missing L2 artifact
+          - new_only (1): REJECTED by legacy GH-Actions-URL gate (no GH URL), ACCEPTED by new /dsr gate:
+              R62-NEW-01: Signed /dsr completion receipt (trusted key, 5 pins, >=1000 L1, recomputed L1+L2 digests)
+          - both (2): ACCEPTED by both legacy and new gates:
+              R62-BOTH-01: Local 3-dimension GREEN diagnostic check (non-release mode)
+              R62-BOTH-02: Consistency-mode honest RED L1 artifact check (non-release mode)
+          - neither (6): REJECTED by both legacy and new gates:
+              R62-NEITHER-01: Dyad L1 corpus in release mode
+              R62-NEITHER-02: Stale (> max_age_hours) release receipt
+              R62-NEITHER-03: Forged / tampered Ed25519 signature
+              R62-NEITHER-04: Mismatched source revision commit
+              R62-NEITHER-05: Authenticated /dsr consumption of measured RED L2 oracle (stays FAIL/RED)
+              R62-NEITHER-06: Mixed GREEN /dsr receipt contradicting RED L2 oracle
+        """
+        generated_at = datetime.now(timezone.utc).isoformat()
+        results: dict[str, tuple[str, bool]] = {}
+
+        # R62-NEW-01 (new_only -> PASS under new gate)
+        d_new = tmp_path / "R62-NEW-01"
+        d_new.mkdir()
+        fx_new = write_release_fixture(d_new, generated_at, case_count=1000, l2_green=True)
+        p_new = subprocess.run(
+            self._cli_release_args(fx_new),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        results["R62-NEW-01"] = ("new_only", p_new.returncode == 0)
+
+        # R62-OLD-01 (old_only -> REJECTED under new gate)
+        p_old1 = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--release-mode",
+                "--artifacts-dir",
+                str(d_new),
+                "--corpus-results",
+                str(fx_new["corpus_path"]),
+                "--close-receipt",
+                str(fx_new["close_receipt_path"]),
+                "--expected-franken-node-revision",
+                NODE_REVISION,
+                "--expected-franken-engine-revision",
+                ENGINE_REVISION,
+                "--expected-release-run-url",
+                LEGACY_GH_ACTIONS_RELEASE_RUN_URL,
+                "--max-age-hours",
+                "6",
+                "--json",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        results["R62-OLD-01"] = ("old_only", p_old1.returncode == 0)
+
+        # R62-OLD-02 (20-case corpus -> REJECTED under new gate)
+        d_old2 = tmp_path / "R62-OLD-02"
+        d_old2.mkdir()
+        fx_old2 = write_release_fixture(d_old2, generated_at, case_count=20, l2_green=True)
+        p_old2 = subprocess.run(
+            self._cli_release_args(fx_old2),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        results["R62-OLD-02"] = ("old_only", p_old2.returncode == 0)
+
+        # R62-OLD-03 (self-signed untrusted key -> REJECTED under new gate)
+        p_old3 = subprocess.run(
+            self._cli_release_args(
+                fx_new,
+                extra_args=[
+                    "--trusted-close-receipt-public-key",
+                    str(fx_new["untrusted_pub_path"]),
+                ],
+            ),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        results["R62-OLD-03"] = ("old_only", p_old3.returncode == 0)
+
+        # R62-BOTH-01 (local 3-dimension GREEN -> PASS under both)
+        d_both1 = tmp_path / "R62-BOTH-01"
+        d_both1.mkdir()
+        for dim in mod.REQUIRED_DIMENSIONS:
+            (d_both1 / dim["artifact"]).write_text(json.dumps(green_payload(dim["id"])))
+        p_both1 = subprocess.run(
+            [sys.executable, str(SCRIPT), "--artifacts-dir", str(d_both1), "--json"],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        results["R62-BOTH-01"] = ("both", p_both1.returncode == 0)
+
+        # R62-BOTH-02 (consistency mode honest RED L1 -> PASS under both)
+        d_both2 = tmp_path / "R62-BOTH-02"
+        d_both2.mkdir()
+        for dim in mod.REQUIRED_DIMENSIONS:
+            payload = green_payload(dim["id"])
+            if dim["id"] == "l1_product":
+                payload["verdict"] = "RED"
+            (d_both2 / dim["artifact"]).write_text(json.dumps(payload))
+        p_both2 = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--consistency-mode",
+                "--artifacts-dir",
+                str(d_both2),
+                "--json",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        results["R62-BOTH-02"] = ("both", p_both2.returncode == 0)
+
+        # R62-NEITHER-01 (dyad corpus -> REJECTED)
+        d_n1 = tmp_path / "R62-NEITHER-01"
+        d_n1.mkdir()
+        fx_n1 = write_release_fixture(d_n1, generated_at, case_count=1000, topology="dyad", l2_green=True)
+        p_n1 = subprocess.run(self._cli_release_args(fx_n1), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
+        results["R62-NEITHER-01"] = ("neither", p_n1.returncode == 0)
+
+        # R62-NEITHER-02 (stale receipt -> REJECTED)
+        d_n2 = tmp_path / "R62-NEITHER-02"
+        d_n2.mkdir()
+        stale_ts = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+        fx_n2 = write_release_fixture(d_n2, stale_ts, case_count=1000, l2_green=True)
+        p_n2 = subprocess.run(self._cli_release_args(fx_n2), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
+        results["R62-NEITHER-02"] = ("neither", p_n2.returncode == 0)
+
+        # R62-NEITHER-03 (forged signature -> REJECTED)
+        d_n3 = tmp_path / "R62-NEITHER-03"
+        d_n3.mkdir()
+        fx_n3 = write_release_fixture(d_n3, generated_at, case_count=1000, l2_green=True)
+        forged_dsr = json.loads(fx_n3["dsr_receipt_path"].read_text())
+        forged_dsr["tamper_evidence"]["signature"]["signature_hex"] = "0" * 128
+        fx_n3["dsr_receipt_path"].write_text(json.dumps(forged_dsr))
+        p_n3 = subprocess.run(self._cli_release_args(fx_n3), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
+        results["R62-NEITHER-03"] = ("neither", p_n3.returncode == 0)
+
+        # R62-NEITHER-04 (source mismatch -> REJECTED)
+        p_n4 = subprocess.run(
+            self._cli_release_args(fx_new, extra_args=["--expected-sqlmodel-rust-revision", "9" * 40]),
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        results["R62-NEITHER-04"] = ("neither", p_n4.returncode == 0)
+
+        # R62-NEITHER-05 (authenticated consumption of RED L2 oracle -> stays FAIL)
+        d_n5 = tmp_path / "R62-NEITHER-05"
+        d_n5.mkdir()
+        fx_n5 = write_release_fixture(d_n5, generated_at, case_count=1000, l2_green=False)
+        p_n5 = subprocess.run(self._cli_release_args(fx_n5), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
+        results["R62-NEITHER-05"] = ("neither", p_n5.returncode == 0)
+
+        # R62-NEITHER-06 (mixed GREEN over RED L2 -> REJECTED)
+        d_n6 = tmp_path / "R62-NEITHER-06"
+        d_n6.mkdir()
+        fx_n6 = write_release_fixture(
+            d_n6, generated_at, case_count=1000, l2_green=False, dsr_kwargs={"verdict_override": "GREEN"}
+        )
+        p_n6 = subprocess.run(self._cli_release_args(fx_n6), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
+        results["R62-NEITHER-06"] = ("neither", p_n6.returncode == 0)
+
+        buckets = {"old_only": [], "new_only": [], "both": [], "neither": []}
+        for case_id, (bucket, new_accepted) in results.items():
+            buckets[bucket].append(case_id)
+            expected_new_accept = bucket in ("new_only", "both")
+            assert new_accepted is expected_new_accept, (
+                f"{case_id} ({bucket}): expected new_accepted={expected_new_accept}, got {new_accepted}"
+            )
+        assert len(buckets["old_only"]) == 3
+        assert len(buckets["new_only"]) == 1
+        assert len(buckets["both"]) == 2
+        assert len(buckets["neither"]) == 6
 
     def test_release_workflow_executes_and_consumes_live_gate(self):
         workflow = (ROOT / ".github" / "workflows" / "dist.yml").read_text()
