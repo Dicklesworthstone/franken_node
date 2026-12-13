@@ -1795,7 +1795,33 @@ fn path_file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
+// fsqlite 0.1.19 materializes sqlite_master in a temporary B-tree. Finding
+// an unused root for that tree can read every occupied inventory page, even
+// when the caller only wants three names. Recognize the ordinary complete
+// catalog directly in the admission snapshot. Extra objects (including
+// views), missing tables or unexpected metadata use the full query below.
+fn complete_inventory_catalog(rows: &[fsqlite::Row]) -> bool {
+    let expected = [
+        "native_sessions",
+        "native_session_drains",
+        "native_session_admission_serialization",
+    ];
+    rows.len() == expected.len()
+        && expected.into_iter().all(|table| {
+            rows.iter().any(|row| {
+                matches!(
+                    row.values(),
+                    [SqliteValue::Text(schema), SqliteValue::Text(name), SqliteValue::Text(kind), ..]
+                        if schema.as_ref() == "main" && name.as_ref() == table && kind.as_ref() == "table"
+                )
+            })
+        })
+}
+
 fn inventory_tables_present(tx: &Transaction<'_>) -> Result<(bool, bool)> {
+    if complete_inventory_catalog(&tx.query("PRAGMA table_list;")?) {
+        return Ok((true, true));
+    }
     let rows = tx.query(
         "SELECT name FROM sqlite_master
          WHERE type = 'table'
@@ -19423,6 +19449,70 @@ mod tests {
             &alias,
             Some(fingerprint)
         ));
+    }
+
+    #[test]
+    fn admission_catalog_preserves_partial_schemas_and_distinguishes_views() {
+        for mask in 0_u8..8 {
+            let db = Connection::open(":memory:").unwrap();
+            for (bit, statement) in [
+                (
+                    4,
+                    "CREATE TABLE native_session_admission_serialization (k TEXT);",
+                ),
+                (1, "CREATE TABLE native_sessions (k TEXT);"),
+                (2, "CREATE TABLE native_session_drains (k TEXT);"),
+            ] {
+                if mask & bit != 0 {
+                    db.execute(statement).unwrap();
+                }
+            }
+            let mut tx = db.transaction().unwrap();
+            let catalog = tx.query("PRAGMA table_list;").unwrap();
+            assert_eq!(complete_inventory_catalog(&catalog), mask == 7);
+            assert_eq!(
+                inventory_tables_present(&tx).unwrap(),
+                (mask == 7, mask & 2 != 0),
+                "inventory mask {mask}"
+            );
+            tx.commit().unwrap();
+        }
+
+        let db = Connection::open(":memory:").unwrap();
+        db.execute("CREATE TABLE native_sessions (k TEXT);")
+            .unwrap();
+        db.execute("CREATE TABLE native_session_admission_serialization (k TEXT);")
+            .unwrap();
+        db.execute("CREATE VIEW native_session_drains AS SELECT k FROM native_sessions;")
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(!complete_inventory_catalog(
+            &tx.query("PRAGMA table_list;").unwrap()
+        ));
+        assert_eq!(inventory_tables_present(&tx).unwrap(), (false, false));
+    }
+
+    #[test]
+    fn admission_catalog_recognizes_the_persisted_inventory_and_extra_objects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime-evidence");
+        let admission = fixture(&root, 93);
+        let guard = NativeSessionInventoryGuard::admit(&root, admission, 0).unwrap();
+        drop(guard);
+        let db = open_inventory(&root, false).unwrap().unwrap();
+        let mut tx = db.transaction().unwrap();
+        assert!(complete_inventory_catalog(
+            &tx.query("PRAGMA table_list;").unwrap()
+        ));
+        assert_eq!(inventory_tables_present(&tx).unwrap(), (true, true));
+        tx.commit().unwrap();
+        db.execute("CREATE TABLE native_sessions_backup (k TEXT);")
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(!complete_inventory_catalog(
+            &tx.query("PRAGMA table_list;").unwrap()
+        ));
+        assert_eq!(inventory_tables_present(&tx).unwrap(), (true, true));
     }
 
     #[test]
