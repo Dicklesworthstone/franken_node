@@ -5138,6 +5138,48 @@ a `constructor` field has no such allocation record. It keeps the
 generic `[object]` description. See [incident replay](#incident-replay-and-forensics)
 for the evidence retained when execution ends at an exception.
 
+#### Distinguishing an Error from an imitation
+
+A catch block can receive any JavaScript value. Matching
+`exception.message` can run arbitrary guest code, and
+`exception instanceof Error` follows a mutable prototype chain.
+The Node 26 target exposes [`Error.isError`](https://tc39.es/ecma262/multipage/fundamental-objects.html#sec-error.iserror)
+for the narrower question of whether an object carries the internal
+state of an error.
+
+Save this as `fault.cjs` and run
+`franken-node run fault.cjs --frozen-modules --console-only`.
+
+```js
+class OutOfStock extends Error {}
+const fault = new OutOfStock("sku-17");
+const imitation = Object.create(Error.prototype);
+const held = Error.isError;
+console.log(held(fault), held(imitation), held(new Proxy(fault, {})));
+Object.setPrototypeOf(fault, null);
+console.log(fault instanceof Error, held(fault));
+let reads = 0;
+Object.defineProperty(imitation, "message", {get() { reads++; return "sku-17"; }});
+console.log(held(imitation), reads);
+console.log(TypeError.isError(new RangeError()), held(Error.prototype));
+```
+
+```text
+true false false
+false true
+false 0
+true false
+```
+
+The check reads a private field of the object in the heap. Constructing
+the subclass through `super()` sets that field. Inheriting from
+`Error.prototype` alone leaves it absent. Changing an instance's
+prototype cannot erase the field, and a proxy has its own identity.
+Even a revoked proxy returns `false` without invoking a trap. The
+counter shows that the getter never runs. That distinction matters
+when handling an exception from an extension that controls its own
+properties.
+
 #### Choose the environment for a JavaScript entry
 
 The same source bytes can have different meanings in a CommonJS wrapper,

@@ -4688,6 +4688,46 @@ console.log(from.name, from.length, from(90));
 }
 
 #[test]
+fn native_error_brand_ignores_prototypes_getters_and_proxy_targets() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("fault.cjs"),
+        r#"class OutOfStock extends Error {}
+const fault = new OutOfStock("sku-17");
+const imitation = Object.create(Error.prototype);
+const held = Error.isError;
+console.log(held(fault), held(imitation), held(new Proxy(fault, {})));
+Object.setPrototypeOf(fault, null);
+console.log(fault instanceof Error, held(fault));
+let reads = 0;
+Object.defineProperty(imitation, "message", {get() { reads++; return "sku-17"; }});
+console.log(held(imitation), reads);
+console.log(TypeError.isError(new RangeError()), held(Error.prototype));
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "fault.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "true false false\nfalse true\nfalse 0\ntrue false\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_static_builtin_own_properties_follow_the_function_on_replay() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
