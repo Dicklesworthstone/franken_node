@@ -63,26 +63,41 @@ mod executable_identity_process_tests {
         executable
     }
 
-    fn deadline() -> Instant { Instant::now() + Duration::from_secs(5) }
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
 
     #[test]
     fn version_process_uses_pinned_path_despite_different_path_and_cwd() {
         let original = tempfile::tempdir().unwrap();
         let staged = tempfile::tempdir().unwrap();
-        let first = fixture(original.path(), "runtime", "printf 'fixture-original 1.0\\n'");
+        let first = fixture(
+            original.path(),
+            "runtime",
+            "printf 'fixture-original 1.0\\n'",
+        );
         fixture(staged.path(), "runtime", "printf 'fixture-staged 2.0\\n'");
         let mut identities = executable_identity::capture_distinct(
             &[("fixture".into(), PathBuf::from("runtime"))],
-            original.path(), OsStr::new("."), deadline(),
-        ).unwrap();
+            original.path(),
+            Some(OsStr::new(".")),
+            deadline(),
+        )
+        .unwrap();
         let identity = identities.get_mut("fixture").unwrap();
         assert!(identity.version.is_none());
-        identity.probe_version(deadline(), |command| {
-            command.current_dir(staged.path()).env("PATH", staged.path());
-            smoke_supervisor::run_command_with_timeout(
-                command, Duration::from_secs(2), Duration::from_millis(100),
-            )
-        }).unwrap();
+        identity
+            .probe_version(deadline(), |command| {
+                command
+                    .current_dir(staged.path())
+                    .env("PATH", staged.path());
+                smoke_supervisor::run_command_with_timeout(
+                    command,
+                    Duration::from_secs(2),
+                    Duration::from_millis(100),
+                )
+            })
+            .unwrap();
         assert_eq!(identity.executable, first.canonicalize().unwrap());
         assert_eq!(identity.version.as_deref(), Some("fixture-original 1.0"));
         let encoded = serde_json::to_value(identity).unwrap();
@@ -96,14 +111,23 @@ mod executable_identity_process_tests {
     fn actual_failed_or_invalid_version_output_is_not_recorded_as_success() {
         let directory = tempfile::tempdir().unwrap();
         for (index, body) in [
-            "exit 7", "exit 0", "printf 'first\\nsecond\\n'", "printf '\\377'",
-            "printf '%0131d' 0", "printf 'fixture 1.0\\n'; printf 'diagnostic' >&2",
-        ].iter().enumerate() {
+            "exit 7",
+            "exit 0",
+            "printf 'first\\nsecond\\n'",
+            "printf '\\377'",
+            "printf '%0131d' 0",
+            "printf 'fixture 1.0\\n'; printf 'diagnostic' >&2",
+        ]
+        .iter()
+        .enumerate()
+        {
             let executable = fixture(directory.path(), &format!("runtime-{index}"), body);
             let mut identity = ExecutableIdentity::capture(&executable, deadline()).unwrap();
             let result = identity.probe_version(deadline(), |command| {
                 smoke_supervisor::run_command_with_timeout(
-                    command, Duration::from_secs(2), Duration::from_millis(100),
+                    command,
+                    Duration::from_secs(2),
+                    Duration::from_millis(100),
                 )
             });
             assert!(result.is_err(), "accepted invalid version fixture {index}");
@@ -118,7 +142,9 @@ mod executable_identity_process_tests {
         let mut identity = ExecutableIdentity::capture(&executable, deadline()).unwrap();
         let result = identity.probe_version(deadline(), |command| {
             smoke_supervisor::run_command_with_timeout(
-                command, Duration::from_millis(50), Duration::from_millis(100),
+                command,
+                Duration::from_millis(50),
+                Duration::from_millis(100),
             )
         });
         assert!(result.is_err());
@@ -129,18 +155,86 @@ mod executable_identity_process_tests {
     fn admission_refuses_self_comparison_before_any_child_process() {
         let directory = tempfile::tempdir().unwrap();
         let executable = fixture(
-            directory.path(), "runtime",
+            directory.path(),
+            "runtime",
             "printf '%s\\n' \"$1\" >> \"$0.calls\"; printf 'fixture 1.0\\n'",
         );
         let alias = directory.path().join("alias");
         std::os::unix::fs::symlink(&executable, &alias).unwrap();
         let result = executable_identity::capture_distinct(
             &[("first".into(), executable), ("second".into(), alias)],
-            directory.path(), OsStr::new(""), deadline(),
+            directory.path(),
+            Some(OsStr::new("")),
+            deadline(),
         );
         assert!(result.is_err());
         assert!(!directory.path().join("runtime.calls").exists());
         assert!(!directory.path().join("alias.calls").exists());
+    }
+
+    #[test]
+    fn symlinked_launcher_keeps_its_invocation_location_in_a_staged_cwd() {
+        let directory = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir().unwrap();
+        let implementation = directory.path().join("implementation");
+        std::fs::create_dir(&implementation).unwrap();
+        let target = fixture(
+            &implementation,
+            "runtime",
+            "IFS= read -r version < \"${0%/*}/version.txt\"; printf '%s\\n' \"$version\"",
+        );
+        std::fs::write(implementation.join("version.txt"), "target-location 2.0\n").unwrap();
+        std::fs::write(
+            directory.path().join("version.txt"),
+            "launcher-location 1.0\n",
+        )
+        .unwrap();
+        let launcher = directory.path().join("launcher");
+        std::os::unix::fs::symlink(&target, &launcher).unwrap();
+        let mut identities = executable_identity::capture_distinct(
+            &[("fixture".into(), PathBuf::from("launcher"))],
+            directory.path(),
+            Some(directory.path().as_os_str()),
+            deadline(),
+        )
+        .unwrap();
+        let identity = identities.get_mut("fixture").unwrap();
+        assert_eq!(identity.executable, target.canonicalize().unwrap());
+        assert_eq!(identity.launch_path, launcher);
+        identity
+            .probe_version(deadline(), |command| {
+                command
+                    .current_dir(staged.path())
+                    .env("PATH", staged.path());
+                smoke_supervisor::run_command_with_timeout(
+                    command,
+                    Duration::from_secs(2),
+                    Duration::from_millis(100),
+                )
+            })
+            .unwrap();
+        assert_eq!(identity.version.as_deref(), Some("launcher-location 1.0"));
+
+        // The guest launch uses the same retained invocation path as the probe.
+        let mut command = std::process::Command::new(&identity.launch_path);
+        command
+            .current_dir(staged.path())
+            .env("PATH", staged.path());
+        let output = smoke_supervisor::run_command_with_timeout(
+            &mut command,
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        identity.ensure_unchanged(deadline()).unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "launcher-location 1.0"
+        );
+        let encoded = serde_json::to_value(identity).unwrap();
+        assert_eq!(encoded["executable"], target.to_str().unwrap());
+        assert_eq!(encoded["launch_path"], launcher.to_str().unwrap());
     }
 }
 

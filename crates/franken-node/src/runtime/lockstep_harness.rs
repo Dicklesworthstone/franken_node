@@ -532,11 +532,14 @@ impl LockstepHarness {
             (runtime.clone(), PathBuf::from(Self::resolve_runtime_binary(runtime)))
         }).collect();
         let cwd = Path::new(".").canonicalize()?;
-        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        let search_path = std::env::var_os("PATH");
         // Refuse aliases before even probing --version, which is still a real
         // child process. A self-comparison must never execute the requested guest.
         let mut identities = executable_identity::capture_distinct(
-            &programs, &cwd, &search_path, Instant::now() + RUNTIME_IDENTITY_TIMEOUT,
+            &programs,
+            &cwd,
+            search_path.as_deref(),
+            Instant::now() + RUNTIME_IDENTITY_TIMEOUT,
         )?;
         for (runtime, identity) in &mut identities {
             scope.enforce_reference_execution()?;
@@ -1543,12 +1546,20 @@ impl LockstepHarness {
     fn execute_runtime(runtime: &str, app_path: &Path) -> Result<RuntimeLegOutput> {
         let input_scope = Self::capture_input_scope(app_path)?;
         input_scope.enforce_reference_execution()?;
-        let executable = executable_identity::resolve_program(
-            Path::new(&Self::resolve_runtime_binary(runtime)),
-            &Path::new(".").canonicalize()?, &std::env::var_os("PATH").unwrap_or_default(),
+        let search_path = std::env::var_os("PATH");
+        let identities = executable_identity::capture_distinct(
+            &[(
+                runtime.to_owned(),
+                PathBuf::from(Self::resolve_runtime_binary(runtime)),
+            )],
+            &Path::new(".").canonicalize()?,
+            search_path.as_deref(),
+            Instant::now() + RUNTIME_IDENTITY_TIMEOUT,
         )?;
-        let identity = ExecutableIdentity::capture(&executable, Instant::now() + RUNTIME_IDENTITY_TIMEOUT)?;
-        Self::execute_runtime_admitted(runtime, &identity, app_path, &[input_scope], &[], None)
+        let identity = identities
+            .get(runtime)
+            .context("runtime identity was not admitted")?;
+        Self::execute_runtime_admitted(runtime, identity, app_path, &[input_scope], &[], None)
     }
 
     fn execute_runtime_admitted(
@@ -1570,7 +1581,10 @@ impl LockstepHarness {
             scope.enforce_reference_execution()?;
         }
         identity.ensure_unchanged(Instant::now() + RUNTIME_IDENTITY_TIMEOUT)?;
-        let bin_path = identity.executable.to_str().context("runtime executable path is not UTF-8")?;
+        let bin_path = identity
+            .launch_path
+            .to_str()
+            .context("runtime launch path is not UTF-8")?;
         let runtime_target = Self::resolve_runtime_target(runtime, app_path)?
             .canonicalize()
             .context("resolve admitted lockstep runtime target")?;

@@ -26,7 +26,10 @@ const MAX_VERSION_BYTES: usize = 128;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ExecutableIdentity {
+    /// Canonical target whose bytes and metadata were admitted.
     pub(crate) executable: PathBuf,
+    /// Absolute invocation path, retained for symlink and multicall semantics.
+    pub(crate) launch_path: PathBuf,
     pub(crate) sha256: String,
     /// No successful version probe is available when None. Custom ABIs stay unprobed.
     pub(crate) version: Option<String>,
@@ -35,7 +38,10 @@ pub(crate) struct ExecutableIdentity {
 }
 
 fn budget(deadline: Instant) -> Result<()> {
-    ensure!(Instant::now() < deadline, "runtime identity deadline expired");
+    ensure!(
+        Instant::now() < deadline,
+        "runtime identity deadline expired"
+    );
     Ok(())
 }
 
@@ -50,7 +56,11 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
         )
         .with_context(|| format!("open {}", path.display()))?,
     );
-    ensure!(file.metadata()?.is_file(), "nonregular input: {}", path.display());
+    ensure!(
+        file.metadata()?.is_file(),
+        "nonregular input: {}",
+        path.display()
+    );
     Ok(file)
 }
 
@@ -61,7 +71,10 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
         "runtime executable must be a regular file"
     );
     let file = File::open(path)?;
-    ensure!(file.metadata()?.is_file(), "runtime executable is not regular");
+    ensure!(
+        file.metadata()?.is_file(),
+        "runtime executable is not regular"
+    );
     Ok(file)
 }
 
@@ -89,22 +102,40 @@ pub(crate) fn same_file_version(left: &Metadata, right: &Metadata) -> bool {
 
 fn executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| {
-        if !metadata.is_file() { return false; }
+        if !metadata.is_file() {
+            return false;
+        }
         #[cfg(unix)]
-        { metadata.mode() & 0o111 != 0 }
+        {
+            metadata.mode() & 0o111 != 0
+        }
         #[cfg(not(unix))]
-        { true }
+        {
+            true
+        }
     })
 }
 
 /// Resolve against the original caller's PATH/cwd exactly once. Relative PATH
 /// entries retain their original meaning when a later leg uses a staged cwd.
-pub(crate) fn resolve_program(program: &Path, cwd: &Path, search_path: &OsStr) -> Result<PathBuf> {
-    ensure!(cwd.is_absolute(), "runtime resolution requires an absolute cwd");
-    ensure!(!program.as_os_str().is_empty(), "runtime executable is empty");
+pub(crate) fn resolve_program(
+    program: &Path,
+    cwd: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<PathBuf> {
+    ensure!(
+        cwd.is_absolute(),
+        "runtime resolution requires an absolute cwd"
+    );
+    ensure!(
+        !program.as_os_str().is_empty(),
+        "runtime executable is empty"
+    );
     let candidates = if program.is_absolute() || program.components().count() > 1 {
         vec![cwd.join(program)]
     } else {
+        let search_path = search_path
+            .context("PATH is unset; set PATH or supply an explicit runtime executable path")?;
         std::env::split_paths(search_path)
             .map(|directory| cwd.join(directory).join(program))
             .collect()
@@ -113,14 +144,17 @@ pub(crate) fn resolve_program(program: &Path, cwd: &Path, search_path: &OsStr) -
         #[cfg(windows)]
         let candidate = if candidate.extension().is_none() {
             candidate.with_extension("exe")
-        } else { candidate };
+        } else {
+            candidate
+        };
         if executable_file(&candidate) {
-            return candidate.canonicalize().with_context(|| {
-                format!("resolve runtime executable {}", candidate.display())
-            });
+            return Ok(candidate);
         }
     }
-    bail!("runtime executable {} was not found or is not executable", program.display())
+    bail!(
+        "runtime executable {} was not found or is not executable",
+        program.display()
+    )
 }
 
 impl ExecutableIdentity {
@@ -128,39 +162,74 @@ impl ExecutableIdentity {
     /// NOFOLLOW/nonblocking regular-file open and same-file-version checks.
     pub(crate) fn capture(executable: &Path, deadline: Instant) -> Result<Self> {
         budget(deadline)?;
+        ensure!(
+            executable.is_absolute(),
+            "runtime identity requires an absolute executable path"
+        );
         let mut file = open_regular(executable)?;
         let before = file.metadata()?;
-        ensure!(before.len() <= MAX_EXECUTABLE_BYTES, "runtime binary too large");
+        // Open the supplied path first: direct capture must keep rejecting a
+        // final symlink. Launch admission resolves aliases separately below.
+        let canonical = executable
+            .canonicalize()
+            .context("resolve runtime identity target")?;
+        ensure!(
+            before.len() <= MAX_EXECUTABLE_BYTES,
+            "runtime binary too large"
+        );
         let mut hash = Sha256::new();
         let mut total = 0_u64;
         let mut buffer = [0_u8; 65536];
         loop {
             budget(deadline)?;
             let count = file.read(&mut buffer)?;
-            if count == 0 { break; }
+            if count == 0 {
+                break;
+            }
             total += count as u64;
-            ensure!(total <= MAX_EXECUTABLE_BYTES, "runtime binary grew beyond limit");
+            ensure!(
+                total <= MAX_EXECUTABLE_BYTES,
+                "runtime binary grew beyond limit"
+            );
             hash.update(&buffer[..count]);
         }
         ensure!(
             same_file_version(&before, &file.metadata()?)
-                && same_file_version(&before, &std::fs::symlink_metadata(executable)?),
+                && same_file_version(&before, &std::fs::symlink_metadata(executable)?)
+                && executable.canonicalize()? == canonical,
             "runtime binary changed during hashing"
         );
         Ok(Self {
-            executable: executable.to_owned(),
+            executable: canonical,
+            launch_path: executable.to_owned(),
             sha256: hex::encode(hash.finalize()),
             version: None,
             metadata: before,
         })
     }
 
+    fn ensure_launch_binding(&self) -> Result<()> {
+        ensure!(
+            self.launch_path
+                .canonicalize()
+                .context("resolve admitted runtime launch path")?
+                == self.executable,
+            "runtime launch path changed after admission: {}",
+            self.launch_path.display()
+        );
+        Ok(())
+    }
+
     pub(crate) fn ensure_unchanged(&self, deadline: Instant) -> Result<()> {
+        budget(deadline)?;
+        self.ensure_launch_binding()?;
         let current = Self::capture(&self.executable, deadline)?;
         ensure!(
             self.sha256 == current.sha256 && same_file_version(&self.metadata, &current.metadata),
-            "runtime executable changed after admission: {}", self.executable.display()
+            "runtime executable changed after admission: {}",
+            self.executable.display()
         );
+        self.ensure_launch_binding()?;
         Ok(())
     }
 
@@ -172,7 +241,7 @@ impl ExecutableIdentity {
         supervise: impl FnOnce(&mut Command) -> Result<Output>,
     ) -> Result<()> {
         self.ensure_unchanged(deadline)?;
-        let mut command = Command::new(&self.executable);
+        let mut command = Command::new(&self.launch_path);
         command.arg("--version").env_remove("FORCE_COLOR");
         let output = supervise(&mut command).context("probe runtime version")?;
         self.ensure_unchanged(deadline)?;
@@ -182,9 +251,11 @@ impl ExecutableIdentity {
             "runtime --version returned oversized output or diagnostics"
         );
         let version = std::str::from_utf8(&output.stdout)
-            .context("runtime --version did not return UTF-8")?.trim();
+            .context("runtime --version did not return UTF-8")?
+            .trim();
         ensure!(
-            !version.is_empty() && version.len() <= MAX_VERSION_BYTES
+            !version.is_empty()
+                && version.len() <= MAX_VERSION_BYTES
                 && !version.chars().any(char::is_control),
             "runtime --version returned an invalid version string"
         );
@@ -199,15 +270,23 @@ impl ExecutableIdentity {
 pub(crate) fn capture_distinct(
     programs: &[(String, PathBuf)],
     cwd: &Path,
-    search_path: &OsStr,
+    search_path: Option<&OsStr>,
     deadline: Instant,
 ) -> Result<BTreeMap<String, ExecutableIdentity>> {
     let mut identities: BTreeMap<String, ExecutableIdentity> = BTreeMap::new();
     for (name, program) in programs {
         budget(deadline)?;
-        ensure!(!identities.contains_key(name), "duplicate runtime label {name}");
-        let executable = resolve_program(program, cwd, search_path)?;
-        let identity = ExecutableIdentity::capture(&executable, deadline)?;
+        ensure!(
+            !identities.contains_key(name),
+            "duplicate runtime label {name}"
+        );
+        let launch_path = resolve_program(program, cwd, search_path)?;
+        let executable = launch_path
+            .canonicalize()
+            .with_context(|| format!("resolve runtime executable {}", launch_path.display()))?;
+        let mut identity = ExecutableIdentity::capture(&executable, deadline)?;
+        identity.launch_path = launch_path;
+        identity.ensure_launch_binding()?;
         for (previous_name, previous) in &identities {
             ensure!(
                 previous.executable != identity.executable && previous.sha256 != identity.sha256,
@@ -231,7 +310,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::Duration;
 
-    fn deadline() -> Instant { Instant::now() + Duration::from_secs(5) }
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
 
     fn executable(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
@@ -251,9 +332,15 @@ mod tests {
         std::fs::copy(&original, &copied).unwrap();
         for other in [&original, &symbolic, &hard, &copied] {
             let error = capture_distinct(
-                &[("first".into(), original.clone()), ("second".into(), other.clone())],
-                directory.path(), OsStr::new(""), deadline(),
-            ).unwrap_err();
+                &[
+                    ("first".into(), original.clone()),
+                    ("second".into(), other.clone()),
+                ],
+                directory.path(),
+                Some(OsStr::new("")),
+                deadline(),
+            )
+            .unwrap_err();
             assert!(error.to_string().contains("same executable"), "{error:#}");
         }
     }
@@ -268,10 +355,68 @@ mod tests {
         std::fs::write(unavailable.join("runtime"), "not executable").unwrap();
         executable(&selected.join("runtime"), b"#!/bin/sh\nexit 0\n");
         let resolved = resolve_program(
-            Path::new("runtime"), directory.path(), OsStr::new("unavailable:bin"),
-        ).unwrap();
+            Path::new("runtime"),
+            directory.path(),
+            Some(OsStr::new("unavailable:bin")),
+        )
+        .unwrap();
         assert_eq!(resolved, selected.join("runtime").canonicalize().unwrap());
-        assert!(resolve_program(Path::new("missing"), directory.path(), OsStr::new("bin")).is_err());
+        assert!(
+            resolve_program(
+                Path::new("missing"),
+                directory.path(),
+                Some(OsStr::new("bin"))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unset_path_does_not_implicitly_admit_the_current_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("runtime");
+        executable(&binary, b"#!/bin/sh\nexit 0\n");
+        let error = resolve_program(Path::new("runtime"), directory.path(), None).unwrap_err();
+        assert!(error.to_string().contains("PATH is unset"));
+        assert_eq!(
+            resolve_program(&binary, directory.path(), None).unwrap(),
+            binary
+        );
+        assert_eq!(
+            resolve_program(Path::new("./runtime"), directory.path(), None).unwrap(),
+            directory.path().join("./runtime")
+        );
+        assert_eq!(
+            resolve_program(Path::new("runtime"), directory.path(), Some(OsStr::new(""))).unwrap(),
+            binary
+        );
+    }
+
+    #[test]
+    fn admitted_launch_alias_cannot_be_retargeted() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original");
+        let replacement = directory.path().join("replacement");
+        executable(&original, b"#!/bin/sh\nexit 0\n");
+        // Identical bytes still do not authorize changing the selected target.
+        std::fs::copy(&original, &replacement).unwrap();
+        let alias = directory.path().join("launcher");
+        symlink(&original, &alias).unwrap();
+        let identities = capture_distinct(
+            &[("fixture".into(), alias.clone())],
+            directory.path(),
+            None,
+            deadline(),
+        )
+        .unwrap();
+        let identity = &identities["fixture"];
+        assert_eq!(identity.executable, original.canonicalize().unwrap());
+        assert_eq!(identity.launch_path, alias);
+        identity.ensure_unchanged(deadline()).unwrap();
+        std::fs::rename(&alias, directory.path().join("previous-launcher")).unwrap();
+        symlink(&replacement, &alias).unwrap();
+        let error = identity.ensure_unchanged(deadline()).unwrap_err();
+        assert!(error.to_string().contains("launch path changed"));
     }
 
     #[test]
@@ -299,8 +444,12 @@ mod tests {
         let alias = directory.path().join("alias");
         symlink(&binary, &alias).unwrap();
         assert!(ExecutableIdentity::capture(&alias, deadline()).is_err());
-        File::options().write(true).open(&binary).unwrap()
-            .set_len(MAX_EXECUTABLE_BYTES + 1).unwrap();
+        File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_len(MAX_EXECUTABLE_BYTES + 1)
+            .unwrap();
         let error = ExecutableIdentity::capture(&binary, deadline()).unwrap_err();
         assert!(error.to_string().contains("runtime binary too large"));
     }
