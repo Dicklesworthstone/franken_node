@@ -5079,6 +5079,51 @@ console.log(saved, down, near);"#,
 }
 
 #[test]
+fn native_commonjs_paths_stay_local_while_missing_names_keep_their_errors() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::create_dir_all(project.path().join("lib")).unwrap();
+    std::fs::write(
+        project.path().join("lib/helper.cjs"),
+        r#"const file = __filename;
+const dir = __dirname;
+module.exports = function paths(__filename) {
+    return [file === dir + "/helper.cjs", dir === __dirname, __filename];
+};"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("report.cjs"),
+        r#"const paths = require("./lib/helper.cjs");
+const file = __filename;
+console.log(file === __dirname + "/report.cjs", paths(17).join(" "));
+console.log(typeof __dirname2, typeof __filename2);
+try { console.log(neverDeclared); } catch (e) { console.log(e.name); }"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "report.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "true true true 17\nundefined undefined\nReferenceError\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_script_global_arithmetic_replays_a_mid_loop_accessor() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
