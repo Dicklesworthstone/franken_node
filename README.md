@@ -5073,6 +5073,71 @@ itself, even when the file is absent. A well-formed
 the entry's first statement. This distinction matters to editors that
 decide whether to point at a declaration or offer to locate a package.
 
+The same distinction applies inside functions. A static import declaration
+in a function body is invalid even if the function is never called. In
+`const read = () => { import x from './missing.js' }`, creating the file
+would leave the syntax error in place. The call expression
+`import('./missing.js')` has different grammar. Its target still needs to
+satisfy the resolver and runtime policy.
+
+#### Why a jump can fail before the loop starts
+
+The static analyzer tracks enclosing labels while walking the syntax tree.
+Each name records whether the statement it labels is a loop. Consecutive
+labels share a target. A block introduces a different target, even when
+its only statement is a loop.
+
+```js
+// orders.js
+let total = 0
+orders: for (const order of [[1, 2], [3, -1, 4], [5]]) {
+  let subtotal = 0
+  for (const quantity of order) {
+    if (quantity < 0) continue orders
+    subtotal += quantity
+  }
+  total += subtotal
+}
+console.log(total)
+```
+
+`franken-node run orders.js --script --console-only` prints `8`. The middle
+order contributes nothing, including the `3` seen before the negative
+quantity. Put braces around the outer loop immediately after `orders:` and
+`continue orders` becomes a syntax error. A `break` could still leave the
+block. The analyzer drops each label when its statement ends and starts
+with an empty set on entry to a function. These rules also apply on paths
+that never execute, such as `while (false) { break missing }`.
+
+#### Reading an exception from guest code
+
+A program that enters its body can still fail after writing output. For
+example, a service might throw an instance of an application constructor
+that does not inherit from `Error`.
+
+```js
+// stock.js
+function OutOfStock(sku) { this.message = sku }
+OutOfStock.prototype.toString = function () { console.log('formatting') }
+try {
+  console.log('checking')
+  throw new OutOfStock('sku-17')
+} finally {
+  console.log('checked')
+}
+```
+
+`franken-node run stock.js --script --console-only` writes `checking` and
+`checked` on separate lines, then exits unsuccessfully. The exception
+diagnostic includes `[object OutOfStock]: sku-17`. The formatter never
+calls the supplied `toString`. It can recover a public constructor name
+by matching the allocation's function index and the instance prototype
+against the originating module. The index alone is ambiguous because
+each module numbers its functions independently. A plain object carrying
+a `constructor` field has no such allocation record. It keeps the
+generic `[object]` description. See [incident replay](#incident-replay-and-forensics)
+for the evidence retained when execution ends at an exception.
+
 #### Choose the environment for a JavaScript entry
 
 The same source bytes can have different meanings in a CommonJS wrapper,

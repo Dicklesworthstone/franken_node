@@ -5245,6 +5245,40 @@ console.log(record)"#);
 }
 
 #[test]
+fn native_script_goal_uncaught_instances_identify_the_constructor_without_invoking_hooks() {
+    let prelude = r#"
+        function OutOfStock(text) { this.message = text || ''; }
+        OutOfStock.prototype.toString = function() { console.log('stringified'); };
+        Object.defineProperty(OutOfStock, 'name', {get(){console.log('read');}});
+    "#;
+    for (body, expected) in [
+        ("throw new OutOfStock();", "[object OutOfStock]"),
+        (
+            "try { throw new OutOfStock('sku'); } finally { void 0; }",
+            "[object OutOfStock]: sku",
+        ),
+        (
+            "throw {constructor:OutOfStock, message:'sku'};",
+            "[object]: sku",
+        ),
+        ("throw new TypeError('sku');", "TypeError: sku"),
+    ] {
+        let source = format!("{prelude}{body}");
+        let run = run_project_target_with_setup(&[("stock.js", &source)], "stock.js", |_, cmd| {
+            cmd.arg("--script");
+        });
+        assert_ne!(run.exit_code, Some(0), "{body}");
+        assert!(run.stdout.is_empty(), "{}", run.stdout);
+        assert!(
+            run.stderr
+                .contains(&format!("uncaught exception: {expected};")),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
 fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
     for (name, source, expected) in [
         ("bad.js", "console.log(123); return;", "parse"),
