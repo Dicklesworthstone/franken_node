@@ -641,6 +641,7 @@ struct TrustScanItem {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct TrustScanReport {
+    schema_version: String,
     command: String,
     project_root: String,
     registry_path: String,
@@ -24568,15 +24569,49 @@ mod trust_command_tests {
         let rendered = render_trust_card_list_for_trust_command(&filtered, true)?;
         let parsed: serde_json::Value = serde_json::from_str(&rendered)?;
 
-        let items = parsed
+        assert_eq!(
+            parsed["schema_version"],
+            frankenengine_node::schema_versions::TRUST_LIST_CLI
+        );
+        assert_eq!(parsed["command"], "trust.list");
+        assert_eq!(parsed["count"], 1);
+        let items = parsed["cards"]
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("trust list json should be an array"))?;
+            .ok_or_else(|| anyhow::anyhow!("trust list json should wrap cards array"))?;
         assert_eq!(items.len(), 1);
         assert_eq!(
             items[0]["extension"]["extension_id"],
             "npm:@beta/telemetry-bridge"
         );
+        assert_eq!(
+            items[0]["schema_version"],
+            frankenengine_node::schema_versions::TRUST_CARD_SCHEMA
+        );
+        assert!(
+            frankenengine_node::operator_json_contracts::validate_operator_json_value(
+                frankenengine_node::operator_json_contracts::OperatorJsonSurface::TrustListReport,
+                &parsed,
+            )
+            .is_ok()
+        );
         assert!(!rendered.contains("extension | publisher | cert"));
+
+        let empty_rendered = render_trust_card_list_for_trust_command(&[], true)?;
+        let empty_parsed: serde_json::Value = serde_json::from_str(&empty_rendered)?;
+        assert_eq!(
+            empty_parsed["schema_version"],
+            frankenengine_node::schema_versions::TRUST_LIST_CLI
+        );
+        assert_eq!(empty_parsed["command"], "trust.list");
+        assert_eq!(empty_parsed["count"], 0);
+        assert_eq!(empty_parsed["cards"], serde_json::json!([]));
+        assert!(
+            frankenengine_node::operator_json_contracts::validate_operator_json_value(
+                frankenengine_node::operator_json_contracts::OperatorJsonSurface::TrustListReport,
+                &empty_parsed,
+            )
+            .is_ok()
+        );
         Ok(())
     }
 
@@ -29895,6 +29930,7 @@ fn run_trust_scan_with_offline_registry(
     }
 
     Ok(TrustScanReport {
+        schema_version: frankenengine_node::schema_versions::TRUST_SCAN_CLI.to_string(),
         command: "trust_scan".to_string(),
         project_root: project_root.display().to_string(),
         registry_path: state.path.display().to_string(),
@@ -35232,9 +35268,23 @@ fn render_trust_card_for_trust_command(card: &TrustCard, json: bool) -> Result<S
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+struct TrustListCliEnvelope<'a> {
+    schema_version: &'static str,
+    command: &'static str,
+    count: usize,
+    cards: &'a [TrustCard],
+}
+
 fn render_trust_card_list_for_trust_command(cards: &[TrustCard], json: bool) -> Result<String> {
     if json {
-        Ok(trust_card_to_json(cards)?)
+        let envelope = TrustListCliEnvelope {
+            schema_version: frankenengine_node::schema_versions::TRUST_LIST_CLI,
+            command: "trust.list",
+            count: cards.len(),
+            cards,
+        };
+        Ok(trust_card_to_json(&envelope)?)
     } else {
         Ok(render_trust_card_list(cards))
     }
@@ -45461,7 +45511,14 @@ fn handle_trust_card_command(command: TrustCardCommand) -> Result<()> {
             };
 
             if args.json {
-                println!("{}", trust_card_to_json(&response)?);
+                let envelope = TrustCardApiCliEnvelope {
+                    schema_version: frankenengine_node::schema_versions::TRUST_CARD_LIST_CLI,
+                    command: "trust-card.list",
+                    ok: response.ok,
+                    data: &response.data,
+                    page: response.page.as_ref(),
+                };
+                println!("{}", trust_card_to_json(&envelope)?);
             } else {
                 println!("{}", render_trust_card_list(&response.data));
             }
@@ -45480,7 +45537,14 @@ fn handle_trust_card_command(command: TrustCardCommand) -> Result<()> {
                 trace_id,
             )?;
             if args.json {
-                println!("{}", trust_card_to_json(&response)?);
+                let envelope = TrustCardApiCliEnvelope {
+                    schema_version: frankenengine_node::schema_versions::TRUST_CARD_COMPARE_CLI,
+                    command: "trust-card.compare",
+                    ok: response.ok,
+                    data: &response.data,
+                    page: response.page.as_ref(),
+                };
+                println!("{}", trust_card_to_json(&envelope)?);
             } else {
                 println!("{}", render_comparison_human(&response.data));
             }
@@ -45503,7 +45567,14 @@ fn handle_trust_card_command(command: TrustCardCommand) -> Result<()> {
                 trace_id,
             )?;
             if args.json {
-                println!("{}", trust_card_to_json(&response)?);
+                let envelope = TrustCardApiCliEnvelope {
+                    schema_version: frankenengine_node::schema_versions::TRUST_CARD_DIFF_CLI,
+                    command: "trust-card.diff",
+                    ok: response.ok,
+                    data: &response.data,
+                    page: response.page.as_ref(),
+                };
+                println!("{}", trust_card_to_json(&envelope)?);
             } else {
                 println!("{}", render_comparison_human(&response.data));
             }
@@ -45514,6 +45585,15 @@ fn handle_trust_card_command(command: TrustCardCommand) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct TrustCardApiCliEnvelope<'a, T: serde::Serialize> {
+    schema_version: &'static str,
+    command: &'static str,
+    ok: bool,
+    data: &'a T,
+    page: Option<&'a api::trust_card_routes::PageMeta>,
 }
 
 const TRUST_CARD_REPUTATION_CLI_SCHEMA_VERSION: &str = "franken-node/trust-card-reputation-cli/v1";
@@ -58925,6 +59005,7 @@ mod run_trust_gate_tests {
 
             // Attack 3: TrustScanReport with extreme values
             let extreme_scan_report = TrustScanReport {
+                schema_version: frankenengine_node::schema_versions::TRUST_SCAN_CLI.to_string(),
                 command: "scan".to_string(),
                 project_root: "/".repeat(10000),
                 registry_path: "C:\\Windows\\System32".to_string(),

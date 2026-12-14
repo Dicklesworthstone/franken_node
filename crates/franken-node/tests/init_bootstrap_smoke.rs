@@ -565,6 +565,15 @@ fn init_without_out_dir_persists_config_beside_the_state_it_signed() {
         String::from_utf8_lossy(&trust_list.stdout),
         String::from_utf8_lossy(&trust_list.stderr),
     );
+    let trust_list_json: serde_json::Value =
+        serde_json::from_slice(&trust_list.stdout).expect("trust list --json must emit valid JSON");
+    assert_eq!(
+        trust_list_json["schema_version"], "franken-node/trust-list-cli/v1",
+        "empty trust list --json must emit a versioned envelope, not a bare []"
+    );
+    assert_eq!(trust_list_json["command"], "trust.list");
+    assert_eq!(trust_list_json["count"], 0);
+    assert_eq!(trust_list_json["cards"], serde_json::json!([]));
 }
 
 /// `--no-state` creates no keyed state, so without `--out-dir` it stays a

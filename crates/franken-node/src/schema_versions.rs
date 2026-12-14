@@ -204,8 +204,36 @@ pub const VEF_PERF_BUDGET_GATE: &str = "1.0.0";
 pub const COUNTERFACTUAL_REPLAY_ENGINE: &str = "counterfactual-v1";
 pub const REPLAY_BUNDLE_POLICY: &str = "0.1.0";
 
-// ── CLI ────────────────────────────────────────────────────────────
+// ── CLI & Operator JSON Contracts ──────────────────────────────────
 pub const VERIFY_CLI_CONTRACT: &str = "3.0.0";
+pub const INIT_CLI: &str = "franken-node/init-cli/v1";
+pub const INIT_ERROR_CLI: &str = "franken-node/init-error-cli/v1";
+pub const DOCTOR_CLI: &str = "franken-node/doctor-cli/v1";
+pub const DOCTOR_WORKSPACE_PRESSURE_CLI: &str = "franken-node/doctor/workspace-pressure/v1";
+pub const VERIFY_RELEASE_CLI: &str = "franken-node/verify-release-cli/v1";
+pub const FLEET_ACTION_CLI: &str = "franken-node/fleet-action-cli/v1";
+pub const FLEET_STATUS_CLI: &str = "franken-node/fleet-status-cli/v1";
+pub const TRUST_CARD_SCHEMA: &str = "1.0.0";
+pub const TRUST_LIST_CLI: &str = "franken-node/trust-list-cli/v1";
+pub const TRUST_SCAN_CLI: &str = "franken-node/trust-scan-cli/v1";
+pub const TRUST_CARD_LIST_CLI: &str = "franken-node/trust-card-list-cli/v1";
+pub const TRUST_CARD_COMPARE_CLI: &str = "franken-node/trust-card-compare-cli/v1";
+pub const TRUST_CARD_DIFF_CLI: &str = "franken-node/trust-card-diff-cli/v1";
+pub const TRUST_CARD_REPUTATION_CLI: &str = "franken-node/trust-card-reputation-cli/v1";
+pub const INCIDENT_BUNDLE_SCHEMA: &str = "v1";
+pub const RUNTIME_EPOCH_CLI: &str = "runtime-epoch-v1";
+pub const REMOTECAP_ISSUE_CLI: &str = "franken-node/remotecap-issue-cli/v1";
+pub const COMPATIBILITY_DASHBOARD_V1: &str = "1.0";
+pub const COMPATIBILITY_DASHBOARD_V2: &str = "franken-node/compatibility-dashboard/v2";
+pub const NATIVE_REPLAY_CAPTURE_V3: &str = "franken-node/native-replay-capture/v3";
+pub const NATIVE_REPLAY_CAPTURE_V4: &str = "franken-node/native-replay-capture/v4";
+pub const EXTENSION_REGISTRATION_MANIFEST_V1: &str =
+    "franken-node/extension-registration-manifest/v1";
+pub const EXTENSION_REGISTRATION_MANIFEST_V2: &str =
+    "franken-node/extension-registration-manifest/v2";
+pub const NATIVE_SESSION_FORENSICS_V1: &str = "franken-node/native-session-forensics/v1";
+pub const NATIVE_SESSION_FORENSICS_V2: &str = "franken-node/native-session-forensics/v2";
+pub const NATIVE_SESSION_FORENSICS_V3: &str = "franken-node/native-session-forensics/v3";
 
 // ── Verifier Economy ──────────────────────────────────────────────
 // (re-states VEP_REPLAY_CAPSULE above; included for completeness of origin tracking)
@@ -398,9 +426,674 @@ pub fn all_versions() -> Vec<(&'static str, &'static str)> {
         ("vef_perf_budget_gate", VEF_PERF_BUDGET_GATE),
         ("counterfactual_replay_engine", COUNTERFACTUAL_REPLAY_ENGINE),
         ("replay_bundle_policy", REPLAY_BUNDLE_POLICY),
-        // CLI
+        // CLI & Operator JSON Contracts
         ("verify_cli_contract", VERIFY_CLI_CONTRACT),
+        ("init_cli", INIT_CLI),
+        ("init_error_cli", INIT_ERROR_CLI),
+        ("doctor_cli", DOCTOR_CLI),
+        (
+            "doctor_workspace_pressure_cli",
+            DOCTOR_WORKSPACE_PRESSURE_CLI,
+        ),
+        ("verify_release_cli", VERIFY_RELEASE_CLI),
+        ("fleet_action_cli", FLEET_ACTION_CLI),
+        ("fleet_status_cli", FLEET_STATUS_CLI),
+        ("trust_card_schema", TRUST_CARD_SCHEMA),
+        ("trust_list_cli", TRUST_LIST_CLI),
+        ("trust_scan_cli", TRUST_SCAN_CLI),
+        ("trust_card_list_cli", TRUST_CARD_LIST_CLI),
+        ("trust_card_compare_cli", TRUST_CARD_COMPARE_CLI),
+        ("trust_card_diff_cli", TRUST_CARD_DIFF_CLI),
+        ("trust_card_reputation_cli", TRUST_CARD_REPUTATION_CLI),
+        ("incident_bundle_schema", INCIDENT_BUNDLE_SCHEMA),
+        ("runtime_epoch_cli", RUNTIME_EPOCH_CLI),
+        ("remotecap_issue_cli", REMOTECAP_ISSUE_CLI),
+        ("compatibility_dashboard_v1", COMPATIBILITY_DASHBOARD_V1),
+        ("compatibility_dashboard_v2", COMPATIBILITY_DASHBOARD_V2),
+        ("native_replay_capture_v3", NATIVE_REPLAY_CAPTURE_V3),
+        ("native_replay_capture_v4", NATIVE_REPLAY_CAPTURE_V4),
+        (
+            "extension_registration_manifest_v1",
+            EXTENSION_REGISTRATION_MANIFEST_V1,
+        ),
+        (
+            "extension_registration_manifest_v2",
+            EXTENSION_REGISTRATION_MANIFEST_V2,
+        ),
+        ("native_session_forensics_v1", NATIVE_SESSION_FORENSICS_V1),
+        ("native_session_forensics_v2", NATIVE_SESSION_FORENSICS_V2),
+        ("native_session_forensics_v3", NATIVE_SESSION_FORENSICS_V3),
     ]
+}
+
+// ── Explicit Supported Schema Transitions ──────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionDirection {
+    Upgrade,
+    Downgrade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignaturePreservation {
+    UnsignedEnvelope,
+    DetachedOriginalBytesPreserved,
+    ImmutableSignedBytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SchemaTransitionRule {
+    pub family: &'static str,
+    pub from_version: &'static str,
+    pub to_version: &'static str,
+    pub direction: TransitionDirection,
+    pub lossless: bool,
+    pub signature_preservation: SignaturePreservation,
+    pub owner_module: &'static str,
+    pub reader_surfaces: &'static [&'static str],
+    pub notes: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SchemaTransitionError {
+    NotAnObject,
+    AbsentSchemaVersion,
+    UnknownFamily {
+        family: String,
+    },
+    UnknownSchemaVersion {
+        family: String,
+        version: String,
+    },
+    UnsupportedTransition {
+        family: String,
+        from_version: String,
+        to_version: String,
+    },
+    LossyConversionRejected {
+        family: String,
+        from_version: String,
+        to_version: String,
+        non_empty_fields: Vec<String>,
+    },
+    SignedArtifactMutationForbidden {
+        family: String,
+        version: String,
+    },
+    MalformedPayload {
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for SchemaTransitionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAnObject => write!(
+                f,
+                "schema transition input must be a versioned JSON object (bare arrays and primitives are rejected)"
+            ),
+            Self::AbsentSchemaVersion => {
+                write!(f, "payload is missing a non-empty string `schema_version`")
+            }
+            Self::UnknownFamily { family } => {
+                write!(f, "unknown schema transition family `{family}`")
+            }
+            Self::UnknownSchemaVersion { family, version } => {
+                write!(
+                    f,
+                    "unknown schema version `{version}` for family `{family}`"
+                )
+            }
+            Self::UnsupportedTransition {
+                family,
+                from_version,
+                to_version,
+            } => write!(
+                f,
+                "unsupported schema transition for `{family}`: `{from_version}` -> `{to_version}`"
+            ),
+            Self::LossyConversionRejected {
+                family,
+                from_version,
+                to_version,
+                non_empty_fields,
+            } => write!(
+                f,
+                "lossy schema conversion rejected for `{family}` (`{from_version}` -> `{to_version}`): populated fields {non_empty_fields:?}"
+            ),
+            Self::SignedArtifactMutationForbidden { family, version } => write!(
+                f,
+                "signed artifact `{family}` (`{version}`) cannot be mutated in place; use project_signed_artifact_preserving_bytes"
+            ),
+            Self::MalformedPayload { reason } => write!(f, "malformed payload: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for SchemaTransitionError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TransitionedSignedArtifact {
+    pub family: String,
+    pub original_schema_version: String,
+    pub target_schema_version: String,
+    pub original_canonical_bytes: Vec<u8>,
+    pub original_bytes_sha256: String,
+    pub projected_view: serde_json::Value,
+}
+
+const SIGNED_IMMUTABLE_FAMILIES: &[(&str, &[&str])] = &[
+    ("trust_card", &[TRUST_CARD_SCHEMA]),
+    ("incident_bundle", &[INCIDENT_BUNDLE_SCHEMA]),
+    ("resolution_receipt", &[RESOLUTION_RECEIPT]),
+    ("dsr_release_receipt", &[DSR_RELEASE_RECEIPT_V1]),
+];
+
+const TRANSITION_FAMILIES: &[(&str, &[&str])] = &[
+    (
+        "l1_proof_carrying_effects",
+        &[L1_PROOF_CARRYING_EFFECTS, L1_PROOF_CARRYING_EFFECTS_V2],
+    ),
+    (
+        "native_replay_capture",
+        &[NATIVE_REPLAY_CAPTURE_V3, NATIVE_REPLAY_CAPTURE_V4],
+    ),
+    (
+        "extension_registration_manifest",
+        &[
+            EXTENSION_REGISTRATION_MANIFEST_V1,
+            EXTENSION_REGISTRATION_MANIFEST_V2,
+        ],
+    ),
+    (
+        "native_session_forensics",
+        &[
+            NATIVE_SESSION_FORENSICS_V1,
+            NATIVE_SESSION_FORENSICS_V2,
+            NATIVE_SESSION_FORENSICS_V3,
+        ],
+    ),
+    (
+        "compatibility_dashboard",
+        &[COMPATIBILITY_DASHBOARD_V1, COMPATIBILITY_DASHBOARD_V2],
+    ),
+    ("trust_list_cli", &[TRUST_LIST_CLI]),
+    ("trust_scan_cli", &[TRUST_SCAN_CLI]),
+    ("trust_card_list_cli", &[TRUST_CARD_LIST_CLI]),
+    ("trust_card_compare_cli", &[TRUST_CARD_COMPARE_CLI]),
+    ("trust_card_diff_cli", &[TRUST_CARD_DIFF_CLI]),
+    ("doctor_cli", &[DOCTOR_CLI]),
+    (
+        "doctor_workspace_pressure_cli",
+        &[DOCTOR_WORKSPACE_PRESSURE_CLI],
+    ),
+];
+
+const SCHEMA_TRANSITIONS: &[SchemaTransitionRule] = &[
+    SchemaTransitionRule {
+        family: "l1_proof_carrying_effects",
+        from_version: L1_PROOF_CARRYING_EFFECTS,
+        to_version: L1_PROOF_CARRYING_EFFECTS_V2,
+        direction: TransitionDirection::Upgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::UnsignedEnvelope,
+        owner_module: "crates/franken-node/src/ops/close_condition.rs",
+        reader_surfaces: &[
+            "ops::close_condition",
+            "scripts/check_oracle_close_condition.py",
+        ],
+        notes: "Upgrades an empty-receipt v1 summary by adding receipt_chain_entries: []; rejects non-zero receipt summaries because cryptographic chain entries cannot be synthesized.",
+    },
+    SchemaTransitionRule {
+        family: "l1_proof_carrying_effects",
+        from_version: L1_PROOF_CARRYING_EFFECTS_V2,
+        to_version: L1_PROOF_CARRYING_EFFECTS,
+        direction: TransitionDirection::Downgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::UnsignedEnvelope,
+        owner_module: "crates/franken-node/src/ops/close_condition.rs",
+        reader_surfaces: &[
+            "ops::close_condition",
+            "scripts/check_oracle_close_condition.py",
+        ],
+        notes: "Downgrades v2 to v1 only when receipt_chain_entries is empty; rejects populated receipt chains as lossy.",
+    },
+    SchemaTransitionRule {
+        family: "native_replay_capture",
+        from_version: NATIVE_REPLAY_CAPTURE_V3,
+        to_version: NATIVE_REPLAY_CAPTURE_V4,
+        direction: TransitionDirection::Upgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/incident_native_capture.rs",
+        reader_surfaces: &["sdk/verifier/src/incident_native_capture.rs"],
+        notes: "Adds explicit empty workspace_scope: null and staged_output_dirs: [] fields.",
+    },
+    SchemaTransitionRule {
+        family: "native_replay_capture",
+        from_version: NATIVE_REPLAY_CAPTURE_V4,
+        to_version: NATIVE_REPLAY_CAPTURE_V3,
+        direction: TransitionDirection::Downgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/incident_native_capture.rs",
+        reader_surfaces: &["sdk/verifier/src/incident_native_capture.rs"],
+        notes: "Downgrades v4 to v3 only when workspace_scope is null/absent and staged_output_dirs is empty/absent.",
+    },
+    SchemaTransitionRule {
+        family: "extension_registration_manifest",
+        from_version: EXTENSION_REGISTRATION_MANIFEST_V1,
+        to_version: EXTENSION_REGISTRATION_MANIFEST_V2,
+        direction: TransitionDirection::Upgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/publisher_source.rs",
+        reader_surfaces: &["sdk/verifier/src/publisher_source.rs"],
+        notes: "Adds explicit provenance_chain: null and runtime_authority_ref: null fields.",
+    },
+    SchemaTransitionRule {
+        family: "extension_registration_manifest",
+        from_version: EXTENSION_REGISTRATION_MANIFEST_V2,
+        to_version: EXTENSION_REGISTRATION_MANIFEST_V1,
+        direction: TransitionDirection::Downgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/publisher_source.rs",
+        reader_surfaces: &["sdk/verifier/src/publisher_source.rs"],
+        notes: "Downgrades v2 to v1 only when provenance_chain and runtime_authority_ref are null/absent.",
+    },
+    SchemaTransitionRule {
+        family: "native_session_forensics",
+        from_version: NATIVE_SESSION_FORENSICS_V1,
+        to_version: NATIVE_SESSION_FORENSICS_V2,
+        direction: TransitionDirection::Upgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/native_session.rs",
+        reader_surfaces: &["sdk/verifier/src/native_session.rs"],
+        notes: "Adds explicit effect_journal_ref: null.",
+    },
+    SchemaTransitionRule {
+        family: "native_session_forensics",
+        from_version: NATIVE_SESSION_FORENSICS_V2,
+        to_version: NATIVE_SESSION_FORENSICS_V3,
+        direction: TransitionDirection::Upgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/native_session.rs",
+        reader_surfaces: &["sdk/verifier/src/native_session.rs"],
+        notes: "Adds explicit interruption_evidence: null.",
+    },
+    SchemaTransitionRule {
+        family: "native_session_forensics",
+        from_version: NATIVE_SESSION_FORENSICS_V3,
+        to_version: NATIVE_SESSION_FORENSICS_V2,
+        direction: TransitionDirection::Downgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/native_session.rs",
+        reader_surfaces: &["sdk/verifier/src/native_session.rs"],
+        notes: "Downgrades v3 to v2 only when interruption_evidence is null/absent.",
+    },
+    SchemaTransitionRule {
+        family: "native_session_forensics",
+        from_version: NATIVE_SESSION_FORENSICS_V2,
+        to_version: NATIVE_SESSION_FORENSICS_V1,
+        direction: TransitionDirection::Downgrade,
+        lossless: true,
+        signature_preservation: SignaturePreservation::DetachedOriginalBytesPreserved,
+        owner_module: "sdk/verifier/src/native_session.rs",
+        reader_surfaces: &["sdk/verifier/src/native_session.rs"],
+        notes: "Downgrades v2 to v1 only when effect_journal_ref is null/absent.",
+    },
+];
+
+pub fn all_schema_transitions() -> &'static [SchemaTransitionRule] {
+    SCHEMA_TRANSITIONS
+}
+
+pub fn lookup_schema_transition(
+    family: &str,
+    from_version: &str,
+    to_version: &str,
+) -> Option<&'static SchemaTransitionRule> {
+    SCHEMA_TRANSITIONS.iter().find(|rule| {
+        rule.family == family && rule.from_version == from_version && rule.to_version == to_version
+    })
+}
+
+fn known_versions_for_family(family: &str) -> Option<&'static [&'static str]> {
+    TRANSITION_FAMILIES
+        .iter()
+        .chain(SIGNED_IMMUTABLE_FAMILIES.iter())
+        .find_map(|(name, versions)| (*name == family).then_some(*versions))
+}
+
+fn is_signed_immutable_family(family: &str) -> bool {
+    SIGNED_IMMUTABLE_FAMILIES
+        .iter()
+        .any(|(name, _)| *name == family)
+}
+
+fn extract_schema_version(value: &serde_json::Value) -> Result<&str, SchemaTransitionError> {
+    let Some(obj) = value.as_object() else {
+        return Err(SchemaTransitionError::NotAnObject);
+    };
+    let Some(version) = obj
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Err(SchemaTransitionError::AbsentSchemaVersion);
+    };
+    if version.trim().is_empty() {
+        return Err(SchemaTransitionError::AbsentSchemaVersion);
+    }
+    Ok(version)
+}
+
+fn is_populated_field(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Explicitly transition a JSON payload within `family` to `target_version`.
+///
+/// Rejects bare arrays, absent/unknown versions, unregistered transitions, lossy
+/// downgrades, and in-place mutation of signed immutable artifacts.
+pub fn transition_json_payload(
+    family: &str,
+    payload: &serde_json::Value,
+    target_version: &str,
+) -> Result<serde_json::Value, SchemaTransitionError> {
+    let from_version = extract_schema_version(payload)?;
+    let Some(known_versions) = known_versions_for_family(family) else {
+        return Err(SchemaTransitionError::UnknownFamily {
+            family: family.to_string(),
+        });
+    };
+    if !known_versions.contains(&from_version) {
+        return Err(SchemaTransitionError::UnknownSchemaVersion {
+            family: family.to_string(),
+            version: from_version.to_string(),
+        });
+    }
+    if !known_versions.contains(&target_version) {
+        return Err(SchemaTransitionError::UnknownSchemaVersion {
+            family: family.to_string(),
+            version: target_version.to_string(),
+        });
+    }
+    if is_signed_immutable_family(family) {
+        return Err(SchemaTransitionError::SignedArtifactMutationForbidden {
+            family: family.to_string(),
+            version: from_version.to_string(),
+        });
+    }
+    if from_version == target_version {
+        return Ok(payload.clone());
+    }
+    if lookup_schema_transition(family, from_version, target_version).is_none() {
+        return Err(SchemaTransitionError::UnsupportedTransition {
+            family: family.to_string(),
+            from_version: from_version.to_string(),
+            to_version: target_version.to_string(),
+        });
+    }
+
+    let mut out = payload.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return Err(SchemaTransitionError::NotAnObject);
+    };
+
+    match (family, from_version, target_version) {
+        ("l1_proof_carrying_effects", L1_PROOF_CARRYING_EFFECTS, L1_PROOF_CARRYING_EFFECTS_V2) => {
+            let total_receipts = obj
+                .get("total_receipts")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| SchemaTransitionError::MalformedPayload {
+                    reason: "l1_proof_carrying_effects v1 requires integer `total_receipts`"
+                        .to_string(),
+                })?;
+            if total_receipts > 0 {
+                return Err(SchemaTransitionError::LossyConversionRejected {
+                    family: family.to_string(),
+                    from_version: from_version.to_string(),
+                    to_version: target_version.to_string(),
+                    non_empty_fields: vec![
+                        "total_receipts>0_without_receipt_chain_entries".to_string(),
+                    ],
+                });
+            }
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(L1_PROOF_CARRYING_EFFECTS_V2.to_string()),
+            );
+            obj.insert(
+                "receipt_chain_entries".to_string(),
+                serde_json::Value::Array(Vec::new()),
+            );
+        }
+        ("l1_proof_carrying_effects", L1_PROOF_CARRYING_EFFECTS_V2, L1_PROOF_CARRYING_EFFECTS) => {
+            match obj.get("receipt_chain_entries") {
+                Some(serde_json::Value::Array(entries)) if entries.is_empty() => {}
+                Some(serde_json::Value::Array(_)) => {
+                    return Err(SchemaTransitionError::LossyConversionRejected {
+                        family: family.to_string(),
+                        from_version: from_version.to_string(),
+                        to_version: target_version.to_string(),
+                        non_empty_fields: vec!["receipt_chain_entries".to_string()],
+                    });
+                }
+                _ => {
+                    return Err(SchemaTransitionError::MalformedPayload {
+                        reason:
+                            "l1_proof_carrying_effects v2 requires array `receipt_chain_entries`"
+                                .to_string(),
+                    });
+                }
+            }
+            obj.remove("receipt_chain_entries");
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(L1_PROOF_CARRYING_EFFECTS.to_string()),
+            );
+        }
+        ("native_replay_capture", NATIVE_REPLAY_CAPTURE_V3, NATIVE_REPLAY_CAPTURE_V4) => {
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(NATIVE_REPLAY_CAPTURE_V4.to_string()),
+            );
+            obj.entry("workspace_scope".to_string())
+                .or_insert(serde_json::Value::Null);
+            obj.entry("staged_output_dirs".to_string())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        }
+        ("native_replay_capture", NATIVE_REPLAY_CAPTURE_V4, NATIVE_REPLAY_CAPTURE_V3) => {
+            let mut populated = Vec::new();
+            if is_populated_field(obj.get("workspace_scope")) {
+                populated.push("workspace_scope".to_string());
+            }
+            if is_populated_field(obj.get("staged_output_dirs")) {
+                populated.push("staged_output_dirs".to_string());
+            }
+            if !populated.is_empty() {
+                return Err(SchemaTransitionError::LossyConversionRejected {
+                    family: family.to_string(),
+                    from_version: from_version.to_string(),
+                    to_version: target_version.to_string(),
+                    non_empty_fields: populated,
+                });
+            }
+            obj.remove("workspace_scope");
+            obj.remove("staged_output_dirs");
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(NATIVE_REPLAY_CAPTURE_V3.to_string()),
+            );
+        }
+        (
+            "extension_registration_manifest",
+            EXTENSION_REGISTRATION_MANIFEST_V1,
+            EXTENSION_REGISTRATION_MANIFEST_V2,
+        ) => {
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(EXTENSION_REGISTRATION_MANIFEST_V2.to_string()),
+            );
+            obj.entry("provenance_chain".to_string())
+                .or_insert(serde_json::Value::Null);
+            obj.entry("runtime_authority_ref".to_string())
+                .or_insert(serde_json::Value::Null);
+        }
+        (
+            "extension_registration_manifest",
+            EXTENSION_REGISTRATION_MANIFEST_V2,
+            EXTENSION_REGISTRATION_MANIFEST_V1,
+        ) => {
+            let mut populated = Vec::new();
+            if is_populated_field(obj.get("provenance_chain")) {
+                populated.push("provenance_chain".to_string());
+            }
+            if is_populated_field(obj.get("runtime_authority_ref")) {
+                populated.push("runtime_authority_ref".to_string());
+            }
+            if !populated.is_empty() {
+                return Err(SchemaTransitionError::LossyConversionRejected {
+                    family: family.to_string(),
+                    from_version: from_version.to_string(),
+                    to_version: target_version.to_string(),
+                    non_empty_fields: populated,
+                });
+            }
+            obj.remove("provenance_chain");
+            obj.remove("runtime_authority_ref");
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(EXTENSION_REGISTRATION_MANIFEST_V1.to_string()),
+            );
+        }
+        ("native_session_forensics", NATIVE_SESSION_FORENSICS_V1, NATIVE_SESSION_FORENSICS_V2) => {
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(NATIVE_SESSION_FORENSICS_V2.to_string()),
+            );
+            obj.entry("effect_journal_ref".to_string())
+                .or_insert(serde_json::Value::Null);
+        }
+        ("native_session_forensics", NATIVE_SESSION_FORENSICS_V2, NATIVE_SESSION_FORENSICS_V3) => {
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(NATIVE_SESSION_FORENSICS_V3.to_string()),
+            );
+            obj.entry("interruption_evidence".to_string())
+                .or_insert(serde_json::Value::Null);
+        }
+        ("native_session_forensics", NATIVE_SESSION_FORENSICS_V3, NATIVE_SESSION_FORENSICS_V2) => {
+            if is_populated_field(obj.get("interruption_evidence")) {
+                return Err(SchemaTransitionError::LossyConversionRejected {
+                    family: family.to_string(),
+                    from_version: from_version.to_string(),
+                    to_version: target_version.to_string(),
+                    non_empty_fields: vec!["interruption_evidence".to_string()],
+                });
+            }
+            obj.remove("interruption_evidence");
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(NATIVE_SESSION_FORENSICS_V2.to_string()),
+            );
+        }
+        ("native_session_forensics", NATIVE_SESSION_FORENSICS_V2, NATIVE_SESSION_FORENSICS_V1) => {
+            if is_populated_field(obj.get("effect_journal_ref")) {
+                return Err(SchemaTransitionError::LossyConversionRejected {
+                    family: family.to_string(),
+                    from_version: from_version.to_string(),
+                    to_version: target_version.to_string(),
+                    non_empty_fields: vec!["effect_journal_ref".to_string()],
+                });
+            }
+            obj.remove("effect_journal_ref");
+            obj.insert(
+                "schema_version".to_string(),
+                serde_json::Value::String(NATIVE_SESSION_FORENSICS_V1.to_string()),
+            );
+        }
+        _ => {
+            return Err(SchemaTransitionError::UnsupportedTransition {
+                family: family.to_string(),
+                from_version: from_version.to_string(),
+                to_version: target_version.to_string(),
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+/// Project a signed artifact into a target schema view while preserving the exact
+/// original canonical bytes and SHA-256 digest untouched for signature verification.
+pub fn project_signed_artifact_preserving_bytes(
+    family: &str,
+    original_canonical_bytes: &[u8],
+    target_version: &str,
+) -> Result<TransitionedSignedArtifact, SchemaTransitionError> {
+    use sha2::{Digest, Sha256};
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(original_canonical_bytes).map_err(|err| {
+            SchemaTransitionError::MalformedPayload {
+                reason: format!("invalid signed artifact JSON: {err}"),
+            }
+        })?;
+    let original_version = extract_schema_version(&parsed)?.to_string();
+    let Some(known_versions) = known_versions_for_family(family) else {
+        return Err(SchemaTransitionError::UnknownFamily {
+            family: family.to_string(),
+        });
+    };
+    if !known_versions.contains(&original_version.as_str()) {
+        return Err(SchemaTransitionError::UnknownSchemaVersion {
+            family: family.to_string(),
+            version: original_version,
+        });
+    }
+    if !known_versions.contains(&target_version) {
+        return Err(SchemaTransitionError::UnknownSchemaVersion {
+            family: family.to_string(),
+            version: target_version.to_string(),
+        });
+    }
+
+    let projected_view = if is_signed_immutable_family(family) {
+        if original_version != target_version {
+            return Err(SchemaTransitionError::UnsupportedTransition {
+                family: family.to_string(),
+                from_version: original_version,
+                to_version: target_version.to_string(),
+            });
+        }
+        parsed
+    } else {
+        transition_json_payload(family, &parsed, target_version)?
+    };
+
+    let digest = hex::encode(Sha256::digest(original_canonical_bytes));
+    Ok(TransitionedSignedArtifact {
+        family: family.to_string(),
+        original_schema_version: original_version,
+        target_schema_version: target_version.to_string(),
+        original_canonical_bytes: original_canonical_bytes.to_vec(),
+        original_bytes_sha256: format!("sha256:{digest}"),
+        projected_view,
+    })
 }
 
 #[cfg(test)]

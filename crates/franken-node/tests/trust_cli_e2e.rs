@@ -7306,6 +7306,185 @@ fn trust_card_export_emits_known_card_json() {
 }
 
 #[test]
+fn trust_and_trust_card_json_envelopes_are_explicitly_versioned_and_preserve_signed_cards() {
+    let workspace = seeded_fixture_trust_workspace();
+
+    let trust_list = run_cli_in_workspace(workspace.path(), &["trust", "list", "--json"]);
+    assert!(
+        trust_list.status.success(),
+        "trust list --json failed: {}",
+        String::from_utf8_lossy(&trust_list.stderr)
+    );
+    let trust_list_json = parse_json_stdout(&trust_list, "trust list --json");
+    assert_eq!(
+        trust_list_json["schema_version"],
+        "franken-node/trust-list-cli/v1"
+    );
+    assert_eq!(trust_list_json["command"], "trust.list");
+    let cards = trust_list_json["cards"]
+        .as_array()
+        .expect("trust list cards array");
+    assert_eq!(trust_list_json["count"], cards.len());
+    assert!(!cards.is_empty());
+
+    let empty_filtered = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "trust",
+            "list",
+            "--risk",
+            "low",
+            "--revoked",
+            "true",
+            "--json",
+        ],
+    );
+    assert!(empty_filtered.status.success());
+    let empty_filtered_json =
+        parse_json_stdout(&empty_filtered, "trust list empty filtered --json");
+    assert_eq!(
+        empty_filtered_json["schema_version"],
+        "franken-node/trust-list-cli/v1"
+    );
+    assert_eq!(empty_filtered_json["count"], 0);
+    assert_eq!(empty_filtered_json["cards"], serde_json::json!([]));
+
+    let tc_list = run_cli_in_workspace(
+        workspace.path(),
+        &["trust-card", "list", "--publisher", "pub-acme", "--json"],
+    );
+    assert!(tc_list.status.success());
+    let tc_list_json = parse_json_stdout(&tc_list, "trust-card list --json");
+    assert_eq!(
+        tc_list_json["schema_version"],
+        "franken-node/trust-card-list-cli/v1"
+    );
+    assert_eq!(tc_list_json["command"], "trust-card.list");
+    assert_eq!(tc_list_json["ok"], true);
+    let listed_acme = &tc_list_json["data"][0];
+
+    let exported = run_cli_in_workspace(
+        workspace.path(),
+        &["trust-card", "export", "npm:@acme/auth-guard", "--json"],
+    );
+    assert!(exported.status.success());
+    let exported_json = parse_json_stdout(&exported, "trust-card export --json");
+    assert_eq!(exported_json["schema_version"], "1.0.0");
+    assert_eq!(
+        listed_acme, &exported_json,
+        "trust-card list envelope must preserve the exact signed TrustCard object without mutation"
+    );
+
+    let tc_compare = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "trust-card",
+            "compare",
+            "npm:@acme/auth-guard",
+            "npm:@beta/telemetry-bridge",
+            "--json",
+        ],
+    );
+    assert!(tc_compare.status.success());
+    let tc_compare_json = parse_json_stdout(&tc_compare, "trust-card compare --json");
+    assert_eq!(
+        tc_compare_json["schema_version"],
+        "franken-node/trust-card-compare-cli/v1"
+    );
+    assert_eq!(tc_compare_json["command"], "trust-card.compare");
+    assert_eq!(tc_compare_json["ok"], true);
+
+    let tc_diff = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "trust-card",
+            "diff",
+            "npm:@beta/telemetry-bridge",
+            "1",
+            "2",
+            "--json",
+        ],
+    );
+    assert!(tc_diff.status.success());
+    let tc_diff_json = parse_json_stdout(&tc_diff, "trust-card diff --json");
+    assert_eq!(
+        tc_diff_json["schema_version"],
+        "franken-node/trust-card-diff-cli/v1"
+    );
+    assert_eq!(tc_diff_json["command"], "trust-card.diff");
+    assert_eq!(tc_diff_json["ok"], true);
+}
+
+#[test]
+fn executable_cli_json_schema_transitions_e2e_passes_against_fresh_binary() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("../../scripts/verify_cli_json_schema_transitions_e2e.py");
+    assert!(
+        script.is_file(),
+        "expected executable E2E script at {}",
+        script.display()
+    );
+    let out_dir = tempfile::tempdir().expect("tempdir for E2E JSONL audit");
+    let jsonl_path = out_dir.path().join("cli_json_schema_transitions_e2e.jsonl");
+
+    let run = std::process::Command::new("python3")
+        .arg(&script)
+        .args([
+            "--bin",
+            env!("CARGO_BIN_EXE_franken-node"),
+            "--feature-set",
+            "test-support",
+            "--jsonl-out",
+        ])
+        .arg(&jsonl_path)
+        .arg("--json")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("invoke verify_cli_json_schema_transitions_e2e.py");
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "verify_cli_json_schema_transitions_e2e.py failed (exit={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(&stdout).expect("E2E verifier must emit valid JSON summary");
+    assert_eq!(summary["verdict"], "PASS", "{summary:#}");
+    assert_eq!(summary["passed"], summary["total"], "{summary:#}");
+    assert!(
+        summary["jsonl_record_count"].as_u64().unwrap_or(0) >= 20,
+        "expected >=20 redacted JSONL audit records: {summary:#}"
+    );
+
+    let jsonl = fs::read_to_string(&jsonl_path).expect("read emitted JSONL audit");
+    let rows: Vec<serde_json::Value> = jsonl
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid JSONL row"))
+        .collect();
+    assert_eq!(
+        rows.len() as u64,
+        summary["jsonl_record_count"].as_u64().unwrap_or(0)
+    );
+    for row in &rows {
+        for key in [
+            "command",
+            "feature_set",
+            "schema",
+            "exit",
+            "digest",
+            "reader",
+            "result",
+        ] {
+            assert!(row.get(key).is_some(), "missing JSONL key `{key}`: {row:#}");
+        }
+        assert_eq!(row["result"], "pass", "non-pass JSONL row: {row:#}");
+    }
+}
+
+#[test]
 fn trust_card_list_filters_by_publisher() {
     let workspace = seeded_fixture_trust_workspace();
     let output = run_cli_in_workspace(

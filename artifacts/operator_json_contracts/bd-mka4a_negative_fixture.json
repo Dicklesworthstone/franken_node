@@ -1,4 +1,5 @@
 {
+  "schema_version": "franken-node/verify-release-cli/v1",
   "release_path": "[release]",
   "manifest_signature_ok": true,
   "results": [],

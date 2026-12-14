@@ -1343,8 +1343,8 @@ remain in force.
 | Command | Purpose |
 |---|---|
 | `franken-node trust card <id>` | Show trust profile for one extension. The extension id is handler-required so `--json` failures emit `franken-node/trust-error-cli/v1` instead of a human clap error. Flags: `--json`. |
-| `franken-node trust list` | List extensions; filter by `--risk`, `--revoked`. `--json` emits the card list as JSON. |
-| `franken-node trust scan [path]` | Populate trust cards from captured npm/Bun dependencies. A plain rescan skips existing cards. `--audit` checks every captured exact version, reports per-version coverage, and retains findings across partial results; clearing risk requires complete authenticated evidence for the same artifact and retained version scope. `--deep` enriches single-version metadata. `--refresh` explicitly records changed artifacts while retaining prior risk and containment. Flags: `--deep`, `--audit`, `--refresh`, `--json`. |
+| `franken-node trust list` | List extensions; filter by `--risk`, `--revoked`. `--json` emits `franken-node/trust-list-cli/v1` (`schema_version`, `command`, `count`, `cards`, even when empty); failures emit `franken-node/trust-error-cli/v1`. |
+| `franken-node trust scan [path]` | Populate trust cards from captured npm/Bun dependencies. A plain rescan skips existing cards. `--audit` checks every captured exact version, reports per-version coverage, and retains findings across partial results; clearing risk requires complete authenticated evidence for the same artifact and retained version scope. `--deep` enriches single-version metadata. `--refresh` explicitly records changed artifacts while retaining prior risk and containment. Flags: `--deep`, `--audit`, `--refresh`, `--json` (`franken-node/trust-scan-cli/v1`; failures `franken-node/trust-error-cli/v1`). |
 | `franken-node trust observe <observation.json> --collector-key <public-key-file>` | Verify collector-attested measurements for an exact package artifact, append a durable observation stream, and apply BPET camouflage findings to its signed trust card. Repeated observations are idempotent. `--json` emits `franken-node/behavioral-ingestion/v1`. See [the measurement and signing contract](docs/TRUST_BEHAVIORAL_OBSERVATIONS.md). |
 | `franken-node trust sync` | Refresh trust-card cache and npm vulnerability state from OSV; `--force` to ignore caches. `--json` emits `franken-node/trust-sync-cli/v1`. |
 | `franken-node trust revoke [<id>]` | Revoke one extension card, or choose `--publisher-public-key <file>` / `--artifact-sha256 <full-digest>` to deny authenticated native artifacts in this project's signed registry, including running sessions. Exactly one target is required. Optional `--receipt-signing-key`, `--receipt-out`. `--json` emits the revoked card or `franken-node/trust-execution-revocation-cli/v1`; failures use `franken-node/trust-error-cli/v1`. |
@@ -1362,9 +1362,9 @@ remain in force.
 | `franken-node trust release` | Release a local trust-card hold with `--artifact <extension-id or sha256:prefix>`, preserving fleet quarantine owners and permanent revocation, or release a sentinel run-target record with `--app`. Exactly one target, `--operator-id`, and `--reason` are required. Artifact releases bind operator/rationale into signed card history and report remaining containment. `--json` emits `franken-node/trust-artifact-release-cli/v1` for artifacts or `franken-node/trust-release-cli/v1` for apps; failures emit `franken-node/trust-release-error/v1`. |
 | `franken-node trust-card show <id>` | Show a card from the **local** trust-card registry JSON (not a live HTTP API). The extension id is handler-required so `--json` failures emit `franken-node/trust-card-error-cli/v1` instead of a human clap error. Flags: `--json`. |
 | `franken-node trust-card export <id> --json` | Export trust card as canonical JSON. The extension id is handler-required so `--json` failures emit `franken-node/trust-card-error-cli/v1` instead of a human clap error. |
-| `franken-node trust-card list` | List with filters: `--publisher`, `--query`, `--page`, `--per-page`. Flags: `--json`. |
-| `franken-node trust-card compare <left> <right>` | Compare two trust postures. Left and right ids are handler-required so `--json` failures emit `franken-node/trust-card-error-cli/v1` instead of a human clap error. Flags: `--json`. |
-| `franken-node trust-card diff <id> <left_version> <right_version>` | Diff one card across versions. Id and versions are handler-required so `--json` failures emit `franken-node/trust-card-error-cli/v1` instead of a human clap error. Flags: `--json`. |
+| `franken-node trust-card list` | List with filters: `--publisher`, `--query`, `--page`, `--per-page`. Flags: `--json` (`franken-node/trust-card-list-cli/v1`; failures `franken-node/trust-card-error-cli/v1`). |
+| `franken-node trust-card compare <left> <right>` | Compare two trust postures. Left and right ids are handler-required so `--json` failures emit `franken-node/trust-card-error-cli/v1` instead of a human clap error. Flags: `--json` (`franken-node/trust-card-compare-cli/v1`). |
+| `franken-node trust-card diff <id> <left_version> <right_version>` | Diff one card across versions. Id and versions are handler-required so `--json` failures emit `franken-node/trust-card-error-cli/v1` instead of a human clap error. Flags: `--json` (`franken-node/trust-card-diff-cli/v1`). |
 | `franken-node trust-card reputation` | Score ecosystem reputation graph nodes and edges from the local trust-card registry. Flags: `--extension`, `--decay-steps`, `--json`. |
 
 `trust graph --immunize --calibration model.json --calibration-trust-key
@@ -3990,21 +3990,22 @@ produces a `DoctorOutput` carrying:
 - `policy_decisions`: a `BTreeMap<String, PolicyDecisionSummary>` keyed
   by work-class, each summary carrying `work_class`, `admission`, and
   `reason_code` for the routing decision.
-- `recommended_actions`: a `Vec<RecommendedAction>` keyed by
-  `priority` (`"high"`, `"medium"`, `"low"`) with a short description
-  per action.
+- `recommended_actions`: a `Vec<RecommendedAction>` with
+  `priority` (`"high"`, `"medium"`, `"low"`), `action`, `explanation`,
+  `command`, and `impact` per action.
 - `diagnostics`: operator-readable detail messages.
 - `metadata`: machine-readable annotations.
 
 ### Reading a doctor report
 
 ```bash
-franken-node doctor --verbose --json | jq '.status, .resources.free_disk_human, .recommendations[].description'
+franken-node doctor --verbose --json | jq '{schema_version, overall_status, status_counts, checks: [.checks[] | {code, status}]}'
 ```
 
 For workspace-pressure specifically:
 
 ```bash
+franken-node doctor workspace-pressure --json | jq '{schema_version, status, free_disk_human: .resources.free_disk_human, recommended_actions: [.recommended_actions[] | {priority, action}]}'
 franken-node doctor workspace-pressure
 franken-node doctor workspace-pressure --human-output pressure.txt
 franken-node doctor workspace-pressure --json --conservative > pressure.json
