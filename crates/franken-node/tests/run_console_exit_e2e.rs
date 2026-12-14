@@ -4534,6 +4534,55 @@ fn native_hashbang_terminators_preserve_actual_commonjs_loads() {
 }
 
 #[test]
+fn native_file_dependent_branches_charge_one_read_and_replay_the_observed_rows() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let workspace = profile_selection_workspace(Some("balanced"));
+    let events = workspace.path().join("events.txt");
+    std::fs::write(&events, "up\ndown\nup\ndown\n".repeat(256)).unwrap();
+    std::fs::write(
+        workspace.path().join("alarms.cjs"),
+        r#"const fs = require('node:fs');
+const rows = fs.readFileSync('events.txt', 'utf8').split('\n');
+let alarms = 0;
+for (let i = 0; i < rows.length; i++) {
+    if (rows[i] === 'down') alarms++;
+}
+console.log(alarms);"#,
+    )
+    .unwrap();
+    let run = || {
+        run_workspace_json(
+            workspace.path(),
+            &[
+                "run",
+                "alarms.cjs",
+                "--runtime",
+                "franken-engine",
+                "--frozen-modules",
+                "--capture-replay",
+                "--json",
+            ],
+        )
+    };
+    let (first, report) = run();
+    assert_eq!(first.exit_code, Some(0), "{report}");
+    let dispatch = &report["dispatch"];
+    assert_eq!(dispatch["captured_output"]["stdout"], "512\n");
+    assert_eq!(dispatch["host_effect_ledger"]["effect_count"], 1);
+    let capture: NativeReplayCapture =
+        serde_json::from_value(dispatch["native_replay"].clone()).unwrap();
+
+    std::fs::write(&events, "up\n").unwrap();
+    let (second, fresh) = run();
+    assert_eq!(second.exit_code, Some(0), "{fresh}");
+    assert_eq!(fresh["dispatch"]["captured_output"]["stdout"], "0\n");
+    assert_eq!(fresh["dispatch"]["host_effect_ledger"]["effect_count"], 1);
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_bounded_fs_imports_record_and_replay_only_authorized_reads() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 

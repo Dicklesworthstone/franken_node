@@ -6794,6 +6794,56 @@ and resumes at the next comparison. The interpreter still runs the
 final false test. This keeps the instruction count, scratch registers
 and replay position meaningful at a budget or cancellation boundary.
 
+#### How a branch can carry a data label
+
+A program can disclose something about a file without printing any
+of its bytes. In this example the only value added to `alarms` is the
+constant one. The choice to add it depends on an input row.
+
+```js
+const fs = require('node:fs');
+const rows = fs.readFileSync('events.txt', 'utf8').split('\n');
+let alarms = 0;
+for (let i = 0; i < rows.length; i++) {
+    if (rows[i] === 'down') alarms++;
+}
+console.log(alarms);
+```
+
+In an initialized project with permission to read `events.txt`, save
+the program as `alarms.cjs`. With four input lines containing `up`,
+`down`, `up` and `down`, running
+`franken-node run alarms.cjs --frozen-modules --console-only` prints
+`2` under the balanced profile. The host sees one read. Repeating the
+four lines 256 times produces 512 alarms and still requires one read.
+A fresh run reads the current file. A replay of a captured run uses
+the observed bytes even if the file now contains a different sequence.
+
+The interpreter tracks the label on a branch condition. For a
+non-public condition it joins that label with the current execution
+context. Assignments made under the branch carry the resulting label,
+so a confidentiality check on an output can account for the decision
+that produced it. The label on a stored result survives the end of
+the branch.
+
+To find where the paths meet, the interpreter models possible jumps,
+fallthrough, exception handlers and exits as a control-flow graph.
+The first point every path from the branch to the exit must pass
+through is its **immediate postdominator**. The interpreter finds
+these points by walking the graph backward from a common exit and
+intersecting paths until the answers stabilize. Reaching the join in
+the right call frame ends that branch's influence on subsequent
+instructions. This matters when an independent public message follows
+a decision based on protected data.
+
+Checking many rows uses the same graph. During one dispatch the
+instruction sequence is immutable, so the first labelled branch can
+compute a fingerprint for the whole graph. Later branches reuse it
+to look up their own join points. An invocation of another module
+has its own fingerprint. The interpreter can rebuild an evicted table
+from the instructions. It always reads the condition and its current
+label again.
+
 #### Which names and prototypes survive a call
 
 In a named function expression the inner name refers to the function
