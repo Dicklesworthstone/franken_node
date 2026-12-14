@@ -54,6 +54,19 @@ struct LockstepCorpusCase {
     project_files: Option<serde::de::IgnoredAny>,
 }
 
+#[derive(Deserialize)]
+struct LockstepCorpusProbe {
+    schema_version: Option<serde_json::Value>,
+    #[serde(default, rename = "cases", deserialize_with = "corpus_cases_present")]
+    has_cases: bool,
+}
+
+fn corpus_cases_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
 fn extend_bounded(items: &mut Vec<u8>, new_data: &[u8], max_total_bytes: usize) {
     if max_total_bytes == 0 {
         items.clear();
@@ -590,7 +603,8 @@ impl LockstepHarness {
     }
 
     fn resolve_lockstep_corpus_entries(app_path: &Path) -> Result<Option<Vec<PathBuf>>> {
-        let manifest_path = if app_path.is_dir() {
+        let discovered_in_project = app_path.is_dir();
+        let manifest_path = if discovered_in_project {
             app_path.join("manifest.json")
         } else if app_path.file_name().and_then(std::ffi::OsStr::to_str) == Some("manifest.json") {
             app_path.to_path_buf()
@@ -611,12 +625,42 @@ impl LockstepHarness {
                 manifest_path.display()
             )
         })?;
-        let manifest: LockstepCorpusManifest = serde_json::from_slice(&raw).with_context(|| {
+        let probe: LockstepCorpusProbe = serde_json::from_slice(&raw).with_context(|| {
             format!(
                 "invalid lockstep corpus manifest JSON in {}",
                 manifest_path.display()
             )
         })?;
+        // Web applications and other projects also use manifest.json. Only
+        // discover a corpus when its document declares corpus fields. An
+        // explicit manifest operand remains strict, as do malformed documents
+        // and corpus markers with missing or invalid cases.
+        let declares_corpus = probe.has_cases
+            || probe
+                .schema_version
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|schema| schema.starts_with("compat-corpus-"));
+        if discovered_in_project && !declares_corpus {
+            return Ok(None);
+        }
+        // The probe rejects duplicate reserved fields before project fallback.
+        // Deserialize the original bytes to validate every claimed corpus field.
+        let manifest: LockstepCorpusManifest = serde_json::from_slice(&raw).with_context(|| {
+            format!(
+                "invalid lockstep corpus manifest in {}",
+                manifest_path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            matches!(
+                manifest.schema_version.as_deref(),
+                None | Some("compat-corpus-fixture-v1" | "compat-corpus-fixture-v2")
+            ),
+            "unsupported lockstep corpus schema {:?} in {}",
+            manifest.schema_version,
+            manifest_path.display()
+        );
 
         // Corpus mode runs original paths in place. A project manifest needs
         // the corpus runner's per-leg staging of its declared input bytes.
@@ -2899,6 +2943,80 @@ mod tests {
             .verify_lockstep(project.path(), false)
             .unwrap_err();
         assert!(failure.to_string().contains("single project"), "{failure}");
+    }
+
+    #[test]
+    fn application_manifests_do_not_select_corpus_mode() {
+        let project = tempfile::tempdir().unwrap();
+        let entry = project.path().join("server.js");
+        std::fs::write(&entry, "console.log(42);").unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"main":"server.js"}"#,
+        )
+        .unwrap();
+        for document in [
+            r#"{"name":"Example app","start_url":"/","display":"standalone"}"#,
+            r#"{"schema_version":"example-app-v1","assets":["index.html"]}"#,
+        ] {
+            std::fs::write(project.path().join("manifest.json"), document).unwrap();
+            assert!(
+                LockstepHarness::resolve_lockstep_corpus_entries(project.path())
+                    .unwrap()
+                    .is_none(),
+                "application manifest must preserve project entry selection: {document}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_manifest_operands_still_require_a_valid_corpus() {
+        let project = tempfile::tempdir().unwrap();
+        let manifest = project.path().join("manifest.json");
+        std::fs::write(&manifest, r#"{"name":"Example app","start_url":"/"}"#).unwrap();
+        let error = LockstepHarness::resolve_lockstep_corpus_entries(&manifest).unwrap_err();
+        assert!(format!("{error:#}").contains("missing field `cases`"));
+    }
+
+    #[test]
+    fn malformed_or_declared_corpora_never_fall_back_to_project_execution() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("index.js"), "console.log(42);").unwrap();
+        for document in [
+            r#"{"name":"unfinished""#,
+            r#"{"cases":[]}"#,
+            r#"{"cases":null}"#,
+            r#"{"schema_version":"compat-corpus-fixture-v1"}"#,
+            r#"{"schema_version":"compat-corpus-fixture-v99","cases":[]}"#,
+            r#"{"schema_version":"unrecognized","cases":[]}"#,
+            r#"{"cases":[],"cases":[{"id":"app","file":"index.js"}]}"#,
+            r#"{"cases":[],"cases":null}"#,
+            r#"{"schema_version":"compat-corpus-fixture-v1","schema_version":"example-app-v1"}"#,
+            r#"{"schema_version":"example-app-v1","schema_version":"compat-corpus-fixture-v1"}"#,
+        ] {
+            std::fs::write(project.path().join("manifest.json"), document).unwrap();
+            assert!(
+                LockstepHarness::resolve_lockstep_corpus_entries(project.path()).is_err(),
+                "invalid corpus must remain an error: {document}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_and_versioned_single_file_corpora_remain_supported() {
+        let project = tempfile::tempdir().unwrap();
+        let entry = project.path().join("case.js");
+        std::fs::write(&entry, "console.log(42);").unwrap();
+        for document in [
+            r#"{"cases":[{"id":"case","file":"case.js"}]}"#,
+            r#"{"schema_version":"compat-corpus-fixture-v1","cases":[{"id":"case","file":"case.js"}]}"#,
+        ] {
+            std::fs::write(project.path().join("manifest.json"), document).unwrap();
+            assert_eq!(
+                LockstepHarness::resolve_lockstep_corpus_entries(project.path()).unwrap(),
+                Some(vec![entry.clone()])
+            );
+        }
     }
 
     #[test]
