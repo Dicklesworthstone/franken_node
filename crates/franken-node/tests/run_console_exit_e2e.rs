@@ -4956,6 +4956,44 @@ fn native_script_goal_matches_literal_and_escaped_unicode_identifiers() {
 }
 
 #[test]
+fn native_script_goal_keeps_calls_across_expression_braces_and_async_line_breaks() {
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("calls.js", source)], "calls.js", |_, command| {
+            command.arg("--script");
+        })
+    };
+    let success = run(r#"var answer = function twice(n) { return n * 2 }
+(21)
+var lookup = { answer }
+["answer"]
+console.log(lookup)
+function async(n) { return n + 1 }
+var result = async
+(41)
+var arrow = (n) => { return n + 1 }
+(41)
+var saved = function() { return 7 };
+(3)
+console.log(result, typeof arrow, typeof saved)
+var record = function f(o) {o.x=1;return o;}
+/* the next line supplies the argument */
+(new Object()).x
+console.log(record)"#);
+    assert_eq!(success.exit_code, Some(0), "{}", success.stderr);
+    assert_eq!(success.stdout, "42\n42 function function\n1\n");
+    for gap in ["\n", "\r", "\u{2028}", "\u{2029}", "/*\n*/"] {
+        let refusal = run(&format!("console.log(123); var f = async{gap}(x) => x;"));
+        assert_ne!(refusal.exit_code, Some(0), "{gap:?}");
+        assert!(refusal.stdout.is_empty(), "{}", refusal.stdout);
+        assert!(
+            refusal.stderr.contains("ERR_MODULE_ENGINE_PARSE"),
+            "{}",
+            refusal.stderr
+        );
+    }
+}
+
+#[test]
 fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
     for (name, source, expected) in [
         ("bad.js", "console.log(123); return;", "parse"),

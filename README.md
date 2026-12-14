@@ -5194,6 +5194,36 @@ escape with its literal spelling changes the file's digest even when
 the program still prints 42. A verifier can therefore distinguish
 the two source files without assigning different meanings to the names.
 
+#### When the next line supplies an argument
+
+Save this program as `calls.js` and run `franken-node run calls.js --script`
+from an initialized project. It prints `42`.
+
+```js
+var answer = function twice(n) { return n * 2 }
+(21)
+var lookup = { answer }
+["answer"]
+console.log(lookup)
+```
+
+The first closing brace completes a function expression. The next
+line calls it, so `answer` holds the return value. The second closing
+brace completes an object literal. The bracket on the next line reads
+the property named `answer`. Put a semicolon after that second brace
+and `lookup` holds the whole object. The bracketed line then constructs
+an array whose value the program discards.
+
+The parser tracks which statement owns a closing brace while it scans
+the line. A function declaration or an ordinary block ends there. A
+block-bodied arrow needs parentheses around the arrow to call it
+immediately. One more distinction matters for `async`. A function named
+`async` can take an argument list on the following line, but a line
+break between the modifier and the parameters of an async arrow is a
+syntax error. The parser keeps that break until it sees what follows
+the closing parenthesis. This also applies to a break inside a block
+comment, even when both sides of the comment contain code.
+
 #### When a dynamic scope only looks up data
 
 In a non-strict JavaScript script, `with (point) { x += 1 }` can change
