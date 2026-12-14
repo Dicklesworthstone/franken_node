@@ -5017,6 +5017,14 @@ console.log(JSON.stringify(row.values));
 pair.push(row);
 try { JSON.stringify(row); }
 catch (error) { console.log(error.name); }
+const first = { id: 1, items: [7] };
+const second = { id: undefined, items: first };
+const third = { label: 'sale', items: [8] };
+const batch = [first, second, third, first];
+console.log(JSON.stringify(batch));
+first.items.push(second);
+try { JSON.stringify(batch); }
+catch (error) { console.log(error.name); }
 "#,
     )
     .unwrap();
@@ -5037,6 +5045,8 @@ catch (error) { console.log(error.name); }
 [8,"XY",""] [9,"ab\tcd","123456","1234567"]
 {"r":4,"id":2,"values":[null,[0,1.25,null],"a\"b",[0,1.25,null]]}
 [null,[0,9,null],"a\"b",[0,9,null]]
+TypeError
+[{"id":1,"items":[7]},{"items":{"id":1,"items":[7]}},{"label":"sale","items":[8]},{"id":1,"items":[7]}]
 TypeError
 "#
     );

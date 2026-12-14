@@ -7858,6 +7858,44 @@ bracket can reach that boundary before the next value check. Keeping
 that distinction makes a tight instruction budget behave the same
 whether the array fits in one pass or needs a traversal frame.
 
+#### Why a shared record can appear twice
+
+A batch often contains a record on its own and a second record that
+refers to it. Treating every repeated object as a cycle would reject
+such a batch. You can see the difference with `batch.cjs` and
+`franken-node run batch.cjs --frozen-modules`.
+
+```js
+const first = { id: 1, items: [7] };
+const second = { id: undefined, items: first };
+const third = { label: 'sale', items: [8] };
+const batch = [first, second, third, first];
+console.log(JSON.stringify(batch));
+first.items.push(second);
+try { JSON.stringify(batch); }
+catch (error) { console.log(error.name); }
+```
+
+```text
+[{"id":1,"items":[7]},{"items":{"id":1,"items":[7]}},{"label":"sale","items":[8]},{"id":1,"items":[7]}]
+TypeError
+```
+
+The serializer walks the data depth first. Its stack records the path
+from the root to the current value. Finishing the first record takes it
+off that path, so the second record can refer back to it. The call to
+`push` creates a path from `first` through its array to `second` and back
+to `first` while the first visit is still active.
+
+The first two records have the same keys in the same order. For plain
+records with a shared shape descriptor, the engine can keep those keys
+in a stack slot between visits. Each visit starts with a fresh position
+and reads the current object's values. That is why the second record
+omits `id` and starts directly with `items`. The third record has the
+same number of fields but a different descriptor, so it gets its own
+key order. Accessors and custom `toJSON` methods take the general path
+where property reads can execute JavaScript.
+
 ### What a second invocation can reuse
 
 A command-line tool that opens a file pays for more than the read. The
