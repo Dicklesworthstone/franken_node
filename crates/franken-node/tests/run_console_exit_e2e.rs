@@ -4865,6 +4865,47 @@ console.log(before, values.join(','), trace, rows.next().done);
 }
 
 #[test]
+fn native_uri_decoding_replays_reserved_spelling_and_malformed_escapes() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("escapes.cjs"),
+        r#"const value = "u%2Fv%3fw%3D%F0%9F%9A%80%2520";
+console.log(decodeURI(value));
+console.log(decodeURIComponent(value));
+const raw = "\uD800%2f%41\uDC00";
+const part = decodeURIComponent(raw);
+console.log(part.length, part.charCodeAt(0), part.charCodeAt(3));
+let errors = 0;
+for (const bad of ["%+1", "%c0%80", "%ED%A0%80", "%F4%90%80%80", "%E2\uD800%82%AC"]) {
+    try { decodeURIComponent(bad); }
+    catch (e) { if (e instanceof URIError) errors++; }
+}
+console.log(errors);
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "escapes.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "u%2Fv%3fw%3D🚀%20\nu/v?w=🚀%20\n4 55296 56320\n5\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_array_length_replays_iteration_and_partial_deletion_at_the_index_limit() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
