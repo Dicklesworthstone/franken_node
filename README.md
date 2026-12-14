@@ -5227,6 +5227,45 @@ arguments and the pending promise while guest code runs, including
 across collection. A thrown JavaScript value keeps its identity and
 data label. An exhausted instruction budget still stops the execution.
 
+#### See when asynchronous cleanup finishes
+
+When a job acquires several resources, each cleanup can return a
+plain value, a promise or an object with a callable `then`. An
+`AsyncDisposableStack` waits for the most recently registered cleanup
+before invoking the previous one. That ordering matters when, for
+example, a buffered writer needs to flush before its output closes.
+
+Save this as `release.js` and run
+`franken-node run release.js --script --console-only` on the Node 26
+target.
+
+```js
+const events = [];
+const stack = new AsyncDisposableStack();
+stack.defer(() => { events.push("last"); return 19; });
+stack.use(null);
+stack.defer(() => ({
+    get then() {
+        events.push("get");
+        return resolve => { events.push("call"); resolve(1); };
+    }
+}));
+const pending = stack.disposeAsync();
+events.push("caller");
+pending.then(
+    value => console.log(value, events.join(","), stack.disposed),
+    reason => console.log("rejected", reason.name, reason.message)
+);
+```
+
+The line reads `undefined get,caller,call,last true`. The top cleanup
+returns an object whose `then` getter runs immediately. The caller
+gets the pending promise before the job invokes the returned function.
+The null resource still introduces an asynchronous step. The first
+cleanup registered runs last and returns a number. The stack waits for
+that result and fulfills with `undefined`. Its `disposed` flag prevents
+another call from releasing the same resources twice.
+
 #### Read one field from two log formats
 
 A log collector may see both `level=warn` and `[info]`. Give the field

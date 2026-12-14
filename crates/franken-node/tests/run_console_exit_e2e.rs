@@ -5524,6 +5524,50 @@ Promise.all([bill, invalid.catch(error => error.name)])
 }
 
 #[test]
+fn native_async_disposal_preserves_reaction_order_through_replay() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("release.js"),
+        r#"const events = [];
+const stack = new AsyncDisposableStack();
+stack.defer(() => { events.push("last"); return 19; });
+stack.use(null);
+stack.defer(() => ({
+    get then() {
+        events.push("get");
+        return resolve => { events.push("call"); resolve(1); };
+    }
+}));
+const pending = stack.disposeAsync();
+events.push("caller");
+pending.then(
+    value => console.log(value, events.join(","), stack.disposed),
+    reason => console.log("rejected", reason.name, reason.message)
+);"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "release.js",
+            "--script",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "undefined get,caller,call,last true\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_disjoint_capture_names_keep_utf16_offsets_through_replay() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
