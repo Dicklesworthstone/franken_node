@@ -5306,6 +5306,23 @@ try { console.log(neverDeclared); } catch (e) { console.log(e.name); }"#,
 }
 
 #[test]
+fn native_realm_global_seed_preserves_symbol_aliases_and_attributes() {
+    assert_script_output_and_replay(
+        "globals.js",
+        r#"const keys = Object.getOwnPropertyNames(globalThis);
+const d = Object.getOwnPropertyDescriptor(globalThis, "Symbol");
+console.log(keys.indexOf("Symbol") === keys.lastIndexOf("Symbol"),
+            d.value === Symbol, d.writable, d.enumerable, d.configurable);
+const original = Symbol;
+globalThis.Symbol = 37;
+console.log(Symbol, globalThis.Symbol, Object.keys(globalThis).includes("Symbol"));
+globalThis.Symbol = original;
+console.log(typeof Symbol.iterator, Symbol === original);"#,
+        "true true true false true\n37 37 false\nsymbol true\n",
+    );
+}
+
+#[test]
 fn native_script_global_arithmetic_replays_a_mid_loop_accessor() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
@@ -5610,6 +5627,20 @@ async function copy() {
 }
 copy().catch(e => console.log(log.join(","), e));"#,
         "close 42\n",
+    );
+}
+
+#[test]
+fn native_array_from_replays_numeric_callbacks_across_samples() {
+    assert_script_output_and_replay(
+        "offsets.js",
+        r#"const offsets = Array.from({length: 2049}, (_, i) => 37 * i + 5);
+console.log(offsets[0], offsets[1024], offsets[2048]);
+const signed = Array.from(offsets, (x, i) => i % 2 ? -x : x);
+console.log(signed[1], signed[2], signed[2047], signed.length);
+const ratios = Array.from([1, 2, 0, -0], x => 1 / x);
+console.log(ratios.join(","));"#,
+        "5 37893 75781\n-42 79 -75744 2049\n1,0.5,Infinity,-Infinity\n",
     );
 }
 

@@ -7040,6 +7040,42 @@ binding IDs, unusual UTF-16 strings, negative zero and floating-point
 bit patterns. Matching console text alone would miss a changed module
 digest, which can break replay even for an otherwise correct program.
 
+#### How a realm gets its globals
+
+Startup builds a global object before the first guest instruction can
+read it. Several groups of built-ins contribute to this object. For
+example, `Symbol` has a position among the initial properties and also
+appears in the list of constructors. A property has one position in
+the result, determined by its first occurrence.
+
+The engine computes the ordered list of unique names once per process.
+For each realm it looks up the values that the selected target exposes.
+This lets the object allocator build a single layout with slots in
+insertion order. Keeping every intermediate layout would copy the
+first key once per property, the second almost as often, and so on.
+The shared list contains no guest values. Replacing a global in one
+realm leaves the initial values in another realm alone.
+
+Save this as `globals.js` and run
+`franken-node run globals.js --script --console-only`.
+
+```js
+const keys = Object.getOwnPropertyNames(globalThis);
+const d = Object.getOwnPropertyDescriptor(globalThis, "Symbol");
+console.log(keys.indexOf("Symbol") === keys.lastIndexOf("Symbol"),
+            d.value === Symbol, d.writable, d.enumerable, d.configurable);
+const original = Symbol;
+globalThis.Symbol = 37;
+console.log(Symbol, globalThis.Symbol, Object.keys(globalThis).includes("Symbol"));
+globalThis.Symbol = original;
+console.log(typeof Symbol.iterator, Symbol === original);
+```
+
+The first line prints `true true true false true`. The built-in is
+writable and configurable, and enumeration skips it. The second line
+prints `37 37 false`, showing how a bare name follows a write through
+`globalThis`. Restoring the original value produces `symbol true`.
+
 #### Following a mutation through shared objects
 
 Consider two objects that hold references to the same array.
@@ -7361,6 +7397,34 @@ the outgoing call, drops extra argument slots and clears the values and
 security labels before retaining the storage for another call. A bounded
 pool keeps at most two spare register files. A nested mapper can throw
 and unwind without exposing that storage to the next callback.
+
+For a sequence of numeric offsets the interesting work is the arithmetic
+inside each callback. Save this as `offsets.js` and run
+`franken-node run offsets.js --script --console-only`.
+
+```js
+const offsets = Array.from({length: 2049}, (_, i) => 37 * i + 5);
+console.log(offsets[0], offsets[1024], offsets[2048]);
+const signed = Array.from(offsets, (x, i) => i % 2 ? -x : x);
+console.log(signed[1], signed[2], signed[2047], signed.length);
+const ratios = Array.from([1, 2, 0, -0], x => 1 / x);
+console.log(ratios.join(","));
+```
+
+The first line prints `5 37893 75781`. The alternating signs on the
+second line give `-42 79 -75744 2049`. The third line prints
+`1,0.5,Infinity,-Infinity`. The last two values expose a distinction
+between positive and negative zero that an integer-only shortcut can lose.
+
+The interpreter can evaluate a short sequence of register operations
+while leaving the caller in place. It checks the callable's origin,
+public labels, callback depth and the space that an ordinary saved
+frame would need. A small local register file holds tentative values.
+A completed return commits the result and charges the guest instructions
+and register writes. A callback that needs a property lookup, a captured
+variable, a cancellation check or a sampled call runs through the
+ordinary dispatcher. Keeping the decision inside the visit means the
+next element still comes from the live input.
 
 #### How a counted loop can do less work on the host
 
