@@ -4260,6 +4260,30 @@
       "justification": "External federation typed contract and service interchange module (bd-3gwi: Contribution-weighted intelligence access policy and reciprocity controls (10.19).)."
     },
     {
+      "path": "crates/franken-node/src/federation/atc_secure_aggregation.rs",
+      "kind": "file",
+      "consumer": "federation external verifier/federation interchange surface",
+      "cfg_gate": "inherited: #[cfg(feature = \"advanced-features\")]",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "domain_plane_contract",
+      "substrates": [
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "fastapi_rust",
+          "plane": "service",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "cfg:inherited: #[cfg(feature = \"advanced-features\")]"
+      ],
+      "justification": "External federation typed contract and service interchange module (bd-ukh7/bd-2ozr/bd-1eot: ATC privacy envelope, poisoning-resilient aggregation, and urgent routing (10.19).)."
+    },
+    {
       "path": "crates/franken-node/src/federation/atc_signal_extractor.rs",
       "kind": "file",
       "consumer": "federation external verifier/federation interchange surface",
@@ -8468,6 +8492,23 @@
       "justification": "Security policy, capability, or containment enforcement surface (bd-274s: Deterministic Bayesian adversary graph.)."
     },
     {
+      "path": "crates/franken-node/src/security/adversary_graph_federated_priors.rs",
+      "kind": "file",
+      "consumer": "runtime policy gates, SSRF/IFC/sandbox guards, and quarantine monitors",
+      "cfg_gate": "default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "domain_plane_contract",
+      "substrates": [
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [],
+      "justification": "Security policy, capability, or containment enforcement surface (bd-253o: Integrate ATC global priors into Bayesian adversary graph and risk scoring.)."
+    },
+    {
       "path": "crates/franken-node/src/security/blake3_adapter.rs",
       "kind": "file",
       "consumer": "runtime policy gates, SSRF/IFC/sandbox guards, and quarantine monitors",
@@ -8689,6 +8730,23 @@
       "justification": "Security policy, capability, or containment enforcement surface (Unified evolution-risk scorer (bd-1jpc, section 10.21).)."
     },
     {
+      "path": "crates/franken-node/src/security/bpet/hazard_model.rs",
+      "kind": "file",
+      "consumer": "runtime policy gates, SSRF/IFC/sandbox guards, and quarantine monitors",
+      "cfg_gate": "default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "domain_plane_contract",
+      "substrates": [
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [],
+      "justification": "Security policy, capability, or containment enforcement surface (bd-1b9x: Discrete-time proportional-hazard survival model for BPET compromise propensity (10.21).)."
+    },
+    {
       "path": "crates/franken-node/src/security/bpet/mod.rs",
       "kind": "file",
       "consumer": "runtime policy gates, SSRF/IFC/sandbox guards, and quarantine monitors",
@@ -8721,6 +8779,23 @@
       ],
       "evidence": [],
       "justification": "Security policy, capability, or containment enforcement surface (Deterministic BPET phenotype feature extraction.)."
+    },
+    {
+      "path": "crates/franken-node/src/security/bpet/regime_shift_detector.rs",
+      "kind": "file",
+      "consumer": "runtime policy gates, SSRF/IFC/sandbox guards, and quarantine monitors",
+      "cfg_gate": "default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "domain_plane_contract",
+      "substrates": [
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [],
+      "justification": "Security policy, capability, or containment enforcement surface (bd-2lll: Changepoint and regime-shift detection layer for BPET trajectories (10.21).)."
     },
     {
       "path": "crates/franken-node/src/security/bpet/trust_surface_integration.rs",
@@ -8959,6 +9034,23 @@
       ],
       "evidence": [],
       "justification": "Security policy, capability, or containment enforcement surface (Trust barrier primitives and policy wiring for the DGIS enforcement layer (bd-1tnu).)."
+    },
+    {
+      "path": "crates/franken-node/src/security/dgis/cascade_economics.rs",
+      "kind": "file",
+      "consumer": "runtime policy gates, SSRF/IFC/sandbox guards, and quarantine monitors",
+      "cfg_gate": "default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "domain_plane_contract",
+      "substrates": [
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [],
+      "justification": "Security policy, capability, or containment enforcement surface (bd-19k2: Expected-loss cascade economics and ROI-aware mitigation ranking (10.20).)."
     },
     {
       "path": "crates/franken-node/src/security/dgis/contagion_graph.rs",
@@ -12259,21 +12351,21 @@
   ],
   "unmapped_modules": [],
   "coverage_summary": {
-    "module_count": 579,
+    "module_count": 584,
     "directory_count": 40,
-    "file_count": 539,
+    "file_count": 544,
     "planes": {
       "presentation": 42,
       "persistence": 255,
-      "model": 468,
-      "service": 198
+      "model": 473,
+      "service": 199
     },
     "substrates": {
       "frankentui": 42,
       "frankensqlite": 255,
-      "sqlmodel_rust": 468,
-      "fastapi_rust": 198
+      "sqlmodel_rust": 473,
+      "fastapi_rust": 199
     }
   },
-  "map_digest": "sha256:210baf4594d4fb7319b937cc42ffd6a233f8e03d6dc087ea9312cd29771921bf"
+  "map_digest": "sha256:1781dd275b9dbb0b70e61640c4d6cc38118fa6b71fed8dc87bb27c9d0586c06f"
 }
