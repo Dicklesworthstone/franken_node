@@ -1,0 +1,5 @@
+scenario_name,snapshot_version,current_version,max_replay_ops,replay_distance_ops,within_bound,every_updates_trigger,every_bytes_trigger,policy_audit_recorded
+within_bounds,10,60,100,50,true,100,65536,true
+at_boundary,10,110,100,100,true,100,65536,true
+exceeded,10,200,100,190,false,100,65536,true
+no_replay_needed,50,50,100,0,true,100,65536,true

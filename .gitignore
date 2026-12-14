@@ -17,6 +17,8 @@ fuzz/target/
 
 # Logs and transient outputs
 *.log
+!artifacts/10.13/rollout_state_replay.log
+!artifacts/section_10_13/bd-1rk/rollout_state_replay.log
 *.tmp
 *.bak
 

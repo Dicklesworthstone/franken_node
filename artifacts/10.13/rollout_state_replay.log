@@ -1,0 +1,12 @@
+# bd-1rk Rollout State Replay & Health Gate Conformance Log
+# Contract: docs/specs/section_10_13/bd-1rk_contract.md
+# Implementation: crates/franken-node/src/connector/health_gate.rs, crates/franken-node/src/connector/rollout_state.rs
+# Integration Suite: tests/integration/lifecycle_health_gate.rs
+
+[REPLAY] case=activation_blocked_by_failing_health_gate phase=shadow->canary health_gate=FAIL outcome=BLOCKED error=HEALTH_GATE_REQUIRED status=PASS
+[REPLAY] case=activation_permitted_with_passing_gate phase=canary->active health_gate=PASS rollout_epoch=2 outcome=ACTIVATED status=PASS
+[REPLAY] case=stale_write_rejected persisted_version=3 attempted_version=2 error=ROLLOUT_STALE_WRITE outcome=REJECTED status=PASS
+[REPLAY] case=replay_catches_state_mismatch expected_phase=active replayed_phase=canary error=ROLLOUT_REPLAY_MISMATCH outcome=DETECTED status=PASS
+[REPLAY] case=restart_failover_determinism phase=active version=4 digest_match=true outcome=REPRODUCED status=PASS
+
+SUMMARY: 5/5 rollout-state replay scenarios verified; verdict=PASS

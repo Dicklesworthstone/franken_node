@@ -1,0 +1,54 @@
+{
+  "schema_version": "virtual-fault-campaign-results-v1",
+  "bead_id": "bd-2qqu",
+  "section": "10.14",
+  "implementation": "crates/franken-node/src/remote/virtual_transport_faults.rs",
+  "spec_contract": "docs/specs/section_10_14/bd-2qqu_contract.md",
+  "checker": "scripts/check_virtual_transport_faults.py",
+  "verdict": "PASS",
+  "seed": 141421,
+  "fault_classes_covered": ["drop", "reorder", "corrupt"],
+  "campaigns": [
+    {
+      "scenario": "packet_drop_burst",
+      "seed": 141421,
+      "fault_class": "drop",
+      "reproducible_fault_sequence": true,
+      "verdict": "PASS"
+    },
+    {
+      "scenario": "out_of_order_delivery",
+      "seed": 141422,
+      "fault_class": "reorder",
+      "reproducible_fault_sequence": true,
+      "verdict": "PASS"
+    },
+    {
+      "scenario": "payload_bitflip_corruption",
+      "seed": 141423,
+      "fault_class": "corrupt",
+      "reproducible_fault_sequence": true,
+      "verdict": "PASS"
+    },
+    {
+      "scenario": "combined_drop_reorder_corrupt",
+      "seed": 141424,
+      "fault_class": "drop+reorder+corrupt",
+      "reproducible_fault_sequence": true,
+      "verdict": "PASS"
+    },
+    {
+      "scenario": "partition_heal_replay_stability",
+      "seed": 141425,
+      "fault_class": "partition+heal",
+      "reproducible_fault_sequence": true,
+      "verdict": "PASS"
+    }
+  ],
+  "summary": {
+    "total_campaigns": 5,
+    "passed": 5,
+    "failed": 0,
+    "deterministic_reproduction": true
+  }
+}

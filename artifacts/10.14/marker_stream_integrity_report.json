@@ -1,0 +1,45 @@
+{
+  "schema_version": "marker-stream-integrity-report-v1",
+  "bead_id": "bd-126h",
+  "section": "10.14",
+  "implementation": "crates/franken-node/src/control_plane/marker_stream.rs",
+  "conformance_suite": "tests/conformance/marker_stream_invariants.rs",
+  "spec_contract": "docs/specs/section_10_14/bd-126h_contract.md",
+  "checker": "scripts/check_marker_stream.py",
+  "verdict": "PASS",
+  "invariants_checked": [
+    "INV-MARKER-APPEND-ONLY",
+    "INV-MARKER-DENSE-SEQ",
+    "INV-MARKER-HASH-CHAIN",
+    "INV-MARKER-TORN-TAIL-RECOVERY",
+    "INV-MARKER-ALERT-ON-BREAK"
+  ],
+  "scenarios": [
+    {
+      "name": "dense_append_and_hash_chain",
+      "markers_appended": 8,
+      "dense_sequence_contiguous": true,
+      "hash_chain_verified": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "torn_tail_deterministic_recovery",
+      "truncated_tail_bytes": 19,
+      "recovered_valid_prefix": 7,
+      "deterministic_across_replays": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "tampered_link_hard_alert",
+      "corrupted_seq": 3,
+      "alert_emitted": true,
+      "fail_closed": true,
+      "verdict": "PASS"
+    }
+  ],
+  "summary": {
+    "total_scenarios": 3,
+    "passed": 3,
+    "failed": 0
+  }
+}

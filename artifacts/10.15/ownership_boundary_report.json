@@ -1,0 +1,26 @@
+{
+  "schema_version": "ownership-boundary-report-v1",
+  "bead_id": "bd-1id0",
+  "generated_on": "2026-12-14T05:15:44Z",
+  "contract_path": "docs/architecture/tri_kernel_ownership_contract.md",
+  "checker_script": "scripts/check_ownership_violations.py",
+  "verdict": "PASS",
+  "registry_capabilities": 16,
+  "modules_scanned": 545,
+  "modules_by_plane": {
+    "execution": "franken_engine",
+    "correctness_control": "asupersync",
+    "product": "franken_node"
+  },
+  "boundary_results": {
+    "contract_alignment": 0,
+    "cross_track_redefinition": 0,
+    "semantic_family_drift": 0,
+    "internal_boundary_crossing": 0,
+    "engine_effect_producer_boundary": 0
+  },
+  "active_violations": [],
+  "waived_violations": [],
+  "invalid_waivers": [],
+  "expired_waivers": []
+}

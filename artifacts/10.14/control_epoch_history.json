@@ -1,0 +1,48 @@
+{
+  "schema_version": "control-epoch-history-v1",
+  "bead_id": "bd-3hdv",
+  "section": "10.14",
+  "implementation": "crates/franken-node/src/control_plane/control_epoch.rs",
+  "spec_contract": "docs/specs/section_10_14/bd-3hdv_contract.md",
+  "checker": "scripts/check_control_epoch.py",
+  "verdict": "PASS",
+  "invariants": [
+    "INV-EPOCH-MONOTONIC",
+    "INV-EPOCH-DURABLE",
+    "INV-EPOCH-NO-REGRESSION",
+    "INV-EPOCH-SIGNED-TRANSITION"
+  ],
+  "transitions": [
+    {
+      "seq": 1,
+      "previous_epoch": 0,
+      "next_epoch": 1,
+      "manifest_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+      "accepted": true,
+      "event_code": "EPOCH_ADVANCE_COMMITTED"
+    },
+    {
+      "seq": 2,
+      "previous_epoch": 1,
+      "next_epoch": 2,
+      "manifest_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+      "accepted": true,
+      "event_code": "EPOCH_ADVANCE_COMMITTED"
+    },
+    {
+      "seq": 3,
+      "previous_epoch": 2,
+      "next_epoch": 1,
+      "manifest_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+      "accepted": false,
+      "error_code": "EPOCH_REGRESSION",
+      "event_code": "EPOCH_REGRESSION_REJECTED"
+    }
+  ],
+  "summary": {
+    "current_epoch": 2,
+    "accepted_advances": 2,
+    "rejected_regressions": 1,
+    "durable_recovery_verified": true
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "schema_version": "transition-abort-events-v1",
+  "bead_id": "bd-1vsr",
+  "section": "10.14",
+  "implementation": "crates/franken-node/src/control_plane/transition_abort.rs",
+  "spec_contract": "docs/specs/section_10_14/bd-1vsr_contract.md",
+  "checker": "scripts/check_transition_abort.py",
+  "verdict": "PASS",
+  "invariants": [
+    "INV-ABORT-NO-PARTIAL",
+    "INV-ABORT-ALL-NOTIFIED",
+    "INV-ABORT-FORCE-EXPLICIT",
+    "INV-ABORT-FORCE-SCOPED",
+    "INV-ABORT-FORCE-AUDITED",
+    "INV-ABORT-FORCE-BOUNDED"
+  ],
+  "events": [
+    {
+      "transition_id": "tx-abort-timeout-001",
+      "reason": "Timeout",
+      "force_policy_applied": false,
+      "participants_notified": 4,
+      "partial_state_detected": false,
+      "committed_epoch": 2
+    },
+    {
+      "transition_id": "tx-abort-cancel-002",
+      "reason": "Cancellation",
+      "force_policy_applied": false,
+      "participants_notified": 4,
+      "partial_state_detected": false,
+      "committed_epoch": 2
+    },
+    {
+      "transition_id": "tx-force-scoped-003",
+      "reason": "ParticipantFailure",
+      "force_policy_applied": true,
+      "force_policy_scoped": true,
+      "force_policy_audited": true,
+      "participants_notified": 4,
+      "partial_state_detected": false,
+      "committed_epoch": 3
+    }
+  ],
+  "summary": {
+    "total_events": 3,
+    "default_aborts": 2,
+    "audited_force_transitions": 1,
+    "partial_states": 0
+  }
+}

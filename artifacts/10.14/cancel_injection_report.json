@@ -1,0 +1,63 @@
+{
+  "schema_version": "cig-v1.0",
+  "bead_id": "bd-876n",
+  "section": "10.14",
+  "framework_source": "crates/franken-node/src/control_plane/cancellation_injection.rs",
+  "lab_suite": "tests/lab/control_cancellation_injection.rs",
+  "spec_contract": "docs/specs/section_10_14/bd-876n_contract.md",
+  "checker": "scripts/check_cancellation_injection.py",
+  "downstream_adoption_report": "artifacts/10.15/control_cancel_injection_report.json",
+  "verdict": "PASS",
+  "workflows": [
+    {
+      "name": "connector_lifecycle",
+      "module": "crates/franken-node/src/connector/lifecycle.rs",
+      "injection_points_count": 6,
+      "all_pass": true,
+      "invariants_checked": ["leak_free", "halfcommit_free", "quiescence_safe"]
+    },
+    {
+      "name": "rollout_transition",
+      "module": "crates/franken-node/src/connector/rollout_state.rs",
+      "injection_points_count": 5,
+      "all_pass": true,
+      "invariants_checked": ["leak_free", "halfcommit_free", "quiescence_safe"]
+    },
+    {
+      "name": "quarantine_promotion",
+      "module": "crates/franken-node/src/api/fleet_quarantine.rs",
+      "injection_points_count": 5,
+      "all_pass": true,
+      "invariants_checked": ["leak_free", "halfcommit_free", "quiescence_safe"]
+    },
+    {
+      "name": "migration_orchestration",
+      "module": "crates/franken-node/src/connector/lifecycle.rs",
+      "injection_points_count": 6,
+      "all_pass": true,
+      "invariants_checked": ["leak_free", "halfcommit_free", "quiescence_safe"]
+    },
+    {
+      "name": "fencing_acquire",
+      "module": "crates/franken-node/src/connector/fencing.rs",
+      "injection_points_count": 4,
+      "all_pass": true,
+      "invariants_checked": ["leak_free", "halfcommit_free", "quiescence_safe"]
+    },
+    {
+      "name": "health_gate_evaluation",
+      "module": "crates/franken-node/src/connector/health_gate.rs",
+      "injection_points_count": 5,
+      "all_pass": true,
+      "invariants_checked": ["leak_free", "halfcommit_free", "quiescence_safe"]
+    }
+  ],
+  "summary": {
+    "total_workflows": 6,
+    "total_injection_points": 31,
+    "total_passes": 31,
+    "total_failures": 0,
+    "matrix_verdict": "PASS"
+  },
+  "event_codes": ["CIJ-001", "CIJ-002", "CIJ-003", "CIJ-004", "CIJ-005", "CIJ-006"]
+}

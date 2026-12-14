@@ -1,0 +1,39 @@
+{
+  "schema_version": "epoch-barrier-transcripts-v1",
+  "bead_id": "bd-2wsm",
+  "section": "10.14",
+  "implementation": "crates/franken-node/src/control_plane/epoch_transition_barrier.rs",
+  "spec_contract": "docs/specs/section_10_14/bd-2wsm_contract.md",
+  "checker": "scripts/check_epoch_barrier.py",
+  "verdict": "PASS",
+  "transcripts": [
+    {
+      "barrier_id": "barrier-epoch-1-to-2",
+      "from_epoch": 1,
+      "to_epoch": 2,
+      "participants": ["connector_lifecycle", "fleet_quarantine", "trust_registry", "vef_scheduler"],
+      "drain_acks_received": 4,
+      "drain_acks_required": 4,
+      "outcome": "COMMITTED",
+      "partial_transition": false
+    },
+    {
+      "barrier_id": "barrier-epoch-2-to-3-timeout",
+      "from_epoch": 2,
+      "to_epoch": 3,
+      "participants": ["connector_lifecycle", "fleet_quarantine", "trust_registry", "vef_scheduler"],
+      "drain_acks_received": 3,
+      "drain_acks_required": 4,
+      "missing_participants": ["vef_scheduler"],
+      "outcome": "ABORTED_TIMEOUT",
+      "committed_epoch_after_abort": 2,
+      "partial_transition": false
+    }
+  ],
+  "summary": {
+    "total_transcripts": 2,
+    "committed": 1,
+    "aborted_safely": 1,
+    "partial_transitions": 0
+  }
+}
