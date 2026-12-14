@@ -4905,6 +4905,49 @@ console.log(before, values.join(','), trace, rows.next().done);
 }
 
 #[test]
+fn native_packed_json_replays_aliases_shifted_numbers_and_cycles() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("points.cjs"),
+        r#"const pair = [99, -0, 1.25, Infinity];
+pair.shift();
+const row = JSON.parse('{"r":1,"id":2,"\\u0072":4}');
+row.values = [undefined, pair, 'a"b', pair];
+row.note = undefined;
+console.log(JSON.stringify(row));
+pair[1] = 9;
+console.log(JSON.stringify(row.values));
+pair.push(row);
+try { JSON.stringify(row); }
+catch (error) { console.log(error.name); }
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "points.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        r#"{"r":4,"id":2,"values":[null,[0,1.25,null],"a\"b",[0,1.25,null]]}
+[null,[0,9,null],"a\"b",[0,9,null]]
+TypeError
+"#
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_uri_decoding_replays_reserved_spelling_and_malformed_escapes() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(

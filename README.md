@@ -7390,6 +7390,61 @@ the same child incur two edge visits. The visited set prevents a cycle
 from causing endless descent, and keeping the edge order makes a
 budget refusal reproducible.
 
+#### How a packed array becomes JSON
+
+An array such as a list of coordinates or a pair of tags can hold
+its values in consecutive slots. Removing the first element with
+`shift()` can advance the start of the live range. A serializer that
+starts at the beginning of the backing allocation would accidentally
+put the removed point back in the output.
+
+Save this as `points.cjs` and run `franken-node run points.cjs --frozen-modules`.
+
+```js
+const pair = [99, -0, 1.25, Infinity];
+pair.shift();
+const row = JSON.parse('{"r":1,"id":2,"\\u0072":4}');
+row.values = [undefined, pair, 'a"b', pair];
+row.note = undefined;
+console.log(JSON.stringify(row));
+pair[1] = 9;
+console.log(JSON.stringify(row.values));
+pair.push(row);
+try { JSON.stringify(row); }
+catch (error) { console.log(error.name); }
+```
+
+The program prints
+
+```text
+{"r":4,"id":2,"values":[null,[0,1.25,null],"a\"b",[0,1.25,null]]}
+[null,[0,9,null],"a\"b",[0,9,null]]
+TypeError
+```
+
+The two spellings of `r` decode to one key. The second value wins and
+the first occurrence sets the key's position. The array starts with
+negative zero after the shift. Both signs of zero print as `0`.
+Non-finite numbers and `undefined` elements take a `null` slot, while the
+object's `note` field disappears. Serializing the same array twice
+visits its live values twice. Closing a loop through a parent that is
+still being serialized raises a `TypeError`.
+
+For a plain array the engine checks the prototype, labels, length,
+ancestor chain and other conditions that could require an observable
+property access. It can then append consecutive scalar values to the
+output buffer. An upper bound on the space for each value includes
+separators, quotes and escapes. A short array can fit entirely inside
+the space already paid for by its parent.
+
+At a nested object, a possible buffer growth or a work check, the
+traversal resumes at the first unread slot. It remembers whether it
+already wrote an element so that the next comma appears exactly once.
+The output path checks work in intervals of 256 bytes. A closing
+bracket can reach that boundary before the next value check. Keeping
+that distinction makes a tight instruction budget behave the same
+whether the array fits in one pass or needs a traversal frame.
+
 ### What a second invocation can reuse
 
 A command-line tool that opens a file pays for more than the read. The
