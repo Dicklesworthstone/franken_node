@@ -1,0 +1,4 @@
+rank,node_id,mitigation_id,barrier_kind,expected_loss_baseline,expected_loss_avoided,mitigation_cost,net_expected_benefit,roi_ratio
+1,bridge-core,mit-bridge-pin,VerifiedForkPin,24750.00,21037.50,2500.00,18537.50,7.4150
+2,auth-router,mit-auth-firewall,CompositionFirewall,7110.00,5332.50,2000.00,3332.50,1.6663
+3,leaf-util,mit-leaf-sandbox,SandboxEscalation,21.00,10.50,1200.00,-1189.50,-0.9913

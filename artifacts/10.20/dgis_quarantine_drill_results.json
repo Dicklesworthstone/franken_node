@@ -1,0 +1,26 @@
+{
+  "schema_version": "franken-node/dgis-quarantine-drill-results/v1",
+  "bead_id": "bd-2wod",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:40:00Z",
+  "drills": [
+    {
+      "drill_id": "drill-chokepoint-quarantine-001",
+      "target_node": "bridge-core",
+      "barriers_applied": ["CompositionFirewall", "SandboxEscalation"],
+      "containment_verified": true,
+      "rollback_verified": true,
+      "receipt_signed": true,
+      "verdict": "PASS"
+    },
+    {
+      "drill_id": "drill-fork-pin-rollback-002",
+      "target_node": "auth-router",
+      "barriers_applied": ["VerifiedForkPin", "StagedRolloutFence"],
+      "containment_verified": true,
+      "rollback_verified": true,
+      "receipt_signed": true,
+      "verdict": "PASS"
+    }
+  ]
+}

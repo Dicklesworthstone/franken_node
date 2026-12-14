@@ -1,0 +1,31 @@
+{
+  "schema_version": "franken-node/dgis-contagion-simulation-report/v1",
+  "bead_id": "bd-1q38",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:40:00Z",
+  "seed": 42,
+  "deterministic_replay_verified": true,
+  "campaigns": [
+    {
+      "campaign": "xz_style_maintainer_pivot",
+      "unmitigated_compromised_fraction": 0.62,
+      "with_barriers_compromised_fraction": 0.08,
+      "containment_improvement_pct": 87.1,
+      "pass": true
+    },
+    {
+      "campaign": "dependency_confusion_org_overlap",
+      "unmitigated_compromised_fraction": 0.45,
+      "with_barriers_compromised_fraction": 0.05,
+      "containment_improvement_pct": 88.9,
+      "pass": true
+    },
+    {
+      "campaign": "namespace_shadow_typosquat",
+      "unmitigated_compromised_fraction": 0.31,
+      "with_barriers_compromised_fraction": 0.03,
+      "containment_improvement_pct": 90.3,
+      "pass": true
+    }
+  ]
+}

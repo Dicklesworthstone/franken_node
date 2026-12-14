@@ -1,0 +1,43 @@
+{
+  "schema_version": "franken-node/bpet-lineage-snapshot/v1",
+  "bead_id": "bd-3rai",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:41:00Z",
+  "package_name": "pkg-auth-core",
+  "chain_integrity_verified": true,
+  "nodes": [
+    {
+      "version": "1.3.2",
+      "parent_version": null,
+      "maintainer_id": "maint:alice",
+      "signing_key_changed": false,
+      "genome_hash": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "link_hash": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+    },
+    {
+      "version": "1.4.0",
+      "parent_version": "1.3.2",
+      "maintainer_id": "maint:alice",
+      "signing_key_changed": false,
+      "genome_hash": "017cfa8b1089c8bf1b3a82851ab4344f26464922d5ff60777c6d0dbfafac4961",
+      "link_hash": "2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819"
+    },
+    {
+      "version": "1.5.0",
+      "parent_version": "1.4.0",
+      "maintainer_id": "maint:new-owner",
+      "signing_key_changed": true,
+      "genome_hash": "e8dad38c2ad5b74cb2433d8287f3c477617ccfc7883b3794cead43e7f14528b5",
+      "link_hash": "3a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829"
+    }
+  ],
+  "handover_events": [
+    {
+      "from_version": "1.4.0",
+      "to_version": "1.5.0",
+      "previous_maintainer": "maint:alice",
+      "new_maintainer": "maint:new-owner",
+      "signing_key_changed": true
+    }
+  ]
+}

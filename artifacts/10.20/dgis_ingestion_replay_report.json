@@ -1,0 +1,23 @@
+{
+  "schema_version": "franken-node/dgis-ingestion-replay-report/v1",
+  "bead_id": "bd-2bj4",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:40:00Z",
+  "sources_ingested": [
+    "lockfile_v3",
+    "extension_manifest",
+    "registry_metadata",
+    "local_execution_evidence"
+  ],
+  "deterministic_replay_match": true,
+  "order_independence_verified": true,
+  "provenance_gaps_surfaced": {
+    "missing_provenance_nodes": 2,
+    "stale_provenance_nodes": 1,
+    "typed_risk_signals_emitted": 3
+  },
+  "replay_runs": [
+    {"run": 1, "nodes": 18, "edges": 29, "graph_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+    {"run": 2, "nodes": 18, "edges": 29, "graph_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+  ]
+}

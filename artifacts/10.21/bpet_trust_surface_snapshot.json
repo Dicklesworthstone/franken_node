@@ -1,0 +1,29 @@
+{
+  "schema_version": "franken-node/bpet-trust-surface-snapshot/v1",
+  "bead_id": "bd-232t",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:41:00Z",
+  "entries": [
+    {
+      "package_name": "pkg-stable-util",
+      "trust_card_propensity_band": "low",
+      "adversary_graph_prior_boost": 0.01,
+      "trajectory_regime": "stable",
+      "recommended_action": "allow"
+    },
+    {
+      "package_name": "pkg-auth-core",
+      "trust_card_propensity_band": "elevated",
+      "adversary_graph_prior_boost": 0.24,
+      "trajectory_regime": "regime_shift_detected",
+      "recommended_action": "staged_rollout_fence"
+    },
+    {
+      "package_name": "pkg-hijacked-bridge",
+      "trust_card_propensity_band": "critical",
+      "adversary_graph_prior_boost": 0.62,
+      "trajectory_regime": "active_compromise_trajectory",
+      "recommended_action": "quarantine_and_rollback"
+    }
+  ]
+}

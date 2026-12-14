@@ -1,0 +1,55 @@
+{
+  "schema_version": "franken-node/bpet-genome-vectors/v1",
+  "bead_id": "bd-39ga",
+  "genome_schema": "spec/bpet_behavioral_genome_v1.json",
+  "verdict": "PASS",
+  "valid_vectors": [
+    {
+      "schema_version": "bpet.phenotype_extractor.v1",
+      "package_name": "pkg-auth-core",
+      "version": "1.4.0",
+      "parent_version": "1.3.2",
+      "observed_at_utc": "2026-12-14T03:40:00Z",
+      "dimensions": {
+        "capability_invocation_intensity": 0.18,
+        "resource_envelope_pressure": 0.12,
+        "network_surface_area": 0.08,
+        "filesystem_surface_area": 0.05,
+        "declared_permission_surface": 0.14,
+        "code_complexity": 0.31,
+        "dependency_surface": 0.22
+      },
+      "uncertainties": [],
+      "genome_hash": "017cfa8b1089c8bf1b3a82851ab4344f26464922d5ff60777c6d0dbfafac4961"
+    },
+    {
+      "schema_version": "bpet.phenotype_extractor.v1",
+      "package_name": "pkg-auth-core",
+      "version": "1.5.0",
+      "parent_version": "1.4.0",
+      "observed_at_utc": "2026-12-14T03:41:00Z",
+      "dimensions": {
+        "capability_invocation_intensity": 0.62,
+        "resource_envelope_pressure": 0.24,
+        "network_surface_area": 0.58,
+        "filesystem_surface_area": 0.39,
+        "declared_permission_surface": 0.48,
+        "code_complexity": 0.44,
+        "dependency_surface": 0.36
+      },
+      "uncertainties": [
+        {
+          "dimension": "resource_envelope_pressure",
+          "code": "partial_evidence",
+          "source": "runtime_evidence",
+          "detail": "bench harness sample window < 60s"
+        }
+      ],
+      "genome_hash": "e8dad38c2ad5b74cb2433d8287f3c477617ccfc7883b3794cead43e7f14528b5"
+    }
+  ],
+  "negative_vectors": [
+    {"case": "empty_package_name", "package_name": "", "expected_rejected": true},
+    {"case": "out_of_range_dimension", "network_surface_area": 1.4, "expected_rejected": true}
+  ]
+}

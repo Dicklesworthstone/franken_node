@@ -1,0 +1,5 @@
+package_name,window_id,velocity_cap,acceleration_cap,entropy_cap,novelty_score,capability_creep_gradient,stable_under_perturbation
+pkg-stable-util,win:1000-1400:5,0.000010,0.000000,0.420000,0.012000,0.000005,true
+pkg-auth-core,win:1000-1400:5,0.000800,0.000000,1.609438,0.184000,0.000750,true
+pkg-slow-roll,win:1000-1400:5,0.000450,0.000001,1.386294,0.112000,0.000420,true
+pkg-hijacked-bridge,win:1000-1400:5,0.002100,0.000012,1.609438,0.542000,0.001950,true

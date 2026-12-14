@@ -1,0 +1,61 @@
+{
+  "schema_version": "franken-node/dgis-graph-vectors/v1",
+  "bead_id": "bd-b541",
+  "graph_schema": "spec/dgis_graph_schema_v1.json",
+  "verdict": "PASS",
+  "valid_graphs": [
+    {
+      "schema_version": "franken-node/dgis-graph/v1",
+      "bead_id": "bd-b541",
+      "generated_at_utc": "2026-12-14T03:40:00Z",
+      "nodes": [
+        {
+          "node_id": "pkg:app-gateway@1.0.0",
+          "kind": "package",
+          "trust_score": 0.92,
+          "provenance_status": "verified",
+          "update_cadence_days": 14,
+          "policy_annotations": ["production_tier1"]
+        },
+        {
+          "node_id": "pkg:bridge-core@2.4.1",
+          "kind": "package",
+          "trust_score": 0.64,
+          "provenance_status": "stale",
+          "update_cadence_days": 180,
+          "policy_annotations": ["chokepoint", "high_blast_radius"]
+        },
+        {
+          "node_id": "maint:alice@example.org",
+          "kind": "maintainer",
+          "trust_score": 0.78,
+          "provenance_status": "verified",
+          "update_cadence_days": 30,
+          "policy_annotations": ["sole_maintainer"]
+        }
+      ],
+      "edges": [
+        {
+          "source": "pkg:app-gateway@1.0.0",
+          "target": "pkg:bridge-core@2.4.1",
+          "edge_kind": "dependency_import",
+          "weight": 0.85,
+          "transitive": true
+        },
+        {
+          "source": "pkg:bridge-core@2.4.1",
+          "target": "maint:alice@example.org",
+          "edge_kind": "maintained_by",
+          "weight": 1.0,
+          "transitive": false
+        }
+      ],
+      "snapshot_hash": "2d02e750d6ec79dc42ce022568f175047d44f8ae839f9aa09bdba974fa1735cd"
+    }
+  ],
+  "negative_vectors": [
+    {"case": "control_char_in_node_id", "node_id": "pkg:bad\nid", "expected_rejected": true},
+    {"case": "non_finite_edge_weight", "weight": "NaN", "expected_rejected": true},
+    {"case": "unknown_provenance_status", "provenance_status": "untyped", "expected_rejected": true}
+  ]
+}

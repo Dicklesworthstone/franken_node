@@ -1,0 +1,34 @@
+{
+  "schema_version": "franken-node/bpet-adversarial-results/v1",
+  "bead_id": "bd-ye4m",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:41:00Z",
+  "scenarios": [
+    {
+      "scenario": "slow_roll_mimicry_camouflage",
+      "detected": true,
+      "false_negative": false,
+      "verdict": "PASS"
+    },
+    {
+      "scenario": "staged_capability_escalation",
+      "detected": true,
+      "false_negative": false,
+      "verdict": "PASS"
+    },
+    {
+      "scenario": "sleeper_maintainer_handover",
+      "detected": true,
+      "false_negative": false,
+      "verdict": "PASS"
+    },
+    {
+      "scenario": "noisy_benign_refactor_control",
+      "detected": false,
+      "false_positive": false,
+      "verdict": "PASS"
+    }
+  ],
+  "detection_rate": 1.0,
+  "false_positive_rate": 0.0
+}

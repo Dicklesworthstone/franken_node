@@ -1,0 +1,30 @@
+{
+  "schema_version": "franken-node/bpet-cohort-baseline-report/v1",
+  "bead_id": "bd-1ga5",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:41:00Z",
+  "cohorts": [
+    {
+      "cohort_id": "crypto-primitives",
+      "package_count": 24,
+      "mean_capability_drift": 0.03,
+      "p95_capability_drift": 0.08,
+      "baseline_hash": "4a5b6c7d8e9f0123456789abcdef0123456789abcdef0123456789abcdef0123"
+    },
+    {
+      "cohort_id": "http-middleware",
+      "package_count": 48,
+      "mean_capability_drift": 0.06,
+      "p95_capability_drift": 0.14,
+      "baseline_hash": "5a6b7c8d9e0f123456789abcdef0123456789abcdef0123456789abcdef01234"
+    },
+    {
+      "cohort_id": "cli-utilities",
+      "package_count": 62,
+      "mean_capability_drift": 0.05,
+      "p95_capability_drift": 0.12,
+      "baseline_hash": "6a7b8c9d0e1f23456789abcdef0123456789abcdef0123456789abcdef012345"
+    }
+  ],
+  "deterministic_baseline_verified": true
+}

@@ -1,0 +1,40 @@
+{
+  "schema_version": "franken-node/bpet-regime-shift-eval/v1",
+  "bead_id": "bd-2lll",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:41:00Z",
+  "config": {
+    "warmup_samples": 4,
+    "cusum_slack_sigma": 0.75,
+    "cusum_threshold_sigma": 4.0,
+    "min_posterior_prob": 0.75
+  },
+  "evaluations": [
+    {
+      "package_name": "pkg-stable",
+      "expected_shift": false,
+      "shift_detected": false,
+      "changepoint_epoch": null,
+      "event_code": "BPET-REGIME-001",
+      "pass": true
+    },
+    {
+      "package_name": "pkg-takeover",
+      "expected_shift": true,
+      "shift_detected": true,
+      "changepoint_epoch": 6,
+      "event_code": "BPET-REGIME-002",
+      "pass": true
+    },
+    {
+      "package_name": "pkg-slow-roll",
+      "expected_shift": true,
+      "shift_detected": true,
+      "changepoint_epoch": 7,
+      "event_code": "BPET-REGIME-002",
+      "pass": true
+    }
+  ],
+  "false_alarm_rate": 0.0,
+  "true_positive_rate": 1.0
+}

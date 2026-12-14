@@ -1,0 +1,8 @@
+node_id,fan_out,betweenness,is_articulation_point,blast_radius_nodes,topological_risk_score
+bridge-core,3,6.0,true,35,0.91
+auth-router,2,3.5,true,18,0.74
+app-a,1,0.0,false,4,0.28
+app-b,1,0.0,false,4,0.28
+leaf-1,0,0.0,false,1,0.11
+leaf-2,0,0.0,false,1,0.11
+leaf-3,0,0.0,false,1,0.11

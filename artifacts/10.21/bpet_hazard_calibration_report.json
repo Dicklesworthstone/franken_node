@@ -1,0 +1,22 @@
+{
+  "schema_version": "franken-node/bpet-hazard-calibration-report/v1",
+  "bead_id": "bd-1b9x",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:41:00Z",
+  "model": {
+    "baseline_hazard": 0.015,
+    "w_drift": 1.4,
+    "w_capability_creep": 1.6,
+    "w_regime_shift": 2.0,
+    "w_maintainer_fragility": 1.1
+  },
+  "calibration": {
+    "sample_count": 4,
+    "brier_score": 0.0124,
+    "expected_calibration_error": 0.058,
+    "brier_budget": 0.15,
+    "ece_budget": 0.1,
+    "calibrated_within_budget": true
+  },
+  "monotonicity_verified": true
+}

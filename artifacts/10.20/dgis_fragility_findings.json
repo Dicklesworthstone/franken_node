@@ -1,0 +1,45 @@
+{
+  "schema_version": "franken-node/dgis-fragility-findings/v1",
+  "bead_id": "bd-2jns",
+  "verdict": "PASS",
+  "generated_at_utc": "2026-12-14T03:40:00Z",
+  "config": {
+    "single_maintainer_threshold": 3,
+    "key_person_threshold": 0.1,
+    "max_chain_length": 4,
+    "org_concentration_threshold": 0.3
+  },
+  "spof_classes_covered": [
+    "SingleMaintainer",
+    "KeyPerson",
+    "DependencyChain",
+    "OrgConcentration",
+    "OrphanedPackage"
+  ],
+  "findings": [
+    {
+      "finding_id": "spof-001",
+      "kind": "SingleMaintainer",
+      "root_cause_node": "maint:sole-core-owner",
+      "affected_packages": ["pkg:core-a", "pkg:core-b", "pkg:core-c", "pkg:core-d"],
+      "severity": 0.88,
+      "mitigation_hint": "Require dual-maintainer review quorum or pin verified fork"
+    },
+    {
+      "finding_id": "spof-002",
+      "kind": "KeyPerson",
+      "root_cause_node": "maint:high-download-owner",
+      "download_share": 0.24,
+      "severity": 0.81,
+      "mitigation_hint": "Apply staged rollout fence and provenance attestation enforcement"
+    },
+    {
+      "finding_id": "spof-003",
+      "kind": "OrphanedPackage",
+      "root_cause_node": "pkg:stale-codec",
+      "inactive_days": 412,
+      "severity": 0.72,
+      "mitigation_hint": "Isolate in strict sandbox tier or migrate to maintained successor"
+    }
+  ]
+}
