@@ -5313,6 +5313,44 @@ the reference matches the empty string. The matcher shares the
 candidate list across references and counts the work of inspecting
 it against the search budget.
 
+#### What two regular expressions can share
+
+The compiled pattern answers a different question from the match
+cursor. To see the distinction, save this as `cursor.js` and run
+`franken-node run cursor.js --script --console-only`.
+
+```js
+const first = /([a-z]+)([0-9]+)/g;
+const second = new RegExp(first.source, "g");
+const saved = first.exec("ab5 cd23");
+console.log(saved[1], first.lastIndex, second.lastIndex);
+console.log(second.exec("x4")[2], first.lastIndex, second.lastIndex);
+console.log(first.exec("ab5 cd23")[2], saved[2]);
+console.log(first.exec("ab5 cd23"), first.lastIndex, second.lastIndex);
+```
+
+```text
+ab 3 0
+4 3 2
+23 5
+null 0 2
+```
+
+The two expressions can share the same matcher in one interpreter.
+The automaton learns transitions as it searches. Reusing its bounded
+transition cache saves building the same states at each `exec` call.
+The two JavaScript objects still have independent `lastIndex` values.
+The failed global match resets only the first cursor, and the original
+capture array still contains `"5"` after later searches.
+
+The cache keys include both the pattern and flags. One interpreter keeps
+at most 32 entries. Sources longer than 16 KiB bypass it. A cached
+automaton has a 1 MiB program limit and a 512 KiB lazy transition cache
+limit. A pattern that exceeds the compilation limit for reuse can still
+run under the ordinary compilation limits. Patterns that need JavaScript
+backtracking semantics use a separate matcher with a per-search work
+budget. A global operation shares its allowance across its matches.
+
 #### Choose the environment for a JavaScript entry
 
 The same source bytes can have different meanings in a CommonJS wrapper,

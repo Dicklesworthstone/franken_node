@@ -5577,6 +5577,21 @@ pending.then(
 }
 
 #[test]
+fn native_regexp_cache_keeps_independent_cursors_and_prior_matches() {
+    assert_script_output_and_replay(
+        "cursor.js",
+        r#"const first = /([a-z]+)([0-9]+)/g;
+const second = new RegExp(first.source, "g");
+const saved = first.exec("ab5 cd23");
+console.log(saved[1], first.lastIndex, second.lastIndex);
+console.log(second.exec("x4")[2], first.lastIndex, second.lastIndex);
+console.log(first.exec("ab5 cd23")[2], saved[2]);
+console.log(first.exec("ab5 cd23"), first.lastIndex, second.lastIndex);"#,
+        "ab 3 0\n4 3 2\n23 5\nnull 0 2\n",
+    );
+}
+
+#[test]
 fn native_disjoint_capture_names_keep_utf16_offsets_through_replay() {
     assert_script_output_and_replay(
         "fields.js",
