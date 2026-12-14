@@ -5158,6 +5158,57 @@ fn native_passive_eval_metadata_cannot_open_an_execution_or_loading_path() {
 }
 
 #[test]
+fn native_export_names_are_distinct_from_local_bindings_and_calls() {
+    let imported = run_project_target_with_setup(
+        &[
+            (
+                "names.mjs",
+                "const result = 42\nexport { result as if, result as eval }",
+            ),
+            (
+                "consume.mjs",
+                "import * as names from './names.mjs'\nconsole.log(names.if, names.eval)",
+            ),
+        ],
+        "consume.mjs",
+        |_, command| {
+            command.arg("--frozen-modules");
+        },
+    );
+    assert_eq!(imported.exit_code, Some(0), "{}", imported.stderr);
+    assert_eq!(imported.stdout, "42 42\n");
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("app.mjs", source)], "app.mjs", |_, command| {
+            command.arg("--frozen-modules");
+        })
+    };
+    for source in [
+        "const x=42; export {x as if, x as import, x as export, x as eval, x as arguments}; console.log(x);",
+        "var count=41; export default function* () {} if(true){count++;} console.log(count);",
+        "export default function() {} console.log(42);",
+        "export default class {} if(true){console.log(42);}",
+    ] {
+        let result = run(source);
+        assert_eq!(result.exit_code, Some(0), "{source}: {}", result.stderr);
+        assert_eq!(result.stdout, "42\n");
+    }
+    for source in [
+        "const x=42; export {x as eval}; eval(code);",
+        "export default function* () {yield import(name);} if(true){}",
+        "const x = require(name); export {x as if};",
+    ] {
+        let failure = run(&format!("console.log('body entered'); {source}"));
+        assert_ne!(failure.exit_code, Some(0), "{source}");
+        assert!(failure.stdout.is_empty(), "{source}: {}", failure.stdout);
+        assert!(
+            failure.stderr.contains("ERR_MODULE_REGISTRY_INCOMPLETE"),
+            "{}",
+            failure.stderr
+        );
+    }
+}
+
+#[test]
 fn native_passive_import_meta_keeps_the_frozen_module_goal() {
     let run = |source: &str| {
         run_project_target_with_setup(&[("app.mjs", source)], "app.mjs", |_, command| {

@@ -3423,6 +3423,142 @@ fn hashbang_parser_source(source: &str) -> Cow<'_, str> {
     Cow::Borrowed(source)
 }
 
+// The right-hand side of "export { binding as name }" is a name in
+// the exported namespace. Only the left-hand side reads a binding.
+fn exported_name(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "export_specifier"
+            && parent
+                .child_by_field_name("alias")
+                .is_some_and(|alias| alias.id() == node.id())
+    })
+}
+
+// tree-sitter-javascript 0.25 parses a keyword after "as" as an error
+// and an anonymous default declaration as an expression requiring a
+// semicolon. Retry only these two shapes. No original token moves, every
+// replacement must occupy the proved role in a clean JavaScript tree,
+// and the scanner, native parser and source hashes use the original bytes.
+fn recover_javascript_exports(
+    parser: &mut Parser,
+    tree: &tree_sitter::Tree,
+    source: &str,
+    budget: &mut Budget,
+) -> Result<Option<tree_sitter::Tree>> {
+    let root = tree.root_node();
+    budget.ast_nodes = budget
+        .ast_nodes
+        .checked_add(root.descendant_count())
+        .filter(|&n| n <= MAX_AST_NODES)
+        .ok_or_else(limit)?;
+    let mut aliases = Vec::new();
+    let mut boundaries = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        if statement.kind() != "export_statement" || !statement.has_error() {
+            continue;
+        }
+        if let Some(mut value) = statement.child_by_field_name("value")
+            && keyword(statement, "default")
+        {
+            // A following call can be attached to the declaration as
+            // an erroneous member expression. Follow only the left edge.
+            let start = value.start_byte();
+            loop {
+                if matches!(
+                    value.kind(),
+                    "function_expression" | "generator_function" | "class"
+                ) {
+                    if !value.has_error()
+                        && value.child_by_field_name("name").is_none()
+                        && source
+                            .as_bytes()
+                            .get(value.end_byte())
+                            .is_some_and(|b| matches!(b, b' ' | b'\t'))
+                    {
+                        budget.site()?;
+                        boundaries.push(value.byte_range());
+                    }
+                    break;
+                }
+                let Some(child) = value.child(0).filter(|child| child.start_byte() == start) else {
+                    break;
+                };
+                value = child;
+            }
+        }
+        let mut children = statement.walk();
+        for clause in statement.named_children(&mut children) {
+            if clause.kind() != "export_clause" || !clause.has_error() {
+                continue;
+            }
+            let mut items = clause.walk();
+            for item in clause.named_children(&mut items) {
+                if item.is_error()
+                    && item.child(0).is_some_and(|first| first.kind() == "as")
+                    && let Some(name) = item.child(1)
+                    && item.child_count() == 2
+                    && !name.is_missing()
+                    && !name.byte_range().is_empty()
+                    && source.as_bytes()[name.byte_range()]
+                        .iter()
+                        .all(u8::is_ascii_lowercase)
+                {
+                    budget.site()?;
+                    aliases.push(name.byte_range());
+                }
+            }
+        }
+    }
+    if aliases.is_empty() && boundaries.is_empty() {
+        return Ok(None);
+    }
+    let mut input = source.as_bytes().to_vec();
+    for name in &aliases {
+        input[name.clone()].fill(b'x');
+    }
+    for declaration in &boundaries {
+        input[declaration.end] = b';';
+    }
+    let reparsed = parser.parse(&input, None).ok_or_else(|| {
+        error(
+            "ERR_MODULE_GRAPH_PARSER",
+            "export parser did not return a tree",
+        )
+    })?;
+    let root = reparsed.root_node();
+    if root.has_error() {
+        return Ok(None);
+    }
+    for name in aliases {
+        if !root
+            .descendant_for_byte_range(name.start, name.end)
+            .is_some_and(|node| {
+                node.kind() == "identifier" && node.byte_range() == name && exported_name(node)
+            })
+        {
+            return Ok(None);
+        }
+    }
+    for declaration in boundaries {
+        if !root
+            .descendant_for_byte_range(declaration.end, declaration.end + 1)
+            .is_some_and(|semi| {
+                semi.kind() == ";"
+                    && semi.parent().is_some_and(|statement| {
+                        statement.kind() == "export_statement"
+                            && statement
+                                .child_by_field_name("value")
+                                .is_some_and(|value| value.byte_range() == declaration)
+                    })
+            })
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(reparsed))
+}
+
 fn scan(
     parser: &mut Parser,
     bytes: &[u8],
@@ -3498,6 +3634,13 @@ fn scan(
         .parse(input.as_bytes(), None)
         .ok_or_else(|| error("ERR_MODULE_GRAPH_PARSER", "parser did not return a tree"))?;
     let mut reexport_attributes = BTreeMap::new();
+    if tree.root_node().has_error()
+        && language == SourceLanguage::JavaScript
+        && text.contains("export")
+        && let Some(reparsed) = recover_javascript_exports(parser, &tree, &input, budget)?
+    {
+        tree = reparsed;
+    }
     if tree.root_node().has_error() {
         match import_attributes::recover_reexports(parser, &tree, &input, budget) {
             Ok(Some((reparsed, attributes))) => {
@@ -3624,7 +3767,7 @@ fn scan(
             | "type_identifier"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern"
-                if !erased =>
+                if !erased && (cursor.field_name() != Some("alias") || !exported_name(node)) =>
             {
                 let spelling = node.utf8_text(bytes).unwrap_or("");
                 if (!bindings.commonjs_aliases.is_empty() || bindings.commonjs_metadata_origin)
@@ -5391,6 +5534,7 @@ impl PassiveFunctionMethods {
                         | "shorthand_property_identifier"
                         | "shorthand_property_identifier_pattern"
                 )
+                && (cursor.field_name() != Some("alias") || !exported_name(node))
             {
                 let spelling = node.utf8_text(source.as_bytes()).unwrap_or("");
                 if spelling.contains('\\') {
@@ -10423,6 +10567,85 @@ console.log(require(request));
                 "ERR_MODULE_REGISTRY_ROUTE"
             );
         }
+    }
+
+    #[test]
+    fn export_names_keep_original_module_bytes_and_edges() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.mjs", "export const x = 42;");
+        let import = "import { x } from './dep.mjs';";
+        for prefix in [
+            "export {x as if, x as import, x as export, x as eval, x as require}; ",
+            "export {x as Function, x as createRequire, x as arguments}; ",
+            "export default function* () {} if (true) { void 0; } ",
+            "export default class {} if (true) { void 0; } ",
+            "export default function () {} console.log(42); ",
+        ] {
+            let source = format!("{prefix}{import}");
+            put(root.path(), "app.mjs", &source);
+            let graph = capture(root.path(), "app.mjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(report.fully_resolved, "{prefix}: {:?}", report.diagnostics);
+            let app = report
+                .modules
+                .iter()
+                .find(|m| m.id.path == "app.mjs")
+                .unwrap();
+            assert_eq!(
+                app.content_sha256,
+                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+            );
+            let [edge] = report.edges.as_slice() else {
+                panic!("expected exactly one dependency for {prefix}");
+            };
+            assert_eq!(edge.specifier.as_deref(), Some("./dep.mjs"));
+            assert_eq!(edge.site.start_byte, prefix.len());
+            assert_eq!(edge.state, EdgeState::Resolved);
+            let capsule = capsule::encode(&graph).unwrap();
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
+    fn export_names_never_hide_errors_local_references_or_dynamic_loads() {
+        let root = tempfile::tempdir().unwrap();
+        for source in [
+            "var x = 42; export {x as y as if};",
+            "var x = 42; export {x as if x as export};",
+            "var x = 42; export {x as if}; let broken = ;",
+            "export default (function(){}) if (true) {}",
+            "export default function* () { yield import(name); } if (true) {}",
+            "export default function () {} require(name);",
+            "export default class {} if (true) { import(name); }",
+            "var x = require(name); export {x as if};",
+            "var x = 42; export {x as eval}; eval(code);",
+            "export {eval as harmless};",
+            "export {Function as harmless};",
+            "export {require as harmless};",
+            "export {createRequire as harmless};",
+            "import { helper as require } from './dep.mjs'; require(name);",
+        ] {
+            put(root.path(), "app.mjs", source);
+            let graph = capture(root.path(), "app.mjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{source}");
+        }
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let code = "var x = 42; export { x as if };";
+        let tree = parser.parse(code, None).unwrap();
+        let mut exhausted = Budget {
+            ast_nodes: MAX_AST_NODES - 1,
+            ..Budget::default()
+        };
+        assert!(recover_javascript_exports(&mut parser, &tree, code, &mut exhausted).is_err());
+        let mut full = Budget {
+            sites: MAX_SITES,
+            ..Budget::default()
+        };
+        assert!(recover_javascript_exports(&mut parser, &tree, code, &mut full).is_err());
     }
 
     #[test]

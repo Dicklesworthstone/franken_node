@@ -5224,6 +5224,40 @@ syntax error. The parser keeps that break until it sees what follows
 the closing parenthesis. This also applies to a break inside a block
 comment, even when both sides of the comment contain code.
 
+#### Export names and local bindings
+
+An ES module can use a keyword as a public name. It can also publish
+a value under the name of a built-in without reading that built-in.
+Create `names.mjs` with the following two lines.
+
+```js
+const result = 42
+export { result as if, result as eval }
+```
+
+In the same directory, save the consumer as `consume.mjs`.
+
+```js
+import * as names from "./names.mjs"
+console.log(names.if, names.eval)
+```
+
+`franken-node run consume.mjs --frozen-modules` prints `42 42`. The
+namespace has two names for one local binding. Only `result` is read
+in the export list. In contrast, `export { eval as result }` would
+refer to a local binding named `eval`. The source scanner examines
+that side of the alias for references to loaders and dynamic code.
+
+The scanner can retry an ambiguous export using a temporary copy of
+the parser input. It keeps every byte offset fixed. A keyword must
+land exactly in the public name field of an export specifier. A
+separator after an anonymous default declaration must sit immediately
+after the same complete body. The retry needs a clean JavaScript tree
+and counts against the graph budget. Module identity, source capsules
+and execution all use the original bytes. A dependency inside a
+generator body is still part of the graph even if the program never
+calls the generator.
+
 #### When a dynamic scope only looks up data
 
 In a non-strict JavaScript script, `with (point) { x += 1 }` can change
