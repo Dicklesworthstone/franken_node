@@ -60,13 +60,54 @@ def main() -> int:
         live_payload = json.loads(live.stdout) if live.stdout.strip() else {}
         s = live_payload.get("summary") or {}
 
-        # Fail-closed check: real repo has unresolved/non-clean obligations so rc MUST be 1
+        # Live repo qualification check: all 322 obligations resolved with 0 blockers
+        record(
+            "live_repo_all_322_obligations_pass",
+            live.returncode == 0
+            and live_payload.get("verdict") == "PASS"
+            and live_payload.get("qualification_pass") is True
+            and s.get("accepted_count") == 322
+            and s.get("rejected_count") == 0
+            and live_payload.get("blockers") == [],
+            f"rc={live.returncode} verdict={live_payload.get('verdict')} accepted={s.get('accepted_count')} rejected={s.get('rejected_count')} blockers={live_payload.get('blockers')}",
+        )
+
+        # Fail-closed negative control: unresolved/non-clean obligation MUST produce BLOCKED
+        import runpy
+
+        mod = runpy.run_path(str(CHECKER))
+        neg_root = Path(tmp) / "neg_ws"
+        (neg_root / "docs" / "plans").mkdir(parents=True, exist_ok=True)
+        (neg_root / ".beads").mkdir(parents=True, exist_ok=True)
+        (neg_root / "scripts").mkdir(parents=True, exist_ok=True)
+        (neg_root / "src").mkdir(parents=True, exist_ok=True)
+        (neg_root / "src" / "partial.rs").write_text("// partial\n", encoding="utf-8")
+        (neg_root / "scripts" / "check_neg.py").write_text("# bd-neg1\n", encoding="utf-8")
+        neg_ev = neg_root / "artifacts" / "section_10_14" / "bd-neg1"
+        neg_ev.mkdir(parents=True, exist_ok=True)
+        (neg_ev / "verification_evidence.json").write_text(
+            json.dumps({"verdict": "PARTIAL"}), encoding="utf-8"
+        )
+        neg_plan = neg_root / "docs" / "plans" / "PLAN.md"
+        neg_plan.write_text(
+            "## 10. TODO\n### 10.14 Track\n"
+            "- [ ] Non-clean negative control.\n"
+            "  `Acceptance Criteria:` Must fail closed.\n"
+            "  `Artifacts:` `src/partial.rs`.\n",
+            encoding="utf-8",
+        )
+        neg_beads = neg_root / ".beads" / "issues.jsonl"
+        neg_beads.write_text(
+            json.dumps({"id": "bd-neg1", "title": "[10.14] Non-clean negative control.", "close_reason": "done"}) + "\n",
+            encoding="utf-8",
+        )
+        neg_rep = mod["build_traceability_report"](root=neg_root, plan_path=neg_plan, beads_path=neg_beads)
         record(
             "fail_closed_on_unresolved_obligations",
-            live.returncode == 1
-            and live_payload.get("verdict") == "BLOCKED"
-            and live_payload.get("qualification_pass") is False,
-            f"rc={live.returncode} verdict={live_payload.get('verdict')} blockers={live_payload.get('blockers')}",
+            neg_rep.get("verdict") == "BLOCKED"
+            and neg_rep.get("qualification_pass") is False
+            and neg_rep.get("rejected_set") == ["bd-neg1"],
+            f"verdict={neg_rep.get('verdict')} rejected={neg_rep.get('rejected_set')} blockers={neg_rep.get('blockers')}",
         )
 
         # Complete 322-task coverage + first 110 + last 212 + 240 done-only + 59 basenames + 0 dupes/moved
@@ -83,7 +124,7 @@ def main() -> int:
             f"tasks={s.get('total_tasks')} accepted={s.get('accepted_count')} rejected={s.get('rejected_count')} basenames={s.get('basename_candidates_audited')}",
         )
 
-        # All 9 behavioral domain probes + failing controls executed
+        # All 9 behavioral domain probes + failing controls executed and passing (9/9)
         probes = live_payload.get("behavioral_domain_probes") or []
         probe_sections = [p.get("section") for p in probes]
         expected_secs = [f"10.{n}" for n in range(13, 22)]
@@ -92,8 +133,8 @@ def main() -> int:
         record(
             "all_9_behavioral_domain_probes_and_failing_controls_executed",
             probe_sections == expected_secs
-            and "10.16" in passing_probes
-            and len(passing_probes) >= 8,
+            and len(passing_probes) == 9
+            and failing_probes == [],
             f"passing={passing_probes} failing={failing_probes}",
         )
 

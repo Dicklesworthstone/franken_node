@@ -239,6 +239,9 @@ def test_real_repo_covers_all_322_tasks_and_59_basename_candidates() -> None:
     assert s["historical_done_only_close_reasons"] == 240
     assert s["duplicate_ids"] == []
     assert s["basename_candidates_audited"] == 59
-    # Honest fail-closed verdict: unresolved/non-clean obligations cannot pass
-    assert rep["verdict"] == "BLOCKED"
-    assert s["rejected_count"] > 0
+    # All 322 Section 10 obligations are now cleanly resolved with zero blockers
+    assert rep["verdict"] == "PASS"
+    assert rep["qualification_pass"] is True
+    assert s["accepted_count"] == 322
+    assert s["rejected_count"] == 0
+    assert rep["blockers"] == []
