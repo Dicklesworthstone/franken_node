@@ -6598,6 +6598,190 @@ and passing the evaluator to another function would require reasoning
 about code outside the captured source graph. The frozen path refuses
 those uses even inside a conditional guarded by a feature check.
 
+#### How a counted loop can do less work on the host
+
+Save this as `score.js` and run `franken-node run score.js --script --console-only`
+in an initialized project. The first line is a sum of squares reduced
+modulo 777037. The second line checks a descending loop, signed zero
+and a zero divisor.
+
+```js
+let total = 4;
+for (let i = 1; i < 20000; ++i) {
+    total = (total + i * i) % 777037;
+}
+console.log(total);
+let descending = 0;
+for (let k = 10050; k >= 0; --k) descending += k;
+let remainder = 1;
+for (let n = 384; n >= -10; --n) remainder = ((n - 1) * 0) % 8;
+let x = 40;
+for (let j = 0; j <= 100; ++j) x = (x + j) % (20 - j);
+console.log(descending, Object.is(remainder, -0), Number.isNaN(x));
+// 487470
+// 50506275 true true
+```
+
+A direct interpreter must fetch an operation, read tagged values,
+compute a result and write a tagged value for every trip. Even the test
+that decides to repeat the loop needs a comparison and a branch. For
+the first loop, the compiler can leave the multiplier, the running sum
+and the loop counter in a handful of registers. The interpreter can
+then reason about one straight path back to the start.
+
+The [integer loop evaluator](https://github.com/Dicklesworthstone/franken_engine/blob/a03d329f0482e709a4c83e95f431bd76d09acdbb/crates/franken-engine/src/baseline_interpreter/integer_loop.rs)
+checks the actual instructions, register values and limits at that
+point. The counter must move by one toward a fixed bound. The body
+can use a small set of arithmetic and bitwise operations. It cannot
+call a function, look up a property or allocate an object. Incoming
+numbers have to be exact JavaScript integers. Registers that are
+overwritten before their first read can serve as scratch space.
+
+There are two ways to evaluate a qualifying body.
+
+1. For a general integer recurrence, execute its operations in order
+   on a small, private array of integers. This avoids converting every
+   intermediate back to an interpreter value.
+2. For an additive recurrence, check whether the increment is a
+   polynomial of degree at most two in the trip number. Bound every
+   intermediate, including temporary sums before a remainder operation.
+   An eligible nonnegative sum can use a fixed positive modulus. The
+   interpreter can then calculate the sum of many increments at once.
+
+For the second method, let `a`, `b` and `c` be the first three increments
+of the current batch. The sum of the first `n` increments is
+
+```text
+n·a + n(n−1)/2 · (b−a) + n(n−1)(n−2)/6 · (c−2b+a)
+```
+
+The differences work because the second difference of a quadratic
+is constant. The proof of the degree comes from the operations in
+the body. Three samples alone could give the wrong answer for a
+higher-degree expression. The interpreter uses wide integer arithmetic
+for the sum, then runs the final trip in the original order to rebuild
+every live temporary and the final condition.
+
+The budget still counts the guest instructions. A batch spans at most
+4,096 trips, polls for cancellation at completed loop jumps and stops
+short of a tier-promotion event. The regular interpreter accounts for
+the crossing itself. A pending observation hook, a non-public label
+or a failed numeric check can prevent batching. For example, replacing
+`-0` with integer zero would change the second line above. If a check
+fails before publication, execution resumes from the original registers.
+
+#### Which names and prototypes survive a call
+
+In a named function expression the inner name refers to the function
+itself. A nested function can still see that binding after the outer
+call returns.
+
+```js
+"use strict";
+const run = function task() {
+    return () => { task = 42; };
+};
+try {
+    run()();
+} catch (error) {
+    console.log(error.name); // TypeError
+}
+```
+
+The compiler keeps one lookup table of the parent's captured names
+for use by sibling functions. It carries the identity of an immutable
+name through intermediate functions, including a function that never
+reads the name itself. A parameter or a variable with the same spelling
+can own a different, writable cell. In sloppy code a write to the
+private name still evaluates the right-hand side and produces a
+result, but the binding keeps its value.
+
+Object creation has its own timing rules. The following program runs
+under the same Script goal.
+
+```js
+function* rows(x = (rows.prototype = proto, 42)) {
+    yield x;
+}
+const proto = Object.create(rows.prototype);
+const first = rows();
+rows.prototype = {};
+console.log(Object.getPrototypeOf(first) === proto, first.next().value); // true 42
+
+function Total(a, b) { this.n = a + b; }
+const Bound = Total.bind(null, 40);
+Bound.prototype = Total.prototype;
+class Answer extends Bound {}
+const answer = new Answer(2);
+console.log(answer.n, answer instanceof Answer); // 42 true
+
+console.log(delete "💚"[2], Reflect.deleteProperty(new String("💚"), "1")); // true false
+```
+
+* A default parameter can replace a generator function's prototype.
+  Each call observes that prototype after the parameters initialize
+  and before the first `next()`. Assigning a different prototype later
+  leaves the earlier instance alone.
+* A bound constructor can serve as a class parent when its `prototype`
+  is an object or `null`. Construction forwards the saved arguments and
+  the derived class as `new.target`. The bound receiver plays no part.
+* The string has two UTF-16 code units. Index 2 is absent. Index 1 is
+  an own property that cannot be deleted. Reflection and proxy checks
+  use the same descriptors, even though the runtime can represent
+  these characters without storing a property for each position.
+
+#### Taking a prefix from several iterables
+
+An importer might have many batches of values and only need the first
+few. With the recorded Node 26 target, `Iterator.concat` can join the
+batches without allocating an array for the combined input. A consumer
+can stop in the middle of a batch.
+
+```js
+function* batch(name, start) {
+    console.log("open", name);
+    try {
+        yield start;
+        yield start + 1;
+    } finally {
+        console.log("close", name);
+    }
+}
+const pages = Iterator.concat([], batch("A", 20), batch("B", 30));
+console.log(pages.take(1).map(n => n * 2).toArray().join(","));
+// open A
+// close A
+// 40
+```
+
+Creating `pages` reads each input's `Symbol.iterator` method once, from
+left to right. This step can run a getter or reject an invalid input
+before the consumer asks for anything. The helper keeps the methods
+and their receivers in a private array that the collector traces and
+the runtime charges to the heap budget. A later assignment can change
+the data read by a method, while replacing the method itself leaves
+the saved reference intact.
+
+The first request opens the empty array, observes its end and advances
+to A. The next request to `take(1)` reaches the limit and closes A.
+That runs the generator's `finally` block. B's body never runs. The
+helper retains one active iterator at a time. Its bookkeeping space
+grows with the number of inputs, even when an input can produce an
+unbounded sequence. Calling `toArray()` without a finite limit still
+requires space for every value the consumer collects.
+
+The runtime checks cancellation as it advances across empty inputs.
+The decision to cross an input boundary can itself depend on labeled
+data. A label on a `done` result follows that decision into subsequent
+reads, including reads from a different batch.
+
+[Iterator.concat](https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-iterator.concat)
+distinguishes a consumer closing the sequence from an input that
+fails during a step. If an input's `next()`, `done` or `value` throws,
+the exception propagates and the helper finishes. It makes no extra
+call to that input's `return()`. A cleanup routine that must run on
+producer failure belongs inside the producer.
+
 #### How repeated JSON records share their layout
 
 Consider a feed of records that each have a name, a count and a nested

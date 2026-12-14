@@ -4704,6 +4704,166 @@ console.log(Object.getPrototypeOf(net.Socket.prototype) === parent);
 }
 
 #[test]
+fn native_iterator_concat_preserves_open_order_and_generator_cleanup_in_replay() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("batches.js"),
+        r#"function* batch(name, start) {
+    console.log("open", name);
+    try {
+        yield start;
+        yield start + 1;
+    } finally {
+        console.log("close", name);
+    }
+}
+const pages = Iterator.concat([], batch("A", 20), batch("B", 30));
+console.log(pages.take(1).map(n => n * 2).toArray().join(","));
+// open A
+// close A
+// 40
+let trace = '';
+function source(id, value) {
+    return {
+        value,
+        get [Symbol.iterator]() {
+            trace += 'get' + id;
+            return function () {
+                trace += 'open' + id;
+                let v = this.value;
+                return {
+                    next() { return {value: v++, done: false}; },
+                    return() { trace += 'close' + id; return {}; }
+                };
+            };
+        }
+    };
+}
+const a = source('A', 1);
+const b = source('B', 100);
+const rows = Iterator.concat([], a, b);
+a.value = 20;
+Object.defineProperty(a, Symbol.iterator, { value: null });
+const before = trace;
+const values = rows.take(2).toArray();
+console.log(before, values.join(','), trace, rows.next().done);
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "batches.js",
+            "--script",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "open A\nclose A\n40\ngetAgetB 20,21 getAgetBopenAcloseA true\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
+fn native_counted_loops_replay_the_same_work_and_numeric_edge_cases() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("score.js"),
+        r#"let total = 4;
+for (let i = 1; i < 20000; ++i) {
+    total = (total + i * i) % 777037;
+}
+console.log(total);
+let descending = 0;
+for (let k = 10050; k >= 0; --k) descending += k;
+let remainder = 1;
+for (let n = 384; n >= -10; --n) remainder = ((n - 1) * 0) % 8;
+let x = 40;
+for (let j = 0; j <= 100; ++j) x = (x + j) % (20 - j);
+console.log(descending, Object.is(remainder, -0), Number.isNaN(x));
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "score.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "487470\n50506275 true true\n"
+    );
+    let instructions = report["dispatch"]["engine_decision"]["instructions_executed"]
+        .as_u64()
+        .expect("charged guest instructions");
+    // Each trip must charge at least one operation, even when batched.
+    assert!(instructions >= 19_999 + 10_051 + 395 + 101, "{report}");
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
+fn native_script_goal_preserves_live_prototypes_and_private_names() {
+    let project = profile_selection_workspace(Some("balanced"));
+    for (name, source, expected) in [
+        (
+            "properties.js",
+            r#"function* rows(x = (rows.prototype = proto, 42)) {
+    yield x;
+}
+const proto = Object.create(rows.prototype);
+const first = rows();
+rows.prototype = {};
+console.log(Object.getPrototypeOf(first) === proto, first.next().value); // true 42
+
+function Total(a, b) { this.n = a + b; }
+const Bound = Total.bind(null, 40);
+Bound.prototype = Total.prototype;
+class Answer extends Bound {}
+const answer = new Answer(2);
+console.log(answer.n, answer instanceof Answer); // 42 true
+
+console.log(delete "💚"[2], Reflect.deleteProperty(new String("💚"), "1")); // true false
+"#,
+            "true 42\n42 true\ntrue false\n",
+        ),
+        (
+            "self.js",
+            r#""use strict";
+const run = function task() {
+    return () => { task = 42; };
+};
+try {
+    run()();
+} catch (error) {
+    console.log(error.name); // TypeError
+}
+"#,
+            "TypeError\n",
+        ),
+    ] {
+        std::fs::write(project.path().join(name), source).unwrap();
+        let (run, report) =
+            run_workspace_json(project.path(), &["run", name, "--script", "--json"]);
+        assert_eq!(run.exit_code, Some(0), "{report}");
+        assert_eq!(report["dispatch"]["captured_output"]["stdout"], expected);
+    }
+}
+
+#[test]
 fn native_atomics_pause_and_reflect_tag_use_the_recorded_builtin_target() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
