@@ -5079,6 +5079,44 @@ console.log(saved, down, near);"#,
 }
 
 #[test]
+fn native_script_global_arithmetic_replays_a_mid_loop_accessor() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("gain.js"),
+        r#"var raw = 0, total = 0, signature = 7, reads = 0;
+globalThis.gain = 2;
+for (var sample = 0; sample < 256; sample++) {
+    if (sample === 160) {
+        Object.defineProperty(globalThis, "gain", {
+            configurable: true,
+            get() { reads++; return 3; }
+        });
+    }
+    raw = Math.abs((sample % 16) - 8);
+    total += raw * gain;
+    signature = (signature * 31 + total + sample) % 65521;
+}
+console.log(total, signature, reads);"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "gain.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "2432 46196 96\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_script_goal_preserves_live_prototypes_and_private_names() {
     let project = profile_selection_workspace(Some("balanced"));
     for (name, source, expected) in [

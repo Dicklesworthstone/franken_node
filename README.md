@@ -7122,6 +7122,65 @@ and resumes at the next comparison. The interpreter still runs the
 final false test. This keeps the instruction count, scratch registers
 and replay position meaningful at a budget or cancellation boundary.
 
+#### Resuming arithmetic after a call
+
+Some programs do a small amount of arithmetic on each reading and
+call a function to get the next one. Consider a meter that changes
+its calibration partway through a batch. Save this as `gain.js` in
+an initialized workspace.
+
+```js
+var raw = 0, total = 0, signature = 7, reads = 0;
+globalThis.gain = 2;
+for (var sample = 0; sample < 256; sample++) {
+    if (sample === 160) {
+        Object.defineProperty(globalThis, "gain", {
+            configurable: true,
+            get() { reads++; return 3; }
+        });
+    }
+    raw = Math.abs((sample % 16) - 8);
+    total += raw * gain;
+    signature = (signature * 31 + total + sample) % 65521;
+}
+console.log(total, signature, reads);
+```
+
+```bash
+franken-node run gain.js --script --console-only
+# 2432 46196 96
+```
+
+Each group of sixteen samples sums to 64 before calibration. The first
+ten groups contribute `10 × 64 × 2` and the last six contribute
+`6 × 64 × 3`. The signature also depends on the order in which the
+readings arrived. The last number counts how many times the getter
+ran. Using a saved value of `gain` after the switch would get both the
+total and the read count wrong.
+
+The `--script` goal matters here. A top-level `var` can name a property
+of the global object. Code can change that property through another
+reference, install a getter, or replace it with a read-only property.
+The interpreter can remember where a value lives while it checks
+that the same scope and object layout still apply. It reads the live
+value each time. A getter requires ordinary property lookup and can
+run arbitrary JavaScript before the next addition.
+
+The compiler marks stretches of straight-line instructions inside
+loops where several reads and writes can share the cost of entering
+the optimized interpreter. These stretches end before a call or
+branch. On return from a call, the interpreter can enter another
+stretch without waiting for the loop to start over. A failed check
+leaves the next instruction to ordinary dispatch and preserves all
+the work completed so far.
+
+The instruction budget includes the cost of resolving global
+properties. The compiler sums those costs before admitting a stretch
+of instructions. If the remaining budget is too small or a checkpoint
+falls inside it, ordinary dispatch can stop at the precise instruction.
+Replaying the capture checks the charged work and the sequence of
+property observations as well as the three numbers printed here.
+
 #### How a branch can carry a data label
 
 A program can disclose something about a file without printing any
