@@ -4054,6 +4054,58 @@ fn native_incident_replay_uses_captured_code_and_io_after_original_files_change(
 
 #[cfg(feature = "engine")]
 #[test]
+fn native_incident_exports_script_and_empty_file_goals_and_replays_offline() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        run_cli_in_workspace_with_state_home(workspace.path(), args, Some(state.path()))
+    };
+    let init = invoke(&["init", "--profile", "balanced", "--out-dir", ".", "--json"]);
+    assert!(init.status.success(), "{init:?}");
+    for (name, source, flag, expected) in [
+        (
+            "self.js",
+            "console.log(this === globalThis);",
+            "--script",
+            "true\n",
+        ),
+        ("empty.js", "", "--script", ""),
+        ("blank.mjs", "\r\n\t ", "--frozen-modules", ""),
+        ("plain.cjs", "", "--frozen-modules", ""),
+        ("hashbang.mjs", "#! franken-node", "--frozen-modules", ""),
+    ] {
+        let entry = workspace.path().join(name);
+        fs::write(&entry, source).unwrap();
+        let output = invoke(&["run", name, flag, "--capture-replay", "--json"]);
+        assert!(output.status.success(), "{name}: {output:?}");
+        let run: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(run["dispatch"]["captured_output"]["stdout"], expected);
+        let receipt = run["receipt"]["receipt_id"].as_str().unwrap();
+        fs::write(entry, "throw new Error('must not reopen the entry');").unwrap();
+        let (bundle, _) = capture_native_run_bundle_with(workspace.path(), receipt, invoke);
+        let replay = execute_native_replay_with(&bundle, |args| {
+            let mut args = args.to_vec();
+            args.extend([
+                "--trusted-run-public-key",
+                ".franken-node/keys/receipt-signing.pub",
+            ]);
+            invoke(&args)
+        });
+        assert!(replay.status.success(), "{name}: {replay:?}");
+        let result: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+        assert_eq!(result["run_origin_verified"], true, "{name}");
+        assert_eq!(result["run_origin"]["receipt_id"], receipt, "{name}");
+        assert_eq!(result["execution_result"]["console_match"], true, "{name}");
+        assert_eq!(
+            result["execution_result"]["host_effects_match"], true,
+            "{name}"
+        );
+        assert_eq!(result["execution_result"]["matched"], true, "{name}");
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
 fn native_incident_replay_captures_pure_programs_without_inventing_host_effects() {
     let (workspace, run) = native_replay_workspace("console.log(6 * 7);\n");
     let receipt_id = run["receipt"]["receipt_id"].as_str().expect("receipt id");

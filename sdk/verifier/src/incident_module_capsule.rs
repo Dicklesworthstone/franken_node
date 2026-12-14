@@ -56,6 +56,8 @@ struct Header {
 #[serde(deny_unknown_fields)]
 struct Options {
     symlink_policy: SymlinkPolicy,
+    #[serde(default, skip_serializing_if = "is_false")]
+    script_entry: bool,
     conditions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_conditions: Vec<String>,
@@ -882,6 +884,16 @@ pub(crate) fn inspect_graph_report(
             "source graph resolved entry differs from the capsule",
         ));
     }
+    for module in &report.modules {
+        let is_script = report.options.script_entry && module.id == report.resolved_entrypoint;
+        if (module.format_hint == "script") != is_script
+            || (is_script
+                && (!matches!(module.source_language, GraphLanguage::Javascript)
+                    || !javascript_entry_path(&module.id.path)))
+        {
+            return Err(invalid(FIELD, "source graph Script goal is inconsistent"));
+        }
+    }
     let import_conditions = graph_conditions(&report.options, "import");
     let require_conditions = graph_conditions(&report.options, "require");
     if report.schema_version == "franken-node/module-source-graph/v3"
@@ -1415,6 +1427,16 @@ fn javascript_source_matches(source: &str, prepared: &str) -> bool {
         && prepared.as_bytes()[line_end..] == source.as_bytes()[line_end..]
 }
 
+// The producer selects a Script goal only for a JavaScript file. A dot
+// at the start of the final component alone does not give it an extension.
+fn javascript_entry_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    match name.rsplit_once('.') {
+        None | Some(("", _)) => true,
+        Some((_, ext)) => matches!(ext, "js" | "cjs" | "mjs"),
+    }
+}
+
 /// Check native entry identity, package conditions and retained UTF-8 source.
 /// Admitted JavaScript must match its prepared entry bytes. TypeScript source
 /// preparation and graph reconstruction still require native replay.
@@ -1486,6 +1508,43 @@ pub(super) fn verify_capture_binding(
     let source = std::str::from_utf8(entry.source)
         .map_err(|_| invalid(FIELD, "source capsule entry is not valid UTF-8"))?;
     let package_source = text(&package["source"], FIELD)?;
+    // Both CommonJS and a global Script parse under the Script grammar.
+    // Only the latter lacks the wrapper. Older metadata-only evidence may
+    // omit both settings, but cannot select a Script or certify empty code.
+    let blank = package_source.trim().is_empty();
+    let script = match (
+        orchestrator.get("parse_goal"),
+        orchestrator.get("commonjs_entry"),
+    ) {
+        (None, None) if !blank => false,
+        (Some(Value::String(goal)), Some(Value::Bool(commonjs))) => match goal.as_str() {
+            "Script" => !commonjs,
+            "Module" if !commonjs => false,
+            _ => return Err(invalid(FIELD, "invalid captured entry goal")),
+        },
+        _ => return Err(invalid(FIELD, "incomplete captured entry goal")),
+    };
+    if script != frame.header.options.script_entry
+        || (script && !javascript_entry_path(physical_path))
+    {
+        return Err(invalid(
+            FIELD,
+            "source capsule entry goal differs from execution",
+        ));
+    }
+    // An empty package is only meaningful with authenticated file bytes.
+    // Do not let the TypeScript transformation exception justify erasing
+    // arbitrary code. NEL is Rust whitespace but not ECMAScript whitespace.
+    if blank
+        && (!javascript_entry_path(physical_path)
+            || package_source.contains('\u{85}')
+            || !javascript_source_matches(source, package_source))
+    {
+        return Err(invalid(
+            FIELD,
+            "blank prepared entry differs from its source",
+        ));
+    }
     let declaration = [".d.ts", ".d.mts", ".d.cts"]
         .iter()
         .any(|suffix| physical_path.ends_with(suffix));
@@ -2359,6 +2418,7 @@ pub(super) mod tests {
                 entrypoint: entrypoint.into(),
                 options: Options {
                     symlink_policy: SymlinkPolicy::Contained,
+                    script_entry: false,
                     conditions: None,
                     additional_conditions: Vec::new(),
                 },
@@ -2380,6 +2440,89 @@ pub(super) mod tests {
             sha256: hex::encode(Sha256::digest(raw)),
         };
         sources_from_parts(&header, raw)
+    }
+
+    #[test]
+    fn native_entry_binds_the_script_goal_even_when_prepared_bytes_are_identical() {
+        for path in ["app.js", "app.mjs", "app.cjs", "main", ".entry"] {
+            let raw = "console.log(this === globalThis)";
+            let original = entry_bytes_sources(path, raw.as_bytes());
+            let (mut header, bytes) = decode(&original);
+            header.options.script_entry = true;
+            let script = sources_from_parts(&header, &bytes);
+            let package = json!({
+                "module_root": "/project",
+                "source_file": format!("/project/{path}"),
+                "source": raw
+            });
+            let settings = json!({"parse_goal":"Script","commonjs_entry":false});
+            verify_capture_binding(&script, &package, &settings).unwrap();
+            assert!(verify_capture_binding(&original, &package, &settings).is_err());
+            for other in [
+                json!({}),
+                json!({"parse_goal":"Script"}),
+                json!({"parse_goal":"Script","commonjs_entry":true}),
+                json!({"parse_goal":"Module","commonjs_entry":false}),
+                json!({"parse_goal":"Script","commonjs_entry":"false"}),
+                json!({"parse_goal":"Module","commonjs_entry":true}),
+            ] {
+                assert!(verify_capture_binding(&script, &package, &other).is_err());
+            }
+        }
+        for path in [
+            "entry.json",
+            "entry.wasm",
+            "entry.ts",
+            ".entry.ts",
+            "entry.d.ts",
+        ] {
+            let (mut header, bytes) = decode(&entry_bytes_sources(path, b";"));
+            header.options.script_entry = true;
+            let package = json!({
+                "module_root": "/project",
+                "source_file": format!("/project/{path}"),
+                "source": ";"
+            });
+            assert!(
+                verify_capture_binding(
+                    &sources_from_parts(&header, &bytes),
+                    &package,
+                    &json!({"parse_goal":"Script","commonjs_entry":false}),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn graph_commitment_binds_script_only_to_the_javascript_entry() {
+        let seal = |value: &Value| {
+            let (_, witness) = reseal_graph_witness(value);
+            let report: GraphReport = serde_json::from_slice(&witness).unwrap();
+            let (mut header, payload) = decode(&producer_vectors()[2]["module_sources"]);
+            header.graph_hash = report.input_hash;
+            header.options = report.options;
+            let capsule = frame(&serde_json::to_vec(&header).unwrap(), &payload);
+            inspect_graph_report(&capsule, &witness)
+        };
+        let mut report: Value = serde_json::from_slice(&producer_graph_report()).unwrap();
+        assert_eq!(report["modules"][0]["id"], report["resolved_entrypoint"]);
+        report["options"]["script_entry"] = json!(true);
+        assert!(seal(&report).is_err());
+        report["modules"][0]["format_hint"] = json!("script");
+        let valid = seal(&report).unwrap();
+        assert!(valid.graph_hash_recomputed && !valid.graph_semantics_reconstructed);
+        let mut wrong = report.clone();
+        wrong["modules"][1]["format_hint"] = json!("script");
+        assert!(seal(&wrong).is_err());
+        wrong = report.clone();
+        wrong["modules"][0]["source_language"] = json!("typescript");
+        assert!(seal(&wrong).is_err());
+        report["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("script_entry");
+        assert!(seal(&report).is_err());
     }
 
     #[test]

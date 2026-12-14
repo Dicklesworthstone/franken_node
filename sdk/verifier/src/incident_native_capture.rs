@@ -1255,12 +1255,13 @@ pub(super) fn verify(initial: &Value) -> Result<Option<VerifiedNativeCaptureMeta
             &payload["package"],
             &payload["orchestrator"],
         )?;
+    } else {
+        nonblank(&payload["package"]["source"], ".payload.package.source")?;
     }
     nonblank(
         &payload["package"]["extension_id"],
         ".payload.package.extension_id",
     )?;
-    nonblank(&payload["package"]["source"], ".payload.package.source")?;
     for capability in array(
         &payload["package"]["capabilities"],
         ".payload.package.capabilities",
@@ -2791,6 +2792,50 @@ pub(in crate::incident_bundle) mod tests {
                 !format!("{error:?}").contains("PRIVATE-SOURCE-SENTINEL"),
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn blank_native_sources_require_an_exact_frozen_javascript_entry() {
+        for (raw, prepared) in [("", ""), (" \r\n", " \r\n"), ("#!js", "    ")] {
+            let mut original = payload("completed");
+            original["package"]["source"] = json!(prepared);
+            original["package"]["module_root"] = json!("/root");
+            original["package"]["source_file"] = json!("/root/app.mjs");
+            original["orchestrator"] = json!({"parse_goal":"Module","commonjs_entry":false});
+            assert!(verify(&captured(&original)).is_err());
+            original["module_sources"] =
+                module_capsule::tests::entry_bytes_sources("app.mjs", raw.as_bytes());
+            verify(&captured(&original))
+                .unwrap()
+                .expect("verified capture");
+
+            for change in ["bytes", "metadata", "typed", "nel", "format"] {
+                let mut bad = original.clone();
+                match change {
+                    "bytes" => bad["package"]["source"] = json!(format!("{prepared} ")),
+                    "metadata" => bad["orchestrator"] = json!({}),
+                    "typed" | "format" => {
+                        let name = if change == "typed" {
+                            "app.ts"
+                        } else {
+                            "app.node"
+                        };
+                        bad["package"]["source_file"] = json!(format!("/root/{name}"));
+                        bad["module_sources"] =
+                            module_capsule::tests::entry_bytes_sources(name, b"run();");
+                    }
+                    "nel" => {
+                        bad["package"]["source"] = json!("\u{85}");
+                        bad["module_sources"] = module_capsule::tests::entry_bytes_sources(
+                            "app.mjs",
+                            "\u{85}".as_bytes(),
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(verify(&captured(&bad)).is_err(), "{change}");
+            }
         }
     }
 
