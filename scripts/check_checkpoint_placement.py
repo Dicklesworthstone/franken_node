@@ -34,8 +34,12 @@ REQUIRED_CHECKPOINT_TOKENS = [
     "pub struct RestoredCheckpoint",
     "fn verify_chain(",
     "fn derive_checkpoint_id(",
-    "bounded_mask(cx, cancellation, \"checkpoint_write\"",
 ]
+
+CHECKPOINT_MASK_POLICIES = (
+    ('bounded_mask(cx, cancellation, "checkpoint_write"',),
+    ("bounded_mask_with_policy(", '"checkpoint_write"', "MaskPolicy::new("),
+)
 
 REQUIRED_GUARD_TOKENS = [
     "pub enum GuardMode",
@@ -81,6 +85,10 @@ def _contains_all(text: str, tokens: list[str]) -> tuple[bool, list[str]]:
     return (len(missing) == 0, missing)
 
 
+def _has_checkpoint_write_mask(text: str) -> bool:
+    return any(all(token in text for token in group) for group in CHECKPOINT_MASK_POLICIES)
+
+
 def _check_evidence_fields(evidence: dict[str, Any]) -> tuple[bool, list[str]]:
     metrics = evidence.get("verification_metrics")
     if not isinstance(metrics, dict):
@@ -124,6 +132,9 @@ def run_checks(project_root: Path = ROOT) -> tuple[bool, dict[str, Any]]:
     evidence_json = json.loads(_read(files["evidence_exists"]))
 
     ok, missing = _contains_all(checkpoint_text, REQUIRED_CHECKPOINT_TOKENS)
+    if not _has_checkpoint_write_mask(checkpoint_text):
+        ok = False
+        missing.append('bounded_mask[_with_policy](..., "checkpoint_write")')
     _record(
         results,
         "checkpoint_tokens",
