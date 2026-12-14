@@ -3632,6 +3632,118 @@ fn recover_javascript_module_names(
     Ok(Some(reparsed))
 }
 
+// The scanner can read a sloppy identifier as a YieldExpression and miss
+// ASI across a multiline comment. Recover only whole tokens on the error
+// path. The engine still parses the original script with its own strictness
+// and generator context. All graph lookups use the original byte offsets.
+fn recover_javascript_tokens(
+    parser: &mut Parser,
+    tree: &tree_sitter::Tree,
+    source: &str,
+    budget: &mut Budget,
+) -> Result<Option<tree_sitter::Tree>> {
+    fn in_generator(mut token: Node<'_>, budget: &mut Budget) -> Result<bool> {
+        while let Some(parent) = token.parent() {
+            let method = parent.kind() == "method_definition";
+            budget.ast_nodes += if method { parent.child_count() + 1 } else { 1 };
+            if budget.ast_nodes > MAX_AST_NODES {
+                return Err(limit());
+            }
+            match parent.kind() {
+                "generator_function" | "generator_function_declaration" => return Ok(true),
+                "function_declaration" | "function_expression" => return Ok(false),
+                "method_definition" => return Ok(keyword(parent, "*")),
+                _ => token = parent,
+            }
+        }
+        Ok(false)
+    }
+
+    let root = tree.root_node();
+    budget.ast_nodes = budget
+        .ast_nodes
+        .checked_add(root.descendant_count())
+        .filter(|&n| n <= MAX_AST_NODES)
+        .ok_or_else(limit)?;
+    let mut expected = Vec::new();
+    let mut input = source.as_bytes().to_vec();
+    let mut cursor = root.walk();
+    'tokens: loop {
+        if cursor.goto_first_child() {
+            continue;
+        }
+        let token = cursor.node();
+        let range = token.byte_range();
+        if token.kind() == "yield"
+            && source.get(range.clone()) == Some("yield")
+            && !in_generator(token, budget)?
+        {
+            budget.site()?;
+            input[range.clone()].fill(b'x');
+            expected.push((range, false));
+        } else if token.kind() == "comment"
+            && let Some(raw) = source.get(range.clone())
+            && raw.starts_with("/*")
+            && raw.ends_with("*/")
+            && raw.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        {
+            // Leave a line comment at the exact opening. Expose every
+            // line break to the ASI scanner, with LF on the final byte
+            // of CRLF, LS or PS so the next column stays unchanged.
+            budget.site()?;
+            let view = &mut input[range.clone()];
+            view.fill(b' ');
+            view[..2].copy_from_slice(b"//");
+            let mut end = range.end;
+            for (offset, ch) in raw.char_indices() {
+                let last = match ch {
+                    '\r' if raw.as_bytes().get(offset + 1) == Some(&b'\n') => continue,
+                    '\n' | '\r' => offset,
+                    '\u{2028}' | '\u{2029}' => offset + 2,
+                    _ => continue,
+                };
+                view[last] = b'\n';
+                end = end.min(range.start + last);
+            }
+            expected.push((range.start..end, true));
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'tokens;
+            }
+        }
+    }
+    if expected.is_empty() {
+        return Ok(None);
+    }
+    let reparsed = parser.parse(&input, None).ok_or_else(|| {
+        error(
+            "ERR_MODULE_GRAPH_PARSER",
+            "token parser did not return a tree",
+        )
+    })?;
+    let root = reparsed.root_node();
+    if root.has_error() {
+        return Ok(None);
+    }
+    for (range, comment) in expected {
+        let Some(token) = root.descendant_for_byte_range(range.start, range.end) else {
+            return Ok(None);
+        };
+        if token.byte_range() != range
+            || if comment {
+                token.kind() != "comment"
+            } else {
+                !matches!(token.kind(), "identifier" | "statement_identifier")
+                    || in_generator(token, budget)?
+            }
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(reparsed))
+}
+
 // tree-sitter-javascript 0.25 parses [(x) = 1] = [] as an array followed
 // by an error. Parentheses are legal around an assignment reference. They
 // cannot turn a value into a reference or introduce a declaration binding.
@@ -3840,6 +3952,13 @@ fn scan(
         && input.contains('=')
         && input.contains(['[', '{'])
         && let Some(reparsed) = recover_grouped_references(parser, &tree, &input, budget)?
+    {
+        tree = reparsed;
+    }
+    if tree.root_node().has_error()
+        && language == SourceLanguage::JavaScript
+        && (input.contains("yield") || input.contains("/*"))
+        && let Some(reparsed) = recover_javascript_tokens(parser, &tree, &input, budget)?
     {
         tree = reparsed;
     }
@@ -10854,6 +10973,90 @@ console.log(require(request));
                     .code,
                 "ERR_MODULE_REGISTRY_ROUTE"
             );
+        }
+    }
+
+    #[test]
+    fn sloppy_yield_and_comment_boundaries_preserve_the_loader_site() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports = 42;");
+        for prefix in [
+            "var f = yield => yield;",
+            "var f = (yield) => 1;",
+            "yield = 1;",
+            "var o = { method(yield) { return yield; } };",
+            "var f = yield => 1; function* g() { yield f(2); }",
+        ] {
+            for separator in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+                let source = format!("{prefix} ''/*α{separator}*/'';require('./dep.cjs');");
+                put(root.path(), "app.cjs", &source);
+                let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+                let report = graph.report();
+                assert!(report.fully_resolved, "{source}: {:?}", report.diagnostics);
+                let [edge] = report.edges.as_slice() else {
+                    panic!("expected one dependency for {source}");
+                };
+                assert_eq!(edge.specifier.as_deref(), Some("./dep.cjs"));
+                assert_eq!(edge.site.start_byte, source.find("require").unwrap());
+                assert_eq!((edge.site.line, edge.site.column), (2, 6));
+                assert_eq!(edge.state, EdgeState::Resolved);
+                let app = report
+                    .modules
+                    .iter()
+                    .find(|m| m.id.path == "app.cjs")
+                    .unwrap();
+                assert_eq!(
+                    app.content_sha256,
+                    format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+                );
+                let capsule = capsule::encode(&graph).unwrap();
+                let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+                assert_eq!(replay.report(), report);
+            }
+        }
+    }
+
+    #[test]
+    fn token_recovery_cannot_hide_active_syntax_or_exceed_the_scan_budget() {
+        let root = tempfile::tempdir().unwrap();
+        for source in [
+            "var f = yield => require(name);",
+            "var f = (yield) => eval(code);",
+            "var f = yield => 1; Function('return 0')();",
+            "var f = yield => import(name);",
+            "var f = yield => 1; function* g() { yield require(name); }",
+            "var f = yield => 1; var o = { *g() { yield* require(name); } };",
+            "var f = yield => 1; function* g() { yield = 1; }",
+            "var f = yield => ;",
+            "''/*\n*/''; require(name);",
+            "''/*\u{2028}*/''; let broken = ;",
+            "''/* no line break */'';",
+            "/* yield */ + ;",
+        ] {
+            put(root.path(), "app.cjs", source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{source}");
+        }
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        for source in ["var f = yield => 1;", "''/*\u{2028}*/'';"] {
+            let tree = parser.parse(source, None).unwrap();
+            assert!(tree.root_node().has_error());
+            for mut budget in [
+                Budget {
+                    ast_nodes: MAX_AST_NODES - 1,
+                    ..Budget::default()
+                },
+                Budget {
+                    sites: MAX_SITES,
+                    ..Budget::default()
+                },
+            ] {
+                let recovered = recover_javascript_tokens(&mut parser, &tree, source, &mut budget);
+                assert!(recovered.is_err());
+            }
         }
     }
 

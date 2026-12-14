@@ -5177,6 +5177,42 @@ console.log(descending, Object.is(remainder, -0), Number.isNaN(x));
 }
 
 #[test]
+fn native_repeated_leaf_calls_replay_all_three_charges_per_reading() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("tally.js"),
+        r#"function tally(n) {
+    function add(x, y) { return x + y; }
+    let sum = 4;
+    for (let i = 0; i < n; ++i) {
+        sum += add(add(i, 3), add(i, 7));
+    }
+    return sum;
+}
+console.log(tally(0), tally(20000));"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "tally.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "4 400180004\n"
+    );
+    let instructions = report["dispatch"]["engine_decision"]["instructions_executed"]
+        .as_u64()
+        .expect("charged guest instructions");
+    // At least the call, addition and return for each invocation.
+    assert!(instructions >= 20_000 * 3 * 3, "{report}");
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_counted_loops_replay_rolling_scores_and_unsafe_intermediates() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
@@ -5993,6 +6029,70 @@ fn native_passive_function_observations_keep_dynamic_calls_and_loads_guarded() {
     );
     assert_ne!(indirect.exit_code, Some(0), "{}", indirect.stderr);
     assert!(indirect.stdout.is_empty(), "{}", indirect.stdout);
+}
+
+#[test]
+fn native_script_yield_names_and_comment_boundaries_replay_without_loader_aliases() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("prices.js"),
+        r#"var rate = yield => yield + 1;
+var row = {price(yield) { return rate(yield); }};
+function* prices() { yield row.price(41); }
+var count = 0;
+count++ /* two statements
+*/ count++;
+console.log(prices().next().value, count);"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "prices.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(report["dispatch"]["captured_output"]["stdout"], "42 2\n");
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+
+    for (source, expected) in [
+        ("'use strict'; var f=yield=>1;", "ERR_MODULE_ENGINE_PARSE"),
+        ("function* f(){ yield = 1; }", "ERR_MODULE_ENGINE_PARSE"),
+        (
+            "var f=yield=>0; if(false)require(name);",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+        (
+            "var f=yield=>0; if(false)eval('0');",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+        (
+            "var f=yield=>0; if(false)Function('return 0')();",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+        (
+            "var f=yield=>0; if(false)import(name);",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+    ] {
+        let result =
+            run_project_target_with_setup(&[("target.js", source)], "target.js", |_, command| {
+                command.arg("--script");
+            });
+        assert_ne!(result.exit_code, Some(0), "{source}");
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        assert!(
+            result.stderr.contains(expected),
+            "{source}: {}",
+            result.stderr
+        );
+        assert!(
+            !result.stderr.contains("JAVASCRIPT_PARSE_ERROR"),
+            "{}",
+            result.stderr
+        );
+    }
 }
 
 #[test]

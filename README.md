@@ -7233,6 +7233,58 @@ falls inside it, ordinary dispatch can stop at the precise instruction.
 Replaying the capture checks the charged work and the sequence of
 property observations as well as the three numbers printed here.
 
+#### Three calls per reading
+
+Suppose two meters report the sample number plus different offsets.
+The tally starts at four and adds both readings at each step. Save this
+as `tally.js` in an initialized workspace.
+
+```js
+function tally(n) {
+    function add(x, y) { return x + y; }
+    let sum = 4;
+    for (let i = 0; i < n; ++i) {
+        sum += add(add(i, 3), add(i, 7));
+    }
+    return sum;
+}
+console.log(tally(0), tally(20000));
+```
+
+```bash
+franken-node run tally.js --script --console-only
+# 4 400180004
+```
+
+The two inner calls produce `i + 3` and `i + 7`. The outer call adds
+them, so sample `i` contributes `2i + 10`. Summing the arithmetic
+progression gives `4 + n(n - 1) + 10n` for a nonnegative integer `n`
+in the exact range. That gives an independent way to check both
+numbers. The second tally makes 60,000 calls to `add` in 20,000 trips.
+A counter that advances once per trip would miss two thirds of the
+calls when deciding where to take a sample or promote a hot function.
+
+The interpreter can batch calls when each site uses the same fixed
+function and its body only needs a small window of integer registers.
+Each invocation gets fresh argument slots. A later call can reuse the
+physical slot that held the first reading, so the proof gives each
+arithmetic result a distinct identity. Copying a value preserves that
+identity until the copy itself is overwritten.
+
+With one running total and a predictable counter, the interpreter can
+apply the counted-loop calculation to a prefix of the batch. It checks
+the range of intermediate results, including values that a later
+instruction discards. It runs the last trip in order to recover all
+the caller and callee registers. This matters when an instruction
+budget ends immediately after a return.
+
+The batch stops short of an observable call, promotion or budget
+boundary. Checkpoints still cover the charged instructions. A canceled
+batch leaves the interpreter at its original loop test. If the proof
+cannot establish exact arithmetic, the interpreter can evaluate the
+individual operations, including cases where JavaScript produces
+negative zero or leaves the safe integer range.
+
 #### How a branch can carry a data label
 
 A program can disclose something about a file without printing any
@@ -7401,6 +7453,43 @@ console.log(delete "💚"[2], Reflect.deleteProperty(new String("💚"), "1")); 
   an own property that cannot be deleted. Reflection and proxy checks
   use the same descriptors, even though the runtime can represent
   these characters without storing a property for each position.
+
+#### The same word in two scopes
+
+The word `yield` can name a parameter in a non-strict script and
+introduce a suspension in a generator in the very same file. In
+`prices.js` the arrow adds one to the price and the generator yields
+the adjusted price. The line break inside the comment separates two
+increments through automatic semicolon insertion.
+
+```js
+var rate = yield => yield + 1;
+var row = {price(yield) { return rate(yield); }};
+function* prices() { yield row.price(41); }
+var count = 0;
+count++ /* two statements
+*/ count++;
+console.log(prices().next().value, count);
+```
+
+```bash
+franken-node run prices.js --script --console-only
+# 42 2
+```
+
+The source goal matters. Strict code and ECMAScript modules reserve
+`yield`. The graph scanner needs to find imports and loaders before
+execution, even in a file where a word has more than one grammatical
+role. If its first parse fails, it can retry with a same-width name
+outside generator bodies and expose line breaks inside complete block
+comments. A retry must parse cleanly and put every affected token in
+the expected role at its original byte offset.
+
+The temporary view belongs to the scanner. The engine parses and runs
+the original bytes, and those bytes determine the source digest in the
+replay capsule. For example, adding `if (false) require(name)` still
+leaves the graph unresolved. The scanner has no fixed module name to
+record for that call.
 
 #### When a generator call throws before yielding
 
