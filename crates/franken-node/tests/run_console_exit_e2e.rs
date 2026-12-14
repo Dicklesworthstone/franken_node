@@ -5523,11 +5523,39 @@ Promise.all([bill, invalid.catch(error => error.name)])
     assert!(replay.matched && replay.host_effects_match && replay.console_match);
 }
 
+fn assert_script_output_and_replay(name: &str, source: &str, expected: &str) {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(project.path().join(name), source).unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", name, "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{name}: {report}");
+    assert_eq!(report["dispatch"]["captured_output"]["stdout"], expected);
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
+fn native_packed_array_search_replays_offsets_and_equality_rules() {
+    assert_script_output_and_replay(
+        "readings.js",
+        r#"const readings = [17, 0, 5, 0, 8];
+readings.shift();
+console.log(readings.indexOf(0, 1), readings.lastIndexOf(0, -3));
+console.log(readings.includes(0, -1), readings.indexOf(17));
+const gaps = [1, NaN, -0, 4];
+console.log(gaps.includes(NaN), gaps.indexOf(NaN), gaps.lastIndexOf(+0));"#,
+        "2 0\nfalse -1\ntrue -1 2\n",
+    );
+}
+
 #[test]
 fn native_async_disposal_preserves_reaction_order_through_replay() {
-    let project = profile_selection_workspace(Some("balanced"));
-    std::fs::write(
-        project.path().join("release.js"),
+    assert_script_output_and_replay(
+        "release.js",
         r#"const events = [];
 const stack = new AsyncDisposableStack();
 stack.defer(() => { events.push("last"); return 19; });
@@ -5544,34 +5572,14 @@ pending.then(
     value => console.log(value, events.join(","), stack.disposed),
     reason => console.log("rejected", reason.name, reason.message)
 );"#,
-    )
-    .unwrap();
-    let (run, report) = run_workspace_json(
-        project.path(),
-        &[
-            "run",
-            "release.js",
-            "--script",
-            "--capture-replay",
-            "--json",
-        ],
+        "undefined get,caller,call,last true\n",
     );
-    assert_eq!(run.exit_code, Some(0), "{report}");
-    assert_eq!(
-        report["dispatch"]["captured_output"]["stdout"],
-        "undefined get,caller,call,last true\n"
-    );
-    let capture: NativeReplayCapture =
-        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
-    let replay = reexecute(&capture).unwrap();
-    assert!(replay.matched && replay.host_effects_match && replay.console_match);
 }
 
 #[test]
 fn native_disjoint_capture_names_keep_utf16_offsets_through_replay() {
-    let project = profile_selection_workspace(Some("balanced"));
-    std::fs::write(
-        project.path().join("fields.js"),
+    assert_script_output_and_replay(
+        "fields.js",
         r#"const line = "🚲 level=warn [info]";
 const field = /level=(?<level>[a-z]+)|\[(?<level>[a-z]+)\]/dg;
 for (const hit of line.matchAll(field)) {
@@ -5579,21 +5587,8 @@ for (const hit of line.matchAll(field)) {
     console.log(hit.groups.level, start, end, line.slice(start, end));
 }
 console.log(line.replace(field, "<$<level>>"));"#,
-    )
-    .unwrap();
-    let (run, report) = run_workspace_json(
-        project.path(),
-        &["run", "fields.js", "--script", "--capture-replay", "--json"],
+        "warn 9 13 warn\ninfo 15 19 info\n🚲 <warn> <info>\n",
     );
-    assert_eq!(run.exit_code, Some(0), "{report}");
-    assert_eq!(
-        report["dispatch"]["captured_output"]["stdout"],
-        "warn 9 13 warn\ninfo 15 19 info\n🚲 <warn> <info>\n"
-    );
-    let capture: NativeReplayCapture =
-        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
-    let replay = reexecute(&capture).unwrap();
-    assert!(replay.matched && replay.host_effects_match && replay.console_match);
 }
 
 #[test]

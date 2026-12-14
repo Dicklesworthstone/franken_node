@@ -7204,6 +7204,43 @@ keys to update active iterators, information-flow labels and descriptors.
 Maps with additional key-order metadata retain the full bookkeeping needed
 to preserve the order of the surviving properties.
 
+#### Search a numeric window without copying its contents
+
+Save this as `readings.js` and run
+`franken-node run readings.js --script --console-only`.
+
+```js
+const readings = [17, 0, 5, 0, 8];
+readings.shift();
+console.log(readings.indexOf(0, 1), readings.lastIndexOf(0, -3));
+console.log(readings.includes(0, -1), readings.indexOf(17));
+const gaps = [1, NaN, -0, 4];
+console.log(gaps.includes(NaN), gaps.indexOf(NaN), gaps.lastIndexOf(+0));
+```
+
+```text
+2 0
+false -1
+true -1 2
+```
+
+After `shift()`, the live values are `[0, 5, 0, 8]`. The forward
+search starts at index 1 and finds the second zero. The reverse search
+starts three positions from the end and finds the first zero. Neither
+can see the discarded 17. The last line shows why a membership check
+and an index search need different equality rules. `includes` uses
+SameValueZero, which accepts `NaN` as a match. Both index searches use
+strict equality. All three treat the two signs of zero as equal.
+
+The engine can scan the requested part of a packed integer or floating
+point array directly. It reads the length first, converts the optional
+starting index, then checks the live storage. That order is observable.
+An object's `valueOf()` can change the length or install a getter while
+supplying the index. If the range contains a hole, the engine must check
+the prototype. If an element has a security label, the result must
+reflect the elements actually visited. A match before a later getter
+or confidential value stops the search before that element is read.
+
 #### How a counted loop can do less work on the host
 
 Save this as `score.js` and run `franken-node run score.js --script --console-only`
