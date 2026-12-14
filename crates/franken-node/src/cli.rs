@@ -4115,21 +4115,59 @@ pub struct OpsFaultScheduleAuditArgs {
     pub json: bool,
 }
 
+/// Store identities accepted by an explicit live schema qualification profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OpsStorageLiveStore {
+    All,
+    Telemetry,
+    #[value(name = "fleet_state")]
+    FleetState,
+    #[value(name = "trust_card_registry")]
+    TrustCardRegistry,
+    #[value(name = "native_sessions")]
+    NativeSessions,
+}
+
+impl OpsStorageLiveStore {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Telemetry => "telemetry",
+            Self::FleetState => "fleet_state",
+            Self::TrustCardRegistry => "trust_card_registry",
+            Self::NativeSessions => "native_sessions",
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 pub struct OpsStorageSchemaAuditArgs {
     /// Workspace directory whose `.franken-node/state` SQLite databases are introspected.
     #[arg(long, default_value = ".")]
     pub workspace: PathBuf,
 
-    /// Bootstrap `.franken-node/state/frankensqlite/telemetry.db` via `DurableFrankensqliteAdapter` (`sqlmodel_schema` DDL) before auditing.
+    /// Require live schema evidence for these store identities (comma-separated or repeated).
+    /// With no value, require all four stores. Without this flag, report an informational
+    /// inventory; missing stores remain explicitly unqualified and are never created.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        num_args = 0..=1,
+        default_missing_value = "all"
+    )]
+    pub require_live: Vec<OpsStorageLiveStore>,
+
+    /// Explicitly bootstrap `.franken-node/state/frankensqlite/telemetry.db` before auditing.
     #[arg(long)]
     pub bootstrap_telemetry: bool,
 
-    /// Emit structured JSONL schema-audit log events to stderr.
+    /// Emit structured JSONL model-validation and live-store audit events to stderr.
     #[arg(long)]
     pub structured_logs_jsonl: bool,
 
-    /// Emit `franken-node/ops-storage-schema-audit-cli/v1` JSON.
+    /// Emit `franken-node/ops-storage-schema-audit-cli/v2` JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -5493,6 +5531,67 @@ mod parser_contract_extra_tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn storage_schema_audit_requires_explicit_nonempty_live_profiles() {
+        let inventory =
+            parse(&["franken-node", "ops", "storage-schema-audit", "--json"]).expect("inventory");
+        let Command::Ops(OpsCommand::StorageSchemaAudit(args)) = inventory.command else {
+            panic!("expected schema inventory");
+        };
+        assert!(args.require_live.is_empty());
+        assert!(!args.bootstrap_telemetry);
+
+        let required = parse(&[
+            "franken-node",
+            "ops",
+            "storage-schema-audit",
+            "--require-live",
+            "--json",
+        ])
+        .expect("all-store profile");
+        let Command::Ops(OpsCommand::StorageSchemaAudit(args)) = required.command else {
+            panic!("expected required schema audit");
+        };
+        assert_eq!(args.require_live, vec![OpsStorageLiveStore::All]);
+        assert!(args.json);
+
+        let partial = parse(&[
+            "franken-node",
+            "ops",
+            "storage-schema-audit",
+            "--require-live",
+            "telemetry,fleet_state",
+            "--require-live",
+            "native_sessions",
+        ])
+        .expect("partial profile");
+        let Command::Ops(OpsCommand::StorageSchemaAudit(args)) = partial.command else {
+            panic!("expected partial schema audit");
+        };
+        assert_eq!(
+            args.require_live,
+            vec![
+                OpsStorageLiveStore::Telemetry,
+                OpsStorageLiveStore::FleetState,
+                OpsStorageLiveStore::NativeSessions,
+            ]
+        );
+
+        for invalid in ["", "telemety", "none"] {
+            assert!(
+                parse(&[
+                    "franken-node",
+                    "ops",
+                    "storage-schema-audit",
+                    "--require-live",
+                    invalid,
+                ])
+                .is_err(),
+                "invalid live profile must not become an empty requirement: {invalid:?}"
+            );
+        }
     }
 
     #[test]
