@@ -7397,6 +7397,65 @@ the prototype. If an element has a security label, the result must
 reflect the elements actually visited. A match before a later getter
 or confidential value stops the search before that element is read.
 
+#### Keeping a factory tied to its original class
+
+A program can replace a constructor while old instances and factories
+remain in use. Save this as `packets.js` in an initialized project and
+run `franken-node run packets.js --script --console-only`.
+
+```js
+class Packet {
+  static encode(data) { return new Packet(data); }
+  constructor(data) { this.data = data; }
+  original() { return Packet; }
+}
+const V1 = Packet;
+const read = () => Packet;
+Packet = class V2 {};
+const saved = V1.encode("record");
+console.log(saved.data, saved.original() === V1, read() === Packet);
+console.log(saved instanceof V1, saved instanceof Packet);
+```
+
+The two lines are `record true true` and `true false`. Inside the factory,
+`new Packet(data)` uses the constructor that defined the method. The
+separate `read` closure follows the outer variable to the new class.
+A reference to the original constructor is therefore enough to keep
+constructing the original type.
+
+The lowering pass checks the class body, constructor defaults, heritage
+and computed keys for the class name. A definition that uses its name
+gets a private immutable binding. Each evaluation creates a fresh cell,
+so methods saved across trips through a loop keep independent identities.
+Reading that name during `extends` or key evaluation raises a
+`ReferenceError`. Static initializers see the constructor. An assignment
+to the private binding raises a `TypeError`. The mutable declaration
+outside the class becomes available only when static initialization
+finishes successfully.
+
+#### Giving an iterator a local name
+
+The shared iterator prototype exposes `constructor` and
+`Symbol.toStringTag` through accessors. This matters when an application
+freezes the common prototype but wants each iterator to describe itself.
+
+```js
+const base = Iterator.prototype;
+Object.freeze(base);
+const child = Object.create(base);
+child[Symbol.toStringTag] = "Stream";
+child.constructor = 17;
+console.log(child[Symbol.toStringTag], child.constructor);
+console.log(base[Symbol.toStringTag], base.constructor === Iterator);
+```
+
+In a fresh program the two lines are `Stream 17` and `Iterator true`.
+The setter checks the receiver. A missing own key becomes a writable,
+enumerable, configurable data property on the child. An existing own
+key uses ordinary assignment, so a custom setter can still run. A proxy
+can observe the descriptor check followed by a definition or a write.
+Calling the shared setter on the prototype itself throws a `TypeError`.
+
 #### Reading a changing data source with `Array.from`
 
 An array-like object can supply a count and a set of numbered properties
@@ -7640,6 +7699,25 @@ The interpreter can remember where a value lives while it checks
 that the same scope and object layout still apply. It reads the live
 value each time. A getter requires ordinary property lookup and can
 run arbitrary JavaScript before the next addition.
+
+Ordinary dispatch can read one property directly, too. When a record
+stores its names in a shared table and its values in numbered slots,
+building a separate map to borrow one value would copy every property.
+The next write to a counter would invalidate that map. The interpreter
+instead takes an owned copy of the selected value and its label. An
+accessor or an object requiring an observation hook goes through
+ordinary property access. A read of a classified value still carries
+its label even if the value equals the original public value.
+
+For an assignment such as `count = count + 1` in a Script, the runtime
+must establish both that the name exists and that the property accepts
+the write. Once local bindings have been ruled out, a single slot lookup
+can establish both facts for a writable public data property. This is
+safe when no callback or observation can intervene. The interpreter
+checks the slot again on every assignment, so freezing the global object
+between iterations takes effect on the next write. It also checks the
+cost of the replacement value before publishing it and records the
+reference for the garbage collector.
 
 The compiler marks stretches of straight-line instructions inside
 loops where several reads and writes can share the cost of entering
@@ -7923,6 +8001,35 @@ the original bytes, and those bytes determine the source digest in the
 replay capsule. For example, adding `if (false) require(name)` still
 leaves the graph unresolved. The scanner has no fixed module name to
 record for that call.
+
+#### When a name or an escape needs context
+
+The line break after `get` below separates a field from a generator
+method. A tag can also inspect the spelling of an otherwise invalid
+escape. The cooked segment is `undefined`, and the raw segment retains
+the backslash.
+
+```js
+function inspect(parts) {
+  console.log(parts[0] === undefined, parts.raw[0]);
+}
+inspect`\xg`;
+class Batch {
+  get
+  *rows() { yield 42; }
+}
+const batch = new Batch();
+console.log(Object.hasOwn(batch, "get"), batch.rows().next().value);
+```
+
+In Script mode the two lines are `true \xg` and `true 42`. The scanner
+can mark a field boundary in its private view only if it can identify
+both the field and the generator in the same class body. For an invalid
+hex or Unicode escape it must locate an escape inside the arguments of
+a tag. It leaves substitution expressions and computed method names
+visible to the dependency walk. A loader call there still needs a
+resolvable target. The execution engine receives the original bytes,
+which is what lets the tag read the exact raw spelling.
 
 #### When a generator call throws before yielding
 
@@ -8216,6 +8323,15 @@ The output path checks work in intervals of 256 bytes. A closing
 bracket can reach that boundary before the next value check. Keeping
 that distinction makes a tight instruction budget behave the same
 whether the array fits in one pass or needs a traversal frame.
+
+Consider three records with fields in the same order. Their `slot`
+values are an array, a number and the first array again. A serializer
+can share the field names across all three. It still has to look at the
+live value in each slot to decide whether to descend into another
+container. A record with a nested value can skip the sizing pass for
+an all-scalar record. The middle record can still use that pass. The
+last visit to the array incurs its own work charge, even when the array
+has already appeared in the output.
 
 #### Why a shared record can appear twice
 
