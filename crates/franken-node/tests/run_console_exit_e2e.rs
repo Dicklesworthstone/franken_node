@@ -4688,6 +4688,48 @@ console.log(from.name, from.length, from(90));
 }
 
 #[test]
+fn native_static_builtin_own_properties_follow_the_function_on_replay() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("held.cjs"),
+        r#"const held = Array.isArray;
+held.note = "function";
+Array.note = "constructor";
+let reads = 0;
+Object.defineProperty(held, "count", { get() { return ++reads; } });
+
+Array.isArray = () => false;
+console.log(Array.note, held.note, held.count, held.count);
+console.log(held([]), Array.isArray([]));
+
+delete held.note;
+Array.isArray = held;
+console.log(Array.isArray.note, Array.isArray.count);
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "held.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "constructor function 1 2\ntrue false\nundefined 3\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_socket_duplex_inheritance_preserves_loopback_events_and_constructor_identity() {
     let project = profile_selection_workspace(Some("balanced"));
     let cases = [

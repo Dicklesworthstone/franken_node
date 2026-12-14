@@ -6724,6 +6724,45 @@ receivers and capabilities still come from the active execution. A
 module function can have a display name without being available as a
 global function.
 
+The function itself can also carry properties. Save this as `held.cjs`
+and run `franken-node run held.cjs --frozen-modules --console-only`.
+
+```js
+const held = Array.isArray;
+held.note = "function";
+Array.note = "constructor";
+let reads = 0;
+Object.defineProperty(held, "count", { get() { return ++reads; } });
+
+Array.isArray = () => false;
+console.log(Array.note, held.note, held.count, held.count);
+console.log(held([]), Array.isArray([]));
+
+delete held.note;
+Array.isArray = held;
+console.log(Array.isArray.note, Array.isArray.count);
+```
+
+```text
+constructor function 1 2
+true false
+undefined 3
+```
+
+The first line distinguishes two objects with a property called `note`.
+The second shows why replacing a method leaves a saved reference usable.
+On the third line the restored method sees the deletion, and its getter
+has run three times. Caching a property value would lose those effects.
+
+The interpreter locates the storage for a built-in function using a key
+derived from its kind and serialized identity. For a known constructor or
+static operation with no captured state, that key is identical on every
+lookup. Two fixed sets of names bound the space for remembered SHA-256
+digests. Each execution uses the key to find its own live property storage.
+Binding a receiver or capturing an iterator introduces private state, so
+those functions keep their individual identities. Guest-supplied names
+cannot grow either set.
+
 These feature tests run under `run --script`.
 
 ```js
