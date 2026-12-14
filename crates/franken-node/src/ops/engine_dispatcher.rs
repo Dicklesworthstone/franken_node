@@ -1158,7 +1158,7 @@ pub(super) fn prepare_runtime_evidence_directories(
 fn private_native_factory_directory(protected_root: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 
-    let path = protected_root.join("native-ir3-v1");
+    let path = protected_root.join("native-ir3-v2");
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -25001,7 +25001,7 @@ mod tests {
 
         let other = tempfile::tempdir().unwrap();
         let guest = tempfile::tempdir().unwrap();
-        symlink(guest.path(), other.path().join("native-ir3-v1")).unwrap();
+        symlink(guest.path(), other.path().join("native-ir3-v2")).unwrap();
         assert!(private_native_factory_directory(other.path()).is_none());
         assert_eq!(std::fs::read_dir(guest.path()).unwrap().count(), 0);
     }

@@ -5147,13 +5147,14 @@ fn native_data_scopes_preserve_lookup_order_and_module_boundaries() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
+    use sha2::{Digest as _, Sha256};
     use std::os::unix::fs::PermissionsExt as _;
 
     let workspace = profile_selection_workspace(Some("balanced"));
     let state = tempfile::tempdir().expect("private state home");
     let cache = state
         .path()
-        .join("franken-node/runtime-evidence/native-ir3-v1");
+        .join("franken-node/runtime-evidence/native-ir3-v2");
     let untrusted = workspace.path().join("guest-cache");
     let data = workspace.path().join("data.txt");
     std::fs::write(
@@ -5230,6 +5231,21 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
     );
     let files = entries();
     assert!(!files.is_empty(), "expected a compiled native fs factory");
+    for path in &files {
+        let frame = std::fs::read(path).unwrap();
+        assert_eq!(&frame[..12], b"FRKNCIR3\x02\0\0\0");
+        assert_eq!(
+            path.file_stem().unwrap(),
+            hex::encode(&frame[12..44]).as_str()
+        );
+        assert_eq!(&frame[44..76], &Sha256::digest(&frame[84..])[..]);
+        let length = u64::from_le_bytes(frame[76..84].try_into().unwrap());
+        assert_eq!(length, (frame.len() - 84) as u64);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let second = run("second", "1", false);
     assert_ne!(first, second, "each read needs independent evidence");
     std::fs::write(
@@ -5250,6 +5266,12 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
     assert!(report["error"].as_str().unwrap().contains("fs:write"));
     assert!(!workspace.path().join("denied.txt").try_exists().unwrap());
 
+    for path in &files {
+        let mut frame = std::fs::read(path).unwrap();
+        frame[44] ^= 1;
+        std::fs::write(path, frame).unwrap();
+    }
+    run("after-checksum-mismatch", "1", false);
     for path in files {
         std::fs::write(path, b"truncated native program").unwrap();
     }
