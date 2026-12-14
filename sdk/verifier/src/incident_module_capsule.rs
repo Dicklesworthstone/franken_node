@@ -1532,11 +1532,19 @@ pub(super) fn verify_capture_binding(
             "source capsule entry goal differs from execution",
         ));
     }
-    // An empty package is only meaningful with authenticated file bytes.
-    // Do not let the TypeScript transformation exception justify erasing
-    // arbitrary code. NEL is Rust whitespace but not ECMAScript whitespace.
+    let declaration = [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| physical_path.ends_with(suffix));
+    let typed = !declaration
+        && [".ts", ".mts", ".cts"]
+            .iter()
+            .any(|suffix| physical_path.ends_with(suffix));
+    // Both file formats preserve the exact bytes of a blank input apart
+    // from the hashbang. Type-only declarations emit an explicit statement.
+    // A blank package cannot rely on general TypeScript transformation or
+    // contain NEL, which Rust trims but ECMAScript treats as input.
     if blank
-        && (!javascript_entry_path(physical_path)
+        && ((!typed && !javascript_entry_path(physical_path))
             || package_source.contains('\u{85}')
             || !javascript_source_matches(source, package_source))
     {
@@ -1545,14 +1553,7 @@ pub(super) fn verify_capture_binding(
             "blank prepared entry differs from its source",
         ));
     }
-    let declaration = [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|suffix| physical_path.ends_with(suffix));
-    let typed = !declaration
-        && [".ts", ".mts", ".cts"]
-            .iter()
-            .any(|suffix| physical_path.ends_with(suffix));
-    if !typed && !javascript_source_matches(source, package_source) {
+    if !blank && !typed && !javascript_source_matches(source, package_source) {
         return Err(invalid(
             FIELD,
             "source capsule entry bytes differ from captured execution",

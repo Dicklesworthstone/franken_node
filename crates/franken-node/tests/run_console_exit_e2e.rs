@@ -5190,6 +5190,9 @@ fn native_empty_file_modules_run_and_replay_the_exact_frozen_source() {
         ("empty.js", ""),
         ("empty.cjs", ""),
         ("empty.mjs", ""),
+        ("empty.ts", ""),
+        ("space.mts", " \t\r\n"),
+        ("empty.cts", ""),
         ("space.mjs", " \r\n\t"),
         ("comment.cjs", "// blank"),
     ] {
@@ -5272,6 +5275,47 @@ fn native_empty_file_modules_execute_as_entries_and_dependencies() {
     );
     assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
     assert_eq!(run.stdout, "42\n");
+}
+
+#[test]
+fn native_empty_file_modules_preserve_typed_imports_and_commonjs_values() {
+    let result = run_project_target_with_setup(
+        &[
+            ("types.mts", "import type { Foo } from './absent.ts';"),
+            ("empty.mts", ""),
+            (
+                "main.mts",
+                "import './empty.mts'; import './types.mts'; console.log(42);",
+            ),
+        ],
+        "main.mts",
+        |_, command| {
+            command.arg("--frozen-modules");
+        },
+    );
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+    assert_eq!(result.stdout, "42\n");
+
+    let commonjs = run_project_target_with_setup(
+        &[(
+            "entry.cts",
+            "export type Name = string;\nmodule.exports = 'export{};'; console.log(module.exports);",
+        )],
+        "entry.cts",
+        |_, command| {
+            command.arg("--frozen-modules");
+        },
+    );
+    assert_eq!(commonjs.exit_code, Some(0), "{}", commonjs.stderr);
+    assert_eq!(commonjs.stdout, "export{};\n");
+    for source in ["\u{85}", "type Broken = ;", "import './absent.ts';"] {
+        let failed =
+            run_project_target_with_setup(&[("bad.ts", source)], "bad.ts", |_, command| {
+                command.arg("--frozen-modules");
+            });
+        assert_ne!(failed.exit_code, Some(0), "{source:?}");
+        assert!(failed.stdout.is_empty(), "{}", failed.stdout);
+    }
 }
 
 #[test]

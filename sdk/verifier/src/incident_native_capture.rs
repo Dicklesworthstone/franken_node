@@ -2840,6 +2840,31 @@ pub(in crate::incident_bundle) mod tests {
     }
 
     #[test]
+    fn blank_typescript_files_must_match_their_own_authenticated_bytes() {
+        for (path, goal, commonjs) in [
+            ("app.ts", "Script", true),
+            ("app.mts", "Module", false),
+            ("app.cts", "Script", true),
+        ] {
+            let mut input = payload("completed");
+            input["package"]["module_root"] = json!("/root");
+            input["package"]["source_file"] = json!(format!("/root/{path}"));
+            input["orchestrator"] = json!({"parse_goal": goal, "commonjs_entry": commonjs});
+            for (raw, prepared) in [("", ""), (" \r\n", " \r\n"), ("#!ts\n ", "    \n ")] {
+                input["package"]["source"] = json!(prepared);
+                input["module_sources"] =
+                    module_capsule::tests::entry_bytes_sources(path, raw.as_bytes());
+                verify(&captured(&input)).unwrap().expect("verified file");
+                for other in ["console.log(42);", "type X = number;", "\u{85}", "\r"] {
+                    input["module_sources"] =
+                        module_capsule::tests::entry_bytes_sources(path, other.as_bytes());
+                    assert!(verify(&captured(&input)).is_err(), "{path} {other:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn signed_frozen_captures_cannot_mix_entry_source_identity_or_conditions() {
         use super::super::verify_incident_bundle;
 

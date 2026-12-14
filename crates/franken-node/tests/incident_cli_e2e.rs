@@ -4073,6 +4073,20 @@ fn native_incident_exports_script_and_empty_file_goals_and_replays_offline() {
         ("blank.mjs", "\r\n\t ", "--frozen-modules", ""),
         ("plain.cjs", "", "--frozen-modules", ""),
         ("hashbang.mjs", "#! franken-node", "--frozen-modules", ""),
+        ("empty.ts", "", "--frozen-modules", ""),
+        ("entry.mts", "#!ts\r\n ", "--frozen-modules", ""),
+        (
+            "types.cts",
+            "export type T = number;",
+            "--frozen-modules",
+            "",
+        ),
+        (
+            "interfaces.ts",
+            "interface Value { ok: boolean }",
+            "--frozen-modules",
+            "",
+        ),
     ] {
         let entry = workspace.path().join(name);
         fs::write(&entry, source).unwrap();
