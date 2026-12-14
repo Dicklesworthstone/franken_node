@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://franken-node.local/schemas/bpet_behavioral_genome_v1.json",
+  "title": "BPET BehavioralGenome Schema v1",
+  "description": "Canonical 7-dimensional BehavioralGenome and typed uncertainty contract (bd-39ga / bd-2xgs).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "package_name",
+    "version",
+    "observed_at_utc",
+    "dimensions",
+    "uncertainties",
+    "genome_hash"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "bpet.phenotype_extractor.v1"
+    },
+    "package_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "version": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "parent_version": { "type": ["string", "null"] },
+    "observed_at_utc": { "type": "string", "format": "date-time" },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capability_invocation_intensity",
+        "resource_envelope_pressure",
+        "network_surface_area",
+        "filesystem_surface_area",
+        "declared_permission_surface",
+        "code_complexity",
+        "dependency_surface"
+      ],
+      "properties": {
+        "capability_invocation_intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "resource_envelope_pressure": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "network_surface_area": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "filesystem_surface_area": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "declared_permission_surface": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "code_complexity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "dependency_surface": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "uncertainties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["dimension", "code", "source", "detail"],
+        "properties": {
+          "dimension": { "type": "string", "minLength": 1 },
+          "code": {
+            "enum": ["source_missing", "field_missing", "partial_evidence"]
+          },
+          "source": {
+            "enum": ["runtime_evidence", "manifest_metadata", "code_metadata", "derived"]
+          },
+          "detail": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "genome_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}
