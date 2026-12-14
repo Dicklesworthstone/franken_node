@@ -7495,28 +7495,42 @@ fn process_spawn_error_may_have_effect(error: &ProcessSpawnError) -> bool {
     }
 }
 
+#[cfg(feature = "engine")]
+enum NativeEffectRef<'a> {
+    HostIo(&'a HostIoRequest, &'a HostIoOutcome),
+    ProcessSpawn(&'a ProcessSpawnRequest, &'a ProcessSpawnOutcome),
+}
+
 /// Prefer the globally ordered journal whenever the engine supplied one.
 /// Missing process authority must not hide a refused or possibly effectful
 /// process operation by selecting the host-I/O-only compatibility transcript.
+/// Both sources stay intact for replay, including large read buffers.
 #[cfg(feature = "engine")]
 fn native_completed_effect_journal<'a>(
     journal: &'a [HostEffectJournalEntry],
-    transcript: &[(HostIoRequest, HostIoOutcome)],
+    transcript: &'a [(HostIoRequest, HostIoOutcome)],
     process_spawn_authority_granted: bool,
-) -> std::borrow::Cow<'a, [HostEffectJournalEntry]> {
-    if process_spawn_authority_granted || !journal.is_empty() {
-        std::borrow::Cow::Borrowed(journal)
+) -> impl Iterator<Item = NativeEffectRef<'a>> {
+    let transcript = if process_spawn_authority_granted || !journal.is_empty() {
+        &[][..]
     } else {
-        std::borrow::Cow::Owned(
+        transcript
+    };
+    journal
+        .iter()
+        .map(|entry| match entry {
+            HostEffectJournalEntry::HostIo { request, outcome } => {
+                NativeEffectRef::HostIo(request, outcome)
+            }
+            HostEffectJournalEntry::ProcessSpawn { request, outcome } => {
+                NativeEffectRef::ProcessSpawn(request, outcome)
+            }
+        })
+        .chain(
             transcript
                 .iter()
-                .map(|(request, outcome)| HostEffectJournalEntry::HostIo {
-                    request: request.clone(),
-                    outcome: outcome.clone(),
-                })
-                .collect(),
+                .map(|(request, outcome)| NativeEffectRef::HostIo(request, outcome)),
         )
-    }
 }
 
 /// Verify process-response openings against an already authenticated ledger
@@ -16854,7 +16868,11 @@ impl EngineDispatcher {
                         (Some(failed_trace_id), Ok(())) => Some(
                             Self::build_host_effect_journal_ledger_with_declassifications(
                                 failed_trace_id,
-                                orchestrator.last_failed_host_effect_journal(),
+                                native_completed_effect_journal(
+                                    orchestrator.last_failed_host_effect_journal(),
+                                    &[],
+                                    process_spawn_admission.is_some(),
+                                ),
                                 process_spawn_admission.as_ref(),
                                 config
                                     .security
@@ -17059,7 +17077,7 @@ impl EngineDispatcher {
         );
         let host_effect_ledger = Self::build_host_effect_journal_ledger_with_declassifications(
             &execution_result.trace_id,
-            &completed_effect_journal,
+            completed_effect_journal,
             process_spawn_admission.as_ref(),
             config
                 .security
@@ -17244,16 +17262,9 @@ impl EngineDispatcher {
         signing_authority: &RuntimeEvidenceAuthority,
         signed_epoch: SecurityEpoch,
     ) -> Result<HostEffectLedger> {
-        let journal = transcript
-            .iter()
-            .map(|(request, outcome)| HostEffectJournalEntry::HostIo {
-                request: request.clone(),
-                outcome: outcome.clone(),
-            })
-            .collect::<Vec<_>>();
         Self::build_host_effect_journal_ledger_with_declassifications(
             trace_id,
-            &journal,
+            native_completed_effect_journal(&[], transcript, false),
             None,
             None,
             declassification_tracker,
@@ -17278,7 +17289,7 @@ impl EngineDispatcher {
     ) -> Result<HostEffectLedger> {
         Self::build_host_effect_journal_ledger_with_declassifications(
             trace_id,
-            journal,
+            native_completed_effect_journal(journal, &[], process_spawn_admission.is_some()),
             process_spawn_admission,
             process_execution_policy,
             None,
@@ -17288,9 +17299,9 @@ impl EngineDispatcher {
     }
 
     #[cfg(feature = "engine")]
-    fn build_host_effect_journal_ledger_with_declassifications(
+    fn build_host_effect_journal_ledger_with_declassifications<'a>(
         trace_id: &str,
-        journal: &[HostEffectJournalEntry],
+        journal: impl Iterator<Item = NativeEffectRef<'a>>,
         process_spawn_admission: Option<&ChildProcessSpawnAdmission>,
         process_execution_policy: Option<&crate::config::ChildProcessExecutionPolicy>,
         declassification_tracker: Option<
@@ -17345,7 +17356,9 @@ impl EngineDispatcher {
                     .any(|window| window == needle)
         }
 
-        type ReceiptSecretSample = (Vec<u8>, &'static str);
+        // The entire ordered journal stays immutable through signing. A
+        // bounded sample can borrow its exact bytes across later entries.
+        type ReceiptSecretSample<'a> = (&'a [u8], &'static str);
 
         fn source_commitment(labels: &std::collections::BTreeSet<String>) -> Result<String> {
             label_set_commitment(labels)
@@ -17367,12 +17380,12 @@ impl EngineDispatcher {
 
         fn process_request_carries_secret(
             request: &frankenengine_extension_host::process_spawn::ProcessSpawnRequest,
-            samples: &[ReceiptSecretSample],
+            samples: &[ReceiptSecretSample<'_>],
             fixed_env: Option<&std::collections::BTreeMap<String, String>>,
         ) -> bool {
             use frankenengine_extension_host::process_spawn::{ProcessLaunch, ProcessSpawnRequest};
 
-            fn field_carries_secret(field: &[u8], samples: &[ReceiptSecretSample]) -> bool {
+            fn field_carries_secret(field: &[u8], samples: &[ReceiptSecretSample<'_>]) -> bool {
                 !field.is_empty()
                     && samples
                         .iter()
@@ -17381,7 +17394,7 @@ impl EngineDispatcher {
 
             fn launch_carries_secret(
                 launch: &ProcessLaunch,
-                samples: &[ReceiptSecretSample],
+                samples: &[ReceiptSecretSample<'_>],
                 fixed_env: Option<&std::collections::BTreeMap<String, String>>,
             ) -> bool {
                 field_carries_secret(launch.executable.as_bytes(), samples)
@@ -17428,7 +17441,7 @@ impl EngineDispatcher {
 
         fn process_response_carries_secret(
             response: &frankenengine_extension_host::process_spawn::ProcessSpawnResponse,
-            samples: &[ReceiptSecretSample],
+            samples: &[ReceiptSecretSample<'_>],
         ) -> bool {
             use frankenengine_extension_host::process_spawn::ProcessSpawnResponse;
 
@@ -17476,21 +17489,18 @@ impl EngineDispatcher {
         const MIN_SECRET_SAMPLE_LEN: usize = 8;
         const MAX_SECRET_SAMPLE_LEN: usize = 64 * 1024;
         const MAX_SECRET_SAMPLES: usize = 16;
-        let mut secret_samples: Vec<ReceiptSecretSample> = Vec::new();
+        let mut secret_samples: Vec<ReceiptSecretSample<'_>> = Vec::new();
         let mut observed_sources = std::collections::BTreeSet::new();
 
-        for (index, entry) in journal.iter().enumerate() {
+        for (index, entry) in journal.enumerate() {
             let seq = u64::try_from(index).unwrap_or(u64::MAX);
             let (capability_ref, request, outcome) = match entry {
-                HostEffectJournalEntry::HostIo { request, outcome } => (
+                NativeEffectRef::HostIo(request, outcome) => (
                     format!("host-io:{}", request.required_capability().as_str()),
                     request,
                     outcome,
                 ),
-                HostEffectJournalEntry::ProcessSpawn { .. } => {
-                    let HostEffectJournalEntry::ProcessSpawn { request, outcome } = entry else {
-                        unreachable!("process family checked")
-                    };
+                NativeEffectRef::ProcessSpawn(request, outcome) => {
                     let request_bytes = serde_json::to_vec(request)
                         .unwrap_or_else(|_| b"process-request-serialization-error".to_vec());
                     let args_hash = content_hash(&request_bytes);
@@ -17508,7 +17518,7 @@ impl EngineDispatcher {
                             EffectKind::Spawn,
                             "PROCESS_SPAWN_ADMISSION_MISSING: journal contained a process effect without an authenticated admission"
                                 .to_string(),
-                            content_hash(&request_bytes),
+                            args_hash.clone(),
                             args_hash,
                             recorded_at_millis,
                             EffectLineageFields::label_clean_denied(),
@@ -17567,15 +17577,16 @@ impl EngineDispatcher {
                             } else {
                                 EffectLineageFields::label_clean_allowed()
                             };
+                            let response_hash = content_hash(&produced);
                             EffectReceipt::allowed_with_lineage(
                                 seq,
                                 trace_id,
                                 EffectKind::Spawn,
                                 capability_ref,
-                                content_hash(&request_bytes),
+                                args_hash.clone(),
                                 args_hash,
-                                content_hash(&produced),
-                                content_hash(&produced),
+                                response_hash.clone(),
+                                response_hash,
                                 recorded_at_millis,
                                 lineage,
                             )
@@ -17602,7 +17613,7 @@ impl EngineDispatcher {
                                 EffectKind::Spawn,
                                 capability_ref,
                                 error.to_string(),
-                                content_hash(&request_bytes),
+                                args_hash.clone(),
                                 args_hash,
                                 recorded_at_millis,
                                 lineage,
@@ -17632,7 +17643,7 @@ impl EngineDispatcher {
                                 trace_id,
                                 EffectKind::Spawn,
                                 error.to_string(),
-                                content_hash(&request_bytes),
+                                args_hash.clone(),
                                 args_hash,
                                 recorded_at_millis,
                                 lineage,
@@ -17664,15 +17675,15 @@ impl EngineDispatcher {
 
             // Effect kind + the operation's target (args) and the bytes it would
             // consume as input, derived from the real request.
-            let (effect_kind, args_bytes, input_bytes) = match request {
+            let (effect_kind, args_hash, input_bytes): (_, _, &[u8]) = match request {
                 HostIoRequest::FsRead { path } => {
-                    (EffectKind::FsRead, path.as_bytes().to_vec(), Vec::new())
+                    (EffectKind::FsRead, content_hash(path.as_bytes()), &[])
                 }
                 HostIoRequest::EnvRead { name } => {
-                    (EffectKind::EnvRead, name.as_bytes().to_vec(), Vec::new())
+                    (EffectKind::EnvRead, content_hash(name.as_bytes()), &[])
                 }
                 HostIoRequest::FsWrite { path, data } => {
-                    (EffectKind::FsWrite, path.as_bytes().to_vec(), data.clone())
+                    (EffectKind::FsWrite, content_hash(path.as_bytes()), data)
                 }
                 HostIoRequest::FsMeta {
                     operation,
@@ -17694,8 +17705,8 @@ impl EngineDispatcher {
                     };
                     (
                         effect_kind,
-                        fs_meta_receipt_args(*operation, path, arguments),
-                        data.clone(),
+                        content_hash(&fs_meta_receipt_args(*operation, path, arguments)),
+                        data,
                     )
                 }
                 // bd-656a2: the JS http.get/http.request lowering surfaces guest
@@ -17707,13 +17718,13 @@ impl EngineDispatcher {
                 // opened; a denied egress is recorded below as a denied receipt.
                 HostIoRequest::NetworkSend { endpoint, payload } => (
                     EffectKind::HttpRequest,
-                    endpoint.as_bytes().to_vec(),
-                    payload.clone(),
+                    content_hash(endpoint.as_bytes()),
+                    payload,
                 ),
                 HostIoRequest::NetworkRecv { endpoint, .. } => (
                     EffectKind::HttpRequest,
-                    endpoint.as_bytes().to_vec(),
-                    Vec::new(),
+                    content_hash(endpoint.as_bytes()),
+                    &[],
                 ),
                 // bd-3894s slice (4): the single-socket round trip carries the
                 // framed request as its input; the response it reads back is
@@ -17723,16 +17734,15 @@ impl EngineDispatcher {
                     endpoint, payload, ..
                 } => (
                     EffectKind::HttpRequest,
-                    endpoint.as_bytes().to_vec(),
-                    payload.clone(),
+                    content_hash(endpoint.as_bytes()),
+                    payload,
                 ),
                 HostIoRequest::RandomRead { byte_len } => (
                     EffectKind::RandomRead,
-                    byte_len.to_be_bytes().to_vec(),
-                    Vec::new(),
+                    content_hash(&byte_len.to_be_bytes()),
+                    &[],
                 ),
             };
-            let args_hash = content_hash(&args_bytes);
 
             // bd-plhag: does this effect carry secret-labeled content? A
             // sensitive read carries it by definition; any other effect carries
@@ -17748,7 +17758,7 @@ impl EngineDispatcher {
                 labels.extend(
                     secret_samples
                         .iter()
-                        .filter(|(sample, _)| slice_contains(&input_bytes, sample))
+                        .filter(|(sample, _)| slice_contains(input_bytes, sample))
                         .map(|(_, label)| (*label).to_owned()),
                 );
             }
@@ -17758,14 +17768,15 @@ impl EngineDispatcher {
 
             let receipt = match outcome {
                 Ok(response) => {
-                    // Bytes the effect produced/left as state, from the real outcome.
-                    let produced = match response {
+                    // Sign each field separately, but hash an identical
+                    // preimage only once within this immutable effect.
+                    let produced_hash = match response {
                         HostIoResponse::FsRead { bytes }
                         | HostIoResponse::NetworkRecv { bytes }
                         // bd-3894s slice (4): a round trip's produced/post-state IS
                         // the response the peer sent back.
                         | HostIoResponse::NetworkRequest { response: bytes }
-                        | HostIoResponse::RandomRead { bytes } => bytes.clone(),
+                        | HostIoResponse::RandomRead { bytes } => content_hash(bytes),
                         HostIoResponse::EnvRead { value } => {
                             // Preserve absent versus present-empty values in
                             // the commitment without persisting private text.
@@ -17773,29 +17784,33 @@ impl EngineDispatcher {
                             if let Some(value) = value {
                                 encoded.extend_from_slice(value.as_bytes());
                             }
-                            encoded
+                            content_hash(&encoded)
                         }
                         HostIoResponse::FsWrite { .. } | HostIoResponse::NetworkSend { .. } => {
-                            input_bytes.clone()
+                            content_hash(input_bytes)
                         }
                         // `FsMetaResult` uses only ordered structs/vectors and
                         // externally-tagged enums. JSON is therefore a stable,
                         // platform-neutral commitment to the typed result.
                         HostIoResponse::FsMeta { result } => match serde_json::to_vec(result) {
-                            Ok(encoded) => encoded,
+                            Ok(encoded) => content_hash(&encoded),
                             // The current typed result contains no fallible JSON
                             // values. Preserve a deterministic receipt commitment
                             // rather than introducing a panic if that invariant is
                             // ever violated by a future variant.
-                            Err(_) => b"fs-meta-result-serialization-error".to_vec(),
+                            Err(_) => content_hash(b"fs-meta-result-serialization-error"),
                         },
                     };
-                    // For a read, the bytes read ARE the pre-existing input state;
-                    // for other effects the consumed input is the request payload.
-                    let pre_bytes = match response {
-                        HostIoResponse::FsRead { bytes } => bytes.clone(),
-                        HostIoResponse::EnvRead { .. } => produced.clone(),
-                        _ => input_bytes.clone(),
+                    // File and environment reads commit the observed state.
+                    // Writes and sends produce exactly the input payload.
+                    // Round trips, entropy, receives and metadata keep a
+                    // distinct commitment to their consumed request bytes.
+                    let pre_hash = match response {
+                        HostIoResponse::FsRead { .. }
+                        | HostIoResponse::EnvRead { .. }
+                        | HostIoResponse::FsWrite { .. }
+                        | HostIoResponse::NetworkSend { .. } => produced_hash.clone(),
+                        _ => content_hash(input_bytes),
                     };
                     // Register a sensitive read's bytes so a later effect that
                     // re-emits them inherits the secret label by containment.
@@ -17811,7 +17826,7 @@ impl EngineDispatcher {
                         && let Some(sample) = secret_sample
                         && (MIN_SECRET_SAMPLE_LEN..=MAX_SECRET_SAMPLE_LEN).contains(&sample.len())
                     {
-                        secret_samples.push((sample.to_vec(), label));
+                        secret_samples.push((sample, label));
                     }
                     allowed_count = allowed_count.saturating_add(1);
                     // An ALLOWED effect that carries the secret is recorded
@@ -17857,10 +17872,10 @@ impl EngineDispatcher {
                         trace_id,
                         effect_kind,
                         capability_ref,
-                        content_hash(&pre_bytes),
+                        pre_hash,
                         args_hash,
-                        content_hash(&produced),
-                        content_hash(&produced),
+                        produced_hash.clone(),
+                        produced_hash,
                         recorded_at_millis,
                         lineage,
                     )
@@ -17895,7 +17910,7 @@ impl EngineDispatcher {
                         effect_kind,
                         capability_ref,
                         err.to_string(),
-                        content_hash(&input_bytes),
+                        content_hash(input_bytes),
                         args_hash,
                         recorded_at_millis,
                         lineage,
@@ -17921,7 +17936,7 @@ impl EngineDispatcher {
                         trace_id,
                         effect_kind,
                         err.to_string(),
-                        content_hash(&input_bytes),
+                        content_hash(input_bytes),
                         args_hash,
                         recorded_at_millis,
                         lineage,
@@ -21409,15 +21424,17 @@ mod tests {
             }),
         )];
         let selected = native_completed_effect_journal(&journal[1..2], &legacy_transcript, false);
-        let absent_grant = EngineDispatcher::build_host_effect_journal_ledger(
-            "process-refused-without-admission",
-            &selected,
-            None,
-            None,
-            &authority,
-            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
-        )
-        .unwrap();
+        let absent_grant =
+            EngineDispatcher::build_host_effect_journal_ledger_with_declassifications(
+                "process-refused-without-admission",
+                selected,
+                None,
+                None,
+                None,
+                &authority,
+                SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+            )
+            .unwrap();
         validate_host_effect_ledger(&absent_grant, &authority.verification_identity()).unwrap();
         assert_eq!(absent_grant.denied_count, 1);
         assert_eq!(
@@ -21443,9 +21460,10 @@ mod tests {
             }];
             let selected = native_completed_effect_journal(&journal, &legacy_transcript, false);
             assert!(
-                EngineDispatcher::build_host_effect_journal_ledger(
+                EngineDispatcher::build_host_effect_journal_ledger_with_declassifications(
                     "effect-without-admission",
-                    &selected,
+                    selected,
+                    None,
                     None,
                     None,
                     &authority,
@@ -21456,19 +21474,23 @@ mod tests {
             );
         }
         let fallback = native_completed_effect_journal(&[], &legacy_transcript, false);
-        let fallback_ledger = EngineDispatcher::build_host_effect_journal_ledger(
-            "host-io-only-compatibility",
-            &fallback,
-            None,
-            None,
-            &authority,
-            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
-        )
-        .unwrap();
+        let fallback_ledger =
+            EngineDispatcher::build_host_effect_journal_ledger_with_declassifications(
+                "host-io-only-compatibility",
+                fallback,
+                None,
+                None,
+                None,
+                &authority,
+                SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+            )
+            .unwrap();
         assert_eq!(fallback_ledger.effect_count, 1);
         assert_eq!(fallback_ledger.allowed_count, 1);
         assert!(
-            native_completed_effect_journal(&[], &legacy_transcript, true).is_empty(),
+            native_completed_effect_journal(&[], &legacy_transcript, true)
+                .next()
+                .is_none(),
             "an admitted process attempt must keep its authoritative joint journal even when empty"
         );
     }
@@ -31390,6 +31412,119 @@ exec "$2" pinned-worker-image"#,
             &ledger.entries,
         )
         .expect("franken_node-side chain integrity");
+        assert_ledger_sdk_verifiable(&ledger);
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn host_effect_ledger_borrows_inputs_and_commits_the_bytes_of_each_crossing() {
+        use frankenengine_extension_host::host_io::HostIoResponse;
+        use sha2::{Digest, Sha256};
+
+        // Build the reference preimage independently of the CAS helper.
+        fn expected(data: &[u8]) -> String {
+            let mut framed = b"storage_cas_content_hash_v1:".to_vec();
+            framed.extend_from_slice(&u64::try_from(data.len()).unwrap().to_le_bytes());
+            framed.extend_from_slice(data);
+            format!("sha256:{}", hex::encode(Sha256::digest(&framed)))
+        }
+
+        let payload = vec![0x81; 65_537];
+        let mut changed = payload.clone();
+        changed[65_536] ^= 0x80;
+        let file = "same.dat";
+        let endpoint = "127.0.0.1:8080";
+        let read = |bytes: Vec<u8>| {
+            (
+                HostIoRequest::FsRead { path: file.into() },
+                Ok(HostIoResponse::FsRead { bytes }),
+            )
+        };
+        let transcript: Vec<(HostIoRequest, HostIoOutcome)> = vec![
+            read(payload.clone()),
+            (
+                HostIoRequest::FsWrite {
+                    path: file.into(),
+                    data: changed.clone(),
+                },
+                Ok(HostIoResponse::FsWrite {
+                    bytes_written: 65_537,
+                }),
+            ),
+            read(changed.clone()),
+            (
+                HostIoRequest::NetworkRequest {
+                    endpoint: endpoint.into(),
+                    payload: changed.clone(),
+                    max_len: 65_537,
+                    use_tls: false,
+                },
+                Ok(HostIoResponse::NetworkRequest {
+                    response: payload.clone(),
+                }),
+            ),
+            (
+                HostIoRequest::NetworkRecv {
+                    endpoint: endpoint.into(),
+                    max_len: 65_537,
+                },
+                Ok(HostIoResponse::NetworkRecv {
+                    bytes: payload.clone(),
+                }),
+            ),
+            (
+                HostIoRequest::NetworkSend {
+                    endpoint: endpoint.into(),
+                    payload: changed.clone(),
+                },
+                Ok(HostIoResponse::NetworkSend { bytes_sent: 65_537 }),
+            ),
+            read(Vec::new()),
+        ];
+        let mut selected = native_completed_effect_journal(&[], &transcript, false);
+        for (request, outcome) in &transcript {
+            let Some(NativeEffectRef::HostIo(actual_request, actual_outcome)) = selected.next()
+            else {
+                panic!("an ordered host crossing disappeared");
+            };
+            assert!(std::ptr::eq(actual_request, request));
+            assert!(std::ptr::eq(actual_outcome, outcome));
+        }
+        assert!(selected.next().is_none());
+        let authority = host_effect_ledger_authority_for_test();
+        let ledger = EngineDispatcher::build_host_effect_ledger(
+            "signed-binary-read",
+            &transcript,
+            &authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
+        .unwrap();
+        let cases: [(&str, &[u8], &[u8]); 7] = [
+            (file, &payload, &payload),
+            (file, &changed, &changed),
+            (file, &changed, &changed),
+            (endpoint, &changed, &payload),
+            (endpoint, &[], &payload),
+            (endpoint, &changed, &changed),
+            (file, &[], &[]),
+        ];
+        assert_eq!(ledger.effect_count, cases.len());
+        assert_eq!(ledger.entries.len(), cases.len());
+        for (index, (arg, input, result)) in cases.into_iter().enumerate() {
+            let receipt = &ledger.entries[index].receipt;
+            assert_eq!(receipt.seq, u64::try_from(index).unwrap());
+            assert_eq!(receipt.args_hash.as_str(), expected(arg.as_bytes()));
+            assert_eq!(receipt.pre_state_hash.as_str(), expected(input));
+            assert_eq!(
+                receipt.result_hash.as_ref().unwrap().as_str(),
+                expected(result)
+            );
+            assert_eq!(
+                receipt.post_state_hash.as_ref().unwrap().as_str(),
+                expected(result)
+            );
+        }
+        validate_host_effect_ledger(&ledger, &authority.verification_identity()).unwrap();
         assert_ledger_sdk_verifiable(&ledger);
     }
 

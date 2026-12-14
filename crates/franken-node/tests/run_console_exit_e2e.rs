@@ -4584,6 +4584,60 @@ console.log(alarms);"#,
 }
 
 #[test]
+fn native_file_decoding_commits_the_original_bytes_on_both_reads() {
+    const FILE_HASH: &str =
+        "sha256:49718a96e00d0472821d03cc91c2944d522aa3214f47eaa522488ab167849117";
+    const DATA_HASH: &str =
+        "sha256:43fa3dc52b25e858ca8130917857ee5dba21a9606ece482bb4c6a47bd0125c13";
+    let workspace = profile_selection_workspace(Some("balanced"));
+    let notes = workspace.path().join("notes.txt");
+    std::fs::write(&notes, "A𝄞\n").unwrap();
+    std::fs::write(
+        workspace.path().join("notes.cjs"),
+        r#"const fs = require('node:fs');
+const raw = fs.readFileSync('notes.txt');
+const text = fs.readFileSync('notes.txt', 'utf8');
+console.log(raw.length, text.length, raw.toString('utf8') === text,
+            raw.toString('latin1').length, raw.toString('ascii').charCodeAt(1));"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        workspace.path(),
+        &[
+            "run",
+            "notes.cjs",
+            "--runtime",
+            "franken-engine",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    let dispatch = &report["dispatch"];
+    assert_eq!(dispatch["captured_output"]["stdout"], "6 4 true 6 112\n");
+    let entries = dispatch["host_effect_ledger"]["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    for (index, entry) in entries.iter().enumerate() {
+        let receipt = &entry["receipt"];
+        assert_eq!(receipt["seq"], index);
+        assert_eq!(receipt["args_hash"], FILE_HASH);
+        for field in ["pre_state_hash", "result_hash", "post_state_hash"] {
+            assert_eq!(receipt[field], DATA_HASH);
+        }
+    }
+    assert_ne!(entries[0]["receipt_hash"], entries[1]["receipt_hash"]);
+    assert_eq!(entries[1]["prev_chain_hash"], entries[0]["chain_hash"]);
+    let capture: NativeReplayCapture =
+        serde_json::from_value(dispatch["native_replay"].clone()).unwrap();
+    std::fs::write(&notes, [0xff, 0x00, 0x80]).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_bounded_fs_imports_record_and_replay_only_authorized_reads() {
     let workspace = profile_selection_workspace(Some("balanced"));
     let data = workspace.path().join("input.txt");

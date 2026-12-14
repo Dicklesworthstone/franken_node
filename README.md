@@ -7250,6 +7250,65 @@ has its own fingerprint. The interpreter can rebuild an evicted table
 from the instructions. It always reads the condition and its current
 label again.
 
+#### Which bytes a file receipt describes
+
+Suppose a file contains an `A`, a musical symbol and a line feed. A
+buffer, a JavaScript string and a file receipt answer different questions
+about those contents. To see the distinction, save this as `notes.cjs`
+in an initialized balanced workspace.
+
+```js
+const fs = require('node:fs');
+const raw = fs.readFileSync('notes.txt');
+const text = fs.readFileSync('notes.txt', 'utf8');
+console.log(raw.length, text.length, raw.toString('utf8') === text,
+            raw.toString('latin1').length, raw.toString('ascii').charCodeAt(1));
+```
+
+```bash
+printf 'A\360\235\204\236\n' > notes.txt
+franken-node run notes.cjs --frozen-modules --console-only
+```
+
+The output is `6 4 true 6 112`. The musical symbol 𝄞 (U+1D11E)
+occupies four UTF-8 bytes and two UTF-16 code units. Together with
+`A` and the line feed, that gives six bytes and four JavaScript string
+positions. Latin-1 maps each byte to a single code unit. The ASCII
+decoder clears the high bit, so the first byte of 𝄞 becomes
+`0xf0 & 0x7f`, or 112.
+
+For well-formed UTF-8, the interpreter can compute the JavaScript
+length while looking at eight bytes at a time. Each byte that starts a
+character contributes one unit. A four-byte lead contributes a second
+unit. Continuation bytes contribute zero, even when they fall in the
+next group. This works for a character split across groups because its
+lead byte alone determines its contribution. Invalid UTF-8 first goes
+through replacement decoding. The normal memory limit applies before
+the interpreter takes a shorter path for all-ASCII data.
+
+Inspect the two reads with the following command.
+
+```bash
+franken-node run notes.cjs --frozen-modules --capture-replay --json |
+  jq '.dispatch.host_effect_ledger.entries[].receipt |
+      {seq, args_hash, pre_state_hash, result_hash, post_state_hash}'
+```
+
+The receipts have sequence numbers 0 and 1. In each, `args_hash`
+commits to the path `notes.txt`. The other three hashes commit to the
+six bytes observed by that read. To reproduce a digest, concatenate the
+ASCII bytes of `storage_cas_content_hash_v1:`, the eight-byte unsigned
+little-endian length and the bytes themselves. Hash the result with
+SHA-256. For this file the result starts with `43fa3dc52b25e858`.
+
+The receipt builder borrows the recorded buffers and can reuse a digest
+within one read. It hashes the next read independently, even when the
+path matches. A request that sends and receives data has separate input
+and output commitments. Replaying a captured run uses its observed bytes
+even if the file has since changed. If shutdown or evidence signing
+fails, the orchestrator retains those observations for the failure
+receipt, including the original order of any process operations.
+
 #### Which names and prototypes survive a call
 
 In a named function expression the inner name refers to the function
