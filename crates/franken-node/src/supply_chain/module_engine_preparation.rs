@@ -763,15 +763,33 @@ pub fn detect_kind_with_options(
 }
 
 /// A link failure may coincide with an early error in the entry module.
-/// Only a recognized grammar violation can establish that ordering. A parser
-/// limit, an unsupported feature or an unknown goal proves nothing about it.
+/// A grammar violation or an unbound local export precedes dependency
+/// resolution. A parser limit, unsupported feature or unknown goal proves
+/// nothing about that ordering.
 pub(super) fn confirmed_module_early_error(
     source: &str,
     options: &ParserOptions,
 ) -> Option<CaptureError> {
-    let failure = CanonicalEs2020Parser
-        .parse_module_file_with_options(source, ParseGoal::Module, options)
-        .err()?;
+    use frankenengine_engine::static_semantics::{StaticErrorKind, analyze};
+
+    let failure = match CanonicalEs2020Parser.parse_module_file_with_options(
+        source,
+        ParseGoal::Module,
+        options,
+    ) {
+        Err(failure) => failure,
+        Ok(tree) => {
+            let has_exports = tree.body.iter().any(|statement| {
+                matches!(statement, frankenengine_engine::ast::Statement::Export(_))
+            });
+            let unbound = has_exports
+                && analyze(&tree)
+                    .errors
+                    .iter()
+                    .any(|error| error.kind == StaticErrorKind::UndeclaredExport);
+            return unbound.then(|| parser_failure(ParseErrorCode::InvalidSyntax));
+        }
+    };
     matches!(
         failure.code,
         ParseErrorCode::InvalidSyntax

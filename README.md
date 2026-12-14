@@ -5180,6 +5180,53 @@ counter shows that the getter never runs. That distinction matters
 when handling an exception from an extension that controls its own
 properties.
 
+#### Calling a function that can return a value or throw
+
+Suppose a price calculator can return an amount, throw a validation
+error, or switch to an asynchronous lookup. A caller can use one
+promise-based interface for all three cases. Save this as `quote.js`
+in an initialized workspace.
+
+```js
+const history = [];
+function quote(units, rate) {
+    history.push(units);
+    if (units < 0) throw new RangeError("units");
+    return units * rate;
+}
+const bill = Promise.try(quote, 6, 7);
+const invalid = Promise.try(quote, -1, 7);
+console.log(history.join(","));
+Promise.all([bill, invalid.catch(error => error.name)])
+    .then(([amount, reason]) => console.log(amount, reason));
+```
+
+```bash
+franken-node run quote.js --script --console-only
+# 6,-1
+# 42 RangeError
+```
+
+Both calls to `quote` have run by the time the first line prints.
+The second call throws synchronously, and `Promise.try` turns that
+exception into a rejection. The handler and the final `then` run as
+promise jobs. A callback that returns a promise or another object
+with a callable `then` uses the ordinary resolution machinery.
+
+The Node 26 execution target uses the
+[ECMAScript 2025 order for Promise.try](https://262.ecma-international.org/16.0/index.html#sec-promise.try).
+It first asks the receiver to construct the result promise and provide
+its resolve and reject functions. A constructor failure can therefore
+prevent the callback from running. Given `const p = Promise.resolve(7)`,
+`Promise.try(() => p)` produces a distinct promise that follows `p`.
+This identity check distinguishes that behavior from the
+[draft algorithm](https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-promise.try).
+
+Replay records the builtin target. The engine retains the callback
+arguments and the pending promise while guest code runs, including
+across collection. A thrown JavaScript value keeps its identity and
+data label. An exhausted instruction budget still stops the execution.
+
 #### Choose the environment for a JavaScript entry
 
 The same source bytes can have different meanings in a CommonJS wrapper,
@@ -5384,6 +5431,33 @@ and counts against the graph budget. Module identity, source capsules
 and execution all use the original bytes. A dependency inside a
 generator body is still part of the graph even if the program never
 calls the generator.
+
+#### Where an exported value comes from
+
+An export list can precede the declarations it names. Create
+`rate.mjs` with these lines.
+
+```js
+export {rate as cost, tax};
+const rate = 40;
+if (true) { var tax = 2; }
+console.log(rate + tax);
+```
+
+`franken-node run rate.mjs --frozen-modules --console-only` prints
+`42`. The two public names are `cost` and `tax`. The declarations the
+engine has to find are `rate` and `tax`. The first is a module constant.
+The second is a `var` declared in a block and bound in the module.
+Replacing `var` with `let` makes `tax` local to that block, so the
+export fails before the body can print anything.
+
+The analyzer collects declarations and imports across the module,
+then checks each local export against those names. This separates
+whether a binding exists from when its value becomes available.
+An ambient global such as `Number` by itself cannot satisfy
+`export {Number}`. A clause such as `export {rate as cost} from
+"./prices.mjs"` names a binding in another module. Resolving it
+requires the dependency, even if a local variable also has that name.
 
 #### Imported names inside asynchronous loops
 

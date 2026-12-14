@@ -5479,6 +5479,41 @@ console.log(tag.value, tag.configurable, tag.enumerable, tag.writable);
 }
 
 #[test]
+fn native_promise_try_replays_synchronous_calls_and_asynchronous_settlement() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("quote.js"),
+        r#"const history = [];
+function quote(units, rate) {
+    history.push(units);
+    if (units < 0) throw new RangeError("units");
+    return units * rate;
+}
+const bill = Promise.try(quote, 6, 7);
+const invalid = Promise.try(quote, -1, 7);
+console.log(history.join(","));
+Promise.all([bill, invalid.catch(error => error.name)])
+    .then(([amount, reason]) => console.log(amount, reason));"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "quote.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "6,-1\n42 RangeError\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let payload: Value = serde_json::from_str(&capture.payload_json).unwrap();
+    assert_eq!(payload["runtime"]["execution"]["node_builtins"], "node26");
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_readable_chunk_boundaries_match_current_node_and_bun_in_replay() {
     let project = profile_selection_workspace(Some("balanced"));
     let cases = [
@@ -6386,6 +6421,18 @@ fn native_module_entry_early_error_and_missing_import_never_run_the_body() {
             "ERR_MODULE_ENGINE_PARSE",
         ),
         ("import './missing.js';", "ERR_MODULE_REGISTRY_INCOMPLETE"),
+        (
+            "import './missing.js'; export {Number};",
+            "ERR_MODULE_ENGINE_PARSE",
+        ),
+        (
+            "import './missing.js'; export {Number}; const Number = 1;",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+        (
+            "export {Number as cost} from './missing.js';",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
     ] {
         let source = format!("console.log('body entered'); {statement}");
         let outcome =
@@ -6396,6 +6443,35 @@ fn native_module_entry_early_error_and_missing_import_never_run_the_body() {
         assert!(outcome.stdout.is_empty(), "{}", outcome.stdout);
         assert!(outcome.stderr.contains(expected), "{}", outcome.stderr);
     }
+}
+
+#[test]
+fn native_module_local_exports_require_a_binding_before_the_body_can_run() {
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("rate.mjs", source)], "rate.mjs", |_, command| {
+            command.arg("--frozen-modules");
+        })
+    };
+    for source in [
+        "console.log('body'); export {Number};",
+        "console.log('body'); {let rate=1;} export {rate as cost};",
+    ] {
+        let output = run(source);
+        assert_ne!(output.exit_code, Some(0), "{source}");
+        assert!(output.stdout.is_empty(), "{}", output.stdout);
+        assert!(
+            output
+                .stderr
+                .contains("FE-STATIC-DIAG-UNDECLARED-EXPORT-0024"),
+            "{}",
+            output.stderr
+        );
+    }
+    let output = run(
+        "export {rate as cost, tax}; const rate=40; if(true){var tax=2;} console.log(rate+tax);",
+    );
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert_eq!(output.stdout, "42\n");
 }
 
 #[test]
