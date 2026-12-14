@@ -5356,9 +5356,28 @@ in the export list. In contrast, `export { eval as result }` would
 refer to a local binding named `eval`. The source scanner examines
 that side of the alias for references to loaders and dynamic code.
 
-The scanner can retry an ambiguous export using a temporary copy of
-the parser input. It keeps every byte offset fixed. A keyword must
-land exactly in the public name field of an export specifier. A
+For a named import, put the public name first and choose the local
+name after `as`. Save this second consumer as `select.mjs` next to
+`names.mjs`.
+
+```js
+import { if as answer, eval as count } from "./names.mjs"
+console.log(answer + count)
+```
+
+`franken-node run select.mjs --frozen-modules` prints `84`. Both reads
+follow the binding in `names.mjs`. The two local names stay distinct
+even if the exporting module updates that binding. Writing `if as answer,
+eval as answer` would declare the same local name twice. That is an
+early error, so a log statement placed before the import would never run.
+
+The scanner can retry an ambiguous import or export using a temporary
+copy of the parser input. It keeps every byte offset fixed. A keyword
+must land exactly in a public name field. For a re-export such as
+`export { if as predicate } from "./names.mjs"`, both names refer to
+module interfaces. Omitting `from` makes the first name a local
+reference, where the keyword `if` is invalid. The scanner still checks
+local aliases, calls and the path of every imported module. A
 separator after an anonymous default declaration must sit immediately
 after the same complete body. The retry needs a clean JavaScript tree
 and counts against the graph budget. Module identity, source capsules

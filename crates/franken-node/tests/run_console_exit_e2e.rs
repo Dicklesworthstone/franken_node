@@ -36,6 +36,9 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use frankenengine_node::ops::native_replay::{
+    NativeReplayCapture, NativeTimeTravelRequest, reexecute, time_travel_inspect,
+};
 use serde_json::Value;
 
 /// Path to the binary under test (set by Cargo for integration tests).
@@ -4535,8 +4538,6 @@ fn native_hashbang_terminators_preserve_actual_commonjs_loads() {
 
 #[test]
 fn native_file_dependent_branches_charge_one_read_and_replay_the_observed_rows() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let workspace = profile_selection_workspace(Some("balanced"));
     let events = workspace.path().join("events.txt");
     std::fs::write(&events, "up\ndown\nup\ndown\n".repeat(256)).unwrap();
@@ -4584,8 +4585,6 @@ console.log(alarms);"#,
 
 #[test]
 fn native_bounded_fs_imports_record_and_replay_only_authorized_reads() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let workspace = profile_selection_workspace(Some("balanced"));
     let data = workspace.path().join("input.txt");
     for (name, source) in [
@@ -4836,8 +4835,6 @@ console.log(Object.getPrototypeOf(net.Socket.prototype) === parent);
 
 #[test]
 fn native_iterator_concat_preserves_open_order_and_generator_cleanup_in_replay() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
         project.path().join("batches.js"),
@@ -5050,8 +5047,6 @@ console.log(samples["02"], samples[4294967295], samples[4294967294]);
 
 #[test]
 fn native_counted_loops_replay_the_same_work_and_numeric_edge_cases() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
         project.path().join("score.js"),
@@ -5092,8 +5087,6 @@ console.log(descending, Object.is(remainder, -0), Number.isNaN(x));
 
 #[test]
 fn native_counted_loops_replay_rolling_scores_and_unsafe_intermediates() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
         project.path().join("rolling.cjs"),
@@ -5134,8 +5127,6 @@ console.log(saved, down, near);"#,
 
 #[test]
 fn native_commonjs_paths_stay_local_while_missing_names_keep_their_errors() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::create_dir_all(project.path().join("lib")).unwrap();
     std::fs::write(
@@ -5179,8 +5170,6 @@ try { console.log(neverDeclared); } catch (e) { console.log(e.name); }"#,
 
 #[test]
 fn native_script_global_arithmetic_replays_a_mid_loop_accessor() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
         project.path().join("gain.js"),
@@ -5265,8 +5254,6 @@ try {
 
 #[test]
 fn native_atomics_pause_and_reflect_tag_use_the_recorded_builtin_target() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
         project.path().join("intrinsics.js"),
@@ -5315,8 +5302,6 @@ console.log(tag.value, tag.configurable, tag.enumerable, tag.writable);
 
 #[test]
 fn native_readable_chunk_boundaries_match_current_node_and_bun_in_replay() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     let project = profile_selection_workspace(Some("balanced"));
     let cases = [
         (
@@ -5378,9 +5363,6 @@ console.log(objects.read() === a, objects.read(10) === b);
 
 #[test]
 fn native_script_goal_binds_global_scope_to_the_graph_and_replay() {
-    use frankenengine_node::ops::native_replay::{
-        NativeReplayCapture, NativeTimeTravelRequest, reexecute, time_travel_inspect,
-    };
     use sha2::{Digest, Sha256};
 
     let workspace = profile_selection_workspace(Some("balanced"));
@@ -5643,9 +5625,6 @@ fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
 
 #[test]
 fn native_empty_file_modules_run_and_replay_the_exact_frozen_source() {
-    use frankenengine_node::ops::native_replay::{
-        NativeReplayCapture, NativeTimeTravelRequest, reexecute, time_travel_inspect,
-    };
     use sha2::{Digest, Sha256};
 
     let project = profile_selection_workspace(Some("balanced"));
@@ -5985,6 +5964,95 @@ console.log(view.count)"#;
 }
 
 #[test]
+fn native_import_names_replay_public_aliases_and_check_local_bindings() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("names.mjs"),
+        "const result = 42\nexport { result as if, result as eval }",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("select.mjs"),
+        "import { if as answer, eval as count } from \"./names.mjs\"\nconsole.log(answer + count)",
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "select.mjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(report["dispatch"]["captured_output"]["stdout"], "84\n");
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+
+    let source = r#"var a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8;
+export {a as if,b as import,c as export,d as await,e as arguments,f as eval,g as default,h as as};
+import {if as a1,import as b1,export as c1,await as d1,arguments as e1,eval as f1,default as g1,as as as} from './self.mjs';
+console.log(a1,b1,c1,d1,e1,f1,g1,as);"#;
+    let cyclic =
+        run_project_target_with_setup(&[("self.mjs", source)], "self.mjs", |_, command| {
+            command.arg("--frozen-modules");
+        });
+    assert_eq!(cyclic.exit_code, Some(0), "{}", cyclic.stderr);
+    assert_eq!(cyclic.stdout, "1 2 3 4 5 6 7 8\n");
+
+    std::fs::write(
+        project.path().join("relay.mjs"),
+        "export { if, eval as amount } from './names.mjs'",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("read.mjs"),
+        "import { if as choice, amount } from './relay.mjs'\nconsole.log(choice, amount)",
+    )
+    .unwrap();
+    let (forwarded, report) = run_workspace_json(
+        project.path(),
+        &["run", "read.mjs", "--frozen-modules", "--json"],
+    );
+    assert_eq!(forwarded.exit_code, Some(0), "{report}");
+    assert_eq!(report["dispatch"]["captured_output"]["stdout"], "42 42\n");
+
+    for (names, tail) in [
+        ("if as a, import as a", ""),
+        ("if as eval", ""),
+        ("if as arguments", ""),
+        ("if as name, default as name", ""),
+        ("if as require", "require(missing);"),
+        ("if as Function", "Function(code);"),
+        ("if as choice", "eval(code);"),
+        ("if as choice", "import(missing);"),
+        ("if as choice", "let broken=;"),
+    ] {
+        let body =
+            format!("console.log('body entered'); import {{ {names} }} from './names.mjs'; {tail}");
+        let rejected = run_project_target_with_setup(
+            &[
+                (
+                    "names.mjs",
+                    "const v=42; export {v as if,v as import,v as default,v as eval};",
+                ),
+                ("consumer.mjs", &body),
+            ],
+            "consumer.mjs",
+            |_, command| {
+                command.arg("--frozen-modules");
+            },
+        );
+        assert_ne!(rejected.exit_code, Some(0), "{body}");
+        assert!(rejected.stdout.is_empty(), "{body}: {}", rejected.stdout);
+    }
+}
+
+#[test]
 fn native_export_names_are_distinct_from_local_bindings_and_calls() {
     let imported = run_project_target_with_setup(
         &[
@@ -6163,7 +6231,6 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
             "guest directory must never become a code cache"
         );
         if capture {
-            use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
             let captured: NativeReplayCapture =
                 serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
             std::fs::write(&data, "after capture").unwrap();
@@ -6277,8 +6344,6 @@ fn native_environment_tests_do_not_give_the_guest_an_environment_object() {
 
 #[test]
 fn named_process_environment_allowlist_is_exact_and_replayable() {
-    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
-
     const ALLOWED_NAME: &str = "FRANKEN_NODE_E2E_ALLOWED_ENV";
     const ALLOWED_VALUE: &str = "captured-compat-value";
     const UNLISTED_NAME: &str = "FRANKEN_NODE_E2E_UNLISTED_ENV";

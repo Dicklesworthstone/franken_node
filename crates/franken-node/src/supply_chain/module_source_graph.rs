@@ -3423,23 +3423,65 @@ fn hashbang_parser_source(source: &str) -> Cow<'_, str> {
     Cow::Borrowed(source)
 }
 
-// The right-hand side of "export { binding as name }" is a name in
-// the exported namespace. Only the left-hand side reads a binding.
-fn exported_name(node: Node<'_>) -> bool {
-    node.parent().is_some_and(|parent| {
-        parent.kind() == "export_specifier"
-            && parent
-                .child_by_field_name("alias")
-                .is_some_and(|alias| alias.id() == node.id())
-    })
+// "import { x as require }" declares a local require. A local
+// "export { require as x }" reads one. Only a re-export has two
+// external sides, and a shorthand import still declares a binding.
+fn namespace_names(specifier: Node<'_>, from: bool) -> [Option<usize>; 2] {
+    let alias = specifier.child_by_field_name("alias");
+    let export = specifier.kind() == "export_specifier";
+    let incoming = from
+        && (export
+            || (specifier.kind() == "import_specifier"
+                && alias.is_some_and(|a| a.kind() == "identifier" && !a.is_missing())));
+    [
+        alias.filter(|_| export).map(|name| name.id()),
+        if incoming {
+            specifier.child_by_field_name("name").map(|name| name.id())
+        } else {
+            None
+        },
+    ]
 }
 
-// tree-sitter-javascript 0.25 parses a keyword after "as" as an error
-// and an anonymous default declaration as an expression requiring a
-// semicolon. Retry only these two shapes. No original token moves, every
-// replacement must occupy the proved role in a clean JavaScript tree,
-// and the scanner, native parser and source hashes use the original bytes.
-fn recover_javascript_exports(
+fn is_external_module_name(node: Node<'_>) -> bool {
+    let Some(specifier) = node.parent() else {
+        return false;
+    };
+    let from = specifier.kind() == "import_specifier"
+        || specifier
+            .parent()
+            .filter(|clause| clause.kind() == "export_clause")
+            .and_then(|clause| clause.parent())
+            .is_some_and(|statement| {
+                statement.kind() == "export_statement"
+                    && statement.child_by_field_name("source").is_some()
+            });
+    namespace_names(specifier, from).contains(&Some(node.id()))
+}
+
+// Each specifier precedes its own source. Bound the exemption to those
+// names in this one statement. Keep the loader and origin-converter
+// modules on their ordinary binding checks, including escaped paths.
+fn external_names_before(source: Node<'_>, text: &str) -> usize {
+    if source
+        .utf8_text(text.as_bytes())
+        .is_ok_and(|s| s.starts_with("'.") || s.starts_with("\"."))
+        || literal(source, text).is_some_and(|name| {
+            !matches!(name.as_str(), "module" | "node:module" | "url" | "node:url")
+        })
+    {
+        source.start_byte()
+    } else {
+        0
+    }
+}
+
+// tree-sitter-javascript 0.25 can split a keyword import across two
+// statements, reject a keyword export, or require a semicolon after an
+// anonymous default declaration. The retry must prove each replaced span
+// in a clean tree. Scanning, source hashes and native execution still
+// use the original bytes.
+fn recover_javascript_module_names(
     parser: &mut Parser,
     tree: &tree_sitter::Tree,
     source: &str,
@@ -3487,26 +3529,55 @@ fn recover_javascript_exports(
                 value = child;
             }
         }
-        let mut children = statement.walk();
-        for clause in statement.named_children(&mut children) {
-            if clause.kind() != "export_clause" || !clause.has_error() {
-                continue;
+    }
+    // Walk the original leaves once. Even when a broken list ends up
+    // outside import_statement, its tokens remain ordered. A re-export
+    // can omit "as" entirely. Recovery of a run of keywords can also
+    // misclassify later words as identifiers inside the same ERROR.
+    let mut after_separator = false;
+    let mut after_as = false;
+    let mut before_as = None;
+    let mut reexport_end = 0;
+    let mut error_end = 0;
+    let mut cursor = root.walk();
+    'tokens: loop {
+        let token = cursor.node();
+        if token.kind() == "export_statement" && token.has_error() {
+            reexport_end = token
+                .child_by_field_name("source")
+                .map_or(0, |s| s.start_byte());
+        } else if token.is_error() {
+            error_end = error_end.max(token.end_byte());
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        if token.kind() != "comment" && !token.is_missing() {
+            let range = token.byte_range();
+            let raw = &source.as_bytes()[range.clone()];
+            let reexport = range.start < reexport_end;
+            let keyword = !raw.is_empty()
+                && ((raw == token.kind().as_bytes()
+                    && !matches!(token.kind(), "as" | "default" | "identifier"))
+                    || (reexport && range.start < error_end && token.kind() == "identifier"))
+                && raw.iter().all(u8::is_ascii_lowercase);
+            if raw == b"as"
+                && let Some(name) = before_as.take()
+            {
+                budget.site()?;
+                aliases.push(name);
             }
-            let mut items = clause.walk();
-            for item in clause.named_children(&mut items) {
-                if item.is_error()
-                    && item.child(0).is_some_and(|first| first.kind() == "as")
-                    && let Some(name) = item.child(1)
-                    && item.child_count() == 2
-                    && !name.is_missing()
-                    && !name.byte_range().is_empty()
-                    && source.as_bytes()[name.byte_range()]
-                        .iter()
-                        .all(u8::is_ascii_lowercase)
-                {
-                    budget.site()?;
-                    aliases.push(name.byte_range());
-                }
+            if (after_as || (after_separator && reexport)) && keyword {
+                budget.site()?;
+                aliases.push(range.clone());
+            }
+            before_as = (after_separator && !reexport && keyword).then_some(range);
+            after_separator = matches!(raw, b"{" | b",");
+            after_as = token.kind() == "as";
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'tokens;
             }
         }
     }
@@ -3523,7 +3594,7 @@ fn recover_javascript_exports(
     let reparsed = parser.parse(&input, None).ok_or_else(|| {
         error(
             "ERR_MODULE_GRAPH_PARSER",
-            "export parser did not return a tree",
+            "module name parser did not return a tree",
         )
     })?;
     let root = reparsed.root_node();
@@ -3534,7 +3605,9 @@ fn recover_javascript_exports(
         if !root
             .descendant_for_byte_range(name.start, name.end)
             .is_some_and(|node| {
-                node.kind() == "identifier" && node.byte_range() == name && exported_name(node)
+                node.kind() == "identifier"
+                    && node.byte_range() == name
+                    && is_external_module_name(node)
             })
         {
             return Ok(None);
@@ -3756,8 +3829,8 @@ fn scan(
     let mut reexport_attributes = BTreeMap::new();
     if tree.root_node().has_error()
         && language == SourceLanguage::JavaScript
-        && text.contains("export")
-        && let Some(reparsed) = recover_javascript_exports(parser, &tree, &input, budget)?
+        && (text.contains("export") || text.contains("import"))
+        && let Some(reparsed) = recover_javascript_module_names(parser, &tree, &input, budget)?
     {
         tree = reparsed;
     }
@@ -3823,6 +3896,10 @@ fn scan(
     // All syntax still consumes the global budget, including erased subtrees.
     let mut type_context = vec![false];
     let mut enum_context = vec![false];
+    // Both cursors visit a specifier before its children. Keep only the
+    // current pair of IDs instead of climbing from every identifier.
+    let mut before_source = 0;
+    let mut external = [None; 2];
     loop {
         budget.ast_nodes += 1;
         if budget.ast_nodes > MAX_AST_NODES {
@@ -3836,12 +3913,20 @@ fn scan(
         let mut issue = None;
         let mut lookup_paths = false;
         let request = match node.kind() {
-            "import_statement" => node
-                .child_by_field_name("source")
-                .map(|s| (LoadKind::StaticImport, s)),
-            "export_statement" => node
-                .child_by_field_name("source")
-                .map(|s| (LoadKind::Reexport, s)),
+            "import_specifier" | "export_specifier" => {
+                external = namespace_names(node, node.start_byte() < before_source);
+                None
+            }
+            "import_statement" | "export_statement" => {
+                let source = node.child_by_field_name("source");
+                before_source = source.map_or(0, |s| external_names_before(s, text));
+                let kind = if node.kind() == "import_statement" {
+                    LoadKind::StaticImport
+                } else {
+                    LoadKind::Reexport
+                };
+                source.map(|s| (kind, s))
+            }
             "import_require_clause" if language.is_typescript() => {
                 if !erased {
                     issue = Some((
@@ -3896,7 +3981,7 @@ fn scan(
             | "type_identifier"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern"
-                if !erased && (cursor.field_name() != Some("alias") || !exported_name(node)) =>
+                if !erased && !external.contains(&Some(node.id())) =>
             {
                 let spelling = node.utf8_text(bytes).unwrap_or("");
                 if (!bindings.commonjs_aliases.is_empty() || bindings.commonjs_metadata_origin)
@@ -5646,6 +5731,8 @@ impl PassiveFunctionMethods {
 
         let mut cursor = root.walk();
         let mut type_context = vec![false];
+        let mut before_source = 0;
+        let mut external = [None; 2];
         loop {
             budget.ast_nodes = budget.ast_nodes.checked_add(1).ok_or_else(limit)?;
             if budget.ast_nodes > MAX_AST_NODES {
@@ -5654,6 +5741,17 @@ impl PassiveFunctionMethods {
             let node = cursor.node();
             let erased = language.is_typescript()
                 && (*type_context.last().expect("root context") || erased_region(node));
+            match node.kind() {
+                "import_statement" | "export_statement" => {
+                    before_source = node
+                        .child_by_field_name("source")
+                        .map_or(0, |s| external_names_before(s, source));
+                }
+                "import_specifier" | "export_specifier" => {
+                    external = namespace_names(node, node.start_byte() < before_source);
+                }
+                _ => {}
+            }
             if !erased
                 && matches!(
                     node.kind(),
@@ -5662,7 +5760,7 @@ impl PassiveFunctionMethods {
                         | "shorthand_property_identifier"
                         | "shorthand_property_identifier_pattern"
                 )
-                && (cursor.field_name() != Some("alias") || !exported_name(node))
+                && !external.contains(&Some(node.id()))
             {
                 let spelling = node.utf8_text(source.as_bytes()).unwrap_or("");
                 if spelling.contains('\\') {
@@ -10835,6 +10933,115 @@ console.log(require(request));
     }
 
     #[test]
+    fn import_names_keep_their_edges_source_bytes_and_alias_roles() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "dep.mjs",
+            "const x=42;export {x as if,x as import,x as export,x as delete,x as typeof,x as return,x as continue,x as require,x as eval,x as Function};",
+        );
+        for clause in [
+            "import { if as predicate }",
+            "import { import as read }",
+            "import { export as write }",
+            "import { delete as remove }",
+            "import { typeof as inspect }",
+            "import { return as finish }",
+            "import { continue as resume }",
+            "import { if /* unit */ as predicate, import as read, export as write }",
+            "import { require as data, eval as amount, Function as total }",
+            "export { if as predicate, import as read, export as write }",
+            "export { if, import, eval as amount }",
+            "export { if,delete,typeof,return,continue,import }",
+            "export { require as data, eval as amount, Function as total }",
+            "export { if /* π */, import, export, require, eval, Function }",
+        ] {
+            let prefix =
+                "/* π */ const text = 'import { if as name }', list = [1,true,null,false];\n";
+            let source = format!("{prefix}{clause} from './dep.mjs';");
+            put(root.path(), "app.mjs", &source);
+            let graph = capture(root.path(), "app.mjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(report.fully_resolved, "{clause}: {:?}", report.diagnostics);
+            let app = report
+                .modules
+                .iter()
+                .find(|m| m.id.path == "app.mjs")
+                .unwrap();
+            assert_eq!(
+                app.content_sha256,
+                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+            );
+            let [edge] = report.edges.as_slice() else {
+                panic!("expected exactly one dependency for {clause}");
+            };
+            assert_eq!(edge.specifier.as_deref(), Some("./dep.mjs"));
+            assert_eq!(edge.site.start_byte, prefix.len());
+            assert_eq!(edge.state, EdgeState::Resolved);
+            let capsule = capsule::encode(&graph).unwrap();
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
+    fn import_names_cannot_cover_local_loaders_calls_or_broken_syntax() {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "dep.mjs",
+            "const x=42; export { x as if, x as eval };",
+        );
+        for source in [
+            "import { if as require } from './dep.mjs'; require(name);",
+            "import { eval as require } from './dep.mjs'; require(name);",
+            "import { if as Function } from './dep.mjs'; Function(name);",
+            "import { if as choice } from './dep.mjs'; eval(code);",
+            "import { if as choice } from './dep.mjs'; import(name);",
+            "import { if as choice } from './dep.mjs'; let broken = ;",
+            "import { if as } from './dep.mjs';",
+            "import { if as return } from './dep.mjs';",
+            "import { if as x as y } from './dep.mjs';",
+            "import { import as x() } from './dep.mjs';",
+            "import { if as x export as y } from './dep.mjs';",
+            "export { if as local };",
+            "export { require as local }; import {if as x} from './dep.mjs';",
+            "export { if } from './dep.mjs'; export { require };",
+            "export { if } from './dep.mjs'; export { eval as e };",
+            "export { if } from './dep.mjs'; export { if };",
+            "export { if } from './dep.mjs'; import { require } from './dep.mjs';",
+            "export { createRequire } from 'node:module';",
+            "export { createRequire as make } from 'mod\\x75le';",
+            "import { createRequire as make } from 'node:module'; make(other);",
+        ] {
+            put(root.path(), "app.mjs", source);
+            let graph = capture(root.path(), "app.mjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{source}");
+        }
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let code = "import {if as choice, export as publish} from './dep.mjs';";
+        let tree = parser.parse(code, None).unwrap();
+        assert!(tree.root_node().has_error());
+        for mut budget in [
+            Budget {
+                ast_nodes: MAX_AST_NODES - 1,
+                ..Budget::default()
+            },
+            Budget {
+                sites: MAX_SITES - 1,
+                ..Budget::default()
+            },
+        ] {
+            assert!(
+                recover_javascript_module_names(&mut parser, &tree, code, &mut budget).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn export_names_keep_original_module_bytes_and_edges() {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "dep.mjs", "export const x = 42;");
@@ -10905,12 +11112,12 @@ console.log(require(request));
             ast_nodes: MAX_AST_NODES - 1,
             ..Budget::default()
         };
-        assert!(recover_javascript_exports(&mut parser, &tree, code, &mut exhausted).is_err());
+        assert!(recover_javascript_module_names(&mut parser, &tree, code, &mut exhausted).is_err());
         let mut full = Budget {
             sites: MAX_SITES,
             ..Budget::default()
         };
-        assert!(recover_javascript_exports(&mut parser, &tree, code, &mut full).is_err());
+        assert!(recover_javascript_module_names(&mut parser, &tree, code, &mut full).is_err());
     }
 
     #[test]
