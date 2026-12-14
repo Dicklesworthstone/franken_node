@@ -3707,7 +3707,7 @@ fn recover_javascript_tokens(
         {
             budget.site()?;
             input[range.clone()].fill(b'x');
-            expected.push((range, Role::Name));
+            expected.push((range.clone(), Role::Name));
         } else if token.is_error()
             && source
                 .get(range.clone())
