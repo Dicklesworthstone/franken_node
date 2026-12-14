@@ -7352,6 +7352,16 @@ instruction discards. It runs the last trip in order to recover all
 the caller and callee registers. This matters when an instruction
 budget ends immediately after a return.
 
+For example, after 14 samples the total is `326`. On the last trip,
+`i` was 13, so the final call received `16` and `20` and returned
+`36`. A debugger stopped just after that return can distinguish the
+running total from those three values. The control stack has stepped
+back into `tally`, while the register file still contains the callee's
+last values. Entering the next call clears the old window, including
+any extra slots left by a wider call. This makes a stop between calls
+reproducible even when consecutive functions use different amounts of
+scratch space.
+
 The batch stops short of an observable call, promotion or budget
 boundary. Checkpoints still cover the charged instructions. A canceled
 batch leaves the interpreter at its original loop test. If the proof
