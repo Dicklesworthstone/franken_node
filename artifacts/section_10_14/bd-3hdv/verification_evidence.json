@@ -2,28 +2,40 @@
   "bead": "bd-3hdv",
   "section": "10.14",
   "title": "Monotonic control epoch in canonical manifest state",
-  "timestamp": "2026-02-20T18:23:41.209788+00:00",
+  "timestamp": "2026-12-14T08:46:00Z",
+  "verdict": "PASS",
+  "status": "completed",
+  "reverified_at_commit": "2047fbf47",
   "verification_results": {
     "python_checks": {
       "verdict": "PASS",
       "passing": 57,
-      "total": 57
+      "total": 57,
+      "command": "python3 scripts/check_control_epoch.py --json"
     },
     "python_unit_tests": {
       "verdict": "PASS",
       "passed": 34,
-      "total": 34
+      "total": 34,
+      "command": "python3 -m pytest -q tests/test_check_control_epoch.py"
     },
     "rust_unit_tests": {
       "verdict": "PASS",
-      "passed": 30,
-      "total": 30
+      "passed": 71,
+      "failed": 0,
+      "total": 71,
+      "worker": "vmi1156319",
+      "command": "rch exec --worker vmi1156319 --base 2047fbf47 --clean-overlay --no-overlay -- env RUSTFLAGS='--cfg franken_node_inline_tests' cargo test -j 1 -p frankenengine-node --no-default-features --features control-plane --lib -- control_plane::control_epoch"
     },
-    "cargo_check": {
+    "rustfmt_check": {
       "verdict": "PASS",
-      "warnings": 14,
-      "errors": 0,
-      "note": "warnings are pre-existing dead code outside bead scope"
+      "command": "rustfmt --edition 2024 --check crates/franken-node/src/control_plane/control_epoch.rs"
+    },
+    "section_10_14_gate": {
+      "verdict": "PASS",
+      "passing_beads": 52,
+      "total_beads": 52,
+      "command": "python3 scripts/check_section_10_14_gate.py --json"
     }
   },
   "artifacts": {

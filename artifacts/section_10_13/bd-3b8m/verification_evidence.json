@@ -2,8 +2,9 @@
   "gate": "anti_amplification_verification",
   "bead": "bd-3b8m",
   "section": "10.13",
-  "mode": "structural",
-  "verdict": "PARTIAL",
+  "mode": "full",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "checks": [
     {
       "id": "AAR-IMPL",
@@ -35,8 +36,8 @@
     {
       "id": "AAR-TESTS",
       "description": "Rust unit tests pass",
-      "status": "SKIP",
-      "details": "not run in structural mode; use --run-rust-tests for the full proof"
+      "status": "PASS",
+      "details": "51 passed, 0 failed inline (connector::anti_amplification on vmi1156319 at 2047fbf47) + 7 passed, 0 failed standalone security harness (anti_amplification_harness on hz4 at f98b65b2e)"
     },
     {
       "id": "AAR-SPEC",
@@ -46,8 +47,8 @@
   ],
   "summary": {
     "total_checks": 7,
-    "passing_checks": 6,
+    "passing_checks": 7,
     "failing_checks": 0,
-    "skipped_checks": 1
+    "skipped_checks": 0
   }
 }

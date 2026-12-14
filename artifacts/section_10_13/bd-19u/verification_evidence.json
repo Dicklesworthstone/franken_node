@@ -2,8 +2,9 @@
   "gate": "crdt_verification",
   "bead": "bd-19u",
   "section": "10.13",
-  "mode": "structural",
-  "verdict": "PARTIAL",
+  "mode": "full",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "checks": [
     {
       "id": "CRDT-IMPL",
@@ -46,8 +47,8 @@
     {
       "id": "CRDT-TESTS",
       "description": "Rust unit tests pass",
-      "status": "SKIP",
-      "details": "not run in structural mode; use --run-rust-tests for the full proof"
+      "status": "PASS",
+      "details": "61 passed, 0 failed via RCH inline --lib tests on vmi1156319 at 2047fbf47 (connector::crdt, RUSTFLAGS='--cfg franken_node_inline_tests')"
     },
     {
       "id": "CRDT-SPEC",
@@ -57,8 +58,8 @@
   ],
   "summary": {
     "total_checks": 9,
-    "passing_checks": 8,
+    "passing_checks": 9,
     "failing_checks": 0,
-    "skipped_checks": 1
+    "skipped_checks": 0
   }
 }

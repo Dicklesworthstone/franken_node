@@ -1,8 +1,10 @@
 {
   "bead_id": "bd-25nl",
   "section": "10.14",
-  "timestamp": "2026-02-20T19:27:35Z",
-  "status": "implemented_with_blocked_full_validation",
+  "timestamp": "2026-12-14T08:46:00Z",
+  "status": "completed",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "artifacts": {
     "code": [
       "crates/franken-node/src/control_plane/root_pointer.rs"
@@ -43,14 +45,24 @@
       "evidence": "VerifiedRoot return path + security test valid_root_auth_bootstrap_succeeds"
     }
   ],
-  "validation_blockers": [
+  "verification_commands": [
     {
-      "type": "rch_remote_path_dependency",
-      "detail": "Workers missing synced franken_engine path dependency at expected workspace-relative location."
+      "command": "rch exec --worker vmi1156319 --base 2047fbf47 --clean-overlay --no-overlay -- env RUSTFLAGS='--cfg franken_node_inline_tests' cargo test -j 1 -p frankenengine-node --no-default-features --features control-plane --lib -- root_pointer",
+      "exit_code": 0,
+      "status": "PASS",
+      "detail": "53 passed, 0 failed on remote worker vmi1156319."
     },
     {
-      "type": "pre_existing_unrelated_compile_error",
-      "detail": "Lifetime error in crates/franken-node/src/tools/repro_bundle_export.rs:590 blocks full cargo test/check execution."
+      "command": "rustfmt --edition 2024 --check crates/franken-node/src/control_plane/root_pointer.rs tests/security/root_bootstrap_fail_closed.rs",
+      "exit_code": 0,
+      "status": "PASS"
+    },
+    {
+      "command": "python3 scripts/check_section_10_14_gate.py --json",
+      "exit_code": 0,
+      "status": "PASS",
+      "detail": "52/52 Section 10.14 beads PASS."
     }
-  ]
+  ],
+  "validation_blockers": []
 }

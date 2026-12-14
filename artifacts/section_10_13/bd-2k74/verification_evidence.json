@@ -2,8 +2,9 @@
   "gate": "admission_budget_verification",
   "bead": "bd-2k74",
   "section": "10.13",
-  "mode": "structural",
-  "verdict": "PARTIAL",
+  "mode": "full",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "checks": [
     {
       "id": "PAB-IMPL",
@@ -36,8 +37,8 @@
     {
       "id": "PAB-TESTS",
       "description": "Rust unit tests pass",
-      "status": "SKIP",
-      "details": "not run in structural mode; use --run-rust-tests for the full proof"
+      "status": "PASS",
+      "details": "61 passed, 0 failed via RCH inline --lib tests on vmi1156319 at 2047fbf47 (connector::admission_budget, RUSTFLAGS='--cfg franken_node_inline_tests')"
     },
     {
       "id": "PAB-SPEC",
@@ -47,8 +48,8 @@
   ],
   "summary": {
     "total_checks": 7,
-    "passing_checks": 6,
+    "passing_checks": 7,
     "failing_checks": 0,
-    "skipped_checks": 1
+    "skipped_checks": 0
   }
 }

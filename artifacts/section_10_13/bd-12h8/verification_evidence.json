@@ -2,8 +2,9 @@
   "gate": "artifact_persistence_verification",
   "bead": "bd-12h8",
   "section": "10.13",
-  "mode": "structural",
-  "verdict": "PARTIAL",
+  "mode": "full",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "checks": [
     {
       "id": "PRA-IMPL",
@@ -30,8 +31,8 @@
     {
       "id": "PRA-TESTS",
       "description": "Rust unit tests pass",
-      "status": "SKIP",
-      "details": "not run in structural mode; use --run-rust-tests for the full proof"
+      "status": "PASS",
+      "details": "44 passed, 0 failed via RCH inline --lib tests on vmi1156319 at 2047fbf47 (connector::artifact_persistence, RUSTFLAGS='--cfg franken_node_inline_tests')"
     },
     {
       "id": "PRA-SPEC",
@@ -41,8 +42,8 @@
   ],
   "summary": {
     "total_checks": 6,
-    "passing_checks": 5,
+    "passing_checks": 6,
     "failing_checks": 0,
-    "skipped_checks": 1
+    "skipped_checks": 0
   }
 }

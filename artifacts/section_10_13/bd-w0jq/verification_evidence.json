@@ -2,8 +2,9 @@
   "gate": "degraded_mode_audit_verification",
   "bead": "bd-w0jq",
   "section": "10.13",
-  "mode": "structural",
-  "verdict": "PARTIAL",
+  "mode": "full",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "checks": [
     {
       "id": "DM-IMPL",
@@ -39,8 +40,8 @@
     {
       "id": "DM-TESTS",
       "description": "Rust degraded-mode unit and conformance tests pass",
-      "status": "SKIP",
-      "details": "not run in structural mode; use --run-rust-tests for the full proof"
+      "status": "PASS",
+      "details": "42 passed, 0 failed inline (security::degraded_mode_audit on vmi1156319 at 2047fbf47) + 9 passed, 0 failed standalone conformance suite (degraded_mode_audit_events on hz4 at f98b65b2e)"
     },
     {
       "id": "DM-SPEC",
@@ -50,8 +51,8 @@
   ],
   "summary": {
     "total_checks": 8,
-    "passing_checks": 7,
+    "passing_checks": 8,
     "failing_checks": 0,
-    "skipped_checks": 1
+    "skipped_checks": 0
   }
 }

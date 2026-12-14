@@ -2,8 +2,9 @@
   "gate": "crash_loop_detector_verification",
   "bead": "bd-2yc4",
   "section": "10.13",
-  "mode": "structural",
-  "verdict": "PARTIAL",
+  "mode": "full",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "checks": [
     {
       "id": "CLD-IMPL",
@@ -41,8 +42,8 @@
     {
       "id": "CLD-TESTS",
       "description": "Rust unit tests pass",
-      "status": "SKIP",
-      "details": "not run in structural mode; use --run-rust-tests for the full proof"
+      "status": "PASS",
+      "details": "69 passed, 0 failed via RCH inline --lib tests on vmi1156319 at 2047fbf47 (runtime::crash_loop_detector, RUSTFLAGS='--cfg franken_node_inline_tests')"
     },
     {
       "id": "CLD-SPEC",
@@ -52,8 +53,8 @@
   ],
   "summary": {
     "total_checks": 8,
-    "passing_checks": 7,
+    "passing_checks": 8,
     "failing_checks": 0,
-    "skipped_checks": 1
+    "skipped_checks": 0
   }
 }

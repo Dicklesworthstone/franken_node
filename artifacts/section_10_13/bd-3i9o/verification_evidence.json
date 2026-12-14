@@ -2,8 +2,9 @@
   "gate": "provenance_gate_verification",
   "bead": "bd-3i9o",
   "section": "10.13",
-  "mode": "structural",
-  "verdict": "PARTIAL",
+  "mode": "full",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "checks": [
     {
       "id": "PG-IMPL",
@@ -47,8 +48,8 @@
     {
       "id": "PG-TESTS",
       "description": "Rust provenance gate unit and security tests pass",
-      "status": "SKIP",
-      "details": "not run in structural mode; use --run-rust-tests for the full proof"
+      "status": "PASS",
+      "details": "57 passed, 0 failed inline (supply_chain::provenance_gate on vmi1156319 at 2047fbf47) + 7 passed, 0 failed standalone security suite (attestation_gate on hz4 at f98b65b2e)"
     },
     {
       "id": "PG-SPEC",
@@ -58,8 +59,8 @@
   ],
   "summary": {
     "total_checks": 9,
-    "passing_checks": 8,
+    "passing_checks": 9,
     "failing_checks": 0,
-    "skipped_checks": 1
+    "skipped_checks": 0
   }
 }

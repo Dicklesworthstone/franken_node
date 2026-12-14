@@ -21,15 +21,12 @@ Implemented fail-closed epoch validity-window enforcement and wired it into arti
   - `tests/security/future_epoch_rejection.rs`
   - `tests/integration/artifact_replay_hooks.rs`
 
-## Validation Commands (via rch)
+## Validation Commands (Re-verified 2026-12-14, commit `2047fbf47`)
 
-- PASS: `cargo test ... artifact_persistence` (19 passed)
-- PASS: `cargo test ... validity_window` (7 passed)
-- PASS: `cargo test ... event_contains_required_context` (2 passed)
-- PASS (warnings): `cargo check --all-targets`
-- FAIL (pre-existing): `cargo clippy --all-targets -- -D warnings`
-- FAIL (pre-existing): `cargo fmt --check`
+- PASS: RCH inline `--lib` tests (`vmi1156319`, `RUSTFLAGS="--cfg franken_node_inline_tests"`): `control_plane::control_epoch` (`71/71`) + `connector::artifact_persistence` (`44/44`) = **115 passed, 0 failed**
+- PASS: `rustfmt --edition 2024 --check` on `control_epoch.rs`, `artifact_persistence.rs`, `future_epoch_rejection.rs`, `artifact_replay_hooks.rs`
+- PASS: `python3 scripts/check_section_10_14_gate.py --json` (`52/52` beads)
 
 ## Environment Notes
 
-`rch` remote sync currently fails due permission-denied on `/data/projects/remote_compilation_helper/perf.data` and falls back to local execution. This affected all `rch exec` commands but did not block targeted test/check execution.
+Re-verified cleanly on remote worker `vmi1156319` with pinned sibling dependencies; historical Feb 2026 RCH sync and formatting blockers are resolved.

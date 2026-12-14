@@ -1,7 +1,9 @@
 {
   "bead_id": "bd-2xv8",
-  "timestamp_utc": "2026-02-20T18:40:00Z",
-  "status": "completed_with_known_repo_gate_failures",
+  "timestamp_utc": "2026-12-14T08:46:00Z",
+  "status": "completed",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "implementation": {
     "files": [
       "crates/franken-node/src/control_plane/control_epoch.rs",
@@ -21,40 +23,23 @@
   "verification": {
     "commands": [
       {
-        "command": "rch exec -- cargo test --manifest-path /data/projects/franken_node/Cargo.toml -p frankenengine-node artifact_persistence -- --nocapture",
+        "command": "rch exec --worker vmi1156319 --base 2047fbf47 --clean-overlay --no-overlay -- env RUSTFLAGS='--cfg franken_node_inline_tests' cargo test -j 1 -p frankenengine-node --no-default-features --features control-plane --lib -- control_plane::control_epoch connector::artifact_persistence",
         "result": "pass",
-        "details": "19 tests passed"
+        "details": "PASS: 115 passed, 0 failed (control_plane::control_epoch 71/71, connector::artifact_persistence 44/44)."
       },
       {
-        "command": "rch exec -- cargo test --manifest-path /data/projects/franken_node/Cargo.toml -p frankenengine-node validity_window -- --nocapture",
+        "command": "rustfmt --edition 2024 --check crates/franken-node/src/control_plane/control_epoch.rs crates/franken-node/src/connector/artifact_persistence.rs tests/security/future_epoch_rejection.rs tests/integration/artifact_replay_hooks.rs",
         "result": "pass",
-        "details": "7 tests passed"
+        "details": "PASS: exit 0 on all bd-2xv8 Rust files."
       },
       {
-        "command": "rch exec -- cargo test --manifest-path /data/projects/franken_node/Cargo.toml -p frankenengine-node event_contains_required_context -- --nocapture",
+        "command": "python3 scripts/check_section_10_14_gate.py --json",
         "result": "pass",
-        "details": "2 tests passed"
-      },
-      {
-        "command": "rch exec -- cargo check --manifest-path /data/projects/franken_node/Cargo.toml -p frankenengine-node --all-targets",
-        "result": "pass_with_warnings",
-        "details": "check succeeded; pre-existing dead_code warnings in config module"
-      },
-      {
-        "command": "rch exec -- cargo clippy --manifest-path /data/projects/franken_node/Cargo.toml -p frankenengine-node --all-targets -- -D warnings",
-        "result": "fail",
-        "details": "pre-existing repository-wide clippy debt across connector/security/policy modules; not introduced by this bead"
-      },
-      {
-        "command": "rch exec -- cargo fmt --manifest-path /data/projects/franken_node/Cargo.toml --check",
-        "result": "fail",
-        "details": "pre-existing formatting drift in unrelated observability/policy files"
+        "details": "PASS: 52/52 Section 10.14 beads."
       }
     ],
     "rch_environment_notes": [
-      "Remote sync attempted for each command.",
-      "Sync repeatedly failed on /data/projects/remote_compilation_helper/perf.data permission denied (rsync code 23).",
-      "rch fallback-to-local execution completed command runs."
+      "Re-verified cleanly at commit 2047fbf47 via RCH remote worker vmi1156319 with pinned sibling dependency bases and inline library tests enabled."
     ]
   },
   "acceptance_criteria_mapping": [

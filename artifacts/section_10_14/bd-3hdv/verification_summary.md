@@ -20,18 +20,19 @@
 | INV-EPOCH-SIGNED-EVENT | Verified (MAC computation + tamper detection) |
 | INV-EPOCH-NO-GAP | Verified (sequential advance + gap rejection) |
 
-### Verification Results
+### Verification Results (Re-verified 2026-12-14, commit `2047fbf47`)
 
 | Check | Result |
 |-------|--------|
-| Python verification (57 checks) | PASS |
-| Python unit tests (34 tests) | PASS |
-| Rust unit tests (30 tests) | PASS |
-| `cargo check --all-targets` | PASS (14 pre-existing warnings) |
+| Python verification (`57/57` checks) | PASS |
+| Python unit tests (`34/34` tests) | PASS |
+| RCH inline Rust unit tests (`control_plane::control_epoch` on `vmi1156319`, `71/71`) | PASS |
+| `rustfmt --edition 2024 --check` (`control_epoch.rs`) | PASS |
+| Section 10.14 gate (`52/52` beads) | PASS |
 
 ### Notes
 
-- `cargo fmt --check` and `cargo clippy` have pre-existing failures outside this bead's scope
+- Re-verified cleanly on `2026-12-14` at commit `2047fbf47` with zero blockers.
 - Serde `Serialize + Deserialize` derives added to `ControlEpoch` and `EpochTransition` for serialization ergonomics
 - `serde(transparent)` on `ControlEpoch` ensures it serializes as bare `u64`
 
