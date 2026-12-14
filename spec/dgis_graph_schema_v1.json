@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://franken-node.local/schemas/dgis_graph_schema_v1.json",
+  "title": "DGIS Canonical Dependency and Topology Graph Schema v1",
+  "description": "Canonical schema for packages, extensions, publishers, maintainers, and transitive dependency/provenance edges (bd-b541).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "bead_id",
+    "generated_at_utc",
+    "nodes",
+    "edges",
+    "snapshot_hash"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "franken-node/dgis-graph/v1"
+    },
+    "bead_id": {
+      "const": "bd-b541"
+    },
+    "generated_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/GraphNode"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GraphEdge"
+      }
+    },
+    "snapshot_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "$defs": {
+    "GraphNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "kind",
+        "trust_score",
+        "provenance_status",
+        "update_cadence_days",
+        "policy_annotations"
+      ],
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "kind": {
+          "enum": [
+            "package",
+            "extension",
+            "publisher",
+            "maintainer",
+            "organization",
+            "capability_surface"
+          ]
+        },
+        "trust_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "provenance_status": {
+          "enum": ["verified", "stale", "missing", "revoked"]
+        },
+        "update_cadence_days": { "type": "integer", "minimum": 0 },
+        "policy_annotations": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "GraphEdge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "target", "edge_kind", "weight", "transitive"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "target": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "edge_kind": {
+          "enum": [
+            "dependency_import",
+            "maintained_by",
+            "maintainer_overlap",
+            "published_by",
+            "org_overlap",
+            "provenance_attestation",
+            "namespace_shadow"
+          ]
+        },
+        "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "transitive": { "type": "boolean" }
+      }
+    }
+  }
+}
