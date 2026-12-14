@@ -434,6 +434,13 @@ pub fn scan_text(
         }
         Err(_) => record("unresolved", "syntax", None),
     }
+    // Destructuring property reads are discovered in the binding pass. Keep
+    // their public order tied to source locations, never parser node addresses.
+    results.sort_by_key(|usage| {
+        usage.byte_range.as_ref().map_or((usize::MAX, usize::MAX), |span| {
+            (span.start, span.end)
+        })
+    });
     results
 }
 
@@ -708,19 +715,37 @@ fn usize_to_u64(value: usize) -> u64 {
 }
 
 // Resolve initializers at the declaration site, never in the caller's scope.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Binding<'tree> {
     Local,
     Import(Node<'tree>, Option<Node<'tree>>),
-    Alias(Node<'tree>, Option<Node<'tree>>),
+    Alias(Option<Node<'tree>>, Vec<Projection<'tree>>),
 }
 
 #[derive(Clone, Copy)]
+enum Projection<'tree> {
+    Property(Node<'tree>),
+    Element,
+    Rest,
+    Default(Node<'tree>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Local,
     Module(&'static str),
     Operation(&'static str, &'static str),
     Dynamic,
+    DynamicBuiltin,
+}
+
+impl Target {
+    fn has_builtin_provenance(self) -> bool {
+        matches!(
+            self,
+            Self::Module(_) | Self::Operation(_, _) | Self::DynamicBuiltin
+        )
+    }
 }
 
 fn builtin(name: &str) -> Target {
@@ -756,9 +781,10 @@ fn member(base: Target, name: &str) -> Target {
             operations
                 .iter()
                 .find(|op| **op == name)
-                .map_or(Target::Dynamic, |op| Target::Operation(module, op))
+                .map_or(Target::DynamicBuiltin, |op| Target::Operation(module, op))
         }
         (Target::Dynamic, _) => Target::Dynamic,
+        (Target::DynamicBuiltin, _) => Target::DynamicBuiltin,
         _ => Target::Local,
     }
 }
@@ -784,8 +810,10 @@ fn is_native_addon_package(name: &str) -> bool {
 
 struct Bindings<'source, 'tree> {
     source: &'source str,
+    deadline: Instant,
     declarations: BTreeMap<(usize, &'source str), Binding<'tree>>,
     reassigned: BTreeSet<(usize, &'source str)>,
+    incomplete: bool,
 }
 
 impl<'source, 'tree> Bindings<'source, 'tree> {
@@ -794,7 +822,17 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
     }
 
     fn bind(&mut self, scope: usize, name: Node<'tree>, value: Binding<'tree>) {
+        if self.declarations.len() >= 65_536 {
+            self.incomplete = true;
+            return;
+        }
         let name = self.text(name);
+        // Repeated var declarations can change an existing binding. Preserve
+        // its origin and report uncertainty instead of erasing earlier uses.
+        if self.declarations.contains_key(&(scope, name)) {
+            self.reassigned.insert((scope, name));
+            return;
+        }
         self.declarations.insert((scope, name), value);
     }
 
@@ -839,6 +877,26 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
                 };
                 self.bind_pattern(scope, name, field("value"));
             }
+            "for_in_statement" => {
+                if let (Some(kind), Some(pattern)) = (field("kind"), field("left")) {
+                    let scope = if self.text(kind) == "var" {
+                        function
+                    } else {
+                        n.id()
+                    };
+                    if field("operator").is_some_and(|op| self.text(op) == "of") {
+                        self.bind_projected_pattern(
+                            scope,
+                            pattern,
+                            field("right"),
+                            &mut vec![Projection::Element],
+                            0,
+                        );
+                    } else {
+                        self.bind_pattern(scope, pattern, None);
+                    }
+                }
+            }
             "function_declaration" | "generator_function_declaration" | "class_declaration" => {
                 if let Some(name) = field("name") {
                     self.bind(scope, name, Binding::Local);
@@ -847,8 +905,7 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
             "formal_parameters" => {
                 let mut cursor = n.walk();
                 for param in n.named_children(&mut cursor) {
-                    let name = param.child_by_field_name("pattern").unwrap_or(param);
-                    self.bind_pattern(scope, name, None);
+                    self.bind_pattern(scope, param, None);
                 }
             }
             "catch_clause" | "arrow_function" => {
@@ -861,29 +918,89 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
     }
 
     fn bind_pattern(&mut self, scope: usize, name: Node<'tree>, value: Option<Node<'tree>>) {
-        let alias = |key| value.map_or(Binding::Local, |v| Binding::Alias(v, key));
-        if name.kind() == "object_pattern" {
-            let mut fields = name.walk();
-            for item in name.named_children(&mut fields) {
-                match item.kind() {
-                    "shorthand_property_identifier_pattern" => {
-                        self.bind(scope, item, alias(Some(item)));
-                    }
-                    "pair_pattern" => {
-                        if let (Some(key), Some(local)) = (
-                            item.child_by_field_name("key"),
-                            item.child_by_field_name("value"),
-                        ) {
-                            self.bind(scope, local, alias(Some(key)));
+        self.bind_projected_pattern(scope, name, value, &mut Vec::new(), 0);
+    }
+
+    fn bind_projected_pattern(
+        &mut self,
+        scope: usize,
+        pattern: Node<'tree>,
+        value: Option<Node<'tree>>,
+        projections: &mut Vec<Projection<'tree>>,
+        depth: usize,
+    ) {
+        if depth >= 24 {
+            self.incomplete = true;
+            return;
+        }
+        let base = projections.len();
+        match pattern.kind() {
+            "identifier" | "undefined" | "shorthand_property_identifier_pattern" => {
+                let binding = if value.is_none() && projections.is_empty() {
+                    Binding::Local
+                } else {
+                    Binding::Alias(value, projections.clone())
+                };
+                self.bind(scope, pattern, binding);
+            }
+            "object_pattern" | "array_pattern" => {
+                let mut cursor = pattern.walk();
+                for child in pattern.named_children(&mut cursor) {
+                    match child.kind() {
+                        "shorthand_property_identifier_pattern" => {
+                            projections.push(Projection::Property(child));
                         }
+                        "object_assignment_pattern" => {
+                            if let Some(left) = child.child_by_field_name("left") {
+                                projections.push(Projection::Property(left));
+                            }
+                        }
+                        "comment" => continue,
+                        "rest_pattern" => {}
+                        _ if pattern.kind() == "array_pattern" => {
+                            projections.push(Projection::Element);
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    self.bind_projected_pattern(scope, child, value, projections, depth + 1);
+                    projections.truncate(base);
                 }
             }
-        } else {
-            let name = name.child_by_field_name("left").unwrap_or(name);
-            self.bind(scope, name, alias(None));
+            "pair_pattern" => {
+                if let (Some(key), Some(local)) = (
+                    pattern.child_by_field_name("key"),
+                    pattern.child_by_field_name("value"),
+                ) {
+                    projections.push(Projection::Property(key));
+                    self.bind_projected_pattern(scope, local, value, projections, depth + 1);
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(default) = pattern.child_by_field_name("right") {
+                    projections.push(Projection::Default(default));
+                }
+                if let Some(left) = pattern.child_by_field_name("left") {
+                    self.bind_projected_pattern(scope, left, value, projections, depth + 1);
+                }
+            }
+            "rest_pattern" => {
+                projections.push(Projection::Rest);
+                if let Some(name) = pattern.named_child(0) {
+                    self.bind_projected_pattern(scope, name, value, projections, depth + 1);
+                }
+            }
+            "required_parameter" | "optional_parameter" => {
+                if let Some(default) = pattern.child_by_field_name("value") {
+                    projections.push(Projection::Default(default));
+                }
+                if let Some(name) = pattern.child_by_field_name("pattern") {
+                    self.bind_projected_pattern(scope, name, value, projections, depth + 1);
+                }
+            }
+            "this" | "comment" => {}
+            _ => self.incomplete = true,
         }
+        projections.truncate(base);
     }
 
     fn key(&self, mut n: Node<'tree>) -> (usize, &'source str) {
@@ -901,7 +1018,7 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
     // preceding assignment proves which value reaches a call in a closure.
     fn mark_written(&mut self, pattern: Node<'tree>) {
         match pattern.kind() {
-            "identifier" | "shorthand_property_identifier_pattern" => {
+            "identifier" | "undefined" | "shorthand_property_identifier_pattern" => {
                 self.reassigned.insert(self.key(pattern));
             }
             "pair_pattern" => {
@@ -935,45 +1052,86 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
         })
     }
 
+    fn property(&self, base: Target, key: Node<'tree>) -> Target {
+        if key.kind() == "computed_property_name" {
+            let mut cursor = key.walk();
+            let name = key
+                .named_children(&mut cursor)
+                .find(|child| child.kind() != "comment")
+                .and_then(|child| static_literal(self.source, child));
+            member(base, name.as_deref().unwrap_or(""))
+        } else if matches!(key.kind(), "string" | "template_string") {
+            member(
+                base,
+                static_literal(self.source, key).as_deref().unwrap_or(""),
+            )
+        } else {
+            member(base, self.text(key))
+        }
+    }
+
+    fn project(&self, target: Target, projection: Projection<'tree>, depth: usize) -> Target {
+        match projection {
+            Projection::Property(key) => self.property(target, key),
+            Projection::Element | Projection::Rest => match target {
+                Target::Local | Target::Dynamic => target,
+                _ => Target::DynamicBuiltin,
+            },
+            Projection::Default(default) => {
+                let fallback = self.resolve(default, depth + 1);
+                if target == fallback {
+                    target
+                } else if target.has_builtin_provenance() || fallback.has_builtin_provenance() {
+                    Target::DynamicBuiltin
+                } else {
+                    Target::Dynamic
+                }
+            }
+        }
+    }
+
+    fn resolve_binding(&self, binding: &Binding<'tree>, depth: usize) -> Target {
+        match binding {
+            Binding::Local => Target::Local,
+            Binding::Import(src, key) => {
+                let module = static_literal(self.source, *src);
+                let base = builtin(module.as_deref().unwrap_or(""));
+                key.map_or(base, |key| self.property(base, key))
+            }
+            Binding::Alias(value, projections) => {
+                let mut target = value.map_or(Target::Local, |value| self.resolve(value, depth + 1));
+                for &projection in projections {
+                    target = self.project(target, projection, depth);
+                }
+                target
+            }
+        }
+    }
+
     fn resolve(&self, n: Node<'tree>, depth: usize) -> Target {
-        if depth >= 24 {
+        if depth >= 24 || Instant::now() >= self.deadline {
             return Target::Dynamic;
         }
         let nested = |child| self.resolve(child, depth + 1);
-        let property = |base, key: Node<'tree>| {
-            if key.kind() == "string" {
-                member(
-                    base,
-                    static_literal(self.source, key).as_deref().unwrap_or(""),
-                )
-            } else {
-                member(base, self.text(key))
-            }
-        };
         match n.kind() {
-            "identifier" => {
+            "identifier" | "undefined" | "shorthand_property_identifier" => {
                 let binding = self.key(n);
-                let (base, key) = match self.declarations.get(&binding).copied() {
-                    Some(Binding::Import(src, key)) => {
-                        let module = static_literal(self.source, src);
-                        (builtin(module.as_deref().unwrap_or("")), key)
-                    }
-                    Some(Binding::Alias(value, key)) => (nested(value), key),
-                    Some(Binding::Local) => (Target::Local, None),
-                    None => {
-                        let global = match self.text(n) {
-                            "eval" => Target::Operation("unsafe", "eval"),
-                            "Function" => Target::Operation("unsafe", "Function"),
-                            other => builtin(other),
-                        };
-                        (global, None)
-                    }
+                let target = match self.declarations.get(&binding) {
+                    Some(value) => self.resolve_binding(value, depth),
+                    None => match self.text(n) {
+                        "eval" => Target::Operation("unsafe", "eval"),
+                        "Function" => Target::Operation("unsafe", "Function"),
+                        other => builtin(other),
+                    },
                 };
-                let target = key.map_or(base, |k| property(base, k));
                 if self.reassigned.contains(&binding)
                     && !matches!(target, Target::Operation("unsafe", _))
                 {
-                    Target::Dynamic
+                    if target.has_builtin_provenance() {
+                        Target::DynamicBuiltin
+                    } else {
+                        Target::Dynamic
+                    }
                 } else {
                     target
                 }
@@ -995,10 +1153,34 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
                 };
                 let base = nested(object);
                 if let Some(key) = n.child_by_field_name("property") {
-                    property(base, key)
+                    self.property(base, key)
                 } else if let Some(key) = n.child_by_field_name("index") {
                     let property = static_literal(self.source, key);
                     member(base, property.as_deref().unwrap_or(""))
+                } else {
+                    Target::Local
+                }
+            }
+            "array" | "object" => {
+                let mut unresolved = false;
+                let mut cursor = n.walk();
+                for item in n.named_children(&mut cursor) {
+                    let value = match item.kind() {
+                        "pair" => item.child_by_field_name("value"),
+                        "spread_element" => item.named_child(0),
+                        "comment" => None,
+                        _ => Some(item),
+                    };
+                    if let Some(value) = value {
+                        let target = nested(value);
+                        if target.has_builtin_provenance() {
+                            return Target::DynamicBuiltin;
+                        }
+                        unresolved |= matches!(target, Target::Dynamic);
+                    }
+                }
+                if unresolved {
+                    Target::Dynamic
                 } else {
                     Target::Local
                 }
@@ -1016,8 +1198,10 @@ fn scan_operations(
 ) -> bool {
     let mut bindings = Bindings {
         source,
+        deadline,
         declarations: BTreeMap::new(),
         reassigned: BTreeSet::new(),
+        incomplete: false,
     };
     // Collect declarations before resolving calls. Later declarations in a
     // block can shadow imports even at earlier sites in that same block.
@@ -1033,10 +1217,11 @@ fn scan_operations(
             return false;
         }
         bindings.declare(n, scope, function);
-        if matches!(
+        if (matches!(
             n.kind(),
             "assignment_expression" | "augmented_assignment_expression"
-        ) && let Some(left) = n.child_by_field_name("left")
+        ) || (n.kind() == "for_in_statement" && n.child_by_field_name("kind").is_none()))
+            && let Some(left) = n.child_by_field_name("left")
         {
             writes.push(left);
         }
@@ -1070,6 +1255,28 @@ fn scan_operations(
         }
         bindings.mark_written(left);
     }
+    // Destructuring itself reads these properties, even if the resulting
+    // alias is unused, nested, defaulted, or subsequently reassigned.
+    let mut property_reads = BTreeSet::new();
+    for binding in bindings.declarations.values() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        if let Binding::Alias(value, projections) = binding {
+            let mut target = value.map_or(Target::Local, |value| bindings.resolve(value, 0));
+            for &projection in projections {
+                let before = target;
+                target = bindings.project(target, projection, 0);
+                if let Projection::Property(key) = projection
+                    && matches!(before, Target::Module("process"))
+                    && let Target::Operation("process", name @ ("env" | "argv")) = target
+                    && property_reads.insert((key.start_byte(), key.end_byte(), name))
+                {
+                    record("process", name, Some(key));
+                }
+            }
+        }
+    }
     for site in sites {
         if Instant::now() >= deadline {
             return false;
@@ -1079,6 +1286,18 @@ fn scan_operations(
             if let Target::Operation("process", name @ ("env" | "argv")) = bindings.resolve(site, 0)
             {
                 record("process", name, Some(site));
+            } else if matches!(bindings.resolve(site, 0), Target::DynamicBuiltin) {
+                let counted_by_parent = site.parent().is_some_and(|parent| {
+                    (matches!(parent.kind(), "member_expression" | "subscript_expression")
+                        && parent.child_by_field_name("object") == Some(site))
+                        || parent.kind() == "arguments"
+                        || (matches!(parent.kind(), "call_expression" | "new_expression")
+                            && (parent.child_by_field_name("function") == Some(site)
+                                || parent.child_by_field_name("constructor") == Some(site)))
+                });
+                if !counted_by_parent {
+                    record("unresolved", "builtin_property", Some(site));
+                }
             }
             continue;
         }
@@ -1094,14 +1313,14 @@ fn scan_operations(
                     Target::Operation("process", "env" | "argv")
                     | Target::Local
                     | Target::Dynamic => {}
-                    Target::Module(_) | Target::Operation(_, _) => {
+                    Target::Module(_) | Target::Operation(_, _) | Target::DynamicBuiltin => {
                         record("unresolved", "builtin_argument", Some(arg));
                     }
                 }
             }
         }
         if bindings.loader(site) {
-            if matches!(bindings.resolve(site, 0), Target::Dynamic) {
+            if matches!(bindings.resolve(site, 0), Target::Dynamic | Target::DynamicBuiltin) {
                 record("unresolved", "dynamic_module", Some(site));
             }
             continue;
@@ -1113,13 +1332,13 @@ fn scan_operations(
             match bindings.resolve(callee, 0) {
                 Target::Operation("process", "env" | "argv") | Target::Local => {}
                 Target::Operation(module, name) => record(module, name, Some(site)),
-                Target::Dynamic | Target::Module(_) => {
+                Target::Dynamic | Target::DynamicBuiltin | Target::Module(_) => {
                     record("unresolved", "builtin_call", Some(site))
                 }
             }
         }
     }
-    true
+    !bindings.incomplete && Instant::now() < deadline
 }
 
 #[cfg(test)]
@@ -1287,6 +1506,176 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].api_name, "readFileSync");
         assert_eq!(calls[1].risk_level, RiskLevel::Critical);
+    }
+
+    #[test]
+    fn nested_module_destructuring_preserves_exact_operations_and_spans() {
+        let source = r#"
+            const { promises: { writeFile: save, readFile: read } } = require('node:fs');
+            import * as files from 'fs';
+            const { 'promises': { 'writeFile': second } } = files;
+            const { ['promises']: { [`writeFile`]: computed } } = files;
+            const { readFileSync: undefined } = files;
+            save('marker', 'ok'); read('input'); second('other', 'ok');
+            computed('computed', 'ok'); undefined('input');
+        "#;
+        let usages = scan_text("entry.ts", source, &registry());
+        assert_eq!(usages.len(), 5, "{usages:?}");
+        for (usage, (name, capability, call)) in usages.iter().zip([
+            ("writeFile", "fs_write", "save('marker', 'ok')"),
+            ("readFile", "fs_read", "read('input')"),
+            ("writeFile", "fs_write", "second('other', 'ok')"),
+            ("writeFile", "fs_write", "computed('computed', 'ok')"),
+            ("readFileSync", "fs_read", "undefined('input')"),
+        ]) {
+            assert_eq!(usage.api_family, "fs");
+            assert_eq!(usage.api_name, name);
+            assert_eq!(usage.required_capability(), Some(capability));
+            assert_eq!(&source[usage.byte_range.clone().unwrap()], call);
+        }
+    }
+
+    #[test]
+    fn recursive_parameter_and_local_patterns_shadow_builtin_names() {
+        let source = r#"
+            const fs = require('fs');
+            const { writeFileSync: save } = fs;
+            function nested({ io: { fs }, save }) { fs.writeFileSync(); save(); }
+            function arrays([fs, save], ...process) { fs.writeFileSync(); save(); process.exit(); }
+            function defaults({ fs = local }, { io: { save = local } }) { fs.writeFileSync(); save(); }
+            function typed({ io: { fs } }: { io: { fs: any } }, ...save: any[]) { fs.writeFileSync(); save(); }
+            const arrow = ([fs], ...process) => { fs.writeFileSync(); process.exit(); };
+            { const [fs] = [local]; const { ...process } = {}; fs.writeFileSync(); process.exit(); }
+            for (const [fs] of locals) { fs.writeFileSync(); }
+            for (const process in locals) { process.exit(); }
+            save('outer', 'ok');
+        "#;
+        let usages = scan_text("entry.ts", source, &registry());
+        assert_eq!(usages.len(), 1, "{usages:?}");
+        assert_eq!(usages[0].api_name, "writeFileSync");
+        assert_eq!(
+            &source[usages[0].byte_range.clone().unwrap()],
+            "save('outer', 'ok')"
+        );
+    }
+
+    #[test]
+    fn uncertain_destructuring_retains_builtin_provenance() {
+        for (binding, call) in [
+            (
+                "const { promises: { writeFile: save = local } } = fs;",
+                "save('marker', 'ok')",
+            ),
+            ("const [save] = [fs.writeFileSync];", "save('marker', 'ok')"),
+            (
+                "const { ...files } = fs;",
+                "files.writeFileSync('marker', 'ok')",
+            ),
+            (
+                "const { save } = { save: fs.writeFileSync };",
+                "save('marker', 'ok')",
+            ),
+            ("const { save = fs.writeFileSync } = {};", "save('marker', 'ok')"),
+            (
+                "const original = fs.writeFileSync; const { original: save } = { original };",
+                "save('marker', 'ok')",
+            ),
+            (
+                "let api = {}; api = fs; const { api: alias } = { api };",
+                "alias.writeFileSync('marker', 'ok')",
+            ),
+            ("const { [key]: save } = fs;", "save('marker', 'ok')"),
+            (
+                "for (const save of [fs.writeFileSync])",
+                "save('marker', 'ok')",
+            ),
+        ] {
+            let source = format!("const fs = require('node:fs'); {binding} {call};");
+            let usages = scan_text("entry.cjs", &source, &registry());
+            assert_eq!(usages.len(), 1, "{source}: {usages:?}");
+            assert_eq!(usages[0].api_family, "unresolved", "{source}");
+            assert_eq!(usages[0].api_name, "builtin_call", "{source}");
+            assert_eq!(usages[0].risk_level, RiskLevel::High);
+            assert_eq!(&source[usages[0].byte_range.clone().unwrap()], call);
+        }
+    }
+
+    #[test]
+    fn destructuring_and_loop_writes_invalidate_exact_aliases() {
+        for statement in [
+            "let save = fs.readFileSync; ({ save } = { save: fs.writeFileSync }); save('input');",
+            "let save = fs.readFileSync; [save] = [fs.writeFileSync]; save('input');",
+            "let save = fs.readFileSync; for (save of locals) {} save('input');",
+            "var save = fs.readFileSync; save('input'); for (var save in {}) {}",
+        ] {
+            let source = format!("const fs = require('node:fs'); {statement}");
+            let usages = scan_text("entry.cjs", &source, &registry());
+            assert_eq!(usages.len(), 1, "{source}: {usages:?}");
+            assert_eq!(usages[0].api_family, "unresolved", "{source}");
+            assert_eq!(usages[0].api_name, "builtin_call");
+            assert_eq!(
+                &source[usages[0].byte_range.clone().unwrap()],
+                "save('input')"
+            );
+        }
+    }
+
+    #[test]
+    fn destructuring_records_process_data_reads_and_uncertain_properties() {
+        for source in [
+            "const { env } = process; env.HOME;",
+            "const { env: { HOME, PATH } } = process; console.log(HOME, PATH);",
+            "let { env } = process; env = {};",
+        ] {
+            let usages = scan_text("entry.cjs", source, &registry());
+            assert_eq!(usages.len(), 1, "{source}: {usages:?}");
+            assert_eq!(usages[0].api_family, "process");
+            assert_eq!(usages[0].api_name, "env");
+            assert_eq!(usages[0].required_capability(), Some("env_read"));
+            assert_eq!(&source[usages[0].byte_range.clone().unwrap()], "env");
+        }
+        let source = "const { env = {} } = process; env.HOME;";
+        let usages = scan_text("entry.cjs", source, &registry());
+        assert_eq!(usages.len(), 2, "{usages:?}");
+        assert_eq!(usages[0].api_name, "env");
+        assert_eq!(usages[1].api_name, "builtin_property");
+        assert_eq!(&source[usages[1].byte_range.clone().unwrap()], "env.HOME");
+
+        for source in [
+            "const { ...runtime } = process; runtime.env.HOME;",
+            "const { process: runtime } = { process }; runtime.env.HOME;",
+        ] {
+            let usages = scan_text("entry.cjs", source, &registry());
+            assert_eq!(usages.len(), 1, "{source}: {usages:?}");
+            assert_eq!(usages[0].api_family, "unresolved");
+            assert_eq!(usages[0].api_name, "builtin_property");
+            assert_eq!(usages[0].risk_level, RiskLevel::High);
+            assert_eq!(
+                &source[usages[0].byte_range.clone().unwrap()],
+                "runtime.env.HOME"
+            );
+        }
+        assert!(
+            scan_text(
+                "entry.cjs",
+                "let i = 0; i = 1; console.log(i); let local = {}; local = {}; local.value;",
+                &registry(),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn destructuring_and_call_findings_follow_source_order() {
+        let source = "fs.readFileSync('first'); const {env: first}=process; \
+                      fs.writeFileSync('out', 'data'); const {env: second}=process;";
+        let usages = scan_text("entry.cjs", source, &registry());
+        let names: Vec<_> = usages.iter().map(|usage| usage.api_name.as_str()).collect();
+        assert_eq!(names, ["readFileSync", "env", "writeFileSync", "env"]);
+        assert!(usages.windows(2).all(|pair| {
+            pair[0].byte_range.as_ref().unwrap().start
+                < pair[1].byte_range.as_ref().unwrap().start
+        }));
     }
 
     #[test]

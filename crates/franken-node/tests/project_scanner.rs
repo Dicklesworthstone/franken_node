@@ -482,3 +482,47 @@ fn pending_and_below_fixture_floor_high_value_api_stays_high_risk() {
         MigrationReadiness::Partial
     );
 }
+
+#[test]
+fn nested_destructuring_retains_operations_without_executing_the_project() {
+    let project = tempdir().unwrap();
+    let source = "const {promises:{writeFile:save}}=require('node:fs');\n\
+        save('marker', 'known');\n\
+        const [indirect]=[require('node:fs').writeFileSync];\n\
+        indirect('other', 'known');";
+    std::fs::write(project.path().join("app.cjs"), source).unwrap();
+    std::fs::write(
+        project.path().join("local.ts"),
+        "function local([fs]: any[], ...process: any[]) { fs.writeFileSync(); process.exit(); }",
+    )
+    .unwrap();
+    let report = scan_project_at(project.path(), "2026-12-14T00:00:00Z").unwrap();
+    assert_eq!(report.summary.total_apis_detected, 1);
+    assert_eq!(
+        report.summary.migration_readiness,
+        MigrationReadiness::Partial
+    );
+    assert_eq!(report.api_usage.len(), 2, "{report:?}");
+    let write = report.api_usage.iter().find(|u| u.api_family == "fs").unwrap();
+    assert_eq!(write.api_name, "writeFile");
+    assert_eq!(write.required_capability(), Some("fs_write"));
+    assert_eq!(write.line_number, Some(2));
+    assert_eq!(
+        &source[write.byte_range.clone().unwrap()],
+        "save('marker', 'known')"
+    );
+    let indirect = report
+        .api_usage
+        .iter()
+        .find(|u| u.api_family == "unresolved")
+        .unwrap();
+    assert_eq!(indirect.api_name, "builtin_call");
+    assert_eq!(indirect.risk_level, RiskLevel::High);
+    assert_eq!(indirect.line_number, Some(4));
+    assert_eq!(
+        &source[indirect.byte_range.clone().unwrap()],
+        "indirect('other', 'known')"
+    );
+    assert!(!project.path().join("marker").exists());
+    assert!(!project.path().join("other").exists());
+}
