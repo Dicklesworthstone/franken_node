@@ -6695,7 +6695,7 @@ the first loop, the compiler can leave the multiplier, the running sum
 and the loop counter in a handful of registers. The interpreter can
 then reason about one straight path back to the start.
 
-The [integer loop evaluator](https://github.com/Dicklesworthstone/franken_engine/blob/a03d329f0482e709a4c83e95f431bd76d09acdbb/crates/franken-engine/src/baseline_interpreter/integer_loop.rs)
+The [integer loop evaluator](https://github.com/Dicklesworthstone/franken_engine/blob/bca7c431b902be79b4578b17a18056c356b8df45/crates/franken-engine/src/baseline_interpreter/integer_loop.rs)
 checks the actual instructions, register values and limits at that
 point. The counter must move by one toward a fixed bound. The body
 can use a small set of arithmetic and bitwise operations. It cannot
@@ -6703,7 +6703,7 @@ call a function, look up a property or allocate an object. Incoming
 numbers have to be exact JavaScript integers. Registers that are
 overwritten before their first read can serve as scratch space.
 
-There are two ways to evaluate a qualifying body.
+There are three ways to evaluate a qualifying body.
 
 1. For a general integer recurrence, execute its operations in order
    on a small, private array of integers. This avoids converting every
@@ -6713,6 +6713,9 @@ There are two ways to evaluate a qualifying body.
    intermediate, including temporary sums before a remainder operation.
    An eligible nonnegative sum can use a fixed positive modulus. The
    interpreter can then calculate the sum of many increments at once.
+3. For a rolling calculation that multiplies the previous result by a
+   fixed positive integer before adding a polynomial and taking a
+   remainder, combine adjacent runs of steps by repeated doubling.
 
 For the second method, let `a`, `b` and `c` be the first three increments
 of the current batch. The sum of the first `n` increments is
@@ -6735,6 +6738,61 @@ the crossing itself. A pending observation hook, a non-public label
 or a failed numeric check can prevent batching. For example, replacing
 `-0` with integer zero would change the second line above. If a check
 fails before publication, execution resumes from the original registers.
+
+#### Rolling calculations and the limits of exact arithmetic
+
+The order of inputs matters in a rolling checksum. Multiplying the
+running value by 83 gives earlier inputs more weight than later ones.
+Swapping two inputs can change the result even if their sum stays
+the same. Save the following example as `rolling.cjs` in an initialized
+project.
+
+```js
+let saved = 7;
+for (let i = 1; i <= 20003; ++i) saved = (saved * 83 + i) % 777037;
+let down = 1;
+for (let k = 5027; k > 0; --k) down = (6 * down + k * k) % 70;
+let near = 4503599627370495;
+for (let j = 9; j < 140; ++j) near = (near * 2 + j) % 19;
+console.log(saved, down, near);
+```
+
+```bash
+franken-node run rolling.cjs --frozen-modules --console-only
+# 540349 21 0
+```
+
+In the first loop, suppose the value before step `i` is `s`. One step
+produces `83s + i`, reduced modulo 777037. Substituting that expression
+into the next step gives `83²s + 84i + 1` under the same modulus. The
+pair still has a fixed multiplier and a polynomial in the starting
+index. Two pairs make a group of four. Four and two and one cover
+seven steps in their original order.
+
+The evaluator stores a multiplier and three coefficients for each
+group, using the basis `1`, `k` and `k(k−1)/2` for the offset `k`
+from the start of the batch. This also covers the second loop, whose
+increment is the square of a decreasing counter. Combining groups
+requires no modular inverse. The technique works even when the
+multiplier and the modulus share a factor, as 6 and 70 do here.
+
+The third loop shows why checking only the final remainder would be
+wrong. At the first step, doubling `4503599627370495` is exact.
+Adding nine produces a mathematical sum of `9007199254740999`.
+JavaScript rounds it to `9007199254741000` before taking the
+remainder. That first remainder is 18. Keeping the exact mathematical
+sum would give 17 and the loop would print 3 instead of 0.
+The evaluator checks the largest possible intermediate using both
+the initial value and the range of later remainders. If it cannot
+prove exactness, ordinary JavaScript arithmetic determines the result.
+The small divisor alone gives no such guarantee.
+
+The entry instruction matters as well. A `for` loop can start with
+its comparison. A `do … while` loop runs its body first. When a batch
+starts at a comparison, each completed trip includes a taken branch
+and resumes at the next comparison. The interpreter still runs the
+final false test. This keeps the instruction count, scratch registers
+and replay position meaningful at a budget or cancellation boundary.
 
 #### Which names and prototypes survive a call
 

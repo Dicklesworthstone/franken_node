@@ -4816,6 +4816,48 @@ console.log(descending, Object.is(remainder, -0), Number.isNaN(x));
 }
 
 #[test]
+fn native_counted_loops_replay_rolling_scores_and_unsafe_intermediates() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("rolling.cjs"),
+        r#"let saved = 7;
+for (let i = 1; i <= 20003; ++i) saved = (saved * 83 + i) % 777037;
+let down = 1;
+for (let k = 5027; k > 0; --k) down = (6 * down + k * k) % 70;
+let near = 4503599627370495;
+for (let j = 9; j < 140; ++j) near = (near * 2 + j) % 19;
+console.log(saved, down, near);"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "rolling.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "540349 21 0\n"
+    );
+    let instructions = report["dispatch"]["engine_decision"]["instructions_executed"]
+        .as_u64()
+        .expect("charged guest instructions");
+    // At least the multiplication, addition and remainder on every trip.
+    assert!(instructions >= 3 * (20_003 + 5027 + 131), "{report}");
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_script_goal_preserves_live_prototypes_and_private_names() {
     let project = profile_selection_workspace(Some("balanced"));
     for (name, source, expected) in [
