@@ -830,7 +830,8 @@ fn charter_substrates_sqlmodel_doctor_and_asupersync_fleet_agent_e2e() {
         "expected persisted degraded fallback receipt in stderr: {fallback_stderr}"
     );
 
-    // 3. `ops storage-schema-audit` introspects live `telemetry.db` + `fleet-state.db` against `sqlmodel_schema`.
+    // 3. `ops storage-schema-audit` qualifies the explicitly requested live
+    // telemetry/fleet profile independently of the canonical model validation.
     let schema_out = cli(
         dir.path(),
         &[
@@ -838,6 +839,8 @@ fn charter_substrates_sqlmodel_doctor_and_asupersync_fleet_agent_e2e() {
             "storage-schema-audit",
             "--workspace",
             dir.path().to_str().unwrap(),
+            "--require-live",
+            "telemetry,fleet_state",
             "--structured-logs-jsonl",
             "--json",
         ],
@@ -850,6 +853,16 @@ fn charter_substrates_sqlmodel_doctor_and_asupersync_fleet_agent_e2e() {
     );
     let schema_json: Value = serde_json::from_slice(&schema_out.stdout).expect("schema audit json");
     assert_eq!(schema_json["ok"], true);
+    assert_eq!(schema_json["canonical_domain_models"]["ok"], true);
+    assert_eq!(
+        schema_json["canonical_domain_models"]["validation"],
+        "materialized_sqlite"
+    );
+    assert_eq!(schema_json["live_qualification"]["status"], "qualified");
+    assert_eq!(
+        storage_schema_ids(&schema_json["live_qualification"]["required_store_ids"]),
+        vec!["fleet_state", "telemetry"]
+    );
     assert_eq!(schema_json["canonical_domain_models"]["model_count"], 21);
     assert_eq!(
         schema_json["canonical_domain_models"]["generated_sqlite_ddl_count"],
@@ -1448,4 +1461,720 @@ fn ops_session_inventory_json_parse_errors_use_the_specific_ops_surface() {
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["schema_version"], "franken-node/ops-error-cli/v1");
     assert_eq!(value["command"], "ops.session-inventory");
+}
+
+fn storage_schema_ids(value: &Value) -> Vec<&str> {
+    let mut ids: Vec<_> = value
+        .as_array()
+        .expect("store identity array")
+        .iter()
+        .map(|id| id.as_str().expect("store identity"))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn storage_schema_row_ids(value: &Value) -> Vec<&str> {
+    let mut ids: Vec<_> = value
+        .as_array()
+        .expect("store report array")
+        .iter()
+        .map(|store| store["store_id"].as_str().expect("store identity"))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn initialize_storage_audit_fleet(workspace: &Path, nested: bool) {
+    use frankenengine_node::control_plane::fleet_transport::FleetTransport as _;
+    use frankenengine_node::control_plane::fleet_transport_durable::DurableFleetTransport;
+
+    let state_dir = workspace.join(".franken-node/state");
+    let state_dir = if nested {
+        state_dir.join("fleet")
+    } else {
+        state_dir
+    };
+    let mut transport = DurableFleetTransport::new(state_dir).expect("open fleet store");
+    transport.initialize().expect("initialize fleet schema");
+}
+
+fn storage_audit_execute(db_path: &Path, statements: &[&str]) {
+    use fsqlite::compat::TransactionExt as _;
+
+    std::fs::create_dir_all(db_path.parent().expect("database parent")).unwrap();
+    let connection =
+        fsqlite::Connection::open(db_path.to_str().expect("UTF-8 database path")).unwrap();
+    let mut transaction = connection.transaction().expect("schema transaction");
+    for statement in statements {
+        transaction.execute(statement).expect("fixture schema DDL");
+    }
+    transaction.commit().expect("commit fixture schema");
+}
+
+fn initialize_storage_audit_native_fixture(workspace: &Path) {
+    // This schema fixture uses the native inventory's concrete DDL, independently
+    // of storage::models and its generator. It qualifies a database schema only;
+    // no session admission, execution, or runtime authority is fabricated.
+    storage_audit_execute(
+        &workspace.join(".franken-node/state/native-sessions.db"),
+        &[
+            "CREATE TABLE native_sessions (
+                session_nonce TEXT PRIMARY KEY NOT NULL,
+                admission_json TEXT NOT NULL,
+                outcome_json TEXT
+            );",
+            "CREATE TABLE native_session_drains (
+                drain_id TEXT PRIMARY KEY NOT NULL,
+                project_root TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                UNIQUE(project_root, generation)
+            );",
+            "CREATE TABLE native_session_admission_serialization (
+                project_root TEXT PRIMARY KEY NOT NULL,
+                transaction_nonce TEXT NOT NULL
+            );",
+        ],
+    );
+}
+
+#[test]
+fn ops_storage_schema_audit_empty_inventory_does_not_qualify_or_initialize() {
+    let dir = TempDir::new().expect("tempdir");
+    let empty = dir.path().join("empty-workspace");
+    let absent = dir.path().join("absent-workspace");
+    std::fs::create_dir(&empty).unwrap();
+    let all_ids = vec![
+        "fleet_state",
+        "native_sessions",
+        "telemetry",
+        "trust_card_registry",
+    ];
+
+    for workspace in [&empty, &absent] {
+        let workspace_str = workspace.to_str().unwrap();
+        let inventory = json_ok(
+            dir.path(),
+            &[
+                "ops",
+                "storage-schema-audit",
+                "--workspace",
+                workspace_str,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            inventory["schema_version"],
+            "franken-node/ops-storage-schema-audit-cli/v2"
+        );
+        assert_eq!(inventory["ok"], false);
+        assert_eq!(inventory["inventory_ok"], true);
+        assert_eq!(inventory["canonical_domain_models"]["ok"], true);
+        assert_eq!(
+            inventory["canonical_domain_models"]["validation"],
+            "materialized_sqlite"
+        );
+        assert_eq!(inventory["live_qualification"]["status"], "unqualified");
+        assert_eq!(inventory["live_qualification"]["scope"], "inventory");
+        assert_eq!(
+            inventory["live_qualification"]["all_stores_qualified"],
+            false
+        );
+        assert_eq!(inventory["expected_store_count"], 4);
+        assert_eq!(inventory["live_store_count"], 0);
+        assert_eq!(inventory["live_database_count"], 0);
+        assert_eq!(
+            storage_schema_row_ids(&inventory["expected_stores"]),
+            all_ids
+        );
+        assert_eq!(
+            storage_schema_row_ids(&inventory["uninitialized_stores"]),
+            all_ids
+        );
+        assert!(storage_schema_ids(&inventory["observed_store_ids"]).is_empty());
+        assert!(
+            storage_schema_ids(&inventory["live_qualification"]["required_store_ids"]).is_empty()
+        );
+        assert!(inventory["live_stores"].as_array().unwrap().is_empty());
+        assert!(inventory["drifted_stores"].as_array().unwrap().is_empty());
+        assert!(
+            inventory["unreadable_stores"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // An omitted value immediately before another flag means the full
+        // live profile, and cannot convert zero introspections into success.
+        let required = json_err(
+            dir.path(),
+            &[
+                "ops",
+                "storage-schema-audit",
+                "--workspace",
+                workspace_str,
+                "--require-live",
+                "--json",
+            ],
+        );
+        assert_eq!(required["ok"], false);
+        assert_eq!(required["live_qualification"]["status"], "unqualified");
+        assert_eq!(required["live_qualification"]["scope"], "required_profile");
+        assert_eq!(
+            storage_schema_ids(&required["live_qualification"]["required_store_ids"]),
+            all_ids
+        );
+        assert_eq!(
+            storage_schema_ids(&required["live_qualification"]["missing_required_store_ids"]),
+            all_ids
+        );
+
+        let human = cli(
+            dir.path(),
+            &["ops", "storage-schema-audit", "--workspace", workspace_str],
+        );
+        assert!(human.status.success());
+        let human = String::from_utf8(human.stdout).unwrap();
+        assert!(human.contains("model_validation=passed"), "{human}");
+        assert!(human.contains("live_qualification=unqualified"), "{human}");
+        for &store_id in &all_ids {
+            assert!(
+                human
+                    .lines()
+                    .any(|line| line.contains(store_id) && line.contains("uninitialized")),
+                "missing uninitialized identity {store_id}: {human}"
+            );
+        }
+        let required_human = cli(
+            dir.path(),
+            &[
+                "ops",
+                "storage-schema-audit",
+                "--workspace",
+                workspace_str,
+                "--require-live",
+                "telemetry",
+            ],
+        );
+        assert!(!required_human.status.success());
+        assert!(
+            String::from_utf8_lossy(&required_human.stdout)
+                .contains("live_qualification=unqualified")
+        );
+        assert!(!workspace.join(".franken-node").exists());
+    }
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(!absent.exists(), "inventory must not create its workspace");
+}
+
+#[test]
+fn ops_storage_schema_audit_qualifies_incremental_profiles_for_both_fleet_layouts() {
+    use frankenengine_node::supply_chain::trust_card_registry_store::TrustCardRegistryStore;
+
+    let store_ids = [
+        "telemetry",
+        "fleet_state",
+        "trust_card_registry",
+        "native_sessions",
+    ];
+    for nested in [false, true] {
+        let dir = TempDir::new().expect("tempdir");
+        let workspace = dir.path().to_str().unwrap();
+        for added in 0..store_ids.len() {
+            match added {
+                0 => {
+                    // Bootstrap is explicit and qualifies only the requested
+                    // telemetry profile, never all four live stores.
+                    let bootstrapped = json_ok(
+                        dir.path(),
+                        &[
+                            "ops",
+                            "storage-schema-audit",
+                            "--workspace",
+                            workspace,
+                            "--bootstrap-telemetry",
+                            "--require-live",
+                            "telemetry",
+                            "--json",
+                        ],
+                    );
+                    assert_eq!(bootstrapped["ok"], true);
+                    assert_eq!(bootstrapped["live_store_count"], 1);
+                    assert_eq!(
+                        bootstrapped["live_qualification"]["all_stores_qualified"],
+                        false
+                    );
+                }
+                1 => initialize_storage_audit_fleet(dir.path(), nested),
+                2 => {
+                    let snapshot = dir
+                        .path()
+                        .join(".franken-node/state/trust-card-registry.v1.json");
+                    let registry = TrustCardRegistryStore::open(&snapshot).unwrap();
+                    registry
+                        .with_immediate_transaction(|_, _| Ok(()))
+                        .expect("initialize actual trust-card store schema");
+                }
+                3 => initialize_storage_audit_native_fixture(dir.path()),
+                _ => unreachable!(),
+            }
+            let mut observed = store_ids[..=added].to_vec();
+            observed.sort_unstable();
+            let mut missing = store_ids[added + 1..].to_vec();
+            missing.sort_unstable();
+            let inventory = json_ok(
+                dir.path(),
+                &[
+                    "ops",
+                    "storage-schema-audit",
+                    "--workspace",
+                    workspace,
+                    "--json",
+                ],
+            );
+            assert_eq!(inventory["inventory_ok"], true, "{inventory}");
+            assert_eq!(inventory["ok"], added == 3);
+            assert_eq!(inventory["expected_store_count"], 4);
+            assert_eq!(inventory["live_store_count"], added + 1);
+            assert_eq!(inventory["live_database_count"], added + 1);
+            assert_eq!(
+                storage_schema_ids(&inventory["observed_store_ids"]),
+                observed
+            );
+            assert_eq!(
+                storage_schema_row_ids(&inventory["uninitialized_stores"]),
+                missing
+            );
+            assert_eq!(
+                inventory["live_qualification"]["status"],
+                if added == 3 {
+                    "qualified"
+                } else {
+                    "unqualified"
+                }
+            );
+            assert_eq!(
+                inventory["live_qualification"]["all_stores_qualified"],
+                added == 3
+            );
+            assert_eq!(inventory["drifted_store_count"], 0);
+            assert_eq!(inventory["unreadable_store_count"], 0);
+
+            let selected = store_ids[..=added].join(",");
+            let profile = json_ok(
+                dir.path(),
+                &[
+                    "ops",
+                    "storage-schema-audit",
+                    "--workspace",
+                    workspace,
+                    "--require-live",
+                    &selected,
+                    "--json",
+                ],
+            );
+            assert_eq!(profile["ok"], true, "{profile}");
+            assert_eq!(profile["live_qualification"]["status"], "qualified");
+            assert_eq!(profile["live_qualification"]["scope"], "required_profile");
+            assert_eq!(
+                storage_schema_ids(&profile["live_qualification"]["required_store_ids"]),
+                observed
+            );
+            assert!(
+                storage_schema_ids(&profile["live_qualification"]["missing_required_store_ids"])
+                    .is_empty()
+            );
+            assert_eq!(
+                profile["live_qualification"]["all_stores_qualified"],
+                added == 3
+            );
+
+            if added < 3 {
+                let full = json_err(
+                    dir.path(),
+                    &[
+                        "ops",
+                        "storage-schema-audit",
+                        "--workspace",
+                        workspace,
+                        "--require-live",
+                        "all",
+                        "--json",
+                    ],
+                );
+                assert_eq!(full["ok"], false);
+                assert_eq!(full["live_qualification"]["status"], "unqualified");
+                assert_eq!(
+                    storage_schema_ids(&full["live_qualification"]["missing_required_store_ids"]),
+                    missing
+                );
+            }
+            if added == 1 {
+                let deduplicated = json_ok(
+                    dir.path(),
+                    &[
+                        "ops",
+                        "storage-schema-audit",
+                        "--require-live",
+                        "telemetry,telemetry",
+                        "--require-live",
+                        "fleet_state",
+                        "--json",
+                    ],
+                );
+                assert_eq!(
+                    storage_schema_ids(&deduplicated["live_qualification"]["required_store_ids"]),
+                    vec!["fleet_state", "telemetry"]
+                );
+                assert_eq!(deduplicated["live_store_count"], 2);
+            }
+        }
+
+        let full = json_ok(
+            dir.path(),
+            &[
+                "ops",
+                "storage-schema-audit",
+                "--workspace",
+                workspace,
+                "--require-live",
+                "--json",
+            ],
+        );
+        assert_eq!(full["ok"], true);
+        assert_eq!(full["live_qualification"]["all_stores_qualified"], true);
+        let fleet = full["live_stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|store| store["store_id"] == "fleet_state")
+            .expect("observed fleet identity");
+        let relative_fleet_path = if nested {
+            ".franken-node/state/fleet/fleet-state.db"
+        } else {
+            ".franken-node/state/fleet-state.db"
+        };
+        assert_eq!(
+            fleet["path"].as_str().unwrap(),
+            dir.path().join(relative_fleet_path).to_str().unwrap()
+        );
+        let other_fleet_path = if nested {
+            ".franken-node/state/fleet-state.db"
+        } else {
+            ".franken-node/state/fleet/fleet-state.db"
+        };
+        assert!(
+            !dir.path().join(other_fleet_path).exists(),
+            "auditing one fleet layout must not create the alternate"
+        );
+
+        // Reject empty/unknown selectors even when all stores could otherwise
+        // qualify, so malformed input cannot silently become inventory mode.
+        for invalid in ["", ",", "not-a-store"] {
+            let out = cli(
+                dir.path(),
+                &[
+                    "ops",
+                    "storage-schema-audit",
+                    "--require-live",
+                    invalid,
+                    "--json",
+                ],
+            );
+            assert!(
+                !out.status.success(),
+                "invalid live profile {invalid:?} succeeded: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+}
+
+#[test]
+fn ops_storage_schema_audit_inspects_both_fleet_paths_before_qualifying_identity() {
+    for drifted_nested in [false, true] {
+        let dir = TempDir::new().expect("tempdir");
+        let workspace = dir.path().to_str().unwrap();
+        initialize_storage_audit_fleet(dir.path(), false);
+        initialize_storage_audit_fleet(dir.path(), true);
+        let args = [
+            "ops",
+            "storage-schema-audit",
+            "--workspace",
+            workspace,
+            "--require-live",
+            "fleet_state",
+            "--json",
+        ];
+        let healthy = json_ok(dir.path(), &args);
+        assert_eq!(healthy["ok"], true);
+        assert_eq!(healthy["live_store_count"], 1);
+        assert_eq!(healthy["live_database_count"], 2);
+        assert_eq!(
+            storage_schema_ids(&healthy["observed_store_ids"]),
+            vec!["fleet_state"]
+        );
+        assert_eq!(healthy["live_qualification"]["all_stores_qualified"], false);
+        assert_eq!(healthy["live_stores"].as_array().unwrap().len(), 2);
+
+        let drifted_path = dir.path().join(if drifted_nested {
+            ".franken-node/state/fleet/fleet-state.db"
+        } else {
+            ".franken-node/state/fleet-state.db"
+        });
+        storage_audit_execute(
+            &drifted_path,
+            &["CREATE TABLE schema_audit_unexpected (id INTEGER PRIMARY KEY);"],
+        );
+        let drifted = json_err(dir.path(), &args);
+        assert_eq!(drifted["ok"], false);
+        assert_eq!(drifted["inventory_ok"], false);
+        assert_eq!(drifted["live_qualification"]["status"], "failed");
+        assert_eq!(drifted["live_store_count"], 1);
+        assert_eq!(drifted["live_database_count"], 2);
+        assert_eq!(drifted["drifted_store_count"], 1);
+        assert_eq!(
+            storage_schema_ids(&drifted["drifted_store_ids"]),
+            vec!["fleet_state"]
+        );
+        let failed = drifted["drifted_stores"].as_array().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            failed[0]["path"].as_str().unwrap(),
+            drifted_path.to_str().unwrap()
+        );
+        assert_eq!(failed[0]["status"], "drifted");
+        assert!(
+            failed[0]["audit"]["operations_summary"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|operation| operation == "unexpected_table:schema_audit_unexpected")
+        );
+        assert_eq!(
+            drifted["live_stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|store| store["status"] == "observed")
+                .count(),
+            1,
+            "the healthy alias remains visible but cannot hide the drifted alias"
+        );
+        assert!(
+            storage_schema_ids(&drifted["live_qualification"]["qualified_store_ids"]).is_empty(),
+            "one healthy database must not qualify the whole fleet identity"
+        );
+    }
+}
+
+#[test]
+fn ops_storage_schema_audit_reports_drift_and_unreadable_stores_without_repairs() {
+    let dir = TempDir::new().expect("tempdir");
+    let workspace = dir.path().to_str().unwrap();
+    let state = dir.path().join(".franken-node/state");
+    let telemetry = state.join("frankensqlite/telemetry.db");
+    let fleet = state.join("fleet-state.db");
+    let trust = state.join("trust-card-registry.v1.db");
+    let sessions = state.join("native-sessions.db");
+    initialize_storage_audit_fleet(dir.path(), false);
+    json_ok(
+        dir.path(),
+        &[
+            "ops",
+            "storage-schema-audit",
+            "--workspace",
+            workspace,
+            "--bootstrap-telemetry",
+            "--require-live",
+            "telemetry",
+            "--json",
+        ],
+    );
+    storage_audit_execute(
+        &telemetry,
+        &[
+            "ALTER TABLE adapter_store ADD COLUMN schema_audit_injected_column TEXT;",
+            "CREATE INDEX schema_audit_injected_index ON adapter_store(updated_at);",
+        ],
+    );
+    std::fs::write(&trust, b"corrupt SQLite authority, preserve these bytes").unwrap();
+    std::fs::create_dir(&sessions).unwrap();
+    let original_telemetry = std::fs::read(&telemetry).unwrap();
+    let original_fleet = std::fs::read(&fleet).unwrap();
+    let original_trust = std::fs::read(&trust).unwrap();
+
+    // The requested fleet subset is healthy. Failures in other observed
+    // stores must still be reported and cannot disappear behind the profile.
+    let output = cli(
+        dir.path(),
+        &[
+            "ops",
+            "storage-schema-audit",
+            "--workspace",
+            workspace,
+            "--require-live",
+            "fleet_state",
+            "--structured-logs-jsonl",
+            "--json",
+        ],
+    );
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).expect("one audit JSON document");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["inventory_ok"], false);
+    assert_eq!(report["canonical_domain_models"]["ok"], true);
+    assert_eq!(report["live_qualification"]["status"], "failed");
+    assert_eq!(report["expected_store_count"], 4);
+    assert_eq!(report["live_store_count"], 2);
+    assert_eq!(report["live_database_count"], 2);
+    assert_eq!(report["drifted_store_count"], 1);
+    assert_eq!(report["unreadable_store_count"], 2);
+    assert_eq!(
+        storage_schema_ids(&report["observed_store_ids"]),
+        vec!["fleet_state", "telemetry"]
+    );
+    assert_eq!(
+        storage_schema_ids(&report["drifted_store_ids"]),
+        vec!["telemetry"]
+    );
+    assert_eq!(
+        storage_schema_ids(&report["unreadable_store_ids"]),
+        vec!["native_sessions", "trust_card_registry"]
+    );
+    assert!(
+        report["uninitialized_stores"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let drift = &report["drifted_stores"][0];
+    assert_eq!(drift["store_id"], "telemetry");
+    assert_eq!(drift["path"].as_str().unwrap(), telemetry.to_str().unwrap());
+    assert_eq!(drift["audit"]["is_drift_free"], false);
+    let operations = drift["audit"]["operations_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|operation| operation.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(";");
+    assert!(
+        operations.contains("schema_audit_injected_column"),
+        "{operations}"
+    );
+    assert!(
+        operations.contains("unexpected_index:adapter_store.schema_audit_injected_index"),
+        "{operations}"
+    );
+    for unreadable in report["unreadable_stores"].as_array().unwrap() {
+        assert_eq!(unreadable["status"], "unreadable");
+        assert!(!unreadable["error"].as_str().unwrap().is_empty());
+        assert!(
+            [trust.as_path(), sessions.as_path()]
+                .iter()
+                .any(|path| Some(path.to_str().unwrap()) == unreadable["path"].as_str())
+        );
+    }
+
+    let logs: Vec<Value> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    for (store_id, status) in [
+        ("telemetry", "drifted"),
+        ("fleet_state", "observed"),
+        ("trust_card_registry", "unreadable"),
+        ("native_sessions", "unreadable"),
+    ] {
+        assert!(
+            logs.iter()
+                .any(|event| { event["store_id"] == store_id && event["status"] == status }),
+            "missing structured {store_id}/{status} event: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let human = cli(
+        dir.path(),
+        &["ops", "storage-schema-audit", "--workspace", workspace],
+    );
+    assert!(!human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains("model_validation=passed"), "{human}");
+    assert!(human.contains("live_qualification=failed"), "{human}");
+    assert!(human.contains("schema_audit_injected_column"), "{human}");
+    assert!(human.contains("schema_audit_injected_index"), "{human}");
+    for store_id in ["trust_card_registry", "native_sessions"] {
+        assert!(
+            human
+                .lines()
+                .any(|line| line.contains(store_id) && line.contains("unreadable")),
+            "missing unreadable identity {store_id}: {human}"
+        );
+    }
+    assert_eq!(std::fs::read(&telemetry).unwrap(), original_telemetry);
+    assert_eq!(std::fs::read(&fleet).unwrap(), original_fleet);
+    assert_eq!(std::fs::read(&trust).unwrap(), original_trust);
+    assert!(sessions.is_dir());
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+}
+
+#[test]
+fn ops_storage_schema_audit_does_not_hide_an_unreadable_fleet_alias() {
+    for unreadable_nested in [false, true] {
+        let dir = TempDir::new().expect("tempdir");
+        let workspace = dir.path().to_str().unwrap();
+        initialize_storage_audit_fleet(dir.path(), !unreadable_nested);
+        let unreadable_path = dir.path().join(if unreadable_nested {
+            ".franken-node/state/fleet/fleet-state.db"
+        } else {
+            ".franken-node/state/fleet-state.db"
+        });
+        std::fs::create_dir_all(&unreadable_path).unwrap();
+        let report = json_err(
+            dir.path(),
+            &[
+                "ops",
+                "storage-schema-audit",
+                "--workspace",
+                workspace,
+                "--require-live",
+                "fleet_state",
+                "--json",
+            ],
+        );
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["live_qualification"]["status"], "failed");
+        assert_eq!(report["live_store_count"], 1);
+        assert_eq!(report["live_database_count"], 1);
+        assert_eq!(report["unreadable_store_count"], 1);
+        assert_eq!(
+            storage_schema_ids(&report["observed_store_ids"]),
+            vec!["fleet_state"]
+        );
+        assert_eq!(
+            storage_schema_ids(&report["unreadable_store_ids"]),
+            vec!["fleet_state"]
+        );
+        assert!(
+            storage_schema_ids(&report["live_qualification"]["qualified_store_ids"]).is_empty()
+        );
+        assert!(
+            !storage_schema_row_ids(&report["uninitialized_stores"]).contains(&"fleet_state"),
+            "an inaccessible alias is not an absent store"
+        );
+        let unreadable = &report["unreadable_stores"][0];
+        assert_eq!(unreadable["store_id"], "fleet_state");
+        assert_eq!(unreadable["status"], "unreadable");
+        assert_eq!(
+            unreadable["path"].as_str().unwrap(),
+            unreadable_path.to_str().unwrap()
+        );
+        assert!(!unreadable["error"].as_str().unwrap().is_empty());
+        assert!(unreadable_path.is_dir());
+        assert_eq!(std::fs::read_dir(&unreadable_path).unwrap().count(), 0);
+    }
 }

@@ -1821,7 +1821,7 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node ops swarm-handoff` | Evaluate deterministic read-only swarm handoff readiness, overlap risk, and blocker templates. Flags: `--input`, `--root`, `--trace-id`, `--candidate-bead`, `--candidate-path`, `--json`. |
 | `franken-node ops swarm-scenario` | Execute or list deterministic swarm scenarios over file-backed fleet, replay, and timeline contracts. Flags: `--scenario`, `--spec`, `--workspace`, `--list`, `--json`. |
 | `franken-node ops fault-schedule-audit` | Run deterministic virtual transport fault campaigns and DPOR control-plane schedule exploration. Flags: `--seeds`, `--messages-per-run`, `--dpor-time-budget-secs`, `--json`. |
-| `franken-node ops storage-schema-audit` | Audit canonical 21-domain `sqlmodel` schemas and introspect live workspace SQLite databases (`telemetry.db`, `fleet-state.db`, `trust-card-registry.v1.db`, `native-sessions.db`) for schema drift. Flags: `--workspace`, `--bootstrap-telemetry`, `--structured-logs-jsonl`, `--json`. |
+| `franken-node ops storage-schema-audit` | Materialize and independently introspect the 21-domain `sqlmodel` DDL, then inventory live workspace schemas. Require explicit live evidence with `--require-live [all\|telemetry,fleet_state,trust_card_registry,native_sessions]`; an empty inventory is unqualified. Flags: `--workspace`, `--require-live`, `--bootstrap-telemetry`, `--structured-logs-jsonl`, `--json` (`franken-node/ops-storage-schema-audit-cli/v2`). |
 | `franken-node ops dgis-fixture-suite` | Evaluate DGIS maintainer/publisher fragility fixtures, deterministic npm graph seeds, and validation-proof economics SLO reports. Flags: `--fixture-file`, `--seed-file`, `--json`. |
 | `franken-node ops operator-console` | Run the interactive `frankentui::Model` operator console over live workspace `doctor` and `fleet` stores (`--keys` event script or `--interactive-stdin` event loop). Flags: `--workspace`, `--zone`, `--keys`, `--interactive-stdin`, `--width`, `--height`, `--structured-logs-jsonl`, `--json`. |
 | `franken-node ops contract-and-transport-audit` | Audit live operator JSON output contracts alongside W3C trace correlation, anti-amplification bounds, control-frame decode guardrails, pre-staging budgets, and strict loop checkpoint guards. Flags: `--workspace`, `--trace-id`, `--json`. |
@@ -1830,6 +1830,62 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node doctor close-condition` | Emit dual-oracle close-condition receipt. Human output names declared L1 `pass_rate`, `node_canonical_observation_passes`, `node_canonical_unscored_fail_ids`, and `child_process_native_eval_aborts` (those remain fail; not recategorized as pass). Flags: `--json` (failures `franken-node/doctor-error-cli/v1`). |
 | `franken-node doctor evidence-readiness` | Report evidence readiness from an `--input` snapshot (not a live broker). `--input` is handler-required so `--json` failures emit `franken-node/doctor-error-cli/v1` instead of a human clap error. Flags: `--json`. |
 | `franken-node doctor process-spawn-readiness` | Securely resolve (or accept `--bubblewrap-path` for) a root-owned, non-setuid, non-writable Bubblewrap binary and run a bounded functional user/PID/cgroup/IPC/UTS namespace probe. Returns non-zero with `unavailable` or `unsupported`; readiness by itself does not grant `process_spawn` or replace the signed opt-in. Flags: `--bubblewrap-path`, `--json` (failures `franken-node/doctor-error-cli/v1`). |
+
+#### Storage schema inventory and live qualification
+
+`ops storage-schema-audit` reports model validation and live qualification
+separately. The model check executes the generated DDL in an isolated in-memory
+FrankenSQLite database, independently reads the resulting schema, and compares
+it with the expected model. Live inspection opens existing databases read-only
+and never applies the reported remediation DDL.
+
+```bash
+# Informational inventory; an empty workspace remains unqualified.
+franken-node ops storage-schema-audit --workspace ./project --json
+
+# Require all four store identities to be initialized, readable, and drift-free.
+franken-node ops storage-schema-audit --workspace ./project --require-live --json
+
+# Qualify only the explicitly requested subset.
+franken-node ops storage-schema-audit --workspace ./project \
+  --require-live telemetry,fleet_state --structured-logs-jsonl --json
+```
+
+Store paths are relative to the selected workspace's `.franken-node/state`:
+
+| Identity | Candidate database paths |
+|---|---|
+| `telemetry` | `frankensqlite/telemetry.db` |
+| `fleet_state` | `fleet/fleet-state.db`, `fleet-state.db` |
+| `trust_card_registry` | `trust-card-registry.v1.db` |
+| `native_sessions` | `native-sessions.db` |
+
+The live profile describes schemas at these workspace paths. It does not
+certify row contents, durability, or native-session stores in an operator's
+separate XDG state directory.
+
+The report lists expected, observed, uninitialized, unreadable, and drifted
+identities and their paths. Both fleet files are inspected when both exist;
+`live_store_count` counts unique observed identities and `live_database_count`
+counts successfully introspected files. An unreadable or drifted alternative
+prevents `fleet_state` qualification. Any present unreadable or drifted store
+fails the command, even when it is outside the requested subset.
+
+| Situation | Exit status | `ok` | Live qualification |
+|---|---|---|---|
+| Healthy but empty or partial inventory, without `--require-live` | 0 | `false` | `unqualified` |
+| Every store in the requested profile is healthy | 0 | `true` | `qualified`, with explicit `required_store_ids` |
+| Full healthy inventory | 0 | `true` | `qualified`, `all_stores_qualified=true` |
+| A required identity is uninitialized | Nonzero | `false` | `unqualified` |
+| Any present store is unreadable or drifted | Nonzero | `false` | `failed` |
+| Generated model DDL fails materialization or differs from expectation | Nonzero | `false` | Live result is reported separately |
+
+`inventory_ok` records whether model validation and inspection succeeded.
+Consumers enforcing a live gate should use `--require-live`, check `ok`, and
+inspect `live_qualification.scope` and `required_store_ids`. Repeating the flag
+unions the requested identities; `all` selects all four. Unknown or empty
+profile values are rejected. `--bootstrap-telemetry` explicitly permits
+initializing telemetry; it does not initialize or qualify the other stores.
 
 #### Native-session inventory capacity
 

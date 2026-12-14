@@ -21703,7 +21703,7 @@ fn build_doctor_report_with_cwd_and_policy_input(
     let live_store_specs = workspace_sqlite_store_specs(Path::new("."));
     let existing_stores: Vec<_> = live_store_specs
         .into_iter()
-        .filter(|(_, path, _)| path.is_file())
+        .filter(|(_, path, _)| !sqlite_store_path_is_uninitialized(path))
         .collect();
     if !existing_stores.is_empty() {
         checks.push(evaluate_doctor_check(
@@ -49811,11 +49811,6 @@ fn workspace_sqlite_store_specs(
 ) -> Vec<(&'static str, PathBuf, sqlmodel_schema::DatabaseSchema)> {
     use frankenengine_node::storage::models;
     let state_dir = workspace.join(".franken-node/state");
-    let fleet_db = if state_dir.join("fleet/fleet-state.db").is_file() {
-        state_dir.join("fleet/fleet-state.db")
-    } else {
-        state_dir.join("fleet-state.db")
-    };
     vec![
         (
             "telemetry",
@@ -49824,7 +49819,12 @@ fn workspace_sqlite_store_specs(
         ),
         (
             "fleet_state",
-            fleet_db,
+            state_dir.join("fleet/fleet-state.db"),
+            models::expected_fleet_store_schema(),
+        ),
+        (
+            "fleet_state",
+            state_dir.join("fleet-state.db"),
             models::expected_fleet_store_schema(),
         ),
         (
@@ -49840,101 +49840,378 @@ fn workspace_sqlite_store_specs(
     ]
 }
 
+/// Only an absent path is uninitialized. A dangling symlink, directory, or
+/// metadata permission error must reach introspection and fail as unreadable.
+fn sqlite_store_path_is_uninitialized(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceSqliteStoreObservation {
+    store_id: &'static str,
+    path: String,
+    status: &'static str,
+    event_code: String,
+    audit: Option<frankenengine_node::storage::models::StoreSchemaAuditReport>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceSqliteStorePaths {
+    store_id: &'static str,
+    status: &'static str,
+    candidate_paths: Vec<String>,
+}
+
 fn handle_ops_storage_schema_audit(args: &OpsStorageSchemaAuditArgs) -> Result<()> {
     use frankenengine_node::storage::durable_adapter::DurableFrankensqliteAdapter;
     use frankenengine_node::storage::models;
 
-    if args.bootstrap_telemetry {
+    // This is the only opt-in mutation. Inventory and live qualification never
+    // open a store through its initializer or apply remediation DDL.
+    let bootstrap_error = if args.bootstrap_telemetry {
         let telemetry_path = args
             .workspace
             .join(".franken-node/state/frankensqlite/telemetry.db");
-        let adapter = DurableFrankensqliteAdapter::new(&telemetry_path)
-            .map_err(|err| anyhow::anyhow!("failed bootstrapping telemetry.db: {err}"))?;
-        let _ = adapter
-            .audit_live_schema()
-            .map_err(|err| anyhow::anyhow!("failed auditing bootstrapped telemetry.db: {err}"))?;
-    }
+        DurableFrankensqliteAdapter::new(&telemetry_path)
+            .err()
+            .map(|err| format!("failed bootstrapping telemetry.db: {err}"))
+    } else {
+        None
+    };
 
     let model_meta = models::all_model_metadata();
     let canonical_schema = models::canonical_domain_database_schema();
     let canonical_ddl = models::canonical_domain_sqlite_ddl();
-    let canonical_audit = models::audit_database_schema(
-        "canonical_21_domain_models",
-        &canonical_schema,
-        &canonical_schema,
-    );
+    let (canonical_audit, model_error) =
+        match DurableFrankensqliteAdapter::audit_materialized_schema(
+            "canonical_21_domain_models",
+            &canonical_ddl,
+            &canonical_schema,
+        ) {
+            Ok(audit) => (Some(audit), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+    let model_ok = canonical_audit
+        .as_ref()
+        .is_some_and(|audit| audit.is_drift_free);
 
-    let mut store_reports = Vec::new();
-    let mut missing_stores = Vec::new();
-    let mut drift_count = 0_usize;
+    // Inventory both supported fleet locations. One healthy location must not
+    // hide corruption or drift in the other; coverage counts identities, not files.
+    let specs = workspace_sqlite_store_specs(&args.workspace);
+    let mut expected_paths = BTreeMap::<&'static str, Vec<String>>::new();
+    for (store_id, path, _) in &specs {
+        expected_paths
+            .entry(*store_id)
+            .or_default()
+            .push(path.display().to_string());
+    }
+    let expected_store_ids: BTreeSet<_> = expected_paths.keys().copied().collect();
+    let expected_stores: Vec<_> = expected_paths
+        .into_iter()
+        .map(|(store_id, candidate_paths)| WorkspaceSqliteStorePaths {
+            store_id,
+            status: "expected",
+            candidate_paths,
+        })
+        .collect();
 
-    for (store_id, db_path, expected) in workspace_sqlite_store_specs(&args.workspace) {
-        if !db_path.is_file() {
-            missing_stores.push(serde_json::json!({
-                "store_id": store_id,
-                "path": db_path.display().to_string(),
-            }));
+    let mut observations = Vec::new();
+    let mut present_store_ids = BTreeSet::new();
+    let mut observed_store_ids = BTreeSet::new();
+    let mut drifted_store_ids = BTreeSet::new();
+    let mut unreadable_store_ids = BTreeSet::new();
+
+    for (store_id, db_path, expected) in specs {
+        if sqlite_store_path_is_uninitialized(&db_path) {
             continue;
         }
-        let observed = DurableFrankensqliteAdapter::introspect_sqlite_file(&db_path)
-            .map_err(|err| anyhow::anyhow!("failed introspecting {}: {err}", db_path.display()))?;
-        let audit = models::audit_database_schema(store_id, &observed, &expected);
-        if !audit.is_drift_free {
-            drift_count = drift_count.saturating_add(1);
-        }
-        if args.structured_logs_jsonl {
-            eprintln!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "event_code": audit.event_code,
-                    "store_id": audit.store_id,
-                    "path": db_path.display().to_string(),
-                    "is_drift_free": audit.is_drift_free,
-                    "operation_count": audit.operation_count,
-                }))
-                .unwrap_or_default()
-            );
-        }
-        store_reports.push(serde_json::json!({
-            "path": db_path.display().to_string(),
-            "audit": audit,
-        }));
+        present_store_ids.insert(store_id);
+        let (status, event_code, audit, error) =
+            match DurableFrankensqliteAdapter::introspect_sqlite_file(&db_path) {
+                Ok(observed) => {
+                    observed_store_ids.insert(store_id);
+                    let audit = models::audit_database_schema(store_id, &observed, &expected);
+                    let status = if audit.is_drift_free {
+                        "observed"
+                    } else {
+                        drifted_store_ids.insert(store_id);
+                        "drifted"
+                    };
+                    (status, audit.event_code.clone(), Some(audit), None)
+                }
+                Err(err) => {
+                    unreadable_store_ids.insert(store_id);
+                    (
+                        "unreadable",
+                        "SQLMODEL_STORE_UNREADABLE".to_string(),
+                        None,
+                        Some(err.to_string()),
+                    )
+                }
+            };
+        observations.push(WorkspaceSqliteStoreObservation {
+            store_id,
+            path: db_path.display().to_string(),
+            status,
+            event_code,
+            audit,
+            error,
+        });
     }
 
-    let ok = canonical_audit.is_drift_free && drift_count == 0;
+    let uninitialized_store_ids: BTreeSet<_> = expected_store_ids
+        .difference(&present_store_ids)
+        .copied()
+        .collect();
+    let qualified_store_ids: BTreeSet<_> = observed_store_ids
+        .iter()
+        .copied()
+        .filter(|id| !drifted_store_ids.contains(id) && !unreadable_store_ids.contains(id))
+        .collect();
+    let required_store_ids: BTreeSet<_> =
+        if args.require_live.contains(&cli::OpsStorageLiveStore::All) {
+            expected_store_ids.clone()
+        } else {
+            args.require_live
+                .iter()
+                .map(|store| store.as_str())
+                .collect()
+        };
+    let live_required = !args.require_live.is_empty();
+    let scope = if live_required {
+        "required_profile"
+    } else {
+        "inventory"
+    };
+    let all_stores_qualified = expected_store_ids.is_subset(&qualified_store_ids);
+    let live_qualified = if live_required {
+        required_store_ids.is_subset(&qualified_store_ids)
+    } else {
+        all_stores_qualified
+    };
+    let live_status = if !drifted_store_ids.is_empty() || !unreadable_store_ids.is_empty() {
+        "failed"
+    } else if live_qualified {
+        "qualified"
+    } else {
+        "unqualified"
+    };
+    let inventory_ok = model_ok
+        && drifted_store_ids.is_empty()
+        && unreadable_store_ids.is_empty()
+        && bootstrap_error.is_none();
+    // The ok field is always a qualification claim. A successful informational
+    // inventory can return exit 0 with ok=false, but cannot certify an empty workspace.
+    let ok = inventory_ok && live_qualified;
+    let exit_ok = inventory_ok && (!live_required || live_qualified);
+    let missing_required_store_ids: Vec<_> = required_store_ids
+        .intersection(&uninitialized_store_ids)
+        .copied()
+        .collect();
+    let unreadable_required_store_ids: Vec<_> = required_store_ids
+        .intersection(&unreadable_store_ids)
+        .copied()
+        .collect();
+    let drifted_required_store_ids: Vec<_> = required_store_ids
+        .intersection(&drifted_store_ids)
+        .copied()
+        .collect();
+    let unqualified_required_store_ids: Vec<_> = required_store_ids
+        .difference(&qualified_store_ids)
+        .copied()
+        .collect();
+    let live_stores: Vec<_> = observations
+        .iter()
+        .filter(|store| store.audit.is_some())
+        .collect();
+    let unreadable_stores: Vec<_> = observations
+        .iter()
+        .filter(|store| store.status == "unreadable")
+        .collect();
+    let drifted_stores: Vec<_> = observations
+        .iter()
+        .filter(|store| store.status == "drifted")
+        .collect();
+    let uninitialized_stores: Vec<_> = expected_stores
+        .iter()
+        .filter(|store| uninitialized_store_ids.contains(store.store_id))
+        .map(|store| WorkspaceSqliteStorePaths {
+            store_id: store.store_id,
+            status: "uninitialized",
+            candidate_paths: store.candidate_paths.clone(),
+        })
+        .collect();
+
+    let model_validation = serde_json::json!({
+        "validation": "materialized_sqlite",
+        "status": if model_ok { "passed" } else { "failed" },
+        "ok": model_ok,
+        "model_count": model_meta.len(),
+        "table_count": canonical_schema.tables.len(),
+        "generated_sqlite_ddl_count": canonical_ddl.len(),
+        "audit": canonical_audit,
+        "error": model_error,
+    });
+    let live_qualification = serde_json::json!({
+        "status": live_status,
+        "scope": scope,
+        "required_store_ids": required_store_ids,
+        "qualified_store_ids": qualified_store_ids,
+        "missing_required_store_ids": missing_required_store_ids,
+        "unreadable_required_store_ids": unreadable_required_store_ids,
+        "drifted_required_store_ids": drifted_required_store_ids,
+        "unqualified_required_store_ids": unqualified_required_store_ids,
+        "all_stores_qualified": all_stores_qualified,
+    });
+
+    if args.structured_logs_jsonl {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event_code": canonical_audit.as_ref().map_or(
+                    "SQLMODEL_MODEL_VALIDATION_FAILED",
+                    |audit| audit.event_code.as_str()
+                ),
+                "phase": "model_validation",
+                "result": model_validation,
+            })
+        );
+        for store in &observations {
+            eprintln!("{}", serde_json::to_string(store)?);
+        }
+        for store in &uninitialized_stores {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event_code": "SQLMODEL_STORE_UNINITIALIZED",
+                    "store_id": store.store_id,
+                    "candidate_paths": store.candidate_paths,
+                    "status": "uninitialized",
+                })
+            );
+        }
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event_code": match live_status {
+                    "qualified" => "SQLMODEL_LIVE_QUALIFIED",
+                    "failed" => "SQLMODEL_LIVE_FAILED",
+                    _ => "SQLMODEL_LIVE_UNQUALIFIED",
+                },
+                "phase": "live_qualification",
+                "result": live_qualification,
+            })
+        );
+    }
+
     let payload = serde_json::json!({
-        "schema_version": "franken-node/ops-storage-schema-audit-cli/v1",
+        "schema_version": "franken-node/ops-storage-schema-audit-cli/v2",
         "command": "ops.storage-schema-audit",
         "ok": ok,
+        "inventory_ok": inventory_ok,
         "substrate": "sqlmodel_rust+frankensqlite",
-        "canonical_domain_models": {
-            "model_count": model_meta.len(),
-            "table_count": canonical_schema.tables.len(),
-            "generated_sqlite_ddl_count": canonical_ddl.len(),
-            "self_audit_event_code": canonical_audit.event_code,
-        },
-        "live_store_count": store_reports.len(),
-        "drifted_store_count": drift_count,
-        "live_stores": store_reports,
-        "uninitialized_stores": missing_stores,
+        "canonical_domain_models": model_validation,
+        "live_qualification": live_qualification,
+        "expected_store_count": expected_store_ids.len(),
+        "expected_store_ids": expected_store_ids,
+        "expected_stores": expected_stores,
+        "observed_store_ids": observed_store_ids,
+        "live_store_count": observed_store_ids.len(),
+        "live_database_count": live_stores.len(),
+        "live_stores": live_stores,
+        "uninitialized_store_count": uninitialized_store_ids.len(),
+        "uninitialized_store_ids": uninitialized_store_ids,
+        "uninitialized_stores": uninitialized_stores,
+        "unreadable_store_count": unreadable_store_ids.len(),
+        "unreadable_store_ids": unreadable_store_ids,
+        "unreadable_stores": unreadable_stores,
+        "drifted_store_count": drifted_store_ids.len(),
+        "drifted_store_ids": drifted_store_ids,
+        "drifted_stores": drifted_stores,
+        "bootstrap_error": bootstrap_error,
     });
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "ops storage-schema-audit: ok={} domain_models={} live_stores={} drifted={}",
-            ok,
-            model_meta.len(),
-            store_reports.len(),
-            drift_count
+            "ops storage-schema-audit: ok={ok} inventory_ok={inventory_ok} model_validation={} live_qualification={live_status} scope={scope}",
+            if model_ok { "passed" } else { "failed" },
         );
+        println!(
+            "  stores: expected={} observed={} uninitialized={} unreadable={} drifted={} databases={}",
+            expected_store_ids.len(),
+            observed_store_ids.len(),
+            uninitialized_store_ids.len(),
+            unreadable_store_ids.len(),
+            drifted_store_ids.len(),
+            live_stores.len(),
+        );
+        if live_required {
+            println!(
+                "  required_stores={}; all_stores_qualified={all_stores_qualified}",
+                required_store_ids
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        if let Some(audit) = &canonical_audit {
+            println!(
+                "  model canonical_21_domain_models: expected_tables={} observed_tables={} drift_operations={}",
+                audit.expected_table_count, audit.observed_table_count, audit.operation_count,
+            );
+            for operation in &audit.operations_summary {
+                println!("    model drift: {operation}");
+            }
+        }
+        if let Some(error) = &model_error {
+            println!("  model validation error: {error}");
+        }
+        if let Some(error) = &bootstrap_error {
+            println!("  telemetry bootstrap error: {error}");
+        }
+        for store in &observations {
+            println!(
+                "  {}: status={} path={}",
+                store.store_id, store.status, store.path,
+            );
+            if let Some(audit) = &store.audit {
+                for operation in &audit.operations_summary {
+                    println!("    drift: {operation}");
+                }
+            }
+            if let Some(error) = &store.error {
+                println!("    error: {error}");
+            }
+        }
+        for store in &uninitialized_stores {
+            println!(
+                "  {}: status=uninitialized candidate_paths={}",
+                store.store_id,
+                store.candidate_paths.join(","),
+            );
+        }
+        if !unqualified_required_store_ids.is_empty() {
+            println!(
+                "  unqualified_required_stores={}",
+                unqualified_required_store_ids.join(","),
+            );
+        }
     }
-    if !ok {
+    if !exit_ok {
         if args.json {
             fail_closed_after_json();
         }
-        anyhow::bail!("storage schema drift detected across {drift_count} live SQLite store(s)");
+        anyhow::bail!(
+            "storage schema audit failed: model_valid={model_ok}, live_qualification={live_status}, unqualified_required_stores={}",
+            unqualified_required_store_ids.join(","),
+        );
     }
     Ok(())
 }
@@ -51318,7 +51595,7 @@ fn build_operator_console_models(
     if !doc_model.checks.iter().any(|c| c.code == "DR-SQLMODEL-015") {
         let existing_stores: Vec<_> = workspace_sqlite_store_specs(workspace)
             .into_iter()
-            .filter(|(_, path, _)| path.is_file())
+            .filter(|(_, path, _)| !sqlite_store_path_is_uninitialized(path))
             .collect();
         if !existing_stores.is_empty() {
             let mut audited = 0_usize;
