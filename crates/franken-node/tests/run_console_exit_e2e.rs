@@ -5318,6 +5318,56 @@ fn native_passive_eval_metadata_cannot_open_an_execution_or_loading_path() {
 }
 
 #[test]
+fn native_passive_function_observations_keep_dynamic_calls_and_loads_guarded() {
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("app.js", source)], "app.js", |_, command| {
+            command.arg("--script");
+        })
+    };
+    let observed = run("const check = { same(a, b) { console.log(a === b); } };
+         check.same(Object.getPrototypeOf(Iterator.concat), Function.prototype);
+         console.log(Function.name, Function['length'], Function.prototype.isPrototypeOf(Number));
+         const ref = Object.getPrototypeOf(function() {});
+         ref.isPrototypeOf = () => 23;
+         console.log(Function.prototype.isPrototypeOf({}));");
+    assert_eq!(observed.exit_code, Some(0), "{}", observed.stderr);
+    assert_eq!(observed.stdout, "true\nFunction 1 true\n23\n");
+
+    for (source, expected) in [
+        (
+            "console.log(Function.name); Function('return 42')();",
+            "DYNAMIC_CODE_OR_LOADER",
+        ),
+        (
+            "identity(Function.prototype).constructor('return 42')();",
+            "DYNAMIC_CODE_OR_LOADER",
+        ),
+        (
+            "compare(Function.prototype, require(target));",
+            "ERR_MODULE_REGISTRY_INCOMPLETE",
+        ),
+    ] {
+        let refusal = run(source);
+        assert_ne!(refusal.exit_code, Some(0), "{source}");
+        assert!(refusal.stdout.is_empty(), "{source}: {}", refusal.stdout);
+        assert!(
+            refusal.stderr.contains(expected),
+            "{source}: {}",
+            refusal.stderr
+        );
+    }
+
+    // A user callback still needs runtime authority to invoke a constructor,
+    // even if the constructor is reached indirectly via a prototype argument.
+    let indirect = run(
+        "function invoke(p) { console.log(p.constructor('return 42')()); }
+         invoke(Function.prototype);",
+    );
+    assert_ne!(indirect.exit_code, Some(0), "{}", indirect.stderr);
+    assert!(indirect.stdout.is_empty(), "{}", indirect.stdout);
+}
+
+#[test]
 fn native_export_names_are_distinct_from_local_bindings_and_calls() {
     let imported = run_project_target_with_setup(
         &[

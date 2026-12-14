@@ -3895,7 +3895,7 @@ fn scan(
                         ));
                     }
                 } else if spelling == "createRequire"
-                    || (spelling == "eval" && !passive_eval_inspection(node, text))
+                    || (spelling == "eval" && !passive_intrinsic_inspection(node, text, false))
                 {
                     issue = Some((
                         "DYNAMIC_CODE_OR_LOADER",
@@ -5363,12 +5363,11 @@ fn loader_typeof_probe(mut node: Node<'_>) -> bool {
     false
 }
 
-/// The inert eval function can be inspected without transferring the function
-/// itself. Match the consuming expression, including which operand it reads.
-/// A call, alias, mutation or computed property is still unproved. Each sibling
-/// expression (including the other side of a comparison) is scanned normally.
-fn passive_eval_inspection(mut node: Node<'_>, source: &str) -> bool {
-    let mut metadata = false;
+/// Enter with the inert eval reference or an already identified metadata
+/// property. Only eval may take the additional step to a named property.
+/// Inspect the operand position so a use as a callee or assignment target
+/// fails. The ordinary scan visits the other operands independently.
+fn passive_intrinsic_inspection(mut node: Node<'_>, source: &str, mut metadata: bool) -> bool {
     for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
         let Some(parent) = node.parent() else {
             return false;
@@ -5614,39 +5613,101 @@ fn passive_function_inspection(node: Node<'_>, source: &str) -> bool {
         {
             return true;
         }
-        // 3. `typeof Function.prototype` or strict identity `===`/`!==` against `Function.prototype`.
-        // Loose equality (`==`/`!=`) is deliberately excluded because it can invoke coercion hooks.
-        if named_member(parent, "prototype", source)
-            && !passive_method_optional(parent)
+        if !passive_method_optional(parent)
             && parent
                 .child_by_field_name("object")
                 .is_some_and(|object| object.id() == cur.id())
         {
-            if loader_typeof_probe(parent) {
-                return true;
+            if named_member(parent, "name", source) || named_member(parent, "length", source) {
+                return passive_intrinsic_inspection(parent, source, true);
             }
-            let mut proto = parent;
-            for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
-                let Some(proto_parent) = proto.parent() else {
-                    return false;
-                };
-                if wrapper_operand(proto_parent).is_some_and(|operand| operand.id() == proto.id()) {
-                    proto = proto_parent;
-                    continue;
-                }
-                return proto_parent.kind() == "binary_expression"
-                    && proto_parent
-                        .child_by_field_name("operator")
-                        .is_some_and(|op| matches!(op.kind(), "===" | "!=="))
-                    && (proto_parent
-                        .child_by_field_name("left")
-                        .is_some_and(|left| left.id() == proto.id())
-                        || proto_parent
-                            .child_by_field_name("right")
-                            .is_some_and(|right| right.id() == proto.id()));
+            if named_member(parent, "prototype", source) {
+                return passive_prototype_observation(parent, source);
             }
         }
         break;
+    }
+    false
+}
+
+/// Function.prototype is the same ordinary callable exposed by
+/// Object.getPrototypeOf(function() {}). It has no code-generation effect.
+/// A comparator may take that value directly, including inside an assertion.
+/// Follow its result to a discarded call or primitive observation. Never
+/// propagate this exception to a method argument, a property of the result,
+/// a local alias or the constructor. The graph still scans every callee,
+/// argument and function body, and the engine checks the actual calls.
+fn passive_prototype_observation(mut value: Node<'_>, source: &str) -> bool {
+    let mut called = false;
+    let mut needs_call = false;
+    for _ in 0..MAX_STRING_EXPRESSION_DEPTH {
+        let Some(parent) = value.parent() else {
+            return false;
+        };
+        if wrapper_operand(parent).is_some_and(|operand| operand.id() == value.id()) {
+            value = parent;
+            continue;
+        }
+        let field_is = |field| {
+            parent
+                .child_by_field_name(field)
+                .is_some_and(|operand| operand.id() == value.id())
+        };
+        if needs_call {
+            if parent.kind() != "call_expression"
+                || !field_is("function")
+                || passive_method_optional(parent)
+                || !parent
+                    .child_by_field_name("arguments")
+                    .is_some_and(|args| args.kind() == "arguments")
+            {
+                return false;
+            }
+            needs_call = false;
+            called = true;
+            value = parent;
+            continue;
+        }
+        if !called
+            && field_is("object")
+            && !passive_method_optional(parent)
+            && named_member(parent, "isPrototypeOf", source)
+        {
+            needs_call = true;
+            value = parent;
+            continue;
+        }
+        if parent.kind() == "arguments" {
+            let Some(call) = parent.parent() else {
+                return false;
+            };
+            if call.kind() != "call_expression"
+                || passive_method_optional(call)
+                || !call.child_by_field_name("function").is_some_and(|callee| {
+                    matches!(
+                        runtime_operand(callee).kind(),
+                        "identifier" | "member_expression" | "subscript_expression"
+                    ) && !passive_method_optional(runtime_operand(callee))
+                })
+            {
+                return false;
+            }
+            called = true;
+            value = call;
+            continue;
+        }
+        return match parent.kind() {
+            "expression_statement" => called,
+            "unary_expression" => field_is("argument") && keyword(parent, "typeof"),
+            // Loose equality could run coercion hooks on the prototype.
+            "binary_expression" => {
+                (field_is("left") || field_is("right"))
+                    && parent
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| matches!(op.kind(), "===" | "!=="))
+            }
+            _ => false,
+        };
     }
     false
 }
@@ -14545,6 +14606,13 @@ else{module.exports=load('./library.cjs');}
             "console.log(typeof Function.prototype);",
             "function f() {} console.log(Object.getPrototypeOf(f) === Function.prototype);",
             "function f() {} console.log(Function.prototype !== Object.getPrototypeOf(f));",
+            "const n = Function.length; console.log(n + (Function)['name']);",
+            "function info() { return Function.name; } console.log(info());",
+            "console.log(Function.prototype.isPrototypeOf(Number));",
+            "compare((Function['prototype']['isPrototypeOf'])(Object), true);",
+            "checks.same(Object.getPrototypeOf(Date), Function.prototype, 'Date');",
+            "console.log(Object.is((Function['prototype']), Object.getPrototypeOf(Math.abs)));",
+            "if (compare(Function.prototype, value) === true) { use(value); }",
         ] {
             let (_, notices, analyzed) = scan(
                 &mut Parser::new(),
@@ -14566,6 +14634,28 @@ else{module.exports=load('./library.cjs');}
             "console.log(Function instanceof Object);",
             "const proto = Function.prototype; console.log(proto === Function.prototype);",
             "console.log(Function.prototype.constructor === Function);",
+            "console.log(Function === Function);",
+            "Function.name = 'F';",
+            "Reflect.set(Function, 'length', 42);",
+            "const copy = Function?.name;",
+            "console.log(Function[method]);",
+            "Function.length.constructor('return 42');",
+            "const proto = identity(Function.prototype);",
+            "identity(Function.prototype).constructor('return 42');",
+            "identity(Function.prototype)();",
+            "identity?.(Function.prototype);",
+            "new Factory(Function.prototype);",
+            "check(...Function.prototype);",
+            "check([Function.prototype]);",
+            "check((0, Function.prototype));",
+            "compare(Function.prototype, Function);",
+            "compare(Function.prototype, eval);",
+            "compare(Function.prototype, globalThis.Function);",
+            "check(Function.prototype.isPrototypeOf);",
+            "check(Function.prototype.isPrototypeOf?.(Number));",
+            "check(Function.prototype.isPrototypeOf.call(Object, Number));",
+            "Function.prototype.isPrototypeOf(Number).constructor('return 42');",
+            "function local(Function) { compare(Function.prototype, {}); }",
             "function shadowed(Function) { return typeof Function; }",
             "const Function = 1; console.log(typeof Function);",
         ] {
