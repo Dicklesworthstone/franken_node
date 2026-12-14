@@ -45,6 +45,105 @@ mod smoke_supervisor;
 #[path = "../../crates/franken-node/src/migration/validation_suite.rs"]
 pub mod validation_suite;
 
+#[cfg(all(test, target_os = "linux"))]
+mod executable_identity_process_tests {
+    use super::smoke_supervisor;
+    use super::validation_suite::executable_identity::{self, ExecutableIdentity};
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    // These are real child processes exercising the executable/version protocol.
+    // They make no claim to implement JavaScript or native runtime conformance.
+    fn fixture(directory: &Path, name: &str, body: &str) -> PathBuf {
+        let executable = directory.join(name);
+        std::fs::write(&executable, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable
+    }
+
+    fn deadline() -> Instant { Instant::now() + Duration::from_secs(5) }
+
+    #[test]
+    fn version_process_uses_pinned_path_despite_different_path_and_cwd() {
+        let original = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir().unwrap();
+        let first = fixture(original.path(), "runtime", "printf 'fixture-original 1.0\\n'");
+        fixture(staged.path(), "runtime", "printf 'fixture-staged 2.0\\n'");
+        let mut identities = executable_identity::capture_distinct(
+            &[("fixture".into(), PathBuf::from("runtime"))],
+            original.path(), OsStr::new("."), deadline(),
+        ).unwrap();
+        let identity = identities.get_mut("fixture").unwrap();
+        assert!(identity.version.is_none());
+        identity.probe_version(deadline(), |command| {
+            command.current_dir(staged.path()).env("PATH", staged.path());
+            smoke_supervisor::run_command_with_timeout(
+                command, Duration::from_secs(2), Duration::from_millis(100),
+            )
+        }).unwrap();
+        assert_eq!(identity.executable, first.canonicalize().unwrap());
+        assert_eq!(identity.version.as_deref(), Some("fixture-original 1.0"));
+        let encoded = serde_json::to_value(identity).unwrap();
+        assert_eq!(encoded["executable"], first.to_str().unwrap());
+        assert_eq!(encoded["version"], "fixture-original 1.0");
+        assert_eq!(encoded["sha256"].as_str().unwrap().len(), 64);
+        assert!(encoded.get("metadata").is_none());
+    }
+
+    #[test]
+    fn actual_failed_or_invalid_version_output_is_not_recorded_as_success() {
+        let directory = tempfile::tempdir().unwrap();
+        for (index, body) in [
+            "exit 7", "exit 0", "printf 'first\\nsecond\\n'", "printf '\\377'",
+            "printf '%0131d' 0", "printf 'fixture 1.0\\n'; printf 'diagnostic' >&2",
+        ].iter().enumerate() {
+            let executable = fixture(directory.path(), &format!("runtime-{index}"), body);
+            let mut identity = ExecutableIdentity::capture(&executable, deadline()).unwrap();
+            let result = identity.probe_version(deadline(), |command| {
+                smoke_supervisor::run_command_with_timeout(
+                    command, Duration::from_secs(2), Duration::from_millis(100),
+                )
+            });
+            assert!(result.is_err(), "accepted invalid version fixture {index}");
+            assert!(identity.version.is_none());
+        }
+    }
+
+    #[test]
+    fn version_timeout_is_supervised_and_leaves_version_unset() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = fixture(directory.path(), "runtime", "exec /bin/sleep 30");
+        let mut identity = ExecutableIdentity::capture(&executable, deadline()).unwrap();
+        let result = identity.probe_version(deadline(), |command| {
+            smoke_supervisor::run_command_with_timeout(
+                command, Duration::from_millis(50), Duration::from_millis(100),
+            )
+        });
+        assert!(result.is_err());
+        assert!(identity.version.is_none());
+    }
+
+    #[test]
+    fn admission_refuses_self_comparison_before_any_child_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = fixture(
+            directory.path(), "runtime",
+            "printf '%s\\n' \"$1\" >> \"$0.calls\"; printf 'fixture 1.0\\n'",
+        );
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&executable, &alias).unwrap();
+        let result = executable_identity::capture_distinct(
+            &[("first".into(), executable), ("second".into(), alias)],
+            directory.path(), OsStr::new(""), deadline(),
+        );
+        assert!(result.is_err());
+        assert!(!directory.path().join("runtime.calls").exists());
+        assert!(!directory.path().join("alias.calls").exists());
+    }
+}
+
 /// Compare original/rewritten project tests on Node and native franken-node.
 /// Runs trusted code with your authority in independent workspace copies.
 /// This is scoped behavioral comparison, not an OS sandbox or release certificate.

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -26,6 +26,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[path = "../runtime/executable_identity.rs"]
+pub(crate) mod executable_identity;
+pub(crate) use executable_identity::{open_regular, same_file_version};
 
 #[path = "workspace_effects.rs"]
 pub(crate) mod workspace_effects;
@@ -61,10 +65,6 @@ const MAX_ENTRIES: usize = 50_000;
 const MAX_PROJECT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TESTS: usize = 1024;
 const MAX_PATH_BYTES: usize = 4096;
-// Unstripped dev/coverage builds with `--features engine,test-support` exceed
-// 512 MiB; `Invocation::identity` hashes in 64 KiB stack chunks under a
-// monotonic deadline, so a 2 GiB ceiling adds zero heap pressure.
-const MAX_EXECUTABLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const LEG_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -214,34 +214,6 @@ fn is_test(path: &Path, legacy: bool) -> bool {
                 parent.components().any(|part|
             matches!(part, Component::Normal(name) if name == "test" || name == "__tests__"))
             }))
-}
-
-fn same_file_version(left: &Metadata, right: &Metadata) -> bool {
-    left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.size() == right.size()
-        && left.mode() == right.mode()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
-}
-
-fn open_regular(path: &Path) -> Result<File> {
-    let file = File::from(
-        open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("open {}", path.display()))?,
-    );
-    ensure!(
-        file.metadata()?.is_file(),
-        "nonregular input: {}",
-        path.display()
-    );
-    Ok(file)
 }
 
 // Open every physical component relative to an already held directory. A
@@ -643,35 +615,10 @@ impl Invocation {
     }
 
     fn identity(&self, deadline: Instant) -> Result<RuntimeIdentity> {
-        let mut file = open_regular(&self.executable)?;
-        let before = file.metadata()?;
-        ensure!(
-            before.len() <= MAX_EXECUTABLE_BYTES,
-            "runtime binary too large"
-        );
-        let mut hash = Sha256::new();
-        let mut total = 0_u64;
-        let mut buffer = [0_u8; 65536];
-        loop {
-            budget(deadline)?;
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            total += count as u64;
-            ensure!(
-                total <= MAX_EXECUTABLE_BYTES,
-                "runtime binary grew beyond limit"
-            );
-            hash.update(&buffer[..count]);
-        }
-        ensure!(
-            same_file_version(&before, &file.metadata()?),
-            "runtime binary changed during hashing"
-        );
+        let identity = executable_identity::ExecutableIdentity::capture(&self.executable, deadline)?;
         Ok(RuntimeIdentity {
-            executable: self.executable.clone(),
-            sha256: hex::encode(hash.finalize()),
+            executable: identity.executable,
+            sha256: identity.sha256,
             arguments_before_test: self.before.clone(),
             arguments_after_test: self.after.clone(),
         })
