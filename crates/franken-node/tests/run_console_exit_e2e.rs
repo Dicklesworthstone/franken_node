@@ -5249,6 +5249,21 @@ fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
     for (name, source, expected) in [
         ("bad.js", "console.log(123); return;", "parse"),
         (
+            "jump.js",
+            "console.log(123); while(false){break undef;}",
+            "FE-STATIC-DIAG-UNDEFINED-LABEL-0022",
+        ),
+        (
+            "block.js",
+            "console.log(123); a:{while(false){continue a;}}",
+            "FE-STATIC-DIAG-CONTINUE-TARGET-0023",
+        ),
+        (
+            "duplicate.js",
+            "console.log(123); a:{a:{break a;}}",
+            "FE-STATIC-DIAG-DUP-LABEL-0021",
+        ),
+        (
             "load.js",
             "console.log(123); require(name);",
             "ERR_MODULE_REGISTRY_INCOMPLETE",
@@ -5261,7 +5276,21 @@ fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
         assert_ne!(run.exit_code, Some(0), "{name}");
         assert!(run.stdout.is_empty(), "{}", run.stdout);
         assert!(run.stderr.contains(expected), "{name}: {}", run.stderr);
+        if expected.starts_with("FE-STATIC-DIAG-") {
+            assert!(
+                run.stderr.contains("parse: InvalidSyntax"),
+                "{}",
+                run.stderr
+            );
+        }
     }
+    let chain =
+        "let n=0; a:b:c:while(n<5){++n;if(n===2)continue a;if(n===4)break b;} console.log(n);";
+    let run = run_project_target_with_setup(&[("jump.js", chain)], "jump.js", |_, command| {
+        command.arg("--script");
+    });
+    assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, "4\n");
     let run = run_project_target_with_setup(&[("empty.js", "")], "empty.js", |_, command| {
         command.arg("--script");
     });
@@ -5645,6 +5674,22 @@ fn native_module_entry_early_error_and_missing_import_never_run_the_body() {
     for (statement, expected) in [
         (
             "import { x, y as x } from './missing.js';",
+            "ERR_MODULE_ENGINE_PARSE",
+        ),
+        (
+            "class C { static *m() { import v from './missing.js'; } }",
+            "ERR_MODULE_ENGINE_PARSE",
+        ),
+        (
+            "({ get m(){ export { v } from './missing.js'; } });",
+            "ERR_MODULE_ENGINE_PARSE",
+        ),
+        (
+            "const f = () => { import v from './missing.js'; };",
+            "ERR_MODULE_ENGINE_PARSE",
+        ),
+        (
+            "(function() { import v from './missing.js'; });",
             "ERR_MODULE_ENGINE_PARSE",
         ),
         ("import './missing.js';", "ERR_MODULE_REGISTRY_INCOMPLETE"),
