@@ -2,7 +2,7 @@
   "bead_id": "bd-273",
   "section": "10.4",
   "title": "Extension Certification Levels Tied to Policy Controls",
-  "timestamp": "2026-03-29T01:49:58.244659+00:00",
+  "timestamp": "2026-12-14T07:39:59.125762+00:00",
   "overall_pass": true,
   "checks": {
     "files": {
@@ -14,12 +14,12 @@
       "rust_impl": {
         "path": "crates/franken-node/src/supply_chain/certification.rs",
         "exists": true,
-        "size_bytes": 66351
+        "size_bytes": 93643
       },
       "mod_rs": {
         "path": "crates/franken-node/src/supply_chain/mod.rs",
         "exists": true,
-        "size_bytes": 368
+        "size_bytes": 33572
       }
     },
     "spec_invariants": {

@@ -2,7 +2,7 @@
   "bead_id": "bd-1vm",
   "section": "10.4",
   "title": "Fast Quarantine/Recall Workflow for Compromised Artifacts",
-  "timestamp": "2026-03-29T01:49:58.188978+00:00",
+  "timestamp": "2026-12-14T07:39:59.062722+00:00",
   "overall_pass": true,
   "checks": {
     "files": {
@@ -14,12 +14,12 @@
       "rust_impl": {
         "path": "crates/franken-node/src/supply_chain/quarantine.rs",
         "exists": true,
-        "size_bytes": 66594
+        "size_bytes": 150630
       },
       "mod_rs": {
         "path": "crates/franken-node/src/supply_chain/mod.rs",
         "exists": true,
-        "size_bytes": 368
+        "size_bytes": 33572
       }
     },
     "spec_invariants": {

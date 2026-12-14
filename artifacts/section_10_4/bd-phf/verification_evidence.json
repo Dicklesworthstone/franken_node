@@ -2,24 +2,24 @@
   "bead_id": "bd-phf",
   "section": "10.4",
   "title": "Ecosystem Telemetry for Trust and Adoption Metrics",
-  "timestamp": "2026-04-04T01:03:11.093606+00:00",
+  "timestamp": "2026-12-14T07:39:59.183130+00:00",
   "overall_pass": true,
   "checks": {
     "files": {
       "spec": {
         "path": "docs/specs/section_10_4/bd-phf_contract.md",
         "exists": true,
-        "size_bytes": 6831
+        "size_bytes": 9575
       },
       "rust_impl": {
         "path": "crates/franken-node/src/supply_chain/ecosystem_telemetry.rs",
         "exists": true,
-        "size_bytes": 40193
+        "size_bytes": 108001
       },
       "mod_rs": {
         "path": "crates/franken-node/src/supply_chain/mod.rs",
         "exists": true,
-        "size_bytes": 368
+        "size_bytes": 33572
       }
     },
     "spec_invariants": {
@@ -53,6 +53,22 @@
       ],
       "missing": []
     },
+    "validation_matrix": {
+      "pass": true,
+      "found": [
+        "`bd-2fqyv.9.3` ratchets this surface with a scenario matrix",
+        "`partial_active_set_coverage`",
+        "`missing_inputs`",
+        "`stale_compromise_report`",
+        "`stale_certification_inputs`",
+        "`complete_containment_or_baseline_absent`",
+        "python3 scripts/check_ecosystem_telemetry.py --json",
+        "artifacts/section_10_4/bd-phf/verification_evidence.json",
+        "artifacts/section_10_4/bd-phf/verification_summary.md",
+        "`authoritative_inputs`, `observed_inputs`, `source_timestamp`, and `detail`"
+      ],
+      "missing": []
+    },
     "rust_symbols": {
       "pass": true,
       "found": [
@@ -71,11 +87,24 @@
         "pub struct TelemetryQueryResult",
         "pub enum DerivedMetricAvailability",
         "pub struct DerivedMetricContract",
+        "pub struct DerivedMetricMetadata",
+        "pub struct CompromiseReductionReport",
+        "pub fn load_compromise_reduction_report(",
         "pub fn compromise_reduction_factor_contract()",
         "pub fn certification_distribution_contract()",
         "pub struct EcosystemHealthExport",
         "pub struct ResourceBudget",
         "pub struct TelemetryPipeline"
+      ],
+      "missing": []
+    },
+    "provenance_metadata_fields": {
+      "pass": true,
+      "found": [
+        "pub authoritative_inputs: Vec<String>",
+        "pub observed_inputs: Vec<String>",
+        "pub source_timestamp: Option<String>",
+        "pub detail: String"
       ],
       "missing": []
     },
@@ -156,6 +185,13 @@
         "test_anomaly_detection_publication_volume",
         "test_no_anomaly_within_threshold",
         "test_health_export",
+        "test_load_compromise_reduction_report_from_artifact",
+        "test_health_export_computes_compromise_reduction_from_authoritative_report",
+        "test_health_export_surfaces_complete_containment_instead_of_placeholder_ratio",
+        "test_health_export_surfaces_baseline_absent_for_undefined_compromise_ratio",
+        "test_health_export_surfaces_stale_compromise_report",
+        "test_health_export_counts_active_extensions_using_certification_registry",
+        "test_health_export_marks_stale_certification_distribution_inputs",
         "test_resource_budget_eviction",
         "test_governance_default_opt_in",
         "test_compromise_reduction_contract_declares_complete_containment",
@@ -189,8 +225,8 @@
     }
   },
   "summary": {
-    "total_checks": 14,
-    "passed": 14,
+    "total_checks": 16,
+    "passed": 16,
     "failed": 0
   }
 }

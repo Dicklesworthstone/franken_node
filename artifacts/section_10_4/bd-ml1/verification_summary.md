@@ -1,7 +1,7 @@
 # Verification Summary: Publisher Reputation Model with Explainable Transitions
 
 **Bead:** bd-ml1 | **Section:** 10.4
-**Timestamp:** 2026-03-29T01:49:58.135258+00:00
+**Timestamp:** 2026-12-14T07:39:59.000300+00:00
 **Overall:** PASS
 **Checks:** 12/12 passed
 
@@ -10,8 +10,8 @@
 - **determinism:** PASS
 - **event_codes:** PASS
 - **File spec:** PASS (docs/specs/section_10_4/bd-ml1_contract.md, 5350 bytes)
-- **File rust_impl:** PASS (crates/franken-node/src/supply_chain/reputation.rs, 47594 bytes)
-- **File mod_rs:** PASS (crates/franken-node/src/supply_chain/mod.rs, 368 bytes)
+- **File rust_impl:** PASS (crates/franken-node/src/supply_chain/reputation.rs, 64442 bytes)
+- **File mod_rs:** PASS (crates/franken-node/src/supply_chain/mod.rs, 33572 bytes)
 - **freeze_semantics:** PASS
 - **hash_chain:** PASS
 - **mod_registration:** PASS
