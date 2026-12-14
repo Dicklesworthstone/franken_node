@@ -5227,6 +5227,53 @@ arguments and the pending promise while guest code runs, including
 across collection. A thrown JavaScript value keeps its identity and
 data label. An exhausted instruction budget still stops the execution.
 
+#### Read one field from two log formats
+
+A log collector may see both `level=warn` and `[info]`. Give the field
+the same name in each alternative so the collector can read
+`groups.level` without testing which format arrived. Save this as
+`fields.js` and run `franken-node run fields.js --script --console-only`.
+
+```js
+const line = "🚲 level=warn [info]";
+const field = /level=(?<level>[a-z]+)|\[(?<level>[a-z]+)\]/dg;
+for (const hit of line.matchAll(field)) {
+    const [start, end] = hit.indices.groups.level;
+    console.log(hit.groups.level, start, end, line.slice(start, end));
+}
+console.log(line.replace(field, "<$<level>>"));
+```
+
+```text
+warn 9 13 warn
+info 15 19 info
+🚲 <warn> <info>
+```
+
+The `d` flag asks for the start and exclusive end of every capture.
+The bicycle occupies two UTF-16 code units. Passing those offsets
+directly to `slice` selects the original text. The first match uses
+capture 1, the second uses capture 2, and each `indices.groups.level`
+points to the corresponding numbered pair. The replacement token
+`$<level>` reads the same field.
+
+The parser checks whether two groups with the same name
+[could participate together](https://tc39.es/ecma262/multipage/text-processing.html#sec-mightbothparticipate).
+For example, `/(?<a>x)(?<a>y)/` is a syntax error. A `|` inside an
+unrelated group cannot separate those two declarations. The parser
+indexes names as it reads them and tracks the capture numbers in
+completed branches of each enclosing choice. At a repeated name it
+checks the preceding declaration against those ranges. The lookup
+cost depends on nesting depth, even when the pattern has thousands
+of names.
+
+The matcher keeps each numbered slot. A
+[named backreference](https://tc39.es/ecma262/multipage/text-processing.html#sec-backreferencematcher)
+such as `\k<level>` selects the slot that participated. If none did,
+the reference matches the empty string. The matcher shares the
+candidate list across references and counts the work of inspecting
+it against the search budget.
+
 #### Choose the environment for a JavaScript entry
 
 The same source bytes can have different meanings in a CommonJS wrapper,

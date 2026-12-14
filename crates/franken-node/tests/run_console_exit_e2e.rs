@@ -5524,6 +5524,35 @@ Promise.all([bill, invalid.catch(error => error.name)])
 }
 
 #[test]
+fn native_disjoint_capture_names_keep_utf16_offsets_through_replay() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("fields.js"),
+        r#"const line = "🚲 level=warn [info]";
+const field = /level=(?<level>[a-z]+)|\[(?<level>[a-z]+)\]/dg;
+for (const hit of line.matchAll(field)) {
+    const [start, end] = hit.indices.groups.level;
+    console.log(hit.groups.level, start, end, line.slice(start, end));
+}
+console.log(line.replace(field, "<$<level>>"));"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "fields.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "warn 9 13 warn\ninfo 15 19 info\n🚲 <warn> <info>\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_readable_chunk_boundaries_match_current_node_and_bun_in_replay() {
     let project = profile_selection_workspace(Some("balanced"));
     let cases = [
