@@ -5556,6 +5556,17 @@ fn assert_script_output_and_replay(name: &str, source: &str, expected: &str) {
 }
 
 #[test]
+fn native_embedded_nul_preserves_code_units_and_replay() {
+    assert_script_output_and_replay(
+        "zero.js",
+        "const s = 'λ\0x';\n\
+         console.log(s.length, s.charCodeAt(1), /[\0]/.test(s));\n\
+         console.log(JSON.stringify(s));",
+        "3 0 true\n\"λ\\u0000x\"\n",
+    );
+}
+
+#[test]
 fn native_packed_array_search_replays_offsets_and_equality_rules() {
     assert_script_output_and_replay(
         "readings.js",

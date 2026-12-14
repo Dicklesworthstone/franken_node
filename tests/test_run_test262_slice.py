@@ -42,6 +42,53 @@ def test_assembly_preserves_line_terminators_in_tests_and_harness(
     assert assembled.endswith(ordinary)
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="live Node reference required")
+def test_detach_host_invalidates_all_views_and_survives_intrinsic_replacement(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "detach.js"
+    source = b"""
+const buffer = new ArrayBuffer(16, { maxByteLength: 32 });
+const bytes = new Uint8Array(buffer);
+const view = new DataView(buffer);
+ArrayBuffer.prototype.transfer = null;
+Reflect.apply = null;
+console.log(buffer.byteLength, bytes.length, buffer.detached);
+$262.detachArrayBuffer(buffer);
+$262.detachArrayBuffer(buffer);
+console.log(buffer.byteLength, bytes.length, buffer.detached);
+try { console.log(view.byteLength); } catch (e) { console.log(e.name); }
+const empty = new ArrayBuffer(0);
+$262.detachArrayBuffer(empty);
+console.log(empty.detached);
+try { $262.detachArrayBuffer(bytes); } catch (e) { console.log(e.name); }
+"""
+    script.write_bytes(source)
+    name = "detachArrayBuffer.js"
+    case = {"path": script, "flags": ["onlyStrict"], "includes": [name, name]}
+    harness = {"sta.js": "", "assert.js": "", name: "// preserve the include\r\n"}
+    assembled = MOD.assemble_script(case, harness)
+    assert assembled.count(harness[name]) == 1
+    assert assembled.endswith(source.decode())
+    proc = subprocess.run(
+        ["node", "-e", assembled], text=True, capture_output=True, timeout=5, check=True
+    )
+    assert proc.stdout.splitlines() == ["16 16 false", "0 0 true", "TypeError", "true", "TypeError"]
+    assert MOD.assemble_script({**case, "flags": ["raw"]}, harness).encode() == source
+    assert MOD.DETACH_HOST not in MOD.assemble_script({**case, "includes": []}, harness)
+    with pytest.raises(FileNotFoundError, match=name):
+        MOD.assemble_script(case, {"sta.js": "", "assert.js": ""})
+
+
+@pytest.mark.parametrize("size", [0, 1, 63, 64, 65, 128, 129, 38_386])
+@pytest.mark.parametrize("workers", [1, 3, 8])
+def test_case_batches_keep_the_entire_selection_in_order(size: int, workers: int) -> None:
+    groups = MOD.case_batches(size, workers)
+    assert [index for group in groups for index in group] == list(range(size))
+    assert all(1 <= len(group) <= 64 for group in groups)
+    assert len(groups) >= min(size, workers)
+
+
 def test_module_staging_preserves_bytes_and_isolates_equal_basenames(tmp_path: Path) -> None:
     entries = []
     for number, parent in enumerate(("a", "b"), 1):

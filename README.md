@@ -5486,6 +5486,21 @@ still indexes the original file. The graph digest, source capsule and
 engine input retain the original bytes. A missing dependency on line
 two is still a missing dependency.
 
+#### A zero byte inside a token
+
+U+0000 can occur literally inside a JavaScript string, template, comment
+or regular expression. A loader that treats it as the end of the file can
+lose a dependency from the rest of the line. The scanner gives its syntax
+parser a same-width control character at that position. U+0001 has the same
+lexical role and cannot form an identifier, a quote or whitespace.
+
+The parser returns byte ranges. The graph reads the corresponding names
+and paths from the original file. For example, a zero byte in a requested
+path cannot select a file whose name contains U+0001. The source hash
+distinguishes the two bytes, and replay uses the exact string seen by
+the program. A literal zero in the middle of a three-character string
+still yields zero from `charCodeAt(1)`.
+
 #### The spelling of a name and the bytes in the file
 
 A JavaScript name can mix literal characters and Unicode escapes. A
@@ -5831,6 +5846,13 @@ such as `NODE_OPTIONS`, `NODE_PATH` and `FRANKEN_NODE_RUNTIME_MAX_PARSE_TOKENS`.
 Each worker has a temporary project directory. Node retains its host
 permissions, so choose an isolated environment for the measurement.
 
+The runner stages up to 64 cases per project. A fresh project and
+session inventory serve the next group. This bounds the number of
+staged files and live session records by the worker count even on a
+full corpus. The case log still grows with the selection. Case numbers
+come from the selection order, so a slow worker cannot change another
+case's entry name or position in the report.
+
 The first invocation below gives the health probe a local run record.
 The runner initializes its own worker projects. Both output paths point
 outside the source trees so the checked-in measurements stay intact.
@@ -5916,6 +5938,25 @@ runner assembles the strict-mode directive when required, `sta.js`,
 and the test body. `source_sha256` covers the assembled bytes. Each selected
 file runs once per engine. The runner does not expand every eligible script
 into both strict and non-strict variants.
+
+Some tests ask for `detachArrayBuffer.js`. This Test262 include delegates
+to the host to detach a buffer while other objects still point at it.
+The runner supplies that one operation to both runtimes before loading
+the include. It captures the intrinsic `detached` getter, `transfer`
+method and `Reflect.apply` so a test can replace those properties without
+changing the host operation. A transfer to a zero-length destination
+detaches the original backing store. Even a buffer that started out
+empty becomes detached. Detaching it again leaves it detached.
+
+This distinction matters to programs that share a buffer between a
+`Uint8Array` and a `DataView`. After transfer, the typed array reports
+zero elements and the data view's byte-length getter throws a
+`TypeError`. A test can trigger the transfer during argument conversion
+and check which operation sees the detached buffer. The summary records
+the number of cases using the adapter in
+`selection_policy.detach_array_buffer_host_cases`. Their source hashes
+include its exact text. Raw tests keep their original bytes and the
+runner still excludes direct dependencies on the rest of the host API.
 
 For a Script case, Node runs the bytes in `vm.runInThisContext` and
 the native command selects `--script`. This is observable even for

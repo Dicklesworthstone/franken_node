@@ -38,7 +38,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 
@@ -53,6 +52,19 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PINNED_COMMIT = "d0c1b4555b03dd404873fd6422a4b5da00136500"
 SETUP_TIMEOUT_SECS = 30
 ASYNC_DONE_SENTINEL = "__TEST262_ASYNC_DONE__"
+# Test262's detachArrayBuffer.js delegates to a host operation. Capture
+# the intrinsics before a test can shadow them. A zero-byte transfer
+# detaches the actual backing store, including every existing view.
+DETACH_HOST = """const $262 = (() => {
+  const proto = ArrayBuffer.prototype;
+  const isDetached = Object.getOwnPropertyDescriptor(proto, 'detached').get;
+  const transfer = proto.transfer;
+  const apply = Reflect.apply;
+  return { detachArrayBuffer(buffer) {
+    if (!apply(isDetached, buffer, [])) apply(transfer, buffer, [0]);
+  } };
+})();
+"""
 FRONTMATTER_RE = re.compile(r"/\*---\s*(.*?)\s*---\*/", re.DOTALL)
 
 # Features requiring host-specific $262 / cross-realm / Atomics agent APIs or
@@ -284,7 +296,8 @@ def assemble_script(case: dict[str, Any], harness: dict[str, str]) -> str:
     for inc in ordered_includes:
         if inc not in harness:
             raise FileNotFoundError(f"missing Test262 harness include: {inc}")
-        parts.append(f"// --- harness/{inc} ---\n{harness[inc]}\n")
+        host = DETACH_HOST + "\n" if inc == "detachArrayBuffer.js" else ""
+        parts.append(f"// --- harness/{inc} ---\n{host}{harness[inc]}\n")
 
     if "async" in flags:
         parts.append(
@@ -297,6 +310,12 @@ def assemble_script(case: dict[str, Any], harness: dict[str, str]) -> str:
     parts.append("// --- test case ---\n")
     parts.append(source)
     return "\n".join(parts)
+
+
+def case_batches(size: int, workers: int) -> list[range]:
+    """Keep at most 64 staged cases and their session state per active project."""
+    width = min(64, max(1, size // workers))
+    return [range(i, min(size, i + width)) for i in range(0, size, width)]
 
 
 def stage_case(project: Path, number: int, case: dict[str, Any], source: bytes) -> str:
@@ -763,20 +782,15 @@ def main() -> int:
     )
 
     t_start = time.monotonic()
-    thread_local = threading.local()
-    temp_dirs: list[tempfile.TemporaryDirectory[str]] = []
-    temp_dirs_lock = threading.Lock()
 
-    def get_worker_ctx() -> dict[str, Any]:
-        ctx = getattr(thread_local, "ctx", None)
-        if ctx is None:
-            td = tempfile.TemporaryDirectory(prefix="franken_test262_w_")
-            with temp_dirs_lock:
-                temp_dirs.append(td)
-            wdir = Path(td.name)
+    def run_batch(indices: range) -> list[dict[str, Any]]:
+        # Bound both the staged sources and the session inventory. Only
+        # results outlive this group, even during a full-corpus run.
+        with tempfile.TemporaryDirectory(prefix="franken_test262_w_") as name:
+            wdir = Path(name)
             proj = wdir / "proj"
             proj.mkdir()
-            state_dir = wdir / "state_0"
+            state_dir = wdir / "state"
             state_dir.mkdir()
             subprocess.run(
                 [str(franken_bin), "init", "--profile", args.profile, "--out-dir", "."],
@@ -787,24 +801,16 @@ def main() -> int:
                 timeout=SETUP_TIMEOUT_SECS,
                 env={**os.environ, "XDG_STATE_HOME": str(state_dir)},
             )
-            ctx = {"wdir": wdir, "proj": proj, "state_dir": state_dir, "count": 0, "state_idx": 0}
-            thread_local.ctx = ctx
-        # Rotate XDG_STATE_HOME every 64 runs to stay far below native-session inventory caps.
-        if ctx["count"] > 0 and ctx["count"] % 64 == 0:
-            ctx["state_idx"] += 1
-            new_state = ctx["wdir"] / f"state_{ctx['state_idx']}"
-            new_state.mkdir(exist_ok=True)
-            ctx["state_dir"] = new_state
-        ctx["count"] += 1
-        return ctx
+            return [run_one(proj, state_dir, i + 1, selected[i]) for i in indices]
 
-    def run_one(case: dict[str, Any]) -> dict[str, Any]:
-        ctx = get_worker_ctx()
+    def run_one(
+        proj: Path, state_dir: Path, number: int, case: dict[str, Any]
+    ) -> dict[str, Any]:
         script = assemble_script(case, harness)
         module = "module" in case["flags"]
         source_bytes = script.encode("utf-8")
         source_digest = hashlib.sha256(source_bytes).hexdigest()
-        entry = stage_case(ctx["proj"], ctx["count"], case, source_bytes)
+        entry = stage_case(proj, number, case, source_bytes)
         parse_negative = (case["negative"] or {}).get("phase") == "parse"
 
         # Node compiles parse negatives without invoking their bodies. Module
@@ -823,7 +829,7 @@ def main() -> int:
         try:
             node_proc = subprocess.run(
                 [args.node_bin, *node_args],
-                cwd=str(ctx["proj"]),
+                cwd=str(proj),
                 capture_output=True,
                 text=True,
                 timeout=args.timeout_secs,
@@ -854,11 +860,11 @@ def main() -> int:
                     "--json" if parse_negative else "--console-only",
                     entry,
                 ],
-                cwd=str(ctx["proj"]),
+                cwd=str(proj),
                 capture_output=True,
                 text=True,
                 timeout=args.timeout_secs,
-                env={**os.environ, "XDG_STATE_HOME": str(ctx["state_dir"])},
+                env={**os.environ, "XDG_STATE_HOME": str(state_dir)},
             )
             fn_rc, fn_out, fn_err = fn_proc.returncode, fn_proc.stdout, fn_proc.stderr
         except subprocess.TimeoutExpired:
@@ -898,12 +904,10 @@ def main() -> int:
 
     try:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            results = list(pool.map(run_one, selected))
+            groups = pool.map(run_batch, case_batches(len(selected), args.workers))
+            results = [case for group in groups for case in group]
     except (OSError, subprocess.SubprocessError) as error:
         parser.error(str(error))
-    finally:
-        for td in temp_dirs:
-            td.cleanup()
 
     elapsed_s = round(time.monotonic() - t_start, 2)
     try:
@@ -1004,6 +1008,10 @@ def main() -> int:
             "total_eligible_in_language": sum(n for d, n in pool_counts.items() if not d.startswith("built-ins/")),
             "skipped_by_reason": skipped_by_reason,
             "harness_preloaded": ["sta.js", "assert.js", "frontmatter includes", "$DONE (async)"],
+            "detach_array_buffer_host_cases": sum(
+                "raw" not in case["flags"] and "detachArrayBuffer.js" in case["includes"]
+                for case in selected
+            ),
         },
         "totals": {
             "executed": executed,

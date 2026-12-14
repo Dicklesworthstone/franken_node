@@ -4035,6 +4035,15 @@ fn scan(
         .set_language(&grammar.into())
         .map_err(|e| error("ERR_MODULE_GRAPH_PARSER", e.to_string()))?;
     let input = hashbang_parser_source(text);
+    // The grammar can mistake U+0000 inside a token for the end of input.
+    // U+0001 has the same width and lexical role, including being illegal
+    // between tokens. Use the substitute only to locate syntax. All names,
+    // specifiers, digests and executable source still come from the capture.
+    let input = if input.as_bytes().contains(&0) {
+        Cow::Owned(input.replace('\0', "\u{1}"))
+    } else {
+        input
+    };
     let mut tree = parser
         .parse(input.as_bytes(), None)
         .ok_or_else(|| error("ERR_MODULE_GRAPH_PARSER", "parser did not return a tree"))?;
@@ -4065,7 +4074,7 @@ fn scan(
         tree = reparsed;
     }
     if tree.root_node().has_error() {
-        match import_attributes::recover_reexports(parser, &tree, &input, budget) {
+        match import_attributes::recover_reexports(parser, &tree, &input, text, budget) {
             Ok(Some((reparsed, attributes))) => {
                 tree = reparsed;
                 reexport_attributes = attributes;
@@ -11514,6 +11523,60 @@ console.log(require(request));
             let capsule = capsule::encode(&graph).unwrap();
             let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
             assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
+    fn embedded_nul_keeps_the_captured_bytes_and_following_edge() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports=42;");
+        let call = "require('./dep.cjs')";
+        let mut hashes = BTreeSet::new();
+        for ch in ['\0', '\u{1}'] {
+            let prefix = format!("#! runtime\rconst s='λ{ch}'; /* {ch} */ /[{ch}]/.test(s); ");
+            let source = format!("{prefix}{call};");
+            put(root.path(), "app.cjs", &source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(report.fully_resolved, "{:?}", report.diagnostics);
+            assert!(hashes.insert(report.input_hash.clone()));
+            let entry = report
+                .modules
+                .iter()
+                .find(|m| m.id.path == "app.cjs")
+                .unwrap();
+            assert_eq!(
+                entry.content_sha256,
+                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+            );
+            let [edge] = report.edges.as_slice() else {
+                panic!("expected exactly the load after the literal");
+            };
+            assert_eq!(edge.specifier.as_deref(), Some("./dep.cjs"));
+            assert_eq!(edge.state, EdgeState::Resolved);
+            assert_eq!(edge.site.start_byte, prefix.len());
+            assert_eq!(&source[edge.site.start_byte..edge.site.end_byte], call);
+            let capsule = capsule::encode(&graph).unwrap();
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
+    fn embedded_nul_cannot_hide_a_denial_or_turn_into_a_filename() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep\u{1}.cjs", "module.exports=42;");
+        for source in [
+            "const s='\0'; require('./missing.cjs');",
+            "/*\0*/ eval('1');",
+            "require('./dep\0.cjs');",
+            "let a\0b=1;",
+            "const s='\0'; const = 1;",
+            "const s='\0;",
+        ] {
+            put(root.path(), "app.cjs", source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{source:?}");
         }
     }
 

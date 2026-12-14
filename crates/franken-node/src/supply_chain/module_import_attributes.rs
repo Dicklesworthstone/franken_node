@@ -611,6 +611,7 @@ pub(super) fn recover_reexports(
     parser: &mut Parser,
     original: &Tree,
     source: &str,
+    captured: &str,
     budget: &mut Budget,
 ) -> Result<Option<(Tree, BTreeMap<usize, ReexportAttributes>)>> {
     let mut spans = Vec::new();
@@ -636,7 +637,7 @@ pub(super) fn recover_reexports(
             if end - start > MAX_CLAUSE_BYTES {
                 return Err(invalid());
             }
-            let fragment = format!("import '__attributes__' {} ;", &source[start..end]);
+            let mut fragment = format!("import '__attributes__' {} ;", &source[start..end]);
             let parsed = clause_parser.parse(&fragment, None).ok_or_else(|| {
                 error(
                     "ERR_MODULE_GRAPH_PARSER",
@@ -649,6 +650,11 @@ pub(super) fn recover_reexports(
             let statement = parsed.root_node().named_child(0).ok_or_else(invalid)?;
             if statement.kind() != "import_statement" {
                 return Err(invalid());
+            }
+            // The syntax view and the capture have identical offsets. Decode
+            // attribute strings from the original bytes, including U+0000.
+            if source[start..end] != captured[start..end] {
+                fragment = format!("import '__attributes__' {} ;", &captured[start..end]);
             }
             let attributes = capture(statement, &fragment, budget)?;
             spans.push((start, end));
@@ -794,6 +800,20 @@ mod tests {
             &mut Budget::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn attribute_values_distinguish_zero_bytes_from_the_parser_substitute() {
+        for head in ["import", "export * from", "export {x} from"] {
+            let source = format!("{head} './m.js' with {{ key: 'λ\0\u{1}' }};");
+            let (loads, notices, analyzed) = scanned(&source);
+            assert!(analyzed && notices.is_empty(), "{source:?}: {notices:?}");
+            assert_eq!(loads.len(), 1);
+            assert_eq!(
+                loads[0].import_attributes,
+                ImportAttributes::from([("key".into(), "λ\0\u{1}".into())])
+            );
+        }
     }
 
     #[test]
