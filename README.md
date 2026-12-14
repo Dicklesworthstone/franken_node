@@ -7876,6 +7876,24 @@ accounting for the CommonJS export scan. A hit saves compilation. The
 worker still instantiates the module in the current realm, checks the
 import and capabilities, charges the guest budget and performs the read.
 
+The key distinguishes two kinds of input. The JavaScript that implements
+the native modules is fixed when the engine is built. Cargo watches
+`crates/franken-engine/src/lowering_pipeline` in the engine checkout.
+The build hashes the JavaScript files in sorted filename order with
+SHA-256. It starts with `franken-engine.native-facade-sources.v1`, then
+feeds the byte length and bytes of each filename followed by the byte
+length and bytes of its source. Each length is an unsigned 64-bit
+little-endian integer. The lengths distinguish different divisions of
+the same byte sequence between names and contents.
+
+The resulting 32 bytes travel with the executable. That saves each
+short-lived worker from allocating a buffer and hashing all the builtin
+sources on its first import. A change to a shared helper invalidates the
+identity even for a module that reaches that helper indirectly. The
+worker separately checks the actual cache file, key, declared size and
+payload digest before decoding. A guest input file remains a live read
+and its contents belong in the effect receipt.
+
 Try reading a file, changing it, and reading it again. Each command
 launches its own worker. The output should progress from `a` to `ab`,
 with two different receipt IDs and one allowed effect in each ledger.
