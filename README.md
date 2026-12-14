@@ -6784,6 +6784,62 @@ and passing the evaluator to another function would require reasoning
 about code outside the captured source graph. The frozen path refuses
 those uses even inside a conditional guarded by a feature check.
 
+#### Decoding a path without splitting it twice
+
+Suppose a route uses a single segment to carry a user-supplied key.
+The key `u/v` travels as `u%2Fv`. A router can locate the literal
+slashes in the encoded path and then use `decodeURIComponent` on
+the selected segment. Decoding the whole path that way before
+splitting it turns one key into two segments. `decodeURI` leaves
+an escaped slash in place, along with reserved delimiters such as
+`?` and `=`. It preserves the original hex case of those escapes.
+
+Save this as `decode.cjs` and run
+`franken-node run decode.cjs --frozen-modules --console-only`.
+
+```js
+const value = "u%2Fv%3fw%3D%F0%9F%9A%80%2520";
+console.log(decodeURI(value));
+console.log(decodeURIComponent(value));
+const raw = "\uD800%2f%41\uDC00";
+const part = decodeURIComponent(raw);
+console.log(part.length, part.charCodeAt(0), part.charCodeAt(3));
+let errors = 0;
+for (const bad of ["%+1", "%c0%80", "%ED%A0%80", "%F4%90%80%80", "%E2\uD800%82%AC"]) {
+    try { decodeURIComponent(bad); }
+    catch (e) { if (e instanceof URIError) errors++; }
+}
+console.log(errors);
+```
+
+```text
+u%2Fv%3fw%3D🚀%20
+u/v?w=🚀%20
+4 55296 56320
+5
+```
+
+The final `%20` on the first two lines comes from `%2520`. The
+decoder consumes `%25`, writes a percent sign and copies the original
+digits `20`. Its input cursor only moves forward. An application
+that decodes the result again would turn those three characters into
+a space.
+
+Ordinary text can travel in contiguous spans between percent signs.
+At an escape, the first octet determines how many more octets belong
+to that Unicode scalar. The decoder reads each hex pair once, checks
+the continuation bits and rejects overlong forms, surrogate encodings
+and values above U+10FFFF. The rocket takes four octets and contributes
+two UTF-16 code units to the JavaScript result.
+
+JavaScript strings can also contain isolated surrogate code units.
+The third line shows that the original units at either end survive
+decoding, even though a percent escape that tries to encode a
+surrogate throws a `URIError`. For strings with isolated units, a read
+cursor and a write cursor share a UTF-16 buffer. One escape consumes
+at least three units and writes at most three, including preserved
+delimiters. The write cursor can never overwrite unread input.
+
 #### What an array keeps when its length shrinks
 
 A rolling window can discard samples by assigning a shorter `length`.
