@@ -5259,6 +5259,71 @@ and execution all use the original bytes. A dependency inside a
 generator body is still part of the graph even if the program never
 calls the generator.
 
+#### Seeing an export before it has a value
+
+Two modules can import one another. Each side needs the names the other
+publishes while one or both bodies are still waiting to run. The same
+ordering is visible in a single file that imports its own namespace.
+Save this example as `cycle.mjs` in an initialized project.
+
+```js
+import * as view from './cycle.mjs'
+console.log('count' in view, Object.getOwnPropertyNames(view).join(','))
+try {
+  console.log(view.count)
+} catch (error) {
+  console.log(error.name)
+}
+export let count
+console.log(Object.hasOwn(view, 'count'), view.count)
+count = 42
+console.log(view.count)
+```
+
+```sh
+franken-node run cycle.mjs --runtime franken-engine --frozen-modules --console-only
+```
+
+```text
+true count
+ReferenceError
+true undefined
+42
+```
+
+The linker records the declaration before the body executes. A name
+query can see `count` immediately. Reading its value before the `let`
+statement reaches the temporal dead zone and throws. The declaration
+then initializes the binding to `undefined`, a value that the namespace
+can return. The final assignment reaches the same binding, so the
+importer observes `42` without resolving the module again.
+
+| Operation during the cycle | What it needs |
+|---|---|
+| `'count' in view`, `Reflect.has` | Membership in the linked export set |
+| `Reflect.ownKeys`, `Object.getOwnPropertyNames` | Ordered keys, even when a value is pending |
+| `view.count`, `Reflect.get` | An initialized binding |
+| `Object.hasOwn`, `Object.getOwnPropertyDescriptor`, `Object.keys` | A property descriptor, which includes the current export value |
+
+A namespace is useful for diagnosing startup order because these
+operations distinguish three situations. A missing name reads as
+`undefined` and fails the membership test. A pending binding passes
+the membership test and throws on a read. An initialized binding can
+both pass the test and return `undefined`. If initialization order
+matters, moving a read into an exported function lets its caller
+choose when to observe the binding.
+
+The cost of publishing a binding matters for generated modules with
+hundreds of named exports. For an ordinary name the engine accounts
+for the old and new value, its information-flow label and any new
+descriptor. Unchanged entries cancel out of the memory calculation.
+When the current allocation plus a second copy and the incoming
+entry fit the budget, that bound covers both temporary projections.
+Near the limit, the engine computes both projections explicitly.
+Array-index keys and names with unpaired UTF-16 surrogates also take
+the full calculation because their storage can change the accounting
+for other keys. A refused write leaves the prior value and label intact.
+
 #### When a dynamic scope only looks up data
 
 In a non-strict JavaScript script, `with (point) { x += 1 }` can change

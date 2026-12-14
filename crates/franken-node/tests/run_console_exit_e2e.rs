@@ -5412,6 +5412,44 @@ fn native_passive_function_observations_keep_dynamic_calls_and_loads_guarded() {
 }
 
 #[test]
+fn native_cycle_exposes_names_before_readable_values() {
+    let source = r#"import * as view from './cycle.mjs'
+console.log('count' in view, Object.getOwnPropertyNames(view).join(','))
+try {
+  console.log(view.count)
+} catch (error) {
+  console.log(error.name)
+}
+export let count
+console.log(Object.hasOwn(view, 'count'), view.count)
+count = 42
+console.log(view.count)"#;
+    let result = run_project_target_with_setup(&[("cycle.mjs", source)], "cycle.mjs", |_, cmd| {
+        cmd.arg("--frozen-modules");
+    });
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        result.stdout,
+        "true count\nReferenceError\ntrue undefined\n42\n"
+    );
+    let error = run_project_target_with_setup(
+        &[("cycle.mjs", "let total = total + 1;")],
+        "cycle.mjs",
+        |_, cmd| {
+            cmd.arg("--frozen-modules");
+        },
+    );
+    assert_ne!(error.exit_code, Some(0));
+    assert!(error.stdout.is_empty());
+    assert!(
+        error.stderr.contains("ReferenceError") && error.stderr.contains("'total'"),
+        "{}",
+        error.stderr
+    );
+    assert!(!error.stderr.contains("runtime-lexical"));
+}
+
+#[test]
 fn native_export_names_are_distinct_from_local_bindings_and_calls() {
     let imported = run_project_target_with_setup(
         &[
