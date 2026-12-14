@@ -66,6 +66,13 @@ DOMAIN_GROUPS = {
 
 # Key section-level artifacts
 KEY_ARTIFACTS = [
+    ("dgis_graph_schema_vectors", "artifacts/10.20/dgis_graph_schema_vectors.json"),
+    ("dgis_ingestion_replay_report", "artifacts/10.20/dgis_ingestion_replay_report.json"),
+    ("dgis_topology_risk_snapshot", "artifacts/10.20/dgis_topology_risk_snapshot.csv"),
+    ("dgis_fragility_findings", "artifacts/10.20/dgis_fragility_findings.json"),
+    ("dgis_contagion_simulation_report", "artifacts/10.20/dgis_contagion_simulation_report.json"),
+    ("dgis_quarantine_drill_results", "artifacts/10.20/dgis_quarantine_drill_results.json"),
+    ("dgis_economic_rankings", "artifacts/10.20/dgis_economic_rankings.csv"),
     ("dgis_barrier_enforcement_trace", "artifacts/10.20/dgis_barrier_enforcement_trace.jsonl"),
     ("dgis_atc_exchange_report", "artifacts/10.20/dgis_atc_exchange_report.json"),
     ("dgis_risk_ui_snapshot", "artifacts/10.20/dgis_risk_ui_snapshot.json"),

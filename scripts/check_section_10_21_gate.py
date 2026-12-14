@@ -68,6 +68,14 @@ DOMAIN_GROUPS = {
 
 # Key section-level artifacts
 KEY_ARTIFACTS = [
+    ("bpet_genome_schema_vectors", "artifacts/10.21/bpet_genome_schema_vectors.json"),
+    ("bpet_lineage_snapshot", "artifacts/10.21/bpet_lineage_snapshot.json"),
+    ("bpet_cohort_baseline_report", "artifacts/10.21/bpet_cohort_baseline_report.json"),
+    ("bpet_drift_feature_matrix", "artifacts/10.21/bpet_drift_feature_matrix.csv"),
+    ("bpet_regime_shift_eval", "artifacts/10.21/bpet_regime_shift_eval.json"),
+    ("bpet_hazard_calibration_report", "artifacts/10.21/bpet_hazard_calibration_report.json"),
+    ("bpet_trust_surface_snapshot", "artifacts/10.21/bpet_trust_surface_snapshot.json"),
+    ("bpet_adversarial_results", "artifacts/10.21/bpet_adversarial_results.json"),
     ("bpet_governance_audit_log", "artifacts/10.21/bpet_governance_audit_log.jsonl"),
     ("bpet_release_gate_report", "artifacts/10.21/bpet_release_gate_report.json"),
     ("bpet_migration_gate_results", "artifacts/10.21/bpet_migration_gate_results.json"),
