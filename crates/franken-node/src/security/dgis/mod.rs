@@ -5,6 +5,7 @@
 //! verified-fork pinning, and staged rollout fences.
 
 pub mod barrier_primitives;
+pub mod cascade_economics;
 pub mod contagion_graph;
 pub mod immunization_planner;
 pub mod risk_surface_integration;

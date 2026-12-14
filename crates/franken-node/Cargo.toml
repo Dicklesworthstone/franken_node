@@ -1605,6 +1605,19 @@ required-features = ["advanced-features"]
 name = "dgis_contagion_simulator"
 path = "../../tests/security/dgis_contagion_simulator.rs"
 
+# bd-reality-20260923-26n9r.98: Section 10.20/10.21 topology, drift stability, and regime-shift suites
+[[test]]
+name = "dgis_topology_metrics"
+path = "../../tests/security/dgis_topology_metrics.rs"
+
+[[test]]
+name = "bpet_drift_feature_stability"
+path = "../../tests/security/bpet_drift_feature_stability.rs"
+
+[[test]]
+name = "bpet_regime_shift_suite"
+path = "../../tests/security/bpet_regime_shift_suite.rs"
+
 # bd-98xo5.3.1: CuckooFilter telemetry gauge integration test
 [[test]]
 name = "cuckoo_filter_telemetry_gauge"

@@ -14,7 +14,9 @@ pub mod dgis_fusion;
 pub mod drift_features;
 pub mod economic_integration;
 pub mod evolution_risk_scorer;
+pub mod hazard_model;
 pub mod phenotype_extractor;
+pub mod regime_shift_detector;
 pub mod trust_surface_integration;
 
 #[cfg(test)]
