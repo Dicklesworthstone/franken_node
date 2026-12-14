@@ -5259,6 +5259,57 @@ console.log(total, signature, reads);"#,
 }
 
 #[test]
+fn native_generator_parameter_failure_replays_the_old_destination_and_nested_call() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("inbox.js"),
+        r#"const earlier = {}, missing = {};
+let selected = earlier, backup;
+function* retry() { yield 42; }
+function fail() {
+    backup = retry();
+    throw missing;
+}
+async function* rows([first = fail()]) { yield first; }
+try {
+    selected = rows([]);
+} catch (error) {
+    console.log(error === missing, selected === earlier);
+}
+const saved = backup.next().value;
+const extras = [];
+console.log(...[saved], ...extras.length ? extras : [7]);"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "inbox.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "true true\n42 7\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+
+    let invalid = "console.log('unreachable'); if (false) { ...x; }";
+    let refusal =
+        run_project_target_with_setup(&[("invalid.js", invalid)], "invalid.js", |_, cmd| {
+            cmd.arg("--script");
+        });
+    assert_ne!(refusal.exit_code, Some(0), "{}", refusal.stderr);
+    assert!(refusal.stdout.is_empty(), "{}", refusal.stdout);
+    assert!(
+        refusal.stderr.contains("ERR_MODULE_ENGINE_PARSE"),
+        "{}",
+        refusal.stderr
+    );
+}
+
+#[test]
 fn native_script_goal_preserves_live_prototypes_and_private_names() {
     let project = profile_selection_workspace(Some("balanced"));
     for (name, source, expected) in [

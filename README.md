@@ -7369,6 +7369,48 @@ console.log(delete "💚"[2], Reflect.deleteProperty(new String("💚"), "1")); 
   use the same descriptors, even though the runtime can represent
   these characters without storing a property for each position.
 
+#### When a generator call throws before yielding
+
+Opening a generator can run application code. In `inbox.js` the caller
+has an earlier selection and tries to replace it with a new batch.
+
+```js
+const earlier = {}, missing = {};
+let selected = earlier, backup;
+function* retry() { yield 42; }
+function fail() {
+    backup = retry();
+    throw missing;
+}
+async function* rows([first = fail()]) { yield first; }
+try {
+    selected = rows([]);
+} catch (error) {
+    console.log(error === missing, selected === earlier);
+}
+const saved = backup.next().value;
+const extras = [];
+console.log(...[saved], ...extras.length ? extras : [7]);
+```
+
+Running `franken-node run inbox.js --script --console-only` prints
+`true true` followed by `42 7`. Even for an async generator, the
+parameter default runs during the call. Its exception reaches the
+surrounding `catch` before an iterator can be returned. The assignment
+leaves `selected` alone. Work that the initializer already performed
+still counts, including the independent generator saved in `backup`.
+
+The compiler can place a call's result directly in the register for
+the assignment destination. The interpreter waits until the parameters
+and prototype have been evaluated before writing the result and its
+information-flow label there. A failed call can release its own unused
+slot only if doing so leaves later allocations intact.
+
+The final line also illustrates how the parser reads an argument list.
+The second spread takes the whole conditional expression as its operand.
+With an empty `extras`, it contributes the single value 7. A spread
+cannot stand alone as a statement, even inside a branch that never runs.
+
 #### Taking a prefix from several iterables
 
 An importer might have many batches of values and only need the first
