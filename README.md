@@ -6487,6 +6487,24 @@ passing or enumerating the ambient environment remains outside the grant.
 An ordinary parameter called `process` follows JavaScript lookup rules,
 including any getters defined by the caller.
 
+The number of host calls can itself disclose a setting. With
+`EXAMPLE_MODE=preview` and the grant above, the following statements
+make two independent reads. The host effect ledger has two entries.
+
+```js
+void process.env.EXAMPLE_MODE;
+void process.env.EXAMPLE_MODE;
+```
+
+In `if (process.env.EXAMPLE_MODE) void process.env.EXAMPLE_MODE;`,
+the host could learn whether the first result was truthy simply by
+watching for a second request. With the nonempty value above, the
+runtime refuses that request with `env:read:confidentiality`. The
+failure report retains the first completed read. With an empty or
+absent value the branch ends after one read. A program that needs to
+check the same setting more than once can save the first result in a
+local variable. That value keeps its confidentiality label.
+
 ### Check the settings supplied to the engine
 
 Native dispatch reports expose `invocation_settings`: the parser budgets,
@@ -7557,6 +7575,55 @@ tagged slot. The tag records the type and length, so an empty string
 stays distinct from an absent element. The two final codes straddle
 that storage limit. The longer one refers to separately held string
 data. Both remain ordinary JavaScript strings.
+
+#### Keeping a long caption and an exact decimal in one record
+
+A report can carry a long caption assembled from pieces and a number
+whose last digits matter to the next reader. A JavaScript string can
+represent that caption exactly. Converting the decimal to a JavaScript
+number on the way to the wire can discard digits.
+
+Save this example as `amounts.cjs` and run
+`franken-node run amounts.cjs --frozen-modules`.
+
+```js
+const part = "A🎵".repeat(512);
+const caption = part + part;
+const amount = "1." + "0".repeat(2048) + "7";
+const row = { caption, amount: JSON.rawJSON(amount) };
+const wire = JSON.stringify(row);
+const copy = JSON.parse(wire);
+console.log(caption.length, copy.caption === caption);
+console.log(wire.endsWith('"amount":' + amount + "}"), copy.amount === 1);
+```
+
+```text
+3072 true
+true true
+```
+
+Each `A🎵` occupies three UTF-16 code units and five UTF-8 bytes.
+The caption therefore has 3,072 code units and 5,120 bytes. The engine
+can represent the concatenation as a tree with two references to the
+same piece. It keeps both lengths on the string. When the property
+store checks whether a value fits in the six-byte payload of a slot,
+the byte count alone rules this one out. Asking for contiguous text
+at that point would copy both pieces even if the program went on to
+read only `caption.length`.
+
+The JSON writer can visit the pieces in order, escape their contents
+and write both occurrences. Sharing a piece saves storage while the
+caption is in memory. It still appears twice in the serialized text.
+The runtime charges traversal scratch and output space against the
+memory budget. An operation that needs contiguous bytes can still
+materialize the string.
+
+`JSON.rawJSON(amount)` validates a JSON primitive and preserves its
+spelling. The suffix check tests the exact decimal on the wire,
+including every zero and the final seven. The last comparison also
+prints `true` because ordinary `JSON.parse` rounds that value to the
+nearest representable number, which is 1. If readers need the digits
+after parsing, agree on a string field or use a decimal-aware reader.
 
 #### How a packed array becomes JSON
 

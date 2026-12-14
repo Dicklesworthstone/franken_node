@@ -4956,6 +4956,43 @@ console.log(before, values.join(','), trace, rows.next().done);
 }
 
 #[test]
+fn native_json_replays_shared_text_and_exact_decimal_spelling() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("amounts.cjs"),
+        r#"const part = "A🎵".repeat(512);
+const caption = part + part;
+const amount = "1." + "0".repeat(2048) + "7";
+const row = { caption, amount: JSON.rawJSON(amount) };
+const wire = JSON.stringify(row);
+const copy = JSON.parse(wire);
+console.log(caption.length, copy.caption === caption);
+console.log(wire.endsWith('"amount":' + amount + "}"), copy.amount === 1);
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "amounts.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "3072 true\ntrue true\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_packed_json_replays_aliases_shifted_numbers_and_cycles() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
@@ -6556,6 +6593,60 @@ fn named_process_environment_allowlist_is_exact_and_replayable() {
         serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
     let replay = reexecute(&capture).unwrap();
     assert!(replay.matched && replay.host_effects_match && replay.console_match);
+
+    // Both programs use the same allowlisted name twice. Only the second
+    // program makes the occurrence of a host call reveal the first result.
+    for (name, source, expected_reads) in [
+        (
+            "independent.cjs",
+            "void process.env.FRANKEN_NODE_E2E_ALLOWED_ENV;\n\
+             void process.env.FRANKEN_NODE_E2E_ALLOWED_ENV;",
+            2,
+        ),
+        (
+            "conditional.cjs",
+            "if (process.env.FRANKEN_NODE_E2E_ALLOWED_ENV)\n\
+                 void process.env.FRANKEN_NODE_E2E_ALLOWED_ENV;",
+            1,
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+        let output = Command::new(franken_node_bin())
+            .args([
+                "run",
+                name,
+                "--policy",
+                "balanced",
+                "--runtime",
+                "franken-engine",
+                "--frozen-modules",
+                "--capture-replay",
+                "--json",
+            ])
+            .env(ALLOWED_NAME, ALLOWED_VALUE)
+            .env_remove("FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let report = last_json_document(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(
+            report["dispatch"]["host_effect_ledger"]["effect_count"], expected_reads,
+            "{report}"
+        );
+        assert_eq!(report["dispatch"]["captured_output"]["stdout"], "");
+        if expected_reads == 1 {
+            assert!(!output.status.success());
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("env:read:confidentiality"),
+                "{report}"
+            );
+        } else {
+            assert!(output.status.success(), "{report}");
+        }
+    }
 }
 
 #[test]
