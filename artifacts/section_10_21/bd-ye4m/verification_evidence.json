@@ -4,10 +4,11 @@
   "bead_id": "bd-ye4m",
   "completion_debt_bead_id": "bd-ye4m.1",
   "section": "10.21",
-  "verdict": "PASS_STATIC_ONLY",
+  "verdict": "PASS",
   "passed": 7,
   "total": 7,
-  "cargo_skipped": true,
+  "cargo_skipped": false,
+  "sha_at_evaluation": "f98b65b2e5e0993699b5505152d030293b3f5620",
   "source_paths": [
     "crates/franken-node/src/security/bpet/adversarial_evolution.rs",
     "crates/franken-node/src/security/bpet/adversarial_harness.rs",
@@ -58,19 +59,19 @@
             "fixture": "capability_creep_disguised_as_feature",
             "n_steps": 80,
             "ramp_kind": "sigmoid",
-            "verdict_kind": "caught_late"
+            "verdict_kind": "caught_early"
           },
           "EvictionViaTrustFlooding": {
             "fixture": "eviction_via_trust_flooding",
             "n_steps": 60,
             "ramp_kind": "stepped",
-            "verdict_kind": "caught_early"
+            "verdict_kind": "caught_late"
           },
           "ManyTinyUpdates": {
             "fixture": "many_tiny_updates",
             "n_steps": 200,
             "ramp_kind": "linear",
-            "verdict_kind": "missed_entirely"
+            "verdict_kind": "caught_early"
           },
           "MultiPersonaCoordination": {
             "fixture": "multi_persona_coordination",
@@ -102,25 +103,25 @@
     {
       "name": "evolution_source",
       "passed": true,
-      "message": "adversarial_evolution.rs LOC=1218 has all 8 AdversaryKind + 4 RampCurve variants",
+      "message": "adversarial_evolution.rs LOC=1239 has all 8 AdversaryKind + 4 RampCurve variants",
       "details": {
-        "loc": 1218
+        "loc": 1239
       }
     },
     {
       "name": "harness_source",
       "passed": true,
-      "message": "adversarial_harness.rs LOC=1222 exports run_scenario + AdversarialHarness + DetectorThresholds",
+      "message": "adversarial_harness.rs LOC=1258 exports run_scenario + AdversarialHarness + DetectorThresholds",
       "details": {
-        "loc": 1222
+        "loc": 1258
       }
     },
     {
       "name": "integration_suite",
       "passed": true,
-      "message": "integration suite has 13 #[test]s and is registered in Cargo.toml",
+      "message": "integration suite has 15 #[test]s and is registered in Cargo.toml",
       "details": {
-        "total_tests": 13
+        "total_tests": 15
       }
     },
     {
@@ -134,26 +135,49 @@
     {
       "name": "cargo_bpet_adversarial_evolution_suite",
       "passed": true,
-      "message": "skipped by --skip-cargo; full gate must run this through rch before closeout",
+      "message": "rch cargo test --test bpet_adversarial_evolution_suite passed (14 passed; 0 failed)",
       "details": {
         "command": [
           "rch",
           "exec",
+          "--base",
+          "f98b65b2e",
+          "--clean-overlay",
+          "--no-overlay",
+          "--dependency-base",
+          "../frankentui=11b07d07c4ca469958d3a1a3acb7c1d0a8483b9d",
+          "--dependency-base",
+          "../fastapi_rust=acd6a49d8e6c776cf234f9af66b0f0b6ce54709e",
+          "--dependency-base",
+          "../franken_engine=f3313d2d2ad01e73afa05be3bbf302f01a8e0150",
+          "--dependency-base",
+          "../sqlmodel_rust=6e8f370d2650e537c1a77b0cb3cf3f58ca6d0563",
           "--",
-          "env",
-          "CARGO_INCREMENTAL=0",
-          "CARGO_BUILD_JOBS=1",
-          "CARGO_TARGET_DIR=/data/tmp/franken_node-crimsoncrane-bdye4m-target",
           "cargo",
           "test",
+          "-j",
+          "1",
+          "--config",
+          "profile.dev.debug=0",
+          "--config",
+          "build.incremental=false",
           "-p",
           "frankenengine-node",
+          "--no-default-features",
           "--test",
-          "bpet_adversarial_evolution_suite",
-          "--",
-          "--nocapture"
+          "bpet_adversarial_evolution_suite"
         ],
-        "skipped": true
+        "worker": "hz3",
+        "returncode": 0,
+        "skipped": false,
+        "tests_passed": 14,
+        "tests_failed": 0,
+        "observed_success_markers": [
+          "14 passed",
+          "0 failed",
+          "test result: ok",
+          "bpet_adversarial_evolution_suite"
+        ]
       }
     }
   ]

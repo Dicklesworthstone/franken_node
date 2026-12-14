@@ -2,9 +2,9 @@
 
 ## Verdict
 
-`PASS` via `scripts/check_bpet_adversarial_evolution.py` (full `rch` cargo
-proof). `PASS_STATIC_ONLY` is the alternate verdict surfaced when the gate
-is run with `--skip-cargo` for checker unit tests.
+`PASS` — all 7/7 gate checks passed, including executed `rch` Rust proof
+(`bpet_adversarial_evolution_suite`: 14 passed, 0 failed at `f98b65b2e` on worker `hz3`)
+and post-`d300790b9` scenario oracle parity in `scripts/check_bpet_adversarial_evolution.py`.
 
 ## Gate
 
@@ -26,9 +26,9 @@ Cumulative test count: **61 tests** (24 + 13 + 11 + 13).
 - `scenario_fixture_count` - exactly 8 JSON fixtures (one per `AdversaryKind` variant).
 - `scenario_schema` - each fixture parses + matches `kind` / `ramp` / `expected_verdict.kind` invariants:
   - `SlowRollDrift` / `linear` / `caught_late`
-  - `CapabilityCreepDisguisedAsFeature` / `sigmoid` / `caught_late`
-  - `EvictionViaTrustFlooding` / `stepped` / `caught_early`
-  - `ManyTinyUpdates` / `linear` / `missed_entirely`
+  - `CapabilityCreepDisguisedAsFeature` / `sigmoid` / `caught_early`
+  - `EvictionViaTrustFlooding` / `stepped` / `caught_late`
+  - `ManyTinyUpdates` / `linear` / `caught_early`
   - `MultiPersonaCoordination` / `exponential` / `caught_early`
   - `FalseRecoveryClaim` / `stepped` / `caught_late`
   - `IndirectViaDep` / `sigmoid` / `caught_late`
@@ -38,16 +38,18 @@ Cumulative test count: **61 tests** (24 + 13 + 11 + 13).
 - `integration_suite` - 13 `#[test]`s in `bpet_adversarial_evolution_suite.rs`, registered in `Cargo.toml`.
 - `playbook` - `docs/security/bpet_adversarial_playbook.md` documents all 8 adversary kinds, all 4 ramp curves, and `DetectorThresholds`.
 
-## Required Full Proof
+## Executed Full Proof (bd-reality-20260923-26n9r.98)
+
+Executed on RCH worker `hz3` at base commit `f98b65b2e5e0993699b5505152d030293b3f5620`:
 
 ```bash
-rch exec -- env CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 \
-  CARGO_TARGET_DIR=/data/tmp/franken_node-crimsoncrane-bdye4m-target \
-  cargo test -p frankenengine-node --test bpet_adversarial_evolution_suite -- --nocapture
+rch exec --base f98b65b2e --clean-overlay --no-overlay \
+  --dependency-base "../frankentui=11b07d07c4ca469958d3a1a3acb7c1d0a8483b9d" \
+  --dependency-base "../fastapi_rust=acd6a49d8e6c776cf234f9af66b0f0b6ce54709e" \
+  --dependency-base "../franken_engine=f3313d2d2ad01e73afa05be3bbf302f01a8e0150" \
+  --dependency-base "../sqlmodel_rust=6e8f370d2650e537c1a77b0cb3cf3f58ca6d0563" \
+  -- cargo test -j 1 --config profile.dev.debug=0 --config build.incremental=false \
+    -p frankenengine-node --no-default-features --test bpet_adversarial_evolution_suite
 ```
 
-Or, as a single command driving the gate:
-
-```bash
-python3 scripts/check_bpet_adversarial_evolution.py
-```
+Result: `test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s`.

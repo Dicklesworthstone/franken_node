@@ -4,11 +4,11 @@
   "bead_id": "bd-2jns",
   "completion_debt_bead_id": "bd-2jns.1",
   "section": "10.20",
-  "verdict": "PASS_STATIC_ONLY",
+  "verdict": "PASS",
   "passed": 6,
   "total": 6,
-  "cargo_skipped": true,
-  "sha_at_evaluation": "8db4d3f13e8c6f5250a2bb2a15b48df47ac89def",
+  "cargo_skipped": false,
+  "sha_at_evaluation": "f98b65b2e5e0993699b5505152d030293b3f5620",
   "integration_test_name": "dgis_fragility_spof",
   "source_paths": [
     "crates/franken-node/src/dgis/fragility_model.rs",
@@ -140,9 +140,9 @@
     {
       "name": "fragility_model_source",
       "passed": true,
-      "message": "fragility_model.rs OK (LOC=839, #[test]=27)",
+      "message": "fragility_model.rs OK (LOC=859, #[test]=27)",
       "details": {
-        "loc": 839,
+        "loc": 859,
         "test_blocks": 27,
         "path": "crates/franken-node/src/dgis/fragility_model.rs"
       }
@@ -150,9 +150,9 @@
     {
       "name": "spof_detection_source",
       "passed": true,
-      "message": "spof_detection.rs OK (LOC=1347, #[test]=17)",
+      "message": "spof_detection.rs OK (LOC=1392, #[test]=17)",
       "details": {
-        "loc": 1347,
+        "loc": 1392,
         "test_blocks": 17,
         "path": "crates/franken-node/src/dgis/spof_detection.rs"
       }
@@ -160,35 +160,58 @@
     {
       "name": "integration_test_and_cargo",
       "passed": true,
-      "message": "integration test wired into Cargo.toml (12 #[test] blocks, all 12 required tests present)",
+      "message": "integration test wired into Cargo.toml (13 #[test] blocks, all 12 required tests present)",
       "details": {
-        "test_blocks": 12,
+        "test_blocks": 13,
         "test_path": "tests/security/dgis_fragility_spof.rs"
       }
     },
     {
       "name": "cargo_dgis_fragility_spof",
       "passed": true,
-      "message": "skipped by --skip-cargo; full gate must run this through rch before closeout",
+      "message": "rch cargo test --test dgis_fragility_spof passed (13 passed; 0 failed)",
       "details": {
         "command": [
           "rch",
           "exec",
+          "--base",
+          "f98b65b2e",
+          "--clean-overlay",
+          "--no-overlay",
+          "--dependency-base",
+          "../frankentui=11b07d07c4ca469958d3a1a3acb7c1d0a8483b9d",
+          "--dependency-base",
+          "../fastapi_rust=acd6a49d8e6c776cf234f9af66b0f0b6ce54709e",
+          "--dependency-base",
+          "../franken_engine=f3313d2d2ad01e73afa05be3bbf302f01a8e0150",
+          "--dependency-base",
+          "../sqlmodel_rust=6e8f370d2650e537c1a77b0cb3cf3f58ca6d0563",
           "--",
-          "env",
-          "CARGO_INCREMENTAL=0",
-          "CARGO_BUILD_JOBS=1",
-          "CARGO_TARGET_DIR=/data/tmp/franken_node-crimsoncrane-bd2jns-target",
           "cargo",
           "test",
+          "-j",
+          "1",
+          "--config",
+          "profile.dev.debug=0",
+          "--config",
+          "build.incremental=false",
           "-p",
           "frankenengine-node",
+          "--no-default-features",
           "--test",
-          "dgis_fragility_spof",
-          "--",
-          "--nocapture"
+          "dgis_fragility_spof"
         ],
-        "skipped": true
+        "worker": "hz3",
+        "returncode": 0,
+        "skipped": false,
+        "tests_passed": 13,
+        "tests_failed": 0,
+        "observed_success_markers": [
+          "13 passed",
+          "0 failed",
+          "test result: ok",
+          "dgis_fragility_spof"
+        ]
       }
     }
   ]

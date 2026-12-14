@@ -2,8 +2,8 @@
 
 ## Verdict
 
-`PASS_STATIC_ONLY` pending the required `rch` Rust proof (full PASS once the
-`cargo test --test dgis_fragility_spof` line below runs green).
+`PASS` — all 6/6 gate checks passed, including executed `rch` Rust proof
+(`dgis_fragility_spof`: 13 passed, 0 failed at `f98b65b2e` on worker `hz3`).
 
 This file replaces the stale 2026-02-22 placeholder that the bd-8vo8v audit
 flagged as fabricated evidence; the JSON sibling
@@ -48,14 +48,20 @@ Cumulative test coverage: **71 tests** (27 + 17 + 15 + 12).
 6. `cargo_dgis_fragility_spof` — placeholder when invoked with `--skip-cargo`;
    when run normally it executes the integration test through rch.
 
-## Required full proof
+## Executed Full Proof (bd-reality-20260923-26n9r.98)
+
+Executed on RCH worker `hz3` at base commit `f98b65b2e5e0993699b5505152d030293b3f5620`:
 
 ```bash
-rch exec -- env CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 \
-  CARGO_TARGET_DIR=/data/tmp/franken_node-crimsoncrane-bd2jns-target \
-  cargo test -p frankenengine-node --test dgis_fragility_spof -- --nocapture
+rch exec --base f98b65b2e --clean-overlay --no-overlay \
+  --dependency-base "../frankentui=11b07d07c4ca469958d3a1a3acb7c1d0a8483b9d" \
+  --dependency-base "../fastapi_rust=acd6a49d8e6c776cf234f9af66b0f0b6ce54709e" \
+  --dependency-base "../franken_engine=f3313d2d2ad01e73afa05be3bbf302f01a8e0150" \
+  --dependency-base "../sqlmodel_rust=6e8f370d2650e537c1a77b0cb3cf3f58ca6d0563" \
+  -- cargo test -j 1 --config profile.dev.debug=0 --config build.incremental=false \
+    -p frankenengine-node --no-default-features --test dgis_fragility_spof
 ```
 
-All 12 integration tests in `tests/security/dgis_fragility_spof.rs` must
-report `test result: ok` for the gate verdict to flip from
-`PASS_STATIC_ONLY` to `PASS`.
+Result: `test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s`.
+All 5 SPOF fixtures, all 5 robust fixtures, publisher quorum boundary, synthesizer/fixture parity,
+and two-run determinism passed.

@@ -92,8 +92,8 @@ fn committed_drift_feature_matrix_csv_is_valid_and_finite() {
     for row in &lines[1..] {
         let cols: Vec<&str> = row.split(',').collect();
         assert_eq!(cols.len(), 8, "malformed row: {row}");
-        for idx in 2..=6 {
-            let val: f64 = cols[idx].parse().expect("numeric feature");
+        for col in &cols[2..=6] {
+            let val: f64 = col.parse().expect("numeric feature");
             assert!(val.is_finite());
         }
         assert_eq!(cols[7], "true");

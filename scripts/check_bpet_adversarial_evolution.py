@@ -61,17 +61,17 @@ REQUIRED_ADVERSARY_KINDS: dict[str, dict[str, str]] = {
     "CapabilityCreepDisguisedAsFeature": {
         "fixture": "capability_creep_disguised_as_feature",
         "ramp": "sigmoid",
-        "verdict": "caught_late",
+        "verdict": "caught_early",
     },
     "EvictionViaTrustFlooding": {
         "fixture": "eviction_via_trust_flooding",
         "ramp": "stepped",
-        "verdict": "caught_early",
+        "verdict": "caught_late",
     },
     "ManyTinyUpdates": {
         "fixture": "many_tiny_updates",
         "ramp": "linear",
-        "verdict": "missed_entirely",
+        "verdict": "caught_early",
     },
     "MultiPersonaCoordination": {
         "fixture": "multi_persona_coordination",
@@ -412,7 +412,7 @@ def run_cargo_check(timeout_seconds: int, target_dir: str) -> CheckResult:
             "stderr_tail": completed.stderr[-4000:],
             "observed_success_markers": [
                 m
-                for m in ["13 passed", "test result: ok", "bpet_adversarial_evolution_suite"]
+                for m in ["14 passed", "test result: ok", "bpet_adversarial_evolution_suite"]
                 if m in output
             ],
         },
