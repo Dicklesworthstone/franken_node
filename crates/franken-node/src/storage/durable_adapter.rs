@@ -241,17 +241,81 @@ impl DurableFrankensqliteAdapter {
         })
     }
 
-    /// Open an existing SQLite database file and introspect its live
-    /// [`sqlmodel_schema::DatabaseSchema`] without mutating tables.
+    /// Materialize generated DDL in an isolated in-memory database and compare
+    /// independently introspected metadata with the unchanged expected model.
+    ///
+    /// No workspace database is opened or initialized by this model check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when DDL execution or metadata introspection fails.
+    pub fn audit_materialized_schema(
+        store_id: &str,
+        ddl: &[String],
+        expected: &sqlmodel_schema::DatabaseSchema,
+    ) -> Result<crate::storage::models::StoreSchemaAuditReport, AdapterError> {
+        let connection =
+            Connection::open(":memory:").map_err(|err| AdapterError::ConfigValidationFailed {
+                reason: format!("open isolated schema database for {store_id}: {err}"),
+            })?;
+        for (ordinal, statement) in ddl.iter().enumerate() {
+            connection.execute_batch(statement).map_err(|err| {
+                AdapterError::ConfigValidationFailed {
+                    reason: format!(
+                        "materialize {store_id} DDL statement {}: {err}",
+                        ordinal + 1
+                    ),
+                }
+            })?;
+        }
+        let observed = introspect_connection_schema(&connection)?;
+        Ok(crate::storage::models::audit_database_schema(
+            store_id, &observed, expected,
+        ))
+    }
+
+    /// Introspect an existing SQLite database through a read-only, schema-only
+    /// connection. Missing, empty or unreadable files cannot be initialized,
+    /// including when a file disappears between metadata lookup and open.
+    ///
+    /// The pager reads committed WAL state; copying only the main database
+    /// would lose schema changes that have not yet been checkpointed.
     pub fn introspect_sqlite_file(
         db_path: &Path,
     ) -> Result<sqlmodel_schema::DatabaseSchema, AdapterError> {
-        let connection = Connection::open(db_path.to_string_lossy().as_ref()).map_err(|err| {
+        let metadata =
+            std::fs::metadata(db_path).map_err(|err| AdapterError::ConfigValidationFailed {
+                reason: format!(
+                    "inspect {} for schema introspection: {err}",
+                    db_path.display()
+                ),
+            })?;
+        if !metadata.is_file() {
+            return Err(AdapterError::ConfigValidationFailed {
+                reason: format!("schema store {} is not a regular file", db_path.display()),
+            });
+        }
+        if metadata.len() == 0 {
+            return Err(AdapterError::ConfigValidationFailed {
+                reason: format!(
+                    "schema store {} is empty and uninitialized",
+                    db_path.display()
+                ),
+            });
+        }
+        let path = db_path
+            .to_str()
+            .ok_or_else(|| AdapterError::ConfigValidationFailed {
+                reason: format!("schema store path is not UTF-8: {}", db_path.display()),
+            })?;
+        let connection = Connection::open_schema_only(path).map_err(|err| {
             AdapterError::ConfigValidationFailed {
-                reason: format!("open {} for schema introspection: {err}", db_path.display()),
+                reason: format!(
+                    "open {} read-only for schema introspection: {err}",
+                    db_path.display()
+                ),
             }
         })?;
-        let _ = connection.query("PRAGMA busy_timeout=5000;");
         introspect_connection_schema(&connection)
     }
 
@@ -768,28 +832,86 @@ fn constant_time_eq_hex(left: &str, right: &str) -> bool {
 
 fn unquote_sqlite_ident(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('`') && trimmed.ends_with('`'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+    let Some(first) = trimmed.as_bytes().first().copied() else {
+        return String::new();
+    };
+    let last = if first == b'[' { b']' } else { first };
+    if matches!(first, b'\'' | b'"' | b'`' | b'[')
+        && trimmed.len() >= 2
+        && trimmed.as_bytes().last() == Some(&last)
     {
-        trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+        let delimiter = char::from(last);
+        trimmed[1..trimmed.len() - 1]
+            .replace(&format!("{delimiter}{delimiter}"), &delimiter.to_string())
     } else {
         trimmed.to_string()
     }
 }
 
+/// Catalog SQL can contain quoted punctuation, strings and comments. Keep
+/// those opaque while locating column lists and native index definitions.
+fn sqlite_schema_tokens(sql: &str) -> impl Iterator<Item = (usize, &str)> {
+    let bytes = sql.as_bytes();
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        while offset < bytes.len() {
+            let start = offset;
+            let first = bytes[offset];
+            offset += 1;
+            match first {
+                b if b.is_ascii_whitespace() => continue,
+                b'-' if bytes.get(offset) == Some(&b'-') => {
+                    while offset < bytes.len() && bytes[offset] != b'\n' {
+                        offset += 1;
+                    }
+                    continue;
+                }
+                b'/' if bytes.get(offset) == Some(&b'*') => {
+                    offset = sql[offset + 1..]
+                        .find("*/")
+                        .map_or(bytes.len(), |end| offset + end + 3);
+                    continue;
+                }
+                b'\'' | b'"' | b'`' | b'[' => {
+                    let end = if first == b'[' { b']' } else { first };
+                    while offset < bytes.len() {
+                        let byte = bytes[offset];
+                        offset += 1;
+                        if byte == end {
+                            if first != b'[' && bytes.get(offset) == Some(&end) {
+                                offset += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                b if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii() => {
+                    while offset < bytes.len()
+                        && (bytes[offset].is_ascii_alphanumeric()
+                            || matches!(bytes[offset], b'_' | b'$')
+                            || !bytes[offset].is_ascii())
+                    {
+                        offset += 1;
+                    }
+                }
+                _ => {}
+            }
+            return Some((start, &sql[start..offset]));
+        }
+        None
+    })
+}
+
 fn split_top_level_commas(body: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0_usize;
-    let mut in_quotes = false;
     let mut start = 0_usize;
-    for (idx, ch) in body.char_indices() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            '(' if !in_quotes => depth = depth.saturating_add(1),
-            ')' if !in_quotes => depth = depth.saturating_sub(1),
-            ',' if !in_quotes && depth == 0 => {
+    for (idx, token) in sqlite_schema_tokens(body) {
+        match token {
+            "(" => depth = depth.saturating_add(1),
+            ")" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
                 parts.push(body[start..idx].trim());
                 start = idx + 1;
             }
@@ -804,33 +926,108 @@ fn split_top_level_commas(body: &str) -> Vec<&str> {
 }
 
 fn parse_ident_list_in_parens(clause: &str) -> Vec<String> {
-    let Some(open) = clause.find('(') else {
+    let mut tokens = sqlite_schema_tokens(clause);
+    let Some((open, _)) = tokens.find(|(_, token)| *token == "(") else {
         return Vec::new();
     };
-    let Some(close) = clause[open + 1..].find(')') else {
+    let Some((close, _)) = tokens.find(|(_, token)| *token == ")") else {
         return Vec::new();
     };
-    clause[open + 1..open + 1 + close]
-        .split(',')
+    split_top_level_commas(&clause[open + 1..close])
+        .into_iter()
         .map(unquote_sqlite_ident)
         .filter(|c| !c.is_empty())
         .collect()
 }
 
-fn parse_table_from_create_sql(
-    table_name: &str,
-    create_sql: &str,
-    index_sqls: &[String],
-) -> sqlmodel_schema::TableInfo {
+fn sqlite_column_collation(column_sql: &str) -> Option<String> {
+    let mut tokens = sqlite_schema_tokens(column_sql);
+    let mut depth = 0_usize;
+    let mut collation = None;
+    while let Some((_, token)) = tokens.next() {
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth == 0 && token.eq_ignore_ascii_case("COLLATE") => {
+                collation = tokens.next().map(|(_, name)| unquote_sqlite_ident(name));
+            }
+            _ => {}
+        }
+    }
+    collation
+}
+
+fn sqlite_generated_clause(column_sql: &str) -> Option<String> {
+    let mut tokens = sqlite_schema_tokens(column_sql).peekable();
+    let mut depth = 0_usize;
+    while let Some((start, token)) = tokens.next() {
+        if depth == 0
+            && token.eq_ignore_ascii_case("AS")
+            && tokens.peek().is_some_and(|(_, next)| *next == "(")
+        {
+            tokens.next();
+            let mut expression_depth = 1_usize;
+            while let Some((end, part)) = tokens.next() {
+                match part {
+                    "(" => expression_depth += 1,
+                    ")" => expression_depth -= 1,
+                    _ => {}
+                }
+                if expression_depth == 0 {
+                    let mut end = end + 1;
+                    if let Some((offset, mode)) = tokens.peek()
+                        && (mode.eq_ignore_ascii_case("STORED")
+                            || mode.eq_ignore_ascii_case("VIRTUAL"))
+                    {
+                        end = *offset + mode.len();
+                    }
+                    return Some(column_sql[start..end].to_string());
+                }
+            }
+            return None;
+        }
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn sqlite_index_terms(sql: &str) -> Option<&str> {
+    let mut tokens = sqlite_schema_tokens(sql).filter(|(_, token)| *token != ";");
+    let (start, _) = tokens.find(|(_, token)| *token == "(")?;
+    let (end, last) = tokens.last()?;
+    Some(&sql[start..end + last.len()])
+}
+
+fn sqlite_plain_index(terms: &str, columns: &[String]) -> bool {
+    let mut tokens = sqlite_schema_tokens(terms).map(|(_, token)| token);
+    for (ordinal, column) in columns.iter().enumerate() {
+        if tokens.next() != Some(if ordinal == 0 { "(" } else { "," })
+            || !tokens
+                .next()
+                .is_some_and(|token| unquote_sqlite_ident(token).eq_ignore_ascii_case(column))
+        {
+            return false;
+        }
+    }
+    tokens.next() == Some(")") && tokens.next().is_none()
+}
+
+fn parse_table_from_create_sql(table_name: &str, create_sql: &str) -> sqlmodel_schema::TableInfo {
     let mut columns = Vec::new();
     let mut primary_key = Vec::new();
     let mut unique_constraints = Vec::new();
+    let tokens: Vec<_> = sqlite_schema_tokens(create_sql).collect();
+    let open = tokens.iter().find(|(_, token)| *token == "(");
+    let close = tokens.iter().rev().find(|(_, token)| *token == ")");
 
-    if let Some(open) = create_sql.find('(')
-        && let Some(close) = create_sql.rfind(')')
+    if let (Some((open, _)), Some((close, _))) = (open, close)
         && close > open
     {
-        let body = &create_sql[open + 1..close];
+        let body = &create_sql[*open + 1..*close];
         for item in split_top_level_commas(body) {
             let upper = item.to_ascii_uppercase();
             let trimmed_upper = upper.trim_start();
@@ -870,17 +1067,24 @@ fn parse_table_from_create_sql(
                 continue;
             }
 
-            let tokens: Vec<&str> = item.split_whitespace().collect();
+            let tokens: Vec<&str> = sqlite_schema_tokens(item).map(|(_, token)| token).collect();
             if tokens.len() < 2 {
                 continue;
             }
             let col_name = unquote_sqlite_ident(tokens[0]);
-            let raw_type = tokens[1].trim_end_matches(',').to_ascii_uppercase();
-            let inline_pk = trimmed_upper.contains(" PRIMARY KEY");
-            let inline_auto = trimmed_upper.contains("AUTOINCREMENT");
-            let inline_unique =
-                trimmed_upper.ends_with(" UNIQUE") || trimmed_upper.contains(" UNIQUE ");
-            let nullable = !trimmed_upper.contains("NOT NULL");
+            let raw_type = tokens[1].to_ascii_uppercase();
+            let inline_pk = tokens.windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case("PRIMARY") && pair[1].eq_ignore_ascii_case("KEY")
+            });
+            let inline_auto = tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("AUTOINCREMENT"));
+            let inline_unique = tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("UNIQUE"));
+            let nullable = !tokens.windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case("NOT") && pair[1].eq_ignore_ascii_case("NULL")
+            });
             if inline_pk && !primary_key.contains(&col_name) {
                 primary_key.push(col_name.clone());
             }
@@ -896,8 +1100,8 @@ fn parse_table_from_create_sql(
                 name: col_name,
                 parsed_type: sqlmodel_schema::ParsedSqlType::parse(&raw_type),
                 sql_type: raw_type,
-                sqlite_collation: None,
-                sqlite_generated: None,
+                sqlite_collation: sqlite_column_collation(item),
+                sqlite_generated: sqlite_generated_clause(item),
                 mysql: None,
                 postgres: None,
                 nullable,
@@ -914,30 +1118,15 @@ fn parse_table_from_create_sql(
             col.primary_key = true;
         }
     }
-
-    for idx_sql in index_sqls {
-        let upper = idx_sql.to_ascii_uppercase();
-        if upper.contains("CREATE UNIQUE INDEX") {
-            let cols = parse_ident_list_in_parens(idx_sql);
-            if !cols.is_empty()
-                && !unique_constraints
-                    .iter()
-                    .any(|existing| existing.columns == cols)
-            {
-                unique_constraints.push(sqlmodel_schema::UniqueConstraintInfo {
-                    name: None,
-                    columns: cols,
-                    postgres: None,
-                    sqlite_key_collations: Vec::new(),
-                });
-            }
-        }
-    }
-
     let sqlite_autoincrement = primary_key.len() == 1
         && columns
             .iter()
             .any(|col| col.name == primary_key[0] && col.auto_increment);
+    let suffix: Vec<_> = close.map_or_else(Vec::new, |(offset, _)| {
+        sqlite_schema_tokens(&create_sql[*offset + 1..])
+            .map(|(_, token)| token)
+            .collect()
+    });
 
     sqlmodel_schema::TableInfo {
         name: table_name.to_string(),
@@ -949,11 +1138,192 @@ fn parse_table_from_create_sql(
         indexes: Vec::new(),
         comment: None,
         sqlite_autoincrement,
-        sqlite_strict: false,
-        sqlite_without_rowid: false,
+        sqlite_strict: suffix
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("STRICT")),
+        sqlite_without_rowid: suffix.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case("WITHOUT") && pair[1].eq_ignore_ascii_case("ROWID")
+        }),
         sqlite_inline_desc_pk: None,
         sqlite_conflict_policies: Default::default(),
     }
+}
+
+fn schema_metadata_error(reason: impl Into<String>) -> AdapterError {
+    AdapterError::ConfigValidationFailed {
+        reason: reason.into(),
+    }
+}
+
+fn introspect_connection_indexes(
+    connection: &Connection,
+    table: &mut sqlmodel_schema::TableInfo,
+) -> Result<(), AdapterError> {
+    let pragma = format!(
+        "PRAGMA index_list(\"{}\");",
+        table.name.replace('"', "\"\"")
+    );
+    let rows = connection
+        .query(&pragma)
+        .map_err(|err| schema_metadata_error(format!("query indexes for {}: {err}", table.name)))?;
+    // PRAGMA supplies constraint-backed indexes as well as standalone indexes.
+    // A CREATE TABLE parser alone cannot prove that either exists.
+    table.unique_constraints.clear();
+    table.indexes.clear();
+    for row in rows {
+        let values = row.values();
+        let (
+            Some(SqliteValue::Text(name)),
+            Some(SqliteValue::Integer(unique)),
+            Some(SqliteValue::Text(origin)),
+        ) = (values.get(1), values.get(2), values.get(3))
+        else {
+            return Err(schema_metadata_error(format!(
+                "invalid index metadata for {}",
+                table.name
+            )));
+        };
+        if origin.as_ref() == "pk" {
+            continue; // Ordered primary-key columns come from table_xinfo.
+        }
+        let constraint_backed = origin.as_ref() == "u";
+        if !constraint_backed && origin.as_ref() != "c" {
+            return Err(schema_metadata_error(format!(
+                "unknown index origin {origin} for {}.{name}",
+                table.name
+            )));
+        }
+        let info_sql = format!("PRAGMA index_xinfo(\"{}\");", name.replace('"', "\"\""));
+        let info_rows = connection.query(&info_sql).map_err(|err| {
+            schema_metadata_error(format!("query index {}.{name}: {err}", table.name))
+        })?;
+        if info_rows.is_empty() {
+            return Err(schema_metadata_error(format!(
+                "missing key metadata for index {}.{name}",
+                table.name
+            )));
+        }
+        let mut ordered_columns = Vec::new();
+        for info in info_rows {
+            let fields = info.values();
+            match fields.get(5) {
+                Some(SqliteValue::Integer(0)) => continue, // Auxiliary row locator.
+                Some(SqliteValue::Integer(1)) => {}
+                _ => {
+                    return Err(schema_metadata_error(format!(
+                        "invalid key metadata for index {}.{name}",
+                        table.name
+                    )));
+                }
+            }
+            let (Some(SqliteValue::Integer(ordinal)), Some(column)) =
+                (fields.first(), fields.get(2))
+            else {
+                return Err(schema_metadata_error(format!(
+                    "invalid column metadata for index {}.{name}",
+                    table.name
+                )));
+            };
+            let column = match column {
+                SqliteValue::Text(column) => column.to_string(),
+                SqliteValue::Null if !constraint_backed => continue, // Expression retained below.
+                _ => {
+                    return Err(schema_metadata_error(format!(
+                        "invalid key column for index {}.{name}",
+                        table.name
+                    )));
+                }
+            };
+            let Some(SqliteValue::Text(collation)) = fields.get(4) else {
+                return Err(schema_metadata_error(format!(
+                    "missing collation for index {}.{name}",
+                    table.name
+                )));
+            };
+            let inherited = if constraint_backed {
+                table
+                    .column(&column)
+                    .and_then(|column| column.sqlite_collation.as_deref())
+                    .unwrap_or("BINARY")
+            } else {
+                "BINARY"
+            };
+            let collation =
+                (!collation.eq_ignore_ascii_case(inherited)).then(|| collation.to_string());
+            ordered_columns.push((*ordinal, column, collation));
+        }
+        ordered_columns.sort_by_key(|(ordinal, _, _)| *ordinal);
+        let (columns, mut sqlite_key_collations): (Vec<_>, Vec<_>) = ordered_columns
+            .into_iter()
+            .map(|(_, column, collation)| (column, collation))
+            .unzip();
+        if sqlite_key_collations.iter().all(Option::is_none) {
+            sqlite_key_collations.clear();
+        }
+        if constraint_backed {
+            if *unique == 0 || columns.is_empty() {
+                return Err(schema_metadata_error(format!(
+                    "invalid unique constraint {}.{name}",
+                    table.name
+                )));
+            }
+            table
+                .unique_constraints
+                .push(sqlmodel_schema::UniqueConstraintInfo {
+                    name: Some(name.to_string()),
+                    columns,
+                    postgres: None,
+                    sqlite_key_collations,
+                });
+            continue;
+        }
+
+        let definitions = connection
+            .query_with_params(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1;",
+                &[SqliteValue::Text(name.clone())],
+            )
+            .map_err(|err| {
+                schema_metadata_error(format!(
+                    "query index definition {}.{name}: {err}",
+                    table.name
+                ))
+            })?;
+        let definition = match definitions.as_slice() {
+            [definition] => match definition.values() {
+                [SqliteValue::Text(sql)] => sql,
+                _ => {
+                    return Err(schema_metadata_error(format!(
+                        "invalid index definition {}.{name}",
+                        table.name
+                    )));
+                }
+            },
+            _ => {
+                return Err(schema_metadata_error(format!(
+                    "missing index definition {}.{name}",
+                    table.name
+                )));
+            }
+        };
+        let terms = sqlite_index_terms(definition).ok_or_else(|| {
+            schema_metadata_error(format!("missing index terms {}.{name}", table.name))
+        })?;
+        // The pinned fsqlite index_list implementation reports partial=0 even
+        // for partial indexes, so preserve catalog predicates and expressions.
+        let sqlite_terms = (!sqlite_plain_index(terms, &columns)).then(|| terms.to_string());
+        table.indexes.push(sqlmodel_schema::IndexInfo {
+            name: name.to_string(),
+            columns,
+            native_terms: None,
+            sqlite_terms,
+            sqlite_key_collations,
+            unique: *unique != 0,
+            index_type: None,
+            primary: false,
+        });
+    }
+    Ok(())
 }
 
 fn introspect_connection_schema(
@@ -963,94 +1333,98 @@ fn introspect_connection_schema(
     let table_rows = connection
         .query(
             "SELECT name, sql FROM sqlite_master
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+             WHERE type = 'table' AND name NOT GLOB 'sqlite_*'
              ORDER BY name ASC;",
         )
-        .map_err(|err| AdapterError::ConfigValidationFailed {
-            reason: format!("query sqlite_master tables: {err}"),
-        })?;
+        .map_err(|err| schema_metadata_error(format!("query sqlite_master tables: {err}")))?;
 
     for row in table_rows {
-        let values = row.values();
-        let Some(SqliteValue::Text(name)) = values.first() else {
-            continue;
+        let [SqliteValue::Text(name), SqliteValue::Text(create_sql)] = row.values() else {
+            return Err(schema_metadata_error(
+                "invalid sqlite_master table metadata",
+            ));
         };
-        let create_sql = match values.get(1) {
-            Some(SqliteValue::Text(sql)) => sql.to_string(),
-            _ => String::new(),
-        };
-        let idx_rows = connection
-            .query_with_params(
-                "SELECT sql FROM sqlite_master
-                 WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL;",
-                &[SqliteValue::Text(name.clone())],
-            )
-            .unwrap_or_default();
-        let index_sqls: Vec<String> = idx_rows
-            .into_iter()
-            .filter_map(|r| match r.values().first() {
-                Some(SqliteValue::Text(s)) => Some(s.to_string()),
-                _ => None,
-            })
-            .collect();
-
-        let mut table_info = parse_table_from_create_sql(name.as_ref(), &create_sql, &index_sqls);
-
-        // Enrich column metadata via PRAGMA table_info when supported by the connection.
-        let pragma_sql = format!("PRAGMA table_info(\"{}\");", name.replace('"', "\"\""));
-        if let Ok(pragma_rows) = connection.query(&pragma_sql)
-            && !pragma_rows.is_empty()
-        {
-            let mut pragma_cols = Vec::new();
-            let mut pk_ordered: Vec<(i64, String)> = Vec::new();
-            for p_row in pragma_rows {
-                let pv = p_row.values();
-                let Some(SqliteValue::Text(col_name)) = pv.get(1) else {
-                    continue;
-                };
-                let col_type = match pv.get(2) {
-                    Some(SqliteValue::Text(t)) => t.to_ascii_uppercase(),
-                    _ => "TEXT".to_string(),
-                };
-                let notnull = match pv.get(3) {
-                    Some(SqliteValue::Integer(n)) => *n != 0,
-                    _ => false,
-                };
-                let pk_ord = match pv.get(5) {
-                    Some(SqliteValue::Integer(pk)) => *pk,
-                    _ => 0,
-                };
-                if pk_ord > 0 {
-                    pk_ordered.push((pk_ord, col_name.to_string()));
-                }
-                let auto_inc = table_info
-                    .column(col_name.as_ref())
-                    .is_some_and(|c| c.auto_increment);
-                pragma_cols.push(sqlmodel_schema::ColumnInfo {
-                    name: col_name.to_string(),
-                    parsed_type: sqlmodel_schema::ParsedSqlType::parse(&col_type),
-                    sql_type: col_type,
-                    sqlite_collation: None,
-                    sqlite_generated: None,
-                    mysql: None,
-                    postgres: None,
-                    nullable: !notnull,
-                    default: None,
-                    primary_key: pk_ord > 0,
-                    auto_increment: auto_inc,
-                    comment: None,
-                });
-            }
-            if !pragma_cols.is_empty() {
-                pk_ordered.sort_by_key(|(ord, _)| *ord);
-                table_info.columns = pragma_cols;
-                table_info.primary_key = pk_ordered.into_iter().map(|(_, col)| col).collect();
-            }
+        let mut table_info = parse_table_from_create_sql(name.as_ref(), create_sql.as_ref());
+        let pragma_sql = format!("PRAGMA table_xinfo(\"{}\");", name.replace('"', "\"\""));
+        let pragma_rows = connection.query(&pragma_sql).map_err(|err| {
+            schema_metadata_error(format!("query column metadata for {name}: {err}"))
+        })?;
+        if pragma_rows.is_empty() {
+            return Err(schema_metadata_error(format!(
+                "missing column metadata for {name}"
+            )));
         }
-
+        let mut pragma_cols = Vec::with_capacity(pragma_rows.len());
+        let mut pk_ordered = Vec::new();
+        for p_row in pragma_rows {
+            let [
+                SqliteValue::Integer(_),
+                SqliteValue::Text(col_name),
+                SqliteValue::Text(col_type),
+                SqliteValue::Integer(notnull),
+                default,
+                SqliteValue::Integer(pk_ord),
+                SqliteValue::Integer(hidden),
+            ] = p_row.values()
+            else {
+                return Err(schema_metadata_error(format!(
+                    "invalid column metadata for {name}"
+                )));
+            };
+            let default = match default {
+                SqliteValue::Null => None,
+                SqliteValue::Text(value) => Some(value.to_string()),
+                _ => {
+                    return Err(schema_metadata_error(format!(
+                        "invalid default for {name}.{col_name}"
+                    )));
+                }
+            };
+            if *pk_ord > 0 {
+                pk_ordered.push((*pk_ord, col_name.to_string()));
+            }
+            let parsed = table_info.column(col_name.as_ref());
+            let auto_increment = parsed.is_some_and(|column| column.auto_increment);
+            let sqlite_collation = parsed.and_then(|column| column.sqlite_collation.clone());
+            let sqlite_generated = match hidden {
+                0 => None,
+                2 | 3 => Some(
+                    parsed
+                        .and_then(|column| column.sqlite_generated.clone())
+                        .ok_or_else(|| {
+                            schema_metadata_error(format!(
+                                "missing generated expression for {name}.{col_name}"
+                            ))
+                        })?,
+                ),
+                _ => {
+                    return Err(schema_metadata_error(format!(
+                        "unsupported hidden column {name}.{col_name}"
+                    )));
+                }
+            };
+            let col_type = col_type.to_ascii_uppercase();
+            pragma_cols.push(sqlmodel_schema::ColumnInfo {
+                name: col_name.to_string(),
+                parsed_type: sqlmodel_schema::ParsedSqlType::parse(&col_type),
+                sql_type: col_type,
+                sqlite_collation,
+                sqlite_generated,
+                mysql: None,
+                postgres: None,
+                nullable: *notnull == 0,
+                default,
+                primary_key: *pk_ord > 0,
+                auto_increment,
+                comment: None,
+            });
+        }
+        pk_ordered.sort_by_key(|(ordinal, _)| *ordinal);
+        table_info.columns = pragma_cols;
+        table_info.primary_key = pk_ordered.into_iter().map(|(_, column)| column).collect();
+        introspect_connection_indexes(connection, &mut table_info)?;
         schema.tables.insert(name.to_string(), table_info);
     }
-
     Ok(schema)
 }
 

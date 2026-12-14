@@ -1816,17 +1816,111 @@ fn describe_schema_operation(op: &sqlmodel_schema::diff::SchemaOperation) -> Str
 
 /// Compare an introspected [`sqlmodel_schema::DatabaseSchema`] against an expected schema.
 ///
-/// Constraint-name-only differences on SQLite auto-generated `sqlite_autoindex_*`
-/// unique constraints are normalized by matching unique column sets before diffing.
+/// SQLite's omitted model collations mean BINARY for qualification, even though
+/// the migration diff treats omitted native policies as requests to preserve
+/// live settings. Audit an explicit clone of that contract without changing the
+/// caller's expected model. Equivalent generated unique indexes and automatic
+/// constraint names are normalized only after their key semantics match.
 pub fn audit_database_schema(
     store_id: &str,
     observed: &sqlmodel_schema::DatabaseSchema,
     expected: &sqlmodel_schema::DatabaseSchema,
 ) -> StoreSchemaAuditReport {
     use sqlmodel_schema::DdlGenerator as _;
+    let mut normalized_expected = expected.clone();
+    if normalized_expected.dialect == sqlmodel_schema::Dialect::Sqlite {
+        for table in normalized_expected.tables.values_mut() {
+            for column in &mut table.columns {
+                column
+                    .sqlite_collation
+                    .get_or_insert_with(|| "BINARY".to_string());
+            }
+            let column_collations: std::collections::BTreeMap<_, _> = table
+                .columns
+                .iter()
+                .map(|column| {
+                    (
+                        column.name.clone(),
+                        column
+                            .sqlite_collation
+                            .clone()
+                            .unwrap_or_else(|| "BINARY".to_string()),
+                    )
+                })
+                .collect();
+            for constraint in &mut table.unique_constraints {
+                constraint.sqlite_key_collations = constraint
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, column)| {
+                        Some(
+                            constraint
+                                .sqlite_key_collations
+                                .get(ordinal)
+                                .cloned()
+                                .flatten()
+                                .or_else(|| column_collations.get(column).cloned())
+                                .unwrap_or_else(|| "BINARY".to_string()),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    }
     let mut normalized_observed = observed.clone();
     for (table_name, obs_table) in &mut normalized_observed.tables {
-        if let Some(exp_table) = expected.tables.get(table_name) {
+        if let Some(exp_table) = normalized_expected.tables.get(table_name) {
+            // SqliteDdlGenerator emits named unique constraints as standalone
+            // CREATE UNIQUE INDEX statements. Match their full-table uniqueness
+            // semantics without hiding partial/expression indexes or duplicates.
+            let mut standalone_indexes = Vec::with_capacity(obs_table.indexes.len());
+            for index in obs_table.indexes.drain(..) {
+                let equivalent_unique = if index.unique
+                    && index.native_terms.is_none()
+                    && index.sqlite_terms.is_none()
+                    && !exp_table
+                        .indexes
+                        .iter()
+                        .any(|expected| expected.name == index.name)
+                    && !obs_table
+                        .unique_constraints
+                        .iter()
+                        .any(|constraint| constraint.columns == index.columns)
+                {
+                    exp_table.unique_constraints.iter().find(|constraint| {
+                        constraint.columns == index.columns
+                            && constraint.columns.iter().enumerate().all(|(ordinal, _)| {
+                                let actual = index
+                                    .sqlite_key_collations
+                                    .get(ordinal)
+                                    .and_then(Option::as_deref)
+                                    .unwrap_or("BINARY");
+                                let expected = constraint
+                                    .sqlite_key_collations
+                                    .get(ordinal)
+                                    .and_then(Option::as_deref)
+                                    .unwrap_or("BINARY");
+                                actual.eq_ignore_ascii_case(expected)
+                            })
+                    })
+                } else {
+                    None
+                };
+                if let Some(constraint) = equivalent_unique {
+                    obs_table
+                        .unique_constraints
+                        .push(sqlmodel_schema::UniqueConstraintInfo {
+                            name: constraint.name.clone(),
+                            columns: index.columns,
+                            postgres: None,
+                            sqlite_key_collations: constraint.sqlite_key_collations.clone(),
+                        });
+                } else {
+                    standalone_indexes.push(index);
+                }
+            }
+            obs_table.indexes = standalone_indexes;
             for obs_uk in &mut obs_table.unique_constraints {
                 if let Some(exp_uk) = exp_table
                     .unique_constraints
@@ -1839,17 +1933,79 @@ pub fn audit_database_schema(
         }
     }
 
-    let diff = sqlmodel_schema::diff::schema_diff(&normalized_observed, expected);
+    let mut diff = sqlmodel_schema::diff::schema_diff(&normalized_observed, &normalized_expected);
+    if normalized_expected.dialect == sqlmodel_schema::Dialect::Sqlite {
+        // The migration diff preserves SQLite allocator policy. Qualification
+        // must reject a changed AUTOINCREMENT contract even when the remaining
+        // column metadata is identical; applying that change needs a migration.
+        for (table_name, expected_table) in &normalized_expected.tables {
+            let Some(observed_table) = normalized_observed.table(table_name) else {
+                continue;
+            };
+            for expected_column in &expected_table.columns {
+                let Some(observed_column) = observed_table.column(&expected_column.name) else {
+                    continue;
+                };
+                if observed_column.auto_increment != expected_column.auto_increment
+                    && !diff.operations.iter().any(|operation| {
+                        matches!(
+                            operation,
+                            sqlmodel_schema::diff::SchemaOperation::UnsupportedSqliteColumn {
+                                table,
+                                column,
+                            } if table == table_name && column == &expected_column.name
+                        )
+                    })
+                {
+                    diff.operations.push(
+                        sqlmodel_schema::diff::SchemaOperation::UnsupportedSqliteColumn {
+                            table: table_name.clone(),
+                            column: expected_column.name.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
     let mut expected_tables: Vec<String> = expected.tables.keys().cloned().collect();
     expected_tables.sort();
     let mut observed_tables: Vec<String> = normalized_observed.tables.keys().cloned().collect();
     observed_tables.sort();
 
-    let operations_summary: Vec<String> = diff
-        .operations
-        .iter()
-        .map(describe_schema_operation)
-        .collect();
+    let operations_summary: Vec<String> =
+        diff.operations
+            .iter()
+            .map(|operation| {
+                if let sqlmodel_schema::diff::SchemaOperation::UnsupportedSqliteColumn {
+                    table,
+                    column,
+                } = operation
+                    && let (Some(actual), Some(expected)) = (
+                        normalized_observed
+                            .table(table)
+                            .and_then(|table| table.column(column)),
+                        normalized_expected
+                            .table(table)
+                            .and_then(|table| table.column(column)),
+                    )
+                {
+                    if actual.auto_increment != expected.auto_increment {
+                        return format!(
+                            "column_auto_increment_drift:{table}.{column}:{}->{}",
+                            actual.auto_increment, expected.auto_increment
+                        );
+                    }
+                    let actual = actual.sqlite_collation.as_deref().unwrap_or("BINARY");
+                    let expected = expected.sqlite_collation.as_deref().unwrap_or("BINARY");
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return format!(
+                            "column_collation_drift:{table}.{column}:{actual}->{expected}"
+                        );
+                    }
+                }
+                describe_schema_operation(operation)
+            })
+            .collect();
     let remediation_ddl = sqlmodel_schema::SqliteDdlGenerator.generate_all(&diff.operations);
     let is_drift_free = diff.is_empty();
 
@@ -3062,8 +3218,13 @@ mod tests {
         }
         let ddl = canonical_domain_sqlite_ddl();
         assert_eq!(ddl.len(), 21);
-        let audit = audit_database_schema("canonical_21", &schema, &schema);
-        assert!(audit.is_drift_free);
+        let audit = crate::storage::durable_adapter::DurableFrankensqliteAdapter::audit_materialized_schema(
+            "canonical_21",
+            &ddl,
+            &schema,
+        )
+        .expect("generated domain DDL must execute and introspect");
+        assert!(audit.is_drift_free, "{:?}", audit.operations_summary);
         assert_eq!(audit.event_code, EVENT_SQLMODEL_ROUND_TRIP_PASS);
         assert_eq!(audit.operation_count, 0);
     }
