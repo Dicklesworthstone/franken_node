@@ -143,6 +143,17 @@ class TestLoadRegistry(unittest.TestCase):
         registry = scanner.load_registry()
         self.assertGreater(len(registry), 0)
 
+    def test_pending_high_value_entry_is_not_certified_low(self):
+        registry = scanner.load_registry()
+        rows = scanner._scan_text(
+            Path("server.js"),
+            "const fs = require('fs'); fs.readFile('a', ()=>{}); const http = require('http'); http.createServer(()=>{});",
+            registry,
+        )
+        by_api = {(r["api_family"], r["api_name"]): r for r in rows}
+        self.assertEqual(by_api[("fs", "readFile")]["risk_level"], "low")
+        self.assertEqual(by_api[("http", "createServer")]["risk_level"], "high")
+
 
 class TestSelfTest(unittest.TestCase):
     def test_self_test_passes(self):

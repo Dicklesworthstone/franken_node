@@ -461,3 +461,24 @@ fn optional_native_dependency_blocks_manifest_only_projects() {
     );
     assert!(scan_project_at(root.path().join("absent"), "fixed").is_err());
 }
+
+#[test]
+fn pending_and_below_fixture_floor_high_value_api_stays_high_risk() {
+    let root = tempdir().unwrap();
+    std::fs::write(
+        root.path().join("server.js"),
+        "const http = require('http');\nhttp.createServer((req, res) => res.end('ok'));\n",
+    )
+    .unwrap();
+    let report = scan_project_at(root.path(), "2026-05-13T00:00:00Z").expect("scan");
+    let create_server = report
+        .api_usage
+        .iter()
+        .find(|u| u.api_family == "http" && u.api_name == "createServer")
+        .expect("http.createServer usage");
+    assert_eq!(create_server.risk_level, RiskLevel::High);
+    assert_eq!(
+        report.summary.migration_readiness,
+        MigrationReadiness::Partial
+    );
+}

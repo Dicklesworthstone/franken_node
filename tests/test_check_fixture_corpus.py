@@ -100,6 +100,59 @@ class TestRegistryAlignment(unittest.TestCase):
         result = cfc.check_registry_alignment(fixtures)
         self.assertEqual(result["status"], "PASS")
         self.assertEqual(len(result["details"]["missing"]), 0)
+        self.assertEqual(len(result["details"]["broken_corpus_bindings"]), 0)
+        self.assertGreaterEqual(len(result["details"]["corpus_covered"]), 16)
+        self.assertGreaterEqual(len(result["details"]["diverged_unsafe"]), 6)
+
+    def test_broken_corpus_fixture_id_fails(self):
+        import json
+        import tempfile
+
+        fake_registry = {
+            "schema_version": "1.0",
+            "behaviors": [
+                {
+                    "id": "compat:fs:readFile",
+                    "api_family": "fs",
+                    "api_name": "readFile",
+                    "band": "core",
+                    "fixture_ref": "crates/franken-node/tests/fixtures/compat_corpus/fs/manifest.json",
+                    "fixture_ids": ["tc::fs::999999"],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = Path(tmp) / "reg.json"
+            reg_path.write_text(json.dumps(fake_registry))
+            with patch.object(cfc, "REGISTRY_PATH", reg_path):
+                result = cfc.check_registry_alignment([])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertEqual(len(result["details"]["broken_corpus_bindings"]), 1)
+
+    def test_unlinked_unsafe_behavior_fails(self):
+        import json
+        import tempfile
+
+        fake_registry = {
+            "schema_version": "1.0",
+            "behaviors": [
+                {
+                    "id": "compat:unsafe:unlinked",
+                    "api_family": "unsafe",
+                    "api_name": "unlinked",
+                    "band": "unsafe",
+                    "oracle_status": "not-applicable",
+                    "divergence_ids": ["DIV-999"],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = Path(tmp) / "reg.json"
+            reg_path.write_text(json.dumps(fake_registry))
+            with patch.object(cfc, "REGISTRY_PATH", reg_path):
+                result = cfc.check_registry_alignment([])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertIn("unsafe:unlinked", result["details"]["missing"])
 
 
 if __name__ == "__main__":

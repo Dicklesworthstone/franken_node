@@ -102,3 +102,20 @@ def test_ledger_json_content():
     assert len(data["entries"]) >= MIN_DIVERGENCE_ENTRIES
     # Verify first entry has rationale
     assert len(data["entries"][0]["rationale"]) > 10
+
+
+def test_divergence_behavior_bindings_and_signatures_reject_null_and_tamper():
+    from check_divergence_ledger import check_behavior_id_bindings, check_signed_divergences
+
+    assert check_behavior_id_bindings()["status"] == "PASS"
+    assert check_signed_divergences()["status"] == "PASS"
+
+    data, _ = load_ledger()
+    tampered_null = {"schema_version": "1.0", "entries": [dict(e) for e in data["entries"]]}
+    tampered_null["entries"][0]["behavior_id"] = None
+    assert check_behavior_id_bindings(ledger_data=tampered_null)["status"] == "FAIL"
+
+    tampered_sig = {"schema_version": "1.0", "entries": [dict(e) for e in data["entries"]]}
+    tampered_sig["entries"][0]["rationale"] = "altered rationale without re-signing"
+    assert check_signed_divergences(ledger_data=tampered_sig)["status"] == "FAIL"
+

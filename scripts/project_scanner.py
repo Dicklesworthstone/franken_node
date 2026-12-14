@@ -270,6 +270,8 @@ def load_registry() -> dict:
         lookup[key] = {
             "band": entry.get("band", "unknown"),
             "shim_type": entry.get("shim_type", "unknown"),
+            "oracle_status": entry.get("oracle_status"),
+            "implementation_scope": entry.get("implementation_scope"),
         }
     return lookup
 
@@ -308,6 +310,16 @@ def _scan_text(filepath: Path, text: str, registry: dict) -> list[dict]:
             reg_entry = registry.get((family, api_name), {})
             band = reg_entry.get("band")
             impl_status = reg_entry.get("shim_type")
+            is_policy_unsafe = (
+                band == "unsafe"
+                or reg_entry.get("implementation_scope") == "policy_diverged_unsafe"
+            )
+            effective_impl = (
+                None
+                if reg_entry.get("oracle_status") == "pending"
+                or reg_entry.get("implementation_scope") == "actual_stub"
+                else impl_status
+            )
             results.append({
                 "api_family": family,
                 "api_name": api_name,
@@ -315,7 +327,7 @@ def _scan_text(filepath: Path, text: str, registry: dict) -> list[dict]:
                 "line_number": None,
                 "band": band,
                 "impl_status": impl_status,
-                "risk_level": classify_risk(band, impl_status),
+                "risk_level": classify_risk(band, effective_impl, is_unsafe=is_policy_unsafe),
             })
 
     for name, pattern in UNSAFE_PATTERNS:

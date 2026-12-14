@@ -188,6 +188,8 @@ pub struct VerificationSummary {
 pub struct RegistryEntry {
     pub band: Option<String>,
     pub shim_type: Option<String>,
+    pub oracle_status: Option<String>,
+    pub implementation_scope: Option<String>,
 }
 
 pub type CompatibilityRegistry = BTreeMap<(String, String), RegistryEntry>;
@@ -245,6 +247,14 @@ fn parse_registry(path: &Path, text: &str) -> Result<CompatibilityRegistry, Proj
                         .map(ToString::to_string),
                     shim_type: entry
                         .get("shim_type")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    oracle_status: entry
+                        .get("oracle_status")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    implementation_scope: entry
+                        .get("implementation_scope")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                 },
@@ -383,13 +393,27 @@ pub fn scan_text(
         let entry = registry.get(&(family.to_owned(), name.to_owned()));
         let mut band = entry.and_then(|e| e.band.clone());
         let impl_status = entry.and_then(|e| e.shim_type.clone());
+        let is_policy_unsafe = band.as_deref() == Some("unsafe")
+            || entry.and_then(|e| e.implementation_scope.as_deref())
+                == Some("policy_diverged_unsafe");
+        let effective_impl_status = if matches!(
+            entry.and_then(|e| e.oracle_status.as_deref()),
+            Some("pending")
+        ) || matches!(
+            entry.and_then(|e| e.implementation_scope.as_deref()),
+            Some("actual_stub")
+        ) {
+            None
+        } else {
+            impl_status.as_deref()
+        };
         let risk_level = match family {
             "unsafe" => {
                 band = Some("unsafe".to_owned());
                 RiskLevel::Critical
             }
             "unresolved" => RiskLevel::High,
-            _ => classify_risk(band.as_deref(), impl_status.as_deref(), false),
+            _ => classify_risk(band.as_deref(), effective_impl_status, is_policy_unsafe),
         };
         results.push(ApiUsage {
             api_family: family.to_owned(),
@@ -1110,6 +1134,8 @@ mod tests {
                 RegistryEntry {
                     band: Some("core".to_string()),
                     shim_type: Some("stub".to_string()),
+                    oracle_status: Some("pending".to_string()),
+                    implementation_scope: Some("actual_stub".to_string()),
                 },
             ),
             (
@@ -1117,6 +1143,8 @@ mod tests {
                 RegistryEntry {
                     band: Some("core".to_string()),
                     shim_type: Some("native".to_string()),
+                    oracle_status: Some("validated".to_string()),
+                    implementation_scope: Some("measured_subset".to_string()),
                 },
             ),
             (
@@ -1124,6 +1152,8 @@ mod tests {
                 RegistryEntry {
                     band: Some("core".to_string()),
                     shim_type: Some("stub".to_string()),
+                    oracle_status: Some("pending".to_string()),
+                    implementation_scope: Some("actual_stub".to_string()),
                 },
             ),
             (
@@ -1131,6 +1161,8 @@ mod tests {
                 RegistryEntry {
                     band: Some("high-value".to_string()),
                     shim_type: Some("stub".to_string()),
+                    oracle_status: Some("pending".to_string()),
+                    implementation_scope: Some("actual_stub".to_string()),
                 },
             ),
         ])
