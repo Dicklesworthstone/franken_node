@@ -6361,6 +6361,22 @@ expose either variable. With `--capture-replay`, the host effect transcript
 can contain the value returned by a read. Use non-secret inputs for
 reproducible examples and protect replay artifacts accordingly.
 
+Packages often check for an environment before they read a setting. In
+`if (typeof process === 'object' && process.env) void process.env.EXAMPLE_MODE`,
+the first two tests inspect the shape of the guest runtime. The compiler
+sends the result of the second lookup directly to a conditional jump.
+Neither test asks the host for a value. If both succeed, the body makes
+one named read, which requires the same permission and produces the same
+record as a standalone read. A short circuit before that read leaves no
+entry for it in the transcript.
+
+The distinction depends on how the expression is used. A branch consumes
+its input immediately. In `const settings = process.env || {}` the object
+could escape into `settings`, so the branch rule cannot apply. Assigning,
+passing or enumerating the ambient environment remains outside the grant.
+An ordinary parameter called `process` follows JavaScript lookup rules,
+including any getters defined by the caller.
+
 ### Check the settings supplied to the engine
 
 Native dispatch reports expose `invocation_settings`: the parser budgets,

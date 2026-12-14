@@ -5895,7 +5895,41 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
 }
 
 #[test]
+fn native_environment_tests_do_not_give_the_guest_an_environment_object() {
+    let (_, run) = run_app(
+        "let i=0; while(process.env && i<3) ++i; console.log(i, !process.env ? 1 : 0);",
+        &["--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
+    let report = last_json_document(&run.stdout);
+    assert_eq!(report["dispatch"]["captured_output"]["stdout"], "3 0\n");
+    assert_eq!(report["dispatch"]["host_effect_ledger"]["effect_count"], 0);
+
+    for (source, message) in [
+        (
+            "if(process.env && process.env.MODE){}",
+            "capability denied: env_read",
+        ),
+        (
+            "if(process.env){} const env=process.env;",
+            "ambient authority violation",
+        ),
+        (
+            "const result=process.env ? process.env : null;",
+            "ambient authority violation",
+        ),
+    ] {
+        let (_, refusal) = run_app(source, &["--console-only"]);
+        assert_ne!(refusal.exit_code, Some(0), "{source}");
+        assert!(refusal.stdout.is_empty(), "{}", refusal.stdout);
+        assert!(refusal.stderr.contains(message), "{}", refusal.stderr);
+    }
+}
+
+#[test]
 fn named_process_environment_allowlist_is_exact_and_replayable() {
+    use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
+
     const ALLOWED_NAME: &str = "FRANKEN_NODE_E2E_ALLOWED_ENV";
     const ALLOWED_VALUE: &str = "captured-compat-value";
     const UNLISTED_NAME: &str = "FRANKEN_NODE_E2E_UNLISTED_ENV";
@@ -5908,6 +5942,8 @@ fn named_process_environment_allowlist_is_exact_and_replayable() {
          void process.env.FRANKEN_NODE_E2E_UNLISTED_ENV;\n\
          void process.env.FRANKEN_NATIVE_CACHE;\n\
          void process.env.FRANKEN_NATIVE_CACHE_DIR;\n\
+         if (typeof process === 'object' && process.env) void process.env.FRANKEN_NODE_E2E_ALLOWED_ENV;\n\
+         if (false && process.env && process.env.FRANKEN_NODE_E2E_SKIPPED) throw 1;\n\
          console.log('environment-snapshot-complete');\n",
     )
     .expect("write environment fixture");
@@ -5989,9 +6025,18 @@ fn named_process_environment_allowlist_is_exact_and_replayable() {
     );
     assert!(!transcript.contains("forged-value"), "{transcript}");
     assert!(
+        !transcript.contains("FRANKEN_NODE_E2E_SKIPPED"),
+        "{transcript}"
+    );
+    assert_eq!(report["dispatch"]["host_effect_ledger"]["effect_count"], 5);
+    assert!(
         !transcript.contains(UNLISTED_VALUE),
         "unlisted host values must never enter guest/replay inputs: {transcript}"
     );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
 }
 
 #[test]
