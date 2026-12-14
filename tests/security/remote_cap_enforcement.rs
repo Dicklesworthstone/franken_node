@@ -258,11 +258,25 @@ fn spawn_osv_observer_server() -> (String, Arc<Mutex<usize>>, std::thread::JoinH
     (format!("{address}/query"), request_count, handle)
 }
 
+fn explicit_fixture_trust_config() -> &'static str {
+    // Production config validation enforces fail-closed boundaries for both
+    // `trust.registry_signing_key` and `security.authorized_api_keys`. Provide
+    // the deterministic fixture key matching `TrustCardRegistry::default()` so
+    // CLI tests exercise the RemoteCap gate rather than failing config load.
+    concat!(
+        "profile = \"balanced\"\n\n",
+        "[trust]\n",
+        "registry_signing_key = \"ZnJhbmtlbi1ub2RlLXRydXN0LWNhcmQtcmVnaXN0cnkta2V5LXYx\"\n\n",
+        "[security]\n",
+        "authorized_api_keys = [\"fnode-fixture-remote-cap-enforcement\"]\n",
+    )
+}
+
 fn seeded_fixture_trust_workspace() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(
         dir.path().join("franken_node.toml"),
-        "profile = \"balanced\"\n",
+        explicit_fixture_trust_config(),
     )
     .expect("write config");
 
@@ -437,7 +451,7 @@ fn write_remotecap_token(path: &Path, cap: &frankenengine_node::security::remote
 fn write_scannable_trust_workspace(workspace: &std::path::Path) {
     fs::write(
         workspace.join("franken_node.toml"),
-        "profile = \"balanced\"\n",
+        explicit_fixture_trust_config(),
     )
     .expect("write config");
     fs::write(
@@ -483,6 +497,7 @@ fn full_scope() -> RemoteScope {
         ],
         vec![
             "http://api.example.com".to_string(),
+            "http://api.example.com:443".to_string(),
             "http://egress.example.com".to_string(),
             "https://egress.example.com".to_string(),
             "https://api.example.com".to_string(),
@@ -1229,7 +1244,7 @@ fn ssrf_policy_denies_private_dns_answer_for_public_hostname() {
 fn osv_trust_sync_network_egress_requires_authorization() {
     init_test_tracing();
 
-    let secret = "osv-test-secret";
+    let secret = "osv-trust-sync-remote-cap-secret";
     let workspace = seeded_fixture_trust_workspace();
     tracing::info!(
         phase = "workspace_seeded",

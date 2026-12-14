@@ -973,6 +973,78 @@ fn validate_endpoint_prefix_lexical(prefix: &str) -> Result<&str, String> {
             prefix
         ));
     }
+    if authority.contains('@') {
+        return Err(format!(
+            "endpoint prefix '{}' must not include userinfo",
+            prefix
+        ));
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, rest)) = after_open.split_once(']') else {
+            return Err(format!(
+                "endpoint prefix '{}' has an unclosed IPv6 host literal",
+                prefix
+            ));
+        };
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "endpoint prefix '{}' has an invalid IPv6 host '{}'",
+                prefix, ipv6_host
+            ));
+        }
+        if rest.is_empty() {
+            (ipv6_host, None)
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            (ipv6_host, Some(port_str))
+        } else {
+            return Err(format!(
+                "endpoint prefix '{}' has malformed authority '{}'",
+                prefix, authority
+            ));
+        }
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(format!(
+                "endpoint prefix '{}' has malformed host brackets",
+                prefix
+            ));
+        }
+        match authority.split_once(':') {
+            Some((host, port_str)) => {
+                if port_str.contains(':') {
+                    return Err(format!(
+                        "endpoint prefix '{}' has malformed authority '{}'",
+                        prefix, authority
+                    ));
+                }
+                (host, Some(port_str))
+            }
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(format!(
+            "endpoint prefix '{}' has no domain after scheme",
+            prefix
+        ));
+    }
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "endpoint prefix '{}' has invalid port '{}'",
+                prefix, port_str
+            ));
+        }
+        let port = port_str.parse::<u16>().map_err(|_| {
+            format!(
+                "endpoint prefix '{}' has out-of-range port '{}'",
+                prefix, port_str
+            )
+        })?;
+        if port == 0 {
+            return Err(format!("endpoint prefix '{}' has invalid port 0", prefix));
+        }
+    }
     if prefix.contains('#') {
         return Err(format!(
             "endpoint prefix '{}' must not include a fragment",
