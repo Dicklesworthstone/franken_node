@@ -5623,8 +5623,23 @@ outside the source trees so the checked-in measurements stay intact.
   jq -s 'group_by([.node_pass, .franken_pass]) | map({
     node: .[0].node_pass, native: .[0].franken_pass, count: length
   })' "$out/cases.jsonl"
+  jq -r 'select(.registry_diagnostic != null) |
+    [.registry_diagnostic, .test_id, .franken_detail] | @tsv' "$out/cases.jsonl"
 )
 ```
+
+**Reading a graph refusal.** A failed case has a short
+`franken_stderr_excerpt`. The first diagnostic can fall beyond the
+240-character cutoff. The runner records that code separately in
+`registry_diagnostic` and counts it once in the summary's
+`registry_diagnostics`. For example, `DYNAMIC_CODE_OR_LOADER` means the
+scanner could not admit a use of dynamic code or a loader into the
+closed graph. Check the cited source before investigating a missing
+package. A null field means there was no recognized leading code.
+
+These counts describe a subset of the failures. A case that stops at
+source admission remains a failure even when it expected a syntax
+error. A parse-negative test requires evidence from the parser.
 
 **How selection works.** The runner reads the metadata at the top of
 each file before running either engine. It groups eligible files by

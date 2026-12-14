@@ -314,6 +314,24 @@ def stage_case(project: Path, number: int, case: dict[str, Any], source: bytes) 
     return entry.relative_to(project).as_posix()
 
 
+def first_registry_diagnostic(diagnostic: str) -> str | None:
+    """Keep the first graph code before truncating a failed case's human excerpt.
+
+    Only the first position is unambiguous. Subsequent text may contain a
+    guest-chosen file name with commas or words that resemble another code.
+    This field explains a failure and is never used to determine a verdict.
+    """
+    match = re.search(
+        r"^(?:Error: )?(?:Engine execution failed during execution: )?"
+        r"Frozen module source admission failed: ERR_MODULE_REGISTRY_INCOMPLETE: "
+        r"source delivery requires a closed, analyzed graph with engine-approved "
+        r"terminal requirements \(diagnostics: ([A-Z][A-Z0-9_]{0,95}) (?:at|in) ",
+        diagnostic,
+        flags=re.MULTILINE,
+    )
+    return match.group(1) if match else None
+
+
 def classify_error(returncode: int | None, stderr: str, stdout: str, timed_out: bool) -> str:
     if timed_out:
         return "timeout"
@@ -872,6 +890,9 @@ def main() -> int:
             "franken_exit_code": fn_rc,
             "franken_timed_out": fn_timed_out,
             "franken_ms": fn_ms,
+            "registry_diagnostic": (
+                first_registry_diagnostic(str(diagnostic)) if not fn_pass and fn_rc == 1 else None
+            ),
             "franken_stderr_excerpt": str(diagnostic).strip()[:240] if not fn_pass else "",
         }
 
@@ -897,6 +918,7 @@ def main() -> int:
         parser.error(str(error))
     by_dir: dict[str, dict[str, Any]] = {}
     failure_categories: Counter[str] = Counter()
+    registry_diagnostics: Counter[str] = Counter()
     node_passed = 0
     franken_passed = 0
     franken_passed_on_node_passed = 0
@@ -927,6 +949,8 @@ def main() -> int:
         else:
             d["franken_failed"] += 1
             failure_categories[r["franken_detail"]] += 1
+            if r["registry_diagnostic"] is not None:
+                registry_diagnostics[r["registry_diagnostic"]] += 1
             if r["franken_timed_out"]:
                 franken_timed_out += 1
                 d["franken_timed_out"] += 1
@@ -998,6 +1022,7 @@ def main() -> int:
             "elapsed_seconds": elapsed_s,
         },
         "failure_categories": dict(failure_categories.most_common()),
+        "registry_diagnostics": dict(registry_diagnostics.most_common()),
         "by_directory": by_dir,
         "case_log_path": str(args.output_jsonl.resolve().relative_to(ROOT))
         if args.output_jsonl.resolve().is_relative_to(ROOT)

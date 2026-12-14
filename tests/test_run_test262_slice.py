@@ -279,6 +279,33 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
         assert not evaluate(case, 1, json.dumps(body), "", False)[0], key
 
 
+def test_registry_diagnostics_distinguish_admission_refusals_without_scoring_them() -> None:
+    intro = (
+        "Error: Engine execution failed during execution: Frozen module source admission failed: "
+        "ERR_MODULE_REGISTRY_INCOMPLETE: source delivery requires a closed, analyzed graph "
+        "with engine-approved terminal requirements (diagnostics: "
+    )
+    message = intro + "DYNAMIC_CODE_OR_LOADER at nested/app.js:14)."
+    assert "DYNAMIC_CODE_OR_LOADER" not in message[:240]
+    assert MOD.first_registry_diagnostic(message) == "DYNAMIC_CODE_OR_LOADER"
+    assert MOD.first_registry_diagnostic(
+        "preliminary report\n" + intro + "INDIRECT_REQUIRE in a, DYNAMIC_CODE_OR_LOADER at b:1)"
+    ) == "INDIRECT_REQUIRE"
+    assert MOD.first_registry_diagnostic("uncaught exception: " + message) is None
+    assert MOD.first_registry_diagnostic(message[:240]) is None
+    assert MOD.first_registry_diagnostic("ERR_MODULE_REGISTRY_INCOMPLETE") is None
+    assert MOD.first_registry_diagnostic(intro + "UNSUPPORTED_MODULE_FORMATTER at-file") is None
+    positive = {"flags": [], "negative": None}
+    negative = {"flags": [], "negative": {"phase": "runtime", "type": "SyntaxError"}}
+    for detail in (message, intro + "INDIRECT_REQUIRE in SyntaxError.js)"):
+        assert MOD.evaluate_outcome(positive, 1, "", detail, False) == (
+            False, "unexpected_error:frozen_module_registry_incomplete"
+        )
+        assert MOD.evaluate_outcome(negative, 1, "", detail, False) == (
+            False, "negative_mismatch:expected_SyntaxError_got_frozen_module_registry_incomplete"
+        )
+
+
 def test_guest_stdout_and_signals_cannot_satisfy_runtime_negatives() -> None:
     case = {"flags": [], "negative": {"phase": "runtime", "type": "TypeError"}}
     assert not MOD.evaluate_outcome(case, 1, "TypeError", "unrelated failure", False)[0]
