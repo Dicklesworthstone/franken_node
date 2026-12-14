@@ -5567,6 +5567,65 @@ fn native_embedded_nul_preserves_code_units_and_replay() {
 }
 
 #[test]
+fn native_class_names_replay_self_references_and_outer_initialization() {
+    assert_script_output_and_replay(
+        "packets.js",
+        r#"class Packet {
+  static encode(data) { return new Packet(data); }
+  constructor(data) { this.data = data; }
+  original() { return Packet; }
+}
+const V1 = Packet;
+const read = () => Packet;
+Packet = class V2 {};
+const saved = V1.encode("record");
+console.log(saved.data, saved.original() === V1, read() === Packet);
+console.log(saved instanceof V1, saved instanceof Packet);"#,
+        "record true true\ntrue false\n",
+    );
+    assert_script_output_and_replay(
+        "class-guards.js",
+        r#"let read, write;
+class Base {}
+class Record extends (read = () => Record, Base) {
+  static { write = () => { Record = 0; }; }
+  static first = Record;
+}
+const Old = Record;
+Record = null;
+console.log(read() === Old, Old.first === Old, Record);
+try { write(); } catch (e) { console.log(e.name); }
+let probe;
+try {
+  probe = () => Later;
+  class Later { static value = probe(); }
+} catch (e) { console.log(e.name); }
+try { probe(); } catch (e) { console.log(e.name); }"#,
+        "true true null\nTypeError\nReferenceError\nReferenceError\n",
+    );
+}
+
+#[test]
+fn native_iterator_descriptors_replay_writes_through_a_frozen_parent() {
+    assert_script_output_and_replay(
+        "labels.js",
+        r#"const base = Iterator.prototype;
+const descriptor = Object.getOwnPropertyDescriptor(base, Symbol.toStringTag);
+Object.freeze(base);
+const child = Object.create(base);
+child[Symbol.toStringTag] = "Stream";
+child.constructor = 17;
+console.log(child[Symbol.toStringTag], child.constructor);
+console.log(base[Symbol.toStringTag], base.constructor === Iterator);
+console.log(descriptor.get.length, descriptor.set.length);
+try { descriptor.set.call(base, "Forbidden"); }
+catch (error) { console.log(error.name); }
+console.log(Object.keys(child).join(","));"#,
+        "Stream 17\nIterator true\n0 1\nTypeError\nconstructor\n",
+    );
+}
+
+#[test]
 fn native_packed_array_search_replays_offsets_and_equality_rules() {
     assert_script_output_and_replay(
         "readings.js",
@@ -6270,6 +6329,38 @@ fn native_passive_function_observations_keep_dynamic_calls_and_loads_guarded() {
     );
     assert_ne!(indirect.exit_code, Some(0), "{}", indirect.stderr);
     assert!(indirect.stdout.is_empty(), "{}", indirect.stdout);
+}
+
+#[test]
+fn native_script_replays_tagged_escape_spelling_and_generator_field_boundaries() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("batch.js"),
+        r#"function inspect(parts) {
+  console.log(parts[0] === undefined, parts.raw[0]);
+}
+inspect`\xg`;
+class Batch {
+  get
+  *rows() { yield 42; }
+}
+const batch = new Batch();
+console.log(Object.hasOwn(batch, "get"), batch.rows().next().value);"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &["run", "batch.js", "--script", "--capture-replay", "--json"],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "true \\xg\ntrue 42\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
 }
 
 #[test]

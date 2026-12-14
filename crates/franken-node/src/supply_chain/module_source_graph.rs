@@ -3645,10 +3645,25 @@ fn recover_javascript_tokens(
     enum Role {
         Name,
         Comment,
+        ClassField {
+            star: usize,
+        },
+        TaggedEscape {
+            start: usize,
+            end: Option<usize>,
+        },
         Resource {
             loop_start: usize,
             name: std::ops::Range<usize>,
         },
+    }
+
+    fn tagged_template(node: Node<'_>) -> bool {
+        node.kind() == "template_string"
+            && node.parent().is_some_and(|call| {
+                call.kind() == "call_expression"
+                    && call.child_by_field_name("arguments") == Some(node)
+            })
     }
 
     fn in_generator(mut token: Node<'_>, budget: &mut Budget) -> Result<bool> {
@@ -3693,6 +3708,33 @@ fn recover_javascript_tokens(
             budget.site()?;
             input[range.clone()].fill(b'x');
             expected.push((range, Role::Name));
+        } else if token.is_error()
+            && source
+                .get(range.clone())
+                .is_some_and(|s| s.starts_with("\\x") || s.starts_with("\\u"))
+            && let Some(error) = token.parent().filter(Node::is_error)
+        {
+            // A substitution immediately after the invalid escape can split
+            // the entire template across unrelated ERROR nodes. In that case
+            // require the opening backtick immediately before this escape
+            // and prove its role in the complete reparse below.
+            let (start, end) =
+                if let Some(template) = error.parent().filter(|n| tagged_template(*n)) {
+                    (template.start_byte(), Some(template.end_byte()))
+                } else if previous[4].kind() == "`" && previous[4].end_byte() == range.start {
+                    (previous[4].start_byte(), None)
+                } else {
+                    return Ok(None);
+                };
+            // A malformed hex escape in a tagged template makes the cooked
+            // segment undefined. For scanning only, use a two-byte identity
+            // escape. Never consume a delimiter, substitution or line break.
+            budget.site()?;
+            input[range.start + 1] = b'!';
+            expected.push((
+                range.start..range.start + 2,
+                Role::TaggedEscape { start, end },
+            ));
         } else if token.kind() == "comment"
             && let Some(raw) = source.get(range.clone())
             && raw.starts_with("/*")
@@ -3726,7 +3768,31 @@ fn recover_javascript_tokens(
                 |first: Node<'_>, second: Node<'_>| first.kind() == "for" && second.kind() == "(";
             let awaited = for_open(lead, start) && text(before) == Some("await");
             let using = (for_open(start, before) || awaited) && text(word) == Some("using");
-            if using && token.kind() == "=" {
+            if token.kind() == "*"
+                && matches!(following.kind(), "get" | "set")
+                && text(following) == Some(following.kind())
+                && following.parent().is_some_and(|method| {
+                    method.kind() == "method_definition"
+                        && method
+                            .parent()
+                            .is_some_and(|body| body.kind() == "class_body")
+                })
+                && source
+                    .get(following.end_byte()..range.start)
+                    .is_some_and(|gap| gap.contains(['\n', '\r', '\u{2028}', '\u{2029}']))
+            {
+                // In a class, get or set followed by a line break and *
+                // is a field followed by a generator. Borrow the final byte
+                // of the inert property name for ASI so even a one-byte
+                // newline retains its original line and column mapping.
+                budget.site()?;
+                let end = following.end_byte() - 1;
+                input[end] = b';';
+                expected.push((
+                    following.start_byte()..end,
+                    Role::ClassField { star: range.start },
+                ));
+            } else if using && token.kind() == "=" {
                 // A resource binding has const's lexical scope and mutability.
                 // Preserve both offsets and every initializer. A line break
                 // in either restricted gap cannot start a declaration.
@@ -3795,6 +3861,38 @@ fn recover_javascript_tokens(
         }
         match role {
             Role::Comment if token.kind() == "comment" => {}
+            Role::TaggedEscape { start, end }
+                if token.kind() == "escape_sequence"
+                    && token.parent().is_some_and(|parent| {
+                        tagged_template(parent)
+                            && parent.start_byte() == start
+                            && end.is_none_or(|end| end == parent.end_byte())
+                    }) => {}
+            Role::ClassField { star } if token.kind() == "property_identifier" => {
+                let Some(field) = token.parent().filter(|field| {
+                    field.kind() == "field_definition"
+                        && field.child_by_field_name("property") == Some(token)
+                        && field.end_byte() == range.end
+                }) else {
+                    return Ok(None);
+                };
+                let Some(body) = field.parent().filter(|body| body.kind() == "class_body") else {
+                    return Ok(None);
+                };
+                if !body
+                    .descendant_for_byte_range(star, star + 1)
+                    .is_some_and(|marker| {
+                        marker.kind() == "*"
+                            && marker.parent().is_some_and(|method| {
+                                method.kind() == "method_definition"
+                                    && method.start_byte() == star
+                                    && method.parent() == Some(body)
+                            })
+                    })
+                {
+                    return Ok(None);
+                }
+            }
             Role::Name
                 if matches!(token.kind(), "identifier" | "statement_identifier")
                     && (source.get(range) != Some("yield") || !in_generator(token, budget)?) => {}
@@ -4068,6 +4166,10 @@ fn scan(
         && language == SourceLanguage::JavaScript
         && (input.contains("yield")
             || input.contains("/*")
+            || (input.contains("class")
+                && input.contains('*')
+                && (input.contains("get") || input.contains("set")))
+            || (input.contains('`') && (input.contains("\\x") || input.contains("\\u")))
             || (input.contains("for") && (input.contains("using") || input.contains("async"))))
         && let Some(reparsed) = recover_javascript_tokens(parser, &tree, &input, budget)?
     {
@@ -11128,6 +11230,40 @@ console.log(require(request));
     }
 
     #[test]
+    fn class_generator_boundaries_and_tagged_escapes_keep_every_request() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports = 42;");
+        for source in [
+            "class C { get\n *items(){ yield require('./dep.cjs'); } }",
+            "class C { static set\r\n *items(){ yield require('./dep.cjs'); } }",
+            "class C { get\n *[require('./dep.cjs')]() {} }",
+            r#"tag`\xg`; require('./dep.cjs');"#,
+            r#"tag`\u{g`; require('./dep.cjs');"#,
+            r#"tag`\u00g${require('./dep.cjs')}`;"#,
+        ] {
+            put(root.path(), "app.cjs", source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(report.fully_resolved, "{source} {:?}", report.diagnostics);
+            let [edge] = report.edges.as_slice() else {
+                panic!("expected one dependency for {source}");
+            };
+            assert_eq!(edge.specifier.as_deref(), Some("./dep.cjs"));
+            let prefix = source.split_once("require").unwrap().0;
+            assert_eq!(edge.site.start_byte, prefix.len());
+            assert_eq!(edge.site.line, prefix.split('\n').count());
+            assert_eq!(
+                edge.site.column,
+                prefix.rsplit('\n').next().unwrap().len() + 1
+            );
+            assert_eq!(edge.state, EdgeState::Resolved);
+            let capsule = capsule::encode(&graph).unwrap();
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
     fn for_header_tokens_keep_loader_sites_in_the_original_source() {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "dep.cjs", "module.exports = null;");
@@ -11163,6 +11299,15 @@ console.log(require(request));
     fn token_recovery_cannot_hide_active_syntax_or_exceed_the_scan_budget() {
         let root = tempfile::tempdir().unwrap();
         for source in [
+            "class C { get *items(){} }",
+            "class C { set\n *items(){ yield require(request); } }",
+            "class C { static get\n *[eval(source)](){} }",
+            "class C { get\n *items(){ yield import(path); } }",
+            r#"const untagged = `\u00g`;"#,
+            r#"tag`\xg`; eval(source);"#,
+            r#"tag`\u{0${require(request)}`;"#,
+            r#"tag`\xAg${import(path)}`;"#,
+            r#"tag`\u{g`; let broken = ;"#,
             "var f = yield => require(name);",
             "var f = (yield) => eval(code);",
             "var f = yield => 1; Function('return 0')();",
