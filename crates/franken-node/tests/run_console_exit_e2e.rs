@@ -5577,6 +5577,43 @@ pending.then(
 }
 
 #[test]
+fn native_for_resource_headers_replay_exit_and_partial_initialization() {
+    assert_script_output_and_replay(
+        "rows.js",
+        r#"const log = [];
+function track(name) {
+    return { [Symbol.dispose]() { log.push("close " + name); } };
+}
+let i = 0;
+for (using input = track("input"), output = track("output"); i < 3; i++) {
+    using row = track("row " + i);
+    if (i === 0) continue;
+    log.push("write " + i);
+    break;
+}
+console.log(log.join(", "));"#,
+        "close row 0, write 1, close row 1, close output, close input\n",
+    );
+    assert_script_output_and_replay(
+        "guard-init.js",
+        r#"const log = [];
+async function copy() {
+    const source = { async [Symbol.asyncDispose]() {
+        await 0;
+        log.push("close");
+    } };
+    function fail() { throw 42; }
+    for (await using x = source, y = fail();;) {
+        log.push("body");
+        break;
+    }
+}
+copy().catch(e => console.log(log.join(","), e));"#,
+        "close 42\n",
+    );
+}
+
+#[test]
 fn native_array_from_replays_live_reads_and_nested_mapper_exits() {
     assert_script_output_and_replay(
         "samples.js",

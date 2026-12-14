@@ -5266,6 +5266,47 @@ cleanup registered runs last and returns a number. The stack waits for
 that result and fulfills with `undefined`. Its `disposed` flag prevents
 another call from releasing the same resources twice.
 
+#### Close each row and keep the output open for the batch
+
+A resource declared in the initializer of a three-part `for` loop
+belongs to the whole loop. A resource declared inside the body belongs
+to one iteration. This makes it possible to skip a record with
+`continue` or finish early with `break` while keeping the cleanup next
+to the acquisition. Save this as `rows.js` and run
+`franken-node run rows.js --script --console-only` on the Node 26 target.
+
+```js
+const log = [];
+function track(name) {
+    return { [Symbol.dispose]() { log.push("close " + name); } };
+}
+let i = 0;
+for (using input = track("input"), output = track("output"); i < 3; i++) {
+    using row = track("row " + i);
+    if (i === 0) continue;
+    log.push("write " + i);
+    break;
+}
+console.log(log.join(", "));
+```
+
+```text
+close row 0, write 1, close row 1, close output, close input
+```
+
+The skipped row closes before the update expression runs. The second
+row closes when the body exits. The loop then releases its resources in
+reverse order. If opening the output throws, the engine still releases
+the input. An async function can use `await using` to wait for that
+cleanup before a caller observes the failure.
+
+Keep `await`, `using` and the first binding name on the same line.
+A multiline comment containing a line break counts as a line break
+here. The dependency scanner follows calls in every initializer, in
+the condition and update, and in the body. It records their positions
+in the original source so the captured graph and replay refer to the
+same bytes, including comments and non-ASCII text.
+
 #### Read one field from two log formats
 
 A log collector may see both `level=warn` and `[info]`. Give the field

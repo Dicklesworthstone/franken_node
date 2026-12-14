@@ -3632,16 +3632,25 @@ fn recover_javascript_module_names(
     Ok(Some(reparsed))
 }
 
-// The scanner can read a sloppy identifier as a YieldExpression and miss
-// ASI across a multiline comment. Recover only whole tokens on the error
-// path. The engine still parses the original script with its own strictness
-// and generator context. All graph lookups use the original byte offsets.
+// The scanner can misread contextual identifiers, miss ASI across a
+// multiline comment or reject a lexical resource binding in a for header.
+// Recover only whole tokens on the error path. The engine parses the
+// original bytes, including their strictness and generator context.
 fn recover_javascript_tokens(
     parser: &mut Parser,
     tree: &tree_sitter::Tree,
     source: &str,
     budget: &mut Budget,
 ) -> Result<Option<tree_sitter::Tree>> {
+    enum Role {
+        Name,
+        Comment,
+        Resource {
+            loop_start: usize,
+            name: std::ops::Range<usize>,
+        },
+    }
+
     fn in_generator(mut token: Node<'_>, budget: &mut Budget) -> Result<bool> {
         while let Some(parent) = token.parent() {
             let method = parent.kind() == "method_definition";
@@ -3668,6 +3677,9 @@ fn recover_javascript_tokens(
     let mut expected = Vec::new();
     let mut input = source.as_bytes().to_vec();
     let mut cursor = root.walk();
+    // Five preceding non-comment leaves cover "for ( await using name".
+    // An error node can split the head across several unrelated parents.
+    let mut previous = [root; 5];
     'tokens: loop {
         if cursor.goto_first_child() {
             continue;
@@ -3680,7 +3692,7 @@ fn recover_javascript_tokens(
         {
             budget.site()?;
             input[range.clone()].fill(b'x');
-            expected.push((range, false));
+            expected.push((range, Role::Name));
         } else if token.kind() == "comment"
             && let Some(raw) = source.get(range.clone())
             && raw.starts_with("/*")
@@ -3705,7 +3717,55 @@ fn recover_javascript_tokens(
                 view[last] = b'\n';
                 end = end.min(range.start + last);
             }
-            expected.push((range.start..end, true));
+            expected.push((range.start..end, Role::Comment));
+        }
+        if token.kind() != "comment" {
+            let [lead, start, before, word, following] = previous;
+            let text = |node: Node<'_>| source.get(node.byte_range());
+            let for_open =
+                |first: Node<'_>, second: Node<'_>| first.kind() == "for" && second.kind() == "(";
+            let awaited = for_open(lead, start) && text(before) == Some("await");
+            let using = (for_open(start, before) || awaited) && text(word) == Some("using");
+            if using && token.kind() == "=" {
+                // A resource binding has const's lexical scope and mutability.
+                // Preserve both offsets and every initializer. A line break
+                // in either restricted gap cannot start a declaration.
+                let head = if awaited { before } else { word };
+                if source
+                    .get(head.start_byte()..following.start_byte())
+                    .is_none_or(|head| head.contains(['\n', '\r', '\u{2028}', '\u{2029}']))
+                {
+                    return Ok(None);
+                }
+                if awaited {
+                    budget.site()?;
+                    input[before.byte_range()].fill(b' ');
+                }
+                budget.site()?;
+                input[word.byte_range()].copy_from_slice(b"const");
+                expected.push((
+                    word.byte_range(),
+                    Role::Resource {
+                        loop_start: if awaited { lead } else { start }.start_byte(),
+                        name: following.byte_range(),
+                    },
+                ));
+            } else {
+                // Leave "using x of iterable" to the grammar. In contrast
+                // "using of iterable" assigns to an identifier named using.
+                let ordinary_using = using && !matches!(token.kind(), "of" | "in");
+                let async_parameter = for_open(start, before)
+                    && text(word) == Some("async")
+                    && text(following) == Some("of")
+                    && token.kind() == "=>";
+                if ordinary_using || async_parameter {
+                    budget.site()?;
+                    let name = if ordinary_using { word } else { following };
+                    input[name.byte_range()].fill(b'x');
+                    expected.push((name.byte_range(), Role::Name));
+                }
+            }
+            previous = [start, before, word, following, token];
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
@@ -3726,19 +3786,59 @@ fn recover_javascript_tokens(
     if root.has_error() {
         return Ok(None);
     }
-    for (range, comment) in expected {
+    for (range, role) in expected {
         let Some(token) = root.descendant_for_byte_range(range.start, range.end) else {
             return Ok(None);
         };
-        if token.byte_range() != range
-            || if comment {
-                token.kind() != "comment"
-            } else {
-                !matches!(token.kind(), "identifier" | "statement_identifier")
-                    || in_generator(token, budget)?
-            }
-        {
+        if token.byte_range() != range {
             return Ok(None);
+        }
+        match role {
+            Role::Comment if token.kind() == "comment" => {}
+            Role::Name
+                if matches!(token.kind(), "identifier" | "statement_identifier")
+                    && (source.get(range) != Some("yield") || !in_generator(token, budget)?) => {}
+            Role::Resource { loop_start, name } if token.kind() == "const" => {
+                let Some(decl) = token.parent().filter(|n| n.kind() == "lexical_declaration")
+                else {
+                    return Ok(None);
+                };
+                if !decl.parent().is_some_and(|parent| {
+                    parent.kind() == "for_statement"
+                        && parent.start_byte() == loop_start
+                        && parent.child_by_field_name("initializer") == Some(decl)
+                }) {
+                    return Ok(None);
+                }
+                // Every resource must have a simple name and an initializer.
+                // In particular a later destructuring pattern cannot borrow
+                // const's more permissive binding grammar.
+                budget.ast_nodes += decl.child_count();
+                if budget.ast_nodes > MAX_AST_NODES {
+                    return Err(limit());
+                }
+                let mut first = true;
+                let mut children = decl.walk();
+                for child in decl
+                    .named_children(&mut children)
+                    .filter(|n| n.kind() != "comment")
+                {
+                    if child.kind() != "variable_declarator"
+                        || child.child_by_field_name("value").is_none()
+                        || !child.child_by_field_name("name").is_some_and(|binding| {
+                            binding.kind() == "identifier"
+                                && (!first || binding.byte_range() == name)
+                        })
+                    {
+                        return Ok(None);
+                    }
+                    first = false;
+                }
+                if first {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
         }
     }
     Ok(Some(reparsed))
@@ -3957,7 +4057,9 @@ fn scan(
     }
     if tree.root_node().has_error()
         && language == SourceLanguage::JavaScript
-        && (input.contains("yield") || input.contains("/*"))
+        && (input.contains("yield")
+            || input.contains("/*")
+            || (input.contains("for") && (input.contains("using") || input.contains("async"))))
         && let Some(reparsed) = recover_javascript_tokens(parser, &tree, &input, budget)?
     {
         tree = reparsed;
@@ -11017,6 +11119,38 @@ console.log(require(request));
     }
 
     #[test]
+    fn for_header_tokens_keep_loader_sites_in_the_original_source() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports = null;");
+        for source in [
+            "for (using x = require('./dep.cjs');;) break;",
+            "for (using /*α*/ of = null, y = require('./dep.cjs');;) break;",
+            "async function f(){for (await /*α*/ using x = require('./dep.cjs');;) break;}",
+            "for (using x = null;;) { for (using y of []) {} require('./dep.cjs'); break; }",
+            "for (using x = null; require('./dep.cjs');) {}",
+            "for (using x = null;; require('./dep.cjs')) break;",
+            "let using; for (using = require('./dep.cjs');;) break;",
+            "let using = {}; for (using['x'] = require('./dep.cjs');;) break;",
+            "let using; for (using of [require('./dep.cjs')]) {}",
+            "for (async of => require('./dep.cjs');;) break;",
+        ] {
+            put(root.path(), "app.cjs", source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(report.fully_resolved, "{source}: {:?}", report.diagnostics);
+            let [edge] = report.edges.as_slice() else {
+                panic!("expected exactly one dependency for {source}");
+            };
+            assert_eq!(edge.specifier.as_deref(), Some("./dep.cjs"));
+            assert_eq!(edge.site.start_byte, source.find("require").unwrap());
+            assert_eq!(edge.state, EdgeState::Resolved);
+            let capsule = capsule::encode(&graph).unwrap();
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
     fn token_recovery_cannot_hide_active_syntax_or_exceed_the_scan_budget() {
         let root = tempfile::tempdir().unwrap();
         for source in [
@@ -11032,6 +11166,18 @@ console.log(require(request));
             "''/*\u{2028}*/''; let broken = ;",
             "''/* no line break */'';",
             "/* yield */ + ;",
+            "for (using x = require(name);;) break;",
+            "for (using x = null; eval(code);) break;",
+            "for (using x = null;; Function(code)()) break;",
+            "for (using x = null;;) { import(name); break; }",
+            "async function f(){for (await using x = null, y = require(name);;) break;}",
+            "for (using x = null, {y} = obj;;) break;",
+            "for (using x = null, [y] = obj;;) break;",
+            "for (using x = null, y;;) break;",
+            "for (using\nx = null;;) break;",
+            "async function f(){for (await/*\n*/using x = null;;) break;}",
+            "for (using.x = require(name);;) break;",
+            "for (async of => import(name);;) break;",
         ] {
             put(root.path(), "app.cjs", source);
             let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
@@ -11041,7 +11187,13 @@ console.log(require(request));
         parser
             .set_language(&tree_sitter_javascript::LANGUAGE.into())
             .unwrap();
-        for source in ["var f = yield => 1;", "''/*\u{2028}*/'';"] {
+        for source in [
+            "var f = yield => 1;",
+            "''/*\u{2028}*/'';",
+            "for (using x = null;;) break;",
+            "for (using = 1;;) break;",
+            "for (async of => {};;) break;",
+        ] {
             let tree = parser.parse(source, None).unwrap();
             assert!(tree.root_node().has_error());
             for mut budget in [
