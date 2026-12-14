@@ -4909,7 +4909,16 @@ fn native_packed_json_replays_aliases_shifted_numbers_and_cycles() {
     let project = profile_selection_workspace(Some("balanced"));
     std::fs::write(
         project.path().join("points.cjs"),
-        r#"const pair = [99, -0, 1.25, Infinity];
+        r#"const rows = JSON.parse(
+    '[{"id":1,"codes":[7,8,"XY",""]},' +
+    '{"id":2,"note":0,"note":1},' +
+    '{"id":3,"codes":[9,"ab\\tcd","123456","1234567"]}]'
+);
+const codes = rows[0].codes;
+codes.shift();
+console.log(Object.keys(rows[1]).join(","), rows[1].note);
+console.log(JSON.stringify(codes), JSON.stringify(rows[2].codes));
+const pair = [99, -0, 1.25, Infinity];
 pair.shift();
 const row = JSON.parse('{"r":1,"id":2,"\\u0072":4}');
 row.values = [undefined, pair, 'a"b', pair];
@@ -4936,7 +4945,9 @@ catch (error) { console.log(error.name); }
     assert_eq!(run.exit_code, Some(0), "{report}");
     assert_eq!(
         report["dispatch"]["captured_output"]["stdout"],
-        r#"{"r":4,"id":2,"values":[null,[0,1.25,null],"a\"b",[0,1.25,null]]}
+        r#"id,note 1
+[8,"XY",""] [9,"ab\tcd","123456","1234567"]
+{"r":4,"id":2,"values":[null,[0,1.25,null],"a\"b",[0,1.25,null]]}
 [null,[0,9,null],"a\"b",[0,9,null]]
 TypeError
 "#

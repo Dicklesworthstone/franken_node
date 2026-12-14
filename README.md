@@ -7390,6 +7390,54 @@ the same child incur two edge visits. The visited set prevents a cycle
 from causing endless descent, and keeping the edge order makes a
 budget refusal reproducible.
 
+#### How the parser handles a mixed column
+
+A feed sometimes switches from numeric codes to text in the middle of
+a row. This example also alternates between two types of record. Save
+it as `codes.cjs` and run `franken-node run codes.cjs --frozen-modules`.
+
+```js
+const rows = JSON.parse(
+    '[{"id":1,"codes":[7,8,"XY",""]},' +
+    '{"id":2,"note":0,"note":1},' +
+    '{"id":3,"codes":[9,"ab\\tcd","123456","1234567"]}]'
+);
+const codes = rows[0].codes;
+codes.shift();
+console.log(Object.keys(rows[1]).join(","), rows[1].note);
+console.log(JSON.stringify(codes), JSON.stringify(rows[2].codes));
+```
+
+The program prints
+
+```text
+id,note 1
+[8,"XY",""] [9,"ab\tcd","123456","1234567"]
+```
+
+Each record starts at the same layout after `id`. A known transition
+from that layout to `id, codes` proves that `codes` occupies a fresh
+slot. The engine can append there without looking through the fields
+already present. A hit also requires the live descriptor to match
+the transition's source. A numeric layout ID alone can be reused
+after a table reset. An alternate field such as `note` takes its own
+branch. Repeating `note` overwrites its slot and leaves the key order
+alone.
+
+For the first `codes` array, two 32-bit integers occupy eight bytes of
+element storage. The first string widens the two existing slots to
+eight bytes apiece and adds a third eight-byte slot. The engine checks
+the entire 16-byte increase against the memory budget before it writes.
+The empty string needs one more slot. These counts describe the element
+storage only. The array object, parser stack and input have separate
+costs.
+
+In the ASCII parser, up to six decoded bytes of text can fit in a
+tagged slot. The tag records the type and length, so an empty string
+stays distinct from an absent element. The two final codes straddle
+that storage limit. The longer one refers to separately held string
+data. Both remain ordinary JavaScript strings.
+
 #### How a packed array becomes JSON
 
 An array such as a list of coordinates or a pair of tags can hold
