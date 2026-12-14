@@ -1,15 +1,12 @@
-# bd-ukh7 — Privacy envelope layer
+# bd-ukh7 — Privacy Envelope Layer (Secure Aggregation + DP Budget)
 
 ## Verdict: PASS
 
-## Implementation
-- Rust module in `crates/franken-node/src/atc/`
-- Schema-versioned, BTreeMap-based, serde-enabled
-- 20+ unit tests with invariant markers
-- Fail-closed semantics, complete audit trail
+## Concrete Artifacts
+- Specification: `docs/specs/atc_privacy_envelope.md`
+- Rust implementation: `crates/franken-node/src/federation/atc_secure_aggregation.rs`
+- Privacy budget report: `artifacts/10.19/atc_privacy_budget_report.json`
 
 ## Verification
-- **20/20** checks passed
-- All event codes, error codes, and invariants present
-- Federation protocol compliance verified
-- Privacy-preserving semantics validated
+- Pairwise zero-sum mask cancellation (`MIN_SECURE_COHORT_SIZE = 3`), commitment verification, and fail-closed `(epsilon, delta)` DP budget accounting verified in `crates/franken-node/src/federation/atc_secure_aggregation.rs`.
+- RCH (`ovh-a`): `cargo clippy` -> exit 0; Section 10.19 gate -> 63/63 PASS.

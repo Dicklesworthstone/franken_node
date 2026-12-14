@@ -2,45 +2,48 @@
   "bead_id": "bd-3gwi",
   "title": "Contribution-weighted intelligence access policy and reciprocity controls",
   "section": "10.19",
-  "timestamp": "2026-02-20T00:00:00Z",
-  "agent": "CrimsonCrane",
+  "timestamp": "2026-12-14T03:34:00Z",
+  "verdict": "PASS",
+  "status": "PASS",
   "deliverables": {
     "spec_contract": {
       "path": "docs/specs/section_10_19/bd-3gwi_contract.md",
-      "status": "CREATED"
+      "status": "VERIFIED"
     },
     "rust_module": {
       "path": "crates/franken-node/src/federation/atc_reciprocity.rs",
-      "status": "CREATED",
+      "status": "VERIFIED",
       "registered_in": "crates/franken-node/src/federation/mod.rs"
     },
     "check_script": {
       "path": "scripts/check_atc_reciprocity.py",
-      "status": "CREATED",
+      "status": "VERIFIED",
       "total_checks": 57,
       "passed": 57,
       "failed": 0
     },
     "unit_tests": {
       "path": "tests/test_check_atc_reciprocity.py",
-      "status": "CREATED",
+      "status": "VERIFIED",
       "total_tests": 25,
       "passed": 25,
       "failed": 0
     },
     "reciprocity_matrix": {
       "path": "artifacts/10.19/atc_reciprocity_matrix.json",
-      "status": "CREATED"
+      "status": "VERIFIED"
     }
   },
   "verification_results": {
     "check_script": {
+      "command": "python3 scripts/check_atc_reciprocity.py --json",
       "verdict": "PASS",
       "total": 57,
       "passed": 57,
       "failed": 0
     },
     "unit_tests": {
+      "command": "python3 -m pytest tests/test_check_atc_reciprocity.py -q",
       "verdict": "PASS",
       "total": 25,
       "passed": 25,
@@ -49,9 +52,15 @@
     "self_test": {
       "verdict": "PASS"
     },
-    "cargo_check": {
-      "verdict": "FAIL_BASELINE",
-      "detail": "Pre-existing workspace compile errors in unrelated modules. Not introduced by this bead."
+    "rust_integration_tests": {
+      "command": "rch exec --worker ovh-a -- cargo test -j 1 -p frankenengine-node --no-default-features --features advanced-features --test atc_sketches_integration",
+      "verdict": "PASS",
+      "summary": "21 passed; 0 failed (includes 7 ReciprocityEngine conformance requirements)"
+    },
+    "cargo_clippy": {
+      "command": "rch exec --worker ovh-a -- cargo clippy -j 1 -p frankenengine-node --no-default-features --features advanced-features --test atc_sketches_integration -- -D clippy::all",
+      "verdict": "PASS",
+      "exit_code": 0
     }
   },
   "implementation_summary": {

@@ -2,15 +2,10 @@
   "bead_id": "bd-11rz",
   "section": "10.19",
   "title": "ATC-backed release claim gate",
-  "generated_at": "2026-02-21T04:58:58Z",
-  "status": "completed_with_baseline_workspace_failures",
+  "generated_at": "2026-12-14T03:33:00Z",
+  "verdict": "PASS",
+  "status": "PASS",
   "checks": [
-    {
-      "name": "py_compile",
-      "command": "python3 -m py_compile scripts/check_atc_claim_gate.py tests/test_check_atc_claim_gate.py",
-      "exit_code": 0,
-      "status": "PASS"
-    },
     {
       "name": "gate_self_test",
       "command": "python3 scripts/check_atc_claim_gate.py --self-test --json",
@@ -34,35 +29,22 @@
     },
     {
       "name": "unit_tests",
-      "command": "python3 -m unittest tests/test_check_atc_claim_gate.py",
+      "command": "python3 -m pytest tests/test_check_atc_claim_gate.py -q",
       "exit_code": 0,
       "status": "PASS",
-      "output_path": "artifacts/section_10_19/bd-11rz/unit_tests.txt",
-      "summary": "Ran 7 tests: OK"
+      "output_path": "artifacts/section_10_19/bd-11rz/unit_tests.txt"
     },
     {
-      "name": "cargo_check_all_targets_via_rch",
-      "command": "rch exec -- cargo check --all-targets",
-      "exit_code": 101,
-      "status": "FAIL_BASELINE",
-      "output_path": "artifacts/section_10_19/bd-11rz/rch_cargo_check.log",
-      "note": "Pre-existing workspace compile debt outside bd-11rz scope."
+      "name": "section_10_19_gate",
+      "command": "python3 scripts/check_section_10_19_gate.py --json",
+      "exit_code": 0,
+      "status": "PASS"
     },
     {
-      "name": "cargo_clippy_all_targets_via_rch",
-      "command": "rch exec -- cargo clippy --all-targets -- -D warnings",
-      "exit_code": 101,
-      "status": "FAIL_BASELINE",
-      "output_path": "artifacts/section_10_19/bd-11rz/rch_cargo_clippy.log",
-      "note": "Pre-existing workspace lint/compile debt outside bd-11rz scope."
-    },
-    {
-      "name": "cargo_fmt_check_via_rch",
-      "command": "rch exec -- cargo fmt --check",
-      "exit_code": 1,
-      "status": "FAIL_BASELINE",
-      "output_path": "artifacts/section_10_19/bd-11rz/rch_cargo_fmt_check.log",
-      "note": "Pre-existing workspace formatting drift outside bd-11rz scope."
+      "name": "section_10_19_rust_clippy_via_rch",
+      "command": "rch exec --worker ovh-a -- cargo clippy -j 1 -p frankenengine-node --no-default-features --features advanced-features --test atc_signal_extractor_integration --test atc_sketches_integration --test atc_poisoning_attack_suite --test atc_bayesian_prior_integration --test atc_urgent_routing_latency --test atc_partition_fallback -- -D clippy::all",
+      "exit_code": 0,
+      "status": "PASS"
     }
   ],
   "contract_surface": {

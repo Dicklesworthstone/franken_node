@@ -1,15 +1,17 @@
-# bd-293y — ATC federation trust model
+# bd-293y — ATC Federation Trust Model & Participant Identity Contracts
 
 ## Verdict: PASS
 
-## Implementation
-- Rust module in `crates/franken-node/src/atc/`
-- Schema-versioned, BTreeMap-based, serde-enabled
-- 20+ unit tests with invariant markers
-- Fail-closed semantics, complete audit trail
+## Concrete Artifacts
+- Trust model specification: `docs/specs/atc_federation_trust_model.md`
+- JSON Schema Draft 2020-12 contract: `spec/atc_participant_contract_v1.json`
+- Canonical participant registry snapshot: `artifacts/10.19/atc_participant_registry_snapshot.json`
+- Enforcing Rust participation/reciprocity/aggregation modules:
+  - `crates/franken-node/src/federation/atc_participation_weighting.rs`
+  - `crates/franken-node/src/federation/atc_reciprocity.rs`
+  - `crates/franken-node/src/federation/atc_secure_aggregation.rs`
 
 ## Verification
-- **20/20** checks passed
-- All event codes, error codes, and invariants present
-- Federation protocol compliance verified
-- Privacy-preserving semantics validated
+- `jsonschema` validated `artifacts/10.19/atc_participant_registry_snapshot.json` against `spec/atc_participant_contract_v1.json`.
+- `python3 scripts/check_atc_participation.py --json` -> 61/61 PASS.
+- `python3 scripts/check_section_10_19_gate.py --json` -> 63/63 PASS.

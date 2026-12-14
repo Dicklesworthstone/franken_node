@@ -1,15 +1,13 @@
-# bd-1hj3 — Local signal extraction pipeline
+# bd-1hj3 — Local ATC Signal Extraction Pipeline
 
 ## Verdict: PASS
 
-## Implementation
-- Rust module in `crates/franken-node/src/atc/`
-- Schema-versioned, BTreeMap-based, serde-enabled
-- 20+ unit tests with invariant markers
-- Fail-closed semantics, complete audit trail
+## Concrete Artifacts
+- Rust implementation: `crates/franken-node/src/federation/atc_signal_extractor.rs`
+- Integration suite: `crates/franken-node/tests/atc_signal_extractor_integration.rs`
+- Input fixture: `crates/franken-node/tests/fixtures/atc_signal_samples.jsonl`
+- Extracted replay-auditable output: `artifacts/10.19/atc_local_signal_samples.jsonl`
 
 ## Verification
-- **20/20** checks passed
-- All event codes, error codes, and invariants present
-- Federation protocol compliance verified
-- Privacy-preserving semantics validated
+- RCH (`ovh-a`): `cargo test -p frankenengine-node --no-default-features --features advanced-features --test atc_signal_extractor_integration` -> 9 passed, 0 failed (including bit-for-bit verification of `artifacts/10.19/atc_local_signal_samples.jsonl`).
+- RCH (`ovh-a`): `cargo clippy ... --test atc_signal_extractor_integration` -> exit 0.

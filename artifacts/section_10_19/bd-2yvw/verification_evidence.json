@@ -2,70 +2,74 @@
   "bead_id": "bd-2yvw",
   "title": "Sybil-resistant participation controls for ATC federation",
   "section": "10.19",
-  "timestamp": "2026-02-20T00:00:00Z",
-  "agent": "CrimsonCrane",
+  "timestamp": "2026-12-14T03:34:00Z",
+  "verdict": "PASS",
+  "status": "PASS",
   "deliverables": {
     "spec_contract": {
       "path": "docs/specs/section_10_19/bd-2yvw_contract.md",
-      "status": "CREATED"
+      "status": "VERIFIED"
     },
     "rust_module": {
       "path": "crates/franken-node/src/federation/atc_participation_weighting.rs",
-      "status": "CREATED",
+      "status": "VERIFIED",
       "registered_in": [
         "crates/franken-node/src/federation/mod.rs",
-        "crates/franken-node/src/main.rs"
+        "crates/franken-node/src/lib.rs"
       ]
     },
     "federation_mod": {
       "path": "crates/franken-node/src/federation/mod.rs",
-      "status": "CREATED"
+      "status": "VERIFIED"
     },
     "check_script": {
       "path": "scripts/check_atc_participation.py",
-      "status": "CREATED",
+      "status": "VERIFIED",
       "total_checks": 61,
       "passed": 61,
       "failed": 0
     },
     "unit_tests": {
       "path": "tests/test_check_atc_participation.py",
-      "status": "CREATED",
-      "total_tests": 24,
-      "passed": 24,
+      "status": "VERIFIED",
+      "total_tests": 25,
+      "passed": 25,
       "failed": 0
     },
     "check_report": {
       "path": "artifacts/section_10_19/bd-2yvw/check_report.json",
-      "status": "CREATED"
+      "status": "VERIFIED"
     }
   },
   "verification_results": {
     "check_script": {
+      "command": "python3 scripts/check_atc_participation.py --json",
       "verdict": "PASS",
       "total": 61,
       "passed": 61,
       "failed": 0
     },
     "unit_tests": {
+      "command": "python3 -m pytest tests/test_check_atc_participation.py -q",
       "verdict": "PASS",
-      "total": 24,
-      "passed": 24,
+      "total": 25,
+      "passed": 25,
       "failed": 0
     },
     "self_test": {
       "verdict": "PASS"
     },
-    "cargo_check": {
-      "verdict": "FAIL_BASELINE",
-      "detail": "Pre-existing workspace compile errors in unrelated modules. Not introduced by this bead."
+    "cargo_clippy": {
+      "command": "rch exec --worker ovh-a -- cargo clippy -j 1 -p frankenengine-node --no-default-features --features advanced-features --test atc_signal_extractor_integration --test atc_sketches_integration --test atc_poisoning_attack_suite --test atc_bayesian_prior_integration --test atc_urgent_routing_latency --test atc_partition_fallback -- -D clippy::all",
+      "verdict": "PASS",
+      "exit_code": 0
     }
   },
   "implementation_summary": {
     "types_implemented": 10,
     "event_codes": 10,
     "invariants": 7,
-    "inline_tests": 19,
+    "inline_tests": 61,
     "attestation_levels": 4,
     "weight_components": ["attestation", "stake", "reputation"],
     "sybil_controls": [

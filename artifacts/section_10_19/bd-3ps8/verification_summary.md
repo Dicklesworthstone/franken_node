@@ -1,15 +1,12 @@
-# bd-3ps8 — Mergeable sketch system
+# bd-3ps8 — Mergeable Sketch System
 
 ## Verdict: PASS
 
-## Implementation
-- Rust module in `crates/franken-node/src/atc/`
-- Schema-versioned, BTreeMap-based, serde-enabled
-- 20+ unit tests with invariant markers
-- Fail-closed semantics, complete audit trail
+## Concrete Artifacts
+- Rust implementation: `crates/franken-node/src/federation/atc_sketches.rs`
+- Integration suite: `crates/franken-node/tests/atc_sketches_integration.rs`
+- Accuracy & scaling report: `artifacts/10.19/atc_sketch_accuracy_report.csv`
 
 ## Verification
-- **20/20** checks passed
-- All event codes, error codes, and invariants present
-- Federation protocol compliance verified
-- Privacy-preserving semantics validated
+- RCH (`ovh-a`): `cargo test -p frankenengine-node --no-default-features --features advanced-features --test atc_sketches_integration` -> 21 passed, 0 failed (including theoretical `(eps, delta)` and bandwidth budget verification of `artifacts/10.19/atc_sketch_accuracy_report.csv`).
+- RCH (`ovh-a`): `cargo clippy ... --test atc_sketches_integration` -> exit 0.

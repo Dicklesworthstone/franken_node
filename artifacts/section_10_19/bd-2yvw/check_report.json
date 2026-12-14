@@ -55,7 +55,7 @@
     {
       "check": "main_federation_registration",
       "pass": true,
-      "detail": "federation module registered in main.rs"
+      "detail": "federation module registered in lib.rs (single-compiled crate root)"
     },
     {
       "check": "type_AttestationEvidence",
@@ -250,7 +250,7 @@
     {
       "check": "inline_tests",
       "pass": true,
-      "detail": "19 inline tests (need >= 15)"
+      "detail": "61 inline tests (need >= 15)"
     },
     {
       "check": "weight_computation",
