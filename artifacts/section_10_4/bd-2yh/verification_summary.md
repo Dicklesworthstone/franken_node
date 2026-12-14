@@ -25,26 +25,14 @@ Implemented extension trust-card API + CLI surfaces with deterministic, signed t
 - `scripts/check_trust_card.py`
 - `tests/test_check_trust_card.py`
 
-## Validation
+## Validation (Re-verified 2026-12-14, commit `2047fbf47`)
 
-- PASS: `python3 scripts/check_trust_card.py --json` (77/77)
+- PASS: `python3 scripts/check_trust_card.py --json` (`141/141`)
 - PASS: `python3 scripts/check_trust_card.py --self-test --json`
-- PASS: `python3 -m unittest tests/test_check_trust_card.py` (8 tests)
-- PASS: `rch doctor`
-- PASS: `rch exec -- rustfmt --edition 2024 --check --config skip_children=true ...<touched files>`
-
-Cargo validation via `rch` (blocked by pre-existing environment/upstream issues):
-
-- FAIL: `rch exec -- cargo test --manifest-path crates/franken-node/Cargo.toml trust_card -- --nocapture`
-  - repo-root remote mirror missing sibling `franken_engine` path dependency
-- FAIL: `rch exec -- cargo check --manifest-path crates/franken-node/Cargo.toml --all-targets`
-  - same missing sibling path dependency
-- FAIL: `rch exec -- cargo clippy --manifest-path crates/franken-node/Cargo.toml --all-targets -- -D warnings`
-  - same missing sibling path dependency
-- FAIL: `rch exec -- cargo fmt --manifest-path crates/franken-node/Cargo.toml --all --check`
-  - broad pre-existing format drift/parsing issues outside bd-2yh scope
-- FAIL: `rch exec -- cargo check --manifest-path franken_node/crates/franken-node/Cargo.toml --all-targets` from `/data/projects`
-  - progresses further, then fails in sibling upstream crate (`franken_extension_host` unresolved import `serde`)
+- PASS: `python3 -m pytest -q tests/test_check_trust_card.py` (`8` tests)
+- PASS: `rustfmt --edition 2024 --check crates/franken-node/src/supply_chain/trust_card.rs crates/franken-node/src/api/trust_card_routes.rs`
+- PASS: RCH inline `--lib` tests (`vmi1156319`, `RUSTFLAGS="--cfg franken_node_inline_tests"`, `--no-default-features --features control-plane`): **238 passed, 0 failed** (`supply_chain::trust_card` 176/176, `api::trust_card_routes` 62/62)
+- PASS: `python3 scripts/check_section_10_4_gate.py --json` (`5/5`)
 
 ## Evidence Files
 

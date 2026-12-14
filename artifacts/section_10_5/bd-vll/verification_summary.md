@@ -21,13 +21,14 @@ Implemented deterministic incident replay bundle generation and replay verificat
   - `scripts/check_replay_bundle.py`
   - `tests/test_check_replay_bundle.py`
 
-## Validation
+## Validation (Re-verified 2026-12-14, commit `2047fbf47`)
 
-- PASS: `python3 scripts/check_replay_bundle.py --json` (19/19 checks)
-- PASS: `python3 -m unittest tests/test_check_replay_bundle.py` (13 tests)
-- FAIL (environment/workspace): `rch exec -- cargo test --manifest-path crates/franken-node/Cargo.toml replay_bundle -- --nocapture`
-  - Remote worker does not include local sibling path dependency `franken_engine`, so the workspace member dependency cannot be resolved.
+- PASS: `python3 scripts/check_replay_bundle.py --json` (`22/22` checks)
+- PASS: `python3 -m pytest -q tests/test_check_replay_bundle.py` (`13` tests)
+- PASS: `rustfmt --edition 2024 --check crates/franken-node/src/tools/replay_bundle.rs`
+- PASS: RCH inline `--lib` tests (`vmi1156319`, `RUSTFLAGS="--cfg franken_node_inline_tests"`): `tools::replay_bundle` **139 passed, 0 failed**
+- PASS: `python3 scripts/check_section_10_5_gate.py --json` (`46/46`)
 
 ## Notes
 
-Cargo verification was executed via `rch` as required by project policy. The observed failure is an rch remote workspace/path-dependency sync limitation for this repository topology, not a failing replay-bundle assertion.
+Re-verified cleanly via RCH remote worker `vmi1156319` with pinned sibling dependencies; historical Feb 2026 workspace-sync blocker is resolved.

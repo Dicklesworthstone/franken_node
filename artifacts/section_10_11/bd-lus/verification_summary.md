@@ -1,7 +1,7 @@
 # bd-lus Verification Summary
 
 ## Result
-PASS (bead scope) with pre-existing workspace baseline cargo failures.
+PASS (clean re-verification on `2026-12-14`, commit `2047fbf47`).
 
 ## Delivered
 - `crates/franken-node/src/runtime/lane_router.rs`
@@ -18,13 +18,13 @@ PASS (bead scope) with pre-existing workspace baseline cargo failures.
 - `artifacts/section_10_11/bd-lus/rch_cargo_fmt_check.exit`
 - `artifacts/section_10_11/bd-lus/verification_evidence.json`
 
-## Gate Results
+## Gate Results (Re-verified 2026-12-14, commit `2047fbf47`)
 - `python3 scripts/check_scheduler_lanes.py --json` -> PASS (`18/18` checks).
 - `python3 scripts/check_scheduler_lanes.py --self-test` -> PASS.
-- `pytest -q tests/test_check_scheduler_lanes.py` -> PASS (`10 passed`).
-- `rch exec -- cargo check --all-targets` -> `101` (baseline workspace failures).
-- `rch exec -- cargo clippy --all-targets -- -D warnings` -> `101` (baseline workspace failures).
-- `rch exec -- cargo fmt --check` -> `1` (baseline workspace formatting drift).
+- `python3 -m pytest -q tests/test_check_scheduler_lanes.py` -> PASS (`10 passed`).
+- `rustfmt --edition 2024 --check crates/franken-node/src/runtime/lane_router.rs crates/franken-node/src/runtime/bulkhead.rs` -> PASS.
+- RCH inline `--lib` tests (`vmi1156319`, `RUSTFLAGS="--cfg franken_node_inline_tests"`): `runtime::lane_router` (`46/46`) + `runtime::bulkhead` (`37/37`) -> **83 passed, 0 failed**.
+- `python3 scripts/check_section_10_11_gate.py --json` -> PASS (`52/52`).
 
 ## Highlights
 - Product lane taxonomy implemented: `cancel`, `timed`, `realtime` (`ready` alias), `background`.

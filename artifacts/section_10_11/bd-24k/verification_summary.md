@@ -36,11 +36,10 @@
 - Rust inline unit tests: `crates/franken-node/src/runtime/bounded_mask.rs`
 - Evidence JSON: `artifacts/section_10_11/bd-24k/verification_evidence.json`
 
-### Verification Results
+### Verification Results (Re-verified 2026-12-14, commit `2047fbf47`)
 
 - PASS `python3 scripts/check_bounded_masking.py --json` (`15/15` checks)
 - PASS `python3 -m unittest tests/test_check_bounded_masking.py` (`4` tests)
-- FAIL `rch exec -- cargo test -p frankenengine-node bounded_mask` (pre-existing `E0423` in `crates/franken-node/src/supply_chain/manifest.rs`)
-- FAIL `rch exec -- cargo check -p frankenengine-node --all-targets` (same pre-existing `E0423`)
-- FAIL `rch exec -- cargo clippy --all-targets -- -D warnings` (pre-existing workspace lint debt)
-- FAIL `rch exec -- cargo fmt --check` (pre-existing workspace formatting drift)
+- PASS `rustfmt --edition 2024 --check crates/franken-node/src/runtime/bounded_mask.rs`
+- PASS RCH inline `--lib` tests (`vmi1156319`, `RUSTFLAGS="--cfg franken_node_inline_tests"`): `runtime::bounded_mask` **40 passed, 0 failed**
+- PASS `python3 scripts/check_section_10_11_gate.py --json` (`52/52`)

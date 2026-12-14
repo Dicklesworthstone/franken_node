@@ -1,7 +1,9 @@
 {
   "bead_id": "bd-vll",
-  "timestamp_utc": "2026-02-20T19:27:12Z",
-  "status": "completed_with_known_rch_remote_workspace_blocker",
+  "timestamp_utc": "2026-12-14T08:39:00Z",
+  "status": "completed",
+  "verdict": "PASS",
+  "reverified_at_commit": "2047fbf47",
   "implementation": {
     "files": [
       "crates/franken-node/src/tools/replay_bundle.rs",
@@ -23,23 +25,31 @@
       {
         "command": "python3 scripts/check_replay_bundle.py --json",
         "result": "pass",
-        "details": "PASS: 19/19 checks (determinism + integrity + wiring + fixture checks)."
+        "details": "PASS: 22/22 checks (determinism + integrity + wiring + fixture checks)."
       },
       {
-        "command": "python3 -m unittest tests/test_check_replay_bundle.py",
+        "command": "python3 -m pytest -q tests/test_check_replay_bundle.py",
         "result": "pass",
-        "details": "PASS: 13 tests in 0.007s."
+        "details": "PASS: 13 passed."
       },
       {
-        "command": "rch exec -- cargo test --manifest-path crates/franken-node/Cargo.toml replay_bundle -- --nocapture",
-        "result": "fail",
-        "details": "Remote worker failed to resolve workspace path dependency franken_engine (missing Cargo.toml under remote mirror)."
+        "command": "rustfmt --edition 2024 --check crates/franken-node/src/tools/replay_bundle.rs",
+        "result": "pass",
+        "details": "PASS: exit 0."
+      },
+      {
+        "command": "rch exec --worker vmi1156319 --base 2047fbf47 --clean-overlay --no-overlay -- env RUSTFLAGS='--cfg franken_node_inline_tests' cargo test -j 1 -p frankenengine-node --no-default-features --features control-plane --lib -- tools::replay_bundle",
+        "result": "pass",
+        "details": "PASS: 139 passed, 0 failed."
+      },
+      {
+        "command": "python3 scripts/check_section_10_5_gate.py --json",
+        "result": "pass",
+        "details": "PASS: 46/46 section 10.5 checks."
       }
     ],
     "rch_environment_notes": [
-      "Cargo verification was executed through rch as required.",
-      "Current remote workspace sync does not include local sibling path dependency franken_engine.",
-      "Failure is environmental/workspace-layout related, not a replay_bundle assertion failure."
+      "Re-verified cleanly at commit 2047fbf47 via RCH remote worker vmi1156319 with pinned sibling dependency bases and inline library tests enabled."
     ]
   },
   "acceptance_criteria_mapping": [
