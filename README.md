@@ -6784,6 +6784,67 @@ and passing the evaluator to another function would require reasoning
 about code outside the captured source graph. The frozen path refuses
 those uses even inside a conditional guarded by a feature check.
 
+#### What an array keeps when its length shrinks
+
+A rolling window can discard samples by assigning a shorter `length`.
+Looking at every retained element for each assignment would turn a series
+of one-element trims into quadratic work. A sparse array poses another
+problem. The distance between two elements can be billions of positions.
+
+Save this example as `trim.cjs` and run
+`franken-node run trim.cjs --frozen-modules --console-only`.
+
+```js
+const recent = [3, 5, 7, 11, 13];
+Object.defineProperty(recent, "unit", { value: "ms" });
+recent.shift();
+const seen = [];
+for (const key in recent) {
+    seen.push(key);
+    if (key === "0") recent.length = 2;
+}
+console.log(seen.join(","), recent.join(","), recent.unit);
+
+const samples = [10, 20, 30, 40, 50, 60];
+Object.defineProperty(samples, "unit", { value: "ms" });
+Object.defineProperty(samples, "2", { configurable: false });
+samples["02"] = "label";
+samples[4294967294] = "last";
+samples[4294967295] = "name";
+console.log(samples.length, samples.unit);
+console.log(Reflect.set(samples, "length", 1), samples.length);
+console.log(Object.keys(samples).join(","), samples[2], samples[3]);
+console.log(samples["02"], samples[4294967295], samples[4294967294]);
+```
+
+```text
+0,1 5,7 ms
+4294967295 ms
+false 3
+0,1,2,02,4294967295 30 undefined
+label name undefined
+```
+
+In the first array, `shift()` moves the front of the window. The keys
+visible to the loop still start at zero. Shortening the array removes the
+last two indices from the pending iteration and leaves the unit intact.
+
+In the second array, `4294967294` is the largest array index. Setting it
+raises the length to `4294967295`. That number used as a property key is
+an ordinary name, as is `"02"`. Neither disappears when the length shrinks.
+The `false` result is worth checking in application code. The write removes
+the high indices before it encounters the protected element at index 2.
+It leaves the array at length 3.
+
+The engine finds the highest blocking element from explicit property
+attributes. It uses that result to determine the actual cutoff. Packed
+storage gives the exact range of deleted indices directly, even with a
+shifted front. Storage with holes checks which slots are occupied, and a
+sparse ordered map can seek to the cutoff. The runtime uses the removed
+keys to update active iterators, information-flow labels and descriptors.
+Maps with additional key-order metadata retain the full bookkeeping needed
+to preserve the order of the surviving properties.
+
 #### How a counted loop can do less work on the host
 
 Save this as `score.js` and run `franken-node run score.js --script --console-only`

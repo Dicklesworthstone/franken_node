@@ -4865,6 +4865,55 @@ console.log(before, values.join(','), trace, rows.next().done);
 }
 
 #[test]
+fn native_array_length_replays_iteration_and_partial_deletion_at_the_index_limit() {
+    let project = profile_selection_workspace(Some("balanced"));
+    std::fs::write(
+        project.path().join("trim.cjs"),
+        r#"const recent = [3, 5, 7, 11, 13];
+Object.defineProperty(recent, "unit", { value: "ms" });
+recent.shift();
+const seen = [];
+for (const key in recent) {
+    seen.push(key);
+    if (key === "0") recent.length = 2;
+}
+console.log(seen.join(","), recent.join(","), recent.unit);
+
+const samples = [10, 20, 30, 40, 50, 60];
+Object.defineProperty(samples, "unit", { value: "ms" });
+Object.defineProperty(samples, "2", { configurable: false });
+samples["02"] = "label";
+samples[4294967294] = "last";
+samples[4294967295] = "name";
+console.log(samples.length, samples.unit);
+console.log(Reflect.set(samples, "length", 1), samples.length);
+console.log(Object.keys(samples).join(","), samples[2], samples[3]);
+console.log(samples["02"], samples[4294967295], samples[4294967294]);
+"#,
+    )
+    .unwrap();
+    let (run, report) = run_workspace_json(
+        project.path(),
+        &[
+            "run",
+            "trim.cjs",
+            "--frozen-modules",
+            "--capture-replay",
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, Some(0), "{report}");
+    assert_eq!(
+        report["dispatch"]["captured_output"]["stdout"],
+        "0,1 5,7 ms\n4294967295 ms\nfalse 3\n0,1,2,02,4294967295 30 undefined\nlabel name undefined\n"
+    );
+    let capture: NativeReplayCapture =
+        serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+    let replay = reexecute(&capture).unwrap();
+    assert!(replay.matched && replay.host_effects_match && replay.console_match);
+}
+
+#[test]
 fn native_counted_loops_replay_the_same_work_and_numeric_edge_cases() {
     use frankenengine_node::ops::native_replay::{NativeReplayCapture, reexecute};
 
