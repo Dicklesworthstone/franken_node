@@ -1,0 +1,101 @@
+{
+  "schema_version": "franken-node/atc-signal-vectors/v1",
+  "bead_id": "bd-3aqy",
+  "signal_schema": "spec/atc_signal_schema_v1.json",
+  "verdict": "PASS",
+  "valid_vectors": [
+    {
+      "schema_version": "franken-node/atc-signal/v1",
+      "signal_id": "3219b0e9fadaa65cae6d82889e573fdb14f60e0fc1c1818766631477fadd37c7",
+      "kind": "AnomalyObservation",
+      "source_epoch": 1024,
+      "expires_at_epoch": 1096,
+      "confidence": 0.873,
+      "payload_hash": "090db7f191e6c422150ecc38f4e80e2e12f8d5538db5721d808668d56465de33",
+      "contributor_pubkey_hex": "a1b2c3d4e5f6",
+      "redacted_payload": {
+        "category": "supply_chain",
+        "detector": "ml_outlier",
+        "host": "node-7",
+        "score": "0.873"
+      },
+      "trace_id": "trace-anomaly-001"
+    },
+    {
+      "schema_version": "franken-node/atc-signal/v1",
+      "signal_id": "6c212f49b7af3600cc06204e63386a650df7f83edfb756d34790079a6e417e3f",
+      "kind": "TrustCardDelta",
+      "source_epoch": 1025,
+      "expires_at_epoch": 1097,
+      "confidence": 0.92,
+      "payload_hash": "4b170dbe542c0284769d0dba2a55e93171119ba4d06a74a0bb75cbb07a13c967",
+      "contributor_pubkey_hex": "b2c3d4e5f6a1",
+      "redacted_payload": {
+        "change_kind": "score_decrease",
+        "new_revision": "8",
+        "prev_revision": "7",
+        "subject_id": "verifier-42"
+      },
+      "trace_id": "trace-trust-002"
+    },
+    {
+      "schema_version": "franken-node/atc-signal/v1",
+      "signal_id": "ca2315d11b1ea5eb6070031900084ac73b3476e0d2a419b7f32ffdfa6b5054c4",
+      "kind": "RevocationHint",
+      "source_epoch": 1026,
+      "expires_at_epoch": 1032,
+      "confidence": 0.98,
+      "payload_hash": "f3c11989b1aa483b1f67324a97afc843449d8a1b53e918f56309654f9bf51c10",
+      "contributor_pubkey_hex": "c3d4e5f6a1b2",
+      "redacted_payload": {
+        "reason_code": "signature_mismatch",
+        "severity": "high",
+        "subject_kind": "connector"
+      },
+      "trace_id": "trace-revoke-003"
+    },
+    {
+      "schema_version": "franken-node/atc-signal/v1",
+      "signal_id": "fe8ff494b63853421f4b598d74d62318dba42f904ffe4386bba1c0e3c45fbeaf",
+      "kind": "QuarantineEvent",
+      "source_epoch": 1027,
+      "expires_at_epoch": 1033,
+      "confidence": 0.95,
+      "payload_hash": "133206d2e3591872e0b9c9eb0f3e09e0da32d60f4e401c2cda21d441655b5855",
+      "contributor_pubkey_hex": "d4e5f6a1b2c3",
+      "redacted_payload": {
+        "subject_kind": "agent",
+        "transition": "watch_to_isolate",
+        "window_seconds": "3600"
+      },
+      "trace_id": "trace-quar-004"
+    }
+  ],
+  "negative_vectors": [
+    {
+      "case": "unknown_signal_kind",
+      "expected_error_code": "ATC-EXTRACT-ERR-002",
+      "input": {
+        "event_type": "arbitrary_untyped_event",
+        "trace_id": "trace-neg-001",
+        "source_epoch": 1029,
+        "contributor_pubkey_hex": "a1b2c3d4e5f6"
+      }
+    },
+    {
+      "case": "expired_window",
+      "expected_error_code": "ATC-URGENT-ERR-002",
+      "input": {
+        "source_epoch": 1030,
+        "expires_at_epoch": 1030
+      }
+    },
+    {
+      "case": "confidence_out_of_range",
+      "expected_error_code": "ATC-EXTRACT-ERR-004",
+      "input": {
+        "confidence": 1.42
+      }
+    }
+  ]
+}

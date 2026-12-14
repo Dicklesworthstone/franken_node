@@ -101,6 +101,27 @@ class TestKeyChecks(unittest.TestCase):
         checks = {c["check"]: c for c in mod.run_all_checks()}
         self.assertTrue(checks["main_federation_registration"]["pass"])
 
+    def test_main_registration_fails_closed_when_absent_from_lib_and_main(self):
+        import tempfile
+
+        orig_root = mod.ROOT
+        orig_checks = list(mod.CHECKS)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "crates/franken-node/src").mkdir(parents=True)
+                (root / "crates/franken-node/src/lib.rs").write_text("pub mod runtime;\n")
+                (root / "crates/franken-node/src/main.rs").write_text("fn main() {}\n")
+                mod.ROOT = root
+                mod.CHECKS.clear()
+                mod.check_main_federation_registration()
+                self.assertEqual(len(mod.CHECKS), 1)
+                self.assertFalse(mod.CHECKS[0]["pass"])
+                self.assertIn("NOT registered", mod.CHECKS[0]["detail"])
+        finally:
+            mod.ROOT = orig_root
+            mod.CHECKS[:] = orig_checks
+
     def test_sybil_detection(self):
         checks = {c["check"]: c for c in mod.run_all_checks()}
         self.assertTrue(checks["sybil_detection"]["pass"])

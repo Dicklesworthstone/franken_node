@@ -1,0 +1,80 @@
+{
+  "schema_version": "franken-node/atc-prior-influence-report/v1",
+  "bead_id": "bd-253o",
+  "verdict": "PASS",
+  "policy": {
+    "max_global_weight_ratio": 0.35,
+    "max_prior_staleness_epochs": 12,
+    "min_cohort_size": 3,
+    "max_outlier_fraction": 0.25,
+    "min_attestation_confidence": 0.6
+  },
+  "cases": [
+    {
+      "principal_id": "ext-supply-1",
+      "blended_posterior": 0.4,
+      "blended_alpha": 28,
+      "blended_beta": 42,
+      "event_code": "ATC-PRIOR-001",
+      "attribution": {
+        "local_posterior": 0.22,
+        "local_alpha": 11,
+        "local_beta": 39,
+        "local_evidence_weight": 50,
+        "global_prior_risk": 0.85,
+        "raw_global_weight": 20,
+        "clamped_global_weight": 20,
+        "global_prior_clamped": false,
+        "local_weight_fraction": 0.714286,
+        "global_weight_fraction": 0.285714,
+        "posterior_delta": 0.18
+      }
+    },
+    {
+      "principal_id": "ext-local-strong",
+      "blended_posterior": 0.365217,
+      "blended_alpha": 52,
+      "blended_beta": 101,
+      "event_code": "ATC-PRIOR-002",
+      "attribution": {
+        "local_posterior": 0.1,
+        "local_alpha": 10,
+        "local_beta": 90,
+        "local_evidence_weight": 100,
+        "global_prior_risk": 0.98,
+        "raw_global_weight": 5000,
+        "clamped_global_weight": 53,
+        "global_prior_clamped": true,
+        "local_weight_fraction": 0.653595,
+        "global_weight_fraction": 0.346405,
+        "posterior_delta": 0.265217
+      }
+    },
+    {
+      "principal_id": "ext-det",
+      "blended_posterior": 0.436364,
+      "blended_alpha": 24,
+      "blended_beta": 31,
+      "event_code": "ATC-PRIOR-001",
+      "attribution": {
+        "local_posterior": 0.325,
+        "local_alpha": 13,
+        "local_beta": 27,
+        "local_evidence_weight": 40,
+        "global_prior_risk": 0.7,
+        "raw_global_weight": 15,
+        "clamped_global_weight": 15,
+        "global_prior_clamped": false,
+        "local_weight_fraction": 0.727273,
+        "global_weight_fraction": 0.272727,
+        "posterior_delta": 0.111364
+      }
+    }
+  ],
+  "negative_controls": [
+    {"case": "unverified_prior", "rejected": true, "error": "UnverifiedPrior"},
+    {"case": "stale_prior", "rejected": true, "error": "StalePrior"},
+    {"case": "insufficient_cohort", "rejected": true, "error": "InsufficientCohort"},
+    {"case": "poisoned_prior", "rejected": true, "error": "PoisonedPrior"}
+  ]
+}

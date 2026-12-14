@@ -120,11 +120,20 @@ def check_federation_mod_registration() -> None:
 
 
 def check_main_federation_registration() -> None:
+    lib_rs = ROOT / "crates" / "franken-node" / "src" / "lib.rs"
     main_rs = ROOT / "crates" / "franken-node" / "src" / "main.rs"
-    src = _read_text(main_rs)
-    registered = "pub mod federation;" in src
-    _check("main_federation_registration", registered,
-           "federation module registered in main.rs" if registered else "NOT registered in main.rs")
+    lib_src = _read_text(lib_rs)
+    main_src = _read_text(main_rs)
+    in_lib = "pub mod federation;" in lib_src
+    in_main = "pub mod federation;" in main_src
+    registered = in_lib or in_main
+    if in_lib:
+        detail = "federation module registered in lib.rs (single-compiled crate root)"
+    elif in_main:
+        detail = "federation module registered in main.rs"
+    else:
+        detail = "NOT registered in lib.rs or main.rs"
+    _check("main_federation_registration", registered, detail)
 
 
 def check_required_types() -> None:

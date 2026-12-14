@@ -1520,6 +1520,21 @@ name = "atc_signal_extractor_integration"
 path = "tests/atc_signal_extractor_integration.rs"
 required-features = ["advanced-features"]
 
+# bd-reality-20260923-26n9r.96: Section 10.19 poisoning, Bayesian prior, and urgent routing suites
+[[test]]
+name = "atc_poisoning_attack_suite"
+path = "../../tests/security/atc_poisoning_attack_suite.rs"
+required-features = ["advanced-features"]
+
+[[test]]
+name = "atc_bayesian_prior_integration"
+path = "../../tests/integration/atc_bayesian_prior_integration.rs"
+
+[[test]]
+name = "atc_urgent_routing_latency"
+path = "../../tests/integration/atc_urgent_routing_latency.rs"
+required-features = ["advanced-features"]
+
 [[test]]
 name = "storage_migration_integration"
 path = "../../tests/integration/storage_migration_integration.rs"

@@ -1,0 +1,59 @@
+{
+  "schema_version": "franken-node/atc-privacy-budget-report/v1",
+  "bead_id": "bd-ukh7",
+  "verdict": "PASS",
+  "tenant_scope": "atc-global",
+  "epoch_window": 1028,
+  "policy": {
+    "max_epsilon": 2.0,
+    "max_delta": 1e-05,
+    "min_cohort_size": 3,
+    "sensitivity": 1.0
+  },
+  "rounds": [
+    {
+      "round_id": "round-001",
+      "cohort_size": 4,
+      "raw_mean": 0.5,
+      "epsilon_spent": 0.5,
+      "delta_spent": 1e-06,
+      "remaining_epsilon": 1.5,
+      "remaining_delta": 9e-06,
+      "mask_cancellation_residual": 0.0,
+      "per_participant_raw_exposed": false,
+      "verdict": "PASS"
+    },
+    {
+      "round_id": "round-002",
+      "cohort_size": 6,
+      "raw_mean": 0.32,
+      "epsilon_spent": 0.5,
+      "delta_spent": 1e-06,
+      "remaining_epsilon": 1.0,
+      "remaining_delta": 8e-06,
+      "mask_cancellation_residual": 0.0,
+      "per_participant_raw_exposed": false,
+      "verdict": "PASS"
+    }
+  ],
+  "negative_controls": [
+    {
+      "case": "cohort_size_below_minimum",
+      "cohort_size": 2,
+      "expected_error": "InsufficientCohort",
+      "fail_closed": true
+    },
+    {
+      "case": "dp_budget_exhausted",
+      "requested_epsilon": 1.5,
+      "remaining_epsilon": 1.0,
+      "expected_error": "BudgetExhausted",
+      "fail_closed": true
+    },
+    {
+      "case": "mask_commitment_mismatch",
+      "expected_error": "MaskMismatch",
+      "fail_closed": true
+    }
+  ]
+}

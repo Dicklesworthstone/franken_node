@@ -1,0 +1,117 @@
+{
+  "schema_version": "franken-node/atc-participant-contract/v1",
+  "bead_id": "bd-293y",
+  "epoch": 1028,
+  "generated_at_utc": "2026-12-14T03:05:00Z",
+  "governance": {
+    "fail_closed_unauthorized": true,
+    "quorum_threshold": 2,
+    "authorized_issuers": [
+      "atc-root-ca-01",
+      "atc-verifier-mesh-ca-02"
+    ],
+    "allowed_trust_zones": [
+      "production_tier1",
+      "enterprise_federated",
+      "verifier_mesh",
+      "sandbox_quarantine"
+    ],
+    "revoked_participants": [
+      "peer-revoked-00"
+    ]
+  },
+  "participants": [
+    {
+      "participant_id": "agg-prod-01",
+      "display_name": "Primary Cohort Aggregator 01",
+      "ed25519_pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "role": "aggregator",
+      "trust_zone": "production_tier1",
+      "status": "active",
+      "attestations": [
+        {
+          "attestation_id": "att-agg-01",
+          "issuer": "atc-root-ca-01",
+          "level": "AuthorityCertified",
+          "issued_at": "2026-01-01T00:00:00Z",
+          "expires_at": "2027-01-01T00:00:00Z",
+          "signature_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "stake_amount": 5000.0,
+      "reputation_score": 0.97
+    },
+    {
+      "participant_id": "contrib-ent-01",
+      "display_name": "Enterprise Contributor 01",
+      "ed25519_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "role": "contributor",
+      "trust_zone": "enterprise_federated",
+      "status": "active",
+      "attestations": [
+        {
+          "attestation_id": "att-contrib-01",
+          "issuer": "atc-verifier-mesh-ca-02",
+          "level": "VerifierBacked",
+          "issued_at": "2026-01-01T00:00:00Z",
+          "expires_at": "2027-01-01T00:00:00Z",
+          "signature_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ],
+      "stake_amount": 1500.0,
+      "reputation_score": 0.91
+    },
+    {
+      "participant_id": "gov-quorum-01",
+      "display_name": "ATC Governance Authority 01",
+      "ed25519_pubkey_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "role": "governance_authority",
+      "trust_zone": "production_tier1",
+      "status": "active",
+      "attestations": [
+        {
+          "attestation_id": "att-gov-01",
+          "issuer": "atc-root-ca-01",
+          "level": "AuthorityCertified",
+          "issued_at": "2026-01-01T00:00:00Z",
+          "expires_at": "2027-01-01T00:00:00Z",
+          "signature_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      ],
+      "stake_amount": 10000.0,
+      "reputation_score": 0.99
+    },
+    {
+      "participant_id": "peer-unattested-99",
+      "display_name": "Unauthorized Unattested Peer",
+      "ed25519_pubkey_hex": "9999999999999999999999999999999999999999999999999999999999999999",
+      "role": "observer",
+      "trust_zone": "sandbox_quarantine",
+      "status": "rejected_unauthorized",
+      "attestations": [],
+      "stake_amount": 0.0,
+      "reputation_score": 0.0
+    },
+    {
+      "participant_id": "verifier-mesh-01",
+      "display_name": "External Verifier Mesh Node 01",
+      "ed25519_pubkey_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "role": "verifier",
+      "trust_zone": "verifier_mesh",
+      "status": "active",
+      "attestations": [
+        {
+          "attestation_id": "att-ver-01",
+          "issuer": "atc-verifier-mesh-ca-02",
+          "level": "VerifierBacked",
+          "issued_at": "2026-01-01T00:00:00Z",
+          "expires_at": "2027-01-01T00:00:00Z",
+          "signature_hex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      ],
+      "stake_amount": 2500.0,
+      "reputation_score": 0.96
+    }
+  ],
+  "content_hash": "a233344240676405a5ca5a35ebb5ca7ee602e92e6159c14451ba82957b743d7a"
+}

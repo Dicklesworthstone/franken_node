@@ -1,0 +1,5 @@
+decision_id,signal_id,kind,severity,routing_latency_ms,slo_ms,within_slo,privacy_envelope_verified,signature_verified,target_zone_count
+urgent-route-rev-001,ca2315d11b1ea5eb6070031900084ac73b3476e0d2a419b7f32ffdfa6b5054c4,revocation_hint,critical,18,250,true,true,true,3
+urgent-route-quar-002,fe8ff494b63853421f4b598d74d62318dba42f904ffe4386bba1c0e3c45fbeaf,quarantine_event,critical,22,250,true,true,true,3
+urgent-route-rev-003,urgent-sig-000,revocation_hint,high,14,250,true,true,true,3
+urgent-route-quar-004,urgent-sig-001,quarantine_event,high,19,250,true,true,true,3

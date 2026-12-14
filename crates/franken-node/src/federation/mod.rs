@@ -5,6 +5,7 @@
 
 pub mod atc_participation_weighting;
 pub mod atc_reciprocity;
+pub mod atc_secure_aggregation;
 pub mod atc_signal_extractor;
 pub mod atc_sketches;
 pub mod bpet_atc_bridge;

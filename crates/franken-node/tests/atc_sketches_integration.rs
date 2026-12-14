@@ -525,3 +525,35 @@ fn atc_reciprocity_policy_conformance_matrix_covers_core_musts() {
         failures.join("; ")
     );
 }
+
+#[test]
+fn committed_sketch_accuracy_report_csv_matches_error_bounds_and_budget() {
+    let report_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../artifacts/10.19/atc_sketch_accuracy_report.csv");
+    let text = std::fs::read_to_string(&report_path).expect("sketch accuracy report csv exists");
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(lines.len() >= 5, "expected header + >=4 scaling rows");
+    for row in &lines[1..] {
+        let cols: Vec<&str> = row.split(',').collect();
+        assert_eq!(cols.len(), 12, "malformed csv row: {row}");
+        let depth: u32 = cols[0].parse().expect("depth");
+        let width: u32 = cols[1].parse().expect("width");
+        let expected_bound = compute_error_bound(depth, width).expect("valid dims");
+        let reported_eps: f64 = cols[4].parse().expect("eps");
+        let reported_delta: f64 = cols[5].parse().expect("delta");
+        assert!(
+            (reported_eps - expected_bound.eps).abs() < 1e-9,
+            "eps mismatch for {depth}x{width}"
+        );
+        assert!(
+            (reported_delta - expected_bound.delta).abs() < 1e-9,
+            "delta mismatch for {depth}x{width}"
+        );
+        let sketch = CountMinSketch::new(depth, width).expect("cms builds");
+        let reported_bytes: usize = cols[9].parse().expect("serialized_bytes");
+        assert!(reported_bytes <= DEFAULT_BANDWIDTH_BYTES as usize);
+        assert!(sketch.serialized_size() <= DEFAULT_BANDWIDTH_BYTES as usize);
+        assert_eq!(cols[8], "true");
+        assert_eq!(cols[11], "true");
+    }
+}

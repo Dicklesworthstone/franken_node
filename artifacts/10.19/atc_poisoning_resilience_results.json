@@ -1,0 +1,59 @@
+{
+  "schema_version": "franken-node/atc-poisoning-resilience-results/v1",
+  "bead_id": "bd-2ozr",
+  "verdict": "PASS",
+  "policy": {
+    "trim_fraction": 0.2,
+    "max_byzantine_fraction": 0.25,
+    "outlier_mad_threshold": 3.0,
+    "min_inliers": 3,
+    "max_allowed_drift": 0.08
+  },
+  "scenarios": [
+    {
+      "scenario": "honest_baseline_10_peers",
+      "total_submissions": 10,
+      "adversarial_fraction": 0.0,
+      "honest_mean": 0.209,
+      "robust_prior": 0.209,
+      "drift": 0.0,
+      "flagged_outliers": 0,
+      "fail_closed_halted": false,
+      "pass": true
+    },
+    {
+      "scenario": "bounded_extreme_value_poisoning_20pct",
+      "total_submissions": 10,
+      "adversarial_fraction": 0.2,
+      "honest_mean": 0.157,
+      "robust_prior": 0.159,
+      "drift": 0.002,
+      "flagged_outliers": 2,
+      "fail_closed_halted": false,
+      "pass": true
+    },
+    {
+      "scenario": "label_flip_suppression_20pct",
+      "total_submissions": 10,
+      "adversarial_fraction": 0.2,
+      "honest_mean": 0.867,
+      "robust_prior": 0.865,
+      "drift": 0.002,
+      "flagged_outliers": 2,
+      "fail_closed_halted": false,
+      "pass": true
+    },
+    {
+      "scenario": "byzantine_threshold_breach_40pct",
+      "total_submissions": 10,
+      "adversarial_fraction": 0.4,
+      "honest_mean": 0.125,
+      "robust_prior": null,
+      "drift": null,
+      "flagged_outliers": 4,
+      "fail_closed_halted": true,
+      "error_code": "ATC-POISON-ERR-001",
+      "pass": true
+    }
+  ]
+}

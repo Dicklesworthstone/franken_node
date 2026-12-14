@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://franken-node.local/schemas/atc_signal_schema_v1.json",
+  "title": "ATC Canonical Federated Signal Schema v1",
+  "description": "Canonical schema for anomaly, trust-card, revocation, and quarantine federated signals (bd-3aqy / bd-1hj3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "signal_id",
+    "kind",
+    "source_epoch",
+    "payload_hash",
+    "contributor_pubkey_hex",
+    "redacted_payload",
+    "trace_id",
+    "confidence",
+    "expires_at_epoch"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "franken-node/atc-signal/v1"
+    },
+    "signal_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "kind": {
+      "enum": [
+        "AnomalyObservation",
+        "TrustCardDelta",
+        "RevocationHint",
+        "QuarantineEvent",
+        "anomaly_observation",
+        "trust_card_delta",
+        "revocation_hint",
+        "quarantine_event"
+      ]
+    },
+    "source_epoch": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "expires_at_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "payload_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "contributor_pubkey_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8,128}$"
+    },
+    "redacted_payload": {
+      "type": "object",
+      "maxProperties": 64,
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 16384
+      }
+    },
+    "trace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    }
+  }
+}

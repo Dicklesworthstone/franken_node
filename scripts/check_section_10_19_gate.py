@@ -60,13 +60,21 @@ DOMAIN_GROUPS = {
     "reciprocity": ["bd-3gwi"],
 }
 
-# Key section-level artifacts
+# Key section-level artifacts (all 13 Section 10.19 outputs)
 KEY_ARTIFACTS = [
-    ("atc_release_gate_report", "artifacts/10.19/atc_release_gate_report.json"),
+    ("atc_participant_registry_snapshot", "artifacts/10.19/atc_participant_registry_snapshot.json"),
+    ("atc_signal_vectors", "artifacts/10.19/atc_signal_vectors.json"),
+    ("atc_local_signal_samples", "artifacts/10.19/atc_local_signal_samples.jsonl"),
+    ("atc_privacy_budget_report", "artifacts/10.19/atc_privacy_budget_report.json"),
+    ("atc_sketch_accuracy_report", "artifacts/10.19/atc_sketch_accuracy_report.csv"),
+    ("atc_poisoning_resilience_results", "artifacts/10.19/atc_poisoning_resilience_results.json"),
     ("atc_weighting_audit_report", "artifacts/10.19/atc_weighting_audit_report.json"),
-    ("atc_verifier_report", "artifacts/10.19/atc_verifier_report.json"),
     ("atc_reciprocity_matrix", "artifacts/10.19/atc_reciprocity_matrix.json"),
+    ("atc_prior_influence_report", "artifacts/10.19/atc_prior_influence_report.json"),
+    ("atc_urgent_routing_telemetry", "artifacts/10.19/atc_urgent_routing_telemetry.csv"),
+    ("atc_verifier_report", "artifacts/10.19/atc_verifier_report.json"),
     ("atc_degraded_mode_events", "artifacts/10.19/atc_degraded_mode_events.jsonl"),
+    ("atc_release_gate_report", "artifacts/10.19/atc_release_gate_report.json"),
 ]
 
 RESULTS: list[dict[str, Any]] = []

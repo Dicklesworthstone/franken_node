@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://franken-node.local/schemas/atc_participant_contract_v1.json",
+  "title": "ATC Federation Participant Identity Contract v1",
+  "description": "Machine-readable participant identity, role, trust-zone, and fail-closed governance contract for Section 10.19 (bd-293y).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "bead_id",
+    "epoch",
+    "generated_at_utc",
+    "governance",
+    "participants",
+    "content_hash"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "franken-node/atc-participant-contract/v1"
+    },
+    "bead_id": {
+      "const": "bd-293y"
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "generated_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "governance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fail_closed_unauthorized",
+        "quorum_threshold",
+        "authorized_issuers",
+        "allowed_trust_zones",
+        "revoked_participants"
+      ],
+      "properties": {
+        "fail_closed_unauthorized": {
+          "const": true
+        },
+        "quorum_threshold": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "authorized_issuers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 3
+          }
+        },
+        "allowed_trust_zones": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "production_tier1",
+              "enterprise_federated",
+              "verifier_mesh",
+              "sandbox_quarantine"
+            ]
+          }
+        },
+        "revoked_participants": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "participants": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/ParticipantContract"
+      }
+    },
+    "content_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "$defs": {
+    "AttestationEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attestation_id",
+        "issuer",
+        "level",
+        "issued_at",
+        "expires_at",
+        "signature_hex"
+      ],
+      "properties": {
+        "attestation_id": { "type": "string", "minLength": 3 },
+        "issuer": { "type": "string", "minLength": 3 },
+        "level": {
+          "enum": [
+            "SelfSigned",
+            "PeerVerified",
+            "VerifierBacked",
+            "AuthorityCertified"
+          ]
+        },
+        "issued_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "signature_hex": { "type": "string", "pattern": "^[0-9a-f]{16,128}$" }
+      }
+    },
+    "ParticipantContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "participant_id",
+        "display_name",
+        "ed25519_pubkey_hex",
+        "role",
+        "trust_zone",
+        "status",
+        "attestations"
+      ],
+      "properties": {
+        "participant_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._:-]{2,127}$"
+        },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ed25519_pubkey_hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "role": {
+          "enum": [
+            "observer",
+            "contributor",
+            "aggregator",
+            "verifier",
+            "governance_authority"
+          ]
+        },
+        "trust_zone": {
+          "enum": [
+            "production_tier1",
+            "enterprise_federated",
+            "verifier_mesh",
+            "sandbox_quarantine"
+          ]
+        },
+        "status": {
+          "enum": ["active", "suspended", "revoked", "rejected_unauthorized"]
+        },
+        "attestations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AttestationEvidence" }
+        },
+        "stake_amount": { "type": "number", "minimum": 0.0 },
+        "reputation_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    }
+  }
+}

@@ -367,3 +367,34 @@ fn fixture_replay_is_deterministic() -> Result<(), String> {
     assert_eq!(a, b, "INV-ATC-EXTRACT-DETERMINISM across fixture replays");
     Ok(())
 }
+
+#[test]
+fn committed_local_signal_samples_jsonl_matches_extractor_output_bit_for_bit() -> Result<(), String>
+{
+    let fixture_raw =
+        fs::read_to_string(fixture_path()).map_err(|e| format!("read fixture: {e}"))?;
+    let artifact_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../artifacts/10.19/atc_local_signal_samples.jsonl");
+    let artifact_raw = fs::read_to_string(&artifact_path)
+        .map_err(|e| format!("read artifact {}: {e}", artifact_path.display()))?;
+    let policy = redacting_policy();
+
+    let expected: Vec<AtcLocalSignal> = fixture_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let v: serde_json::Value =
+                serde_json::from_str(line).map_err(|e| format!("parse fixture: {e}"))?;
+            extract_signal(&v, &policy).map_err(|e| format!("extract: {e:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let committed: Vec<AtcLocalSignal> = artifact_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(|e| format!("parse committed: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    assert_eq!(committed, expected);
+    Ok(())
+}
