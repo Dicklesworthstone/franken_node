@@ -6264,6 +6264,56 @@ run with each Node version on `PATH` and compare the observations by
 `test_id`. Check `corpus.reference_runtimes` before interpreting a change
 in the pass count.
 
+The product selects the Node 26 builtin behavior for native execution.
+Replay records this choice under `runtime.execution.node_builtins` in
+the capture's `payload_json`. The selection controls specific operations
+such as reading raw bytes. The separately installed `node` executable
+supplies the reference observations in a compatibility run.
+
+#### Why a three-byte read can leave a one-byte view
+
+Save this as `prefix.cjs` and run `franken-node run prefix.cjs` in an
+initialized project. The queue holds three buffers of two bytes each.
+
+```js
+const { Readable } = require('node:stream');
+const input = new Readable({ read() {} });
+const middle = Buffer.from('cd');
+const last = Buffer.from('ef');
+input.push(Buffer.from('ab'));
+input.push(middle);
+input.push(last);
+input.push(null);
+
+console.log(input.read(0), input.readableLength);        // null 6
+console.log(String(input.read(3)), input.readableLength); // abc 3
+middle[1] = 90;
+console.log(String(input.read()), input.readableLength);  // Z 2
+console.log(input.read() === last, input.read());         // true null
+```
+
+An unsized read consumes a single queued raw chunk. A sized read can
+cross chunk boundaries. Here it uses both bytes of the first buffer
+and only the first byte of `middle`. The remaining byte shares storage
+with `middle`, so assigning 90 changes the next result to `Z`. The last
+buffer passes through intact. The sum of the lengths alone would miss
+both the shared storage and the identity of the last chunk.
+
+Object mode delivers one object at a time. With `setEncoding('utf8')`,
+the decoder can combine text across chunks. In particular, a chunk
+boundary may fall inside a multibyte character. Choose a test that
+observes the same mode and read sizes as the application.
+
+The loopback socket check exercises a different part of the stream API.
+[`tc::net::0032`](crates/franken-node/tests/fixtures/compat_corpus/net/0032_net_socket_instanceof_duplex.js)
+checks the relationship between `net.Socket` and `stream.Duplex`.
+The interpreter keeps the original constructor identity when the stream
+module loads. Replacing the public `Duplex` export later does not change
+the prototype of an existing socket. A successful prototype check alone
+says nothing about whether an outbound connection is permitted.
+
+#### Reading a corpus failure
+
 Join the failure explanation to the observations by `test_id`, as the last
 query does. The `engine_crash` category in `failing_tests_tracking` also
 includes policy refusals. For example, `tc::fs::0001` writes `greet.txt`
@@ -6434,6 +6484,74 @@ index contains fixed spellings only. Global bindings, property values,
 receivers and capabilities still come from the active execution. A
 module function can have a display name without being available as a
 global function.
+
+These feature tests run under `run --script`.
+
+```js
+console.log(typeof Atomics.pause, Atomics.pause.length);  // function 0
+console.log(Object.prototype.toString.call(Reflect));     // [object Reflect]
+console.log(typeof eval, eval.name, eval.length);         // function eval 1
+```
+
+In the recorded Node 26 target, `Atomics.pause()` supplies a processor
+hint and returns `undefined`. It accepts an integral number or
+`undefined`. Passing a string or an object throws a `TypeError` without
+calling the object's conversion methods. The operation provides no
+timer, scheduling guarantee or memory synchronization.
+
+The source scanner recognizes passive inspections such as `typeof eval`,
+`eval === eval` and reads of the function's name, arity or prototype.
+An application can ask whether the function exists. Executing a string
+and passing the evaluator to another function would require reasoning
+about code outside the captured source graph. The frozen path refuses
+those uses even inside a conditional guarded by a feature check.
+
+#### How repeated JSON records share their layout
+
+Consider a feed of records that each have a name, a count and a nested
+array. The values vary, but the field names and their insertion order
+often repeat.
+
+```js
+const text = '[{"name":"oak","count":1,"tags":["a"]},' +
+             '{"name":"elm","count":2,"tags":["b"]}]';
+const rows = JSON.parse(text);
+rows[1].count++;
+rows[0].tags.push('c');
+console.log(JSON.stringify(rows));
+// [{"name":"oak","count":1,"tags":["a","c"]},{"name":"elm","count":3,"tags":["b"]}]
+```
+
+The parser uses a stack of unfinished containers. While reading an
+unescaped ASCII field name it can borrow a slice of the input, even
+when the value opens another object or array. Decoding an escaped
+field name needs its own text. The finished record owns its data and
+can outlive the input string.
+
+A **shape** describes the names, attributes and slot positions of an
+object's fields. Adding `name`, then `count`, then `tags` follows a
+sequence of transitions between shapes. Each shape remembers the first
+destination it reached. The next record can follow that edge by checking
+the destination's final key and attributes. An ordered map holds the
+other branches. A different insertion order can lead to different slot
+positions. Repeating a key within one record replaces its value without
+moving the key to the end.
+
+During serialization the engine can read a plain record's live slots
+in order using that shared descriptor. Each nested record needs a
+cursor into its shape. The two rows still own independent counts and
+arrays. Indexed properties, unusual descriptors, getters and custom
+`toJSON` behavior require their own handling. This matters for observable
+effects such as a getter changing a later field while a record is being
+serialized.
+
+The information-flow check also follows object references in packed
+arrays and named slots. It can skip a numeric array's element storage
+because numbers cannot refer to other objects. The array's own label
+and any named properties still participate. Two fields pointing at
+the same child incur two edge visits. The visited set prevents a cycle
+from causing endless descent, and keeping the edge order makes a
+budget refusal reproducible.
 
 ### What a second invocation can reuse
 
