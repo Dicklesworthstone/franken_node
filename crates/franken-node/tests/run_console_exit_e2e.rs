@@ -5577,6 +5577,40 @@ pending.then(
 }
 
 #[test]
+fn native_array_from_replays_live_reads_and_nested_mapper_exits() {
+    assert_script_output_and_replay(
+        "samples.js",
+        r#"const source = { length: 4, 0: 12, 2: 18 };
+const history = [];
+const samples = Array.from(source, (value, i) => {
+    history.push(i);
+    if (i === 0) source[1] = 15;
+    if (i === 1) source.length = 2;
+    return { i, value: value ?? null };
+});
+console.log(history.join(","), samples.length);
+console.log(samples.map(s => s.value ?? "missing").join(","));"#,
+        "0,1,2,3 4\n12,15,18,missing\n",
+    );
+    assert_script_output_and_replay(
+        "guard-rows.js",
+        r#"const seen = [];
+const saved = {code: "retain"};
+function copy(n) {
+  return Array.from({length: n}, (_, i) => {
+    seen.push(i);
+    if (i === 2) throw saved;
+    return Array.from([i, i + 1], x => ({value: x * 2}));
+  });
+}
+try { copy(7); } catch (e) { console.log(e === saved, seen.join(",")); }
+const rows = copy(2);
+console.log(rows[0][0].value, rows[1][1].value, seen.join(","));"#,
+        "true 0,1,2\n0 4 0,1,2,0,1\n",
+    );
+}
+
+#[test]
 fn native_regexp_cache_keeps_independent_cursors_and_prior_matches() {
     assert_script_output_and_replay(
         "cursor.js",

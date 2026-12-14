@@ -26,7 +26,7 @@ env:
   # bd-2djfa: release evidence and binaries are one immutable source pair.
   # Keep this in sync with franken-siblings; the campaign below must freshly
   # qualify this source pair before publication. A pin bump is not certification.
-  FRANKEN_ENGINE_REVISION: 94a07fd1b8c3d9e77c687a84369abfb17b90c42f
+  FRANKEN_ENGINE_REVISION: d3628380ce3b506ab864797cd349ce6fe774ee4e
   BUN_VERSION: 1.4.5
   NODE_VERSION: 26.3.0
   RELEASE_EVIDENCE_MAX_AGE_HOURS: 6

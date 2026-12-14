@@ -7279,6 +7279,48 @@ the prototype. If an element has a security label, the result must
 reflect the elements actually visited. A match before a later getter
 or confidential value stops the search before that element is read.
 
+#### Reading a changing data source with `Array.from`
+
+An array-like object can supply a count and a set of numbered properties
+without implementing an iterator. This is useful for data that arrives
+one sample at a time. Save this as `samples.js` in an initialized project
+and run `franken-node run samples.js --script --console-only`.
+
+```js
+const source = { length: 4, 0: 12, 2: 18 };
+const history = [];
+const samples = Array.from(source, (value, i) => {
+    history.push(i);
+    if (i === 0) source[1] = 15;
+    if (i === 1) source.length = 2;
+    return { i, value: value ?? null };
+});
+console.log(history.join(","), samples.length);
+console.log(samples.map(s => s.value ?? "missing").join(","));
+```
+
+```text
+0,1,2,3 4
+12,15,18,missing
+```
+
+The array-like path reads the length once and each element in turn.
+The first mapper call supplies the next reading in time for index 1.
+The second changes an ordinary property named `length`. The original
+count still controls the loop, and property 2 still holds 18. The
+missing fourth reading reaches the mapper as `undefined`. If the source
+provides a callable `Symbol.iterator`, the iterator controls when
+collection ends instead.
+
+The engine can isolate a mapper while the caller's registers stay
+parked. Garbage collection follows references up to the last register
+that might hold a value, including any left by a deeper call. The
+remaining slots are already clear. On return, the engine accounts for
+the outgoing call, drops extra argument slots and clears the values and
+security labels before retaining the storage for another call. A bounded
+pool keeps at most two spare register files. A nested mapper can throw
+and unwind without exposing that storage to the next callback.
+
 #### How a counted loop can do less work on the host
 
 Save this as `score.js` and run `franken-node run score.js --script --console-only`
