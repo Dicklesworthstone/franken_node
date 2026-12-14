@@ -5412,6 +5412,38 @@ fn native_passive_function_observations_keep_dynamic_calls_and_loads_guarded() {
 }
 
 #[test]
+fn native_grouped_references_preserve_defaults_rest_and_early_errors() {
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("target.js", source)], "target.js", |_, command| {
+            command.arg("--script");
+        })
+    };
+    let result = run(r#"var x = 0, o = {};
+[(x) = 1] = [];
+({v: (o.v) = 2} = {});
+[...(o.tail)] = [3, 4];
+({... (o.rest)} = {v: 5});
+console.log(x, o.v, o.tail.join('-'), o.rest.v);"#);
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+    assert_eq!(result.stdout, "1 2 3-4 5\n");
+    for source in [
+        "((x = true)) = 1;",
+        "[(x = 1)] = [];",
+        "({a: (x = 1)} = {});",
+        "[x] += 1;",
+    ] {
+        let error = run(&format!("console.log(123); {source}"));
+        assert_ne!(error.exit_code, Some(0), "{source}");
+        assert!(error.stdout.is_empty(), "{}", error.stdout);
+        assert!(
+            error.stderr.contains("ERR_MODULE_ENGINE_PARSE"),
+            "{}",
+            error.stderr
+        );
+    }
+}
+
+#[test]
 fn native_cycle_exposes_names_before_readable_values() {
     let source = r#"import * as view from './cycle.mjs'
 console.log('count' in view, Object.getOwnPropertyNames(view).join(','))

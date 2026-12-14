@@ -3559,6 +3559,126 @@ fn recover_javascript_exports(
     Ok(Some(reparsed))
 }
 
+// tree-sitter-javascript 0.25 parses [(x) = 1] = [] as an array followed
+// by an error. Parentheses are legal around an assignment reference. They
+// cannot turn a value into a reference or introduce a declaration binding.
+// Remove only grouping tokens in the scanner's view, then prove that each
+// unchanged reference occupies a target position in a complete assignment.
+fn recover_grouped_references(
+    parser: &mut Parser,
+    tree: &tree_sitter::Tree,
+    source: &str,
+    budget: &mut Budget,
+) -> Result<Option<tree_sitter::Tree>> {
+    let root = tree.root_node();
+    budget.ast_nodes = budget
+        .ast_nodes
+        .checked_add(root.descendant_count())
+        .filter(|&n| n <= MAX_AST_NODES)
+        .ok_or_else(limit)?;
+    let mut cursor = root.walk();
+    let mut pattern_end = 0;
+    let mut groups = Vec::new();
+    let mut targets = Vec::new();
+    'walk: loop {
+        let node = cursor.node();
+        if matches!(node.kind(), "array" | "object")
+            && let Some(rhs) = source[node.end_byte()..].trim_start().strip_prefix('=')
+            && !rhs.starts_with(['=', '>'])
+        {
+            pattern_end = pattern_end.max(node.end_byte());
+        }
+        if node.kind() == "parenthesized_expression"
+            && node.end_byte() <= pattern_end
+            && !node.has_error()
+            && node.parent().is_some_and(|parent| match parent.kind() {
+                "array" | "spread_element" => true,
+                "pair" => cursor.field_name() == Some("value"),
+                "assignment_expression" => cursor.field_name() == Some("left"),
+                _ => false,
+            })
+        {
+            let mut reference = node;
+            while reference.kind() == "parenthesized_expression" && reference.child_count() == 3 {
+                if !source[reference.byte_range()].starts_with('(')
+                    || !source[reference.byte_range()].ends_with(')')
+                {
+                    return Ok(None);
+                }
+                budget.site()?;
+                groups.push(reference.byte_range());
+                reference = reference.child(1).expect("three-child group");
+            }
+            if !matches!(
+                reference.kind(),
+                "identifier" | "member_expression" | "subscript_expression"
+            ) {
+                return Ok(None);
+            }
+            targets.push((reference.byte_range(), reference.kind_id()));
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let mut input = source.as_bytes().to_vec();
+    for group in groups {
+        input[group.start] = b' ';
+        input[group.end - 1] = b' ';
+    }
+    let reparsed = parser.parse(&input, None).ok_or_else(|| {
+        error(
+            "ERR_MODULE_GRAPH_PARSER",
+            "assignment parser did not return a tree",
+        )
+    })?;
+    let root = reparsed.root_node();
+    if root.has_error() {
+        return Ok(None);
+    }
+    for (range, kind) in targets {
+        let Some(mut target) = root.descendant_for_byte_range(range.start, range.end) else {
+            return Ok(None);
+        };
+        if target.byte_range() != range || target.kind_id() != kind {
+            return Ok(None);
+        }
+        loop {
+            budget.ast_nodes += 1;
+            if budget.ast_nodes > MAX_AST_NODES {
+                return Err(limit());
+            }
+            let Some(parent) = target.parent() else {
+                return Ok(None);
+            };
+            let field = match parent.kind() {
+                "array_pattern" | "object_pattern" | "rest_pattern" => None,
+                "pair_pattern" => Some("value"),
+                "assignment_pattern" | "assignment_expression" => Some("left"),
+                _ => return Ok(None),
+            };
+            if let Some(field) = field
+                && parent.child_by_field_name(field) != Some(target)
+            {
+                return Ok(None);
+            }
+            if parent.kind() == "assignment_expression" {
+                break;
+            }
+            target = parent;
+        }
+    }
+    Ok(Some(reparsed))
+}
+
 fn scan(
     parser: &mut Parser,
     bytes: &[u8],
@@ -3638,6 +3758,15 @@ fn scan(
         && language == SourceLanguage::JavaScript
         && text.contains("export")
         && let Some(reparsed) = recover_javascript_exports(parser, &tree, &input, budget)?
+    {
+        tree = reparsed;
+    }
+    if tree.root_node().has_error()
+        && language == SourceLanguage::JavaScript
+        && input.contains('(')
+        && input.contains('=')
+        && input.contains(['[', '{'])
+        && let Some(reparsed) = recover_grouped_references(parser, &tree, &input, budget)?
     {
         tree = reparsed;
     }
@@ -10627,6 +10756,81 @@ console.log(require(request));
                     .code,
                 "ERR_MODULE_REGISTRY_ROUTE"
             );
+        }
+    }
+
+    #[test]
+    fn grouped_references_keep_target_bytes_loader_edges_and_replay() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports = 42;");
+        for assignment in [
+            "[(x) = 1] = [];",
+            "({a: (x) = 1} = {});",
+            "[...((holder.x))] = [];",
+            "({... (holder['x'])} = {});",
+            "[(x), (holder.x) = 2] = [1];",
+        ] {
+            let source = format!("var x, holder = {{}}; {assignment} require('./dep.cjs');");
+            put(root.path(), "app.cjs", &source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(report.fully_resolved, "{source}: {:?}", report.diagnostics);
+            let [edge] = report.edges.as_slice() else {
+                panic!("expected one dependency for {source}");
+            };
+            assert_eq!(edge.specifier.as_deref(), Some("./dep.cjs"));
+            assert_eq!(edge.site.start_byte, source.find("require").unwrap());
+            assert_eq!(edge.state, EdgeState::Resolved);
+            let app = report
+                .modules
+                .iter()
+                .find(|m| m.id.path == "app.cjs")
+                .unwrap();
+            assert_eq!(
+                app.content_sha256,
+                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+            );
+            let capsule = capsule::encode(&graph).unwrap();
+            let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(replay.report(), report);
+        }
+    }
+
+    #[test]
+    fn grouped_references_refuse_values_bindings_loaders_and_exhausted_scans() {
+        let root = tempfile::tempdir().unwrap();
+        for source in [
+            "let [(x)] = [1];",
+            "const {a: (x)} = {};",
+            "[(x = 1)] = [];",
+            "[(x + 1)] = [];",
+            "[(x)] = []; let broken = ;",
+            "[(require)] = [replacement]; require(name);",
+            "[(x) = require(name)] = [];",
+            "[...(holder[import(name)])] = [];",
+            "({a: (x) = eval(code)} = {});",
+        ] {
+            put(root.path(), "app.cjs", source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{source}");
+        }
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let source = "[(x)] = [1];";
+        let tree = parser.parse(source, None).unwrap();
+        for mut budget in [
+            Budget {
+                ast_nodes: MAX_AST_NODES - 1,
+                ..Budget::default()
+            },
+            Budget {
+                sites: MAX_SITES,
+                ..Budget::default()
+            },
+        ] {
+            assert!(recover_grouped_references(&mut parser, &tree, source, &mut budget).is_err());
         }
     }
 
