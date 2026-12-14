@@ -4923,6 +4923,39 @@ console.log(this === globalThis, globalThis.score, typeof globalThis.value);
 }
 
 #[test]
+fn native_script_goal_matches_literal_and_escaped_unicode_identifiers() {
+    let run = |source: &str| {
+        run_project_target_with_setup(&[("names.js", source)], "names.js", |_, command| {
+            command.arg("--script");
+        })
+    };
+    let start = '\u{088f}';
+    let mark = '\u{1acf}';
+    let source = format!(
+        r"var {start}{mark} = 42;
+           class X {{ #{start} = \u088F\u1ACF; value() {{ return this.#\u088F; }} }}
+           console.log(new X().value());"
+    );
+    let success = run(&source);
+    assert_eq!(success.exit_code, Some(0), "{}", success.stderr);
+    assert_eq!(success.stdout, "42\n");
+    for source in [
+        format!("class X {{ #{start}; #\\u088F; }}"),
+        format!("var {mark}x = 0;"),
+        r"class X { #\uD802; }".to_owned(),
+    ] {
+        let refusal = run(&format!("console.log(123); {source}"));
+        assert_ne!(refusal.exit_code, Some(0), "{source}");
+        assert!(refusal.stdout.is_empty(), "{}", refusal.stdout);
+        assert!(
+            refusal.stderr.contains("ERR_MODULE_ENGINE_PARSE"),
+            "{}",
+            refusal.stderr
+        );
+    }
+}
+
+#[test]
 fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
     for (name, source, expected) in [
         ("bad.js", "console.log(123); return;", "parse"),

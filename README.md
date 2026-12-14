@@ -5166,6 +5166,34 @@ still indexes the original file. The graph digest, source capsule and
 engine input retain the original bytes. A missing dependency on line
 two is still a missing dependency.
 
+#### The spelling of a name and the bytes in the file
+
+A JavaScript name can mix literal characters and Unicode escapes. A
+source graph needs the exact bytes that arrived. A parser needs to
+recognize that two spellings can refer to the same binding.
+
+```js
+const π = 21;
+class Circle {
+  #π = 2 * \u03c0;
+  value() { return this.#\u03c0; }
+}
+console.log(new Circle().value());  // 42
+```
+
+The parser decodes the escape before checking its position in the
+name. It uses the same Unicode `ID_Start` and `ID_Continue` tables for
+ordinary bindings and private fields, with the extra characters that
+JavaScript admits. For example, `$` and `_` can start a name. The
+zero-width joiner U+200D can follow the first character. Writing that
+joiner as `\u200D` does not make it valid in the first position.
+
+Here `#π` and `#\u03c0` refer to one field. Declaring both in the
+same class body as separate fields is a syntax error. Replacing the
+escape with its literal spelling changes the file's digest even when
+the program still prints 42. A verifier can therefore distinguish
+the two source files without assigning different meanings to the names.
+
 #### When a dynamic scope only looks up data
 
 In a non-strict JavaScript script, `with (point) { x += 1 }` can change
