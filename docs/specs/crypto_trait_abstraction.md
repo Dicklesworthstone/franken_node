@@ -265,7 +265,7 @@ The ergonomics proof-of-concept lives in the `tests.rs` test suite. No other mod
 |---|---|---|
 | `security/decision_receipt.rs` | [`bd-dwx4l`](../../.beads/) | closed 2026-05-20 |
 | `security/remote_cap.rs` (single-signer paths only; threshold-sig stays in `security::threshold_sig`) | [`bd-acvur`](../../.beads/) | closed 2026-05-20 |
-| `tools/replay_bundle.rs` (the tool side; the SDK side at `sdk/verifier/src/bundle.rs` stays independent per the engine-split contract) | [`bd-lbnkf`](../../.beads/) | closed 2026-05-20 |
+| `crates/franken-node/src/tools/replay_bundle.rs` (the tool side; the SDK side at `sdk/verifier/src/bundle.rs` stays independent per the engine-split contract) | [`bd-lbnkf`](../../.beads/) | closed 2026-05-20 |
 
 **Signature-compat consideration shared by all three migrations.** A naive migration that pipes the existing canonical preimage through `Ed25519Scheme::sign_with_domain` adds the wrapper domain (`b"ed25519_signature_v1:"`) plus length-prefix framing in front of bytes that are already canonically domain-separated and length-prefixed by the consumer module. That changes the bytes Ed25519 actually signs, which invalidates every existing signed `Receipt`, capability token, and `.fnbundle` in the wild and breaks every golden in `tests/golden/`.
 

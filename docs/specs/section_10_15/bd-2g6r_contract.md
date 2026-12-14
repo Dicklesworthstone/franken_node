@@ -25,10 +25,11 @@ allowlist for existing exceptions.
 | Artifact | Path |
 |----------|------|
 | Lint tool | `tools/lints/cx_first_policy.rs` |
-| Allowlist | `docs/specs/cx_first_exception_allowlist.toml` |
-| Policy doc | `docs/specs/cx_first_signature_policy.md` |
+| Allowlist | `tools/lints/cx_first_allowlist.toml` (supersedes historical pre-implementation path `docs/specs/cx_first_exception_allowlist.toml`) |
+| Policy & conformance gate | `docs/specs/section_10_15/bd-2g6r_contract.md`, `tests/conformance/cx_first_api_gate.rs`, `crates/franken-node/tests/cx_first_api_gate.rs` (consolidated from historical `docs/specs/cx_first_signature_policy.md`) |
 | Check script | `scripts/check_cx_first_policy.py` |
 | Test suite | `tests/test_check_cx_first_policy.py` |
+| Compliance table | `artifacts/10.15/cx_first_compliance.csv` |
 | Evidence | `artifacts/section_10_15/bd-2g6r/verification_evidence.json` |
 | Summary | `artifacts/section_10_15/bd-2g6r/verification_summary.md` |
 

@@ -54,9 +54,9 @@
 
 ## Portability Roadmap
 
-- **Highest-value portable lift candidates (future work):** `tools/benchmark_suite.rs`
+- **Highest-value portable lift candidates (future work):** `crates/franken-node/src/tools/benchmark_suite.rs`
   (macOS Unix process-group triad runner using existing `unix` pipe drain pattern from
-  `runtime/lockstep_harness.rs`) and `migration/smoke_sequence.rs` (macOS non-bwrap
+  `crates/franken-node/src/runtime/lockstep_harness.rs`) and `crates/franken-node/src/migration/smoke_sequence.rs` (macOS non-bwrap
   smoke execution with explicit containment-unavailable disclosure).
 - **Permanently Linux-kernel-bound:** `security/isolation_backend.rs` (`bwrap` user/mount/net
   namespaces), `ops/engine_dispatcher.rs` containment launch, `migration/mod.rs`

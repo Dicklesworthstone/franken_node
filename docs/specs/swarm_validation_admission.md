@@ -410,9 +410,14 @@ cargo or benchmark validation is optional and must use explicit
 | Artifact | Path |
 |----------|------|
 | Spec | `docs/specs/swarm_validation_admission.md` |
-| Schema catalog | `artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_contract.schema.json` |
-| Fixtures | `artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_fixtures.v1.json` |
-| Gate script | `scripts/check_swarm_validation_admission_contract.py` |
+| Authoritative v1 contract, schemas & deterministic fixtures | `crates/franken-node/src/ops/swarm_validation_admission.rs` (supersedes historical reserved design paths `artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_contract.schema.json` and `artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_fixtures.v1.json`) |
+| Rust contract, proptest & readiness suites | `crates/franken-node/tests/swarm_validation_admission.rs`, `crates/franken-node/tests/swarm_handoff_evidence.rs` |
+| Evidence-pack gate script & tests | `scripts/check_swarm_validation_evidence_pack.py`, `tests/test_check_swarm_validation_evidence_pack.py` (supersedes historical reserved path `scripts/check_swarm_validation_admission_contract.py` alongside the Rust contract test suites) |
 
-The artifact, fixture, and checker paths are reserved for follow-on beads. This
-design bead establishes the stable version 1 contract they must implement.
+Follow-on implementation beads shipped the version 1 schema definitions,
+deterministic fixtures, fail-closed mutation checks, and readiness integration
+directly in `crates/franken-node/src/ops/swarm_validation_admission.rs` and
+`crates/franken-node/tests/swarm_validation_admission.rs`, plus the closeout
+evidence-pack validator in `scripts/check_swarm_validation_evidence_pack.py`.
+The three earlier reserved paths remain documented only as historical design
+placeholders.

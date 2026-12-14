@@ -441,8 +441,9 @@ duration, failed node list, etc.).
 
 ## Verification
 
-- Script: `scripts/check_fleet_control.py --json`
-- Tests: `tests/test_check_fleet_control.py`
+- Script: `scripts/check_fleet_quarantine.py --json` (shipped filename for historical draft reference `scripts/check_fleet_control.py`)
+- Tests: `tests/test_check_fleet_quarantine.py` (shipped filename for historical draft reference `tests/test_check_fleet_control.py`)
+- Rust integration/conformance suites: `crates/franken-node/tests/fleet_quarantine_e2e_full.rs`, `crates/franken-node/tests/fleet_quarantine_state_machine_conformance.rs`, `crates/franken-node/tests/fleet_quarantine_rollback_receipt.rs`, `crates/franken-node/tests/fleet_quarantine_metamorphic.rs`
 - Evidence: `artifacts/section_10_8/bd-tg2/verification_evidence.json`
 - Summary: `artifacts/section_10_8/bd-tg2/verification_summary.md`
 
@@ -452,7 +453,7 @@ duration, failed node list, etc.).
 |-----------------------------------------------------------------|--------------------------------|
 | `docs/specs/section_10_8/bd-tg2_contract.md`                    | This specification document    |
 | `crates/franken-node/src/api/fleet_quarantine.rs`               | Rust implementation            |
-| `scripts/check_fleet_control.py`                                | Verification script (--json)   |
-| `tests/test_check_fleet_control.py`                             | Unit tests for verifier        |
+| `scripts/check_fleet_quarantine.py`                             | Verification script (--json; supersedes historical `scripts/check_fleet_control.py`) |
+| `tests/test_check_fleet_quarantine.py`                          | Unit tests for verifier (supersedes historical `tests/test_check_fleet_control.py`) |
 | `artifacts/section_10_8/bd-tg2/verification_evidence.json`      | Machine-readable evidence      |
 | `artifacts/section_10_8/bd-tg2/verification_summary.md`         | Human-readable summary         |

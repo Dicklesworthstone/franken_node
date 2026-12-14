@@ -1,0 +1,417 @@
+{
+  "schema_version": "franken-node/spec-evidence-dispositions/v1",
+  "bead_id": "bd-reality-20260923-26n9r.70",
+  "baseline_commit": "c970b31da",
+  "bounded_extraction_rule": {
+    "spec_glob": "docs/specs/**/*.md",
+    "root_prefixes": [
+      "scripts",
+      "crates",
+      "tests",
+      "sdk",
+      "docs",
+      "artifacts",
+      "fixtures"
+    ],
+    "extensions": [
+      "py",
+      "rs",
+      "md",
+      "json",
+      "jsonl",
+      "toml",
+      "sh"
+    ],
+    "exclude_template_chars": [
+      "*",
+      "<",
+      ">",
+      "{",
+      "}"
+    ]
+  },
+  "before_after": {
+    "baseline_commit": "c970b31da",
+    "before_missing_paths": [
+      "artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_contract.schema.json",
+      "artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_fixtures.v1.json",
+      "crates/franken-node/src/connector/observability_metrics.rs",
+      "docs/specs/cx_first_exception_allowlist.toml",
+      "docs/specs/cx_first_signature_policy.md",
+      "scripts/check_cx_first_policy.py",
+      "scripts/check_fleet_control.py",
+      "scripts/check_swarm_validation_admission_contract.py",
+      "tests/lab/dpor_protocol_exploration.rs",
+      "tests/test_check_cx_first_policy.py",
+      "tests/test_check_fleet_control.py"
+    ],
+    "after_restored_current_paths": [
+      "scripts/check_cx_first_policy.py",
+      "tests/test_check_cx_first_policy.py"
+    ],
+    "after_historical_with_enforced_successors": [
+      "artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_contract.schema.json",
+      "artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_fixtures.v1.json",
+      "crates/franken-node/src/connector/observability_metrics.rs",
+      "docs/specs/cx_first_exception_allowlist.toml",
+      "docs/specs/cx_first_signature_policy.md",
+      "scripts/check_fleet_control.py",
+      "scripts/check_swarm_validation_admission_contract.py",
+      "tests/lab/dpor_protocol_exploration.rs",
+      "tests/test_check_fleet_control.py"
+    ],
+    "after_unresolved_paths": []
+  },
+  "entries": [
+    {
+      "spec": "docs/specs/section_10_14/bd-22yy_contract.md",
+      "path": "tests/lab/dpor_protocol_exploration.rs",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "control_plane / bd-22yy",
+      "successor_paths": [
+        "tests/lab/control_dpor_exploration.rs",
+        "crates/franken-node/src/control_plane/dpor_exploration.rs",
+        "scripts/check_dpor_exploration.py",
+        "scripts/check_control_dpor_scope.py"
+      ],
+      "spec_cited_successors": [
+        "tests/lab/control_dpor_exploration.rs",
+        "crates/franken-node/src/control_plane/dpor_exploration.rs",
+        "scripts/check_dpor_exploration.py"
+      ],
+      "expected_proof": "Control-plane DPOR lab exploration covers bounded interleaving exploration, budget/memory error codes, and deterministic counterexample checking under canonical control_dpor_exploration.rs.",
+      "equivalent_tests": [
+        "tests/lab/control_dpor_exploration.rs",
+        "tests/test_check_dpor_exploration.py",
+        "tests/test_check_control_dpor_scope.py"
+      ],
+      "verification_command": "python3 scripts/check_dpor_exploration.py --json && python3 scripts/check_control_dpor_scope.py --json && python3 -m pytest tests/test_check_dpor_exploration.py tests/test_check_control_dpor_scope.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_dpor_exploration.py", "--json"],
+        ["python3", "scripts/check_control_dpor_scope.py", "--json"]
+      ],
+      "notes": "Already documented in docs/specs/section_10_14/bd-22yy_contract.md as historical master-plan name superseded by tests/lab/control_dpor_exploration.rs."
+    },
+    {
+      "spec": "docs/specs/section_10_15/bd-2g6r_contract.md",
+      "path": "docs/specs/cx_first_exception_allowlist.toml",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "asupersync_cx / bd-2g6r",
+      "successor_paths": [
+        "tools/lints/cx_first_allowlist.toml",
+        "tools/lints/cx_first_policy.rs",
+        "scripts/check_cx_first_policy.py"
+      ],
+      "spec_cited_successors": [
+        "tools/lints/cx_first_allowlist.toml",
+        "tools/lints/cx_first_policy.rs",
+        "scripts/check_cx_first_policy.py"
+      ],
+      "expected_proof": "INV-CX-ALLOWLIST-BOUNDED: time-bounded TOML exception allowlist is loaded by tools/lints/cx_first_policy.rs and scripts/check_cx_first_policy.py; expired or malformed entries fail closed.",
+      "equivalent_tests": [
+        "tests/conformance/cx_first_api_gate.rs",
+        "crates/franken-node/tests/cx_first_api_gate.rs",
+        "tests/test_check_cx_first_policy.py"
+      ],
+      "verification_command": "python3 scripts/check_cx_first_policy.py --json && python3 -m pytest tests/test_check_cx_first_policy.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_cx_first_policy.py", "--json"]
+      ],
+      "notes": "Pre-implementation draft path; authoritative allowlist shipped at tools/lints/cx_first_allowlist.toml."
+    },
+    {
+      "spec": "docs/specs/section_10_15/bd-2g6r_contract.md",
+      "path": "docs/specs/cx_first_signature_policy.md",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "asupersync_cx / bd-2g6r",
+      "successor_paths": [
+        "docs/specs/section_10_15/bd-2g6r_contract.md",
+        "tools/lints/cx_first_policy.rs",
+        "tests/conformance/cx_first_api_gate.rs",
+        "crates/franken-node/tests/cx_first_api_gate.rs"
+      ],
+      "spec_cited_successors": [
+        "docs/specs/section_10_15/bd-2g6r_contract.md",
+        "tools/lints/cx_first_policy.rs",
+        "tests/conformance/cx_first_api_gate.rs",
+        "crates/franken-node/tests/cx_first_api_gate.rs"
+      ],
+      "expected_proof": "INV-CX-FIRST and INV-CX-DETERMINISTIC: Cx-first policy specification is consolidated in docs/specs/section_10_15/bd-2g6r_contract.md and enforced by tools/lints/cx_first_policy.rs, tests/conformance/cx_first_api_gate.rs, and scripts/check_cx_first_policy.py.",
+      "equivalent_tests": [
+        "tests/conformance/cx_first_api_gate.rs",
+        "crates/franken-node/tests/cx_first_api_gate.rs",
+        "tests/test_check_cx_first_policy.py"
+      ],
+      "verification_command": "python3 scripts/check_cx_first_policy.py --json && python3 -m pytest tests/test_check_cx_first_policy.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_cx_first_policy.py", "--json"]
+      ],
+      "notes": "Standalone policy prose was consolidated into docs/specs/section_10_15/bd-2g6r_contract.md and executable conformance tests."
+    },
+    {
+      "spec": "docs/specs/section_10_15/bd-2g6r_contract.md",
+      "path": "scripts/check_cx_first_policy.py",
+      "scope": "bounded_c970b31da",
+      "disposition": "current",
+      "owner": "asupersync_cx / bd-2g6r",
+      "successor_paths": [
+        "scripts/check_cx_first_policy.py"
+      ],
+      "spec_cited_successors": [
+        "scripts/check_cx_first_policy.py"
+      ],
+      "expected_proof": "Restored authoritative Python gate enforcing INV-CX-FIRST, INV-CX-ALLOWLIST-BOUNDED, and INV-CX-DETERMINISTIC with --json (verdict/checks_passed/checks_total), self_test(), and exit 0/1.",
+      "equivalent_tests": [
+        "tests/test_check_cx_first_policy.py",
+        "tests/conformance/cx_first_api_gate.rs",
+        "crates/franken-node/tests/cx_first_api_gate.rs"
+      ],
+      "verification_command": "python3 scripts/check_cx_first_policy.py --json && python3 scripts/check_cx_first_policy.py --self-test --json",
+      "gate_commands": [
+        ["python3", "scripts/check_cx_first_policy.py", "--json"],
+        ["python3", "scripts/check_cx_first_policy.py", "--self-test", "--json"]
+      ],
+      "notes": "Restored in authoritative path scripts/check_cx_first_policy.py under bd-reality-20260923-26n9r.70."
+    },
+    {
+      "spec": "docs/specs/section_10_15/bd-2g6r_contract.md",
+      "path": "tests/test_check_cx_first_policy.py",
+      "scope": "bounded_c970b31da",
+      "disposition": "current",
+      "owner": "asupersync_cx / bd-2g6r",
+      "successor_paths": [
+        "tests/test_check_cx_first_policy.py"
+      ],
+      "spec_cited_successors": [
+        "tests/test_check_cx_first_policy.py"
+      ],
+      "expected_proof": "Restored unit test suite verifying self_test(), live repository scan, violation detection, expired allowlist rejection, missing expires_on rejection, and deterministic sorting.",
+      "equivalent_tests": [
+        "tests/test_check_cx_first_policy.py"
+      ],
+      "verification_command": "python3 -m pytest tests/test_check_cx_first_policy.py -q",
+      "gate_commands": [
+        ["python3", "-m", "pytest", "tests/test_check_cx_first_policy.py", "-q"]
+      ],
+      "notes": "Restored in authoritative path tests/test_check_cx_first_policy.py under bd-reality-20260923-26n9r.70."
+    },
+    {
+      "spec": "docs/specs/section_10_15/bd-3gnh_contract.md",
+      "path": "crates/franken-node/src/connector/observability_metrics.rs",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "asupersync_cx / observability / bd-3gnh",
+      "successor_paths": [
+        "crates/franken-node/src/observability/metrics.rs",
+        "crates/franken-node/src/observability/system_metrics_exporter.rs",
+        "docs/observability/asupersync_control_dashboards.md",
+        "artifacts/10.15/dashboard_snapshot.json",
+        "artifacts/10.15/alert_policy_map.json",
+        "scripts/check_observability_dashboards.py"
+      ],
+      "spec_cited_successors": [
+        "crates/franken-node/src/observability/metrics.rs",
+        "crates/franken-node/src/observability/system_metrics_exporter.rs",
+        "artifacts/10.15/dashboard_snapshot.json",
+        "artifacts/10.15/alert_policy_map.json"
+      ],
+      "expected_proof": "INV-OBS-COVERAGE, INV-OBS-RUNBOOK-MAPPING, INV-OBS-SCHEMA: dashboard panel definitions, fn_* metric names/types/labels, and bd-1f8m alert-to-runbook mappings are enforced by scripts/check_observability_dashboards.py against docs/observability/asupersync_control_dashboards.md, artifacts/10.15/dashboard_snapshot.json, and artifacts/10.15/alert_policy_map.json; authoritative Rust metrics registry/exporter live in crates/franken-node/src/observability/{metrics.rs,system_metrics_exporter.rs}.",
+      "equivalent_tests": [
+        "tests/test_check_observability_dashboards.py",
+        "crates/franken-node/src/observability/metrics.rs"
+      ],
+      "verification_command": "python3 scripts/check_observability_dashboards.py --json && python3 -m pytest tests/test_check_observability_dashboards.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_observability_dashboards.py", "--json"],
+        ["python3", "-m", "pytest", "tests/test_check_observability_dashboards.py", "-q"]
+      ],
+      "notes": "Draft connector path was never created; Rust observability metrics landed under crates/franken-node/src/observability/ and bd-3gnh dashboard/alert artifacts landed under artifacts/10.15/."
+    },
+    {
+      "spec": "docs/specs/section_10_8/bd-tg2_contract.md",
+      "path": "scripts/check_fleet_control.py",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "fleet_control / bd-tg2",
+      "successor_paths": [
+        "scripts/check_fleet_quarantine.py",
+        "crates/franken-node/src/api/fleet_quarantine.rs"
+      ],
+      "spec_cited_successors": [
+        "scripts/check_fleet_quarantine.py",
+        "crates/franken-node/src/api/fleet_quarantine.rs"
+      ],
+      "expected_proof": "All 5 bd-tg2 invariants (INV-FLEET-ZONE-SCOPE, INV-FLEET-RECEIPT, INV-FLEET-CONVERGENCE, INV-FLEET-SAFE-START, INV-FLEET-ROLLBACK), 5 FLEET-* event codes, 6 error codes, and 109 checks verified by scripts/check_fleet_quarantine.py.",
+      "equivalent_tests": [
+        "tests/test_check_fleet_quarantine.py",
+        "crates/franken-node/tests/fleet_quarantine_e2e_full.rs",
+        "crates/franken-node/tests/fleet_quarantine_state_machine_conformance.rs",
+        "crates/franken-node/tests/fleet_quarantine_rollback_receipt.rs",
+        "crates/franken-node/tests/fleet_quarantine_metamorphic.rs"
+      ],
+      "verification_command": "python3 scripts/check_fleet_quarantine.py --json && python3 -m pytest tests/test_check_fleet_quarantine.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_fleet_quarantine.py", "--json"]
+      ],
+      "notes": "Shipped filename is scripts/check_fleet_quarantine.py (which explicitly declares bead bd-tg2)."
+    },
+    {
+      "spec": "docs/specs/section_10_8/bd-tg2_contract.md",
+      "path": "tests/test_check_fleet_control.py",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "fleet_control / bd-tg2",
+      "successor_paths": [
+        "tests/test_check_fleet_quarantine.py"
+      ],
+      "spec_cited_successors": [
+        "tests/test_check_fleet_quarantine.py"
+      ],
+      "expected_proof": "Unit test coverage for the bd-tg2 fleet quarantine/revocation gate script shipped in tests/test_check_fleet_quarantine.py.",
+      "equivalent_tests": [
+        "tests/test_check_fleet_quarantine.py"
+      ],
+      "verification_command": "python3 -m pytest tests/test_check_fleet_quarantine.py -q",
+      "gate_commands": [
+        ["python3", "-m", "pytest", "tests/test_check_fleet_quarantine.py", "-q"]
+      ],
+      "notes": "Shipped unit test filename is tests/test_check_fleet_quarantine.py."
+    },
+    {
+      "spec": "docs/specs/swarm_validation_admission.md",
+      "path": "artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_contract.schema.json",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "ops_validation_broker / bd-0x4fy",
+      "successor_paths": [
+        "crates/franken-node/src/ops/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_validation_admission.rs"
+      ],
+      "spec_cited_successors": [
+        "crates/franken-node/src/ops/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_validation_admission.rs"
+      ],
+      "expected_proof": "Version 1 swarm validation admission contract schema constants, 5 decision states (run/coalesce/defer/handoff/blocked), reason/event/action pairs, and bounded summary invariants are enforced in Rust types and integration tests in crates/franken-node/src/ops/swarm_validation_admission.rs and crates/franken-node/tests/swarm_validation_admission.rs.",
+      "equivalent_tests": [
+        "crates/franken-node/tests/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_handoff_evidence.rs"
+      ],
+      "verification_command": "python3 scripts/check_swarm_validation_evidence_pack.py --self-test --json && python3 -m pytest tests/test_check_swarm_validation_evidence_pack.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_swarm_validation_evidence_pack.py", "--self-test", "--json"]
+      ],
+      "notes": "Reserved design path superseded by typed Rust v1 contract definitions in crates/franken-node/src/ops/swarm_validation_admission.rs."
+    },
+    {
+      "spec": "docs/specs/swarm_validation_admission.md",
+      "path": "artifacts/validation_broker/swarm_validation_admission/swarm_validation_admission_fixtures.v1.json",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "ops_validation_broker / bd-0x4fy",
+      "successor_paths": [
+        "crates/franken-node/src/ops/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_validation_admission.rs"
+      ],
+      "spec_cited_successors": [
+        "crates/franken-node/src/ops/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_validation_admission.rs"
+      ],
+      "expected_proof": "Deterministic v1 admission fixtures (deterministic_swarm_validation_admission_fixtures()) and proptest/fail-closed mutation assertions are enforced directly in crates/franken-node/src/ops/swarm_validation_admission.rs and crates/franken-node/tests/swarm_validation_admission.rs.",
+      "equivalent_tests": [
+        "crates/franken-node/tests/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_handoff_evidence.rs"
+      ],
+      "verification_command": "python3 scripts/check_swarm_validation_evidence_pack.py --self-test --json && python3 -m pytest tests/test_check_swarm_validation_evidence_pack.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_swarm_validation_evidence_pack.py", "--self-test", "--json"]
+      ],
+      "notes": "Reserved design path superseded by deterministic_swarm_validation_admission_fixtures() in crates/franken-node/src/ops/swarm_validation_admission.rs."
+    },
+    {
+      "spec": "docs/specs/swarm_validation_admission.md",
+      "path": "scripts/check_swarm_validation_admission_contract.py",
+      "scope": "bounded_c970b31da",
+      "disposition": "historical",
+      "owner": "ops_validation_broker / bd-0x4fy",
+      "successor_paths": [
+        "scripts/check_swarm_validation_evidence_pack.py",
+        "tests/test_check_swarm_validation_evidence_pack.py",
+        "crates/franken-node/tests/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_handoff_evidence.rs"
+      ],
+      "spec_cited_successors": [
+        "scripts/check_swarm_validation_evidence_pack.py",
+        "tests/test_check_swarm_validation_evidence_pack.py",
+        "crates/franken-node/tests/swarm_validation_admission.rs"
+      ],
+      "expected_proof": "Swarm validation closeout transcript checks (reason/event/action pairs, no local cargo recommendations, fail-closed closeout policies) are enforced by scripts/check_swarm_validation_evidence_pack.py + tests/test_check_swarm_validation_evidence_pack.py alongside Rust contract suites in crates/franken-node/tests/swarm_validation_admission.rs and swarm_handoff_evidence.rs.",
+      "equivalent_tests": [
+        "tests/test_check_swarm_validation_evidence_pack.py",
+        "crates/franken-node/tests/swarm_validation_admission.rs",
+        "crates/franken-node/tests/swarm_handoff_evidence.rs"
+      ],
+      "verification_command": "python3 scripts/check_swarm_validation_evidence_pack.py --self-test --json && python3 -m pytest tests/test_check_swarm_validation_evidence_pack.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_swarm_validation_evidence_pack.py", "--self-test", "--json"],
+        ["python3", "-m", "pytest", "tests/test_check_swarm_validation_evidence_pack.py", "-q"]
+      ],
+      "notes": "Reserved design gate path superseded by shipped scripts/check_swarm_validation_evidence_pack.py and Rust swarm_validation_admission test suites."
+    },
+    {
+      "spec": "docs/specs/section_10_13/bd-1rk_contract.md",
+      "path": "artifacts/section_10_13/bd-1rk/rollout_state_replay.log",
+      "scope": "extended_runtime_generated",
+      "disposition": "generated",
+      "owner": "connector_lifecycle / bd-1rk / bd-reality-20260923-26n9r.100",
+      "successor_paths": [
+        "crates/franken-node/src/connector/rollout_state.rs",
+        "tests/integration/lifecycle_health_gate.rs",
+        "scripts/check_health_gate.py"
+      ],
+      "spec_cited_successors": [
+        "crates/franken-node/src/connector/rollout_state.rs",
+        "tests/integration/lifecycle_health_gate.rs"
+      ],
+      "requires_present_on_disk": false,
+      "allow_absent_reason": "Ignored by .gitignore (*.log) and scheduled for regenerated output handling in bd-reality-20260923-26n9r.100; Rust replay logic is tracked in crates/franken-node/src/connector/rollout_state.rs.",
+      "expected_proof": "Rollout state persistence and replay verification invariants are implemented in crates/franken-node/src/connector/rollout_state.rs and tested by tests/integration/lifecycle_health_gate.rs; generated replay log output is owned by bd-1rk / bd-reality-20260923-26n9r.100.",
+      "equivalent_tests": [
+        "tests/integration/lifecycle_health_gate.rs",
+        "tests/test_check_health_gate.py"
+      ],
+      "verification_command": "python3 -m pytest tests/test_check_health_gate.py -k 'not TestCheckReplayLog and not TestSelfTest' -q",
+      "gate_commands": [],
+      "notes": "Outside the bounded 7-extension scan (.log is gitignored by .gitignore:19); explicitly cataloged here so generated output ownership is tracked rather than silently ignored."
+    },
+    {
+      "spec": "docs/specs/section_13/bd-whxp_contract.md",
+      "path": "config/replication_trust.json",
+      "scope": "extended_runtime_generated",
+      "disposition": "generated",
+      "owner": "section_13_replication_trust / bd-whxp",
+      "successor_paths": [
+        "artifacts/13/independent_replication_report.json",
+        "scripts/check_independent_replications_gate.py",
+        "tests/test_check_independent_replications_gate.py"
+      ],
+      "spec_cited_successors": [
+        "artifacts/13/independent_replication_report.json"
+      ],
+      "requires_present_on_disk": false,
+      "allow_absent_reason": "External maintainer-supplied trust anchor file; bd-whxp_contract.md forbids importing or committing submission trust anchors and fails publication closed when absent.",
+      "expected_proof": "Maintainer-only external trust anchor contract and fail-closed verification when absent are tested by scripts/check_independent_replications_gate.py --self-test and tests/test_check_independent_replications_gate.py.",
+      "equivalent_tests": [
+        "tests/test_check_independent_replications_gate.py"
+      ],
+      "verification_command": "python3 scripts/check_independent_replications_gate.py --self-test --json && python3 -m pytest tests/test_check_independent_replications_gate.py -q",
+      "gate_commands": [
+        ["python3", "scripts/check_independent_replications_gate.py", "--self-test", "--json"],
+        ["python3", "-m", "pytest", "tests/test_check_independent_replications_gate.py", "-q"]
+      ],
+      "notes": "Outside the bounded 7-prefix scan (config/); explicitly cataloged as an external maintainer-provisioned generated/config artifact."
+    }
+  ]
+}

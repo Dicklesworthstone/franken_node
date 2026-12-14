@@ -30,7 +30,9 @@ mapped to specific runbook actions (bd-1f8m).
 | Artifact | Path |
 |----------|------|
 | Dashboard spec | `docs/observability/asupersync_control_dashboards.md` |
-| Metrics module | `crates/franken-node/src/connector/observability_metrics.rs` |
+| Dashboard snapshot | `artifacts/10.15/dashboard_snapshot.json` |
+| Alert policy map | `artifacts/10.15/alert_policy_map.json` |
+| Metrics registry & exporter | `crates/franken-node/src/observability/metrics.rs`, `crates/franken-node/src/observability/system_metrics_exporter.rs` (supersedes historical draft path `crates/franken-node/src/connector/observability_metrics.rs`, which was never created under `connector/`; dashboard metric schemas and alert thresholds live in `artifacts/10.15/dashboard_snapshot.json` and `artifacts/10.15/alert_policy_map.json`) |
 | Check script | `scripts/check_observability_dashboards.py` |
 | Test suite | `tests/test_check_observability_dashboards.py` |
 | Evidence | `artifacts/section_10_15/bd-3gnh/verification_evidence.json` |

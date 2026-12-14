@@ -137,7 +137,7 @@ pub trait FrontierDemoGate {
 12. Serde derives on all public structs.
 13. BTreeMap usage for deterministic ordering.
 14. >= 40 unit tests.
-15. Module wired into `tools/mod.rs`.
+15. Module wired into `crates/franken-node/src/tools/mod.rs`.
 16. Demo manifest artifact at `artifacts/10.12/frontier_demo_manifest.json`.
 
 ## Artifacts
