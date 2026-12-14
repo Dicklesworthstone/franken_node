@@ -5730,6 +5730,46 @@ console.log(x, o.v, o.tail.join('-'), o.rest.v);"#);
 }
 
 #[test]
+fn native_for_await_and_local_shadowing_do_not_redeclare_module_imports() {
+    let source = r#"import {value, done} from "./data.mjs";
+export {};
+export {} from "./data.mjs";
+const read = () => { const value = 1; return value; };
+let sum = 0;
+for await (const item of [value, done]) sum += item;
+console.log(sum, read(), value);"#;
+    let dep = r#"console.log("linked");
+export const value = 42;
+export const done = 7;"#;
+    let execute = |entry| {
+        run_project_target_with_setup(
+            &[("collect.mjs", entry), ("data.mjs", dep)],
+            "collect.mjs",
+            |_, cmd| {
+                cmd.arg("--frozen-modules");
+            },
+        )
+    };
+    let valid = execute(source);
+    assert_eq!(valid.exit_code, Some(0), "{}", valid.stderr);
+    assert_eq!(valid.stdout, "linked\n49 1 42\n");
+    for invalid in [
+        "import {value} from './data.mjs'; const value = 1;",
+        "var value; import {value} from './data.mjs';",
+        "import {value} from './data.mjs'; export {value}; export {}; export {value};",
+    ] {
+        let rejected = execute(invalid);
+        assert_ne!(rejected.exit_code, Some(0), "{invalid}");
+        assert!(rejected.stdout.is_empty(), "{invalid}");
+        assert!(
+            rejected.stderr.contains("parse: InvalidSyntax"),
+            "{}",
+            rejected.stderr
+        );
+    }
+}
+
+#[test]
 fn native_cycle_exposes_names_before_readable_values() {
     let source = r#"import * as view from './cycle.mjs'
 console.log('count' in view, Object.getOwnPropertyNames(view).join(','))

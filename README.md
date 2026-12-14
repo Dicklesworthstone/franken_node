@@ -5324,6 +5324,55 @@ and execution all use the original bytes. A dependency inside a
 generator body is still part of the graph even if the program never
 calls the generator.
 
+#### Imported names inside asynchronous loops
+
+A module can use `value` and `done` for its own data. They are also
+the property names returned by an iterator's `next()` method. Those
+two uses stay separate, even when a synchronous array supplies the
+values of a `for await` loop.
+
+Create `data.mjs`.
+
+```js
+console.log("linked");
+export const value = 42;
+export const done = 7;
+```
+
+In the same directory, save this as `collect.mjs`.
+
+```js
+import {value, done} from "./data.mjs";
+export {};
+export {} from "./data.mjs";
+const read = () => { const value = 1; return value; };
+let sum = 0;
+for await (const item of [value, done]) sum += item;
+console.log(sum, read(), value);
+```
+
+Running `franken-node run collect.mjs --frozen-modules --console-only`
+prints the following lines.
+
+```text
+linked
+49 1 42
+```
+
+The import and the re-export both request `data.mjs`. Its body runs
+once. An empty export list publishes zero names, so repeating it
+cannot create a duplicate export. A list with a source still makes
+the loader resolve and evaluate that dependency.
+
+The loop awaits both elements and adds the imported numbers. The
+arrow creates a separate lexical environment for its own `value`.
+During static analysis the checker sets aside the enclosing function's
+set of constants and starts with an empty set for the inner body. On
+return it restores the same set. A module with thousands of small
+functions avoids copying the growing list of surrounding constants
+into every function. Declaring `value` again at the module level still
+causes a syntax error before either file runs.
+
 #### Seeing an export before it has a value
 
 Two modules can import one another. Each side needs the names the other
