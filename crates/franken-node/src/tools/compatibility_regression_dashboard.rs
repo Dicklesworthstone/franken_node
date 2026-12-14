@@ -542,7 +542,7 @@ fn sha256_json_digest<T: Serialize>(value: &T) -> Result<String, DashboardError>
     let mut hasher = Sha256::new();
     hasher.update(b"franken-node:compat-dashboard-digest:v2:");
     hasher.update(bytes);
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
 fn compute_trend_window(
