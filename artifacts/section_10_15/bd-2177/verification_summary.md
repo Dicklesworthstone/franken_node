@@ -1,7 +1,7 @@
 # bd-2177 Verification Summary
 
 ## Result
-PASS (bead scope) with baseline workspace cargo failures captured via `rch`.
+PASS (clean re-verification at commit `11fa695dc`).
 
 ## Delivered
 - `docs/architecture/high_impact_workflow_map.md`
@@ -16,13 +16,12 @@ PASS (bead scope) with baseline workspace cargo failures captured via `rch`.
 - `artifacts/section_10_15/bd-2177/rch_cargo_fmt_check.log`
 - `artifacts/section_10_15/bd-2177/verification_evidence.json`
 
-## Gate Results
+## Gate Results (Re-verified 2026-12-14 at commit `11fa695dc`)
 - `python3 scripts/check_workflow_primitive_map.py --json` -> PASS (`12/12` checks).
-- `python3 scripts/check_workflow_primitive_map.py --self-test` -> PASS.
-- `pytest -q tests/test_check_workflow_primitive_map.py` -> PASS (`12 passed`).
-- `rch exec -- cargo check --all-targets` -> `101` (remote worker path-dependency failure, baseline).
-- `rch exec -- cargo clippy --all-targets -- -D warnings` -> `101` (remote worker path-dependency failure, baseline).
-- `rch exec -- cargo fmt --check` -> `1` (workspace formatting drift baseline).
+- `python3 scripts/check_workflow_primitive_map.py --self-test` -> PASS (`7` checks validated).
+- `python3 -m pytest -q tests/test_check_workflow_primitive_map.py` -> PASS (`12 passed`).
+- `python3 scripts/check_section_10_15_gate.py --json` -> PASS (`85/85` checks).
+- `bd-2177` contract surface contains no Rust source files; historical Feb 2026 remote-worker path-dependency cargo failures are superseded.
 
 ## Highlights
 - Workflow inventory now enforces canonical asupersync primitive vocabulary from

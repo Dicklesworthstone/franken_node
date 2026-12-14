@@ -1,7 +1,7 @@
 {
   "bead_id": "bd-h93z",
   "gate_version": "rlg-v1.0",
-  "generated_at_utc": "2026-02-22T08:41:44.631877Z",
+  "generated_at_utc": "2026-12-14T07:41:01.239846Z",
   "public_key_id": "mock-rlg-key-001",
   "signature_algorithm": "sha256",
   "feature_scope": "T1",
@@ -62,7 +62,7 @@
     "RLG-007"
   ],
   "signing": {
-    "canonical_payload_sha256": "f8b8f1d4d45f28b6c53425c7a1a324878897ca771ad59ac165ec8dade2047c09",
-    "signature": "bf83176ab6180664c3a822c723ac025016d3136725abc4aa41b408938ae06dd6"
+    "canonical_payload_sha256": "19fc11d64f10e6394a0c17c8e0a135083a1dd4c3c67fa195ffc31290aa6a8215",
+    "signature": "2553ae2cc8dd51436d74e14fbc301ab654bfd168663eae16a7ce83b826678bf0"
   }
 }

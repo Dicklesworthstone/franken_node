@@ -3,8 +3,8 @@
 // Validates that control artifacts and remote contracts use canonical
 // fail-closed epoch-window checks from `control_plane::control_epoch`.
 
-pub use frankenengine_node::control_plane;
 pub use frankenengine_node::connector;
+pub use frankenengine_node::control_plane;
 
 use connector::fencing::{FenceState, FencedWrite, FencingError, epoch_event_codes as fencing_epv};
 use connector::health_gate::{

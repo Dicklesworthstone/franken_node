@@ -7,7 +7,7 @@
 #[path = "../../crates/franken-node/src/control_plane/marker_stream.rs"]
 mod marker_stream;
 
-use marker_stream::{find_divergence_point, MarkerEventType, MarkerStream};
+use marker_stream::{MarkerEventType, MarkerStream, find_divergence_point};
 
 fn build_pair(total: u64, divergence_at: Option<u64>) -> (MarkerStream, MarkerStream) {
     let mut local = MarkerStream::new();

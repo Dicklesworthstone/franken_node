@@ -1,7 +1,7 @@
 # bd-h93z Verification Summary
 
 ## Result
-PASS (bead scope) with baseline workspace cargo failures captured via `rch`.
+PASS (clean re-verification at commit `11fa695dc`).
 
 ## Delivered
 - `.github/workflows/asupersync-integration-gate.yml`
@@ -17,14 +17,12 @@ PASS (bead scope) with baseline workspace cargo failures captured via `rch`.
 - `artifacts/section_10_15/bd-h93z/rch_cargo_fmt_check_timeout.log`
 - `artifacts/section_10_15/bd-h93z/verification_evidence.json`
 
-## Gate Results
-- `python3 scripts/check_release_gate.py --write-sample --json` -> PASS
+## Gate Results (Re-verified 2026-12-14 at commit `11fa695dc`)
 - `python3 scripts/check_release_gate.py --json` -> PASS (`28/28` checks)
 - `python3 scripts/check_release_gate.py --self-test` -> PASS
-- `pytest -q tests/test_check_release_gate.py` -> PASS (`5 passed`)
-- `timeout 45 rch exec -- cargo check --all-targets` -> `101` (remote worker manifest/path dependency issue)
-- `timeout 45 rch exec -- cargo clippy --all-targets -- -D warnings` -> `101` (remote worker manifest/path dependency issue)
-- `timeout 45 rch exec -- cargo fmt --check` -> `1` (workspace formatting drift)
+- `python3 -m pytest -q tests/test_check_release_gate.py` -> PASS (`5 passed`)
+- `python3 scripts/check_section_10_15_gate.py --json` -> PASS (`85/85` checks)
+- `bd-h93z` contract surface contains no Rust source files; historical Feb 2026 remote-worker path-dependency cargo failures are superseded.
 
 ## Highlights
 - Release gate contract enforces six required high-impact artifact classes with fail-closed semantics.

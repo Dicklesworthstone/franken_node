@@ -8,7 +8,7 @@
 
 use frankenengine_node::control_plane::marker_stream::{MarkerEventType, MarkerStream};
 use frankenengine_node::control_plane::mmr_proofs::{
-    mmr_inclusion_proof, mmr_prefix_proof, verify_inclusion, verify_prefix, MmrCheckpoint, MmrRoot,
+    MmrCheckpoint, MmrRoot, mmr_inclusion_proof, mmr_prefix_proof, verify_inclusion, verify_prefix,
 };
 
 fn stream_with_markers(count: u64) -> MarkerStream {

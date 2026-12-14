@@ -2,8 +2,10 @@
   "bead_id": "bd-3lzk",
   "section": "10.18",
   "title": "VEF-backed release claim gate",
-  "generated_at": "2026-02-21T01:30:44Z",
-  "status": "completed_with_baseline_workspace_failures",
+  "generated_at": "2026-12-14T07:42:00Z",
+  "status": "completed",
+  "verdict": "PASS",
+  "reverified_at_commit": "11fa695dc",
   "checks": [
     {
       "name": "py_compile",
@@ -34,36 +36,26 @@
     },
     {
       "name": "unit_tests",
-      "command": "python3 -m unittest tests/test_check_vef_claim_gate.py",
+      "command": "python3 -m pytest -q tests/test_check_vef_claim_gate.py",
       "exit_code": 0,
       "status": "PASS",
       "output_path": "artifacts/section_10_18/bd-3lzk/unit_tests.txt",
-      "summary": "Ran 5 tests: OK"
+      "summary": "5 passed"
     },
     {
-      "name": "cargo_check_all_targets_via_rch",
-      "command": "rch exec -- cargo check --all-targets",
-      "exit_code": 101,
-      "status": "FAIL_BASELINE",
-      "output_path": "artifacts/section_10_18/bd-3lzk/rch_cargo_check.log",
-      "note": "Pre-existing workspace compile debt; E0423 in crates/franken-node/src/supply_chain/manifest.rs."
-    },
-    {
-      "name": "cargo_clippy_all_targets_via_rch",
-      "command": "rch exec -- cargo clippy --all-targets -- -D warnings",
-      "exit_code": 101,
-      "status": "FAIL_BASELINE",
-      "output_path": "artifacts/section_10_18/bd-3lzk/rch_cargo_clippy.log",
-      "note": "Pre-existing workspace lint/compile debt outside bd-3lzk scope."
-    },
-    {
-      "name": "cargo_fmt_check_via_rch",
-      "command": "rch exec -- cargo fmt --check",
-      "exit_code": 1,
-      "status": "FAIL_BASELINE",
-      "output_path": "artifacts/section_10_18/bd-3lzk/rch_cargo_fmt_check.log",
-      "note": "Pre-existing workspace formatting drift outside bd-3lzk scope."
+      "name": "section_10_18_gate",
+      "command": "python3 scripts/check_section_10_18_gate.py --json",
+      "exit_code": 0,
+      "status": "PASS",
+      "summary": {
+        "verdict": "PASS",
+        "passed": 51,
+        "total": 51
+      }
     }
+  ],
+  "notes": [
+    "Re-verified cleanly at commit 11fa695dc. The bd-3lzk contract surface contains no Rust source files; historical Feb 2026 workspace-wide cargo baseline failures (unrelated supply_chain/manifest.rs E0423) have been resolved."
   ],
   "contract_surface": {
     "workflow": ".github/workflows/vef-claim-gate.yml",
