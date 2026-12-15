@@ -22,7 +22,6 @@ use frankenengine_engine::ts_normalization::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, CaptureError>;
 type Routes = BTreeSet<(
@@ -53,8 +52,8 @@ pub struct ModulePreparationSummary {
 }
 
 struct PreparedModule {
-    // Unchanged source is borrowed from the registry, not retained twice.
-    source: Option<Arc<str>>,
+    // URL instances borrow one physical preparation via PreparedSources.
+    source: Option<Box<str>>,
     summary: ModulePreparationSummary,
     language: SourceLanguage,
     format_hint: String,
@@ -84,7 +83,8 @@ impl PreparedSources {
 
 struct EnginePreparationOutput {
     kind: ModuleKind,
-    normalized: String,
+    // None selects the exact captured text. An empty replacement is distinct.
+    replacement: Option<String>,
     source_ingestion: SourceIngestionSummary,
     normalization_witness: Option<TsNormalizationWitness>,
     source_map: Vec<SourceMapEntry>,
@@ -272,14 +272,21 @@ fn compute_engine_preparation(
     if normalized.len() > MAX_PREPARED_SOURCE_BYTES {
         return Err(preparation_limit());
     }
-    let kind = detect_kind_with_options(&normalized, explicit, parser_options)?;
+    // Release the normalizer's duplicate text before parsing. The registry
+    // supplies the same immutable bytes used to compute this result.
     let (normalization_witness, source_map) = prepared
         .normalization_output
         .map(|output| (Some(output.witness), output.source_map))
         .unwrap_or_default();
+    let replacement = (normalized != source).then_some(normalized);
+    let kind = detect_kind_with_options(
+        replacement.as_deref().unwrap_or(source),
+        explicit,
+        parser_options,
+    )?;
     let output = EnginePreparationOutput {
         kind,
-        normalized,
+        replacement,
         source_ingestion: prepared.source_ingestion,
         normalization_witness,
         source_map,
@@ -403,9 +410,9 @@ impl SourcePreparer {
                 let bytes = std::mem::size_of::<PrecomputedPreparation>()
                     .saturating_add(path.len())
                     .saturating_add(match &result {
-                        Ok(output) => output
-                            .metadata_bytes()
-                            .saturating_add(output.normalized.capacity()),
+                        Ok(output) => output.metadata_bytes().saturating_add(
+                            output.replacement.as_ref().map_or(0, String::capacity),
+                        ),
                         Err(error) => error.detail.capacity(),
                     });
                 let total = self.precomputed_bytes.saturating_add(bytes);
@@ -498,20 +505,18 @@ impl SourcePreparer {
         let metadata_bytes = output.metadata_bytes();
         let EnginePreparationOutput {
             kind,
-            normalized,
+            replacement,
             source_ingestion,
             normalization_witness,
             source_map,
         } = output;
-        let routes = if normalized == source {
-            expected.clone()
-        } else {
+        let routes = if let Some(normalized) = replacement.as_deref() {
             // Reuse the production graph scanner without a Resolver or any
             // filesystem authority. A transform cannot add a dependency or
             // erase a runtime side-effect dependency from a reviewed graph.
             let prepared_routes = scanned_routes(
                 &mut self.parser,
-                &normalized,
+                normalized,
                 SourceLanguage::JavaScript,
                 &module.id,
                 &mut self.scan_budget,
@@ -546,6 +551,8 @@ impl SourcePreparer {
             } else {
                 prepared_routes
             }
+        } else {
+            expected.clone()
         };
         if &routes != expected {
             return Err(error(
@@ -558,25 +565,23 @@ impl SourcePreparer {
             .checked_add(metadata_bytes)
             .filter(|bytes| *bytes <= MAX_PREPARED_METADATA_BYTES)
             .ok_or_else(preparation_limit)?;
-        let source = if normalized == source {
-            None
-        } else {
+        let prepared_source_bytes = replacement.as_deref().unwrap_or(source).len();
+        if replacement.is_some() {
             self.retained_bytes = self
                 .retained_bytes
-                .checked_add(normalized.len())
+                .checked_add(prepared_source_bytes)
                 .filter(|bytes| *bytes <= MAX_PREPARED_SOURCE_BYTES)
                 .ok_or_else(preparation_limit)?;
-            Some(Arc::from(normalized.as_str()))
-        };
+        }
         self.retained_metadata_bytes = retained_metadata_bytes;
         self.prepared.modules.insert(
             module.id.path.clone(),
             PreparedModule {
-                source,
+                source: replacement.map(String::into_boxed_str),
                 summary: ModulePreparationSummary {
                     path: module.id.path.clone(),
                     kind,
-                    prepared_source_bytes: normalized.len(),
+                    prepared_source_bytes,
                     source_ingestion,
                     normalization_witness,
                     source_map,
@@ -1882,6 +1887,58 @@ export {answer};
         }
 
         #[test]
+        fn preparation_retains_only_changed_text_and_preserves_the_original_registry_bytes() {
+            let root = tempfile::tempdir().unwrap();
+            let app = "require('./large.js'); require('./blank.js'); require('./bin.js');";
+            let large = format!("/*{}*/ module.exports = 42;", "x".repeat(128 * 1024));
+            let bin = "#!/bin/js\r\nmodule.exports = 7;";
+            let rewritten = "         \r\nmodule.exports = 7;";
+            put(root.path(), "app.js", app);
+            put(root.path(), "large.js", &large);
+            put(root.path(), "blank.js", "");
+            put(root.path(), "bin.js", bin);
+            let graph = capture(root.path(), "app.js", GraphOptions::default()).unwrap();
+            let mut preparer = SourcePreparer::default();
+            preparer.precompute_parallel_with_budget(&graph, 64 * 1024);
+            assert_eq!(preparer.precomputed.len(), 4);
+            assert!(preparer.precomputed_bytes < large.len());
+            for module in &graph.report().modules {
+                let path = &module.id.path;
+                let original =
+                    std::str::from_utf8(graph.source_bytes(&module.id).unwrap()).unwrap();
+                let expected = (path == "bin.js").then_some(rewritten);
+                let cached = preparer.precomputed[path].result.as_ref().unwrap();
+                assert_eq!(cached.replacement.as_deref(), expected, "{path}");
+                assert_eq!(
+                    preparer.prepare(module, original, graph.report()).unwrap(),
+                    ModuleKind::CommonJs
+                );
+                let prepared = &preparer.prepared.modules[path];
+                assert_eq!(prepared.source.as_deref(), expected);
+                assert_eq!(
+                    prepared.summary.prepared_source_bytes,
+                    expected.unwrap_or(original).len()
+                );
+            }
+            assert_eq!(preparer.retained_bytes, rewritten.len());
+            assert_eq!(preparer.precomputed_bytes, 0);
+
+            let pin = graph.report().input_hash.clone();
+            let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+            let chain = resolver
+                .resolve_chain(&resolver.entry_request(), &context(), &granted())
+                .unwrap();
+            let sources: BTreeSet<_> = chain
+                .iter()
+                .map(|outcome| outcome.module.record.source.as_str())
+                .collect();
+            assert_eq!(
+                sources,
+                BTreeSet::from([app, large.as_str(), "", rewritten])
+            );
+        }
+
+        #[test]
         fn bounded_precomputation_preserves_typed_sources_maps_and_failure_order() {
             let root = tempfile::tempdir().unwrap();
             put(root.path(), "package.json", r#"{"type":"module"}"#);
@@ -1976,10 +2033,14 @@ export {answer};
                 &ParserOptions::default(),
             )
             .unwrap();
-            assert!(output.normalized.len() <= source.len());
+            let normalized = output
+                .replacement
+                .as_deref()
+                .expect("erase type annotation");
+            assert!(normalized.len() <= source.len());
             assert!(!output.source_map.is_empty());
             let charge = output.metadata_bytes();
-            assert!(charge > output.normalized.len());
+            assert!(charge > normalized.len());
             assert!(charge < MAX_PREPARED_METADATA_BYTES);
 
             let mut exact = SourcePreparer::default();
