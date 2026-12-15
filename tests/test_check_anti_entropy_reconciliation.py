@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -189,6 +190,20 @@ class TestRustModuleChecks(unittest.TestCase):
         check = next(c for c in result["checks"]
                      if c["name"] == "bd_23x2_canonical_mmr_verifier")
         self.assertTrue(check["passed"], check["detail"])
+
+    def test_mmr_verifier_requires_the_committed_marker_and_caller_root(self):
+        self.addCleanup(setattr, checker, "RUST_MODULE", checker.RUST_MODULE)
+        source = checker.RUST_MODULE.read_text(encoding="utf-8")
+        call = "mmr_proofs::verify_inclusion(proof, root, &record.marker_hash)"
+        self.assertIn(call, source)
+        with tempfile.TemporaryDirectory() as tmp:
+            checker.RUST_MODULE = Path(tmp) / "anti_entropy.rs"
+            for args in ("proof, root, &hex::encode(record.digest())",
+                         "proof, other_root, &record.marker_hash"):
+                with self.subTest(args=args):
+                    changed = source.replace(call, f"mmr_proofs::verify_inclusion({args})")
+                    checker.RUST_MODULE.write_text(changed + "\n// " + call, encoding="utf-8")
+                    self.assertFalse(checker.check_canonical_mmr_verifier()["passed"])
 
     def test_replacement_evidence_files(self):
         result = checker.run_all()

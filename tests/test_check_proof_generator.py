@@ -108,6 +108,28 @@ class TestCli(unittest.TestCase):
 
 
 class TestFailureInjection(unittest.TestCase):
+    def test_event_gate_rejects_lost_emissions_even_with_decoys(self):
+        self.addCleanup(setattr, mod, "IMPL", mod.IMPL)
+        source = mod.IMPL.read_text(encoding="utf-8")
+        call = "self.emit_event(ProofGeneratorEvent {"
+        self.assertIn(call, source)
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.IMPL = Path(tmp) / "generator.rs"
+            for decoy in ("// " + call, 'const DOC: &str = r#"' + call + '"#;'):
+                modified = source.replace(call, "self.discard(ProofGeneratorEvent {", 1)
+                mod.IMPL.write_text(modified + "\n" + decoy, encoding="utf-8")
+                failed = {c["check"] for c in mod.run_all()["checks"] if not c["pass"]}
+                self.assertIn("contract_event_tracing", failed)
+            for before, after in (
+                ("self.emit_event(event);", "drop(event);"),
+                ("use crate::capacity_defaults::aliases::MAX_EVENTS;", "const MAX_EVENTS: usize = 0;"),
+            ):
+                with self.subTest(after=after):
+                    self.assertIn(before, source)
+                    mod.IMPL.write_text(source.replace(before, after), encoding="utf-8")
+                    failed = {c["check"] for c in mod.run_all()["checks"] if not c["pass"]}
+                    self.assertIn("contract_event_tracing", failed)
+
     def test_missing_summary_fails(self) -> None:
         original = mod.SUMMARY
         with tempfile.TemporaryDirectory() as temp_dir:

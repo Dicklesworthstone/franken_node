@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
+from scripts.lib.rust_checks import has_root_item
 
 
 # Implementation is in the replay/ subdirectory, not runtime/
@@ -146,7 +146,12 @@ def _checks() -> list:
         f"{inv_found}/{len(INVARIANTS)}"))
 
     # --- Schema version ---
-    results.append(_check("schema version ttr-v1.0", "ttr-v1.0" in src))
+    results.append(_check(
+        "schema version ttr-v1.1",
+        has_root_item(src, r'^\s*pub\s+const\s+SCHEMA_VERSION\s*:\s*&str\s*=\s*"ttr-v1\.1"\s*;',
+                      '"ttr-v1.1"'),
+        "public trace schema declaration in time_travel_engine.rs",
+    ))
 
     # --- Serde derives ---
     results.append(_check("Serialize/Deserialize derives",

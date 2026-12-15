@@ -22,13 +22,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
+from scripts.lib.rust_checks import exports_module
 
 IMPL = ROOT / "tests" / "conformance" / "replica_artifact_determinism.rs"
 SPEC = ROOT / "docs" / "specs" / "section_10_14" / "bd-1iyx_contract.md"
 SEED_RS = ROOT / "crates" / "franken-node" / "src" / "encoding" / "deterministic_seed.rs"
 ENCODING_MOD = ROOT / "crates" / "franken-node" / "src" / "encoding" / "mod.rs"
-MAIN_RS = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+LIB_RS = ROOT / "crates" / "franken-node" / "src" / "lib.rs"
 
 FIXTURE_DIR = ROOT / "fixtures" / "determinism"
 FIXTURE_FILES = [
@@ -146,21 +146,16 @@ def check_upstream():
 
     if ENCODING_MOD.is_file():
         content = ENCODING_MOD.read_text()
-        found = "deterministic_seed" in content
+        found = exports_module(content, "deterministic_seed")
         results.append({"check": "module registered: encoding/mod.rs", "pass": found,
                         "detail": "found" if found else "NOT FOUND"})
     else:
         results.append({"check": "module registered: encoding/mod.rs", "pass": False,
                         "detail": "mod.rs missing"})
 
-    if MAIN_RS.is_file():
-        content = MAIN_RS.read_text()
-        found = "pub mod encoding" in content
-        results.append({"check": "encoding module in main.rs", "pass": found,
-                        "detail": "found" if found else "NOT FOUND"})
-    else:
-        results.append({"check": "encoding module in main.rs", "pass": False,
-                        "detail": "main.rs missing"})
+    found = LIB_RS.is_file() and exports_module(LIB_RS.read_text(), "encoding", "advanced-features")
+    results.append({"check": "encoding module in lib.rs", "pass": found,
+                    "detail": "advanced-features export" if found else "missing advanced-features export"})
     return results
 
 

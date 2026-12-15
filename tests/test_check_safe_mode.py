@@ -43,6 +43,23 @@ class TestOperatorSurface(unittest.TestCase):
         check = next(c for c in result["checks"] if c["name"] == "cli_operator_surface")
         self.assertTrue(check["passed"], check["detail"])
 
+    def test_cli_must_commit_both_state_transitions(self):
+        self.addCleanup(setattr, checker, "SAFE_MODE_CLI", checker.SAFE_MODE_CLI)
+        source = checker.SAFE_MODE_CLI.read_text(encoding="utf-8")
+        update = "runtime::safe_mode::update_persisted_safe_mode"
+        enter, status, exit_handler = source.split(update)
+        with tempfile.TemporaryDirectory() as tmp:
+            checker.SAFE_MODE_CLI = Path(tmp) / "safe_mode.rs"
+            for action, modified in (
+                ("enter", enter + "discard" + status + update + exit_handler),
+                ("exit", enter + update + status + "discard" + exit_handler),
+            ):
+                with self.subTest(action=action):
+                    checker.SAFE_MODE_CLI.write_text(modified + "\n// " + update, encoding="utf-8")
+                    check = next(c for c in checker.run_all()["checks"] if c["name"] == "cli_operator_surface")
+                    self.assertFalse(check["passed"])
+                    self.assertIn(f"persisted {action} transaction", check["detail"])
+
     def test_api_operator_surface(self):
         result = checker.run_all()
         check = next(c for c in result["checks"] if c["name"] == "api_operator_surface")

@@ -6,13 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
+from scripts.lib.beads import read_issue
 from typing import Any
 
 
@@ -104,41 +103,15 @@ def _extract_graph_new_signature(adversary_src: str) -> str | None:
     return " ".join(match.group(1).split())
 
 
-def _run_br_show(issue_id: str) -> dict[str, Any] | None:
-    try:
-        proc = subprocess.run(
-            ["br", "show", issue_id, "--json"],
-            cwd=ROOT,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        return None
-
-    if proc.returncode != 0:
-        return None
-
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
-
-    if not isinstance(payload, list) or not payload:
-        return None
-    first = payload[0]
-    return first if isinstance(first, dict) else None
-
-
 def run_all() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
-    issue = _run_br_show(BEAD)
+    issue = read_issue(ROOT, BEAD)
     checks.append(
         _check(
             "bead_record_accessible",
             issue is not None,
-            "br show bd-274s readable" if issue is not None else "unable to load br show bd-274s --json",
+            "bd-274s readable" if issue is not None else "unable to load br --no-db show bd-274s --json",
         )
     )
 
@@ -258,9 +231,7 @@ def run_all() -> dict[str, Any]:
             )
         )
     else:
-        call_has_args = graph_new_call_args != ""
-        signature_has_args = graph_new_signature != ""
-        constructor_compat = (call_has_args and signature_has_args) or (not call_has_args)
+        constructor_compat = bool(graph_new_call_args) == bool(graph_new_signature)
         checks.append(
             _check(
                 "graph_new_constructor_compat",

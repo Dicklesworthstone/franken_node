@@ -4,6 +4,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -47,6 +48,17 @@ class TestResultShape(unittest.TestCase):
 
 
 class TestChecks(unittest.TestCase):
+    def test_registry_requires_its_real_feature_and_module_scope(self):
+        self.addCleanup(setattr, mod, "LIB_FILE", mod.LIB_FILE)
+        export = '#[cfg(feature = "admin-tools")]\npub mod registry;'
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.LIB_FILE = Path(tmp) / "lib.rs"
+            for source in (export.replace("admin-tools", "control-plane"), "mod other {\n" + export + "\n}"):
+                with self.subTest(source=source):
+                    mod.LIB_FILE.write_text(source, encoding="utf-8")
+                    failed = {c["check"] for c in mod._checks() if not c["passed"]}
+                    self.assertIn("Registry wired in library", failed)
+
     def test_minimum_check_count(self):
         result = mod.run_all()
         self.assertGreaterEqual(result["total"], 20)

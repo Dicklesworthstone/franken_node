@@ -7,7 +7,7 @@ Checks:
   3. All 7 DecisionKind variants have replay coverage
   4. Deterministic replay: identical inputs → identical results
   5. Batch validation and summary report
-  6. Module registration in tools/mod.rs and main.rs
+  6. Module registration in tools/mod.rs, lib.rs and the main.rs re-export
 
 Usage:
   python3 scripts/check_evidence_replay_validator.py          # human-readable
@@ -21,12 +21,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
+from scripts.lib.rust_checks import exports_module, has_root_item
 
 IMPL = ROOT / "crates" / "franken-node" / "src" / "tools" / "evidence_replay_validator.rs"
 SPEC = ROOT / "docs" / "specs" / "section_10_14" / "bd-2ona_contract.md"
 MOD_RS = ROOT / "crates" / "franken-node" / "src" / "tools" / "mod.rs"
 MAIN_RS = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+LIB_RS = MAIN_RS.with_name("lib.rs")
 LEDGER_RS = ROOT / "crates" / "franken-node" / "src" / "observability" / "evidence_ledger.rs"
 
 REQUIRED_TYPES = [
@@ -145,17 +146,17 @@ def check_module_registered():
         results.append({"check": "module in tools/mod.rs", "pass": False, "detail": "mod.rs missing"})
     else:
         content = MOD_RS.read_text()
-        found = "evidence_replay_validator" in content
+        found = exports_module(content, "evidence_replay_validator")
         results.append({"check": "module in tools/mod.rs", "pass": found,
                         "detail": "found" if found else "NOT FOUND"})
 
-    if not MAIN_RS.is_file():
-        results.append({"check": "tools module in main.rs", "pass": False, "detail": "main.rs missing"})
-    else:
-        content = MAIN_RS.read_text()
-        found = "pub mod tools" in content
-        results.append({"check": "tools module in main.rs", "pass": found,
-                        "detail": "found" if found else "NOT FOUND"})
+    exported = LIB_RS.is_file() and exports_module(LIB_RS.read_text(), "tools")
+    reexported = MAIN_RS.is_file() and has_root_item(
+        MAIN_RS.read_text(),
+        r"\bpub\s+use\s+frankenengine_node::(?:tools|\{(?:\s*\w+\s*,)*\s*tools\s*(?:,[^{}]*)?\})\s*;",
+    )
+    results.append({"check": "tools module in lib.rs and main.rs", "pass": exported and reexported,
+                    "detail": f"library export={exported}, binary re-export={reexported}"})
     return results
 
 

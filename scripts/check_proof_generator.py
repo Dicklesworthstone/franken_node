@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
+from scripts.lib.rust_checks import bounded_event_sites
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -314,7 +315,10 @@ def check_event_tracing() -> None:
     """Verify event tracing coverage."""
     src = _read(IMPL)
 
-    event_push_count = src.count("self.events.push")
+    event_push_count = bounded_event_sites(
+        src, ("ProofGenerator",), "emit_event", "ProofGeneratorEvent", "MAX_EVENTS",
+        deferred="timeout_events",
+    )
     _check(
         "contract_event_tracing",
         event_push_count >= 6,

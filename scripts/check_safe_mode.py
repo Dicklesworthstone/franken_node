@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging  # noqa: E402
+from scripts.lib.rust_checks import root_body  # noqa: E402
 
 
 IMPL = ROOT / "crates" / "franken-node" / "src" / "runtime" / "safe_mode.rs"
@@ -248,7 +249,7 @@ def check_policy_exists() -> None:
            f"Policy file {'found' if ok else 'MISSING'}: {_safe_rel(POLICY)}")
 
 def check_cli_operator_surface() -> None:
-    missing_files = [p for p in (CLI, MAIN) if not p.is_file()]
+    missing_files = [p for p in (CLI, MAIN, SAFE_MODE_CLI) if not p.is_file()]
     if missing_files:
         _check(
             "cli_operator_surface",
@@ -257,9 +258,8 @@ def check_cli_operator_surface() -> None:
         )
         return
     cli_text = CLI.read_text()
-    main_text = MAIN.read_text()
-    if SAFE_MODE_CLI.is_file():
-        main_text += "\n" + SAFE_MODE_CLI.read_text()
+    handlers = SAFE_MODE_CLI.read_text()
+    main_text = MAIN.read_text() + "\n" + handlers
     required_cli = [
         "SafeMode(SafeModeCommand)",
         "pub enum SafeModeCommand",
@@ -280,12 +280,18 @@ def check_cli_operator_surface() -> None:
         "fn handle_safe_mode_status_command(",
         "fn handle_safe_mode_exit_command(",
         "SafeModeController::with_default_config()",
-        "persist_safe_mode_controller",
         "load_safe_mode_controller",
         "SAFE_MODE_CLI_SCHEMA_VERSION",
     ]
     missing = [needle for needle in required_cli if needle not in cli_text]
     missing.extend(needle for needle in required_main if needle not in main_text)
+    for action, allow_missing in (("enter", "true"), ("exit", "false")):
+        body = root_body(handlers, rf"\bfn\s+handle_safe_mode_{action}_command\s*\([^{{}};]*")
+        update = f"runtime::safe_mode::update_persisted_safe_mode(&state_path,{allow_missing},|controller|{{"
+        mutation = f"controller.{action}_safe_mode("
+        callback = "".join(body.split()).partition(update)[2].partition("}")[0]
+        if mutation not in callback:
+            missing.append(f"persisted {action} transaction")
     _check(
         "cli_operator_surface",
         not missing,

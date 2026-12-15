@@ -11,13 +11,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
+from scripts.lib.beads import read_issue
 from typing import Any
 
 
@@ -43,34 +42,6 @@ SECTION_IMPL_BEADS = [
 
 def _check(name: str, passed: bool, detail: str) -> dict[str, Any]:
     return {"check": name, "pass": bool(passed), "detail": detail}
-
-
-def _run_br_show(issue_id: str) -> dict[str, Any] | None:
-    try:
-        proc = subprocess.run(
-            ["br", "show", issue_id, "--json"],
-            cwd=ROOT,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        return None
-
-    if proc.returncode != 0:
-        return None
-
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
-
-    if not isinstance(payload, list) or not payload:
-        return None
-    first = payload[0]
-    if not isinstance(first, dict):
-        return None
-    return first
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -102,12 +73,12 @@ def _evidence_pass(data: dict[str, Any]) -> bool:
 def run_all() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
-    epic = _run_br_show(BEAD_ID)
+    epic = read_issue(ROOT, BEAD_ID)
     checks.append(
         _check(
             "epic_record_accessible",
             epic is not None,
-            "br show bd-c4f readable" if epic is not None else "unable to load br show bd-c4f --json",
+            "bd-c4f readable" if epic is not None else "unable to load br --no-db show bd-c4f --json",
         )
     )
     if epic is None:

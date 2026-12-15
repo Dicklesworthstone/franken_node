@@ -108,6 +108,29 @@ class TestCli(unittest.TestCase):
 
 
 class TestFailureInjection(unittest.TestCase):
+    def test_scheduler_rejects_unbounded_or_discarded_events(self):
+        self.addCleanup(setattr, mod, "IMPL", mod.IMPL)
+        source = mod.IMPL.read_text(encoding="utf-8")
+        sink = "push_bounded(&mut self.events, event, MAX_SCHEDULER_EVENTS);"
+        self.assertIn(sink, source)
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.IMPL = Path(tmp) / "scheduler.rs"
+            for before, after in (
+                (sink, "self.events.push(event);"),
+                (sink, "drop(event);"),
+                ("MAX_SCHEDULER_EVENTS: usize = 4096", "MAX_SCHEDULER_EVENTS: usize = 0"),
+                ("self.push_event(event);", "drop(event);"),
+                ("impl VefProofScheduler {", "#[cfg(all(test))]\nimpl VefProofScheduler {"),
+            ):
+                with self.subTest(after=after):
+                    self.assertIn(before, source)
+                    mod.IMPL.write_text(source.replace(before, after), encoding="utf-8")
+                    failed = {c["check"] for c in mod.run_all()["checks"] if not c["pass"]}
+                    self.assertIn("contract_event_tracing", failed)
+
+            mod.IMPL.write_text(source.replace(sink, sink[:-2] + ",);"), encoding="utf-8")
+            self.assertEqual(mod.run_all()["verdict"], "PASS")
+
     def test_missing_summary_fails(self) -> None:
         original = mod.SUMMARY
         with tempfile.TemporaryDirectory() as temp_dir:

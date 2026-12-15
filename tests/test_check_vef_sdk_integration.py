@@ -108,6 +108,18 @@ class TestCli(unittest.TestCase):
 
 
 class TestFailureInjection(unittest.TestCase):
+    def test_both_owners_must_forward_to_the_bounded_event_log(self):
+        self.addCleanup(setattr, mod, "IMPL", mod.IMPL)
+        source = mod.IMPL.read_text(encoding="utf-8")
+        sink = "push_bounded(&mut self.events, event, MAX_EVENTS);"
+        first, middle, last = source.split(sink)
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.IMPL = Path(tmp) / "integration.rs"
+            for modified in (first + middle + sink + last, first + sink + middle + last):
+                mod.IMPL.write_text(modified, encoding="utf-8")
+                failed = {c["check"] for c in mod.run_all()["checks"] if not c["pass"]}
+                self.assertIn("contract_event_tracing", failed)
+
     def test_missing_summary_fails(self) -> None:
         original = mod.SUMMARY
         with tempfile.TemporaryDirectory() as temp_dir:

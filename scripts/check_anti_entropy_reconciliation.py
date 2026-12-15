@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging  # noqa: E402
+from scripts.lib.rust_checks import production_code, root_body  # noqa: E402
 
 
 BEAD_ID = "bd-390"
@@ -296,12 +297,17 @@ def check_rust_epoch_enforcement() -> dict:
 
 def check_canonical_mmr_verifier() -> dict:
     text = _read(RUST_MODULE)
+    code = " ".join(production_code(text).split())
+    body = " ".join(root_body(text, r"\bpub\s+fn\s+verify_mmr_proof\s*\([^{};]*").split())
+    # bd-1jap1: the record digest includes the proof itself. The committed leaf
+    # identifies the marker, and the trusted root comes from reconciliation.
     checks = [
-        "use crate::control_plane::mmr_proofs" in text,
-        "mmr_proofs::verify_inclusion(" in text,
-        "let computed_marker_hash = hex::encode(record.digest())" in text,
-        "record.inclusion_proof" in text,
-        "ReconciliationError::ProofInvalid" in text,
+        "use crate::control_plane::mmr_proofs::{" in code,
+        bool(re.search(r"let proof = record\s*\.inclusion_proof\s*\.as_ref\(\)\s*"
+                       r"\.ok_or_else\(\|\| ReconciliationError::ProofInvalid\(", body)),
+        "mmr_proofs::verify_inclusion(proof, root, &record.marker_hash).map_err(" in body,
+        "ReconciliationError::ProofInvalid(" in body.partition(".map_err(")[2],
+        "if self.config.proof_required && let Err(e) = verify_mmr_proof(record, mmr_root)" in code,
     ]
     ok = all(checks)
     return _check(

@@ -73,6 +73,23 @@ class TestCheckModuleRegistered(TestCase):
         self.assertIn("main.rs", main_check["check"])
         self.assertTrue(main_check["pass"])
 
+    def test_each_export_is_required_in_production(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, contents, index in (
+                ("MOD_RS", "// pub mod evidence_replay_validator;", 0),
+                ("LIB_RS", "#[cfg(test)]\npub mod tools;", 1),
+                ("MAIN_RS", "pub use frankenengine_node::{cli, tools as other};", 1),
+            ):
+                with self.subTest(name=name):
+                    original = getattr(mod, name)
+                    path = Path(tmp) / original.name
+                    path.write_text(contents, encoding="utf-8")
+                    try:
+                        setattr(mod, name, path)
+                        self.assertFalse(mod.check_module_registered()[index]["pass"])
+                    finally:
+                        setattr(mod, name, original)
+
 
 class TestCheckUpstream(TestCase):
     def test_ledger_exists(self):

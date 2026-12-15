@@ -69,6 +69,17 @@ class TestCheckFixtures(TestCase):
 
 
 class TestCheckUpstream(TestCase):
+    def test_comments_and_test_only_exports_do_not_register_seed_provider(self):
+        self.addCleanup(setattr, mod, "ENCODING_MOD", mod.ENCODING_MOD)
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.ENCODING_MOD = Path(tmp) / "mod.rs"
+            for prefix in ("/* nested /* comment */\n", "#[cfg(test)]\n"):
+                with self.subTest(prefix=prefix):
+                    suffix = "\n*/" if prefix.startswith("/*") else ""
+                    mod.ENCODING_MOD.write_text(prefix + "pub mod deterministic_seed;" + suffix)
+                    failed = {c["check"] for c in mod.check_upstream() if not c["pass"]}
+                    self.assertEqual(failed, {"module registered: encoding/mod.rs"})
+
     def test_upstream_exists(self):
         results = mod.check_upstream()
         self.assertGreaterEqual(len(results), 3)

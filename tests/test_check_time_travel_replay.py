@@ -6,6 +6,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -165,6 +166,23 @@ class TestInvariantsPresent(unittest.TestCase):
 
 class TestMissingSource(unittest.TestCase):
     """When source file is missing, the relevant checks should fail."""
+
+    def test_schema_requires_a_live_declaration(self):
+        self.addCleanup(setattr, mod, "SRC", mod.SRC)
+        source = mod.SRC.read_text(encoding="utf-8")
+        declaration = 'pub const SCHEMA_VERSION: &str = "ttr-v1.1";'
+        self.assertIn(declaration, source)
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.SRC = Path(tmp) / "trace.rs"
+            for decoy in (
+                'pub const SCHEMA_VERSION: &str = "ttr-v1.0"; // ' + declaration,
+                '#[cfg(test)]\n' + declaration,
+                'const DOC: &str = r#"' + declaration + '"#;',
+            ):
+                with self.subTest(decoy=decoy):
+                    mod.SRC.write_text(source.replace(declaration, decoy), encoding="utf-8")
+                    failed = {c["check"] for c in mod._checks() if not c["passed"]}
+                    self.assertIn("schema version ttr-v1.1", failed)
 
     def test_missing_source_detection(self):
         original = mod.SRC

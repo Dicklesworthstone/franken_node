@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
+from scripts.lib.rust_checks import exports_module
 
 
 BEAD = "bd-26mk"
@@ -19,7 +19,7 @@ SECTION = "10.17"
 SPEC_FILE = ROOT / "docs/policy/security_staking_and_slashing.md"
 IMPL_FILE = ROOT / "crates/franken-node/src/registry/staking_governance.rs"
 MOD_FILE = ROOT / "crates/franken-node/src/registry/mod.rs"
-MAIN_FILE = ROOT / "crates/franken-node/src/main.rs"
+LIB_FILE = ROOT / "crates/franken-node/src/lib.rs"
 INTEGRATION_TEST = ROOT / "tests/integration/staking_slashing_flows.rs"
 UNIT_TEST_FILE = ROOT / "tests/test_check_staking_governance.py"
 REPORT_FILE = ROOT / "artifacts/10.17/staking_ledger_snapshot.json"
@@ -65,20 +65,20 @@ def _checks() -> list[dict]:
     checks = []
     impl_src = _read(IMPL_FILE)
     mod_src = _read(MOD_FILE)
-    main_src = _read(MAIN_FILE)
+    lib_src = _read(LIB_FILE)
     spec_src = _read(SPEC_FILE)
 
     checks.append(_check("Spec file exists", SPEC_FILE.exists(), str(SPEC_FILE)))
     checks.append(_check("Implementation file exists", IMPL_FILE.exists(), str(IMPL_FILE)))
     checks.append(_check("Registry mod file exists", MOD_FILE.exists(), str(MOD_FILE)))
     checks.append(_check(
-        "Main module wired",
-        "pub mod registry;" in main_src,
-        "pub mod registry; in main.rs",
+        "Registry wired in library",
+        exports_module(lib_src, "registry", "admin-tools"),
+        "lib.rs exports registry under admin-tools",
     ))
     checks.append(_check(
         "Registry mod exports staking_governance",
-        "pub mod staking_governance;" in mod_src,
+        exports_module(mod_src, "staking_governance"),
         "pub mod staking_governance; in registry/mod.rs",
     ))
 

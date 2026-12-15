@@ -117,6 +117,35 @@ class TestRunAll:
 
 
 class TestHelpers:
+    def test_graph_snapshot_preserves_open_blockers_and_reverse_edges(self, tmp_path):
+        issues = tmp_path / ".beads"
+        issues.mkdir()
+        upstream = mod.SECTION_GATE_ID
+        downstream = mod.MASTER_DEPENDENT_ID
+        graph = {}
+        with (mod.ROOT / ".beads/issues.jsonl").open(encoding="utf-8") as rows:
+            for line in rows:
+                row = json.loads(line)
+                if row["id"] in {upstream, mod.BEAD_ID, downstream}:
+                    graph[row["id"]] = row
+        for row in graph.values():
+            row["dependencies"] = [
+                edge for edge in row.get("dependencies", [])
+                if edge["depends_on_id"] in graph
+            ]
+        graph[upstream]["status"] = "open"
+        graph[upstream].pop("closed_at", None)
+        graph[upstream].pop("close_reason", None)
+        (issues / "issues.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in graph.values()), encoding="utf-8"
+        )
+        epic = mod.read_issue(tmp_path, mod.BEAD_ID)
+        assert epic is not None
+        assert [(d["id"], d["status"]) for d in epic["dependencies"]] == [(upstream, "open")]
+        assert [d["id"] for d in epic["dependents"]] == [downstream]
+        assert mod.read_issue(tmp_path, "bd-not-in-snapshot") is None
+        assert not (issues / "beads.db").exists()
+
     def test_load_json_none_for_missing(self):
         missing_path = os.path.join(ROOT, "artifacts", "section_10_10", "bd-does-not-exist", "missing.json")
         assert mod._load_json(mod.Path(missing_path)) is None
