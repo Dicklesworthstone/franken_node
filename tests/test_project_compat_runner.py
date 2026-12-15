@@ -1523,8 +1523,15 @@ else:
                 else:
                     self.assertEqual(report["verdict"], "FAIL")
                     self.assertIn("file:report.txt", row["candidate"]["differences"])
-                    stderr = (artifacts / "answer/candidate/execution/stderr.log").read_bytes()
-                    self.assertIn(b"fs:write", stderr)
+                    candidate = artifacts / "answer/candidate"
+                    self.assertEqual(row["candidate"]["files"]["report.txt"]["status"], "absent")
+                    self.assertFalse((candidate / "project/report.txt").exists())
+                    self.assertNotEqual(row["candidate"]["exit_code"], 0)
+                    stderr = (candidate / "execution/stderr.log").read_bytes()
+                    # The initial capability check and the per-file scope
+                    # check identify the rejected write at different layers.
+                    capability = b"fs:write" if label == "default" else b"fs_write"
+                    self.assertIn(b"capability denied: " + capability, stderr)
 
     def test_transcript_reconciles_every_policy_with_measured_streams_and_effects(self):
         sample = case()

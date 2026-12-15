@@ -9,11 +9,116 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / 'fixtures/compatibility/projects/stream-pipeline.corpus.json'
+
+# Operator decisions for these trusted projects. Neither the guest source nor
+# changes to its expected files can add permissions. All other paths stay
+# ungranted, including unexpected outputs and preserved input files.
+OUTPUTS = {
+    'pipeline-web-package-to-node-file': 'records.jsonl',
+    'pipeline-esm-conditional-web-sink': 'values.txt closed.txt',
+    'pipeline-callback-web-file-output': 'output.txt closed.txt',
+    'pipeline-web-source-function-sink': 'sum.txt',
+    'pipeline-web-failure-retains-accepted-output': 'accepted.txt cancelled.txt',
+    'pipeline-generic-web-readable-package': 'bytes.txt',
+    'pipeline-generic-web-transform-esm': 'transformed.txt',
+    'compose-package-reusable-transform': 'output.txt',
+    'compose-esm-unicode-file-chain': 'output.txt receipt.txt',
+    'compose-readable-operator-package': 'output.txt',
+    'compose-package-async-sink-close': 'records.jsonl closed.txt',
+    'compose-package-failure-after-accepted-output': 'output.txt failed.txt',
+    'fs-callback-package-descriptor-transfer': 'result.txt',
+    'fs-callback-esm-package-inventory': 'inventory.json',
+    'fs-callback-package-promisified-vectors': 'vector.txt report.json',
+    'fs-callback-async-filtered-build': 'published.txt',
+    'fs-callback-closed-descriptor-failure': 'failure.json',
+    'promise-write-package-publication': 'release.txt complete.txt',
+    'promise-write-esm-view-append': 'result.txt',
+    'promise-write-package-preflight': 'release.txt',
+    'promise-write-package-borrowed-handle': 'data.txt',
+    'promise-write-package-cancelled-append': 'result.txt producer.closed',
+    'descriptor-package-authenticated-byte-views': 'data.txt receipt.json',
+    'file-web-package-text-pipeline': 'result.txt sink.closed',
+    'file-web-esm-byob-manifest': 'manifest.json',
+    'file-web-package-cancel-cursor': 'cursor.json',
+    'file-web-package-sink-failure': 'accepted.txt failure.json',
+    'diagnostics-named-package-publication': 'report.json',
+    'diagnostics-esm-promise-lifecycle': 'trace.json',
+    'diagnostics-callback-package-store-scope': 'answer.txt events.json',
+    'diagnostics-concurrent-package-contexts': 'concurrent.json',
+    'recursive-readdir-package-workspace-index': 'workspace.json',
+    'recursive-readdir-esm-typed-inventory': 'data-index.txt',
+    'recursive-readdir-callback-template-build': '',
+    'recursive-readdir-promisified-alias-inventory': 'aliases.txt',
+    'recursive-readdir-failure-preserves-published-index': 'recovery.txt',
+    'callback-dir-package-manifest-index': 'index.json',
+    'callback-dir-esm-shared-cursor': 'entries.txt',
+    'callback-dir-parse-failure-cleanup': 'recovered.txt',
+    'callback-dir-early-close-package': 'first.txt',
+    'path-win32-package-manifest': 'manifest.txt',
+    'path-win32-conditional-esm': 'build.json',
+    'path-win32-shared-mutation': 'paths.txt',
+    'path-win32-network-share': 'network.json',
+    'path-win32-validation-before-publication': 'published.txt',
+    'byob-package-file-source-reuses-caller-storage': 'copy.txt receipt.json',
+    'byob-esm-typed-minimum-and-core-reexports': 'typed.json',
+    'byob-tee-unicode-codec-and-binary-consumer': 'text.txt bytes.txt',
+    'byob-cancel-awaits-package-cleanup': 'cleanup.txt cancel.json',
+    'byob-incomplete-record-preserves-published-output': 'recovered.txt',
+    'constructor-signal-cjs-prefix': 'output.txt source-cleanup.txt receipt.json',
+    'constructor-signal-esm-transform': 'output.txt teardown.txt receipt.json',
+    'constructor-signal-iterable-owner': 'records.txt iterator-cleanup.txt',
+    'constructor-signal-delayed-resource': 'target.txt lifecycle.txt',
+    'constructor-signal-completed-sink': 'output.txt receipt.json',
+    'read-lines-cjs-jsonl-index': 'index.json receipt.txt',
+    'read-lines-esm-range': 'range.json',
+    'read-lines-package-failure-recovery': 'recovered.json',
+    'read-lines-shared-file-pipeline': 'output.txt receipt.json',
+    'read-lines-cancelled-package-export': 'export.txt receipt.json',
+    'file-stream-completed-owner': 'output.txt receipt.json',
+    'lazy-cursor-record-export': 'export.jsonl receipt.json',
+    'esm-cursor-byte-view-export': 'out.txt receipt.json',
+    'mixed-promises-package-build': 'out.txt receipt.json',
+    'web-preaborted-reader-releases-file': 'cancel.txt receipt.txt',
+    'web-preaborted-esm-sink-aborts-file': 'staged.txt abort.txt receipt.txt',
+    'web-preaborted-duplex-cleans-both-resources': 'stage.txt read-release.txt write-release.txt receipt.txt',
+    'web-live-signal-export-finishes-normally': 'export.txt receipt.txt',
+    'web-pipeline-keeps-accepted-byte-prefix': 'partial.txt receipt.txt',
+    'web-pipeline-keeps-scoped-object-record': 'partial.jsonl receipt.txt',
+    'zlib-package-promisified-archive': 'restored.txt receipt.txt',
+    'zlib-esm-package-reexports': 'output.txt receipt.txt snapshot.txt',
+    'zlib-package-corruption-preserves-publication': 'error.txt',
+    'zlib-package-codec-registry-and-dictionary': 'output.txt dictionary.txt',
+    'zlib-package-streamed-crc32-manifest': 'manifest.json',
+    'zlib-esm-checksum-refuses-corrupt-publication': 'receipt.txt',
+    'mime-commonjs-content-manifest': 'manifest.json',
+    'mime-esm-captured-class-and-quoted-profile': 'headers.txt receipt.json',
+    'mime-parameter-rejection-preserves-publication': 'rejection.txt',
+    'mime-live-parameter-registry': 'parameters.json',
+    'buffer-validation-rejects-decoy-window': 'validation.txt',
+    'buffer-validation-esm-unicode-window': 'inspection.json published.txt',
+    'buffer-validation-does-not-use-replaced-decoder': 'receipt.json',
+    'buffer-validation-file-manifest': 'manifest.json',
+    'promised-source-package-asset': 'asset.txt complete.txt',
+    'promised-source-esm-record-transform': 'rows.jsonl complete.txt',
+    'promised-source-rejection-closes-descriptor': 'staged.txt cleanup.txt failure.txt',
+    'promised-source-callback-return-and-completion': 'callback.txt receipt.txt',
+    'promised-source-ordinary-stream-control': 'ordinary.txt',
+    'mixed-pair-cjs-protocol': 'reply.txt complete.txt',
+    'mixed-pair-scoped-esm': 'records.txt receipt.json',
+    'mixed-pair-nested-blob': 'archive.txt command.txt receipt.txt',
+    'mixed-pair-rejection-cleanup': 'accepted.txt cleanup.json read-resource.txt write-resource.txt',
+    'timers-promisified-package-retry': 'export.json attempts.txt',
+    'timers-esm-cooperative-batches': 'rows.jsonl progress.txt',
+    'timers-cancelled-backoff-preserves-publication': 'staged.txt failure.txt cleanup.txt',
+    'timers-unref-package-does-not-pin-exit': '',
+    'timers-callback-control': 'result.txt',
+}
 
 
 class PipelineProjectTests(unittest.TestCase):
@@ -26,6 +131,9 @@ class PipelineProjectTests(unittest.TestCase):
         self.assertEqual(len(corpus['cases']), self.case_count)
         self.assertEqual(len({case['id'] for case in corpus['cases']}), self.case_count)
         self.assertTrue(all(len(case['files']) > 1 and case['expected']['files'] for case in corpus['cases']))
+        for case in corpus['cases']:
+            for path in OUTPUTS[case['id']].split():
+                self.assertIsNotNone(case['expected']['files'].get(path), (case['id'], path))
 
     @unittest.skipUnless(shutil.which('node'), 'requires a real Node reference')
     def test_every_project_matches_exact_streams_exit_status_and_files(self):
@@ -58,13 +166,34 @@ class PipelineProjectTests(unittest.TestCase):
     def test_actual_native_project_runner(self):
         binary = os.environ['FRANKEN_NODE_BIN']
         with tempfile.TemporaryDirectory() as directory:
-            command = [shutil.which('python3'), str(ROOT / 'scripts/project_compat_runner.py'),
+            command = [sys.executable, str(ROOT / 'scripts/project_compat_runner.py'),
                        '--corpus', str(self.corpus_path), '--bin', binary, '--node', shutil.which('node'),
-                       '--artifacts-dir', str(Path(directory) / 'results')]
+                       '--compare-filesystem', '--artifacts-dir', str(Path(directory) / 'results')]
+            corpus = json.loads(self.corpus_path.read_text(encoding='utf-8'))
+            for case in corpus['cases']:
+                for path in OUTPUTS[case['id']].split():
+                    command.extend(['--grant-output', case['id'], path])
+                if case['id'] == 'recursive-readdir-callback-template-build':
+                    command.extend(['--stage-output-dir', case['id'], 'dist',
+                                    '--grant-output-root', case['id'], 'dist'])
             if shutil.which('bun'):
                 command.extend(['--bun', shutil.which('bun')])
             result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=180, check=False)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(result.returncode, (0, 1), result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report['selected_case_count'], self.case_count)
+            self.assertEqual([row['id'] for row in report['results']],
+                             [case['id'] for case in corpus['cases']])
+            for row in report['results']:
+                with self.subTest(case=row['id']):
+                    self.assertEqual(row['reference_disagreements'], [])
+                    self.assertEqual(row['candidate']['differences'], [])
+                    self.assertEqual(row['candidate']['filesystem_delta']['status'], 'complete')
+                    if OUTPUTS[row['id']]:
+                        self.assertEqual(row['candidate']['output_grant_receipt']['status'], 'matched')
+            self.assertEqual(result.returncode, 0, report['transcript']['phase_counts'])
+            self.assertEqual(report['passing_cases'], self.case_count)
+            self.assertEqual(report['verdict'], 'PASS')
 
 
 class CompositionProjectTests(PipelineProjectTests):

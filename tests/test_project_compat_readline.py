@@ -77,13 +77,25 @@ class ReadlineProjectTests(unittest.TestCase):
             command = [sys.executable, str(ROOT / "scripts/project_compat_runner.py"),
                        "--corpus", str(CORPUS), "--bin", str(Path(binary).resolve()),
                        "--node", shutil.which("node"), "--policy", "balanced",
+                       "--grant-output", "readline-package-jsonl-file-index", "result.json",
+                       "--grant-output", "readline-esm-package-reexport", "lines.json",
+                       "--grant-output", "readline-package-question-script", "prompts.txt",
+                       "--grant-output", "readline-package-question-script", "answer.json",
+                       "--grant-output", "readline-package-cancelled-question", "answer.txt",
+                       "--grant-output", "readline-package-promisified-questions", "answers.json",
                        "--artifacts-dir", str(Path(tmp) / "evidence")]
             if shutil.which("bun"):
                 command.extend(["--bun", shutil.which("bun")])
             result = subprocess.run(command, cwd=ROOT, env=clean_environment(),
                                     capture_output=True, timeout=180, check=False)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(result.returncode, (0, 1), result.stderr)
             report = json.loads(result.stdout)
+            for row in report["results"]:
+                with self.subTest(case=row["id"]):
+                    self.assertEqual(row["reference_disagreements"], [])
+                    self.assertEqual(row["candidate"]["differences"], [])
+                    self.assertEqual(row["candidate"]["output_grant_receipt"]["status"], "matched")
+            self.assertEqual(result.returncode, 0, report["transcript"]["phase_counts"])
             self.assertEqual(report["verdict"], "PASS")
             self.assertEqual(report["passing_cases"], 5)
             self.assertEqual(report["selected_case_count"], 5)

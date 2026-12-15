@@ -1,13 +1,9 @@
 """Executable text-stream projects, not a source-pattern conformance gate.
 
 Reference checks run complete captured projects in independent directories.
-Set FRANKEN_NODE_BIN to also run the SAME corpus through the existing product
-supervisor, or invoke that supervisor directly:
+Run the same supervised projects with explicit, per-case output permissions.
 
-    python3 scripts/project_compat_runner.py \
-        --corpus fixtures/compatibility/projects/text_streams.corpus.json \
-        --bin target/release/franken-node --node node --bun bun \
-        --artifacts-dir /tmp/franken-text-streams-001
+    FRANKEN_NODE_BIN=target/release/franken-node python3 -m pytest tests/test_project_compat_text_streams.py
 
 Node-only checks never establish native execution or Bun parity.
 """
@@ -86,13 +82,26 @@ class TextStreamProjectTests(unittest.TestCase):
             command = [sys.executable, str(ROOT / "scripts/project_compat_runner.py"),
                        "--corpus", str(CORPUS), "--bin", str(Path(binary).resolve()),
                        "--node", shutil.which("node"), "--policy", "balanced",
+                       "--grant-output", "text-stream-package-utf8-fanout", "raw.txt",
+                       "--grant-output", "text-stream-package-utf8-fanout", "decoded.txt",
+                       "--grant-output", "text-stream-package-utf8-fanout", "raw.txt.complete",
+                       "--grant-output", "text-stream-package-utf8-fanout", "decoded.txt.complete",
+                       "--grant-output", "text-stream-esm-split-json", "result.json",
+                       "--grant-output", "text-stream-package-fatal-eof", "partial.txt",
+                       "--grant-output", "text-stream-package-fatal-eof", "aborted.txt",
                        "--artifacts-dir", str(Path(tmp) / "evidence")]
             if shutil.which("bun"):
                 command.extend(["--bun", shutil.which("bun")])
             result = subprocess.run(command, cwd=ROOT, env=clean_environment(),
                                     capture_output=True, timeout=180, check=False)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(result.returncode, (0, 1), result.stderr)
             report = json.loads(result.stdout)
+            for row in report["results"]:
+                with self.subTest(case=row["id"]):
+                    self.assertEqual(row["reference_disagreements"], [])
+                    self.assertEqual(row["candidate"]["differences"], [])
+                    self.assertEqual(row["candidate"]["filesystem_delta"]["status"], "complete")
+            self.assertEqual(result.returncode, 0, report["transcript"]["phase_counts"])
             self.assertEqual(report["verdict"], "PASS")
             self.assertEqual(report["passing_cases"], 4)
             self.assertEqual(report["selected_case_count"], 4)

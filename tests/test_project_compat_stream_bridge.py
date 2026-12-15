@@ -1,12 +1,8 @@
 """Complete package workflows for the canonical engine Node/Web adapters.
 
-Reference execution is not native validation. Set FRANKEN_NODE_BIN to run
-this same cohort through the existing supervised product runner, or use:
+Run the supervised projects with explicit, per-case output permissions.
 
-    python3 scripts/project_compat_runner.py \
-        --corpus fixtures/compatibility/projects/stream_bridge.corpus.json \
-        --bin target/release/franken-node --node node --bun bun \
-        --artifacts-dir /tmp/franken-stream-bridge-001
+    FRANKEN_NODE_BIN=target/release/franken-node python3 -m pytest tests/test_project_compat_stream_bridge.py
 
 No adapter substitution or reference-runtime fallback is used by this test.
 """
@@ -84,13 +80,24 @@ class StreamBridgeProjectTests(unittest.TestCase):
             command = [sys.executable, str(ROOT / "scripts/project_compat_runner.py"),
                        "--corpus", str(CORPUS), "--bin", str(Path(binary).resolve()),
                        "--node", shutil.which("node"), "--policy", "balanced",
+                       "--grant-output", "bridge-package-file-text-roundtrip", "output.txt",
+                       "--grant-output", "bridge-esm-package-byte-source", "result.txt",
+                       "--grant-output", "bridge-package-sink-error-cleanup", "accepted.txt",
+                       "--grant-output", "bridge-package-sink-error-cleanup", "cleanup.txt",
+                       "--grant-output", "bridge-package-abort-stalled-source", "cancelled.txt",
                        "--artifacts-dir", str(Path(tmp) / "evidence")]
             if shutil.which("bun"):
                 command.extend(["--bun", shutil.which("bun")])
             result = subprocess.run(command, cwd=ROOT, env=clean_environment(),
                                     capture_output=True, timeout=180, check=False)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(result.returncode, (0, 1), result.stderr)
             report = json.loads(result.stdout)
+            for row in report["results"]:
+                with self.subTest(case=row["id"]):
+                    self.assertEqual(row["reference_disagreements"], [])
+                    self.assertEqual(row["candidate"]["differences"], [])
+                    self.assertEqual(row["candidate"]["output_grant_receipt"]["status"], "matched")
+            self.assertEqual(result.returncode, 0, report["transcript"]["phase_counts"])
             self.assertEqual(report["verdict"], "PASS")
             self.assertEqual(report["passing_cases"], 4)
             self.assertEqual(report["selected_case_count"], 4)
