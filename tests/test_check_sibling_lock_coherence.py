@@ -482,25 +482,24 @@ dependencies = ["asupersync 0.7.0"]
                         self.assertTrue(all(check["pass"] for check in checks), checks)
 
     def test_cli_json_and_self_test(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(SCRIPT), "--json"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)["verdict"], "PASS")
-
-        st = subprocess.run(
-            [sys.executable, str(SCRIPT), "--self-test", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        self.assertEqual(st.returncode, 0, st.stderr)
-        self.assertTrue(json.loads(st.stdout)["self_test_passed"])
+        for args in ([], ["--self-test"]):
+            with self.subTest(args=args):
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), *args, "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                try:
+                    report = json.loads(proc.stdout)
+                except json.JSONDecodeError as error:
+                    self.fail(f"invalid CLI JSON ({error}): {proc.stdout[:500]!r}")
+                if args:
+                    self.assertIs(report["self_test_passed"], True)
+                else:
+                    self.assertEqual(report["verdict"], "PASS")
 
     def test_strict_single_gen_catches_multi_gen_debt_and_traces_importers(self) -> None:
         report = mod.run_checks(check_local_git=False, strict_single_gen=True)
@@ -582,6 +581,81 @@ dependencies = ["asupersync 0.7.0"]
         self.assertIn("cargo_lock:generation_bound:asupersync", failed)
         self.assertIn("cargo_lock:generation_bound:franken-kernel", failed)
         self.assertIn("cargo_lock:node_and_sqlmodel_share_asupersync", failed)
+
+    def test_substrate_edge_must_resolve_one_package_and_source(self) -> None:
+        registry = "registry+https://github.com/rust-lang/crates.io-index"
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Cargo.lock"
+            for dep, expected in (
+                ("asupersync", "expected one version"),
+                ("asupersync 0.6.2", "unresolved"),
+                ("asupersync 0.7.0 (registry+https://example.org/index)", "source mismatch"),
+                ("asupersync 0.7.0 stray", "source mismatch"),
+                ("franken-absent", "expected one version"),
+                ("asupersync 0.7.0", None),
+                (f"asupersync 0.7.0 ({registry})", None),
+                ("fsqlite-error", None),
+            ):
+                with self.subTest(dep=dep):
+                    path.write_text(
+                        lock + '\n[[package]]\nname = "consumer"\nversion = "1.0.0"\n'
+                        f'dependencies = ["{dep}"]\n',
+                        encoding="utf-8",
+                    )
+                    failures = [c["detail"] for c in mod.check_cargo_lock(path) if not c["pass"]]
+                    if expected is None:
+                        self.assertEqual(failures, [])
+                    else:
+                        self.assertIn(f"consumer 1.0.0 -> {dep}: {expected}", "; ".join(failures))
+
+    def test_same_version_in_two_sources_is_not_one_package(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Cargo.lock"
+            path.write_text(
+                (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+                + '\n[[package]]\nname = "asupersync"\nversion = "0.7.0"\n',
+                encoding="utf-8",
+            )
+            failures = [c["detail"] for c in mod.check_cargo_lock(path) if not c["pass"]]
+            self.assertIn("duplicate package asupersync 0.7.0", "; ".join(failures))
+
+    def test_waiver_requires_exact_published_importer_and_target(self) -> None:
+        import datetime
+
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        registry = 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Cargo.lock"
+            core = 'name = "fsqlite-core"\nversion = "0.1.19"'
+            runtime = 'name = "asupersync"\nversion = "0.3.10"'
+            for package, replacement, expected in (
+                (core, core.replace("core", "foreign") + "\n" + registry, "unauthorized importers"),
+                (core, core.replace("0.1.19", "0.1.190") + "\n" + registry, "unauthorized importers"),
+                (core, core, "requires two crates.io packages"),
+                (runtime, runtime, "requires two crates.io packages"),
+            ):
+                with self.subTest(replacement=replacement):
+                    original = f"{package}\n{registry}"
+                    self.assertEqual(lock.count(original), 1)
+                    path.write_text(lock.replace(original, replacement), encoding="utf-8")
+                    checks = mod.check_cargo_lock(path, today=datetime.date(2027, 6, 30))
+                    self.assertIn(expected, "; ".join(c["detail"] for c in checks if not c["pass"]))
+
+    def test_waived_generation_requires_its_converged_peer(self) -> None:
+        import datetime
+
+        for versions in (["0.3.10"], ["0.3.10", "0.6.2"]):
+            with self.subTest(versions=versions):
+                ok, detail = mod._evaluate_crate_cardinality(
+                    "franken-kernel",
+                    versions,
+                    {"0.3.10": ["asupersync 0.3.10"]},
+                    strict_single_gen=False,
+                    today=datetime.date(2027, 6, 30),
+                )
+                self.assertFalse(ok)
+                self.assertIn("0.7.0", detail)
 
     def test_waiver_rejects_unauthorized_importer_and_expiry_and_prefix_duplicate(self) -> None:
         import datetime

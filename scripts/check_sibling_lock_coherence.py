@@ -36,34 +36,43 @@ CARDINALITY_ONE_PREFIXES = (
     "sqlmodel",
 )
 
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+
 # Narrow, expiring waiver ONLY for published crates.io `fsqlite 0.1.19`
 # transitive pins (local frankensqlite diverged to async under 0.1.19; tracked
 # by bd-6n2xv). Every local and sibling crate converges strictly on 0.7.0.
 ACTIVE_MULTI_GEN_WAIVERS: dict[str, dict[str, Any]] = {
     "asupersync": {
         "waived_versions": ("0.3.10",),
-        "allowed_importer_prefixes": ("fsqlite-",),
+        "allowed_importers": (
+            "fsqlite-core 0.1.19",
+            "fsqlite-mvcc 0.1.19",
+            "fsqlite-types 0.1.19",
+            "fsqlite-vdbe 0.1.19",
+            "fsqlite-vfs 0.1.19",
+            "fsqlite-wal 0.1.19",
+        ),
         "bead_id": "bd-6n2xv",
         "expires_on": "2027-06-30",
         "reason": "published crates.io fsqlite 0.1.19 sync API pin (local frankensqlite diverged to async)",
     },
     "franken-decision": {
         "waived_versions": ("0.3.10",),
-        "allowed_importer_prefixes": ("asupersync 0.3.10",),
+        "allowed_importers": ("asupersync 0.3.10",),
         "bead_id": "bd-6n2xv",
         "expires_on": "2027-06-30",
         "reason": "transitive dependency of waived asupersync 0.3.10 via published fsqlite 0.1.19",
     },
     "franken-evidence": {
         "waived_versions": ("0.3.10",),
-        "allowed_importer_prefixes": ("asupersync 0.3.10", "franken-decision 0.3.10"),
+        "allowed_importers": ("asupersync 0.3.10", "franken-decision 0.3.10"),
         "bead_id": "bd-6n2xv",
         "expires_on": "2027-06-30",
         "reason": "transitive dependency of waived asupersync 0.3.10 via published fsqlite 0.1.19",
     },
     "franken-kernel": {
         "waived_versions": ("0.3.10",),
-        "allowed_importer_prefixes": ("asupersync 0.3.10", "franken-decision 0.3.10"),
+        "allowed_importers": ("asupersync 0.3.10", "franken-decision 0.3.10"),
         "bead_id": "bd-6n2xv",
         "expires_on": "2027-06-30",
         "reason": "transitive dependency of waived asupersync 0.3.10 via published fsqlite 0.1.19",
@@ -188,6 +197,58 @@ def _trace_importers_from_packages(
     }
 
 
+def _check_substrate_edges(
+    packages: list[dict[str, Any]], versions: dict[str, set[str]]
+) -> dict[str, Any]:
+    """Resolve Cargo's name [version [(source)]] edges before counting importers."""
+    problems: list[str] = []
+    sources: dict[tuple[str, str], str | None] = {}
+    for pkg in packages:
+        name, ver = pkg.get("name"), pkg.get("version")
+        if not isinstance(name, str) or not name.startswith(CARDINALITY_ONE_PREFIXES):
+            continue
+        if not isinstance(ver, str) or not ver:
+            problems.append(f"{name}: missing version")
+            continue
+        source = pkg.get("source")
+        if (name, ver) in sources:
+            problems.append(
+                f"duplicate package {name} {ver}: {sources[name, ver]!r} and {source!r}"
+            )
+        sources[name, ver] = source
+
+    for pkg in packages:
+        importer = f"{pkg.get('name')} {pkg.get('version')}"
+        for dep in pkg.get("dependencies", []):
+            if not isinstance(dep, str):
+                problems.append(f"{importer}: malformed dependency {dep!r}")
+                continue
+            parts = dep.split()
+            if not parts or not parts[0].startswith(CARDINALITY_ONE_PREFIXES):
+                continue
+            name = parts[0]
+            candidates = versions.get(name, set())
+            if len(parts) == 1 and len(candidates) != 1:
+                problems.append(f"{importer} -> {dep}: expected one version, found {sorted(candidates)}")
+                continue
+            ver = parts[1] if len(parts) > 1 else next(iter(candidates))
+            if (name, ver) not in sources:
+                problems.append(f"{importer} -> {dep}: unresolved, found {sorted(candidates)}")
+                continue
+            source = sources[name, ver]
+            if len(parts) > 2 and (not source or parts[2:] != [f"({source})"]):
+                problems.append(f"{importer} -> {dep}: source mismatch, found {source!r}")
+            waiver = ACTIVE_MULTI_GEN_WAIVERS.get(name)
+            if waiver and ver in waiver["waived_versions"]:
+                if source != CRATES_IO_SOURCE or pkg.get("source") != CRATES_IO_SOURCE:
+                    problems.append(f"{importer} -> {dep}: waiver requires two crates.io packages")
+    return {
+        "check": "cargo_lock:substrate_package_identity",
+        "pass": not problems,
+        "detail": "; ".join(problems) or f"resolved {len(sources)} substrate packages",
+    }
+
+
 def _evaluate_crate_cardinality(
     crate_name: str,
     versions: list[str],
@@ -199,7 +260,10 @@ def _evaluate_crate_cardinality(
     """Enforce cardinality-1 unless a narrow, unexpired, importer-checked waiver applies."""
     if not versions:
         return False, "count=0 versions=[]"
+    waiver = ACTIVE_MULTI_GEN_WAIVERS.get(crate_name)
     if len(versions) == 1:
+        if waiver and versions[0] in waiver["waived_versions"]:
+            return False, f"only waived version present: versions={versions}, missing 0.7.0"
         return True, f"count=1 max=1 strict_single_gen={strict_single_gen} versions={versions}"
     if strict_single_gen:
         return (
@@ -207,7 +271,6 @@ def _evaluate_crate_cardinality(
             f"count={len(versions)} max=1 strict_single_gen=True versions={versions} importers={importers_by_ver}",
         )
 
-    waiver = ACTIVE_MULTI_GEN_WAIVERS.get(crate_name)
     if waiver is None:
         return (
             False,
@@ -223,17 +286,17 @@ def _evaluate_crate_cardinality(
 
     waived_set = set(waiver["waived_versions"])
     remaining = [v for v in versions if v not in waived_set]
-    if len(remaining) != 1:
+    if remaining != ["0.7.0"]:
         return (
             False,
-            f"unwaived versions exceed cardinality-1: remaining={remaining} waived={sorted(waived_set)} all={versions}",
+            f"waiver requires one converged 0.7.0: remaining={remaining} waived={sorted(waived_set)} all={versions}",
         )
 
-    allowed_prefixes = tuple(waiver["allowed_importer_prefixes"])
+    allowed_importers = waiver["allowed_importers"]
     unauthorized: dict[str, list[str]] = {}
     for wver in sorted(waived_set & set(versions)):
         srcs = importers_by_ver.get(wver, [])
-        bad = [s for s in srcs if not s.startswith(allowed_prefixes)]
+        bad = [s for s in srcs if s not in allowed_importers]
         if bad or not srcs:
             unauthorized[wver] = bad or ["<no authorized importer found>"]
     if unauthorized:
@@ -292,7 +355,9 @@ def check_cargo_lock(
             if d == "asupersync" or d.startswith("asupersync ")
         }
     )
-    node_uses_07 = any("0.7." in d for d in node_asupersync) or (
+    node_uses_07 = (
+        len(node_asupersync) == 1 and node_asupersync[0].startswith("asupersync 0.7.")
+    ) or (
         node_asupersync == ["asupersync"]
         and len(asupersync_versions) == 1
         and asupersync_versions[0].startswith("0.7.")
@@ -400,6 +465,7 @@ def check_cargo_lock(
             ),
         }
     )
+    checks.append(_check_substrate_edges(packages, versions_by_name))
     return checks
 
 
@@ -681,7 +747,7 @@ def check_workflows(workflows_dir: Path) -> list[dict[str, Any]]:
     return checks
 
 
-def _resolve_engine_ref(value: Any, env: dict[str, Any], *, shell: bool) -> str:
+def _resolve_engine_ref(value: Any, env: dict[str, Any], *, run_step: bool) -> str:
     """Resolve only the literal env forms used by our checked-in workflows.
 
     Unknown variables and expressions are returned unchanged so that SHA
@@ -690,16 +756,16 @@ def _resolve_engine_ref(value: Any, env: dict[str, Any], *, shell: bool) -> str:
     """
     if not isinstance(value, str):
         return ""
-    ref = value.strip() if shell else value
+    ref = value.strip() if run_step else value
     quote = ""
-    if shell and len(ref) >= 2 and ref[0] == ref[-1] and ref[0] in ("'", '"'):
+    if run_step and len(ref) >= 2 and ref[0] == ref[-1] and ref[0] in ("'", '"'):
         quote = ref[0]
         ref = ref[1:-1]
 
     expression = re.fullmatch(r"\$\{\{\s*env\.([A-Za-z_]\w*)\s*\}\}", ref)
     variable = (
         re.fullmatch(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", ref)
-        if shell and quote != "'"
+        if run_step and quote != "'"
         else None
     )
     name = (
@@ -740,7 +806,7 @@ def _extract_engine_refs(path: Path) -> list[str]:
             if isinstance(run, str):
                 matches = list(ENGINE_REF_FLAG_RE.finditer(run))
                 refs.extend(
-                    _resolve_engine_ref(match.group(1), step_env, shell=True)
+                    _resolve_engine_ref(match.group(1), step_env, run_step=True)
                     for match in matches
                 )
                 if len(matches) != len(re.findall(r"--engine-ref(?:\s|=|$)", run)):
@@ -753,7 +819,7 @@ def _extract_engine_refs(path: Path) -> list[str]:
                 == "dicklesworthstone/franken_engine"
             ):
                 refs.append(
-                    _resolve_engine_ref(with_cfg.get("ref", ""), step_env, shell=False)
+                    _resolve_engine_ref(with_cfg.get("ref", ""), step_env, run_step=False)
                 )
 
     workflow_env = inherited_env({}, data)
