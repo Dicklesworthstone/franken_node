@@ -1,0 +1,2 @@
+{"test_id":"language/fixture/a.js","node_pass":true,"franken_pass":true,"franken_detail":"ok","franken_exit_code":0,"franken_timed_out":false}
+{"test_id":"language/fixture/b.js","node_pass":true,"franken_pass":true,"franken_detail":"ok","franken_exit_code":0,"franken_timed_out":false}

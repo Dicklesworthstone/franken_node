@@ -16,6 +16,7 @@
     "coverage_pct": 91.0,
     "details_ref": "artifacts/compat/test262_language_slice.json",
     "case_log_ref": "artifacts/compat/test262_language_slice_cases.jsonl",
+    "case_log_sha256": "882f3c1a896cf2e0f88348a9f084e434456c3555a9423d89c21272c7c740e887",
     "verifier_sdk_ref": "sdk/verifier/ + tests/conformance/verifier_sdk_capsule_replay.rs",
     "test262_language_slice": {
       "schema_version": "franken-node/test262-language-slice/v1",

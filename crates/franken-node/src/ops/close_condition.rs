@@ -913,7 +913,7 @@ pub fn evaluate_close_condition_core_with_options(
         ));
         l1_product_oracle.verdict = OracleColor::Red;
     }
-    let l2_engine_boundary_oracle = evaluate_l2_engine_boundary_oracle(root)?;
+    let l2_engine_boundary_oracle = evaluate_l2_engine_boundary_oracle(root, options)?;
     let release_policy_linkage = evaluate_release_policy_linkage_with_options(root, options)
         .context("failed evaluating release-policy linkage")?;
 
@@ -2157,10 +2157,13 @@ fn validate_l1_lockstep_verdict(block: Option<&Value>) -> Vec<String> {
     findings
 }
 
-fn validate_l2_engine_verdict_artifact(root: &Path) -> Vec<String> {
+fn validate_l2_engine_verdict_artifact(
+    root: &Path,
+    options: &CloseConditionEvalOptions<'_>,
+) -> Vec<String> {
     let mut findings = Vec::new();
     let primary_path = root.join(L2_ENGINE_BOUNDARY_VERDICT_PATH);
-    let data = match read_json_value(&primary_path) {
+    let mut data = match read_json_value(&primary_path) {
         Ok(value) => value,
         Err(detail) => {
             findings.push(format!(
@@ -2243,72 +2246,84 @@ fn validate_l2_engine_verdict_artifact(root: &Path) -> Vec<String> {
         }
     }
 
-    if let Some(details_ref) = get_str(&data, &["evidence", "details_ref"]) {
-        let rel = Path::new(details_ref);
-        let safe_rel = !rel.is_absolute()
-            && !rel
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir));
-        if !safe_rel {
-            findings.push(format!(
-                "L2 evidence.details_ref `{details_ref}` must be a safe workspace-relative path"
-            ));
-        } else {
-            let details_path = root.join(rel);
-            if details_path.is_file() {
-                match read_json_value(&details_path) {
-                    Ok(details_doc) => {
-                        let detail_passed = get_u64(&details_doc, &["totals", "franken_passed"]);
-                        let detail_failed = get_u64(&details_doc, &["totals", "franken_failed"]);
-                        if detail_passed.is_some() && detail_passed != tests_passed {
-                            findings.push(format!(
-                                "L2 evidence.details_ref `{details_ref}` franken_passed={detail_passed:?} disagrees with verdict tests_passed={tests_passed:?}"
-                            ));
-                        }
-                        if detail_failed.is_some() && detail_failed != tests_failed {
-                            findings.push(format!(
-                                "L2 evidence.details_ref `{details_ref}` franken_failed={detail_failed:?} disagrees with verdict tests_failed={tests_failed:?}"
-                            ));
-                        }
-                    }
-                    Err(detail) => {
-                        findings.push(format!(
-                            "L2 evidence.details_ref `{details_ref}` could not be parsed: {detail}"
-                        ));
-                    }
-                }
-            }
-        }
+    if let Err(err) = validate_l2_details(root, &data) {
+        findings.push(format!("L2 evidence.details_ref invalid: {err:#}"));
+    }
+
+    // A matching pair of summaries cannot establish what the runner observed.
+    // Check the bytes and re-derive totals even outside /dsr release mode.
+    if let Err(err) = resolve_l2_case_log_path(root, options, &data)
+        .and_then(|path| recompute_l2_observations(&data, &path))
+    {
+        findings.push(format!("L2 case evidence invalid: {err:#}"));
     }
 
     let mirror_path = root.join(L2_ENGINE_VERDICT_MIRROR_PATH);
-    if mirror_path.exists() {
-        match read_json_value(&mirror_path) {
-            Ok(mirror_data) => {
-                let mirror_verdict = get_str(&mirror_data, &["verdict"]).unwrap_or("MISSING");
-                let mirror_passed = get_u64(&mirror_data, &["evidence", "tests_passed"]);
-                let mirror_failed = get_u64(&mirror_data, &["evidence", "tests_failed"]);
-                if mirror_verdict != verdict
-                    || mirror_passed != tests_passed
-                    || mirror_failed != tests_failed
-                {
-                    findings.push(format!(
-                        "L2 verdict mirror ({L2_ENGINE_VERDICT_MIRROR_PATH}) disagrees with primary ({L2_ENGINE_BOUNDARY_VERDICT_PATH}): mirror=({mirror_verdict}, {mirror_passed:?}/{mirror_failed:?}) vs primary=({verdict}, {tests_passed:?}/{tests_failed:?})"
-                    ));
+    match read_json_value(&mirror_path) {
+        Ok(mut mirror) => {
+            // Only the explanatory notes differ between the two publications.
+            for doc in [&mut data, &mut mirror] {
+                if let Some(fields) = doc.as_object_mut() {
+                    fields.remove("notes");
                 }
             }
-            Err(detail) => {
+            if mirror != data {
                 findings.push(format!(
-                    "L2 verdict mirror ({L2_ENGINE_VERDICT_MIRROR_PATH}) could not be parsed: {detail}"
+                    "L2 verdict mirror ({L2_ENGINE_VERDICT_MIRROR_PATH}) disagrees with primary ({L2_ENGINE_BOUNDARY_VERDICT_PATH})"
                 ));
             }
         }
+        Err(detail) => findings.push(format!(
+            "L2 verdict mirror ({L2_ENGINE_VERDICT_MIRROR_PATH}) missing or unreadable: {detail}"
+        )),
     }
 
     findings
 }
 
-fn evaluate_l2_engine_boundary_oracle(root: &Path) -> Result<L2EngineBoundaryOracle> {
+fn validate_l2_details(root: &Path, data: &Value) -> Result<()> {
+    let evidence = &data["evidence"];
+    let Some(reference) = evidence.get("details_ref") else {
+        return Ok(());
+    };
+    let path = reference
+        .as_str()
+        .filter(|s| is_safe_workspace_rel_path(s))
+        .context("expected a safe workspace-relative path")?;
+    let details = read_json_value(&root.join(path)).map_err(anyhow::Error::msg)?;
+    for (count, field) in [
+        ("franken_passed", "tests_passed"),
+        ("franken_failed", "tests_failed"),
+    ] {
+        if get_u64(&details, &["totals", count]) != get_u64(evidence, &[field]) {
+            bail!("{path} {count} disagrees with verdict {field}");
+        }
+    }
+    let revision = &data["source_revision"];
+    let slice = &evidence["test262_language_slice"];
+    for (pin, expected) in [
+        ("franken_node_git_sha", &revision["franken_node_commit"]),
+        ("franken_engine_commit", &revision["franken_engine_commit"]),
+        ("test262_commit", &slice["test262_commit"]),
+    ] {
+        if expected.as_str().is_none_or(|s| !is_lowercase_hex(s, 40))
+            || details["provenance"][pin] != *expected
+        {
+            bail!("{path} has missing or inconsistent {pin}");
+        }
+    }
+    if let Some(hash) = details.get("case_log_sha256")
+        && hash != &evidence["case_log_sha256"]
+    {
+        bail!("{path} case_log_sha256 disagrees with verdict");
+    }
+    Ok(())
+}
+
+fn evaluate_l2_engine_boundary_oracle(
+    root: &Path,
+    options: &CloseConditionEvalOptions<'_>,
+) -> Result<L2EngineBoundaryOracle> {
     let checks = vec![
         check_no_local_engine_crates(root),
         check_engine_path_dependencies(root)?,
@@ -2320,7 +2335,7 @@ fn evaluate_l2_engine_boundary_oracle(root: &Path) -> Result<L2EngineBoundaryOra
         .filter(|check| check.status != OracleColor::Green)
         .map(|check| format!("{} failed", check.id))
         .collect::<Vec<_>>();
-    blocking_findings.extend(validate_l2_engine_verdict_artifact(root));
+    blocking_findings.extend(validate_l2_engine_verdict_artifact(root, options));
     let summary = SplitContractSummary {
         total_checks: checks.len(),
         passing_checks: checks
@@ -2559,16 +2574,41 @@ pub fn compute_l2_oracle_input_digest(
 ) -> Result<RecomputedOracleDigest> {
     let verdict_doc = read_json_value(l2_verdict_path)
         .map_err(|detail| anyhow::anyhow!("L2 verdict artifact unreadable: {detail}"))?;
-    let verdict_str =
-        get_str(&verdict_doc, &["verdict"]).context("L2 verdict artifact missing verdict field")?;
-    let verdict = parse_oracle_color_str(verdict_str)?;
+    recompute_l2_observations(&verdict_doc, case_log_path)
+}
 
-    let raw_jsonl = fs::read_to_string(case_log_path).with_context(|| {
+fn recompute_l2_observations(
+    verdict_doc: &Value,
+    case_log_path: &Path,
+) -> Result<RecomputedOracleDigest> {
+    let verdict_str =
+        get_str(verdict_doc, &["verdict"]).context("L2 verdict artifact missing verdict field")?;
+    let verdict = parse_oracle_color_str(verdict_str)?;
+    let revision = &verdict_doc["source_revision"];
+    if revision["schema_version"] != crate::ops::SOURCE_REVISION_SCHEMA
+        || ["franken_node_commit", "franken_engine_commit"]
+            .iter()
+            .any(|key| {
+                revision[*key]
+                    .as_str()
+                    .is_none_or(|s| !is_lowercase_hex(s, 40))
+            })
+    {
+        bail!("L2 source_revision must identify both source commits");
+    }
+    let expected = get_str(verdict_doc, &["evidence", "case_log_sha256"])
+        .filter(|s| is_lowercase_hex(s, 64))
+        .context("L2 evidence.case_log_sha256 must be a lowercase 64-hex digest")?;
+    let raw_jsonl = crate::bounded_read_to_string(case_log_path, 128 << 20).with_context(|| {
         format!(
             "failed reading L2 case observations JSONL {}",
             case_log_path.display()
         )
     })?;
+    let actual = hex::encode(Sha256::digest(raw_jsonl.as_bytes()));
+    if !crate::security::constant_time::ct_eq(expected, &actual) {
+        bail!("L2 evidence.case_log_sha256 disagrees with raw case log ({actual})");
+    }
 
     #[derive(Eq, Ord, PartialEq, PartialOrd)]
     struct L2CaseRow {
@@ -2687,51 +2727,41 @@ pub fn compute_l2_oracle_input_digest(
     rows.sort();
 
     let executed = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-    if let Some(declared_passed) = get_u64(&verdict_doc, &["evidence", "tests_passed"])
-        && declared_passed != franken_passed
-    {
+    let declared_passed = get_u64(verdict_doc, &["evidence", "tests_passed"])
+        .context("L2 verdict missing integer tests_passed")?;
+    if declared_passed != franken_passed {
         bail!(
             "L2 verdict tests_passed={declared_passed} disagrees with recomputed case log passed={franken_passed}"
         );
     }
-    if let Some(declared_failed) = get_u64(&verdict_doc, &["evidence", "tests_failed"])
-        && declared_failed != franken_failed
-    {
+    let declared_failed = get_u64(verdict_doc, &["evidence", "tests_failed"])
+        .context("L2 verdict missing integer tests_failed")?;
+    if declared_failed != franken_failed {
         bail!(
             "L2 verdict tests_failed={declared_failed} disagrees with recomputed case log failed={franken_failed}"
         );
+    }
+    if verdict == OracleColor::Green && (franken_failed != 0 || franken_timed_out != 0) {
+        bail!("L2 GREEN contradicts failures or timeouts in the case log");
     }
     if let Some(slice) = verdict_doc
         .get("evidence")
         .and_then(|e| e.get("test262_language_slice"))
     {
-        if let Some(slice_exec) = get_u64(slice, &["executed"])
-            && slice_exec != executed
-        {
-            bail!(
-                "L2 test262_language_slice executed={slice_exec} disagrees with recomputed case log count={executed}"
-            );
+        for (field, actual) in [
+            ("executed", executed),
+            ("franken_passed", franken_passed),
+            ("franken_failed", franken_failed),
+            ("franken_timed_out", franken_timed_out),
+        ] {
+            if get_u64(slice, &[field]) != Some(actual) {
+                bail!("L2 test262_language_slice {field} disagrees with recomputed {actual}");
+            }
         }
-        if let Some(slice_passed) = get_u64(slice, &["franken_passed"])
-            && slice_passed != franken_passed
-        {
-            bail!(
-                "L2 test262_language_slice franken_passed={slice_passed} disagrees with recomputed passed={franken_passed}"
-            );
-        }
-        if let Some(slice_failed) = get_u64(slice, &["franken_failed"])
-            && slice_failed != franken_failed
-        {
-            bail!(
-                "L2 test262_language_slice franken_failed={slice_failed} disagrees with recomputed failed={franken_failed}"
-            );
-        }
-        if let Some(slice_to) = get_u64(slice, &["franken_timed_out"])
-            && slice_to != franken_timed_out
-        {
-            bail!(
-                "L2 test262_language_slice franken_timed_out={slice_to} disagrees with recomputed timed_out={franken_timed_out}"
-            );
+        let panics = get_u64(slice, &["franken_panics"])
+            .context("L2 test262_language_slice missing integer franken_panics")?;
+        if verdict == OracleColor::Green && panics != 0 {
+            bail!("L2 GREEN contradicts {panics} reported panics");
         }
     }
 
@@ -2797,6 +2827,7 @@ fn load_sibling_pins_from_tsv(root: &Path) -> BTreeMap<String, String> {
 fn resolve_l2_case_log_path(
     root: &Path,
     options: &CloseConditionEvalOptions<'_>,
+    doc: &Value,
 ) -> Result<PathBuf> {
     if let Some(explicit) = options.l2_case_log_path {
         return Ok(if explicit.is_absolute() {
@@ -2805,15 +2836,11 @@ fn resolve_l2_case_log_path(
             root.join(explicit)
         });
     }
-    let primary_path = root.join(L2_ENGINE_BOUNDARY_VERDICT_PATH);
-    if let Ok(doc) = read_json_value(&primary_path)
-        && let Some(case_log_ref) = get_str(&doc, &["evidence", "case_log_ref"])
-    {
-        if !is_safe_workspace_rel_path(case_log_ref) {
-            bail!(
-                "L2 evidence.case_log_ref `{case_log_ref}` must be a safe workspace-relative path"
-            );
-        }
+    if let Some(reference) = doc["evidence"].get("case_log_ref") {
+        let case_log_ref = reference
+            .as_str()
+            .filter(|s| is_safe_workspace_rel_path(s))
+            .context("L2 evidence.case_log_ref must be a safe workspace-relative path")?;
         return Ok(root.join(case_log_ref));
     }
     Ok(root.join(DEFAULT_L2_CASE_LOG_PATH))
@@ -3233,12 +3260,19 @@ fn verify_dsr_release_receipt_against_workspace(
     };
 
     let l2_verdict_path = root.join(L2_ENGINE_BOUNDARY_VERDICT_PATH);
-    let l2_case_log_path = resolve_l2_case_log_path(root, options).map_err(|err| {
-        ReleasePolicyLinkageError::CiOutputNotAccessible {
-            detail: format!("{err:#}"),
-        }
-    })?;
-    let recomputed_l2 = match compute_l2_oracle_input_digest(&l2_verdict_path, &l2_case_log_path) {
+    let l2_result = read_json_value(&l2_verdict_path)
+        .map_err(anyhow::Error::msg)
+        .and_then(|doc| {
+            let path = resolve_l2_case_log_path(root, options, &doc)?;
+            if doc["source_revision"]["franken_node_commit"] != core.source_pins.franken_node
+                || doc["source_revision"]["franken_engine_commit"]
+                    != core.source_pins.franken_engine
+            {
+                bail!("L2 source_revision disagrees with /dsr source pins");
+            }
+            recompute_l2_observations(&doc, &path)
+        });
+    let recomputed_l2 = match l2_result {
         Ok(digest) => {
             if !crate::security::constant_time::ct_eq(
                 &core.oracles.l2_engine_boundary.recomputed_digest,
@@ -5690,9 +5724,11 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
     #[test]
     fn l2_engine_verdict_artifact_gate_fails_closed_on_missing_red_spoofed_or_drifted() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        let options = CloseConditionEvalOptions::default();
+        let validate = || validate_l2_engine_verdict_artifact(tmp.path(), &options);
 
         // Missing primary L2 verdict artifact must fail closed.
-        let missing = validate_l2_engine_verdict_artifact(tmp.path());
+        let missing = validate();
         assert!(
             missing.iter().any(|f| f.contains("missing or unreadable")),
             "missing L2 verdict must fail closed: {missing:?}"
@@ -5714,7 +5750,7 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
             "blocking_findings": ["Test262 slice RED"],
         });
         fs::write(&primary, red_doc.to_string()).expect("write red primary");
-        let red_findings = validate_l2_engine_verdict_artifact(tmp.path());
+        let red_findings = validate();
         assert!(
             red_findings.iter().any(|f| f.contains("declares RED")),
             "RED L2 verdict must fail closed: {red_findings:?}"
@@ -5730,7 +5766,7 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
             },
         });
         fs::write(&primary, spoofed_doc.to_string()).expect("write spoofed primary");
-        let spoofed_findings = validate_l2_engine_verdict_artifact(tmp.path());
+        let spoofed_findings = validate();
         assert!(
             spoofed_findings
                 .iter()
@@ -5738,18 +5774,21 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
             "spoofed GREEN with failing tests must fail closed: {spoofed_findings:?}"
         );
 
+        // A missing mirror alone must block an otherwise GREEN result.
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/oracle_gate/pass_v2");
+        let log = "test262_language_slice_cases.jsonl";
+        fs::copy(fixture.join(log), tmp.path().join(log)).expect("write case log");
+        let green_doc =
+            fs::read(fixture.join("l2_engine_boundary_verdict.json")).expect("green input");
+        fs::write(&primary, &green_doc).expect("write green primary");
+        let missing_mirror = validate();
+        assert_eq!(missing_mirror.len(), 1, "{missing_mirror:?}");
+        assert!(missing_mirror[0].contains("mirror"));
+
         // Valid GREEN primary with divergent RED mirror must fail closed.
-        let green_doc = serde_json::json!({
-            "dimension": "l2_engine_boundary",
-            "verdict": "GREEN",
-            "evidence": {
-                "tests_passed": 1200,
-                "tests_failed": 0,
-            },
-        });
-        fs::write(&primary, green_doc.to_string()).expect("write green primary");
         fs::write(&mirror, red_doc.to_string()).expect("write red mirror");
-        let drift_findings = validate_l2_engine_verdict_artifact(tmp.path());
+        let drift_findings = validate();
         assert!(
             drift_findings
                 .iter()
@@ -5758,11 +5797,23 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         );
 
         // Matching GREEN primary + mirror must pass cleanly.
-        fs::write(&mirror, green_doc.to_string()).expect("write green mirror");
+        fs::write(&mirror, &green_doc).expect("write green mirror");
+        let valid = validate();
+        assert!(valid.is_empty(), "matching GREEN L2 artifacts: {valid:?}");
+
+        let mut drift: Value = serde_json::from_slice(&green_doc).expect("fixture");
+        drift["source_revision"]["franken_node_commit"] = Value::String("a".repeat(40));
+        fs::write(&mirror, drift.to_string()).expect("drift source pin");
         assert!(
-            validate_l2_engine_verdict_artifact(tmp.path()).is_empty(),
-            "matching GREEN L2 artifacts should pass"
+            validate()
+                .iter()
+                .any(|f| f.contains("disagrees with primary"))
         );
+
+        fs::write(&mirror, &green_doc).expect("restore matching mirror");
+        let rows = fs::read_to_string(fixture.join(log)).expect("case log");
+        fs::write(tmp.path().join(log), rows.replacen("\"ok\"", "\"oK\"", 1)).expect("tamper");
+        assert!(validate().iter().any(|f| f.contains("case_log_sha256")));
     }
 
     fn write_dsr_test_workspace(
@@ -5854,17 +5905,23 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         );
         fs::write(
             compat_dir.join("test262_language_slice_cases.jsonl"),
-            l2_jsonl,
+            &l2_jsonl,
         )
         .expect("write l2 case log");
 
         let l2_doc = serde_json::json!({
             "dimension": "l2_engine_boundary",
             "verdict": l2_verdict_str,
+            "source_revision": {
+                "schema_version": crate::ops::SOURCE_REVISION_SCHEMA,
+                "franken_node_commit": pins.franken_node,
+                "franken_engine_commit": pins.franken_engine,
+            },
             "evidence": {
                 "tests_passed": l2_passed,
                 "tests_failed": l2_failed,
                 "case_log_ref": DEFAULT_L2_CASE_LOG_PATH,
+                "case_log_sha256": hex::encode(Sha256::digest(l2_jsonl.as_bytes())),
                 "test262_language_slice": {
                     "executed": 2,
                     "franken_passed": l2_passed,

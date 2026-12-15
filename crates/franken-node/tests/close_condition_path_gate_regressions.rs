@@ -264,27 +264,17 @@ frankenengine-extension-host = {{ path = "{extension_host_path}" }}
         }))
         .expect("verdict artifact render"),
     );
-    let l2_verdict = serde_json::to_string_pretty(&serde_json::json!({
-        "dimension": "l2_engine_boundary",
-        "verdict": "GREEN",
-        "owner_track": "10.17",
-        "timestamp": "2026-07-10T00:00:00+00:00",
-        "evidence": {
-            "tests_passed": 1200,
-            "tests_failed": 0,
-            "tests_skipped": 0,
-            "coverage_pct": 100.0,
-        },
-        "blocking_findings": [],
-    }))
-    .expect("l2 verdict artifact render");
+    let l2 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/oracle_gate/pass_v2");
+    for file in ["l2_engine_boundary_verdict.json", "l2_engine_verdict.json"] {
+        write_fixture(
+            &root.join("artifacts/oracle").join(file),
+            &fs::read_to_string(l2.join(file)).expect("L2 verdict fixture"),
+        );
+    }
+    let log = "test262_language_slice_cases.jsonl";
     write_fixture(
-        &root.join("artifacts/oracle/l2_engine_boundary_verdict.json"),
-        &l2_verdict,
-    );
-    write_fixture(
-        &root.join("artifacts/oracle/l2_engine_verdict.json"),
-        &l2_verdict,
+        &root.join(log),
+        &fs::read_to_string(l2.join(log)).expect("L2 case log fixture"),
     );
     write_fixture(
         &root.join("artifacts/compat/corpus_pass.json"),
@@ -521,6 +511,30 @@ pub fn fixture() -> bool { true }
         }
 
         #[test]
+        fn missing_mirror_alone_blocks_an_otherwise_green_receipt() {
+            let root = fixture_root_with_engine_paths(
+                "../../../franken_engine/crates/franken-engine",
+                "../../../franken_engine/crates/franken-extension-host",
+            );
+            let control = generate_fixture_receipt(root.path());
+            assert_eq!(control.core.composite_verdict, OracleColor::Green);
+            let mirror = root.path().join("artifacts/oracle/l2_engine_verdict.json");
+            fs::rename(&mirror, mirror.with_extension("held")).expect("withhold L2 mirror");
+            let receipt = generate_fixture_receipt(root.path());
+            let l2 = &receipt.core.l2_engine_boundary_oracle;
+            assert_eq!(receipt.core.l1_product_oracle.verdict, OracleColor::Green);
+            assert_eq!(
+                receipt.core.release_policy_linkage.verdict,
+                OracleColor::Green
+            );
+            assert_eq!(l2.summary.passing_checks, 4);
+            assert_eq!(l2.verdict, OracleColor::Red);
+            assert_eq!(receipt.core.composite_verdict, OracleColor::Red);
+            assert_eq!(l2.blocking_findings.len(), 1);
+            assert!(l2.blocking_findings[0].contains("l2_engine_verdict.json"));
+        }
+
+        #[test]
         fn red_or_missing_l2_engine_verdict_artifact_flips_l2_and_composite_to_red() {
             let root = fixture_root_with_engine_paths(
                 "../../../franken_engine/crates/franken-engine",
@@ -572,11 +586,10 @@ pub fn fixture() -> bool { true }
             );
 
             // Missing primary verdict artifact must also fail closed.
-            fs::remove_file(
-                root.path()
-                    .join("artifacts/oracle/l2_engine_boundary_verdict.json"),
-            )
-            .expect("remove primary l2 verdict");
+            let primary = root
+                .path()
+                .join("artifacts/oracle/l2_engine_boundary_verdict.json");
+            fs::rename(&primary, primary.with_extension("held")).expect("withhold primary L2");
             let missing_receipt = generate_fixture_receipt(root.path());
             assert_eq!(
                 missing_receipt.core.l2_engine_boundary_oracle.verdict,

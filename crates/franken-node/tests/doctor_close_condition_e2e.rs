@@ -97,29 +97,17 @@ frankenengine-extension-host = { path = "../../franken_engine/crates/franken-ext
     write_bound_l1_verdict_fixture(root.path());
     // bd-reality-20260923-26n9r.50: L2 also consumes its committed verdict
     // artifact + mirror so it can never report GREEN when L2 is missing or RED.
-    let l2_verdict = serde_json::to_string_pretty(&serde_json::json!({
-        "dimension": "l2_engine_boundary",
-        "verdict": "GREEN",
-        "owner_track": "10.17",
-        "timestamp": "2026-07-10T00:00:00+00:00",
-        "evidence": {
-            "tests_passed": 1200,
-            "tests_failed": 0,
-            "tests_skipped": 0,
-            "coverage_pct": 100.0,
-        },
-        "blocking_findings": [],
-    }))
-    .expect("render l2 verdict fixture");
+    let l2 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/oracle_gate/pass_v2");
+    for file in ["l2_engine_boundary_verdict.json", "l2_engine_verdict.json"] {
+        write_fixture(
+            &root.path().join("artifacts/oracle").join(file),
+            &fs::read_to_string(l2.join(file)).expect("L2 verdict fixture"),
+        );
+    }
+    let log = "test262_language_slice_cases.jsonl";
     write_fixture(
-        &root
-            .path()
-            .join("artifacts/oracle/l2_engine_boundary_verdict.json"),
-        &l2_verdict,
-    );
-    write_fixture(
-        &root.path().join("artifacts/oracle/l2_engine_verdict.json"),
-        &l2_verdict,
+        &root.path().join(log),
+        &fs::read_to_string(l2.join(log)).expect("L2 case log fixture"),
     );
     if include_ci_gate {
         write_fixture(
@@ -1452,6 +1440,61 @@ fn write_bound_l1_verdict_fixture(root: &Path) {
     );
 }
 
+#[test]
+fn doctor_close_condition_rejects_a_single_changed_l2_digest_byte() {
+    let root = fixture_root();
+    let control = run_close_condition_receipt(root.path(), 52);
+    assert_eq!(control["composite_verdict"], "GREEN");
+    // Both copies agree, so rejection must come from the underlying log.
+    for file in ["l2_engine_boundary_verdict.json", "l2_engine_verdict.json"] {
+        let path = root.path().join("artifacts/oracle").join(file);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let hash = &mut doc["evidence"]["case_log_sha256"];
+        let mut changed = hash.as_str().unwrap().to_owned();
+        let replacement = if changed.starts_with('0') { "1" } else { "0" };
+        changed.replace_range(..1, replacement);
+        *hash = Value::String(changed);
+        write_fixture(&path, &doc.to_string());
+    }
+
+    let output = Command::cargo_bin("franken-node")
+        .expect("franken-node binary")
+        .current_dir(root.path())
+        .args([
+            "doctor",
+            "--structured-logs-jsonl",
+            "--trace-id",
+            "l2-pin-drift",
+            "close-condition",
+            "--json",
+            "--receipt-signing-key",
+            ".franken-node/keys/oracle-close.key",
+        ])
+        .output()
+        .expect("run signed diagnostic");
+    assert!(output.status.success(), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).expect("signed receipt");
+    let l2 = &receipt["L2_engine_boundary_oracle"];
+    assert_eq!(receipt["L1_product_oracle"]["verdict"], "GREEN");
+    assert_eq!(receipt["release_policy_linkage"]["verdict"], "GREEN");
+    assert_eq!(l2["summary"]["passing_checks"], 4);
+    assert_eq!(l2["verdict"], "RED");
+    assert_eq!(receipt["composite_verdict"], "RED");
+    let events: Vec<Value> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).expect("JSONL event"))
+        .collect();
+    assert!(events.iter().any(|e| e["event_code"] == "FN-ACCEPT-003"));
+    assert!(events.iter().any(|e| {
+        e["event_code"] == "FN-ACCEPT-004"
+            && e["trace_id"] == "l2-pin-drift"
+            && e["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("case_log_sha256"))
+    }));
+}
+
 fn run_close_condition_receipt(root: &Path, seed: u8) -> Value {
     let (signing_key_path, _) =
         write_test_signing_key(root, ".franken-node/keys/oracle-close.key", seed);
@@ -2192,12 +2235,20 @@ fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects
         "verdict": "GREEN",
         "owner_track": "10.17",
         "timestamp": "2026-12-13T15:00:00+00:00",
+        "source_revision": {
+            "schema_version": "franken-node/source-revision/v1",
+            "franken_node_commit": option_env!("FRANKEN_NODE_SOURCE_GIT_SHA")
+                .unwrap_or("1111111111111111111111111111111111111111"),
+            "franken_engine_commit": option_env!("FRANKEN_ENGINE_SOURCE_GIT_SHA")
+                .unwrap_or("2222222222222222222222222222222222222222"),
+        },
         "evidence": {
             "tests_passed": 2,
             "tests_failed": 0,
             "tests_skipped": 0,
             "coverage_pct": 100.0,
             "case_log_ref": DEFAULT_L2_CASE_LOG_PATH,
+            "case_log_sha256": hex::encode(Sha256::digest(l2_jsonl.as_bytes())),
             "test262_language_slice": {
                 "executed": 2,
                 "franken_passed": 2,

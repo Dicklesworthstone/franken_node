@@ -1263,11 +1263,40 @@ def compute_l2_oracle_input_digest(l2_verdict_path: Path, case_log_path: Path) -
     Mirrors `ops/close_condition.rs::compute_l2_oracle_input_digest` byte-for-byte.
     """
     verdict_doc = json.loads(l2_verdict_path.read_text(encoding="utf-8"))
+    return _recompute_l2_observations(verdict_doc, case_log_path)
+
+
+def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
     if not isinstance(verdict_doc, dict):
         raise ValueError("L2 verdict artifact must be a JSON object")
     verdict = verdict_doc.get("verdict")
     if verdict not in ("GREEN", "RED"):
         raise ValueError(f"unsupported L2 oracle verdict {verdict!r} (expected GREEN or RED)")
+
+    revision = verdict_doc.get("source_revision")
+    if (
+        not isinstance(revision, dict)
+        or revision.get("schema_version") != SOURCE_REVISION_SCHEMA
+        or any(
+            not isinstance(revision.get(key), str) or not _GIT_SHA_RE.fullmatch(revision[key])
+            for key in ("franken_node_commit", "franken_engine_commit")
+        )
+    ):
+        raise ValueError("L2 source_revision must identify both source commits")
+    evidence = verdict_doc.get("evidence")
+    if not isinstance(evidence, dict):
+        raise ValueError("L2 evidence object missing")
+    expected = evidence.get("case_log_sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+        raise ValueError("L2 evidence.case_log_sha256 must be a lowercase 64-hex digest")
+    if not case_log_path.is_file():
+        raise ValueError(f"L2 case log missing or not a regular file: {case_log_path}")
+    with case_log_path.open("rb") as stream:
+        raw = stream.read((128 << 20) + 1)
+    if len(raw) > 128 << 20:
+        raise ValueError("L2 case log exceeds 128 MiB")
+    if not hmac.compare_digest(expected, hashlib.sha256(raw).hexdigest()):
+        raise ValueError("L2 evidence.case_log_sha256 disagrees with raw case log")
 
     rows = []
     seen_ids: set[str] = set()
@@ -1275,7 +1304,7 @@ def compute_l2_oracle_input_digest(l2_verdict_path: Path, case_log_path: Path) -
     franken_failed = 0
     franken_timed_out = 0
 
-    for line_idx, raw_line in enumerate(case_log_path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_idx, raw_line in enumerate(raw.decode("utf-8").split("\n"), start=1):
         trimmed = raw_line.strip()
         if not trimmed:
             continue
@@ -1299,7 +1328,9 @@ def compute_l2_oracle_input_digest(l2_verdict_path: Path, case_log_path: Path) -
             raise ValueError(f"L2 case `{test_id}` missing boolean franken_pass")
         franken_detail = item.get("franken_detail") if isinstance(item.get("franken_detail"), str) else ""
         exit_code = item.get("franken_exit_code")
-        if exit_code is not None and (not isinstance(exit_code, int) or isinstance(exit_code, bool)):
+        if exit_code is not None and (
+            type(exit_code) is not int or not -(1 << 63) <= exit_code < (1 << 63)
+        ):
             raise ValueError(f"L2 case `{test_id}` franken_exit_code must be integer or null")
         timed_out = item.get("franken_timed_out")
         if not isinstance(timed_out, bool):
@@ -1329,19 +1360,22 @@ def compute_l2_oracle_input_digest(l2_verdict_path: Path, case_log_path: Path) -
     rows.sort(key=lambda r: r[0])
 
     executed = len(rows)
-    evidence = verdict_doc.get("evidence") if isinstance(verdict_doc.get("evidence"), dict) else {}
     declared_passed = evidence.get("tests_passed")
     declared_failed = evidence.get("tests_failed")
-    if isinstance(declared_passed, int) and not isinstance(declared_passed, bool) and declared_passed != franken_passed:
+    if not _is_u64(declared_passed) or declared_passed != franken_passed:
         raise ValueError(
             f"L2 verdict tests_passed={declared_passed} disagrees with recomputed case log passed={franken_passed}"
         )
-    if isinstance(declared_failed, int) and not isinstance(declared_failed, bool) and declared_failed != franken_failed:
+    if not _is_u64(declared_failed) or declared_failed != franken_failed:
         raise ValueError(
             f"L2 verdict tests_failed={declared_failed} disagrees with recomputed case log failed={franken_failed}"
         )
-    slice_meta = evidence.get("test262_language_slice")
-    if isinstance(slice_meta, dict):
+    if verdict == "GREEN" and (franken_failed or franken_timed_out):
+        raise ValueError("L2 GREEN contradicts failures or timeouts in the case log")
+    if "test262_language_slice" in evidence:
+        slice_meta = evidence["test262_language_slice"]
+        if not isinstance(slice_meta, dict):
+            raise ValueError("L2 test262_language_slice must be an object")
         for key, actual in (
             ("executed", executed),
             ("franken_passed", franken_passed),
@@ -1349,10 +1383,13 @@ def compute_l2_oracle_input_digest(l2_verdict_path: Path, case_log_path: Path) -
             ("franken_timed_out", franken_timed_out),
         ):
             val = slice_meta.get(key)
-            if isinstance(val, int) and not isinstance(val, bool) and val != actual:
+            if not _is_u64(val) or val != actual:
                 raise ValueError(
                     f"L2 test262_language_slice {key}={val} disagrees with recomputed {actual}"
                 )
+        panics = slice_meta.get("franken_panics")
+        if not _is_u64(panics) or (verdict == "GREEN" and panics):
+            raise ValueError(f"L2 test262_language_slice invalid franken_panics={panics!r}")
 
     hasher = hashlib.sha256()
     hasher.update(_ORACLE_L2_CASE_DIGEST_DOMAIN)
@@ -1725,7 +1762,14 @@ def verify_dsr_release_receipt(
             errors.append(f"failed recomputing L1 oracle input digest: {err}")
 
         try:
-            recomputed_l2 = compute_l2_oracle_input_digest(l2_verdict_path, l2_case_log_path)
+            l2_doc = json.loads(l2_verdict_path.read_text(encoding="utf-8"))
+            recomputed_l2 = _recompute_l2_observations(l2_doc, l2_case_log_path)
+            errors.extend(validate_source_revision(
+                l2_doc,
+                label="L2 /dsr",
+                expected_franken_node=expected_source_pins["franken_node"],
+                expected_franken_engine=expected_source_pins["franken_engine"],
+            ))
             result["l2_recomputed_digest"] = recomputed_l2["digest"]
             if not hmac.compare_digest(
                 str(l2_claim.get("recomputed_digest") or ""), recomputed_l2["digest"]
@@ -2038,6 +2082,61 @@ def validate_l1_proof_carrying_evidence(data: dict) -> list[str]:
     ]
 
 
+def _l2_evidence_path(artifacts_dir: Path, ref: str) -> Path:
+    if not _is_safe_workspace_rel_path(ref):
+        raise ValueError(f"unsafe L2 evidence path {ref!r}")
+    # A standalone artifact directory must never borrow a missing log from
+    # the checkout running the verifier.
+    if artifacts_dir.parts[-2:] == ("artifacts", "oracle"):
+        return artifacts_dir.parent.parent / ref
+    return artifacts_dir / ref
+
+
+def _validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None) -> None:
+    if data.get("dimension") != "l2_engine_boundary":
+        raise ValueError("unexpected L2 artifact dimension")
+    mirror_path = artifacts_dir / "l2_engine_verdict.json"
+    mirror = json.loads(mirror_path.read_text(encoding="utf-8"))
+    if not isinstance(mirror, dict):
+        raise ValueError("L2 verdict mirror must be a JSON object")
+    # Compare JSON types as well as values (True == 1 in Python).
+    def published_fields(doc):
+        return json.dumps({k: v for k, v in doc.items() if k != "notes"}, sort_keys=True)
+
+    if published_fields(mirror) != published_fields(data):
+        raise ValueError("L2 verdict mirror disagrees with primary")
+    evidence = data.get("evidence")
+    if not isinstance(evidence, dict):
+        raise ValueError("L2 evidence object missing")
+    if case_log is None:
+        ref = evidence.get("case_log_ref", "artifacts/compat/test262_language_slice_cases.jsonl")
+        case_log = _l2_evidence_path(artifacts_dir, ref)
+    _recompute_l2_observations(data, case_log)
+    if "details_ref" not in evidence:
+        return
+    path = _l2_evidence_path(artifacts_dir, evidence["details_ref"])
+    details = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(details, dict) or not isinstance(details.get("totals"), dict):
+        raise ValueError("L2 details missing totals")
+    for count, field in (("franken_passed", "tests_passed"), ("franken_failed", "tests_failed")):
+        value = details["totals"].get(count)
+        if not _is_u64(value) or value != evidence[field]:
+            raise ValueError(f"L2 details {count} disagrees with verdict {field}")
+    provenance = details.get("provenance")
+    for pin, expected in (
+        ("franken_node_git_sha", data["source_revision"]["franken_node_commit"]),
+        ("franken_engine_commit", data["source_revision"]["franken_engine_commit"]),
+        ("test262_commit", evidence.get("test262_language_slice", {}).get("test262_commit")),
+    ):
+        if (
+            not isinstance(expected, str) or not _GIT_SHA_RE.fullmatch(expected)
+            or not isinstance(provenance, dict) or provenance.get(pin) != expected
+        ):
+            raise ValueError(f"L2 details missing or inconsistent {pin}")
+    if "case_log_sha256" in details and details["case_log_sha256"] != evidence["case_log_sha256"]:
+        raise ValueError("L2 details case_log_sha256 disagrees with verdict")
+
+
 def check_dimension(
     artifacts_dir: Path,
     dim: dict,
@@ -2049,6 +2148,7 @@ def check_dimension(
     now: datetime | None = None,
     require_runtime_triad: bool = False,
     require_green: bool = True,
+    l2_case_log: Path | None = None,
 ) -> dict:
     """Check a single oracle dimension."""
     artifact_path = artifacts_dir / dim["artifact"]
@@ -2070,10 +2170,13 @@ def check_dimension(
     try:
         with open(artifact_path) as f:
             data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (ValueError, OSError) as e:
         result["error"] = f"Malformed artifact: {e}"
         return result
 
+    if not isinstance(data, dict):
+        result["error"] = "Malformed artifact: expected a JSON object"
+        return result
     verdict = data.get("verdict")
     if verdict not in ("GREEN", "YELLOW", "RED"):
         result["error"] = f"Invalid verdict value: {verdict}"
@@ -2101,6 +2204,12 @@ def check_dimension(
                 now=now,
             )
         )
+    if dim["id"] == "l2_engine_boundary":
+        try:
+            _validate_l2_evidence(artifacts_dir, data, l2_case_log)
+        except (OSError, ValueError) as err:
+            result["verdict"] = "RED"
+            errors.append(f"L2 case evidence invalid: {err}")
     if dim["id"] == "l1_product":
         errors.extend(validate_l1_proof_carrying_evidence(data))
         errors.extend(validate_l1_lockstep_verdict(data))
@@ -2239,21 +2348,11 @@ def _resolve_l2_case_log(artifacts_dir: Path, explicit: Path | None) -> Path:
     if explicit is not None:
         return explicit
     l2_path = artifacts_dir / "l2_engine_boundary_verdict.json"
-    if l2_path.is_file():
-        try:
-            doc = json.loads(l2_path.read_text(encoding="utf-8"))
-            ref = (doc.get("evidence") or {}).get("case_log_ref")
-            if isinstance(ref, str) and _is_safe_workspace_rel_path(ref):
-                candidate = ROOT / ref
-                if candidate.is_file():
-                    return candidate
-                alt = artifacts_dir / Path(ref).name
-                if alt.is_file():
-                    return alt
-                return candidate
-        except (OSError, json.JSONDecodeError):
-            pass
-    return DEFAULT_L2_CASE_LOG
+    doc = json.loads(l2_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("evidence"), dict):
+        raise ValueError("L2 evidence object missing")
+    ref = doc["evidence"].get("case_log_ref", "artifacts/compat/test262_language_slice_cases.jsonl")
+    return _l2_evidence_path(artifacts_dir, ref)
 
 
 def verify_section_14_benchmark_report(
@@ -2567,6 +2666,7 @@ def main(argv: list[str] | None = None):
             max_age=max_age,
             require_runtime_triad=args.release_mode,
             require_green=not args.consistency_mode,
+            l2_case_log=args.l2_case_log,
         )
         dimensions[dim["id"]] = result
 
@@ -2644,7 +2744,15 @@ def main(argv: list[str] | None = None):
                 }
             )
 
-        l2_case_log = _resolve_l2_case_log(artifacts_dir, args.l2_case_log)
+        try:
+            l2_case_log = _resolve_l2_case_log(artifacts_dir, args.l2_case_log)
+        except (OSError, ValueError) as err:
+            trusted_dsr_pub = None
+            dsr_verification = {
+                "consumption_authenticated": False,
+                "qualifies_for_release": False,
+                "error": f"L2 case log unavailable: {err}",
+            }
         if trusted_dsr_pub is not None:
             dsr_verification = verify_dsr_release_receipt(
                 args.dsr_receipt,

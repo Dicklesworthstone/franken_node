@@ -111,6 +111,14 @@ def green_payload(dim_id):
     return payload
 
 
+def write_green_dimension(directory, dim):
+    if dim["id"] == "l2_engine_boundary":
+        for name in (dim["artifact"], "l2_engine_verdict.json", "test262_language_slice_cases.jsonl"):
+            (directory / name).write_bytes((ORACLE_GATE_FIXTURES / "pass_v2" / name).read_bytes())
+    else:
+        (directory / dim["artifact"]).write_text(json.dumps(green_payload(dim["id"])))
+
+
 NODE_REVISION = "1" * 40
 ENGINE_REVISION = "2" * 40
 FRANKENTUI_REVISION = "3" * 40
@@ -607,6 +615,7 @@ def write_release_fixture(
                     "tests_passed": l2_passed,
                     "tests_failed": l2_failed,
                     "case_log_ref": "test262_language_slice_cases.jsonl",
+                    "case_log_sha256": hashlib.sha256(l2_case_log_path.read_bytes()).hexdigest(),
                     "test262_language_slice": {
                         "executed": 2,
                         "franken_passed": l2_passed,
@@ -619,6 +628,7 @@ def write_release_fixture(
         )
     )
 
+    (tmp_path / "l2_engine_verdict.json").write_bytes(l2_verdict_path.read_bytes())
     pub_path = tmp_path / "trusted_dsr.pub"
     pub_path.write_text(f"{_RELEASE_TEST_PUBLIC_KEY}\n", encoding="utf-8")
     untrusted_pub_path = tmp_path / "untrusted_dsr.pub"
@@ -728,8 +738,7 @@ class TestCheckDimension:
 
     def test_all_dimensions_green(self, tmp_path):
         for dim in mod.REQUIRED_DIMENSIONS:
-            artifact = tmp_path / dim["artifact"]
-            artifact.write_text(json.dumps(green_payload(dim["id"])))
+            write_green_dimension(tmp_path, dim)
         results = [mod.check_dimension(tmp_path, d) for d in mod.REQUIRED_DIMENSIONS]
         assert all(r["verdict"] == "GREEN" for r in results)
         assert all(r["error"] is None for r in results)
@@ -747,11 +756,70 @@ class TestCheckDimension:
 
     def test_l2_engine_boundary_dimension(self, tmp_path):
         dim = self._dim("l2_engine_boundary")
-        artifact = tmp_path / dim["artifact"]
-        artifact.write_text(json.dumps(green_payload(dim["id"])))
+        write_green_dimension(tmp_path, dim)
         result = mod.check_dimension(tmp_path, dim)
         assert result["dimension"] == "l2_engine_boundary"
         assert result["verdict"] == "GREEN"
+        assert result["error"] is None
+
+    def test_l2_missing_or_drifted_mirror_fails_with_green_primary(self, tmp_path):
+        dim = self._dim("l2_engine_boundary")
+        base = ORACLE_GATE_FIXTURES / "pass_v2"
+        for name in (dim["artifact"], "test262_language_slice_cases.jsonl"):
+            (tmp_path / name).write_bytes((base / name).read_bytes())
+        missing = mod.check_dimension(tmp_path, dim)
+        assert missing["verdict"] == "RED"
+        assert "l2_engine_verdict.json" in missing["error"]
+        for group, key in (("source_revision", "franken_engine_commit"), ("evidence", "case_log_sha256")):
+            mirror = json.loads((base / dim["artifact"]).read_bytes())
+            mirror[group][key] = "0" + mirror[group][key][1:]
+            (tmp_path / "l2_engine_verdict.json").write_text(json.dumps(mirror))
+            drift = mod.check_dimension(tmp_path, dim, require_green=False)
+            assert drift["verdict"] == "RED"
+            assert "mirror disagrees" in drift["error"]
+
+    def test_l2_recomputes_hash_and_counts_even_when_both_verdicts_match(self, tmp_path):
+        dim = self._dim("l2_engine_boundary")
+        write_green_dimension(tmp_path, dim)
+        log = tmp_path / "test262_language_slice_cases.jsonl"
+        original = log.read_bytes()
+        log.write_bytes(original.replace(b'"ok"', b'"oK"', 1))
+        drift = mod.check_dimension(tmp_path, dim)
+        assert drift["verdict"] == "RED"
+        assert "case_log_sha256" in drift["error"]
+        log.write_bytes(original.replace(b'"franken_pass":true', b'"franken_pass":false', 1))
+        doc = json.loads((tmp_path / dim["artifact"]).read_bytes())
+        doc["evidence"]["case_log_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+        for name in (dim["artifact"], "l2_engine_verdict.json"):
+            (tmp_path / name).write_text(json.dumps(doc))
+        mismatch = mod.check_dimension(tmp_path, dim)
+        assert mismatch["verdict"] == "RED"
+        assert "recomputed case log passed=1" in mismatch["error"]
+
+    def test_l2_details_must_identify_the_same_source_pair_and_sample(self, tmp_path):
+        dim = self._dim("l2_engine_boundary")
+        write_green_dimension(tmp_path, dim)
+        doc = json.loads((tmp_path / dim["artifact"]).read_bytes())
+        doc["evidence"].update(
+            details_ref="summary.json",
+            test262_language_slice=dict(executed=2, franken_passed=2, franken_failed=0,
+                                        franken_timed_out=0, franken_panics=0, test262_commit="b" * 40),
+        )
+        for name in (dim["artifact"], "l2_engine_verdict.json"):
+            (tmp_path / name).write_text(json.dumps(doc))
+        pins = dict(franken_node_git_sha=NODE_REVISION, franken_engine_commit=ENGINE_REVISION,
+                    test262_commit="b" * 40)
+        summary = dict(totals=dict(franken_passed=2, franken_failed=0), provenance=pins)
+        path = tmp_path / "summary.json"
+        path.write_text(json.dumps(summary))
+        assert mod.check_dimension(tmp_path, dim)["error"] is None
+        for key in pins:
+            changed = copy.deepcopy(summary)
+            changed["provenance"][key] = "0" + pins[key][1:]
+            path.write_text(json.dumps(changed))
+            result = mod.check_dimension(tmp_path, dim)
+            assert result["verdict"] == "RED"
+            assert key in result["error"]
 
     def test_l1_green_without_proof_carrying_effects_fails_closed(self, tmp_path):
         dim = self._dim("l1_product")
@@ -1796,6 +1864,15 @@ class TestReleaseEvidenceBinding:
         )
         bad_l2 = verify(l2_case_log_path=l2_tampered_log)
         assert bad_l2["consumption_authenticated"] is False
+        assert "case_log_sha256" in bad_l2["error"]
+        # Even if the local pin is also changed, the signed digest still binds
+        # the original observations.
+        changed_primary = json.loads(fixture["l2_verdict_path"].read_bytes())
+        changed_primary["evidence"]["case_log_sha256"] = hashlib.sha256(l2_tampered_log.read_bytes()).hexdigest()
+        forged_path = tmp_path / "changed_primary.json"
+        forged_path.write_text(json.dumps(changed_primary))
+        bad_l2 = verify(l2_case_log_path=l2_tampered_log, l2_verdict_path=forged_path)
+        assert bad_l2["consumption_authenticated"] is False
         assert "L2 recomputed_digest" in bad_l2["error"]
 
         # 8. Incomplete consumption (consumed=False).
@@ -2081,7 +2158,7 @@ class TestReleaseEvidenceBinding:
         d_both1 = tmp_path / "R62-BOTH-01"
         d_both1.mkdir()
         for dim in mod.REQUIRED_DIMENSIONS:
-            (d_both1 / dim["artifact"]).write_text(json.dumps(green_payload(dim["id"])))
+            write_green_dimension(d_both1, dim)
         p_both1 = subprocess.run(
             [sys.executable, str(SCRIPT), "--artifacts-dir", str(d_both1), "--json"],
             cwd=ROOT,
@@ -2096,6 +2173,9 @@ class TestReleaseEvidenceBinding:
         d_both2 = tmp_path / "R62-BOTH-02"
         d_both2.mkdir()
         for dim in mod.REQUIRED_DIMENSIONS:
+            if dim["id"] == "l2_engine_boundary":
+                write_green_dimension(d_both2, dim)
+                continue
             payload = green_payload(dim["id"])
             if dim["id"] == "l1_product":
                 payload["verdict"] = "RED"

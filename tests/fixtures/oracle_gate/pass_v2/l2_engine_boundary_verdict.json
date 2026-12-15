@@ -1,14 +1,20 @@
 {
   "dimension": "l2_engine_boundary",
   "verdict": "GREEN",
-  "owner_track": "10.2",
+  "owner_track": "10.17",
   "timestamp": "2026-02-20T08:00:00Z",
+  "source_revision": {
+    "schema_version": "franken-node/source-revision/v1",
+    "franken_node_commit": "1111111111111111111111111111111111111111",
+    "franken_engine_commit": "2222222222222222222222222222222222222222"
+  },
   "evidence": {
-    "tests_passed": 42,
+    "tests_passed": 2,
     "tests_failed": 0,
     "tests_skipped": 0,
-    "coverage_pct": 95.2,
-    "details_ref": "artifacts/oracle/l2_engine_boundary_detail.json"
+    "coverage_pct": 100.0,
+    "case_log_ref": "test262_language_slice_cases.jsonl",
+    "case_log_sha256": "de543a978cdc4a3249ea4c048ba2101d7a298f7225f74ce4e0c8fc50ce5e0d98"
   },
   "blocking_findings": []
 }
