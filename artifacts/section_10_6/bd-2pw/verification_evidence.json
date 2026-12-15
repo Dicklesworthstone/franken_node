@@ -2,7 +2,7 @@
   "bead_id": "bd-2pw",
   "section": "10.6",
   "title": "Artifact Signing and Checksum Verification for Releases",
-  "timestamp": "2026-05-02T11:33:36.059454+00:00",
+  "timestamp": "2026-12-14T23:29:23.732192+00:00",
   "overall_pass": true,
   "checks": {
     "files": {
@@ -19,22 +19,27 @@
       "rust_impl": {
         "path": "crates/franken-node/src/supply_chain/artifact_signing.rs",
         "exists": true,
-        "size_bytes": 77789
+        "size_bytes": 90230
       },
       "mod_rs": {
         "path": "crates/franken-node/src/supply_chain/mod.rs",
         "exists": true,
-        "size_bytes": 29704
+        "size_bytes": 33572
       },
       "cli": {
         "path": "crates/franken-node/src/cli.rs",
         "exists": true,
-        "size_bytes": 90867
+        "size_bytes": 373001
       },
       "main": {
         "path": "crates/franken-node/src/main.rs",
         "exists": true,
-        "size_bytes": 1001204
+        "size_bytes": 5522
+      },
+      "verify_handler": {
+        "path": "crates/franken-node/src/cli_handlers/verify.rs",
+        "exists": true,
+        "size_bytes": 104316
       }
     },
     "spec_invariants": {
@@ -172,7 +177,7 @@
     },
     "test_count": {
       "pass": true,
-      "count": 75
+      "count": 78
     },
     "signing_scheme": {
       "pass": true,
