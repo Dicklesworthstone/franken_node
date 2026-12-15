@@ -377,6 +377,8 @@ SUMMARY = ROOT / "artifacts" / "compat" / "corpus_pass.json"
 CONTRACT = ROOT / "docs" / "specs" / "section_13" / "bd-28sz_contract.md"
 IFC_REFUSAL_MARKER = "unauthorized flow detected"
 REPORT = ROOT / "artifacts" / "13" / "compatibility_corpus_results.json"
+DEFAULT_BEADS_JSONL = ROOT / ".beads" / "issues.jsonl"
+ACTIVE_BEAD_STATUSES = {"open", "in_progress"}
 DEFAULT_MIN_CASES = 500
 
 REQUIRED_EVENT_CODES = ["CCG-001", "CCG-002", "CCG-003", "CCG-004"]
@@ -646,6 +648,89 @@ def check_ifc_regression(
         "detail": f"ifc_refusals={count} marker={IFC_REFUSAL_MARKER!r}",
     })
     return checks
+
+
+def load_beads_status_index(beads_jsonl_path: Path) -> dict[str, str]:
+    """Load `{bead_id: status}` from a `.beads/issues.jsonl` ledger."""
+    if not beads_jsonl_path.is_file():
+        raise FileNotFoundError(f"beads ledger not found: {beads_jsonl_path}")
+    statuses: dict[str, str] = {}
+    for line_no, raw in enumerate(beads_jsonl_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{beads_jsonl_path}:{line_no}: invalid JSON: {exc}") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"{beads_jsonl_path}:{line_no}: expected JSON object")
+        bead_id = record.get("id")
+        status = record.get("status")
+        if isinstance(bead_id, str) and bead_id and isinstance(status, str):
+            statuses[bead_id] = status
+    return statuses
+
+
+def check_tracking_bead_ownership(
+    data: dict | None,
+    beads_jsonl_path: Path | None,
+) -> list[dict]:
+    """bd-bwa93 invariant: every non-passing corpus case must reference an
+    existing, non-closed tracking bead in `.beads/issues.jsonl`."""
+    if data is None or beads_jsonl_path is None:
+        return []
+    check_name = "tracking: failing tests reference existing non-closed beads"
+    try:
+        bead_statuses = load_beads_status_index(beads_jsonl_path)
+    except (OSError, ValueError) as exc:
+        return [{
+            "check": check_name,
+            "pass": False,
+            "detail": f"unable to read beads ledger {beads_jsonl_path}: {exc}",
+        }]
+
+    failures = data.get("failing_tests_tracking", [])
+    missing: list[str] = []
+    inactive: list[str] = []
+    owner_counts: dict[str, int] = {}
+    for row in failures:
+        if not isinstance(row, dict):
+            missing.append("<malformed-row>")
+            continue
+        test_id = str(row.get("test_id", "<missing-test-id>"))
+        bead_id = row.get("investigation_bead_id")
+        if not isinstance(bead_id, str) or not bead_id.startswith("bd-"):
+            missing.append(f"{test_id}->{bead_id!r}(invalid)")
+            continue
+        status = bead_statuses.get(bead_id)
+        if status is None:
+            missing.append(f"{test_id}->{bead_id}(missing)")
+        elif status not in ACTIVE_BEAD_STATUSES:
+            inactive.append(f"{test_id}->{bead_id}({status})")
+        else:
+            owner_counts[bead_id] = owner_counts.get(bead_id, 0) + 1
+
+    if missing or inactive:
+        problems = sorted(missing) + sorted(inactive)
+        return [{
+            "check": check_name,
+            "pass": False,
+            "detail": (
+                f"unowned={len(problems)}/{len(failures)} "
+                f"problems={problems[:10]}"
+            ),
+        }]
+
+    owners_summary = ", ".join(
+        f"{bid}:{cnt}({bead_statuses[bid]})"
+        for bid, cnt in sorted(owner_counts.items())
+    )
+    return [{
+        "check": check_name,
+        "pass": True,
+        "detail": f"owned={len(failures)}/{len(failures)} owners=[{owners_summary}]",
+    }]
 
 
 def pass_rate(passed: int, total: int) -> float:
@@ -1022,6 +1107,7 @@ def run_checks(
     report_path: Path = REPORT,
     minimum_cases: int = DEFAULT_MIN_CASES,
     summary_path: Path | None = None,
+    beads_jsonl_path: Path | None = None,
 ) -> dict:
     checks = []
     checks.append(check_file(CONTRACT, "contract doc"))
@@ -1037,6 +1123,14 @@ def run_checks(
             generated_at = corpus_block.get("generated_at_utc")
     checks.extend(check_summary(report_path, data, generated_at, summary_path))
     checks.extend(check_ifc_regression(data))
+    effective_beads_path = beads_jsonl_path
+    if (
+        effective_beads_path is None
+        and report_path.resolve() == REPORT.resolve()
+        and DEFAULT_BEADS_JSONL.is_file()
+    ):
+        effective_beads_path = DEFAULT_BEADS_JSONL
+    checks.extend(check_tracking_bead_ownership(data, effective_beads_path))
 
     passing = sum(1 for c in checks if c["pass"])
     failing = sum(1 for c in checks if not c["pass"])
@@ -1136,6 +1230,39 @@ def self_test() -> tuple[bool, list[dict]]:
         and len(check_ifc_regression(tripwire_sample, max_allowed=0)) == 1
         and check_ifc_regression(tripwire_sample, max_allowed=1)[0]["pass"],
     })
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        beads_file = Path(td) / "issues.jsonl"
+        beads_file.write_text(
+            "\n".join([
+                json.dumps({"id": "bd-open-owner", "status": "open"}),
+                json.dumps({"id": "bd-closed-owner", "status": "closed"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        ok_owner = check_tracking_bead_ownership(
+            {"failing_tests_tracking": [{"test_id": "tc::demo::1", "investigation_bead_id": "bd-open-owner"}]},
+            beads_file,
+        )
+        missing_owner = check_tracking_bead_ownership(
+            {"failing_tests_tracking": [{"test_id": "tc::url::0024", "investigation_bead_id": "bd-4awsz"}]},
+            beads_file,
+        )
+        closed_owner = check_tracking_bead_ownership(
+            {"failing_tests_tracking": [{"test_id": "tc::demo::2", "investigation_bead_id": "bd-closed-owner"}]},
+            beads_file,
+        )
+        checks.append({
+            "check": "self: tracking bead ownership rejects missing and closed beads",
+            "pass": (
+                ok_owner[0]["pass"]
+                and not missing_owner[0]["pass"]
+                and "bd-4awsz(missing)" in missing_owner[0]["detail"]
+                and not closed_owner[0]["pass"]
+                and "bd-closed-owner(closed)" in closed_owner[0]["detail"]
+            ),
+        })
     return all(c["pass"] for c in checks), checks
 
 
@@ -1158,6 +1285,12 @@ def main() -> int:
         default=DEFAULT_MIN_CASES,
         help="minimum required per-test result count",
     )
+    parser.add_argument(
+        "--verify-beads-jsonl",
+        type=Path,
+        default=None,
+        help="verify every failing_tests_tracking bead exists and is non-closed in this issues.jsonl",
+    )
     args = parser.parse_args()
     if args.min_cases <= 0:
         parser.error("--min-cases must be greater than zero")
@@ -1179,7 +1312,7 @@ def main() -> int:
                 print(f"[{status}] {check['check']}")
         return 0 if ok else 1
 
-    result = run_checks(args.report, args.min_cases, args.summary)
+    result = run_checks(args.report, args.min_cases, args.summary, args.verify_beads_jsonl)
     if args.json:
         print(json.dumps(result, indent=2))
     else:

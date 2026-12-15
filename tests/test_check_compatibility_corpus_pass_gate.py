@@ -744,6 +744,80 @@ class TestSyntheticReportGate(unittest.TestCase):
         self.assertEqual(len(ifc_checks), 1)
         self.assertTrue(ifc_checks[0]["pass"], ifc_checks[0]["detail"])
 
+    def test_tracking_bead_ownership_accepts_existing_open_and_in_progress_beads(self):
+        beads_path = Path(self.temp_dir.name) / "issues.jsonl"
+        beads_path.write_text(
+            "\n".join([
+                json.dumps({"id": "bd-hxicp", "status": "open"}),
+                json.dumps({"id": "bd-zyp0c", "status": "in_progress"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        report = {
+            "failing_tests_tracking": [
+                {"test_id": "tc::child_process::0001", "investigation_bead_id": "bd-hxicp"},
+                {"test_id": "tc::cluster::0015", "investigation_bead_id": "bd-zyp0c"},
+            ]
+        }
+        checks = mod.check_tracking_bead_ownership(report, beads_path)
+        self.assertEqual(len(checks), 1)
+        self.assertTrue(checks[0]["pass"], checks[0]["detail"])
+        self.assertIn("owned=2/2", checks[0]["detail"])
+
+    def test_tracking_bead_ownership_rejects_missing_and_closed_beads(self):
+        beads_path = Path(self.temp_dir.name) / "issues.jsonl"
+        beads_path.write_text(
+            json.dumps({"id": "bd-closed1", "status": "closed"}) + "\n",
+            encoding="utf-8",
+        )
+        report = {
+            "failing_tests_tracking": [
+                {"test_id": "tc::url::0024", "investigation_bead_id": "bd-4awsz"},
+                {"test_id": "tc::crypto::0022", "investigation_bead_id": "bd-closed1"},
+            ]
+        }
+        checks = mod.check_tracking_bead_ownership(report, beads_path)
+        self.assertEqual(len(checks), 1)
+        self.assertFalse(checks[0]["pass"])
+        self.assertIn("tc::url::0024->bd-4awsz(missing)", checks[0]["detail"])
+        self.assertIn("tc::crypto::0022->bd-closed1(closed)", checks[0]["detail"])
+
+    def test_tracking_bead_ownership_fails_closed_when_ledger_missing(self):
+        missing_path = Path(self.temp_dir.name) / "does_not_exist.jsonl"
+        checks = mod.check_tracking_bead_ownership({"failing_tests_tracking": []}, missing_path)
+        self.assertEqual(len(checks), 1)
+        self.assertFalse(checks[0]["pass"])
+        self.assertIn("unable to read beads ledger", checks[0]["detail"])
+
+    def test_cli_verify_beads_jsonl_enforces_ownership_check(self):
+        beads_path = Path(self.temp_dir.name) / "issues.jsonl"
+        beads_path.write_text(
+            json.dumps({"id": "bd-open1", "status": "open"}) + "\n",
+            encoding="utf-8",
+        )
+        report = passing_report(1000)
+        write_report(self.report_path, report)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "check_compatibility_corpus_pass_gate.py"),
+                "--report",
+                str(self.report_path),
+                "--min-cases",
+                "1000",
+                "--verify-beads-jsonl",
+                str(beads_path),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        payload = json.loads(proc.stdout)
+        check = named_check(payload, "tracking: failing tests reference existing non-closed beads")
+        self.assertTrue(check["pass"], check["detail"])
+
 
 class TestSelfTest(unittest.TestCase):
     def test_self_test_passes(self):
