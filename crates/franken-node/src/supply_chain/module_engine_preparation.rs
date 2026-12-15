@@ -143,6 +143,89 @@ struct PrecomputedPreparation {
     bytes: usize,
 }
 
+/// One caller and up to three helpers. Never start the next batch before
+/// charging the current batch in input order. After an oversized result,
+/// retain smaller results that still fit from the already running batch.
+fn prepare_batches<T: Sync, R: Send>(
+    candidates: &[T],
+    prepare: impl Fn(&T) -> R + Sync,
+    mut retain: impl FnMut(&T, R) -> bool,
+) {
+    const WIDTH: usize = 4;
+    let prepare = &prepare;
+    std::thread::scope(|scope| {
+        // A single batch needs no queues. Pass the results back via join.
+        if candidates.len() <= WIDTH {
+            let Some((first, rest)) = candidates.split_first() else {
+                return;
+            };
+            let handles: Vec<_> = rest
+                .iter()
+                .map(|item| std::thread::Builder::new().spawn_scoped(scope, move || prepare(item)))
+                .collect();
+            retain(first, prepare(first));
+            for (item, handle) in rest.iter().zip(handles) {
+                let result = match handle {
+                    Ok(handle) => handle.join().ok(),
+                    Err(_) => Some(prepare(item)),
+                };
+                if let Some(result) = result {
+                    retain(item, result);
+                }
+            }
+            return;
+        }
+
+        // Each helper has exactly one outstanding source at a time. Both
+        // queues have room for that item so unwinding never strands a sender.
+        let workers: Vec<_> = (1..WIDTH)
+            .map(|_| {
+                let (submit, jobs) = std::sync::mpsc::sync_channel::<&T>(1);
+                let (send, results) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        for item in jobs {
+                            if send.send(prepare(item)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+                    .map(|handle| (submit, results, handle))
+            })
+            .collect();
+        for batch in candidates.chunks(WIDTH) {
+            let Some((first, rest)) = batch.split_first() else {
+                break;
+            };
+            for (item, worker) in rest.iter().zip(&workers) {
+                if let Some((submit, ..)) = worker {
+                    let _ = submit.send(item);
+                }
+            }
+            let mut more = retain(first, prepare(first));
+            for (item, worker) in rest.iter().zip(&workers) {
+                let result = match worker {
+                    // A panicked helper disconnects its queues. Leave its
+                    // missing work to authoritative sequential preparation.
+                    Some((_, results, _)) => results.recv().ok(),
+                    None => Some(prepare(item)),
+                };
+                if let Some(result) = result {
+                    more &= retain(item, result);
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        for (submit, _, handle) in workers.into_iter().flatten() {
+            drop(submit);
+            let _ = handle.join();
+        }
+    });
+}
+
 fn compute_engine_preparation(
     source: &str,
     module_path: &str,
@@ -254,9 +337,10 @@ impl SourcePreparer {
     }
 
     fn precompute_parallel_with_budget(&mut self, graph: &CapturedModuleGraph, cache_limit: usize) {
-        const MAX_PREP_THREADS: usize = 4;
-
         let report = graph.report();
+        if report.modules.len() < 2 || self.precomputed_bytes >= cache_limit {
+            return;
+        }
         let max_source_bytes = self.parser_options.budget.max_source_bytes;
         let mut seen_paths = BTreeSet::<&str>::new();
         let mut candidates: Vec<(&str, &str, SourceLanguage, Option<ModuleKind>)> = Vec::new();
@@ -303,47 +387,19 @@ impl SourcePreparer {
             return;
         }
         let graph_input_hash = report.input_hash.as_str();
-        for batch in candidates.chunks(MAX_PREP_THREADS) {
-            if self.precomputed_bytes >= cache_limit {
-                break;
-            }
-            let parser_options = &self.parser_options;
-            let prepare = |&(path, source, lang, explicit)| {
+        prepare_batches(
+            &candidates,
+            |&(path, source, lang, explicit)| {
                 compute_engine_preparation(
                     source,
                     path,
                     lang,
                     explicit,
                     graph_input_hash,
-                    parser_options,
+                    &self.parser_options,
                 )
-            };
-            let results = std::thread::scope(|scope| {
-                let handles: Vec<_> = batch[1..]
-                    .iter()
-                    .map(|candidate| {
-                        // Thread creation is an optimization, not a new reason
-                        // to panic while admitting a valid captured project.
-                        std::thread::Builder::new().spawn_scoped(scope, move || prepare(candidate))
-                    })
-                    .collect();
-                let mut results = Vec::with_capacity(batch.len());
-                results.push(Some(prepare(&batch[0])));
-                for (candidate, handle) in batch[1..].iter().zip(handles) {
-                    results.push(match handle {
-                        Ok(handle) => handle.join().ok(),
-                        Err(_) => Some(prepare(candidate)),
-                    });
-                }
-                results
-            });
-            let mut saturated = false;
-            for ((path, ..), result) in batch.iter().zip(results) {
-                let Some(result) = result else {
-                    // A worker panic leaves this module for the authoritative
-                    // sequential path, as before. It cannot supply a success.
-                    continue;
-                };
+            },
+            |(path, ..), result| {
                 let bytes = std::mem::size_of::<PrecomputedPreparation>()
                     .saturating_add(path.len())
                     .saturating_add(match &result {
@@ -354,19 +410,16 @@ impl SourcePreparer {
                     });
                 let total = self.precomputed_bytes.saturating_add(bytes);
                 if total > cache_limit {
-                    saturated = true;
-                    continue;
+                    return false;
                 }
                 if !self.precomputed.contains_key(*path) {
                     self.precomputed
                         .insert((*path).to_owned(), PrecomputedPreparation { result, bytes });
                     self.precomputed_bytes = total;
                 }
-            }
-            if saturated {
-                break;
-            }
-        }
+                self.precomputed_bytes < cache_limit
+            },
+        );
     }
 
     /// Called only after independent pin and closed-graph admission.
@@ -834,6 +887,74 @@ fn preparation_limit() -> CaptureError {
 mod tests {
     use super::*;
     use frankenengine_engine::parser::ParserBudget;
+
+    #[test]
+    fn preparation_reuses_helpers_and_drains_partial_batches_in_order() {
+        let inputs: Vec<_> = (0..129).collect();
+        let mut results = Vec::new();
+        let mut threads = std::collections::HashSet::new();
+        prepare_batches(
+            &inputs,
+            |&value| (std::thread::current().id(), value * value),
+            |&input, (id, square)| {
+                threads.insert(id);
+                results.push((input, square));
+                true
+            },
+        );
+        assert!(threads.contains(&std::thread::current().id()));
+        assert!(threads.len() <= 4, "started {} threads", threads.len());
+        assert_eq!(results.len(), 129);
+        for (index, (input, square)) in results.into_iter().enumerate() {
+            assert_eq!(input, index);
+            assert_eq!(square, index * index);
+        }
+    }
+
+    #[test]
+    fn saturated_preparation_finishes_only_the_current_batch() {
+        let started = std::sync::Mutex::new(Vec::new());
+        let mut visited = Vec::new();
+        prepare_batches(
+            &(0..13).collect::<Vec<_>>(),
+            |&input| started.lock().unwrap().push(input),
+            |&input, ()| {
+                visited.push(input);
+                input != 5
+            },
+        );
+        let mut started = started.into_inner().unwrap();
+        started.sort_unstable();
+        assert_eq!(started, (0..8).collect::<Vec<_>>());
+        assert_eq!(visited, started);
+    }
+
+    #[test]
+    fn a_failed_preparation_worker_cannot_supply_or_shift_a_later_result() {
+        let caller = std::thread::current().id();
+        let mut results = Vec::new();
+        prepare_batches(
+            &(0..14).collect::<Vec<_>>(),
+            |&input| {
+                if input == 5 && std::thread::current().id() != caller {
+                    panic!("interrupted speculative preparation");
+                }
+                input
+            },
+            |&input, result| {
+                results.push((input, result));
+                true
+            },
+        );
+        // A failed spawn runs inline. Otherwise the disconnected helper's
+        // column must be absent and prepared by the ordinary admission path.
+        let inline = results.iter().any(|&(input, _)| input == 5);
+        let expected: Vec<_> = (0..14)
+            .filter(|&i| inline || !matches!(i, 5 | 9 | 13))
+            .map(|i| (i, i))
+            .collect();
+        assert_eq!(results, expected);
+    }
 
     fn source_budget(bytes: usize) -> ParserOptions {
         ParserOptions {
