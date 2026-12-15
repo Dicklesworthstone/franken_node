@@ -1,9 +1,9 @@
 //! Benchmark report scoring, fast in-process subsystem microbenchmarks,
 //! and a bounded live native/Node/Bun subprocess harness.
 //!
-//! The built-in measured providers exercise real in-process product subsystems
-//! (`Config`, manifest scanning, differential output checking,
-//! `QuarantineRegistry`, `TrustCardRegistry`, and `ReplayEngine`). Cross-runtime
+//! Cold starts run a fresh supervised native process. The in-process providers
+//! exercise fleet status requests, manifest scanning, differential output checking,
+//! `QuarantineRegistry`, `TrustCardRegistry`, and `ReplayEngine`. Cross-runtime
 //! performance comparisons against Node.js and Bun use the separate triad
 //! harness and its source-bound v2 report.
 //!
@@ -309,7 +309,7 @@ pub struct ConfidenceInterval {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ScenarioDataSource {
-    /// Measurements supplied for a product workload, outside the legacy built-ins.
+    /// Product workload measurements, including supervised native startup.
     #[default]
     MeasuredPipeline,
     /// Metric scored against fixed fixture inputs or deterministic fixture samples.
@@ -328,16 +328,15 @@ impl ScenarioDataSource {
     }
 }
 
-/// Classify the built-in provider, independently of a scenario's aspirational
-/// name. Live subprocess measurements use the separate triad report schema.
+/// Classify the built-in provider. Cross-runtime comparisons use the separate
+/// triad report schema.
 pub fn scenario_data_source(scenario_name: &str) -> ScenarioDataSource {
     match scenario_name {
-        "adversarial_pass_rate" | "migration_success_rate" | "replay_bit_identity_rate" => {
-            ScenarioDataSource::FixtureInputs
-        }
+        "adversarial_pass_rate"
+        | "migration_success_rate"
+        | "replay_bit_identity_rate"
+        | "p99_request_latency" => ScenarioDataSource::FixtureInputs,
         "secure-extension-heavy"
-        | "cold_start_latency"
-        | "p99_request_latency"
         | "extension_overhead_ratio"
         | "migration_scanner_throughput"
         | "lockstep_harness_throughput"
@@ -1398,7 +1397,8 @@ impl BenchmarkSuite {
         &mut self,
         security_controls: BenchmarkSecurityControls,
     ) -> Result<BenchmarkReport, BenchRunError> {
-        let sample_sets = measured_sample_map(&self.scenarios, &security_controls)?;
+        let sample_sets =
+            measured_sample_map(&self.scenarios, &security_controls, &self.config.profile)?;
         self.run_samples(
             &sample_sets,
             BenchmarkEvidenceMode::Measured,
@@ -1668,11 +1668,12 @@ fn fixture_measurement_sample_map(
 fn measured_sample_map(
     scenarios: &[ScenarioDefinition],
     security_controls: &BenchmarkSecurityControls,
+    profile: &str,
 ) -> Result<BTreeMap<String, Vec<RawMeasurement>>, BenchRunError> {
     scenarios
         .iter()
         .map(|scenario| {
-            measured_samples_for_scenario(scenario, security_controls)
+            measured_samples_for_scenario(scenario, security_controls, profile)
                 .map(|samples| (scenario.name.clone(), samples))
         })
         .collect()
@@ -1681,6 +1682,7 @@ fn measured_sample_map(
 fn measured_samples_for_scenario(
     scenario: &ScenarioDefinition,
     security_controls: &BenchmarkSecurityControls,
+    profile: &str,
 ) -> Result<Vec<RawMeasurement>, BenchRunError> {
     enforce_measured_security(scenario, security_controls)?;
 
@@ -1695,6 +1697,10 @@ fn measured_samples_for_scenario(
             scenario: scenario.name.clone(),
             detail: "forced failure via FRANKEN_NODE_BENCH_FAIL_SCENARIO".to_string(),
         });
+    }
+
+    if scenario.name == "cold_start_latency" {
+        return measured_native_starts(scenario, budget, profile);
     }
 
     let mut samples = Vec::with_capacity(budget.retained_iterations);
@@ -1712,6 +1718,9 @@ fn measured_samples_for_scenario(
                 source: match scenario_data_source(&scenario.name) {
                     ScenarioDataSource::SyntheticMicrobenchmark => {
                         "measured_synthetic_microbenchmark"
+                    }
+                    ScenarioDataSource::FixtureInputs if scenario.name == "p99_request_latency" => {
+                        "in_process_fleet_status_json_p99_1000_requests"
                     }
                     ScenarioDataSource::FixtureInputs => "measured_fixture_inputs",
                     ScenarioDataSource::MeasuredPipeline => "provided_measurement",
@@ -1799,8 +1808,7 @@ fn execute_measured_workload(
 ) -> Result<f64, BenchRunError> {
     let value = match scenario.name.as_str() {
         "secure-extension-heavy" => measured_strict_policy_bootstrap_ms(iteration, 16),
-        "cold_start_latency" => measured_config_resolution_ms(iteration, 4),
-        "p99_request_latency" => measured_config_resolution_ms(iteration, 1),
+        "p99_request_latency" => measured_fleet_status_p99_ms(iteration)?,
         "extension_overhead_ratio" => measured_overhead_ratio(iteration),
         "migration_scanner_throughput" => measured_manifest_scan_throughput(iteration, 48),
         "lockstep_harness_throughput" => measured_lockstep_diff_throughput(iteration, 48),
@@ -1830,19 +1838,124 @@ fn elapsed_ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 1_000.0).max(0.001)
 }
 
-fn measured_config_resolution_ms(iteration: u32, rounds: u32) -> f64 {
-    let started = Instant::now();
-    for round in 0..rounds {
-        let profile = if (iteration.wrapping_add(round)) % 2 == 0 {
-            crate::config::Profile::Balanced
-        } else {
-            crate::config::Profile::Strict
-        };
-        let cfg = crate::config::Config::for_profile(profile);
-        let serialized = serde_json::to_vec(&cfg.runtime);
-        std::hint::black_box(serialized.is_ok());
+/// Time process launch through successful guest output and shutdown. Workspace
+/// setup, initialization and the version check are outside every sample.
+fn measured_native_starts(
+    scenario: &ScenarioDefinition,
+    budget: MeasuredIterationBudget,
+    profile: &str,
+) -> Result<Vec<RawMeasurement>, BenchRunError> {
+    let name = &scenario.name;
+    let profile = profile
+        .parse::<crate::config::Profile>()
+        .map_err(|error| triad_error(name, format!("invalid startup profile: {error}")))?
+        .to_string();
+    let limits = TriadExecutionLimits::default();
+    let deadline = Instant::now() + std::time::Duration::from_millis(limits.total_timeout_ms);
+    let binary = std::env::current_exe()
+        .map_err(|error| triad_error(name, format!("locate native executable: {error}")))?;
+    let workspace = tempfile::tempdir()
+        .map_err(|error| triad_error(name, format!("create startup workspace: {error}")))?;
+    let project = workspace.path().join("project");
+    let state = workspace.path().join("state");
+    std::fs::create_dir(&project)
+        .and_then(|()| std::fs::create_dir(&state))
+        .and_then(|()| std::fs::write(project.join(TRIAD_SCRIPT_NAME), "console.log(21 * 2);\n"))
+        .map_err(|error| triad_error(name, format!("stage startup workload: {error}")))?;
+    let environment = triad_environment(name)?;
+    let run = |args: &[&str]| {
+        let mut command = triad_command(name, &binary, &project, &environment)?;
+        command.env("XDG_STATE_HOME", &state).args(args);
+        let (output, elapsed) = run_triad_process(
+            name,
+            TriadRuntimeLeg::FrankenNode,
+            &mut command,
+            deadline,
+            &limits,
+        )?;
+        if !output.status.success() {
+            return Err(triad_error(
+                name,
+                format!("native startup step {} failed: {}", args[0], output.status),
+            ));
+        }
+        Ok((output.stdout, elapsed))
+    };
+    let (version, _) = run(&["--version"])?;
+    if !valid_triad_version(
+        TriadRuntimeLeg::FrankenNode,
+        String::from_utf8_lossy(&version).trim(),
+    ) {
+        return Err(triad_error(name, "startup requires the franken-node CLI"));
     }
-    elapsed_ms(started)
+    run(&["init", "--profile", &profile, "--out-dir", "."])?;
+    let mut samples = Vec::with_capacity(budget.retained_iterations);
+    for iteration in 0..budget.total_iterations {
+        let started_at_utc = chrono::Utc::now().to_rfc3339();
+        let (stdout, value) = run(&[
+            "run",
+            "--runtime",
+            "franken-engine",
+            "--policy",
+            &profile,
+            "--console-only",
+            TRIAD_SCRIPT_NAME,
+        ])?;
+        let finished_at_utc = chrono::Utc::now().to_rfc3339();
+        if stdout != b"42\n" {
+            return Err(triad_error(name, "native startup output mismatch"));
+        }
+        if iteration >= scenario.warmup_iterations {
+            samples.push(RawMeasurement {
+                iteration: iteration - scenario.warmup_iterations,
+                value,
+                started_at_utc,
+                finished_at_utc,
+                source: "supervised_native_process_start_to_exit".to_string(),
+            });
+        }
+    }
+    Ok(samples)
+}
+
+/// One retained sample is the p99 of a batch of in-process GET handler calls
+/// including response encoding. The identity and zones are benchmark inputs.
+fn measured_fleet_status_p99_ms(iteration: u32) -> Result<f64, BenchRunError> {
+    #[cfg(feature = "control-plane")]
+    use crate::api as fleet_api;
+    #[cfg(not(feature = "control-plane"))]
+    use crate::cli_api as fleet_api;
+    use fleet_api::middleware::{AuthIdentity, AuthMethod, TraceContext};
+
+    let identity = AuthIdentity {
+        principal: "benchmark-operator".to_string(),
+        method: AuthMethod::BearerToken,
+        roles: vec!["operator".to_string()],
+    };
+    let mut latencies = Vec::with_capacity(1000);
+    for request in 1..=1000 {
+        let trace = TraceContext {
+            trace_id: format!("{iteration:016x}{request:016x}"),
+            span_id: format!("{request:016x}"),
+            trace_flags: 1,
+        };
+        let zone = format!("bench-zone-{}", request % 16);
+        let started = Instant::now();
+        let response = fleet_api::fleet_quarantine::handle_status(&identity, &trace, &zone)
+            .map_err(|error| triad_error("p99_request_latency", error.to_string()))?;
+        let encoded = serde_json::to_vec(&response)
+            .map_err(|error| triad_error("p99_request_latency", error.to_string()))?;
+        latencies.push(started.elapsed().as_secs_f64() * 1_000.0);
+        if !response.ok
+            || !crate::security::constant_time::ct_eq(&response.data.zone_id, &zone)
+            || encoded.is_empty()
+        {
+            return Err(triad_error("p99_request_latency", "invalid fleet response"));
+        }
+    }
+    order_statistic_quantile_ci(&latencies, 0.99)
+        .map(|estimate| estimate.point_ms)
+        .ok_or_else(|| triad_error("p99_request_latency", "invalid fleet latency sample"))
 }
 
 fn measured_strict_policy_bootstrap_ms(iteration: u32, rounds: u32) -> f64 {
@@ -2193,7 +2306,9 @@ pub fn run_default_suite_with_config_and_mode(
         BenchmarkEvidenceMode::FixtureOnly => BenchmarkSecurityControls::fixture_only(),
     };
     let sample_sets = match evidence_mode {
-        BenchmarkEvidenceMode::Measured => measured_sample_map(&selected, &security_controls)?,
+        BenchmarkEvidenceMode::Measured => {
+            measured_sample_map(&selected, &security_controls, &config.profile)?
+        }
         BenchmarkEvidenceMode::FixtureOnly => {
             fixture_measurement_sample_map(&selected, &config.timestamp_utc)
         }
@@ -2250,13 +2365,14 @@ pub fn render_human_summary(report: &BenchmarkReport) -> String {
 
     for scenario in &report.scenarios {
         lines.push(format!(
-            "  - {} [{}] mean={:.3} {} score={}/100 variance={:.2}%",
+            "  - {} [{}] mean={:.3} {} score={}/100 variance={:.2}% source={}",
             scenario.name,
             scenario.dimension,
             scenario.raw_value,
             scenario.unit,
             scenario.score,
-            scenario.variance_pct
+            scenario.variance_pct,
+            scenario.data_source.as_str()
         ));
     }
 
@@ -2801,13 +2917,24 @@ fn valid_triad_version(leg: TriadRuntimeLeg, version: &str) -> bool {
 }
 
 fn triad_command(
+    scenario: &str,
     program: &std::path::Path,
     workdir: &std::path::Path,
     environment: &BTreeMap<String, String>,
-) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
+) -> Result<std::process::Command, BenchRunError> {
+    // Resolution happens before staging the guest workspace. Refuse a new
+    // symlink target or a second PATH lookup at any subsequent invocation.
+    let executable = std::fs::canonicalize(program)
+        .map_err(|error| triad_error(scenario, format!("resolve benchmark executable: {error}")))?;
+    if !program.is_absolute() || executable != program || !executable.is_file() {
+        return Err(triad_error(
+            scenario,
+            "expected an absolute, resolved benchmark executable",
+        ));
+    }
+    let mut command = std::process::Command::new(executable);
     command.current_dir(workdir).env_clear().envs(environment);
-    command
+    Ok(command)
 }
 
 #[cfg(target_os = "linux")]
@@ -3065,7 +3192,7 @@ pub fn execute_triad_benchmark_with_limits(
         })?;
         std::fs::write(leg.workspace.join(TRIAD_SCRIPT_NAME), &spec.script_source)
             .map_err(|error| triad_error(&spec.name, format!("stage triad source: {error}")))?;
-        let mut command = triad_command(&leg.program, &leg.workspace, &environment);
+        let mut command = triad_command(&spec.name, &leg.program, &leg.workspace, &environment)?;
         command.arg("--version");
         let (output, _) =
             run_triad_process(&spec.name, leg.runtime, &mut command, deadline, limits)?;
@@ -3086,7 +3213,8 @@ pub fn execute_triad_benchmark_with_limits(
         leg.version = version.unwrap_or_default().to_string();
     }
     let native = &prepared[0];
-    let mut initialize = triad_command(&native.program, &native.workspace, &environment);
+    let mut initialize =
+        triad_command(&spec.name, &native.program, &native.workspace, &environment)?;
     initialize.env("XDG_STATE_HOME", &native_state_home);
     initialize.args(["init", "--profile", "balanced", "--out-dir", "."]);
     let (initialized, native_init_elapsed_ms) = run_triad_process(
@@ -3126,7 +3254,8 @@ pub fn execute_triad_benchmark_with_limits(
             let leg = &prepared[index];
             triad_remaining(&spec.name, deadline, limits)?;
             verify_triad_script(spec, &leg.workspace)?;
-            let mut command = triad_command(&leg.program, &leg.workspace, &environment);
+            let mut command =
+                triad_command(&spec.name, &leg.program, &leg.workspace, &environment)?;
             if leg.runtime == TriadRuntimeLeg::FrankenNode {
                 command.env("XDG_STATE_HOME", &native_state_home);
             }
@@ -3268,6 +3397,7 @@ mod tests {
             "adversarial_pass_rate",
             "migration_success_rate",
             "replay_bit_identity_rate",
+            "p99_request_latency",
         ] {
             assert_eq!(
                 scenario_data_source(fixture_scored),
@@ -3275,10 +3405,12 @@ mod tests {
                 "{fixture_scored} must be flagged fixture-inputs"
             );
         }
+        assert_eq!(
+            scenario_data_source("cold_start_latency"),
+            ScenarioDataSource::MeasuredPipeline
+        );
         for synthetic in [
             "secure-extension-heavy",
-            "cold_start_latency",
-            "p99_request_latency",
             "extension_overhead_ratio",
             "migration_scanner_throughput",
             "lockstep_harness_throughput",
@@ -4312,6 +4444,7 @@ mod tests {
         let summary = render_human_summary(&report);
         assert!(summary.contains("benchmark suite:"));
         assert!(summary.contains("cold_start_latency"));
+        assert!(summary.contains("source=fixture-inputs"));
         assert!(summary.contains("provenance_hash="));
         assert!(
             summary.contains("not ed25519-signed"),
@@ -4600,6 +4733,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn benchmark_invocation_rejects_retargeted_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let binary = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let alias = root.join("runtime");
+        std::os::unix::fs::symlink(&binary, &alias).unwrap();
+        let env = triad_environment("startup").unwrap();
+        assert!(triad_command("startup", &binary, &root, &env).is_ok());
+        assert!(triad_command("startup", &alias, &root, &env).is_err());
+        assert!(triad_command("startup", &root, &root, &env).is_err());
+    }
+
+    #[test]
+    fn measured_startup_rejects_invalid_policy_before_spawning() {
+        let mut config = SuiteConfig::with_defaults();
+        config.profile = "no-such-profile".to_string();
+        let error = run_default_suite_with_config(config, Some("cold_start_latency"))
+            .expect_err("invalid profile must not produce startup samples");
+        assert!(matches!(
+            error,
+            BenchRunError::ScenarioExecutionFailed { scenario, detail }
+                if scenario == "cold_start_latency" && detail.contains("invalid startup profile")
+        ));
+    }
+
+    #[test]
     fn test_measured_mode_rejects_disabled_security_controls() {
         let scenario = ScenarioDefinition {
             dimension: BenchmarkDimension::PerformanceUnderHardening,
@@ -4619,6 +4779,7 @@ mod tests {
                 revocation_freshness_enforced: true,
                 fixture_mode: false,
             },
+            "strict",
         )
         .expect_err("disabled sandbox must fail closed");
 
@@ -4640,9 +4801,12 @@ mod tests {
             scoring: ScoringConfig::lower_is_better(250.0, 1000.0),
         };
 
-        let err =
-            measured_samples_for_scenario(&scenario, &BenchmarkSecurityControls::measured_secure())
-                .expect_err("measured mode must enforce the sample floor");
+        let err = measured_samples_for_scenario(
+            &scenario,
+            &BenchmarkSecurityControls::measured_secure(),
+            "strict",
+        )
+        .expect_err("measured mode must enforce the sample floor");
 
         assert!(matches!(err, BenchRunError::InsufficientSamples { .. }));
     }
@@ -4665,9 +4829,12 @@ mod tests {
             scoring: ScoringConfig::lower_is_better(250.0, 1000.0),
         };
 
-        let err =
-            measured_samples_for_scenario(&scenario, &BenchmarkSecurityControls::measured_secure())
-                .expect_err("measured mode must cap warmup before executing workload");
+        let err = measured_samples_for_scenario(
+            &scenario,
+            &BenchmarkSecurityControls::measured_secure(),
+            "strict",
+        )
+        .expect_err("measured mode must cap warmup before executing workload");
 
         assert!(matches!(
             err,

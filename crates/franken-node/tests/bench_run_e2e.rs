@@ -281,6 +281,95 @@ fn assert_structured_error_response(stderr: &[u8]) -> Value {
     })
 }
 
+#[cfg(all(target_os = "linux", feature = "engine"))]
+#[test]
+fn subsystem_summary_measures_process_startup_and_fleet_status_batches() {
+    let dir = TempDir::new().unwrap();
+    let output = Command::cargo_bin("franken-node")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("FRANKEN_NODE_PROFILE", "strict")
+        .args([
+            "bench",
+            "run",
+            "--subsystem-summary",
+            "--scenario",
+            "cold_start_latency,p99_request_latency",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let artifact = dir
+        .path()
+        .join("artifacts/category_shift/latest_benchmark_summary.json");
+    let stored: Value = serde_json::from_slice(&std::fs::read(artifact).unwrap()).unwrap();
+    assert_eq!(stored, summary);
+    assert!(!dir.path().join(".franken-node").exists());
+    let scenarios = summary["scenarios"].as_array().unwrap();
+    assert_eq!(scenarios.len(), 2);
+    for (name, provider, source) in [
+        (
+            "cold_start_latency",
+            "measured-pipeline",
+            "supervised_native_process_start_to_exit",
+        ),
+        (
+            "p99_request_latency",
+            "fixture-inputs",
+            "in_process_fleet_status_json_p99_1000_requests",
+        ),
+    ] {
+        let row = scenarios.iter().find(|row| row["name"] == name).unwrap();
+        assert_eq!(row["data_source"], provider);
+        let samples = row["raw_samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 5);
+        let mut total = 0.0;
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(sample["iteration"], index);
+            assert_eq!(sample["source"], source);
+            let value = sample["value"].as_f64().unwrap();
+            assert!(value.is_finite() && value > 0.0);
+            total += value;
+        }
+        assert!((row["raw_value"].as_f64().unwrap() - total / 5.0).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn subsystem_startup_rejects_unknown_profile_and_preserves_previous_report() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("previous.json");
+    std::fs::write(&target, b"prior evidence").unwrap();
+    let output = Command::cargo_bin("franken-node")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("FRANKEN_NODE_PROFILE", "unknown-bench-profile")
+        .args([
+            "bench",
+            "run",
+            "--subsystem-summary",
+            "--scenario",
+            "cold_start_latency",
+            "--json",
+            "--output",
+            "previous.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failure["ok"], false);
+    assert!(failure["error"].as_str().unwrap().contains("profile"));
+    assert_eq!(std::fs::read(target).unwrap(), b"prior evidence");
+}
+
 #[test]
 fn bench_run_invalid_scenario_json_emits_error_report() {
     let mut command = Command::cargo_bin("franken-node").expect("franken-node binary");

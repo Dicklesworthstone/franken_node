@@ -5055,8 +5055,9 @@ pub struct BenchRunArgs {
     #[arg(long)]
     pub fixture_mode: bool,
 
-    /// Measure real in-process product subsystems and emit/write the doctor
-    /// `DR-BENCH-015` benchmark summary JSON (default path:
+    /// Measure supervised native process startup and in-process subsystems.
+    /// Fleet status p99 includes handler and JSON encoding time, excluding network I/O.
+    /// Write the doctor `DR-BENCH-015` benchmark summary JSON (default path:
     /// `artifacts/category_shift/latest_benchmark_summary.json`, or `--output`).
     #[arg(
         long,

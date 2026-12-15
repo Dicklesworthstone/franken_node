@@ -1350,6 +1350,10 @@ struct ScenarioSummary {
     raw_value: f64,
     score: u32,
     unit: String,
+    #[serde(default)]
+    data_source: Option<crate::tools::benchmark_suite::ScenarioDataSource>,
+    #[serde(default)]
+    raw_samples: Vec<crate::tools::benchmark_suite::RawMeasurement>,
 }
 
 #[derive(Debug)]
@@ -1460,6 +1464,8 @@ pub fn render_benchmark_summary_json(
                 raw_value: s.raw_value,
                 score: s.score,
                 unit: s.unit.clone(),
+                data_source: Some(s.data_source),
+                raw_samples: s.raw_samples.clone(),
             })
             .collect(),
         provenance_hash: report.provenance_hash.clone(),
