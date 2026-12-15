@@ -1599,9 +1599,25 @@ fn encode_bounded_native_session_payload<const PREFIX: usize>(
                     "native-session payload byte bound reached",
                 ));
             }
-            self.bytes
-                .try_reserve(bytes.len())
-                .map_err(io::Error::other)?;
+            let required = self.bytes.len() + bytes.len();
+            if required > self.bytes.capacity() {
+                // Serde writes a long unescaped string (notably base64) in
+                // one call and its closing quote separately. A growth to
+                // exactly `required` would immediately double the whole frame.
+                // Leave at most one pipe chunk of extra room for that field,
+                // retaining geometric growth for many small writes.
+                let tail = bytes.len().min(NATIVE_SESSION_PIPE_READ_BYTES);
+                let capacity = self
+                    .bytes
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(required.saturating_add(tail))
+                    .min(self.cap);
+                let additional = capacity - self.bytes.len();
+                self.bytes
+                    .try_reserve_exact(additional)
+                    .map_err(io::Error::other)?;
+            }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
@@ -32638,6 +32654,26 @@ exec "$2" pinned-worker-image"#,
                     format!("native-session frame payload exceeded {too_small} bytes")
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_session_frame_large_field_leaves_bounded_space_for_trailing_json() {
+        let large = "abcd".repeat(256 * 1024);
+        for value in [(&large, ""), (&large, "suffix\nwith \"quotes\"")] {
+            let payload = serde_json::to_vec(&value).unwrap();
+            let expected_len = NATIVE_SESSION_FRAME_HEADER_BYTES + payload.len();
+            for limit in [payload.len(), NATIVE_SESSION_MAX_RESPONSE_BYTES] {
+                let frame = encode_native_session_frame(&value, limit).unwrap();
+                assert_eq!(&frame[NATIVE_SESSION_FRAME_HEADER_BYTES..], payload);
+                assert_eq!(frame.len(), expected_len);
+                assert!(frame.capacity() - frame.len() <= NATIVE_SESSION_PIPE_READ_BYTES);
+                assert!(frame.capacity() <= NATIVE_SESSION_FRAME_HEADER_BYTES + limit);
+            }
+            let raw = encode_bounded_native_session_payload::<0>(&value, payload.len()).unwrap();
+            assert_eq!(raw.as_slice(), payload);
+            assert!(encode_native_session_frame(&value, payload.len() - 1).is_err());
         }
     }
 
