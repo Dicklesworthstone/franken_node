@@ -5,14 +5,15 @@
  * Manual-baseline protocol (bd-reality-20260820-w0fc6.2): performs the same
  * three duties as `franken-node migrate rewrite` using conventional regex/
  * walk codemods — (1) pin engines.node where missing, (2) normalize shell-
- * wrapped package scripts, (3) mechanically rewrite CommonJS require() calls
- * to ESM imports in .js sources. Deliberately NOT AST-based: that is the
- * point of a baseline pattern. Idempotent like the tooled path.
+ * wrapped package scripts, (3) qualify builtin specifiers while preserving
+ * the original module system. The timing harness independently compares
+ * the complete rewritten source trees after each pair of commands.
  */
 "use strict";
 
 const fs = require("fs");
 const path = require("path");
+const { isBuiltin } = require("module");
 
 const root = process.argv[2];
 if (!root) {
@@ -21,6 +22,32 @@ if (!root) {
 }
 
 let rewritten = 0;
+
+// Only rewrite simple static runtime invocations. Preserve environment
+// assignments and decline the whole chain when an entry needs manual review.
+function normalizeScript(command, dir) {
+  const segments = command.split(/(\s*&&\s*)/);
+  for (let i = 0; i < segments.length; i += 2) {
+    const match = /^((?:[A-Za-z_]\w*=[\w./-]+\s+)*)(node|bun)\s+([\w./-]+\.[cm]?[jt]s)$/.exec(segments[i]);
+    if (!match) return command;
+    const [, prefix, runtime, entry] = match;
+    if (/(?:^|\s)(?:NODE_OPTIONS|BUN_OPTIONS|NODE_PATH|LD_PRELOAD|DYLD_INSERT_LIBRARIES)=/.test(prefix)) {
+      return command;
+    }
+    if (entry.startsWith("-") || path.isAbsolute(entry) || entry.split("/").includes("..")) {
+      return command;
+    }
+    const file = fs.lstatSync(path.join(dir, entry), { throwIfNoEntry: false });
+    if (!file?.isFile()) return command;
+    const delimiter = runtime === "node" && i === segments.length - 1 ? " --" : "";
+    segments[i] = prefix + "franken-node run --console-only " + entry + delimiter;
+  }
+  return segments.join("");
+}
+
+function qualifyBuiltin(full, prefix, quote, name) {
+  return isBuiltin(name) ? prefix + quote + "node:" + name + quote : full;
+}
 
 function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -49,10 +76,10 @@ function walk(dir) {
         changed = true;
       }
       for (const [scriptName, command] of Object.entries(manifest.scripts || {})) {
-        if (typeof command === "string" && command.startsWith("NODE_OPTIONS=")) {
-          const bare = command.replace(/^NODE_OPTIONS=[^\s&|;]*\s+/, "");
-          if (bare !== command) {
-            manifest.scripts[scriptName] = bare;
+        if (typeof command === "string") {
+          const normalized = normalizeScript(command, dir);
+          if (normalized !== command) {
+            manifest.scripts[scriptName] = normalized;
             changed = true;
           }
         }
@@ -64,16 +91,16 @@ function walk(dir) {
       continue;
     }
 
-    if (ext === ".js") {
+    if (/^\.[cm]?[jt]s$/.test(ext)) {
       const raw = fs.readFileSync(full, "utf8");
       const updated = raw
         .replace(
-          /const\s+(\w+)\s*=\s*require\(\s*["']([^"']+)["']\s*\)/g,
-          "import * as $1 from \"$2\""
+          /^([ \t]*(?:(?:const|let|var)\s+(?:[\w$]+|\{[^}\n]+\})\s*=\s*)?require\(\s*)(["'])([\w/-]+)\2(?=\s*\))/gm,
+          qualifyBuiltin
         )
         .replace(
-          /module\.exports\s*=\s*\{([^}]*)\}/g,
-          "export {$1}"
+          /^([ \t]*(?:import|export)\s+(?:[^"'\n;]*?\bfrom\s+)?)(["'])([\w/-]+)\2/gm,
+          qualifyBuiltin
         );
       if (updated !== raw) {
         fs.writeFileSync(full, updated);

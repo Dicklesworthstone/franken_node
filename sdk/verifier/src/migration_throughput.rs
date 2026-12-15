@@ -98,6 +98,12 @@ pub struct CensusRun {
     pub baseline_commands_ms: Vec<u64>,
     /// Per-command baseline exit codes.
     pub baseline_exit_codes: Vec<i64>,
+    /// Digest of the rewritten source tree, absent on historical timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_tree_sha256: Option<String>,
+    /// Independently measured reference tree digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_tree_sha256: Option<String>,
 }
 
 /// One frozen input file of a fixture (path + content digest).
@@ -132,6 +138,34 @@ pub struct FixtureCensusEntry {
     pub baseline_median_ms: u64,
     /// Declared per-fixture velocity ratio in basis points.
     pub ratio_bp: u64,
+}
+
+impl FixtureCensusEntry {
+    fn rewrite_outputs_match(&self) -> bool {
+        let Some(digest) = self
+            .runs
+            .first()
+            .and_then(|r| r.tool_tree_sha256.as_deref())
+        else {
+            return false;
+        };
+        let expected = match self.expected_validate.as_str() {
+            "pass" => [0, 0, 0],
+            "fail_static_lockfile_missing" | "fail_risky_script" => [0, 0, 1],
+            _ => return false,
+        };
+        digest.strip_prefix(SHA256_PREFIX).is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) && self.runs.iter().all(|run| {
+            run.tool_tree_sha256.as_deref() == Some(digest)
+                && run.baseline_tree_sha256.as_deref() == Some(digest)
+                && run.tool_exit_codes == expected
+                && run.baseline_exit_codes == expected
+        })
+    }
 }
 
 /// Deterministic bootstrap CI95 of the velocity ratio, in basis points.
@@ -204,10 +238,11 @@ pub struct VerifiedThroughputDelta {
     pub velocity_ratio_bp: u64,
     /// The signed threshold the ratio is judged against, basis points.
     pub required_velocity_ratio_bp: u64,
-    /// Whether the verified ratio meets the signed threshold. Threshold
-    /// enforcement is caller policy (the CI gate fails below 3x); a
-    /// cryptographically sound below-threshold delta still verifies.
+    /// Matching outputs, 3x pooled and holdout velocity, and a lower CI95
+    /// endpoint above 1x are required. Historical timing still verifies.
     pub threshold_met: bool,
+    /// Equal source-tree digests and expected stage exits on every measured pair.
+    pub rewrite_tree_parity_verified: bool,
     /// Verified bootstrap CI95.
     pub bootstrap_ci95: BootstrapCi95,
     /// Number of census fixtures verified.
@@ -665,9 +700,21 @@ pub fn verify_throughput_delta(
     }
 
     // --- Recompute each census entry's aggregates from its runs ------------ //
+    let exact_trees = delta.protocol.contains("rewrite-tree-sha256/v1");
+    let check_trees = exact_trees
+        || census_entries
+            .iter()
+            .flat_map(|e| &e.runs)
+            .any(|run| run.tool_tree_sha256.is_some() || run.baseline_tree_sha256.is_some());
     let mut pooled_pairs: Vec<(u64, u64)> = Vec::new();
     let mut corpus_pairs: BTreeMap<String, String> = BTreeMap::new();
     for entry in &census_entries {
+        if check_trees && !entry.rewrite_outputs_match() {
+            return Err(MigrationThroughputError::CensusRecomputeMismatch {
+                fixture_id: entry.fixture_id.clone(),
+                detail: "rewrite tree digests or stage exits disagree".to_string(),
+            });
+        }
         let runs: Vec<(u64, u64)> = entry
             .runs
             .iter()
@@ -775,7 +822,11 @@ pub fn verify_throughput_delta(
     }
 
     // --- Threshold (caller policy, not an integrity failure) ---------------- //
-    let threshold_met = delta.velocity_ratio_bp >= delta.required_velocity_ratio_bp;
+    let threshold_met = exact_trees
+        && delta.required_velocity_ratio_bp == 30_000
+        && delta.velocity_ratio_bp >= delta.required_velocity_ratio_bp
+        && delta.holdout_ratio_bp >= 30_000
+        && delta.bootstrap_ci95.ci95_low_bp > 10_000;
     let mut event_codes = vec![
         FN_VSDK_MIGTP_RECOMPUTE_START.to_string(),
         FN_VSDK_MIGTP_CENSUS_RECOMPUTED.to_string(),
@@ -789,6 +840,7 @@ pub fn verify_throughput_delta(
         velocity_ratio_bp: delta.velocity_ratio_bp,
         required_velocity_ratio_bp: delta.required_velocity_ratio_bp,
         threshold_met,
+        rewrite_tree_parity_verified: exact_trees,
         bootstrap_ci95: delta.bootstrap_ci95,
         fixture_count: census_entries.len(),
         holdout_ratio_bp: delta.holdout_ratio_bp,

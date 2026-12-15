@@ -21,6 +21,24 @@ spec.loader.exec_module(mod)
 
 
 class TestGateConstants(TestCase):
+    def test_fast_median_alone_cannot_qualify_migration(self) -> None:
+        entry = next(item for item in mod.SECTION_ENTRIES if item.bead == "bd-3agp")
+        metrics = dict(overall_velocity_ratio=3.25, required_velocity_ratio=3.0,
+                       holdout_ratio_bp=30_000, ci95_low_bp=10_001,
+                       rewrite_tree_parity_verified=True)
+        payload = {"verdict": "PASS", "computed": metrics}
+        self.assertTrue(mod.extract_quantitative_target(entry, payload, {})["pass"])
+        for delta in (
+            {"holdout_ratio_bp": 29_999},
+            {"ci95_low_bp": 10_000},
+            {"rewrite_tree_parity_verified": False},
+            {"required_velocity_ratio": 2.99},
+        ):
+            bad = dict(payload, computed=dict(metrics, **delta))
+            self.assertFalse(mod.extract_quantitative_target(entry, bad, {})["pass"])
+        failed = dict(payload, verdict="FAIL")
+        self.assertFalse(mod.extract_quantitative_target(entry, failed, {})["pass"])
+
     def test_ids(self) -> None:
         self.assertEqual(mod.BEAD_ID, "bd-z7bt")
         self.assertEqual(mod.SECTION, "13")

@@ -25,7 +25,8 @@ run is two implementations agreeing. It fails closed when:
 * the holdout contract (exactly one holdout fixture) is violated;
 * any constructed Feb 2026 archetype ID (bd-3agp's fictional
   ``cohort-*-001`` cohort) appears in the cohort;
-* the velocity ratio is below the signed 3.0x threshold.
+* overall or holdout velocity is below 3.0x, or the CI95 lower bound is at most 1x;
+* equal postimages and expected command exits are missing from any timed pair.
 
 The constructed Feb 2026 report (artifacts/13/migration_velocity_report.json)
 is NOT evidence and is no longer read by this gate (bd-reality-20260820-w0fc6.2).
@@ -292,6 +293,27 @@ def _strict_ints(text: str) -> Any:
     return json.loads(text, parse_float=no_float, parse_constant=no_float)
 
 
+def _rewrite_outputs_match(entry: dict) -> bool:
+    runs = entry.get("runs", [])
+    outcome = entry.get("expected_validate")
+    if not runs or outcome not in ("pass", "fail_static_lockfile_missing", "fail_risky_script"):
+        return False
+    expected = [0, 0, int(outcome != "pass")]
+    digest = runs[0].get("tool_tree_sha256")
+    return (
+        isinstance(digest, str)
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is not None
+        and all(
+            run.get("tool_tree_sha256") == run.get("baseline_tree_sha256") == digest
+            and all(
+                codes == expected and all(type(code) is int for code in codes)
+                for codes in (run.get("tool_exit_codes"), run.get("baseline_exit_codes"))
+            )
+            for run in runs
+        )
+    )
+
+
 def run_checks(summary_path: Path = SUMMARY, evidence_path: Path = EVIDENCE) -> dict:
     CHECKS.clear()
     EVENTS.clear()
@@ -333,6 +355,13 @@ def run_checks(summary_path: Path = SUMMARY, evidence_path: Path = EVIDENCE) -> 
     if not _check("census fixtures list", isinstance(fixtures, list) and len(fixtures) > 0):
         return _verdict("FAIL", "MTP-004", "census fixtures missing or empty")
 
+    exact_trees = "rewrite-tree-sha256/v1" in str(summary.get("protocol", ""))
+    trees_match = all(_rewrite_outputs_match(entry) for entry in fixtures)
+    _check(
+        "matching rewritten trees and expected stage exits on every run",
+        exact_trees and trees_match,
+        "verified" if exact_trees and trees_match else "missing or unequal rewrite evidence",
+    )
     corpus_pairs: list = []
     pooled: list = []
     per_fixture_ok = True
@@ -398,11 +427,13 @@ def run_checks(summary_path: Path = SUMMARY, evidence_path: Path = EVIDENCE) -> 
         recomputed_ratio == int(summary.get("velocity_ratio_bp", -1)),
         f"declared={summary.get('velocity_ratio_bp')}, recomputed={recomputed_ratio}",
     )
+    ci_low_bp = 0
     try:
         ci = summary.get("bootstrap_ci95", {})
         recomputed_ci = _bootstrap_ci_bp(
             pooled, int(ci.get("resamples", 0)), int(ci.get("seed", 0))
         )
+        ci_low_bp = recomputed_ci["ci95_low_bp"]
         ci_ok = (
             recomputed_ci["ci95_low_bp"] == int(ci.get("ci95_low_bp", -1))
             and recomputed_ci["ci95_high_bp"] == int(ci.get("ci95_high_bp", -1))
@@ -424,10 +455,16 @@ def run_checks(summary_path: Path = SUMMARY, evidence_path: Path = EVIDENCE) -> 
         f"ratio_bp={recomputed_ratio}, required_bp={required}",
     )
     holdout_entry = next((entry for entry in fixtures if entry.get("role") == "holdout"), None)
+    holdout_ratio = int(holdout_entry.get("ratio_bp", 0)) if holdout_entry else 0
     holdout_ok = _check(
         "holdout ratio matches census",
         bool(holdout_entry)
         and int(summary.get("holdout_ratio_bp", -1)) == int(holdout_entry.get("ratio_bp", -2)),
+    )
+    qualifies = _check(
+        "holdout >= 3x and CI95 lower bound > 1x",
+        holdout_ratio >= REQUIRED_HOLDOUT_RATIO_BP and ci_low_bp > 10_000,
+        f"holdout_ratio_bp={holdout_ratio}, ci95_low_bp={ci_low_bp}",
     )
     _check(
         "measured runs recorded",
@@ -437,10 +474,10 @@ def run_checks(summary_path: Path = SUMMARY, evidence_path: Path = EVIDENCE) -> 
 
     trace = str(summary.get("corpus_digest", ""))[:16] or _trace_id(summary)
     _event("MTP-001", trace, f"Live velocity metrics recomputed (ratio_bp={recomputed_ratio}).")
-    if ratio_ok and threshold_ok:
-        _event("MTP-002", trace, "Velocity threshold met (>= 3x).")
+    if ratio_ok and threshold_ok and qualifies and all(c["pass"] for c in CHECKS):
+        _event("MTP-002", trace, "Velocity and confidence thresholds met.")
     else:
-        _event("MTP-003", trace, "Velocity threshold breached or mispinned (< 3x).")
+        _event("MTP-003", trace, "Velocity, confidence or evidence checks failed.")
     if signature_ok and frozen_ok and holdout_ok:
         _event("MTP-004", trace, "Signature, frozen-input, and holdout contracts verified.")
     else:
@@ -451,6 +488,11 @@ def run_checks(summary_path: Path = SUMMARY, evidence_path: Path = EVIDENCE) -> 
         "required_velocity_ratio": required / 10_000.0,
         "ratio_bp": recomputed_ratio,
         "required_ratio_bp": required,
+        "holdout_ratio_bp": holdout_ratio,
+        "ci95_low_bp": ci_low_bp,
+        "rewrite_tree_parity_verified": (
+            exact_trees and trees_match and signature_ok and declared_corpus == recomputed_corpus
+        ),
     }
     return _verdict("PASS" if all(c["pass"] for c in CHECKS) else "FAIL", "", "", computed=computed)
 
@@ -510,15 +552,18 @@ def self_test() -> bool:
     private, public_hex = _harness_keys()
 
     def make_pair(ratio_tool: int, ratio_baseline: int) -> tuple[dict, dict]:
+        tree = _sha256_prefixed(b"rewrite-tree-sha256/v1", _canonical_bytes({"dir": None}))
         runs = [
             {
                 "run_index": index,
                 "tool_ms": ratio_tool + index,
-                "tool_commands_ms": [ratio_tool, ratio_tool, ratio_tool],
+                "tool_commands_ms": [1, ratio_tool - 2, index + 1],
                 "tool_exit_codes": [0, 0, 0],
+                "tool_tree_sha256": tree,
                 "baseline_ms": ratio_baseline + index,
-                "baseline_commands_ms": [ratio_baseline, ratio_baseline, ratio_baseline],
+                "baseline_commands_ms": [1, ratio_baseline - 2, index + 1],
                 "baseline_exit_codes": [0, 0, 0],
+                "baseline_tree_sha256": tree,
             }
             for index in range(5)
         ]
@@ -545,7 +590,7 @@ def self_test() -> bool:
         unsigned = {
             "schema_version": MIGTP_SCHEMA,
             "generated_at": "1970-01-01T00:00:00Z",
-            "protocol": "self-test",
+            "protocol": "self-test rewrite-tree-sha256/v1",
             "required_velocity_ratio_bp": REQUIRED_VELOCITY_RATIO_BP,
             "velocity_ratio_bp": _ratio_bp(pooled_baseline, pooled_tool),
             "median_baseline_ms": pooled_baseline,
@@ -573,7 +618,7 @@ def self_test() -> bool:
         evidence = {
             "schema_version": MIGTP_EVIDENCE_SCHEMA,
             "generated_at": "1970-01-01T00:00:00Z",
-            "protocol": "self-test",
+            "protocol": "self-test rewrite-tree-sha256/v1",
             "fixtures": fixtures,
         }
         return unsigned, evidence

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import runpy
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -41,6 +44,59 @@ class CohortRegistryTests(unittest.TestCase):
     def test_baseline_scripts_exist(self) -> None:
         for name in ("baseline_audit.cjs", "baseline_rewrite.cjs", "baseline_validate.cjs"):
             assert (ROOT / "scripts" / "migration_baseline" / name).is_file()
+
+
+class RewriteEquivalenceTests(unittest.TestCase):
+    def test_reference_preserves_commonjs_and_qualifies_builtin_specifiers(self) -> None:
+        runtime = shutil.which("node") or shutil.which("bun")
+        self.assertIsNotNone(runtime, "reference codemods require Node or Bun")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "main.js"
+            source.write_text(
+                'const Handler = require("events").EventEmitter;\n'
+                'const local = require("./events");\nmodule.exports = { Handler };\n'
+            )
+            module = root / "read.mjs"
+            module.write_text('import { join } from "path";\n')
+            manifest = root / "package.json"
+            manifest.write_text(json.dumps({"scripts": {
+                "start": "NODE_ENV=dev node main.js && bun read.mjs",
+                "keep": "NODE_OPTIONS=--trace-warnings node main.js",
+                "missing": "node absent.js",
+            }}))
+            command = [runtime, str(mod.BASELINE_DIR / "baseline_rewrite.cjs"), tmp]
+            subprocess.run(command, check=True, capture_output=True)
+            assert source.read_text() == (
+                'const Handler = require("node:events").EventEmitter;\n'
+                'const local = require("./events");\nmodule.exports = { Handler };\n'
+            )
+            assert module.read_text() == 'import { join } from "node:path";\n'
+            scripts = json.loads(manifest.read_text())["scripts"]
+            assert scripts["keep"] == "NODE_OPTIONS=--trace-warnings node main.js"
+            assert scripts["missing"] == "node absent.js"
+            assert scripts["start"] == (
+                "NODE_ENV=dev franken-node run --console-only main.js && "
+                "franken-node run --console-only read.mjs"
+            )
+            assert json.loads(subprocess.check_output(command))["rewritten"] == 0
+
+    def test_unknown_files_and_exit_mismatches_refuse_a_pair(self) -> None:
+        fixture = {"fixture_id": "project", "expected_validate": "fail_risky_script"}
+        expected = [0, 0, 1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.js").write_text("console.log(1)")
+            original = mod.rewrite_tree_digest(root, tool=False)
+            (root / ".migrate-backup").mkdir()
+            assert mod.rewrite_tree_digest(root, tool=True) == original
+            (root / ".rewrite-stage-leftover").write_text("scratch")
+            changed = mod.rewrite_tree_digest(root, tool=True)
+            with self.assertRaisesRegex(ValueError, "trees differ"):
+                mod.verify_rewrite_pair(fixture, expected, expected, original, changed)
+            for exits in ([0, 1, 1], [0, 0, 0], [False, False, True]):
+                with self.assertRaisesRegex(ValueError, "expected"):
+                    mod.verify_rewrite_pair(fixture, exits, expected, original, original)
 
 
 class MathTests(unittest.TestCase):

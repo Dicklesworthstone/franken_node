@@ -123,6 +123,22 @@ class SignatureTests(unittest.TestCase):
 
 
 class GateCliTests(unittest.TestCase):
+    def test_every_pair_requires_deterministic_images_and_exact_stage_exits(self) -> None:
+        digest = "sha256:" + "3" * 64
+        run = dict(tool_tree_sha256=digest, baseline_tree_sha256=digest,
+                   tool_exit_codes=[0, 0, 1], baseline_exit_codes=[0, 0, 1])
+        entry = dict(runs=[run, run.copy()], expected_validate="fail_risky_script")
+        assert mod._rewrite_outputs_match(entry)
+        assert not mod._rewrite_outputs_match(dict(entry, expected_validate="unknown"))
+        for delta in (
+            {"tool_tree_sha256": None},
+            {"baseline_tree_sha256": "sha256:" + "b" * 64},
+            {"tool_tree_sha256": "different", "baseline_tree_sha256": "different"},
+            {"tool_exit_codes": [0, 1, 1]},
+            {"baseline_exit_codes": [False, False, True]},
+        ):
+            assert not mod._rewrite_outputs_match(dict(entry, runs=[run, dict(run, **delta)]))
+
     def test_external_measurement_requires_both_files_and_checks_the_supplied_pair(self) -> None:
         command = [sys.executable, str(SCRIPT), "--json", "--throughput-summary", str(mod.SUMMARY)]
         partial = subprocess.run(command, capture_output=True, text=True, timeout=120)

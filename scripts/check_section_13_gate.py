@@ -410,11 +410,24 @@ def extract_quantitative_target(entry: SectionEntry, script_payload: dict[str, A
     if entry.bead == "bd-3agp":
         measured = computed.get("overall_velocity_ratio")
         required = computed.get("required_velocity_ratio")
-        if isinstance(measured, (int, float)) and isinstance(required, (int, float)):
+        if type(measured) in (int, float) and type(required) in (int, float):
+            holdout = computed.get("holdout_ratio_bp")
+            lower = computed.get("ci95_low_bp")
+            parity = computed.get("rewrite_tree_parity_verified") is True
             result["measured"] = float(measured)
             result["required"] = float(required)
-            result["pass"] = float(measured) >= float(required)
-            result["detail"] = f"ratio={measured} required={required}"
+            result["pass"] = (
+                script_payload.get("verdict") == "PASS"
+                and parity
+                and required == 3.0
+                and measured >= required
+                and type(holdout) is int and holdout >= 30_000
+                and type(lower) is int and lower > 10_000
+            )
+            result["detail"] = (
+                f"ratio={measured} required={required} holdout_bp={holdout} "
+                f"ci95_low_bp={lower} matching_trees={parity}"
+            )
         return result
 
     if entry.bead == "bd-3cpa":

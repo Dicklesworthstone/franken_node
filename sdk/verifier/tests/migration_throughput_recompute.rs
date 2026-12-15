@@ -75,7 +75,23 @@ fn committed_delta_verifies_under_the_harness_anchor() {
     assert_eq!(verified.fixture_count, EXPECTED_FIXTURES.len());
     // Threshold enforcement is CI-gate policy; the verifier only reports it
     // consistently with the verified numbers.
-    let expected_threshold_met = verified.velocity_ratio_bp >= verified.required_velocity_ratio_bp;
+    let evidence: Value = serde_json::from_slice(&evidence_bytes()).unwrap();
+    let trees_recorded = evidence["fixtures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|fixture| {
+            fixture["runs"].as_array().unwrap().iter().all(|run| {
+                run["tool_tree_sha256"].is_string()
+                    && run["tool_tree_sha256"] == run["baseline_tree_sha256"]
+            })
+        });
+    assert_eq!(verified.rewrite_tree_parity_verified, trees_recorded);
+    let expected_threshold_met = trees_recorded
+        && verified.velocity_ratio_bp >= 30_000
+        && verified.required_velocity_ratio_bp == 30_000
+        && verified.holdout_ratio_bp >= 30_000
+        && verified.bootstrap_ci95.ci95_low_bp > 10_000;
     assert_eq!(verified.threshold_met, expected_threshold_met);
     assert_eq!(
         verified
@@ -141,6 +157,24 @@ fn committed_delta_pins_the_fixture_contract() {
             .is_some_and(|path| path.contains("holdout_worker_service"))),
         "holdout input digests must reference the holdout fixture files"
     );
+}
+
+#[test]
+fn mismatched_rewritten_trees_are_rejected_before_digest_replay() {
+    let mut census: Value = serde_json::from_slice(&evidence_bytes()).unwrap();
+    let run = &mut census["fixtures"][0]["runs"][0];
+    run["tool_tree_sha256"] = Value::from(format!("sha256:{}", "a".repeat(64)));
+    run["baseline_tree_sha256"] = Value::from(format!("sha256:{}", "b".repeat(64)));
+    let result = verify_throughput_delta(
+        &delta_bytes(),
+        &serde_json::to_vec(&census).unwrap(),
+        &ThroughputTrustAnchor::HarnessDefault,
+    );
+    assert!(matches!(
+        result,
+        Err(MigrationThroughputError::CensusRecomputeMismatch { detail, .. })
+            if detail.contains("rewrite tree")
+    ));
 }
 
 #[test]

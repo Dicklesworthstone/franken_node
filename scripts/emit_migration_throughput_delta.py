@@ -140,7 +140,9 @@ PROTOCOL_TEXT = (
     "audit, engines/script/module-syntax rewrite, static validation — on identical "
     "fresh copies of each frozen fixture. Both sides get 1 warmup then N measured "
     "runs; wall-clock ns around each spawned command; pipeline ms is the sum of "
-    "its three commands. velocity_ratio_bp = round(median(baseline_ms)*10000/"
+    "its three commands. rewrite-tree-sha256/v1 compares every rewritten path "
+    "and file digest outside the timed interval, excluding private tool backups. "
+    "velocity_ratio_bp = round(median(baseline_ms)*10000/"
     "median(tooled_ms)) over all cohort+holdout runs. Minutes are never invented: "
     "every row is a measured wall-clock sample committed in the evidence census."
 )
@@ -394,6 +396,45 @@ def fixture_input_files(rel: str) -> list:
     return files
 
 
+def rewrite_tree_digest(project: Path, *, tool: bool) -> str:
+    """Commit to the entire output tree, including empty directories and unexpected files."""
+    inventory = {}
+    for path in project.rglob("*"):
+        rel = path.relative_to(project)
+        if tool and rel.parts[0] == ".migrate-backup":
+            continue
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError(f"unsupported rewrite output: {rel}")
+        inventory[rel.as_posix()] = (
+            None if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+    if not inventory:
+        raise ValueError("empty rewrite output")
+    return sha256_prefixed(b"rewrite-tree-sha256/v1", canonical_bytes(inventory))
+
+
+def verify_rewrite_pair(
+    fixture: dict, tool_exits: list, baseline_exits: list, tool_tree: str, baseline_tree: str
+) -> None:
+    outcome = fixture["expected_validate"]
+    if outcome not in ("pass", "fail_static_lockfile_missing", "fail_risky_script"):
+        raise ValueError(f"unknown validation outcome: {outcome}")
+    expected = [0, 0, int(outcome != "pass")]
+    if any(
+        codes != expected or any(type(code) is not int for code in codes)
+        for codes in (tool_exits, baseline_exits)
+    ):
+        raise ValueError(
+            f"{fixture['fixture_id']}: expected {expected}, got {tool_exits} and {baseline_exits}"
+        )
+    if (
+        not isinstance(tool_tree, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", tool_tree)
+        or tool_tree != baseline_tree
+    ):
+        raise ValueError(f"{fixture['fixture_id']}: rewritten project trees differ")
+
+
 def run_command(command: list) -> tuple[int, int]:
     """Run one command; return (wall_ms, exit_code)."""
     start = time.perf_counter_ns()
@@ -496,7 +537,7 @@ def equivalence_pass(binary: Path, runtime: str, fixture: dict, label: str) -> d
         timeout=300,
     )
     base_audit_out = parse_json_output(base_audit.stdout)
-    subprocess.run(
+    base_rewrite = subprocess.run(
         [runtime, str(BASELINE_DIR / "baseline_rewrite.cjs"), str(base_project)],
         capture_output=True,
         timeout=300,
@@ -508,6 +549,15 @@ def equivalence_pass(binary: Path, runtime: str, fixture: dict, label: str) -> d
     )
     base_validate_out = parse_json_output(base_validate.stdout)
 
+    tool_tree = rewrite_tree_digest(tool_project, tool=True)
+    baseline_tree = rewrite_tree_digest(base_project, tool=False)
+    verify_rewrite_pair(
+        fixture,
+        [audit_done.returncode, rewrite_done.returncode, validate_done.returncode],
+        [base_audit.returncode, base_rewrite.returncode, base_validate.returncode],
+        tool_tree,
+        baseline_tree,
+    )
     shutil.rmtree(tool_project, ignore_errors=True)
     shutil.rmtree(base_project, ignore_errors=True)
 
@@ -521,7 +571,9 @@ def equivalence_pass(binary: Path, runtime: str, fixture: dict, label: str) -> d
         "audit_summary_matches": audit_summary_matches,
         "validate_status_parity": validate_status_parity,
         "tool_rewrites_applied": int((rewrite_out or {}).get("rewrites_applied", 0)),
-        "baseline_rewrites": None,  # filled by caller when available
+        "baseline_rewrites": (parse_json_output(base_rewrite.stdout) or {}).get("rewritten"),
+        "tool_tree_sha256": tool_tree,
+        "baseline_tree_sha256": baseline_tree,
         "tool_summary": tool_summary,
         "baseline_summary": base_summary,
         "tool_validate_status": tool_status,
@@ -550,11 +602,14 @@ def measure_fixture(
             SCRATCH_DIR / f"run-{run_label}" / "rollback_plan.json"
         ).relative_to(ROOT)
         tool_timings, tool_exits = tooled_pipeline(binary, tool_project, rollback_rel)
+        tool_tree = rewrite_tree_digest(tool_project, tool=True)
         shutil.rmtree(tool_project, ignore_errors=True)
 
         base_project = Path(tempfile.mkdtemp(prefix="migtp-run-base-"))
         copy_fixture(ROOT / rel, base_project)
         base_timings, base_exits = baseline_pipeline(runtime, base_project)
+        baseline_tree = rewrite_tree_digest(base_project, tool=False)
+        verify_rewrite_pair(fixture, tool_exits, base_exits, tool_tree, baseline_tree)
         shutil.rmtree(base_project, ignore_errors=True)
 
         if not is_warmup:
@@ -564,9 +619,11 @@ def measure_fixture(
                     "tool_ms": sum(tool_timings),
                     "tool_commands_ms": tool_timings,
                     "tool_exit_codes": tool_exits,
+                    "tool_tree_sha256": tool_tree,
                     "baseline_ms": sum(base_timings),
                     "baseline_commands_ms": base_timings,
                     "baseline_exit_codes": base_exits,
+                    "baseline_tree_sha256": baseline_tree,
                 }
             )
 
@@ -613,6 +670,8 @@ def build_artifacts(
     provenance: dict | None = None,
 ) -> tuple:
     assert_no_constructed_ids(fixture_entries)
+    if set(equivalences) != {entry["fixture_id"] for entry in fixture_entries}:
+        raise ValueError("equivalence checks must cover the measured fixtures")
     for fixture_id, equivalence in equivalences.items():
         if not (
             equivalence["audit_summary_matches"] and equivalence["validate_status_parity"]
@@ -625,7 +684,16 @@ def build_artifacts(
 
     pooled_pairs = []
     for entry in fixture_entries:
+        expected_tree = equivalences[entry["fixture_id"]]["tool_tree_sha256"]
+        if expected_tree != equivalences[entry["fixture_id"]]["baseline_tree_sha256"]:
+            raise ValueError(f"{entry['fixture_id']}: equivalence trees differ")
         for run in entry["runs"]:
+            verify_rewrite_pair(
+                entry, run["tool_exit_codes"], run["baseline_exit_codes"],
+                run["tool_tree_sha256"], run["baseline_tree_sha256"],
+            )
+            if run["tool_tree_sha256"] != expected_tree:
+                raise ValueError(f"{entry['fixture_id']}: inconsistent rewrite output across runs")
             pooled_pairs.append((run["tool_ms"], run["baseline_ms"]))
 
     pooled_tool = median_int([pair[0] for pair in pooled_pairs])
@@ -1985,7 +2053,11 @@ def main() -> int:
     SUMMARY_PATH.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     EVIDENCE_PATH.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
 
-    passed = summary["velocity_ratio_bp"] >= REQUIRED_VELOCITY_RATIO_BP
+    passed = (
+        summary["velocity_ratio_bp"] >= REQUIRED_VELOCITY_RATIO_BP
+        and summary["holdout_ratio_bp"] >= REQUIRED_VELOCITY_RATIO_BP
+        and summary["bootstrap_ci95"]["ci95_low_bp"] > 10_000
+    )
     if args.json_output:
         print(
             json.dumps(
