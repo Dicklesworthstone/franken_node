@@ -10,10 +10,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import random
 import shutil
 import stat
+import statistics
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -308,6 +311,11 @@ def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
     )
     assert out_file.is_file()
     report = json.loads(result.stdout)
+    assert json.loads(out_file.read_bytes()) == report
+    written_at = datetime.strptime(report["generated_at_utc"], "%Y-%m-%dT%H:%M:%SZ")
+    assert written_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
+    assert report["bootstrap_resamples"] == 2000
+    assert report["bootstrap_seed"] == 20260924
     assert set(report["workloads"]) == {
         "hello",
         "json_roundtrip",
@@ -318,6 +326,7 @@ def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
     }
     for wname, entry in report["workloads"].items():
         assert entry["verdict"] in ("PASS", "FAIL"), f"{wname} unexpectedly {entry}"
+        assert entry["node_exit_code"] == entry["franken_exit_code"] == 0
         fn_rt = entry["runtimes"]["franken-node"]
         assert fn_rt["cold_start_ms"] > 0.0
         assert fn_rt["warm_dispatch"]["p50_ms"] > 0.0
@@ -327,10 +336,29 @@ def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
         if report["host"]["bun_available"]:
             assert "bun" in entry["runtimes"]
             assert "bun_median_ms" in entry
+        # Reconstruct the percentile endpoints using only the published
+        # samples and resampling parameters, including sub-microsecond data.
+        for incumbent, interval in [
+            ("node", "ratio_ci95"), ("bun", "franken_vs_bun_ratio_ci95"),
+        ]:
+            if incumbent == "bun" and not report["host"]["bun_available"]:
+                continue
+            observed = entry["franken_samples_ms"]
+            reference = entry[f"{incumbent}_samples_ms"]
+            assert len(observed) == len(reference) == entry["runs"]
+            rng = random.Random(report["bootstrap_seed"])
+            ratios = sorted(
+                statistics.median(rng.choices(observed, k=entry["runs"]))
+                / statistics.median(rng.choices(reference, k=entry["runs"]))
+                for _ in range(report["bootstrap_resamples"])
+            )
+            assert entry[interval] == [ratios[49], ratios[1949]]
     assert report["workloads"]["loopback_http"]["node_stdout"] == "loopback-bench-ok:42"
     assert report["workloads"]["require_pkg"]["node_stdout"].startswith("fnv1a:")
-    if "signature" in report:
+    if importlib.util.find_spec("cryptography") is not None:
         assert bench.verify_report_ed25519(report) is True
+        redated = dict(report, generated_at_utc="2000-01-01T00:00:00Z")
+        assert bench.verify_report_ed25519(redated) is False
 
 
 def test_franken_engine_commit_override_and_rejection(tmp_path):

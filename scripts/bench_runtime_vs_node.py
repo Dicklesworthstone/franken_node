@@ -47,6 +47,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -806,6 +807,7 @@ def _measure_in(
         _, _, candidate = cold_runs["franken-node"]
         entry: dict[str, Any] = {
             "node_stdout": reference.stdout.decode(errors="replace").strip(),
+            "node_exit_code": reference.returncode,
             "franken_stdout": candidate.stdout.decode(errors="replace").strip(),
             "franken_exit_code": candidate.returncode,
         }
@@ -893,9 +895,11 @@ def _measure_in(
                 "median_ratio": round(
                     median_ratio(samples_ms["franken-node"], samples_ms["node"]), 4
                 ),
-                "ratio_ci95": [round(ci_low, 4), round(ci_high, 4)],
-                "node_samples_ms": [round(s, 3) for s in samples_ms["node"]],
-                "franken_samples_ms": [round(s, 3) for s in samples_ms["franken-node"]],
+                # Preserve the inputs used by the bootstrap. Even one
+                # microsecond of rounding can change a boundary decision.
+                "ratio_ci95": [ci_low, ci_high],
+                "node_samples_ms": samples_ms["node"],
+                "franken_samples_ms": samples_ms["franken-node"],
                 "runtimes": runtimes_summary,
                 "verdict": workload_verdict(ci_high),
             }
@@ -907,7 +911,7 @@ def _measure_in(
             entry.update(
                 {
                     "bun_median_ms": round(statistics.median(samples_ms["bun"]), 3),
-                    "bun_samples_ms": [round(s, 3) for s in samples_ms["bun"]],
+                    "bun_samples_ms": samples_ms["bun"],
                     "franken_vs_bun_median_ratio": round(
                         median_ratio(samples_ms["franken-node"], samples_ms["bun"]), 4
                     ),
@@ -1062,6 +1066,10 @@ def main() -> int:
                 report["bun_verdict"] = (
                     "ERROR" if report["verdict"] == "ERROR" else bun_speed_verdict(report["workloads"])
                 )
+            # Readers must be able to check freshness on the signed report.
+            report["generated_at_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            report["bootstrap_seed"] = BOOTSTRAP_SEED
+            report["bootstrap_resamples"] = BOOTSTRAP_RESAMPLES
             effective_key = signing_key_bytes if signing_key_bytes is not None else workspace_key
             if effective_key is not None:
                 sig = sign_report_ed25519(report, effective_key)

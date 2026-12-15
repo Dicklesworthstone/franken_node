@@ -15,6 +15,7 @@ Exercises:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from scripts import bench_runtime_vs_node as bench
 from scripts import check_oracle_close_condition as oracle_cc
 from scripts import check_section_14_gate as s14
 
@@ -119,6 +121,7 @@ def run_e2e(
             str(ROOT / "scripts" / "bench_runtime_vs_node.py"),
             "--bin",
             str(binary),
+            "--require-bun",
             "--runs",
             str(bench_runs),
             "--warmup",
@@ -130,12 +133,12 @@ def run_e2e(
         bench_proc = _run(bench_cmd, timeout=300)
         # bench_runtime_vs_node.py exits 1 when HC-003 workloads exceed 1.10x (a real loss!),
         # and exits 0 if all pass; exit 2 indicates execution error.
-        live_bench_json = json.loads(live_bench_raw_path.read_text(encoding="utf-8"))
-        live_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        live_bench_dated = dict(live_bench_json)
-        live_bench_dated["generated_at_utc"] = live_ts
-        live_bench_dated_path = tmp_dir / "live_runtime_vs_node_dated.json"
-        live_bench_dated_path.write_text(json.dumps(live_bench_dated, indent=2) + "\n", encoding="utf-8")
+        # Both readers must see the exact file emitted by the benchmark.
+        # Adding a timestamp here would invalidate its Ed25519 signature.
+        live_bytes = live_bench_raw_path.read_bytes()
+        live_bench_json = json.loads(live_bytes)
+        live_digest = "sha256:" + hashlib.sha256(live_bytes).hexdigest()
+        signature_verified = bench.verify_report_ed25519(live_bench_json)
 
         # Independently recompute live interleaved benchmark via family CLI reader & Section 14 gate
         fam_cli_cmd = [
@@ -143,7 +146,7 @@ def run_e2e(
             str(ROOT / "scripts" / "check_performance_hardening_metrics.py"),
             "--json",
             "--measured-input",
-            str(live_bench_dated_path),
+            str(live_bench_raw_path),
             "--allow-published-loss",
         ]
         fam_cli_proc = _run(fam_cli_cmd, timeout=60)
@@ -155,7 +158,7 @@ def run_e2e(
             str(ROOT / "scripts" / "check_section_14_gate.py"),
             "--no-exec",
             "--perf-input",
-            str(live_bench_dated_path),
+            str(live_bench_raw_path),
             "--allow-published-loss",
             "--json",
         ]
@@ -166,7 +169,19 @@ def run_e2e(
         stage2_pass = (
             bench_proc.returncode in (0, 1)
             and live_bench_json.get("schema_version") == "franken-node/runtime-vs-node-bench/v2"
-            and len(live_bench_json.get("workloads", {})) == 6
+            and signature_verified
+            and live_measured["raw_input_digest"] == s14_live_perf["raw_input_digest"] == live_digest
+            and live_measured["run_window"]["fresh"]
+            and set(live_bench_json.get("workloads", {})) == set(bench.WORKLOADS)
+            and all(
+                row.get("interleave_mode") == "randomized_triad"
+                and row.get("bun_exit_code") == row.get("node_exit_code") == row.get("franken_exit_code") == 0
+                and row.get("bun_stdout") == row.get("node_stdout")
+                and all(len(row.get(key, [])) == bench_runs for key in (
+                    "franken_samples_ms", "node_samples_ms", "bun_samples_ms",
+                ))
+                for row in live_bench_json["workloads"].values()
+            )
             and fam_cli_proc.returncode == 0
             and fam_cli_out["structural_verdict"] == "PASS"
             and fam_cli_out["publication_verdict"] == "PASS"
@@ -182,6 +197,8 @@ def run_e2e(
             "record_type": "live_interleaved_benchmark_observation",
             "command": " ".join(bench_cmd),
             "bench_exit_code": bench_proc.returncode,
+            "signature_verified": signature_verified,
+            "benchmark_report": live_bench_json,
             "raw_input_digest": live_measured["raw_input_digest"],
             "report_digest": s14_live_report["content_hash"],
             "candidate": live_measured["candidate"],
@@ -236,6 +253,8 @@ def run_e2e(
             "bench_runs": bench_runs,
             "bench_warmup": bench_warmup,
             "live_bench_verdict": live_bench_json.get("verdict"),
+            "signature_verified": signature_verified,
+            "raw_input_digest": live_digest,
             "candidate": live_measured["candidate"],
             "references": live_measured["references"],
             "workloads_evaluated": live_measured["raw_recomputed"].get("workloads_evaluated"),
