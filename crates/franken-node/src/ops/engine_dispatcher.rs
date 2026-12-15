@@ -1579,8 +1579,8 @@ fn provision_runtime_evidence_session(
 }
 
 #[cfg(feature = "engine")]
-fn encode_bounded_native_session_payload<T: Serialize>(
-    value: &T,
+fn encode_bounded_native_session_payload<const PREFIX: usize>(
+    value: &impl Serialize,
     payload_cap: usize,
 ) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
     struct BoundedPayload {
@@ -1609,9 +1609,14 @@ fn encode_bounded_native_session_payload<T: Serialize>(
         }
     }
 
+    // Reserve the fixed wire header up front. Process receipt commitments use
+    // PREFIX = 0 and must hash only the JSON. Never reserve the full response
+    // limit for small control messages.
+    let mut bytes = Vec::with_capacity(PREFIX + payload_cap.min(256));
+    bytes.resize(PREFIX, 0);
     let mut payload = BoundedPayload {
-        bytes: Zeroizing::new(Vec::new()),
-        cap: payload_cap,
+        bytes: Zeroizing::new(bytes),
+        cap: payload_cap.saturating_add(PREFIX),
         exceeded: false,
     };
     if let Err(error) = serde_json::to_writer(&mut payload, value) {
@@ -1631,18 +1636,20 @@ fn encode_native_session_frame<T: Serialize>(
 ) -> std::result::Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
 
-    let payload = encode_bounded_native_session_payload(value, payload_cap)?;
+    let mut frame = encode_bounded_native_session_payload::<NATIVE_SESSION_FRAME_HEADER_BYTES>(
+        value,
+        payload_cap,
+    )?;
+    let (header, payload) = frame.split_at_mut(NATIVE_SESSION_FRAME_HEADER_BYTES);
     let payload_len = u64::try_from(payload.len())
         .map_err(|_| "native-session frame length does not fit u64".to_string())?;
-    let digest = Sha256::digest(&payload);
-    let mut frame =
-        Vec::with_capacity(NATIVE_SESSION_FRAME_MAGIC.len() + 4 + 8 + digest.len() + payload.len());
-    frame.extend_from_slice(NATIVE_SESSION_FRAME_MAGIC);
-    frame.extend_from_slice(&NATIVE_SESSION_PROTOCOL_VERSION.to_be_bytes());
-    frame.extend_from_slice(&payload_len.to_be_bytes());
-    frame.extend_from_slice(&digest);
-    frame.extend_from_slice(&payload);
-    Ok(frame)
+    header[..12].copy_from_slice(NATIVE_SESSION_FRAME_MAGIC);
+    header[12..16].copy_from_slice(&NATIVE_SESSION_PROTOCOL_VERSION.to_be_bytes());
+    header[16..24].copy_from_slice(&payload_len.to_be_bytes());
+    header[24..].copy_from_slice(&Sha256::digest(payload));
+    // Transfer the allocation to the caller. On any error the partial frame
+    // is still zeroized, and no separate plaintext payload survives success.
+    Ok(std::mem::take(&mut *frame))
 }
 
 #[cfg(feature = "engine")]
@@ -7615,11 +7622,11 @@ fn validate_process_terminal_accounting(
                 "process openings do not follow the signed receipt sequence",
             ));
         }
-        let request = encode_bounded_native_session_payload(
+        let request = encode_bounded_native_session_payload::<0>(
             &opening.request,
             NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES,
         )?;
-        let response = encode_bounded_native_session_payload(
+        let response = encode_bounded_native_session_payload::<0>(
             &opening.response,
             NATIVE_SESSION_MAX_PROCESS_OUTCOMES_BYTES,
         )?;
@@ -32474,6 +32481,49 @@ exec "$2" pinned-worker-image"#,
             current_debug.contains('3'),
             "Debug output should render the epoch generation number"
         );
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_session_frame_preserves_v10_wire_bytes_and_unframed_commitments() {
+        // Fixed wire vector, including the SHA-256 of the seven bytes "hello"
+        // with both JSON quotes. Don't use the decoder to construct the oracle.
+        let frame = encode_native_session_frame(&"hello", 7).expect("exact payload cap");
+        assert_eq!(&frame[..12], b"FNNS-IPCV10\0");
+        assert_eq!(&frame[12..16], &10_u32.to_be_bytes());
+        assert_eq!(&frame[16..24], &7_u64.to_be_bytes());
+        assert_eq!(
+            hex::encode(&frame[24..56]),
+            "5aa762ae383fbb727af3c7a36d4940a5b8c40a989452d2304fc958ff3f354e7a"
+        );
+        assert_eq!(&frame[56..], br#""hello""#);
+        let raw = encode_bounded_native_session_payload::<0>(&"hello", 7).unwrap();
+        assert_eq!(raw.as_slice(), br#""hello""#);
+        assert_eq!(
+            encode_bounded_native_session_payload::<0>(&"hello", 6).unwrap_err(),
+            "native-session frame payload exceeded 6 bytes"
+        );
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_session_frame_counts_encoded_bytes_across_buffer_growth() {
+        for value in [String::new(), "a\n\"λ\\".repeat(32_768)] {
+            let json = serde_json::to_vec(&value).unwrap();
+            let cap = json.len();
+            let frame = encode_native_session_frame(&value, cap).expect("exact encoded size");
+            assert_eq!(&frame[NATIVE_SESSION_FRAME_HEADER_BYTES..], json.as_slice());
+            assert_eq!(
+                decode_native_session_frame::<String>(&frame, cap, false).unwrap(),
+                value
+            );
+            for too_small in [0, cap - 1] {
+                assert_eq!(
+                    encode_native_session_frame(&value, too_small).unwrap_err(),
+                    format!("native-session frame payload exceeded {too_small} bytes")
+                );
+            }
+        }
     }
 
     /// Regression for e5467b4b and bd-45ck9: the explicit supervisor deadline
