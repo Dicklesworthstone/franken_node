@@ -31,6 +31,8 @@ sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
 
 DEFAULT_ARTIFACTS_DIR = ROOT / "artifacts" / "oracle"
+TEST262_REVISION = "d0c1b4555b03dd404873fd6422a4b5da00136500"
+TEST262_MIN_LANGUAGE_CASES = 1000
 # Mirrors the canonical Rust constants in
 # crates/franken-node/src/schema_versions.rs (L1_PROOF_CARRYING_EFFECTS{,_V2}
 # and L1_PROOF_CARRYING_ACCEPTANCE_SUBJECTS, acceptance invariant
@@ -1304,6 +1306,8 @@ def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
     franken_passed = 0
     franken_failed = 0
     franken_timed_out = 0
+    by_category = {}
+    node_timeouts = 0
 
     for line_idx, raw_line in enumerate(raw.decode("utf-8").split("\n"), start=1):
         trimmed = raw_line.strip()
@@ -1343,6 +1347,15 @@ def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
             franken_failed += 1
         if timed_out:
             franken_timed_out += 1
+        category = item.get("category")
+        if isinstance(category, str):
+            node_timeouts += int(item.get("node_timed_out") is True or node_detail == "timeout")
+            counts = by_category.setdefault(
+                category, {"executed": 0, "node_passed": 0, "franken_passed": 0}
+            )
+            counts["executed"] += 1
+            counts["node_passed"] += int(node_pass)
+            counts["franken_passed"] += int(franken_pass)
         rows.append(
             (
                 test_id,
@@ -1391,6 +1404,22 @@ def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
         panics = slice_meta.get("franken_panics")
         if not _is_u64(panics) or (verdict == "GREEN" and panics):
             raise ValueError(f"L2 test262_language_slice invalid franken_panics={panics!r}")
+        if "by_category" in slice_meta:
+            if (
+                sum(group["executed"] for group in by_category.values()) != executed
+                or json.dumps(slice_meta["by_category"], sort_keys=True)
+                != json.dumps(by_category, sort_keys=True)
+            ):
+                raise ValueError("L2 test262_language_slice by_category disagrees with case log")
+            node_passed = sum(group["node_passed"] for group in by_category.values())
+            if not _is_u64(slice_meta.get("node_passed")) or slice_meta["node_passed"] != node_passed:
+                raise ValueError("L2 test262_language_slice node_passed disagrees with case log")
+            if (
+                not _is_u64(slice_meta.get("node_timed_out"))
+                or slice_meta["node_timed_out"] != node_timeouts
+                or (verdict == "GREEN" and node_timeouts)
+            ):
+                raise ValueError("L2 test262_language_slice invalid node_timed_out")
 
     hasher = hashlib.sha256()
     hasher.update(_ORACLE_L2_CASE_DIGEST_DOMAIN)
@@ -2093,7 +2122,54 @@ def _l2_evidence_path(artifacts_dir: Path, ref: str) -> Path:
     return artifacts_dir / ref
 
 
-def _validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None) -> None:
+def _validate_test262_snapshot(data: dict, details: dict) -> None:
+    """Check the runner's exported metadata against the measured run."""
+    evidence = data["evidence"]
+    sample = evidence["test262_language_slice"]
+    provenance = details["provenance"]
+    selection = details.get("selection_policy")
+    if not isinstance(selection, dict):
+        raise ValueError("L2 details missing selection_policy")
+    if (
+        details.get("generated_at_utc") != data.get("timestamp")
+        or details.get("case_log_path") != evidence.get("case_log_ref")
+        or details.get("case_log_sha256") != evidence["case_log_sha256"]
+        or details.get("full_suite_claim_allowed") is not False
+        or sample.get("full_suite_claim_allowed") is not False
+        or details.get("schema_version") != "franken-node/test262-language-slice/v1"
+        or sample.get("schema_version") != details["schema_version"]
+    ):
+        raise ValueError("L2 snapshot and details metadata disagree")
+    for field in (
+        "test262_repo", "test262_commit", "profile", "runtime", "node_version",
+        "node_sha256", "binary_sha256", "health_check_pass", "engine_pin_source",
+        "timeout_secs", "frozen_modules",
+    ):
+        if field not in sample or json.dumps(sample[field]) != json.dumps(provenance.get(field)):
+            raise ValueError(f"L2 snapshot disagrees with details {field}")
+    for field in ("executed", "node_passed", "node_timed_out", "franken_timed_out", "franken_panics"):
+        if not _is_u64(details["totals"].get(field)) or details["totals"][field] != sample[field]:
+            raise ValueError(f"L2 details {field} disagrees with case evidence")
+    if json.dumps(sample["by_category"], sort_keys=True) != json.dumps(selection.get("by_category"), sort_keys=True):
+        raise ValueError("L2 details by_category disagrees with case evidence")
+    timeout = sample["timeout_secs"]
+    if (
+        sample["test262_repo"] != "tc39/test262" or sample["test262_commit"] != TEST262_REVISION
+        or sample["profile"] != "balanced" or sample["runtime"] != "franken-engine"
+        or sample["node_version"] != "v26.3.0" or sample["frozen_modules"] is not True
+        or sample["health_check_pass"] is not True or sample["engine_pin_source"] != "binary"
+        or type(timeout) not in (int, float) or not 0 < timeout <= 5
+        or any(not re.fullmatch(r"[a-f0-9]{64}", str(sample[k])) for k in ("node_sha256", "binary_sha256"))
+        or sample["binary_sha256"] == sample["node_sha256"]
+    ):
+        raise ValueError("L2 snapshot requires a healthy pinned binary and distinct pinned reference")
+    language = sample["by_category"].get("language", {}).get("executed", 0)
+    if data["verdict"] == "GREEN" and language < TEST262_MIN_LANGUAGE_CASES:
+        raise ValueError("L2 GREEN requires the minimum stratified language sample")
+
+
+def validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None = None) -> dict | None:
+    """Validate both publications and the raw log, returning the checked details if supplied."""
     if data.get("dimension") != "l2_engine_boundary":
         raise ValueError("unexpected L2 artifact dimension")
     mirror_path = artifacts_dir / "l2_engine_verdict.json"
@@ -2113,8 +2189,11 @@ def _validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None
         ref = evidence.get("case_log_ref", DEFAULT_L2_CASE_LOG_REF)
         case_log = _l2_evidence_path(artifacts_dir, ref)
     _recompute_l2_observations(data, case_log)
+    snapshot = "by_category" in evidence.get("test262_language_slice", {})
     if "details_ref" not in evidence:
-        return
+        if snapshot:
+            raise ValueError("L2 snapshot requires details_ref")
+        return None
     path = _l2_evidence_path(artifacts_dir, evidence["details_ref"])
     details = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(details, dict) or not isinstance(details.get("totals"), dict):
@@ -2140,6 +2219,9 @@ def _validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None
             pin, evidence["case_log_sha256"]
         ):
             raise ValueError("L2 details case_log_sha256 disagrees with verdict")
+    if snapshot:
+        _validate_test262_snapshot(data, details)
+    return details
 
 
 def check_dimension(
@@ -2211,7 +2293,7 @@ def check_dimension(
         )
     if dim["id"] == "l2_engine_boundary":
         try:
-            _validate_l2_evidence(artifacts_dir, data, l2_case_log)
+            validate_l2_evidence(artifacts_dir, data, l2_case_log)
         except (OSError, ValueError) as err:
             result["verdict"] = "RED"
             errors.append(f"L2 case evidence invalid: {err}")
