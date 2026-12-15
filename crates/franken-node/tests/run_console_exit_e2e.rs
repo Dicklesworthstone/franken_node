@@ -8177,6 +8177,75 @@ fn run_directory_target_executes_package_main() {
     assert_eq!(outcome.stdout, "from-main\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn frozen_directory_run_keeps_the_reviewed_operand_and_reports_stale_pins() {
+    let workspace = profile_selection_workspace(Some("balanced"));
+    let root = workspace.path();
+    let manifest = root.join("package.json");
+    std::fs::write(&manifest, r#"{"main":"start.cjs"}"#).unwrap();
+    // Both files yield identical output. Only the reviewed selection may run.
+    for file in ["start.cjs", "other.cjs"] {
+        std::fs::write(root.join(file), "console.log('selected');\n").unwrap();
+    }
+    let capture_pin = |entry: &str| {
+        let (outcome, report) =
+            run_workspace_json(root, &["verify", "source-graph", ".", entry, "--json"]);
+        assert_eq!(outcome.exit_code, Some(0), "{report}");
+        assert_eq!(report["resolved_entrypoint"]["path"], "start.cjs");
+        report["input_hash"].as_str().unwrap().to_owned()
+    };
+    let package_pin = capture_pin(".");
+    let file_pin = capture_pin("start.cjs");
+    assert_ne!(package_pin, file_pin);
+    let run = |entry: &str, pin: &str| {
+        run_workspace_json(
+            root,
+            &[
+                "run",
+                entry,
+                "--frozen-modules",
+                "--frozen-module-graph-hash",
+                pin,
+                "--json",
+            ],
+        )
+    };
+    for pin in [&package_pin, &file_pin] {
+        let (outcome, report) = run(".", pin);
+        assert_eq!(outcome.exit_code, Some(0), "{report}");
+        assert_eq!(report["dispatch"]["used_fallback_runtime"], false);
+        assert_eq!(
+            report["dispatch"]["captured_output"]["stdout"],
+            "selected\n"
+        );
+        assert_eq!(
+            report["receipt"]["native_module_graph"]["graph_input_hash"],
+            pin.as_str()
+        );
+    }
+    let expect_refusal = |entry: &str, pin: &str| {
+        let (outcome, report) = run(entry, pin);
+        assert_eq!(outcome.exit_code, Some(1), "{report}");
+        assert_eq!(report["schema_version"], "franken-node/run-error-cli/v1");
+        let error = report["error"].as_str().unwrap();
+        assert!(
+            error.contains("ERR_MODULE_REGISTRY_PIN_MISMATCH"),
+            "{error}"
+        );
+        assert!(
+            error.contains("operator pin before native-session admission"),
+            "{error}"
+        );
+        assert!(report.get("dispatch").is_none());
+        assert!(report.get("receipt").is_none());
+    };
+    expect_refusal("start.cjs", &package_pin);
+    std::fs::write(manifest, r#"{"main":"other.cjs"}"#).unwrap();
+    expect_refusal(".", &package_pin);
+    expect_refusal(".", &file_pin);
+}
+
 #[test]
 fn run_directory_main_preserves_literal_paths_and_normalizes_terminal_separators() {
     for frozen in ["false", "true"] {

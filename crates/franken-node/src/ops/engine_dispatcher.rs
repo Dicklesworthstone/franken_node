@@ -5209,7 +5209,7 @@ impl RunProjectPaths {
         anyhow::ensure!(
             directory_graph.admitted_entrypoint() == file
                 && Some(directory_graph.report().input_hash.as_str()) == pin,
-            "package directory selection or frozen source graph disagrees with the operator pin"
+            "ERR_MODULE_REGISTRY_PIN_MISMATCH: package directory selection or frozen source graph disagrees with the operator pin before native-session admission"
         );
         Ok(directory_graph)
     }
@@ -13981,7 +13981,7 @@ impl EngineDispatcher {
                     .frozen_module_graph_hash
                     .as_deref()
                     .is_none_or(|expected| expected == graph.report().input_hash),
-                "frozen source graph disagrees with the operator pin before native-session admission"
+                "ERR_MODULE_REGISTRY_PIN_MISMATCH: frozen source graph disagrees with the operator pin before native-session admission"
             );
             Some(graph)
         } else {
