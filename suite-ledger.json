@@ -1,0 +1,41 @@
+{
+  "optional_tier": {
+    "enabled": false,
+    "reason": "No tests were moved out of the default run. No separate scheduled job is available for demotions.",
+    "command": "",
+    "runs_when": "",
+    "review_by": ""
+  },
+  "entries": [
+    {
+      "match": "tests/test_installed_runtime.py::test_offline_release_first_run_and_receipt",
+      "action": "keep",
+      "reason": "Only detector in the installer and benchmark panel for publishing outside the user's PATH. Also rejects a wrong checksum."
+    },
+    {
+      "match": "tests/test_installed_runtime.py::test_live_triad_signed_report_and_independent_replay",
+      "action": "keep",
+      "reason": "Replays a report from three distinct executables and caught both changed samples and a corrupted signature."
+    },
+    {
+      "match": "tests/test_bench_runtime_vs_node.py::test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt",
+      "action": "keep",
+      "reason": "The candidate is a shell fixture. Its independent percentile reconstruction still detected both reporting faults."
+    },
+    {
+      "match": "tests/test_install_release_lifecycle.py::ReleaseInstallation::test_offline_corrupt_or_malformed_checksum_preserves_install",
+      "action": "keep",
+      "reason": "Detected the omitted checksum check and also covers preservation of an existing installation."
+    },
+    {
+      "match": "tests/test_install_release_lifecycle.py::ReleaseInstallation::test_offline_requires_checksum_before_running_payload",
+      "action": "keep",
+      "reason": "Detected the omitted checksum check and exercises a missing sidecar separately."
+    },
+    {
+      "match": "tests/test_migration_rollout.py::TestMigrationRollout::test_rollout_lifecycle_shadow_to_default",
+      "action": "keep",
+      "reason": "Checks durable state on both refused and forced transitions, including a change within the ramp stage."
+    }
+  ]
+}

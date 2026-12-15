@@ -1,0 +1,161 @@
+{
+  "purpose": "Help operators move Node and Bun applications to FrankenNode, execute JavaScript and TypeScript with explicit trust decisions, and independently verify the resulting evidence.",
+  "sources": [
+    "README.md, Quick Start, Testing and Verification, and Migration Pipeline Stages",
+    "2026-12-15 comparison of CLI help, native dispatch, verifier SDK and live runtime measurements",
+    "Owner review requested 2026-12-15, unconfirmed"
+  ],
+  "flows": [
+    {
+      "id": "install",
+      "name": "Install and start a first project",
+      "priority": "critical",
+      "door": "Install a release with install.sh --offline --verify, then invoke franken-node init and run from PATH",
+      "real_inputs": "A real release executable packaged as a tar.xz archive, a SHA-256 sidecar and a new project importing a local module",
+      "effects": "Read the generated configuration, first guest output and persisted execution receipt",
+      "tests": [
+        {
+          "id": "tests/test_installed_runtime::test_offline_release_first_run_and_receipt",
+          "read_on": "2026-12-15",
+          "scope": "Offline install on Linux, release-local 9698003ac22702e0f763588885622daf03073c06. Checks the installed bytes, generated profile, native dispatch, totals and on-disk receipt.",
+          "proof": {
+            "breaks": ["installer-checksum", "installer-prefix"],
+            "caught": ["installer-checksum", "installer-prefix"],
+            "report": "suite-sabotage.json"
+          }
+        },
+        {
+          "id": "tests/test_install_release_lifecycle/ReleaseInstallation::test_full_offline_main_needs_no_curl_and_uses_no_network_or_source_build",
+          "read_on": "2026-12-15",
+          "not_real": ["The archive contains a shell fixture that only reports a version."]
+        }
+      ],
+      "gap": "Network download and publisher authentication need separate release qualification."
+    },
+    {
+      "id": "execute",
+      "name": "Execute a project with native module resolution",
+      "priority": "critical",
+      "door": "franken-node verify source-graph and franken-node run",
+      "real_inputs": "A package manifest, JS or TS entry, dependency tree and independently retained source pin",
+      "effects": "Check guest output and the admitted graph in its receipt, then refuse a changed selection",
+      "tests": [{"id": "frozen_module_graph_pin_binds_native_cjs_and_esm_bytes"}],
+      "gap": "Run the native_engine_compat Cargo target and verify two distinct resolution faults."
+    },
+    {
+      "id": "migrate",
+      "name": "Migrate a Node project and roll it back",
+      "priority": "critical",
+      "door": "franken-node migrate and verify migration",
+      "real_inputs": "A working dependency manifest, imports, source files and a migration plan",
+      "effects": "Check rewritten files, verify the migration record and compare the restored tree with its original bytes",
+      "tests": [
+        {"id": "migrate_rewrite_apply_emits_rollback_plan_and_updates_manifest"},
+        {
+          "id": "tests/test_migration_rollout/TestMigrationRollout::test_rollout_rollback_action",
+          "read_on": "2026-12-15",
+          "not_real": ["Checks rollout state alone. Does not compare the restored source tree."]
+        }
+      ],
+      "gap": "Exercise a full verified migration and compare the restored project bytes."
+    },
+    {
+      "id": "trust",
+      "name": "Apply trust decisions to dependencies",
+      "priority": "critical",
+      "door": "franken-node trust and run",
+      "real_inputs": "An installed package, signed trust records and a project policy",
+      "effects": "Read the decision receipt and verify the resulting permission or refusal during a later launch",
+      "tests": [{"id": "execution_trust_admission_rechecks_previously_untracked_revocations"}],
+      "gap": "Run trust_cli_e2e with test-support and prove enforcement on a fresh process."
+    },
+    {
+      "id": "fleet",
+      "name": "Contain and release a fleet member",
+      "priority": "critical",
+      "door": "franken-node fleet serve, agent, quarantine and release",
+      "real_inputs": "A local coordinator, distinct agent processes and a signed operator action",
+      "effects": "Read the durable state and demonstrate enforcement at an agent before and after release",
+      "tests": [
+        {"id": "fleet_agent_applies_quarantine_actions_to_local_registry"},
+        {"id": "fleet_agent_release_actions_clear_local_quarantine_state"}
+      ],
+      "gap": "Run fleet_cli_e2e with test-support and check both transitions with a live coordinator."
+    },
+    {
+      "id": "incident",
+      "name": "Replay a recorded incident",
+      "priority": "critical",
+      "door": "franken-node incident bundle and incident replay",
+      "real_inputs": "A recorded native run, signed event ledger, bundle and independently retained public key",
+      "effects": "Check replay against the original decision and reject modified evidence",
+      "tests": [
+        {"id": "native_incident_replay_uses_captured_code_and_io_after_original_files_change"},
+        {"id": "native_incident_replay_rejects_authenticated_wrong_outputs_and_unused_io"}
+      ],
+      "gap": "Run incident_cli_e2e and exercise replay faults with the original keys retained independently."
+    },
+    {
+      "id": "release",
+      "name": "Verify a downloaded release before use",
+      "priority": "critical",
+      "door": "franken-node verify release",
+      "real_inputs": "A release directory containing binaries, checksums and signatures with a separate trusted key directory",
+      "effects": "Check the per-file verdicts and refusal of a changed binary or unrelated signer",
+      "tests": [
+        {"id": "verify_release_succeeds_with_hex_encoded_signatures_and_key_dir"},
+        {"id": "release_manifest_modified_field_invalidates_signature"}
+      ],
+      "gap": "Run verify_release_cli_e2e and prove the same checks against a packaged release."
+    },
+    {
+      "id": "diagnose",
+      "name": "Diagnose local runtime health",
+      "priority": "important",
+      "door": "franken-node ops health-check and doctor",
+      "real_inputs": "A project before and after a native execution",
+      "effects": "Compare the reported source revision and evidence status with the actual persisted files",
+      "tests": [{"id": "ops_health_check_binds_real_evidence_to_the_pinned_build"}],
+      "gap": "Run ops_cli_e2e with test-support against the source revision under review."
+    },
+    {
+      "id": "verifier",
+      "name": "Independently verify exported evidence",
+      "priority": "important",
+      "door": "The standalone verifier SDK public API",
+      "real_inputs": "Exported signed artifacts and an independently selected verification key",
+      "effects": "Recompute the original result from bytes and reject a changed artifact",
+      "tests": [
+        {"id": "signed_session_cli_requires_the_callers_anchor_and_a_real_signature"},
+        {"id": "signed_session_cli_rejects_step_reordering_splicing_truncation_and_payload_edits"}
+      ],
+      "gap": "Exercise the standalone SDK on a signed export from the installed product."
+    },
+    {
+      "id": "performance",
+      "name": "Compare real workloads with Node and Bun",
+      "priority": "important",
+      "door": "scripts/bench_runtime_vs_node.py and the Section 14 readers",
+      "real_inputs": "A release-perf binary, live Node and Bun executables, six workloads and interleaved timing samples",
+      "effects": "Verify output parity, signed observations, uncertainty and the publication and release decisions",
+      "tests": [
+        {
+          "id": "tests/test_installed_runtime::test_live_triad_signed_report_and_independent_replay",
+          "read_on": "2026-12-15",
+          "scope": "Release-perf d6929765dbe7ecbdc64a37bb12f137b056dc05d3, Node 26.3.0 and Bun 1.4.5. Checks three observations per runtime per workload, the persisted signed report, independent replay and refusal of a changed observation.",
+          "proof": {
+            "breaks": ["triad-bun", "triad-signature"],
+            "caught": ["triad-bun", "triad-signature"],
+            "report": "suite-sabotage.json"
+          }
+        },
+        {
+          "id": "tests/test_bench_runtime_vs_node::test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt",
+          "read_on": "2026-12-15",
+          "not_real": ["The candidate runs Node via a shell script. Bun is optional."]
+        }
+      ],
+      "gap": "Release performance claims still require the full sampling budget and a source-matched binary."
+    }
+  ]
+}
