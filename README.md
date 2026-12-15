@@ -2031,6 +2031,23 @@ history and retention of newer active generations unproven. See the
 > Observability](#structured-logging-and-observability)), and
 > `--trace-id <id>` to correlate log events across processes.
 
+The built-in examples for `runtime supervision-audit`, `runtime region-quiescence-audit`,
+`trust governance-audit`, `trust fabric-convergence-audit`, `trust provenance-and-cohort-audit`,
+`ops fault-schedule-audit` and `ops contract-and-transport-audit` require
+`--self-test-fixture`. These exercises report `source: synthetic_self_test_fixture`
+and `live_state_backed: false`. Use `migrate kit-plan --project-path .` to scan a project
+or supply a pinned capsule for minimization. `ops dgis-fixture-suite` accepts
+`--fixture-file` or `--seed-file` alongside its built-in examples. Both commands
+require `--self-test-fixture` when you supply no input. Explicit inputs take
+precedence and failed reads stop the command.
+
+Add `--structured-logs-jsonl` to these commands or to `bench run` for evidence
+classification and input provenance on stderr. Use `--json` to keep human
+summaries out of the diagnostic stream. For the six-workload runtime comparison,
+`scripts/bench_runtime_vs_node.py --require-faster-than-bun` requires the upper
+95% bootstrap bound on the median time ratio to be strictly below 1.0 against
+live Bun for every workload. The Node acceptance criteria still apply.
+
 > [!WARNING]
 > **Fail-closed commands.** `incident replay` and `incident
 > counterfactual` refuse to run without `--trusted-public-key` or

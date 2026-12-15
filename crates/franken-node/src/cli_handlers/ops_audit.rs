@@ -583,6 +583,7 @@ pub(crate) fn handle_ops_fault_schedule_audit(args: &OpsFaultScheduleAuditArgs) 
         ControlProtocol, FaultMode, TransportFaultGate, TransportFaultGateConfig,
     };
 
+    let source = crate::audit_input_source(&args.evidence, "ops.fault-schedule-audit", None)?;
     let seeds: Vec<u64> = args
         .seeds
         .split(',')
@@ -688,6 +689,7 @@ pub(crate) fn handle_ops_fault_schedule_audit(args: &OpsFaultScheduleAuditArgs) 
     let payload = serde_json::json!({
         "schema_version": "franken-node/ops-fault-schedule-audit-cli/v1",
         "command": "ops.fault-schedule-audit",
+        "source": source,
         "evidence_class": "synthetic_self_test",
         "input_source": "builtin_self_test_fixture",
         "live_state_backed": false,
@@ -730,11 +732,12 @@ pub(crate) fn handle_ops_fault_schedule_audit(args: &OpsFaultScheduleAuditArgs) 
             ],
         },
     });
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "ops fault-schedule-audit: ok={} fault_tests={}/{} dpor_schedules={} violations={}",
+            "ops fault-schedule-audit self-test: ok={} fault_tests={}/{} dpor_schedules={} violations={}",
             overall_passed,
             fault_verdict.passed_tests,
             fault_verdict.total_tests,
@@ -1177,6 +1180,12 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         EconomicsReportingPeriod, ValidationProofEconomicsGenerator,
     };
 
+    let custom_inputs_provided = args.fixture_file.is_some() || args.seed_file.is_some();
+    let source = crate::audit_input_source(
+        &args.evidence,
+        "ops.dgis-fixture-suite",
+        custom_inputs_provided.then_some("custom_fixture_or_seed_file"),
+    )?;
     let mut fixtures = vec![
         synthesize_single_maintainer_dominant(),
         synthesize_key_person_high_share(),
@@ -1255,10 +1264,10 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
     );
 
     let ok = passed_fixtures == verdicts.len() && !windowed_graph.nodes.is_empty();
-    let custom_inputs_provided = args.fixture_file.is_some() || args.seed_file.is_some();
     let payload = serde_json::json!({
         "schema_version": "franken-node/ops-dgis-fixture-suite-cli/v1",
         "command": "ops.dgis-fixture-suite",
+        "source": source,
         "evidence_class": if custom_inputs_provided {
             "custom_fixture_plus_synthetic_self_test"
         } else {
@@ -1269,7 +1278,7 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         } else {
             "builtin_self_test_fixture"
         },
-        "live_state_backed": custom_inputs_provided,
+        "live_state_backed": false,
         "ok": ok,
         "fragility_suite": {
             "total_fixtures": verdicts.len(),
@@ -1297,11 +1306,12 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         },
     });
 
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "ops dgis-fixture-suite: ok={} passed={}/{} seed_nodes={} seed_edges={}",
+            "ops dgis-fixture-suite: source={source} ok={} passed={}/{} seed_nodes={} seed_edges={}",
             ok,
             passed_fixtures,
             verdicts.len(),
@@ -1589,6 +1599,8 @@ pub(crate) fn handle_ops_contract_and_transport_audit(
         CheckpointGuard, CheckpointGuardConfig, GuardMode,
     };
 
+    let source =
+        crate::audit_input_source(&args.evidence, "ops.contract-and-transport-audit", None)?;
     let config_candidate = args.workspace.join("franken_node.toml");
     let config_override = config_candidate
         .is_file()
@@ -1770,6 +1782,7 @@ pub(crate) fn handle_ops_contract_and_transport_audit(
     let payload = serde_json::json!({
         "schema_version": "franken-node/ops-contract-and-transport-audit-cli/v1",
         "command": "ops.contract-and-transport-audit",
+        "source": source,
         "evidence_class": "synthetic_self_test",
         "input_source": "builtin_self_test_fixture",
         "live_state_backed": false,
@@ -1804,11 +1817,12 @@ pub(crate) fn handle_ops_contract_and_transport_audit(
         },
     });
 
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "ops contract-and-transport-audit: ok={} contracts={} prestaged={} checkpoint_events={}",
+            "ops contract-and-transport-audit self-test: ok={} contracts={} prestaged={} checkpoint_events={}",
             ok,
             contract_total,
             prestage_report.staged_count,

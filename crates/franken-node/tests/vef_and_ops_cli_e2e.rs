@@ -493,6 +493,7 @@ fn ops_swarm_scenario_and_fault_schedule_audit_execute_deterministically() {
         &[
             "ops",
             "fault-schedule-audit",
+            "--self-test-fixture",
             "--seeds",
             "42,137",
             "--messages-per-run",
@@ -639,7 +640,11 @@ fn trust_ecosystem_telemetry_and_governance_audit_enforce_contracts() {
         "missing_upstream"
     );
 
-    let gov_ok = json_ok(dir.path(), &["trust", "governance-audit", "--json"]);
+    let gov_ok = audit_json_ok(
+        dir.path(),
+        &["trust", "governance-audit", "--self-test-fixture", "--json"],
+        "synthetic_self_test_fixture",
+    );
     assert_eq!(gov_ok["ok"], true);
     assert_eq!(gov_ok["evidence_class"], "synthetic_self_test");
     assert_eq!(gov_ok["live_state_backed"], false);
@@ -668,6 +673,7 @@ fn trust_ecosystem_telemetry_and_governance_audit_enforce_contracts() {
         &[
             "trust",
             "governance-audit",
+            "--self-test-fixture",
             "--submitted-proof-hash",
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "--json",
@@ -682,6 +688,7 @@ fn trust_ecosystem_telemetry_and_governance_audit_enforce_contracts() {
         &[
             "trust",
             "governance-audit",
+            "--self-test-fixture",
             "--stake-amount",
             "10",
             "--risk-tier",
@@ -704,6 +711,7 @@ fn runtime_supervision_audit_verifies_lifecycle_and_fails_on_budget_exhaustion()
         &[
             "runtime",
             "supervision-audit",
+            "--self-test-fixture",
             "--strategy",
             "rest-for-one",
             "--max-restarts",
@@ -752,6 +760,7 @@ fn runtime_supervision_audit_verifies_lifecycle_and_fails_on_budget_exhaustion()
         &[
             "runtime",
             "supervision-audit",
+            "--self-test-fixture",
             "--max-restarts",
             "1",
             "--failures",
@@ -898,10 +907,92 @@ fn charter_substrates_sqlmodel_doctor_and_asupersync_fleet_agent_e2e() {
 }
 
 #[test]
+fn audit_commands_refuse_implicit_fixtures_and_report_the_missing_input() {
+    let dir = TempDir::new().expect("tempdir");
+    for (group, audit) in [
+        ("runtime", "supervision-audit"),
+        ("runtime", "region-quiescence-audit"),
+        ("trust", "governance-audit"),
+        ("trust", "fabric-convergence-audit"),
+        ("trust", "provenance-and-cohort-audit"),
+        ("ops", "fault-schedule-audit"),
+        ("ops", "contract-and-transport-audit"),
+        ("ops", "dgis-fixture-suite"),
+        ("migrate", "kit-plan"),
+    ] {
+        let out = cli(
+            dir.path(),
+            &[group, audit, "--json", "--structured-logs-jsonl"],
+        );
+        assert!(!out.status.success(), "{audit} accepted missing input");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("JSON refusal");
+        let log: Value = serde_json::from_slice(&out.stderr).expect("one JSONL diagnostic");
+        assert_eq!(report["command"], format!("{group}.{audit}"));
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("--self-test-fixture")
+        );
+        assert_eq!(log["command"], report["command"]);
+        assert_eq!(log["ok"], false);
+        assert_eq!(log["evidence_class"], "refusal");
+        assert_eq!(log["input_source"], "none");
+        assert_eq!(log["live_state_backed"], false);
+    }
+
+    let bad_input = json_err(
+        dir.path(),
+        &[
+            "ops",
+            "dgis-fixture-suite",
+            "--seed-file",
+            "absent-seed.json",
+            "--self-test-fixture",
+            "--json",
+        ],
+    );
+    assert!(
+        bad_input["error"]
+            .as_str()
+            .unwrap()
+            .contains("absent-seed.json")
+    );
+}
+
+fn audit_json_ok(workspace: &Path, args: &[&str], expected_source: &str) -> Value {
+    let mut args = args.to_vec();
+    args.push("--structured-logs-jsonl");
+    let out = cli(workspace, &args);
+    assert!(out.status.success(), "{args:?} failed: {out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    let log: Value = serde_json::from_slice(&out.stderr).expect("one JSONL diagnostic");
+    assert_eq!(log["source"], expected_source);
+    assert_eq!(log["ok"], true);
+    for key in [
+        "command",
+        "source",
+        "ok",
+        "input_source",
+        "evidence_class",
+        "live_state_backed",
+    ] {
+        assert!(!report[key].is_null(), "missing {key} in {args:?}");
+        assert_eq!(log[key], report[key], "{key} in {args:?}");
+    }
+    report
+}
+
+#[test]
 fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
     let dir = TempDir::new().expect("tempdir");
 
-    let dgis = json_ok(dir.path(), &["ops", "dgis-fixture-suite", "--json"]);
+    let dgis = audit_json_ok(
+        dir.path(),
+        &["ops", "dgis-fixture-suite", "--self-test-fixture", "--json"],
+        "synthetic_self_test_fixture",
+    );
     assert_eq!(dgis["ok"], true);
     assert_eq!(dgis["evidence_class"], "synthetic_self_test");
     assert_eq!(dgis["live_state_backed"], false);
@@ -910,9 +1001,17 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
     assert!(dgis["graph_seed"]["node_count"].as_u64().unwrap_or(0) > 0);
     assert!(dgis["graph_seed"]["edge_count"].as_u64().unwrap_or(0) > 0);
 
-    let kit = json_ok(
+    let kit = audit_json_ok(
         dir.path(),
-        &["migrate", "kit-plan", "--archetype", "fastify", "--json"],
+        &[
+            "migrate",
+            "kit-plan",
+            "--self-test-fixture",
+            "--archetype",
+            "fastify",
+            "--json",
+        ],
+        "synthetic_self_test_fixture",
     );
     assert_eq!(kit["ok"], true);
     assert_eq!(kit["evidence_class"], "synthetic_self_test");
@@ -939,7 +1038,7 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
         r#"{"dependencies":{"sharp":"^0.33"}}"#,
     )
     .expect("write package.json");
-    let kit_with_proj = json_ok(
+    let kit_with_proj = audit_json_ok(
         dir.path(),
         &[
             "migrate",
@@ -950,6 +1049,7 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
             scan_proj.to_str().expect("scan_proj str"),
             "--json",
         ],
+        "project_path",
     );
     assert_eq!(kit_with_proj["project_scanner"]["source"], "project_path");
     assert_eq!(
@@ -1038,6 +1138,7 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
         &[
             "migrate",
             "kit-plan",
+            "--self-test-fixture",
             "--archetype",
             "nonexistent",
             "--json",
@@ -1120,7 +1221,12 @@ fn runtime_region_quiescence_and_trust_fabric_convergence_cli_e2e() {
 
     let region_ok = json_ok(
         dir.path(),
-        &["runtime", "region-quiescence-audit", "--json"],
+        &[
+            "runtime",
+            "region-quiescence-audit",
+            "--self-test-fixture",
+            "--json",
+        ],
     );
     assert_eq!(region_ok["ok"], true);
     assert_eq!(region_ok["evidence_class"], "synthetic_self_test");
@@ -1135,6 +1241,7 @@ fn runtime_region_quiescence_and_trust_fabric_convergence_cli_e2e() {
         &[
             "runtime",
             "region-quiescence-audit",
+            "--self-test-fixture",
             "--inject-durability-violation",
             "--json",
         ],
@@ -1151,6 +1258,7 @@ fn runtime_region_quiescence_and_trust_fabric_convergence_cli_e2e() {
         &[
             "trust",
             "fabric-convergence-audit",
+            "--self-test-fixture",
             "--fleet-nodes",
             "4",
             "--json",
@@ -1170,6 +1278,7 @@ fn runtime_region_quiescence_and_trust_fabric_convergence_cli_e2e() {
         &[
             "trust",
             "fabric-convergence-audit",
+            "--self-test-fixture",
             "--revocation-age-secs",
             "999999",
             "--json",
@@ -1185,7 +1294,12 @@ fn contract_transport_and_provenance_cohort_audits_enforce_contracts() {
 
     let contract_ok = json_ok(
         dir.path(),
-        &["ops", "contract-and-transport-audit", "--json"],
+        &[
+            "ops",
+            "contract-and-transport-audit",
+            "--self-test-fixture",
+            "--json",
+        ],
     );
     assert_eq!(
         contract_ok["schema_version"],
@@ -1225,7 +1339,12 @@ fn contract_transport_and_provenance_cohort_audits_enforce_contracts() {
 
     let prov_ok = json_ok(
         dir.path(),
-        &["trust", "provenance-and-cohort-audit", "--json"],
+        &[
+            "trust",
+            "provenance-and-cohort-audit",
+            "--self-test-fixture",
+            "--json",
+        ],
     );
     assert_eq!(
         prov_ok["schema_version"],
@@ -1253,6 +1372,7 @@ fn contract_transport_and_provenance_cohort_audits_enforce_contracts() {
         &[
             "trust",
             "provenance-and-cohort-audit",
+            "--self-test-fixture",
             "--min-coverage",
             "0.99",
             "--json",

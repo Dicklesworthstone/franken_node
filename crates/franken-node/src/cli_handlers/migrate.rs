@@ -616,6 +616,16 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         args.capsule.is_none() || args.minimize || args.project_path.is_some(),
         "--capsule without --minimize requires --project-path to inspect candidate source-fix changes"
     );
+    let source = crate::audit_input_source(
+        &args.evidence,
+        "migrate.kit-plan",
+        match (&args.project_path, &args.capsule) {
+            (Some(_), Some(_)) => Some("project_path_and_failure_capsule"),
+            (Some(_), None) => Some("project_path"),
+            (None, Some(_)) => Some("failure_capsule"),
+            (None, None) => None,
+        },
+    )?;
 
     #[cfg(not(target_os = "linux"))]
     if args.capsule.is_some() || args.minimize {
@@ -970,12 +980,15 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
     let mut payload = serde_json::json!({
         "schema_version": "franken-node/migrate-kit-plan-cli/v1",
         "command": "migrate.kit-plan",
+        "source": source,
         "evidence_class": if args.project_path.is_some() {
             "project_scan_with_preflight_self_test"
+        } else if args.capsule.is_some() {
+            "capsule_minimization_with_preflight_self_test"
         } else {
             "synthetic_self_test"
         },
-        "input_source": scanner_source,
+        "input_source": if args.capsule.is_some() { source } else { scanner_source },
         "live_state_backed": args.project_path.is_some(),
         "ok": ok,
         "kit": {
@@ -1153,11 +1166,12 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         payload["minimized_capsule"] = written;
     }
 
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "migrate kit-plan: ok={} kit_id={} archetype={} steps={} preview_completed={}",
+            "migrate kit-plan: source={source} ok={} kit_id={} archetype={} steps={} preview_completed={}",
             ok,
             plan.kit_id,
             archetype.label(),

@@ -392,6 +392,7 @@ pub(crate) fn handle_trust_governance_audit(args: &TrustGovernanceAuditArgs) -> 
         RiskTier as StakeRiskTier, SlashEvidence, TrustGovernanceState,
     };
 
+    let source = crate::audit_input_source(&args.evidence, "trust.governance-audit", None)?;
     let expected_hash = args.expected_proof_hash.clone();
     let mut challenge_ctl = ChallengeFlowController::with_proof_verifier(
         ChallengeConfig::default(),
@@ -726,6 +727,7 @@ pub(crate) fn handle_trust_governance_audit(args: &TrustGovernanceAuditArgs) -> 
     let payload = serde_json::json!({
         "schema_version": "franken-node/trust-governance-audit-cli/v1",
         "command": "trust.governance-audit",
+        "source": source,
         "evidence_class": "synthetic_self_test",
         "input_source": "builtin_self_test_fixture",
         "live_state_backed": false,
@@ -769,11 +771,12 @@ pub(crate) fn handle_trust_governance_audit(args: &TrustGovernanceAuditArgs) -> 
             "decisions_recorded": complexity_summary.total_decisions,
         },
     });
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "trust governance-audit: ok={} challenge_promoted={} stake_gate={} risky_firewall={}",
+            "trust governance-audit self-test: ok={} challenge_promoted={} stake_gate={} risky_firewall={}",
             ok, challenge_promoted, gate_after.passed, risky_decision.verdict
         );
     }
@@ -811,6 +814,7 @@ pub(crate) fn handle_trust_fabric_convergence_audit(
         RevocationDecisionStatus, RevocationIntegrationEngine, RevocationIntegrationPolicy,
     };
 
+    let source = crate::audit_input_source(&args.evidence, "trust.fabric-convergence-audit", None)?;
     anyhow::ensure!(
         (2..=16).contains(&args.fleet_nodes),
         "--fleet-nodes must be in 2..=16"
@@ -993,6 +997,7 @@ pub(crate) fn handle_trust_fabric_convergence_audit(
     let payload = serde_json::json!({
         "schema_version": "franken-node/trust-fabric-convergence-audit-cli/v1",
         "command": "trust.fabric-convergence-audit",
+        "source": source,
         "evidence_class": "synthetic_self_test",
         "input_source": "builtin_self_test_fixture",
         "live_state_backed": false,
@@ -1034,11 +1039,12 @@ pub(crate) fn handle_trust_fabric_convergence_audit(
         },
     });
 
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "trust fabric-convergence-audit: ok={} converged={} reputation={:.3} revocation_allowed={} rail={:?}",
+            "trust fabric-convergence-audit self-test: ok={} converged={} reputation={:.3} revocation_allowed={} rail={:?}",
             ok, fleet_converged, reputation_score, revocation_allowed, workload_class.rail
         );
     }
@@ -1070,6 +1076,8 @@ pub(crate) fn handle_trust_provenance_and_cohort_audit(
         ArtifactProvenance, AttestationType, BuildAssurance, ProvenancePolicy, evaluate_gate,
     };
 
+    let source =
+        crate::audit_input_source(&args.evidence, "trust.provenance-and-cohort-audit", None)?;
     // 1. Supply-chain SLSA/Sigstore provenance gate
     let prov_policy = ProvenancePolicy {
         required_attestations: vec![AttestationType::Slsa, AttestationType::Sigstore],
@@ -1243,6 +1251,7 @@ pub(crate) fn handle_trust_provenance_and_cohort_audit(
     let payload = serde_json::json!({
         "schema_version": "franken-node/trust-provenance-and-cohort-audit-cli/v1",
         "command": "trust.provenance-and-cohort-audit",
+        "source": source,
         "evidence_class": "synthetic_self_test",
         "input_source": "builtin_self_test_fixture",
         "live_state_backed": false,
@@ -1268,11 +1277,12 @@ pub(crate) fn handle_trust_provenance_and_cohort_audit(
         },
     });
 
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "trust provenance-and-cohort-audit: ok={} compliant_passed={} cohort_delta={:.4} vef_passed={}",
+            "trust provenance-and-cohort-audit self-test: ok={} compliant_passed={} cohort_delta={:.4} vef_passed={}",
             ok,
             compliant_decision.passed,
             candidate_deviation.mean_absolute_delta,

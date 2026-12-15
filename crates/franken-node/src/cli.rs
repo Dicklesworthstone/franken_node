@@ -654,8 +654,22 @@ pub struct RuntimeEpochArgs {
     pub json: bool,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct AuditEvidenceArgs {
+    /// Explicitly run the built-in synthetic self-test without operator inputs.
+    #[arg(long)]
+    pub self_test_fixture: bool,
+
+    /// Emit the audit outcome and its input provenance as JSONL on stderr.
+    #[arg(long)]
+    pub structured_logs_jsonl: bool,
+}
+
 #[derive(Debug, Parser)]
 pub struct RuntimeSupervisionAuditArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Supervision restart strategy (`one-for-one`, `one-for-all`, `rest-for-one`).
     #[arg(long, default_value = "one-for-one")]
     pub strategy: String,
@@ -695,6 +709,9 @@ pub struct RuntimeSupervisionAuditArgs {
 
 #[derive(Debug, Parser)]
 pub struct RuntimeRegionQuiescenceAuditArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Default drain budget in milliseconds for the region hierarchy.
     #[arg(long, default_value_t = 500)]
     pub drain_budget_ms: u64,
@@ -1972,6 +1989,9 @@ impl MigrateRolloutArgs {
 
 #[derive(Debug, Parser)]
 pub struct MigrateKitPlanArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Application archetype (`express`, `fastify`, `koa`, `nextjs`, `bun_native`).
     #[arg(long, default_value = "express")]
     pub archetype: String,
@@ -2691,6 +2711,9 @@ pub struct TrustEcosystemTelemetryArgs {
 
 #[derive(Debug, Parser)]
 pub struct TrustGovernanceAuditArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Suspicious artifact identifier evaluated in the challenge state machine.
     #[arg(long, default_value = "ext:suspicious-package@1.0.0")]
     pub artifact_id: String,
@@ -2736,6 +2759,9 @@ pub struct TrustGovernanceAuditArgs {
 
 #[derive(Debug, Parser)]
 pub struct TrustFabricConvergenceAuditArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Number of trust-fabric fleet nodes simulated in gossip convergence (`2..=16`).
     #[arg(long, default_value_t = 3)]
     pub fleet_nodes: usize,
@@ -2766,6 +2792,9 @@ pub struct TrustFabricConvergenceAuditArgs {
 
 #[derive(Debug, Parser)]
 pub struct TrustProvenanceAndCohortAuditArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Candidate artifact identifier evaluated by the provenance admission gate.
     #[arg(long, default_value = "pkg:npm/@acme/runtime-adapter@1.4.0")]
     pub artifact_id: String,
@@ -4098,6 +4127,9 @@ pub struct OpsSwarmScenarioArgs {
 
 #[derive(Debug, Parser)]
 pub struct OpsFaultScheduleAuditArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Comma-separated u64 PRNG seeds for virtual transport fault campaigns.
     #[arg(long, default_value = "42,137")]
     pub seeds: String,
@@ -4174,6 +4206,9 @@ pub struct OpsStorageSchemaAuditArgs {
 
 #[derive(Debug, Parser)]
 pub struct OpsDgisFixtureSuiteArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Optional JSON file containing a custom `FragilityFixture` to evaluate in addition to the canonical 10-fixture suite.
     #[arg(long)]
     pub fixture_file: Option<PathBuf>,
@@ -4224,6 +4259,9 @@ pub struct OpsOperatorConsoleArgs {
 
 #[derive(Debug, Parser)]
 pub struct OpsContractAndTransportAuditArgs {
+    #[command(flatten)]
+    pub evidence: AuditEvidenceArgs,
+
     /// Workspace directory used to generate live `doctor` and `runtime epoch` envelopes validated against `operator_json_contracts`.
     #[arg(long, default_value = ".")]
     pub workspace: PathBuf,

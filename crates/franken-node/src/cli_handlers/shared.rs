@@ -1738,6 +1738,60 @@ pub(crate) fn emit_json_or_human<T: Serialize>(
     Ok(())
 }
 
+/// Select evidence before running any built-in scenario. An explicit path
+/// always wins, so a failed read cannot fall back to a passing self-test.
+pub(crate) fn audit_input_source(
+    flags: &cli::AuditEvidenceArgs,
+    command: &str,
+    supplied: Option<&'static str>,
+) -> Result<&'static str> {
+    if let Some(source) = supplied {
+        return Ok(source);
+    }
+    if flags.self_test_fixture {
+        return Ok("synthetic_self_test_fixture");
+    }
+    let hint = match command {
+        "migrate.kit-plan" => "Supply --project-path or a pinned capsule for minimization, or pass",
+        "ops.dgis-fixture-suite" => "Supply --fixture-file or --seed-file, or pass",
+        _ => "Pass",
+    };
+    let message = format!(
+        "{command} has no live input. {hint} --self-test-fixture to run the built-in self-test."
+    );
+    if flags.structured_logs_jsonl {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "command": command,
+                "ok": false,
+                "source": "none",
+                "evidence_class": "refusal",
+                "input_source": "none",
+                "live_state_backed": false,
+                "error": message,
+            })
+        );
+    }
+    anyhow::bail!(message)
+}
+
+pub(crate) fn emit_audit_diagnostic(flags: &cli::AuditEvidenceArgs, report: &serde_json::Value) {
+    if flags.structured_logs_jsonl {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "command": report["command"],
+                "ok": report["ok"],
+                "source": report["source"],
+                "input_source": report["input_source"],
+                "evidence_class": report["evidence_class"],
+                "live_state_backed": report["live_state_backed"],
+            })
+        );
+    }
+}
+
 /// After a `--json` report has already been written to stdout, fail closed
 /// without appending a second human `Error:` line on stderr.
 pub(crate) fn fail_closed_after_json() -> ! {

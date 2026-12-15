@@ -463,10 +463,14 @@ pub(crate) fn handle_runtime_command(command: RuntimeCommand) -> Result<()> {
             })?;
         }
         RuntimeCommand::SupervisionAudit(args) => {
-            handle_runtime_supervision_audit(&args)?;
+            if let Err(err) = handle_runtime_supervision_audit(&args) {
+                return runtime_fail("runtime.supervision-audit", args.json, err);
+            }
         }
         RuntimeCommand::RegionQuiescenceAudit(args) => {
-            handle_runtime_region_quiescence_audit(&args)?;
+            if let Err(err) = handle_runtime_region_quiescence_audit(&args) {
+                return runtime_fail("runtime.region-quiescence-audit", args.json, err);
+            }
         }
     }
     Ok(())
@@ -488,6 +492,7 @@ pub(crate) fn handle_runtime_supervision_audit(args: &RuntimeSupervisionAuditArg
     };
     use runtime::obligation_channel::{ObligationChannel, ObligationLedger, ObligationStatus};
 
+    let source = crate::audit_input_source(&args.evidence, "runtime.supervision-audit", None)?;
     let strategy = match args.strategy.trim() {
         "one-for-one" | "one_for_one" => SupervisionStrategy::OneForOne,
         "one-for-all" | "one_for_all" => SupervisionStrategy::OneForAll,
@@ -809,6 +814,7 @@ pub(crate) fn handle_runtime_supervision_audit(args: &RuntimeSupervisionAuditArg
     let payload = serde_json::json!({
         "schema_version": "franken-node/runtime-supervision-audit-cli/v1",
         "command": "runtime.supervision-audit",
+        "source": source,
         "evidence_class": "synthetic_self_test",
         "input_source": "builtin_self_test_fixture",
         "live_state_backed": false,
@@ -880,11 +886,12 @@ pub(crate) fn handle_runtime_supervision_audit(args: &RuntimeSupervisionAuditArg
             "audit_entries": vef_dm.audit_log().len(),
         },
     });
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "runtime supervision-audit: ok={} restarts={} predicates={} checkpoint_len={} undeclared_denied={}",
+            "runtime supervision-audit self-test: ok={} restarts={} predicates={} checkpoint_len={} undeclared_denied={}",
             ok,
             health_before_shutdown.restart_count,
             compiled_policy.predicates.len(),
@@ -919,6 +926,8 @@ pub(crate) fn handle_runtime_region_quiescence_audit(
     };
     use runtime::region_tree::{RegionId, RegionState, RegionTree, TaskId};
 
+    let source =
+        crate::audit_input_source(&args.evidence, "runtime.region-quiescence-audit", None)?;
     anyhow::ensure!(args.drain_budget_ms > 0, "--drain-budget-ms must be > 0");
 
     let mut tree = RegionTree::new(args.drain_budget_ms);
@@ -1091,6 +1100,7 @@ pub(crate) fn handle_runtime_region_quiescence_audit(
     let payload = serde_json::json!({
         "schema_version": "franken-node/runtime-region-quiescence-audit-cli/v1",
         "command": "runtime.region-quiescence-audit",
+        "source": source,
         "evidence_class": "synthetic_self_test",
         "input_source": "builtin_self_test_fixture",
         "live_state_backed": false,
@@ -1134,11 +1144,12 @@ pub(crate) fn handle_runtime_region_quiescence_audit(
         },
     });
 
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "runtime region-quiescence-audit: ok={} root_closed={} forced_terminations={} cancel_points={} durability_halted={}",
+            "runtime region-quiescence-audit self-test: ok={} root_closed={} forced_terminations={} cancel_points={} durability_halted={}",
             ok,
             root_closed,
             forced_terminations,
