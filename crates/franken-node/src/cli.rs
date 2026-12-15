@@ -4316,6 +4316,10 @@ pub struct OpsIncidentCoverageArgs {
 
 #[derive(Debug, Parser)]
 pub struct OpsHealthCheckArgs {
+    /// Emit one health and build provenance event as JSONL on stderr.
+    #[arg(long)]
+    pub structured_logs_jsonl: bool,
+
     /// Emit schema-versioned JSON (`franken-node/ops-health-check-cli/v1`)
     /// instead of human-readable output. Session counts come from persisted
     /// `.franken-node/state/sessions` files, not an empty in-process manager.
@@ -7515,14 +7519,24 @@ mod parser_contract_extra_tests {
 
     #[test]
     fn ops_health_check_parses_json_flag() -> Result<(), String> {
-        let cli = parse(&["franken-node", "ops", "health-check", "--json"])
-            .map_err(|err| err.to_string())?;
-
-        let args = match cli.command {
-            Command::Ops(OpsCommand::HealthCheck(args)) => args,
-            other => return Err(format!("expected ops health-check command, got {other:?}")),
-        };
-        assert!(args.json);
+        for flags in [
+            &[][..],
+            &["--json"],
+            &["--structured-logs-jsonl"],
+            &["--json", "--structured-logs-jsonl"],
+        ] {
+            let mut argv = vec!["franken-node", "ops", "health-check"];
+            argv.extend_from_slice(flags);
+            let cli = parse(&argv).map_err(|err| err.to_string())?;
+            let Command::Ops(OpsCommand::HealthCheck(args)) = cli.command else {
+                return Err("expected ops health-check command".to_owned());
+            };
+            assert_eq!(args.json, flags.contains(&"--json"));
+            assert_eq!(
+                args.structured_logs_jsonl,
+                flags.contains(&"--structured-logs-jsonl")
+            );
+        }
         Ok(())
     }
 

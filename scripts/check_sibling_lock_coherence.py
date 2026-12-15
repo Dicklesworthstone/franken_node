@@ -1038,6 +1038,11 @@ def self_test() -> tuple[bool, list[dict[str, Any]]]:
     return report["overall_pass"], report["checks"]
 
 
+def emit_check_events(checks: list[dict[str, Any]]) -> None:
+    for check in checks:
+        print(json.dumps({"event_code": "SIBLING_LOCK_CHECK", **check}), file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--siblings-tsv", type=Path, default=DEFAULT_SIBLINGS_TSV)
@@ -1050,11 +1055,16 @@ def main() -> int:
         help="Enforce cardinality-1 across all tracked crates (fails closed on multi-gen Cargo.lock debt)",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
+    parser.add_argument(
+        "--structured-logs-jsonl", action="store_true", help="Emit check events on stderr"
+    )
     parser.add_argument("--self-test", action="store_true", help="Run self-test")
     args = parser.parse_args()
 
     if args.self_test:
         ok, checks = self_test()
+        if args.structured_logs_jsonl:
+            emit_check_events(checks)
         payload = {
             "self_test_passed": ok,
             "checks_total": len(checks),
@@ -1074,6 +1084,17 @@ def main() -> int:
         check_local_git=not args.no_local_git,
         strict_single_gen=args.strict_single_gen,
     )
+    if args.structured_logs_jsonl:
+        emit_check_events(report["checks"])
+        event = {
+            "event_code": "SIBLING_LOCK_RESULT",
+            "verdict": report["verdict"],
+            "repo_pins": report["repo_pins"],
+            "strict_single_gen": report["strict_single_gen"],
+            "duplicate_crates": report["duplicate_crates"],
+            "summary": report["summary"],
+        }
+        print(json.dumps(event), file=sys.stderr)
     if args.json:
         print(json.dumps(report, indent=2))
     else:

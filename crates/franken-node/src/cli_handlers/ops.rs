@@ -3083,6 +3083,15 @@ pub(crate) fn dispatch_ops_command(sub: OpsCommand) -> Result<()> {
                 let project_root = std::env::current_dir()
                     .context("failed resolving current directory for ops health-check")?;
                 let report = ops_health_check_report(&project_root)?;
+                if args.structured_logs_jsonl {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event_code": "OPS_HEALTH_CHECK",
+                            "report": &report,
+                        })
+                    );
+                }
                 emit_ops_health_check_report(&report, args.json)
             })();
             if let Err(err) = result {

@@ -340,6 +340,11 @@ path = "tests/reputation_and_zk_cli_e2e.rs"
 name = "vef_and_ops_cli_e2e"
 path = "tests/vef_and_ops_cli_e2e.rs"
 
+[[test]]
+name = "ops_cli_e2e"
+path = "tests/ops_cli_e2e.rs"
+required-features = ["engine", "test-support"]
+
 # bd-f5b04.8.1: master mock-free TNR pipeline e2e (one trace-id across
 # run -> effect ledger -> structured logs -> incident replay chain ->
 # verifier SDK -> LTV witness leg). Lane wrapper: scripts/run_tnr_full_pipeline.sh

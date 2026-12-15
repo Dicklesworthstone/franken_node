@@ -501,6 +501,34 @@ dependencies = ["asupersync 0.7.0"]
                 else:
                     self.assertEqual(report["verdict"], "PASS")
 
+    def test_jsonl_keeps_stdout_and_reports_each_cardinality_decision(self) -> None:
+        for flags, expected_code in (([], 0), (["--strict-single-gen"], 1)):
+            with self.subTest(flags=flags):
+                cmd = [sys.executable, str(SCRIPT), "--json", "--no-local-git", *flags]
+                plain = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+                logged = subprocess.run(
+                    [*cmd, "--structured-logs-jsonl"], capture_output=True, timeout=15, check=False
+                )
+                self.assertEqual(plain.returncode, expected_code)
+                self.assertEqual(logged.returncode, expected_code)
+                self.assertEqual(plain.stderr, b"")
+                self.assertEqual(plain.stdout, logged.stdout)
+                try:
+                    report = json.loads(logged.stdout)
+                    events = [json.loads(line) for line in logged.stderr.splitlines()]
+                except json.JSONDecodeError as error:
+                    self.fail(f"invalid lock CLI output ({error})")
+                summary = events.pop()
+                self.assertEqual(summary["event_code"], "SIBLING_LOCK_RESULT")
+                self.assertEqual(summary["verdict"], "FAIL" if expected_code else "PASS")
+                self.assertEqual(len(summary["repo_pins"]), 4)
+                self.assertEqual(summary["repo_pins"], report["repo_pins"])
+                self.assertEqual(summary["duplicate_crates"], report["duplicate_crates"])
+                self.assertEqual(summary["summary"], report["summary"])
+                self.assertEqual(
+                    events, [{"event_code": "SIBLING_LOCK_CHECK", **c} for c in report["checks"]]
+                )
+
     def test_strict_single_gen_catches_multi_gen_debt_and_traces_importers(self) -> None:
         report = mod.run_checks(check_local_git=False, strict_single_gen=True)
         # sqlmodel_rust converged onto asupersync 0.7.0 (0.6.2 eliminated);
