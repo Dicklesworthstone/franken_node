@@ -257,12 +257,14 @@ impl PreopenedEvidenceLedger {
     }
 }
 
+/// Sign in place. Only a committed insert returns true. A missing or older
+/// schema leaves the entry with the caller for the normal initialization path.
 fn try_append_signed_chained_fast(
     state_dir: &Path,
     connection: &Connection,
     entry: &mut EvidenceEntry,
     signing_key: &SigningKey,
-) -> io::Result<Option<EvidenceEntry>> {
+) -> io::Result<bool> {
     let mut tx = connection
         .transaction()
         .map_err(|err| io::Error::other(format!("begin entry transaction: {err}")))?;
@@ -272,17 +274,17 @@ fn try_append_signed_chained_fast(
             (SELECT entry_json FROM evidence_entries ORDER BY seq DESC LIMIT 1);",
         &[SqliteValue::Text(META_KEY_SCHEMA_VERSION.into())],
     ) else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some([version_val, prev_val]) = rows.first().map(|row| row.values()) else {
-        return Ok(None);
+        return Ok(false);
     };
     let schema_current = matches!(
         version_val,
         SqliteValue::Text(version) if version.to_string() == EVIDENCE_DB_SCHEMA_VERSION
     );
     if !schema_current {
-        return Ok(None);
+        return Ok(false);
     }
     entry.prev_entry_hash = match prev_val {
         SqliteValue::Text(previous_json) => {
@@ -328,7 +330,7 @@ fn try_append_signed_chained_fast(
     {
         let _ = connection.query("PRAGMA wal_checkpoint(TRUNCATE);");
     }
-    Ok(Some(entry.clone()))
+    Ok(true)
 }
 
 /// Durable WAL-backed evidence ledger store.
@@ -392,33 +394,27 @@ impl DurableEvidenceLedger {
         preopened: Option<PreopenedEvidenceLedger>,
     ) -> io::Result<EvidenceEntry> {
         let state_dir = state_dir.into();
+        // A failed attempt can only change the predecessor and signature.
+        // Both append paths replace those fields from the new transaction's
+        // head before inserting, so even a retry can keep the original payload.
         if let Some(preopened) = preopened
             && preopened.is_fresh(&state_dir)
-        {
-            let mut candidate = entry.clone();
-            match try_append_signed_chained_fast(
+            && let Ok(true) = try_append_signed_chained_fast(
                 &state_dir,
                 &preopened.connection,
-                &mut candidate,
+                &mut entry,
                 signing_key,
-            ) {
-                Ok(Some(stored)) => return Ok(stored),
-                Ok(None) | Err(_) => {
-                    // Drop the pre-opened connection and reopen cleanly so
-                    // schema init, concurrent writers, or corrupted heads are
-                    // handled through the exact canonical path below.
-                }
-            }
+            )
+        {
+            return Ok(entry);
         }
         if !state_dir.is_dir() {
             std::fs::create_dir_all(&state_dir)?;
         }
         let db_path = durable_store_path(&state_dir);
         let connection = open_tier1_connection(&db_path)?;
-        if let Some(stored) =
-            try_append_signed_chained_fast(&state_dir, &connection, &mut entry, signing_key)?
-        {
-            return Ok(stored);
+        if try_append_signed_chained_fast(&state_dir, &connection, &mut entry, signing_key)? {
+            return Ok(entry);
         }
         ensure_schema(&connection)?;
         let ledger = Self {
@@ -1036,6 +1032,27 @@ mod tests {
         let (_dir, state_dir) = temp_state_dir("preopened-concurrency");
         let signing_key = SigningKey::from_bytes(&[0xD4; 32]);
         let verifying_key = signing_key.verifying_key();
+        let append = |id: &str, epoch, preopened| {
+            let mut entry = test_entry(id, epoch);
+            entry.payload = serde_json::json!({"nested": {"body": id.repeat(512)}});
+            entry.prev_entry_hash = "discard this predecessor".into();
+            entry.signature = "discard this signature".into();
+            let body = entry.payload["nested"]["body"].as_str().unwrap().as_ptr();
+            let stored = DurableEvidenceLedger::append_signed_chained_in_with_preopened(
+                &state_dir,
+                entry,
+                &signing_key,
+                preopened,
+            )
+            .expect("append signed evidence");
+            assert_eq!(
+                stored.payload["nested"]["body"].as_str().unwrap().as_ptr(),
+                body
+            );
+            assert_eq!(stored.payload["nested"]["body"], id.repeat(512));
+            verify_evidence_entry(&stored, &verifying_key).expect("signature binds actual head");
+            stored
+        };
 
         assert!(
             PreopenedEvidenceLedger::open_existing_if_present(&state_dir).is_none(),
@@ -1046,12 +1063,8 @@ mod tests {
             "preopen must have zero filesystem side effects when db is absent"
         );
 
-        let first = DurableEvidenceLedger::append_signed_chained_in(
-            &state_dir,
-            test_entry("PREOPEN-1", 1),
-            &signing_key,
-        )
-        .expect("seed genesis entry");
+        let first = append("PREOPEN-1", 1, None);
+        assert!(first.prev_entry_hash.is_empty());
 
         // Fresh fast path: no concurrent writer touched db/wal between preopen and append.
         let preopened_fresh = PreopenedEvidenceLedger::open_existing_if_present(&state_dir)
@@ -1060,15 +1073,8 @@ mod tests {
             preopened_fresh.is_fresh(&state_dir),
             "newly preopened ledger must be fresh when untouched"
         );
-        let second = DurableEvidenceLedger::append_signed_chained_in_with_preopened(
-            &state_dir,
-            test_entry("PREOPEN-2", 2),
-            &signing_key,
-            Some(preopened_fresh),
-        )
-        .expect("append via fresh preopened connection");
+        let second = append("PREOPEN-2", 2, Some(preopened_fresh));
         assert_eq!(second.prev_entry_hash, evidence_entry_hash_hex(&first));
-        verify_evidence_entry(&second, &verifying_key).expect("second entry valid");
 
         // Concurrent-writer path: another writer commits between preopen and append.
         let preopened_stale = PreopenedEvidenceLedger::open_existing_if_present(&state_dir)
@@ -1085,19 +1091,19 @@ mod tests {
             "concurrent append must invalidate preopened ledger freshness"
         );
 
-        let fourth = DurableEvidenceLedger::append_signed_chained_in_with_preopened(
-            &state_dir,
-            test_entry("PREOPEN-4", 4),
-            &signing_key,
-            Some(preopened_stale),
-        )
-        .expect("stale preopened handle must reopen and chain onto concurrent head");
+        let fourth = append("PREOPEN-4", 4, Some(preopened_stale));
         assert_eq!(
             fourth.prev_entry_hash,
             evidence_entry_hash_hex(&concurrent),
             "must never chain onto a stale predecessor after a concurrent commit"
         );
-        verify_evidence_entry(&fourth, &verifying_key).expect("fourth entry valid");
+        let persisted = DurableEvidenceLedger::open(&state_dir)
+            .expect("reopen ledger")
+            .entries_json()
+            .expect("read committed entries");
+        let expected = [first, second, concurrent, fourth]
+            .map(|entry| serde_json::to_string(&entry).expect("encode returned entry"));
+        assert_eq!(persisted, expected);
 
         #[cfg(unix)]
         {
@@ -1113,5 +1119,28 @@ mod tests {
                 "preopen must refuse symlinked database paths"
             );
         }
+    }
+
+    #[test]
+    fn preopened_append_cannot_replace_a_malformed_head_on_retry() {
+        let (_dir, state_dir) = temp_state_dir("preopened-invalid-head");
+        let signing_key = SigningKey::from_bytes(&[0xD5; 32]);
+        let malformed = r#"{"missing":"signed entry fields"}"#;
+        DurableEvidenceLedger::open(&state_dir)
+            .unwrap()
+            .append_json(malformed)
+            .unwrap();
+        let preopened = PreopenedEvidenceLedger::open_existing_if_present(&state_dir).unwrap();
+        assert!(preopened.is_fresh(&state_dir));
+        let err = DurableEvidenceLedger::append_signed_chained_in_with_preopened(
+            &state_dir,
+            test_entry("REJECTED", 2),
+            &signing_key,
+            Some(preopened),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let ledger = DurableEvidenceLedger::open(&state_dir).unwrap();
+        assert_eq!(ledger.entries_json().unwrap(), [malformed]);
     }
 }
