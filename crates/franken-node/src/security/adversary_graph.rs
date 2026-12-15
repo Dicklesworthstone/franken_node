@@ -227,6 +227,25 @@ impl AdversaryGraph {
             (DEFAULT_PRIOR_ALPHA as f64) / ((DEFAULT_PRIOR_ALPHA + DEFAULT_PRIOR_BETA) as f64)
         }
     }
+
+    /// Blend a verified ATC global prior into this graph's local posterior under
+    /// an explicit fail-closed [`super::adversary_graph_federated_priors::FederatedPriorPolicy`].
+    pub fn evaluate_with_federated_prior(
+        &self,
+        update: &super::adversary_graph_federated_priors::GlobalPriorUpdate,
+        current_epoch: u64,
+        policy: &super::adversary_graph_federated_priors::FederatedPriorPolicy,
+    ) -> Result<
+        super::adversary_graph_federated_priors::FederatedPosteriorDecision,
+        super::adversary_graph_federated_priors::FederatedPriorError,
+    > {
+        super::adversary_graph_federated_priors::evaluate_federated_posterior(
+            self,
+            update,
+            current_epoch,
+            policy,
+        )
+    }
 }
 
 fn validate_observation(likelihood: f64, evidence_weight: u64) -> Result<(), AdversaryGraphError> {
@@ -3862,5 +3881,49 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
                     .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
             );
         }
+    }
+
+    #[test]
+    fn evaluate_with_federated_prior_blends_verified_update_and_rejects_unverified() {
+        let mut graph = super::AdversaryGraph::new();
+        let obs = super::AdversaryObservation::new(
+            "pkg:federated-demo",
+            0.20,
+            20,
+            "evidence://local/1",
+            "trace-fed-1",
+        )
+        .expect("valid local observation");
+        graph.ingest(&obs).expect("local observation ingested");
+
+        let policy =
+            super::super::adversary_graph_federated_priors::FederatedPriorPolicy::default();
+        let mut update = super::super::adversary_graph_federated_priors::GlobalPriorUpdate {
+            principal_id: "pkg:federated-demo".to_string(),
+            global_prior_risk: 0.80,
+            effective_sample_weight: 100,
+            cohort_size: 5,
+            outlier_fraction: 0.05,
+            attestation_confidence: 0.90,
+            issued_epoch: 10,
+            prior_digest: "sha256:abcd".to_string(),
+            verified_by_atc: true,
+        };
+
+        let decision = graph
+            .evaluate_with_federated_prior(&update, 12, &policy)
+            .expect("verified federated prior blends cleanly");
+        assert!(decision.attribution.global_prior_clamped);
+        assert!(
+            decision.attribution.global_weight_fraction <= policy.max_global_weight_ratio + 1e-9
+        );
+        assert!(decision.blended_posterior > decision.attribution.local_posterior);
+
+        update.verified_by_atc = false;
+        assert!(
+            graph
+                .evaluate_with_federated_prior(&update, 12, &policy)
+                .is_err()
+        );
     }
 }

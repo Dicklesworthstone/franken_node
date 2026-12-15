@@ -1889,7 +1889,7 @@ mod problem_detail_schema_negative_tests {
                     trace_id: trace_id.clone(),
                     policy_hook: policy_hook.clone() + "_different",
                 },
-                #[cfg(feature = "control-plane")]
+                #[cfg(any(test, feature = "control-plane"))]
                 _ => continue, // Skip other variants in this test
             };
 

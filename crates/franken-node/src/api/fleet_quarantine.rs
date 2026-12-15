@@ -3784,7 +3784,7 @@ pub struct ReleaseRequest {
     pub incident_id: String,
 }
 
-#[cfg(any(feature = "control-plane", feature = "test-support"))]
+#[cfg(any(test, feature = "control-plane", feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusRequest {
     pub zone_id: String,
@@ -4088,7 +4088,7 @@ pub fn handle_reconcile(
 
 #[cfg(test)]
 mod tests {
-    use super::middleware::AuthMethod;
+    use super::super::middleware::AuthMethod;
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 

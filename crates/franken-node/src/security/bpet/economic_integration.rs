@@ -147,6 +147,60 @@ impl PhenotypeTrajectory {
         (activity_risk * 0.3 + velocity_risk * 0.2 + response_risk * 0.25 + diversity_risk * 0.25)
             .clamp(0.0, 1.0)
     }
+
+    /// Run two-sided CUSUM + Bayesian online changepoint detection over this
+    /// trajectory's maintainer activity observations.
+    pub fn detect_activity_regime_shift(
+        &self,
+        config: &super::regime_shift_detector::RegimeShiftConfig,
+    ) -> Result<
+        super::regime_shift_detector::RegimeShiftDetection,
+        super::regime_shift_detector::RegimeShiftError,
+    > {
+        let series: Vec<super::regime_shift_detector::TrajectoryPoint> = self
+            .observations
+            .iter()
+            .enumerate()
+            .map(|(idx, obs)| super::regime_shift_detector::TrajectoryPoint {
+                epoch: u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
+                value: obs.maintainer_activity_score,
+            })
+            .collect();
+        super::regime_shift_detector::detect_regime_shift(&self.package_name, &series, config)
+    }
+
+    /// Forecast discrete-time compromise hazard over `horizon_epochs` from this
+    /// trajectory's derived propensity, dependency churn, and maintainer fragility.
+    pub fn forecast_compromise_hazard(
+        &self,
+        model: &super::hazard_model::HazardModel,
+        horizon_epochs: u32,
+        regime_shift_score: f64,
+    ) -> Result<super::hazard_model::HazardForecast, super::hazard_model::HazardModelError> {
+        let latest = self.observations.last().ok_or_else(|| {
+            super::hazard_model::HazardModelError::InvalidInput {
+                detail: "trajectory has no observations for hazard forecast".to_string(),
+            }
+        })?;
+        let churn = if latest.dependency_churn_rate.is_finite() {
+            latest.dependency_churn_rate.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let diversity = if latest.contributor_diversity_index.is_finite() {
+            latest.contributor_diversity_index.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let covariates = super::hazard_model::HazardCovariates {
+            package_name: self.package_name.clone(),
+            drift_magnitude: self.compromise_propensity(),
+            capability_creep: churn,
+            regime_shift_score,
+            maintainer_fragility: (1.0 - diversity).clamp(0.0, 1.0),
+        };
+        model.forecast(&covariates, horizon_epochs)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,5 +1374,60 @@ mod tests {
         let result: Result<PlaybookUrgency, _> = serde_json::from_str(r#""panic""#);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn trajectory_detects_regime_shift_and_forecasts_compromise_hazard() {
+        let mut observations = Vec::new();
+        for (idx, activity) in [0.90, 0.91, 0.89, 0.90, 0.15, 0.12, 0.10, 0.08]
+            .into_iter()
+            .enumerate()
+        {
+            observations.push(PhenotypeObservation {
+                timestamp: format!("2026-04-{:02}T00:00:00Z", idx + 1),
+                maintainer_activity_score: activity,
+                commit_velocity: if activity > 0.5 { 10.0 } else { 0.5 },
+                issue_response_time_hours: if activity > 0.5 { 12.0 } else { 480.0 },
+                dependency_churn_rate: if activity > 0.5 { 0.05 } else { 0.75 },
+                security_patch_latency_hours: if activity > 0.5 { 24.0 } else { 600.0 },
+                contributor_diversity_index: if activity > 0.5 { 0.80 } else { 0.10 },
+            });
+        }
+        let traj = PhenotypeTrajectory {
+            package_name: "bpet-takeover-demo".to_string(),
+            observations,
+        };
+
+        let shift = traj
+            .detect_activity_regime_shift(
+                &super::super::regime_shift_detector::RegimeShiftConfig::default(),
+            )
+            .expect("regime shift detection succeeds");
+        assert!(shift.shift_detected);
+        assert!(shift.changepoint_epoch.is_some());
+
+        let forecast = traj
+            .forecast_compromise_hazard(
+                &super::super::hazard_model::HazardModel::default(),
+                12,
+                shift.posterior_probability,
+            )
+            .expect("hazard forecast succeeds");
+        assert!(forecast.compromise_probability > 0.5);
+        assert!(forecast.survival_probability < 0.5);
+
+        let empty = PhenotypeTrajectory {
+            package_name: "bpet-empty".to_string(),
+            observations: Vec::new(),
+        };
+        assert!(
+            empty
+                .forecast_compromise_hazard(
+                    &super::super::hazard_model::HazardModel::default(),
+                    12,
+                    0.0,
+                )
+                .is_err()
+        );
     }
 }

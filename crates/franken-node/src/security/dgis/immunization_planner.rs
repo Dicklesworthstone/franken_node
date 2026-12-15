@@ -540,6 +540,18 @@ impl ImmunizationPlanner {
             meets_target: true,
         }
     }
+
+    /// Select the highest-ROI positive-benefit cascade mitigation portfolio fitting
+    /// strictly within `max_budget` using the DGIS cascade economics model.
+    pub fn select_cascade_mitigation_portfolio(
+        candidates: &[super::cascade_economics::MitigationCandidate],
+        max_budget: f64,
+    ) -> Result<
+        super::cascade_economics::MitigationPortfolio,
+        super::cascade_economics::CascadeEconomicsError,
+    > {
+        super::cascade_economics::select_budgeted_portfolio(candidates, max_budget)
+    }
 }
 
 fn push_candidate(
@@ -1238,5 +1250,32 @@ mod tests {
                     .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
             );
         }
+    }
+
+    #[test]
+    fn select_cascade_mitigation_portfolio_respects_budget_and_fails_closed_on_nan() {
+        let candidates = vec![super::super::cascade_economics::MitigationCandidate {
+            node_id: "pkg-auth-core".to_string(),
+            mitigation_id: "mit-fork-pin".to_string(),
+            barrier_kind: "VerifiedForkPin".to_string(),
+            compromise_probability: 0.25,
+            direct_asset_value: 25_000.0,
+            blast_radius_nodes: 20,
+            downstream_unit_loss: 1_500.0,
+            reduction_fraction: 0.80,
+            mitigation_cost: 1_000.0,
+        }];
+
+        let portfolio =
+            super::ImmunizationPlanner::select_cascade_mitigation_portfolio(&candidates, 2_000.0)
+                .expect("valid budgeted portfolio succeeds");
+        assert_eq!(portfolio.selected.len(), 1);
+        assert!(portfolio.total_cost <= 2_000.0);
+        assert!(portfolio.total_net_benefit > 0.0);
+
+        assert!(
+            super::ImmunizationPlanner::select_cascade_mitigation_portfolio(&candidates, f64::NAN)
+                .is_err()
+        );
     }
 }
