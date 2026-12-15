@@ -849,6 +849,39 @@ fn validate_run_ledger_record(record: &Value) -> Result<&Value, ReplayBundleErro
     Ok(snapshot)
 }
 
+/// Serialize the v1 signature input without copying the receipt, ledger or replay.
+/// Only the outer signature is excluded. Nested objects can be insertion ordered
+/// when another workspace member enables serde_json's preserve_order feature.
+struct CanonicalRunValue<'a> {
+    value: &'a Value,
+    root: bool,
+}
+
+impl Serialize for CanonicalRunValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let nested = |value| CanonicalRunValue { value, root: false };
+        match self.value {
+            Value::Object(object) => {
+                let entries = object
+                    .iter()
+                    .filter(|(key, _)| !self.root || key.as_str() != "record_signature")
+                    .map(|(key, value)| (key, nested(value)));
+                if object.keys().is_sorted() {
+                    serializer.collect_map(entries)
+                } else {
+                    let mut ordered: Vec<_> = entries.collect();
+                    ordered.sort_unstable_by_key(|(key, _)| *key);
+                    serializer.collect_map(ordered)
+                }
+            }
+            Value::Array(values) => serializer.collect_seq(values.iter().map(nested)),
+            // Preserve serde_json's exact number representation, including
+            // finite floating-point telemetry, and string escaping.
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
 fn run_ledger_record_signing_bytes(record: &Value) -> Result<Vec<u8>, ReplayBundleError> {
     validate_run_ledger_record(record)?;
     let mut counter = ByteCounter::default();
@@ -858,18 +891,32 @@ fn run_ledger_record_signing_bytes(record: &Value) -> Result<Vec<u8>, ReplayBund
             max_bytes: MAX_RUN_LEDGER_RECORD_BYTES,
         });
     }
-    let mut canonical = record.clone();
-    canonical
-        .as_object_mut()
-        .expect("validated record object")
-        .remove("record_signature");
-    // Complete execution receipts include finite floating-point telemetry. Sort
-    // every object while preserving those JSON numbers, unlike incident events.
-    canonical.sort_all_objects();
+    let canonical = CanonicalRunValue {
+        value: record,
+        root: true,
+    };
     let mut payload = Vec::with_capacity(RUN_LEDGER_RECORD_SIGNATURE_DOMAIN.len() + counter.len);
     payload.extend_from_slice(RUN_LEDGER_RECORD_SIGNATURE_DOMAIN);
     serde_json::to_writer(&mut payload, &canonical)?;
     Ok(payload)
+}
+
+fn signed_run_ledger_size(record: &Value, signature: &str) -> Result<usize, ReplayBundleError> {
+    use serde::ser::{SerializeMap as _, Serializer as _};
+
+    // Key order cannot affect pretty JSON length. Stream every field and the
+    // replacement signature so the limit still covers the complete record.
+    let mut counter = ByteCounter::default();
+    let mut serializer = serde_json::Serializer::pretty(&mut counter);
+    let mut signed = serializer.serialize_map(None)?;
+    for (key, value) in record.as_object().expect("validated record object") {
+        if key != "record_signature" {
+            signed.serialize_entry(key, value)?;
+        }
+    }
+    signed.serialize_entry("record_signature", signature)?;
+    signed.end()?;
+    Ok(counter.len)
 }
 
 /// Bind the full receipt snapshot, run metadata and engine ledger to the product
@@ -883,17 +930,8 @@ pub fn sign_run_ledger_record(
 ) -> Result<String, ReplayBundleError> {
     let payload = run_ledger_record_signing_bytes(record)?;
     let signature = hex::encode(signing_key.sign(&payload).to_bytes());
-    let mut signed = record.clone();
-    signed
-        .as_object_mut()
-        .expect("validated record object")
-        .insert(
-            "record_signature".to_string(),
-            Value::String(signature.clone()),
-        );
-    let mut counter = ByteCounter::default();
-    serde_json::to_writer_pretty(&mut counter, &signed)?;
-    if counter.len as u64 > MAX_RUN_LEDGER_RECORD_BYTES {
+    drop(payload);
+    if signed_run_ledger_size(record, &signature)? as u64 > MAX_RUN_LEDGER_RECORD_BYTES {
         return Err(ReplayBundleError::RunLedgerRecordTooLarge {
             max_bytes: MAX_RUN_LEDGER_RECORD_BYTES,
         });
@@ -4110,6 +4148,49 @@ mod tests {
             sign_run_ledger_record(&record, &fixture_signing_key()).expect("sign run record")
         );
         (record, receipt)
+    }
+
+    #[test]
+    fn run_ledger_borrowed_signing_matches_v1_bytes_and_pretty_size() {
+        let key = fixture_signing_key();
+        let (mut record, receipt) = signed_run_ledger_record_fixture();
+        record["z_extension"] = serde_json::json!([
+            {"z": [null, {}, []], "a": -0.0, "record_signature": "nested seal"},
+            {"unicode": "λ\n\"\\", "count": u64::MAX, "values": [0.125, -1.5e30]}
+        ]);
+        record["a_extension"] = serde_json::json!("λ\n".repeat(32 * 1024));
+
+        // Independent v1 oracle: remove only the top-level seal and sort the
+        // owned JSON tree. This also covers a previous signature of a different
+        // length and the unsigned record produced by the CLI.
+        let mut unsigned = record.clone();
+        unsigned.as_object_mut().unwrap().remove("record_signature");
+        unsigned.sort_all_objects();
+        let mut expected = RUN_LEDGER_RECORD_SIGNATURE_DOMAIN.to_vec();
+        expected.extend(serde_json::to_vec(&unsigned).unwrap());
+        let expected_signature = hex::encode(key.sign(&expected).to_bytes());
+        for previous in [None, Some("short old seal")] {
+            let mut input = record.clone();
+            if let Some(previous) = previous {
+                input["record_signature"] = Value::String(previous.to_owned());
+            } else {
+                input.as_object_mut().unwrap().remove("record_signature");
+            }
+            assert_eq!(run_ledger_record_signing_bytes(&input).unwrap(), expected);
+            let signature = sign_run_ledger_record(&input, &key).unwrap();
+            assert_eq!(signature, expected_signature);
+            let measured = signed_run_ledger_size(&input, &signature).unwrap();
+            input["record_signature"] = Value::String(signature);
+            let persisted = serde_json::to_vec_pretty(&input).unwrap();
+            assert_eq!(measured, persisted.len());
+            parse_verified_run_ledger_record(&persisted, &receipt, &key.verifying_key()).unwrap();
+
+            input["z_extension"][0]["record_signature"] = serde_json::json!("changed");
+            assert!(matches!(
+                verify_run_ledger_record_receipt(&input, &receipt, &key.verifying_key()),
+                Err(ReplayBundleError::RunLedgerRecordSignatureInvalid)
+            ));
+        }
     }
 
     #[test]

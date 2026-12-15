@@ -1012,8 +1012,13 @@ pub(crate) const RUN_LEDGER_RECORD_SCHEMA: &str = "franken-node/run-host-effect-
 pub(crate) const RUN_LEDGER_RELATIVE_DIR: &str = ".franken-node/state/run-ledgers";
 pub(crate) const INCIDENT_RUN_ORIGIN_SCHEMA: &str = "franken-node/incident-run-origin/v1";
 
+// Readers own both captures. The run command serializes references to the
+// dispatch report so signing and persistence never clone those trees.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct RunHostEffectLedgerRecord {
+pub(crate) struct RunHostEffectLedgerRecord<
+    Ledger = ops::engine_dispatcher::HostEffectLedger,
+    Replay = ops::native_replay::NativeReplayCapture,
+> {
     pub(crate) schema_version: String,
     pub(crate) receipt_id: String,
     pub(crate) receipt_hash: String,
@@ -1028,9 +1033,9 @@ pub(crate) struct RunHostEffectLedgerRecord {
     /// session key which signed `host_effect_ledger`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) runtime_evidence_identity_capture_path: Option<String>,
-    pub(crate) host_effect_ledger: ops::engine_dispatcher::HostEffectLedger,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) native_replay: Option<ops::native_replay::NativeReplayCapture>,
+    pub(crate) host_effect_ledger: Ledger,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_replay: Option<Replay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) receipt_snapshot: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1101,8 +1106,8 @@ pub(crate) fn persist_run_host_effect_ledger_with_signing(
         ssrf_violations: receipt.core.ssrf_violations.clone(),
         sentinel_enforced: receipt.core.sentinel_enforcement.is_some(),
         runtime_evidence_identity_capture_path: capture_path,
-        host_effect_ledger: ledger.clone(),
-        native_replay: dispatch.native_replay.clone(),
+        host_effect_ledger: ledger,
+        native_replay: dispatch.native_replay.as_ref(),
         receipt_snapshot: Some(receipt_snapshot),
         record_signature: None,
     };
