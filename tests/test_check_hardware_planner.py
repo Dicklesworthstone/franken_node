@@ -45,6 +45,23 @@ class TestAllChecksPass(unittest.TestCase):
         for c in checks:
             self.assertTrue(c["passed"], f"Check failed: {c['check']}: {c['detail']}")
 
+    def test_release_requires_both_identifiers_in_the_public_api(self):
+        source = mod.SRC.read_text()
+        self.assertTrue(mod._has_placement_release(source))
+        obsolete = "pub fn release_slot(&mut self, profile_id: &str) {}"
+        signature = source[source.index("pub fn release_placement("):].split("{", 1)[0] + "{}"
+        for invalid in (
+            obsolete,
+            obsolete + "\n" + source,
+            source.replace("workload_id: &str,", ""),
+            source.replace("target_profile_id: &str,", ""),
+            source.replace("pub fn release_placement", "fn release_placement"),
+            "#[cfg(test)]\n" + source,
+            "/* example\n" + signature + "\n*/",
+            'const EXAMPLE: &str = r#"\n' + signature + '\n"#;',
+        ):
+            self.assertFalse(mod._has_placement_release(invalid))
+
 
 class TestRunChecks(unittest.TestCase):
     """Verify run_checks() output structure."""

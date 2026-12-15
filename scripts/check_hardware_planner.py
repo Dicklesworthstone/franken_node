@@ -16,8 +16,8 @@ import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts.check_tokio_bootstrap_guardrail import _strip_rust_non_code
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
 
 
 BEAD = "bd-2o8b"
@@ -111,6 +111,19 @@ def _read(p: Path) -> str:
     return p.read_text()
 
 
+def _has_placement_release(src: str) -> bool:
+    """Check the public workload/target API, excluding inline test helpers."""
+    production = re.split(
+        r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", _strip_rust_non_code(src), maxsplit=1,
+    )[0]
+    return bool(re.search(
+        r"(?m)^\s*pub\s+fn\s+release_placement\s*\(\s*&mut\s+self\s*,\s*"
+        r"workload_id\s*:\s*&str\s*,\s*target_profile_id\s*:\s*&str\s*,?\s*\)"
+        r"\s*->\s*Result\s*<\s*\(\)\s*,\s*HardwarePlannerError\s*>\s*\{",
+        production,
+    )) and not re.search(r"(?m)^\s*pub\s+fn\s+release_slot\s*\(", production)
+
+
 def _checks() -> list:
     results = []
     src = _read(SRC)
@@ -155,7 +168,8 @@ def _checks() -> list:
     results.append(_check("register_policy function", "fn register_policy" in src))
     results.append(_check("request_placement function", "fn request_placement" in src))
     results.append(_check("dispatch function", "fn dispatch" in src))
-    results.append(_check("release_slot function", "fn release_slot" in src))
+    results.append(_check("release_placement requires workload and target",
+                          _has_placement_release(src)))
 
     # --- BTreeMap / BTreeSet usage ---
     results.append(_check("BTreeMap used for deterministic ordering",
