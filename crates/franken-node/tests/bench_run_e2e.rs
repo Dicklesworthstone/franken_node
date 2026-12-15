@@ -3,6 +3,14 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+fn benchmark_diagnostics(stderr: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(stderr)
+        .expect("UTF-8 diagnostics")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per stderr line"))
+        .collect()
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -295,6 +303,7 @@ fn subsystem_summary_measures_process_startup_and_fleet_status_batches() {
             "--subsystem-summary",
             "--scenario",
             "cold_start_latency,p99_request_latency",
+            "--structured-logs-jsonl",
             "--json",
         ])
         .output()
@@ -314,20 +323,35 @@ fn subsystem_summary_measures_process_startup_and_fleet_status_batches() {
     assert!(!dir.path().join(".franken-node").exists());
     let scenarios = summary["scenarios"].as_array().unwrap();
     assert_eq!(scenarios.len(), 2);
-    for (name, provider, source) in [
+    let diagnostics = benchmark_diagnostics(&output.stderr);
+    assert_eq!(diagnostics.len(), scenarios.len());
+    for (name, provider, class, source) in [
         (
             "cold_start_latency",
             "measured-pipeline",
+            "measured_pipeline",
             "supervised_native_process_start_to_exit",
         ),
         (
             "p99_request_latency",
             "fixture-inputs",
+            "fixture_inputs",
             "in_process_fleet_status_json_p99_1000_requests",
         ),
     ] {
         let row = scenarios.iter().find(|row| row["name"] == name).unwrap();
         assert_eq!(row["data_source"], provider);
+        let event = diagnostics
+            .iter()
+            .find(|event| event["scenario"] == name)
+            .unwrap();
+        assert_eq!(event["command"], "bench.run");
+        assert_eq!(event["ok"], true);
+        assert_eq!(event["input_source"], provider);
+        assert_eq!(event["evidence_class"], class);
+        assert_eq!(event["sample_count"], 5);
+        assert_eq!(event["value"], row["raw_value"]);
+        assert_eq!(event["provenance_hash"], summary["provenance_hash"]);
         let samples = row["raw_samples"].as_array().unwrap();
         assert_eq!(samples.len(), 5);
         let mut total = 0.0;
@@ -357,6 +381,7 @@ fn subsystem_startup_rejects_unknown_profile_and_preserves_previous_report() {
             "--subsystem-summary",
             "--scenario",
             "cold_start_latency",
+            "--structured-logs-jsonl",
             "--json",
             "--output",
             "previous.json",
@@ -367,6 +392,13 @@ fn subsystem_startup_rejects_unknown_profile_and_preserves_previous_report() {
     let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(failure["ok"], false);
     assert!(failure["error"].as_str().unwrap().contains("profile"));
+    let diagnostics = benchmark_diagnostics(&output.stderr);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["ok"], false);
+    assert_eq!(diagnostics[0]["evidence_class"], "execution_error");
+    assert_eq!(diagnostics[0]["input_source"], "subsystem_summary");
+    assert_eq!(diagnostics[0]["error"], failure["error"]);
+    assert!(diagnostics[0].get("provenance_hash").is_none());
     assert_eq!(std::fs::read(target).unwrap(), b"prior evidence");
 }
 
@@ -664,6 +696,7 @@ fn bench_run_live_triad_records_real_runtimes_or_refuses_missing_references() {
             "17",
             "--output",
             "triad.json",
+            "--structured-logs-jsonl",
             "--json",
         ]);
     if let Some(path) = &node {
@@ -677,6 +710,10 @@ fn bench_run_live_triad_records_real_runtimes_or_refuses_missing_references() {
         .expect("run actual native and reference benchmarks");
     let report: Value =
         serde_json::from_slice(&output.stdout).expect("live benchmark output must be JSON");
+    let diagnostics = benchmark_diagnostics(&output.stderr);
+    assert_eq!(diagnostics.len(), 1);
+    let event = &diagnostics[0];
+    assert_eq!(event["input_source"], "supervised_runtime_processes");
 
     if node.is_none() || bun.is_none() {
         // Missing references are a tested refusal, never a smaller population
@@ -684,6 +721,9 @@ fn bench_run_live_triad_records_real_runtimes_or_refuses_missing_references() {
         assert!(!output.status.success(), "{report}");
         assert_eq!(report["schema_version"], "franken-node/bench-run-error/v1");
         assert_eq!(report["ok"], false);
+        assert_eq!(event["ok"], false);
+        assert_eq!(event["evidence_class"], "execution_error");
+        assert!(event.get("comparisons").is_none());
         assert!(report.get("legs").is_none());
         assert!(!workspace.path().join("triad.json").exists());
         return;
@@ -696,6 +736,12 @@ fn bench_run_live_triad_records_real_runtimes_or_refuses_missing_references() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(report["schema_version"], "franken-node/triad-benchmark/v2");
+    assert_eq!(event["ok"], true);
+    assert_eq!(event["evidence_class"], "live_runtime_comparison");
+    assert_eq!(event["stdout_parity_verified"], true);
+    assert_eq!(event["samples_per_runtime"], 3);
+    assert_eq!(event["comparisons"], report["comparisons"]);
+    assert_eq!(event["provenance_hash"], report["provenance_hash"]);
     assert_eq!(report["workload_name"], "json-array-reduce");
     assert_eq!(report["seed"], 17);
     assert_eq!(report["stdout_parity_verified"], true);
@@ -821,6 +867,7 @@ fn bench_run_fixture_mode_never_executes_runtime_discovery_programs() {
             "--scenario",
             "secure-extension-heavy",
             "--fixture-mode",
+            "--structured-logs-jsonl",
             "--json",
         ])
         .output()
@@ -833,6 +880,11 @@ fn bench_run_fixture_mode_never_executes_runtime_discovery_programs() {
     let report: Value = serde_json::from_slice(&output.stdout).expect("fixture report JSON");
     assert_eq!(report["evidence_mode"], "fixture_only");
     assert_eq!(report["scenarios"][0]["data_source"], "fixture-inputs");
+    let diagnostics = benchmark_diagnostics(&output.stderr);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["evidence_class"], "synthetic_self_test");
+    assert_eq!(diagnostics[0]["input_source"], "fixture-inputs");
+    assert_eq!(diagnostics[0]["provenance_hash"], report["provenance_hash"]);
     assert!(report["runtime_versions"]["node"].is_null());
     assert!(report["runtime_versions"]["bun"].is_null());
     for runtime in ["node", "bun"] {

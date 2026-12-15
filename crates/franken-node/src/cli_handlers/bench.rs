@@ -24,8 +24,41 @@ pub(crate) struct BenchRunErrorCliReport<'a> {
     pub(crate) fixture_mode: bool,
 }
 
+fn scenario_diagnostics(
+    report: &tools::benchmark_suite::BenchmarkReport,
+) -> Vec<serde_json::Value> {
+    use tools::benchmark_suite::ScenarioDataSource;
+
+    report
+        .scenarios
+        .iter()
+        .map(|scenario| {
+            // A measured suite may mix process timings, fixed inputs and
+            // synthetic probes. The suite mode alone cannot identify a row.
+            let evidence_class = match (report.evidence_mode, scenario.data_source) {
+                (BenchmarkEvidenceMode::FixtureOnly, _) => "synthetic_self_test",
+                (_, ScenarioDataSource::MeasuredPipeline) => "measured_pipeline",
+                (_, ScenarioDataSource::FixtureInputs) => "fixture_inputs",
+                (_, ScenarioDataSource::SyntheticMicrobenchmark) => "synthetic_microbenchmark",
+            };
+            serde_json::json!({
+                "command": "bench.run",
+                "ok": true,
+                "scenario": scenario.name,
+                "evidence_class": evidence_class,
+                "input_source": scenario.data_source,
+                "sample_count": scenario.raw_samples.len(),
+                "unit": scenario.unit,
+                "value": scenario.raw_value,
+                "provenance_hash": report.provenance_hash,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn handle_bench_run(args: &cli::BenchRunArgs) -> Result<()> {
     let mut default_output_override: Option<PathBuf> = None;
+    let mut diagnostics = Vec::new();
     let (rendered, summary) = if args.fixture_mode {
         let mut config = BenchmarkSuiteConfig::for_cli();
         if let Some(output) = &args.output {
@@ -37,6 +70,9 @@ pub(crate) fn handle_bench_run(args: &cli::BenchRunArgs) -> Result<()> {
             BenchmarkEvidenceMode::FixtureOnly,
         )
         .map_err(|err| anyhow::anyhow!("benchmark suite run failed: {err}"))?;
+        if args.structured_logs_jsonl {
+            diagnostics = scenario_diagnostics(&report);
+        }
         (
             benchmark_suite_to_json(&report)
                 .context("failed serializing benchmark fixture report")?,
@@ -55,6 +91,9 @@ pub(crate) fn handle_bench_run(args: &cli::BenchRunArgs) -> Result<()> {
             BenchmarkEvidenceMode::Measured,
         )
         .map_err(|err| anyhow::anyhow!("benchmark suite run failed: {err}"))?;
+        if args.structured_logs_jsonl {
+            diagnostics = scenario_diagnostics(&report);
+        }
         let rendered = render_benchmark_summary_json(&report, now_unix_secs())
             .map_err(|err| anyhow::anyhow!("failed serializing benchmark summary: {err}"))?;
         default_output_override = Some(target_path);
@@ -126,6 +165,19 @@ pub(crate) fn handle_bench_run(args: &cli::BenchRunArgs) -> Result<()> {
         };
         let report = execute_triad_benchmark_with_limits(&spec, &commands, &limits)
             .map_err(|err| anyhow::anyhow!("benchmark suite run failed: {err}"))?;
+        if args.structured_logs_jsonl {
+            diagnostics.push(serde_json::json!({
+                "command": "bench.run",
+                "ok": true,
+                "scenario": report.workload_name,
+                "evidence_class": "live_runtime_comparison",
+                "input_source": "supervised_runtime_processes",
+                "samples_per_runtime": report.measured_rounds,
+                "stdout_parity_verified": report.stdout_parity_verified,
+                "comparisons": report.comparisons,
+                "provenance_hash": report.provenance_hash,
+            }));
+        }
         let rendered = serde_json::to_string_pretty(&report)
             .context("failed serializing live runtime benchmark report")?;
         let mut summary = format!(
@@ -163,7 +215,12 @@ pub(crate) fn handle_bench_run(args: &cli::BenchRunArgs) -> Result<()> {
         })?;
     }
     println!("{rendered}");
-    if !args.json {
+    // Publish success only after any requested artifact has committed.
+    if args.structured_logs_jsonl {
+        for event in diagnostics {
+            eprintln!("{event}");
+        }
+    } else if !args.json {
         eprintln!("{summary}");
     }
     Ok(())
@@ -174,7 +231,27 @@ pub(crate) fn dispatch_bench_command(sub: BenchCommand) -> Result<()> {
         BenchCommand::Run(args) => {
             if let Err(err) = handle_bench_run(&args) {
                 let message = err.to_string();
-                if args.json {
+                if args.structured_logs_jsonl {
+                    let input_source = if args.fixture_mode {
+                        "fixture-inputs"
+                    } else if args.subsystem_summary {
+                        "subsystem_summary"
+                    } else {
+                        "supervised_runtime_processes"
+                    };
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "command": "bench.run",
+                            "ok": false,
+                            "scenario": args.scenario,
+                            "evidence_class": "execution_error",
+                            "input_source": input_source,
+                            "error": message,
+                        })
+                    );
+                }
+                if args.json || args.structured_logs_jsonl {
                     let error_report = BenchRunErrorCliReport {
                         schema_version: BENCH_RUN_ERROR_CLI_SCHEMA_VERSION,
                         command: "bench.run",

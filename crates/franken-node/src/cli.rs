@@ -5129,6 +5129,11 @@ pub struct BenchRunArgs {
     #[arg(long, value_parser = parse_safe_content_pathbuf)]
     pub output: Option<PathBuf>,
 
+    /// Emit one JSONL diagnostic per benchmark scenario on stderr, including
+    /// measurement provenance. Suppresses the human summary.
+    #[arg(long)]
+    pub structured_logs_jsonl: bool,
+
     /// Emit JSON without the human summary on stderr. The provenance_hash is
     /// a SHA256 content hash, not an Ed25519 signature or independent attestation.
     #[arg(long)]
