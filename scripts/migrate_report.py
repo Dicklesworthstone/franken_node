@@ -15,6 +15,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -32,6 +33,7 @@ import project_scanner as scanner_mod
 import rewrite_suggestion_engine as rewrite_mod
 import rollout_planner as planner_mod
 from scripts import dependency_inventory as inventory_mod
+from scripts.lib.rust_checks import has_root_item, root_body
 
 MAX_SCAN_SOURCE_BYTES = 10 * 1024 * 1024
 
@@ -53,8 +55,6 @@ def check_rust_cli_contract(root: Path = ROOT) -> list[dict]:
         ("COMMAND", "crates/franken-node/src/cli.rs",
          ['#[command(name = "migrate-report")]', "MigrateReport(MigrateReportArgs)",
           "pub struct MigrateReportArgs", 'alias = "out"']),
-        ("DISPATCH", "crates/franken-node/src/main.rs",
-         ["fn handle_migrate_report", "Command::MigrateReport(args)", "handle_migrate_report(&args)"]),
         ("RENDERER", "crates/franken-node/src/migration/mod.rs",
          ["pub fn run_one_command_report", "pub fn render_one_command_report",
           "franken-node/migrate-report/v1", "OneCommandMigrationReportFormat::Html"]),
@@ -65,7 +65,27 @@ def check_rust_cli_contract(root: Path = ROOT) -> list[dict]:
          ["Stable report content is deterministic", "`generated_at_utc` is intentionally dynamic provenance",
           "Do not remove `generated_at_utc`"]),
     ]
-    checks = []
+    entry, entry_error = _read_source(root, "crates/franken-node/src/main.rs")
+    modules, module_error = _read_source(root, "crates/franken-node/src/cli_handlers/mod.rs")
+    handlers, handler_error = _read_source(root, "crates/franken-node/src/cli_handlers/migrate.rs")
+    main = root_body(entry, r"\bfn\s+main\s*\([^{};]*")
+    dispatch = root_body(handlers, r"\bfn\s+dispatch_migrate_report_command\s*\([^{};]*")
+    handler = root_body(handlers, r"\bfn\s+handle_migrate_report\s*\([^{};]*")
+    routes = {
+        "command": bool(re.search(
+            r"\bCommand::MigrateReport\(\s*args\s*\)\s*=>\s*dispatch_migrate_report_command\(\s*args\s*\)\?",
+            main,
+        )),
+        "handlers": has_root_item(entry, r"\bmod\s+cli_handlers\s*;"),
+        "imports": has_root_item(entry, r"\bpub\(crate\)\s+use\s+cli_handlers::\*\s*;"),
+        "module": has_root_item(modules, r"\bmod\s+migrate\s*;"),
+        "export": has_root_item(modules, r"\bpub\(crate\)\s+use\s+migrate::\*\s*;"),
+        "handler": bool(re.search(r"\bhandle_migrate_report\(\s*&args\s*\)", dispatch)),
+        "report": bool(re.search(r"\bmigration::run_one_command_report_with_npm_script_hooks\s*\(", handler)),
+        "render": bool(re.search(r"\bmigration::render_one_command_report\s*\(", handler)),
+    }
+    checks = [_check("RUST-CLI-MIGRATE-REPORT-DISPATCH", all(routes.values()),
+                     {"routes": routes, "error": entry_error or module_error or handler_error})]
     for name, path, markers in contracts:
         source, error = _read_source(root, path)
         checks.append(_check(f"RUST-CLI-MIGRATE-REPORT-{name}",

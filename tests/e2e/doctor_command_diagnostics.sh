@@ -2,11 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT_DIR="${ROOT_DIR}/artifacts/section_bootstrap/bd-1pk"
+OUT_DIR="${FRANKEN_NODE_GATE_OUT_DIR:-${ROOT_DIR}/artifacts/section_bootstrap/bd-1pk}"
 LOG_JSONL="${OUT_DIR}/doctor_diagnostics_log.jsonl"
 CHECKS_JSON="${OUT_DIR}/doctor_contract_checks.json"
 MATRIX_JSON="${OUT_DIR}/doctor_checks_matrix.json"
 HEALTHY_JSON="${OUT_DIR}/doctor_report_healthy.json"
+REPEAT_JSON="${OUT_DIR}/doctor_report_repeat.json"
 DEGRADED_JSON="${OUT_DIR}/doctor_report_degraded.json"
 FAILURE_JSON="${OUT_DIR}/doctor_report_failure.json"
 INVALID_JSON="${OUT_DIR}/doctor_report_invalid_input.json"
@@ -39,29 +40,12 @@ log_event() {
     >> "${LOG_JSONL}"
 }
 
-run_doctor_report() {
-  local trace_id="$1"
-  local fixture_path="$2"
-  local output_path="$3"
-
-  if [[ -x "${ROOT_DIR}/target/debug/franken-node" ]]; then
-    (
-      cd "${ROOT_DIR}" && \
-      "${ROOT_DIR}/target/debug/franken-node" doctor \
-        --json \
-        --trace-id "${trace_id}" \
-        --policy-activation-input "${fixture_path}"
-    ) > "${output_path}"
-  else
-    (
-      cd "${ROOT_DIR}" && \
-      cargo run -q -p frankenengine-node -- doctor \
-        --json \
-        --trace-id "${trace_id}" \
-        --policy-activation-input "${fixture_path}"
-    ) > "${output_path}"
-  fi
-}
+cd "${ROOT_DIR}"
+binary="${FRANKEN_NODE_BIN:-${ROOT_DIR}/target/debug/franken-node}"
+if [[ ! -x "$binary" && -z "${FRANKEN_NODE_BIN:-}" ]]; then
+  rch exec --require-remote -- cargo build --locked -p frankenengine-node --bin franken-node
+fi
+[[ -x "$binary" ]] || { echo "Missing doctor executable: $binary" >&2; exit 1; }
 
 execute_scenario() {
   local code="$1"
@@ -69,24 +53,31 @@ execute_scenario() {
   local trace="$3"
   local fixture="$4"
   local output="$5"
+  local expected="$6" actual=0
 
   log_event "${code}" "info" "Running ${label}: fixture=$(realpath --relative-to="${ROOT_DIR}" "${fixture}")"
-  if run_doctor_report "${trace}" "${fixture}" "${output}"; then
-    log_event "${code}" "pass" "${label} completed"
-  else
-    log_event "${code}" "fail" "${label} failed"
+  "$binary" doctor --json --trace-id "$trace" --policy-activation-input "$fixture" > "$output" || actual=$?
+  if [[ "$actual" != "$expected" ]] || ! jq -e --arg trace "$trace" --argjson rc "$expected" '
+      .trace_id == $trace and
+      (if $rc == 1 then .overall_status == "fail"
+       else (.overall_status == "pass" or .overall_status == "warn") end)
+    ' "$output" >/dev/null; then
+    log_event "${code}" "fail" "${label} status mismatch, expected ${expected}, got ${actual}"
+    echo "${label} doctor report or exit status mismatch (expected ${expected}, got ${actual})" >&2
     return 1
   fi
+  log_event "${code}" "pass" "${label} completed with expected exit ${actual}"
 }
 
 log_event "DOC-E2E-001" "info" "Starting bd-1pk doctor diagnostics gate with live policy activation scenarios."
 
-execute_scenario "DOC-E2E-010" "policy-pass" "doctor-policy-pass" "${PASS_FIXTURE}" "${HEALTHY_JSON}"
-execute_scenario "DOC-E2E-011" "policy-warn" "doctor-policy-warn" "${WARN_FIXTURE}" "${DEGRADED_JSON}"
-execute_scenario "DOC-E2E-012" "policy-block" "doctor-policy-block" "${BLOCK_FIXTURE}" "${FAILURE_JSON}"
-execute_scenario "DOC-E2E-013" "policy-invalid" "doctor-policy-invalid" "${INVALID_FIXTURE}" "${INVALID_JSON}"
+execute_scenario "DOC-E2E-010" "policy-pass" "doctor-policy-pass" "${PASS_FIXTURE}" "${HEALTHY_JSON}" 0
+execute_scenario "DOC-E2E-014" "policy-repeat" "doctor-policy-pass" "${PASS_FIXTURE}" "${REPEAT_JSON}" 0
+execute_scenario "DOC-E2E-011" "policy-warn" "doctor-policy-warn" "${WARN_FIXTURE}" "${DEGRADED_JSON}" 0
+execute_scenario "DOC-E2E-012" "policy-block" "doctor-policy-block" "${BLOCK_FIXTURE}" "${FAILURE_JSON}" 1
+execute_scenario "DOC-E2E-013" "policy-invalid" "doctor-policy-invalid" "${INVALID_FIXTURE}" "${INVALID_JSON}" 1
 
-python3 - <<'PY' "${ROOT_DIR}" "${CHECKS_JSON}" "${MATRIX_JSON}" "${HEALTHY_JSON}" "${DEGRADED_JSON}" "${FAILURE_JSON}" "${INVALID_JSON}"
+python3 - <<'PY' "${ROOT_DIR}" "${CHECKS_JSON}" "${MATRIX_JSON}" "${HEALTHY_JSON}" "${DEGRADED_JSON}" "${FAILURE_JSON}" "${INVALID_JSON}" "${REPEAT_JSON}"
 import hashlib
 import json
 import sys
@@ -99,8 +90,10 @@ healthy_json = Path(sys.argv[4])
 degraded_json = Path(sys.argv[5])
 failure_json = Path(sys.argv[6])
 invalid_json = Path(sys.argv[7])
+repeat_json = Path(sys.argv[8])
 
 main_rs = root / "crates" / "franken-node" / "src" / "main.rs"
+doctor_rs = main_rs.parent / "cli_handlers" / "doctor.rs"
 cli_rs = root / "crates" / "franken-node" / "src" / "cli.rs"
 contract_md = root / "docs" / "specs" / "bootstrap_doctor_contract.md"
 
@@ -115,10 +108,12 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-for path in (main_rs, cli_rs, contract_md):
+for path in (main_rs, doctor_rs, cli_rs, contract_md):
     add(f"exists_{path.name}", path.exists(), str(path))
 
-main_src = read(main_rs) if main_rs.exists() else ""
+entry = read(main_rs) if main_rs.exists() else ""
+add("doctor_dispatch", "Command::Doctor(args) => dispatch_doctor_command(args)?" in entry)
+main_src = read(doctor_rs) if doctor_rs.exists() else ""
 cli_src = read(cli_rs) if cli_rs.exists() else ""
 contract_src = read(contract_md) if contract_md.exists() else ""
 
@@ -198,11 +193,14 @@ add(
     "policy code rows",
 )
 
+def display_path(path: Path) -> str:
+    return str(path.relative_to(root) if path.is_relative_to(root) else path)
+
 def load_report(path: Path) -> dict:
     if not path.exists():
         add(f"report_exists_{path.name}", False, str(path))
         return {}
-    add(f"report_exists_{path.name}", True, str(path.relative_to(root)))
+    add(f"report_exists_{path.name}", True, display_path(path))
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
         add(f"report_valid_json_{path.name}", True, "valid json")
@@ -238,6 +236,11 @@ healthy = load_report(healthy_json)
 degraded = load_report(degraded_json)
 failure = load_report(failure_json)
 invalid = load_report(invalid_json)
+repeat = load_report(repeat_json)
+for label, report in (("healthy", healthy), ("degraded", degraded), ("failure", failure), ("invalid", invalid)):
+    add(f"{label}_report_written", bool(report.get("checks")))
+    codes = [row["code"] for row in report["checks"] if row["code"] in expected_codes]
+    add(f"{label}_ordered_checks", codes == expected_codes, str(codes))
 
 healthy_statuses = policy_status_map(healthy)
 degraded_statuses = policy_status_map(degraded)
@@ -419,10 +422,16 @@ matrix_payload = {
 }
 matrix_json.write_text(json.dumps(matrix_payload, indent=2) + "\n", encoding="utf-8")
 add("matrix_written", matrix_json.exists(), str(matrix_json))
-healthy_text = healthy_json.read_text(encoding="utf-8") if healthy_json.exists() else ""
-healthy_sha = hashlib.sha256(healthy_text.encode("utf-8")).hexdigest() if healthy_text else ""
-healthy_sha_2 = hashlib.sha256(healthy_text.encode("utf-8")).hexdigest() if healthy_text else ""
-add("healthy_report_deterministic_hash", healthy_text != "" and healthy_sha == healthy_sha_2, healthy_sha)
+
+def semantic_digest(report: dict) -> str:
+    # The contract allows live durations and timestamps to differ between runs.
+    fields = ("code", "event_code", "scope", "status", "remediation")
+    stable = [report["overall_status"], report["status_counts"],
+              [[row[field] for field in fields] for row in report["checks"]]]
+    return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
+
+healthy_sha = semantic_digest(healthy)
+add("healthy_report_deterministic_hash", healthy_sha == semantic_digest(repeat), healthy_sha)
 
 payload = {
     "bead_id": "bd-1pk",
@@ -432,12 +441,12 @@ payload = {
     "verdict": "PASS" if all(c["passed"] for c in checks) else "FAIL",
     "checks": checks,
     "sample_reports": {
-        "healthy": str(healthy_json.relative_to(root)),
-        "degraded": str(degraded_json.relative_to(root)),
-        "failure": str(failure_json.relative_to(root)),
-        "invalid": str(invalid_json.relative_to(root)),
+        "healthy": display_path(healthy_json),
+        "degraded": display_path(degraded_json),
+        "failure": display_path(failure_json),
+        "invalid": display_path(invalid_json),
     },
-    "doctor_matrix_path": str(matrix_json.relative_to(root)),
+    "doctor_matrix_path": display_path(matrix_json),
 }
 checks_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 

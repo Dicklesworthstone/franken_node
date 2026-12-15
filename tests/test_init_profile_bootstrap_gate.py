@@ -6,15 +6,18 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tests" / "e2e" / "init_profile_bootstrap.sh"
-OUT_DIR = ROOT / "artifacts" / "section_bootstrap" / "bd-32e"
-CHECKS_JSON = OUT_DIR / "init_contract_checks.json"
-SNAPSHOTS_JSON = OUT_DIR / "init_snapshots.json"
 
 
-def run_gate() -> None:
-    subprocess.run([str(SCRIPT)], check=True, cwd=ROOT)
+@pytest.fixture(scope="module")
+def gate_dir(tmp_path_factory) -> Path:
+    output = tmp_path_factory.mktemp("init-bootstrap")
+    subprocess.run([str(SCRIPT)], check=True, cwd=ROOT, timeout=60,
+                   env=dict(os.environ, FRANKEN_NODE_GATE_OUT_DIR=str(output)))
+    return output
 
 
 def load_json(path: Path) -> dict:
@@ -26,17 +29,15 @@ def test_gate_script_exists_and_executable() -> None:
     assert os.access(SCRIPT, os.X_OK)
 
 
-def test_gate_runs_and_emits_pass_verdict() -> None:
-    run_gate()
-    payload = load_json(CHECKS_JSON)
+def test_gate_runs_and_emits_pass_verdict(gate_dir) -> None:
+    payload = load_json(gate_dir / "init_contract_checks.json")
     assert payload["bead_id"] == "bd-32e"
     assert payload["verdict"] == "PASS"
     assert payload["checks_passed"] == payload["checks_total"]
 
 
-def test_expected_contract_checks_are_present() -> None:
-    run_gate()
-    payload = load_json(CHECKS_JSON)
+def test_expected_contract_checks_are_present(gate_dir) -> None:
+    payload = load_json(gate_dir / "init_contract_checks.json")
     checks = {entry["check"]: entry for entry in payload["checks"]}
 
     for check_name in (
@@ -45,6 +46,7 @@ def test_expected_contract_checks_are_present() -> None:
         "cli_init_json_flag",
         "cli_init_trace_id_flag",
         "init_trace_id_default",
+        "init_dispatch",
         "init_profile_template_embedded",
         "init_flag_validation",
         "init_write_policy_function",
@@ -59,9 +61,8 @@ def test_expected_contract_checks_are_present() -> None:
         assert checks[check_name]["passed"], f"failed check: {check_name}"
 
 
-def test_snapshots_cover_clean_abort_backup_stdout_scenarios() -> None:
-    run_gate()
-    snapshots = load_json(SNAPSHOTS_JSON)
+def test_snapshots_cover_clean_abort_backup_stdout_scenarios(gate_dir) -> None:
+    snapshots = load_json(gate_dir / "init_snapshots.json")
 
     assert snapshots["schema_version"] == "init-bootstrap-snapshots-v1"
     scenarios = {entry["scenario"]: entry for entry in snapshots["scenarios"]}

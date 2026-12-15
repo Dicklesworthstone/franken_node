@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT_DIR="${ROOT_DIR}/artifacts/section_bootstrap/bd-n9r"
+OUT_DIR="${FRANKEN_NODE_GATE_OUT_DIR:-${ROOT_DIR}/artifacts/section_bootstrap/bd-n9r}"
 CHECKS_JSON="${OUT_DIR}/contract_checks.json"
 SNAPSHOT_JSON="${OUT_DIR}/resolved_config_snapshot.json"
 SUMMARY_MD="${OUT_DIR}/contract_checks.md"
@@ -43,12 +43,17 @@ if sys.version_info < (3, 11):
 import tomllib
 
 root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from scripts.lib.rust_checks import production_code, root_body
+
 checks_json = Path(sys.argv[2])
 snapshot_json = Path(sys.argv[3])
 
 config_rs = root / "crates" / "franken-node" / "src" / "config.rs"
 cli_rs = root / "crates" / "franken-node" / "src" / "cli.rs"
 main_rs = root / "crates" / "franken-node" / "src" / "main.rs"
+init_rs = main_rs.parent / "cli_handlers" / "init.rs"
+doctor_rs = main_rs.parent / "cli_handlers" / "doctor.rs"
 example_toml = root / "config" / "franken_node.profile_examples.toml"
 contract_md = root / "docs" / "specs" / "bootstrap_config_contract.md"
 
@@ -61,7 +66,7 @@ def add(check: str, passed: bool, detail: str = "") -> None:
 def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
-for required in (config_rs, cli_rs, main_rs, example_toml, contract_md):
+for required in (config_rs, cli_rs, main_rs, init_rs, doctor_rs, example_toml, contract_md):
     add(f"exists_{required.name}", required.exists(), str(required))
 
 config_src = read_text(config_rs) if config_rs.exists() else ""
@@ -76,8 +81,26 @@ add("merge_stage_enum", "pub enum MergeStage" in config_src, "MergeStage")
 add("precedence_doc_string", "CLI > env > profile-block > file-base > defaults" in config_src, "resolver precedence")
 add("contract_precedence_doc", "CLI > env > profile-block > file-base > defaults" in contract_src, "contract precedence")
 
-add("main_init_uses_resolver", main_src.count("Config::resolve(") >= 2, f"count={main_src.count('Config::resolve(')}")
-add("main_doctor_outputs_decisions", "merge_decision stage=" in main_src, "doctor merge tracing")
+entry = root_body(main_src, r"\bfn\s+main\s*\([^{};]*")
+init_src = read_text(init_rs) if init_rs.exists() else ""
+doctor_src = read_text(doctor_rs) if doctor_rs.exists() else ""
+init = root_body(init_src, r"\bfn\s+dispatch_init_command\s*\([^{};]*")
+doctor = root_body(doctor_src, r"\bfn\s+dispatch_doctor_command\s*\([^{};]*")
+add("main_init_uses_resolver",
+    "Command::Init(args) => dispatch_init_command(args)?" in entry
+    and "Config::resolve_with_bootstrap(" in init,
+    "init resolves configuration before bootstrap")
+add("main_doctor_uses_resolver",
+    "Command::Doctor(args) => dispatch_doctor_command(args)?" in entry
+    and "Config::resolve_without_validation_with_env(" in doctor,
+    "doctor resolves the environment for diagnostics")
+doctor_code = production_code(doctor_src, '"  stage={} field={} value={}"')
+add("main_doctor_outputs_decisions",
+    "merge_decisions: resolved.decisions.clone()" in doctor_code
+    and "for decision in &model.merge_decisions" in doctor_code
+    and "stage={} field={} value={}" in doctor_code
+    and "render_doctor_report_human(&report, args.verbose)" in doctor,
+    "doctor merge tracing")
 
 add("cli_init_config_option", "pub config: Option<PathBuf>" in cli_src, "InitArgs --config")
 add("cli_doctor_config_option", cli_src.count("pub config: Option<PathBuf>") >= 2, f"count={cli_src.count('pub config: Option<PathBuf>')}")

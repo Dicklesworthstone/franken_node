@@ -21,11 +21,33 @@ spec.loader.exec_module(mod)
 
 class TestReleaseGate(unittest.TestCase):
     def test_repo_artifacts_pass(self) -> None:
-        # Ensure fixture exists first.
-        mod.write_sample_report()
         report = mod.run_checks()
         self.assertEqual(report["bead_id"], "bd-h93z")
         self.assertEqual(report["verdict"], "PASS")
+
+    def test_sample_inputs_belong_to_the_selected_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report_path = root / "sample.json"
+            spec_path = root / "spec.md"
+            sample = mod.write_sample_report(report_path, spec_path)
+            for entry in sample["artifact_statuses"]:
+                self.assertTrue((root / entry["path"]).is_file())
+            self.assertEqual(mod.run_checks(spec_path, report_path)["verdict"], "PASS")
+
+            # A signed report copied without its inputs must not borrow repository files.
+            orphan = root / "incomplete" / "artifacts" / "10.15" / "report.json"
+            orphan.parent.mkdir(parents=True)
+            orphan.write_bytes(report_path.read_bytes())
+            result = mod.run_checks(spec_path, orphan)
+            self.assertEqual(result["verdict"], "FAIL")
+            failed = {check["check"] for check in result["checks"] if not check["pass"]}
+            self.assertTrue({"artifact " + t for t in mod.REQUIRED_ARTIFACT_TYPES} <= failed)
+
+            for flag in ("present", "schema_valid", "signed"):
+                with self.subTest(flag=flag):
+                    entry = dict(sample["artifact_statuses"][0], **{flag: "false"})
+                    self.assertFalse(mod._artifact_pass(entry, root)[0])
 
     def test_tampered_signature_fails(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bd-h93z-test-") as tmp:

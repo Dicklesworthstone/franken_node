@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -67,6 +68,26 @@ class TestSelfTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             checks = migrate_report.check_rust_cli_contract(Path(tmpdir))
         self.assertEqual({check["status"] for check in checks}, {"FAIL"})
+
+    def test_dispatch_requires_the_live_handler_and_renderer(self):
+        source = migrate_report.ROOT / "crates/franken-node/src"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "crates/franken-node/src"
+            (dest / "cli_handlers").mkdir(parents=True)
+            for name in ("main.rs", "cli_handlers/mod.rs"):
+                shutil.copyfile(source / name, dest / name)
+            handler = Path("cli_handlers/migrate.rs")
+            code = (source / handler).read_text(encoding="utf-8")
+            for route, call in (("handler", "handle_migrate_report(&args)"),
+                                ("render", "migration::render_one_command_report(")):
+                with self.subTest(route=route):
+                    self.assertIn(call, code)
+                    broken = code.replace(call, "other_" + call)
+                    (dest / handler).write_text(broken + "\n// " + call, encoding="utf-8")
+                    checks = migrate_report.check_rust_cli_contract(Path(tmpdir))
+                    dispatch = next(c for c in checks if c["id"].endswith("-DISPATCH"))
+                    self.assertEqual(dispatch["status"], "FAIL")
+                    self.assertFalse(dispatch["details"]["routes"][route])
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "real Node and POSIX required")
@@ -498,7 +519,7 @@ class TestMeasuredReport(unittest.TestCase):
         self.assertIn("outside captured", result["errors"][0]["message"])
 
     def test_raw_guest_output_is_not_embedded_in_enterprise_report(self):
-        secret = "REPORT-PRIVATE-CONTENT-7ef98bb1"
+        secret = secrets.token_hex(24)
         self.sources(f"console.log('{secret}');")
         result = self.generate()
         self.assertNotIn(secret, json.dumps(result))

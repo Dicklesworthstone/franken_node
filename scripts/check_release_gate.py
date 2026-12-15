@@ -5,14 +5,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import sys
-from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
@@ -110,12 +110,12 @@ def verify_signature(report: dict[str, Any]) -> tuple[bool, str]:
 
     digest = signing.get("canonical_payload_sha256")
     expected_digest = _payload_hash(report)
-    if digest != expected_digest:
+    if not isinstance(digest, str) or not digest.isascii() or not hmac.compare_digest(digest, expected_digest):
         return False, "canonical payload digest mismatch"
 
     signature = signing.get("signature")
     expected_sig = _expected_signature(report)
-    if signature != expected_sig:
+    if not isinstance(signature, str) or not signature.isascii() or not hmac.compare_digest(signature, expected_sig):
         return False, "signature mismatch"
 
     return True, "signature valid"
@@ -171,6 +171,14 @@ def _load_json(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _report_root(report_path: Path) -> Path:
+    """Resolve bundle-relative inputs for canonical and standalone reports."""
+    directory = report_path.resolve().parent
+    if directory.parts[-2:] == ("artifacts", "10.15"):
+        return directory.parent.parent
+    return directory
+
+
 def _artifact_pass(entry: dict[str, Any], base_dir: Path) -> tuple[bool, str]:
     required_fields = {"artifact_type", "path", "present", "schema_valid", "signed"}
     missing = sorted(required_fields - set(entry.keys()))
@@ -178,26 +186,23 @@ def _artifact_pass(entry: dict[str, Any], base_dir: Path) -> tuple[bool, str]:
         return False, f"missing fields: {', '.join(missing)}"
 
     artifact_type = entry.get("artifact_type")
-    if artifact_type not in REQUIRED_ARTIFACT_TYPES:
+    if not isinstance(artifact_type, str) or artifact_type not in REQUIRED_ARTIFACT_TYPES:
         return False, f"unknown artifact type: {artifact_type}"
 
     rel = entry.get("path")
     if not isinstance(rel, str) or not rel.strip():
         return False, "artifact path must be non-empty string"
 
-    artifact_path = (base_dir / rel).resolve() if not Path(rel).is_absolute() else Path(rel)
-    exists = artifact_path.is_file()
-
-    if bool(entry.get("present")) and not exists:
-        return False, f"marked present but file missing: {rel}"
-
-    if not bool(entry.get("present")):
+    if entry["present"] is not True:
         return False, "artifact marked not present"
 
-    if not bool(entry.get("schema_valid")):
+    if not (base_dir / rel).is_file():
+        return False, f"marked present but file missing: {rel}"
+
+    if entry["schema_valid"] is not True:
         return False, "schema_valid=false"
 
-    if not bool(entry.get("signed")):
+    if entry["signed"] is not True:
         return False, "signed=false"
 
     return True, "artifact valid"
@@ -271,6 +276,7 @@ def run_checks(spec_path: Path = SPEC_PATH, report_path: Path = REPORT_PATH) -> 
 
     seen_types: set[str] = set()
     failed_artifacts: list[str] = []
+    base_dir = _report_root(report_path)
     for idx, entry in enumerate(statuses):
         if not isinstance(entry, dict):
             failed_artifacts.append(f"idx-{idx}: not object")
@@ -278,7 +284,7 @@ def run_checks(spec_path: Path = SPEC_PATH, report_path: Path = REPORT_PATH) -> 
 
         artifact_type = str(entry.get("artifact_type", f"idx-{idx}"))
         seen_types.add(artifact_type)
-        passed, detail = _artifact_pass(entry, ROOT)
+        passed, detail = _artifact_pass(entry, base_dir)
         _check(f"artifact {artifact_type}", passed, detail)
         if not passed:
             failed_artifacts.append(f"{artifact_type}: {detail}")
@@ -343,28 +349,22 @@ def run_checks(spec_path: Path = SPEC_PATH, report_path: Path = REPORT_PATH) -> 
 def _signed_report_fixture(
     base_dir: Path,
     *,
+    spec_path: Path | None = None,
+    report_path: Path | None = None,
     tamper_signature: bool = False,
     missing_artifact: bool = False,
     expired_waiver: bool = False,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    spec_path = base_dir / "docs" / "conformance" / "asupersync_release_gate.md"
-    report_path = base_dir / "artifacts" / "10.15" / "release_gate_report.json"
-    inputs_dir = base_dir / "artifacts" / "10.15" / "release_inputs"
+    spec_path = spec_path or base_dir / SPEC_PATH.relative_to(ROOT)
+    report_path = report_path or base_dir / REPORT_PATH.relative_to(ROOT)
 
     spec_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    inputs_dir.mkdir(parents=True, exist_ok=True)
-
-    spec_path.write_text(
-        "\n".join(
-            [
-                "# asupersync release gate",
-                *sorted(REQUIRED_EVENT_CODES),
-            ]
+    if not spec_path.exists():
+        spec_path.write_text(
+            "\n".join(["# asupersync release gate", *sorted(REQUIRED_EVENT_CODES)]) + "\n",
+            encoding="utf-8",
         )
-        + "\n",
-        encoding="utf-8",
-    )
 
     artifacts = {
         "evidence_entries": "artifacts/10.15/release_inputs/evidence_entries.json",
@@ -446,27 +446,10 @@ def _signed_report_fixture(
     return spec_path, report_path, report
 
 
-def write_sample_report(report_path: Path = REPORT_PATH, spec_path: Path = SPEC_PATH) -> dict[str, Any]:
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    spec_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Reuse fixture generator against the repository root.
-    _, _, report = _signed_report_fixture(ROOT)
-
-    # Ensure final report lands at requested path.
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if not spec_path.exists():
-        spec_path.write_text(
-            "\n".join(
-                [
-                    "# Asupersync Release Gate",
-                    *sorted(REQUIRED_EVENT_CODES),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-
+def write_sample_report(report_path: Path = REPORT_PATH, spec_path: Path | None = None) -> dict[str, Any]:
+    _, _, report = _signed_report_fixture(
+        _report_root(report_path), report_path=report_path, spec_path=spec_path
+    )
     return report
 
 
@@ -475,22 +458,18 @@ def self_test() -> bool:
         base = Path(tmp)
 
         spec_path, report_path, _ = _signed_report_fixture(base)
-        ok_report = run_checks(spec_path, report_path)
-        assert ok_report["verdict"] == "PASS", ok_report
-
-        spec_path, report_path, _ = _signed_report_fixture(base, tamper_signature=True)
-        bad_sig = run_checks(spec_path, report_path)
-        assert bad_sig["verdict"] == "FAIL"
-        assert any(c["check"] == "signature verification" and not c["pass"] for c in bad_sig["checks"])
-
-        spec_path, report_path, _ = _signed_report_fixture(base, missing_artifact=True)
-        missing = run_checks(spec_path, report_path)
-        assert missing["verdict"] == "FAIL"
-
-        spec_path, report_path, _ = _signed_report_fixture(base, expired_waiver=True)
-        expired = run_checks(spec_path, report_path)
-        assert expired["verdict"] == "FAIL"
-        assert any(c["check"] == "waiver validity" and not c["pass"] for c in expired["checks"])
+        if run_checks(spec_path, report_path)["verdict"] != "PASS":
+            return False
+        for fault, expected in (
+            ("tamper_signature", "signature verification"),
+            ("missing_artifact", "artifact dpor_results"),
+            ("expired_waiver", "waiver validity"),
+        ):
+            spec_path, report_path, _ = _signed_report_fixture(base, **{fault: True})
+            result = run_checks(spec_path, report_path)
+            failed = {check["check"] for check in result["checks"] if not check["pass"]}
+            if result["verdict"] != "FAIL" or expected not in failed:
+                return False
 
     return True
 
@@ -500,8 +479,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     parser.add_argument("--self-test", action="store_true", help="Run internal self-test")
-    parser.add_argument("--write-sample", action="store_true", help="Write a sample report/spec fixture in-repo")
-    parser.add_argument("--spec", type=Path, default=SPEC_PATH)
+    parser.add_argument("--write-sample", action="store_true", help="Write a sample bundle under the report root")
+    parser.add_argument("--spec", type=Path)
     parser.add_argument("--report", type=Path, default=REPORT_PATH)
     args = parser.parse_args()
 
@@ -514,9 +493,11 @@ def main() -> int:
         return 0 if ok else 1
 
     if args.write_sample:
+        if args.spec is None:
+            args.spec = _report_root(args.report) / SPEC_PATH.relative_to(ROOT)
         write_sample_report(args.report, args.spec)
 
-    result = run_checks(args.spec, args.report)
+    result = run_checks(args.spec or SPEC_PATH, args.report)
 
     if args.json:
         print(json.dumps(result, indent=2))

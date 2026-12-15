@@ -320,16 +320,18 @@ class FixVerificationTests(unittest.TestCase):
             "--migration-command", json.dumps(candidate or self.fixed), "--json", *extra]
 
     def test_cli_writes_verified_result_and_has_distinct_failure_exit(self):
+        environment = dict(os.environ)
         report = self.capture()
         output = self.root / "fix-result.json"
         result = subprocess.run(self.cli(report, extra=("--out", str(output))),
-                                capture_output=True, timeout=20, check=False)
+                                env=environment, capture_output=True, timeout=20, check=False)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         parsed = json.loads(result.stdout)
         self.assertEqual(parsed["replay_outcome"], "FIX_VERIFIED", parsed)
         self.assertEqual(json.loads(output.read_bytes()), parsed)
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)
-        failed = subprocess.run(self.cli(report, self.broken), capture_output=True, timeout=20, check=False)
+        failed = subprocess.run(self.cli(report, self.broken), env=environment,
+                                capture_output=True, timeout=20, check=False)
         self.assertEqual(failed.returncode, 1, failed.stderr + failed.stdout)
         self.assertEqual(json.loads(failed.stdout)["replay_outcome"], "FIX_NOT_VERIFIED")
 

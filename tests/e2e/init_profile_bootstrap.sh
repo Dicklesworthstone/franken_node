@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT_DIR="${ROOT_DIR}/artifacts/section_bootstrap/bd-32e"
+OUT_DIR="${FRANKEN_NODE_GATE_OUT_DIR:-${ROOT_DIR}/artifacts/section_bootstrap/bd-32e}"
 LOG_JSONL="${OUT_DIR}/init_bootstrap_log.jsonl"
 CHECKS_JSON="${OUT_DIR}/init_contract_checks.json"
 SNAPSHOTS_JSON="${OUT_DIR}/init_snapshots.json"
@@ -40,10 +40,15 @@ import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from scripts.lib.rust_checks import root_body
+
 checks_json = Path(sys.argv[2])
 snapshots_json = Path(sys.argv[3])
 
 main_rs = root / "crates" / "franken-node" / "src" / "main.rs"
+init_rs = main_rs.parent / "cli_handlers" / "init.rs"
+shared_rs = main_rs.parent / "cli_handlers" / "shared.rs"
 cli_rs = root / "crates" / "franken-node" / "src" / "cli.rs"
 contract_md = root / "docs" / "specs" / "bootstrap_init_contract.md"
 template_toml = root / "config" / "franken_node.profile_examples.toml"
@@ -59,10 +64,12 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-for path in (main_rs, cli_rs, contract_md, template_toml):
+for path in (main_rs, cli_rs, init_rs, shared_rs, contract_md, template_toml):
     add(f"exists_{path.name}", path.exists(), str(path))
 
 main_src = read(main_rs) if main_rs.exists() else ""
+init_src = read(init_rs) if init_rs.exists() else ""
+shared_src = read(shared_rs) if shared_rs.exists() else ""
 cli_src = read(cli_rs) if cli_rs.exists() else ""
 contract_src = read(contract_md) if contract_md.exists() else ""
 
@@ -76,15 +83,20 @@ for snippet, check_name in (
 
 add("init_trace_id_default", 'default_value = "init-bootstrap"' in cli_src, "init-bootstrap")
 
+entry = root_body(main_src, r"\bfn\s+main\s*\([^{};]*")
+init = root_body(init_src, r"\bfn\s+dispatch_init_command\s*\([^{};]*")
+add("init_dispatch", "Command::Init(args) => dispatch_init_command(args)?" in entry and bool(init))
+add("init_profile_template_embedded",
+    "PROFILE_EXAMPLES_TEMPLATE" in init
+    and 'include_str!("../../../../config/franken_node.profile_examples.toml")' in shared_src)
+add("init_flag_validation", "validate_init_flags(overwrite, backup_existing)" in init)
+add("init_write_policy_function", init.count("apply_init_write_policy(") >= 2, "config and profile examples")
 for snippet, check_name in (
-    ("PROFILE_EXAMPLES_TEMPLATE", "init_profile_template_embedded"),
-    ("validate_init_flags(", "init_flag_validation"),
-    ("apply_init_write_policy(", "init_write_policy_function"),
     ("--overwrite and --backup-existing are mutually exclusive", "init_mutual_exclusion_error"),
     ("franken_node.profile_examples.toml", "init_writes_profile_example_file"),
     ("refusing to overwrite existing file", "init_non_destructive_default"),
 ):
-    add(check_name, snippet in main_src, snippet)
+    add(check_name, snippet in init_src, snippet)
 
 add(
     "init_contract_sections_present",
@@ -184,7 +196,7 @@ payload = {
     "checks_total": len(checks),
     "verdict": "PASS" if all(c["passed"] for c in checks) else "FAIL",
     "checks": checks,
-    "snapshots_path": str(snapshots_json.relative_to(root)),
+    "snapshots_path": str(snapshots_json.relative_to(root) if snapshots_json.is_relative_to(root) else snapshots_json),
 }
 checks_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 

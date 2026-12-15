@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 import shutil
 import subprocess
@@ -107,7 +108,7 @@ class ReplayBundleTests(unittest.TestCase):
         self.assertEqual(entries["tool-link"]["kind"], "link")
 
     def test_inherited_secrets_are_hashed_not_exported(self):
-        secret = "PRIVATE-AMBIENT-CREDENTIAL-812abc"
+        secret = secrets.token_hex(24)
         with patch.dict(os.environ, {"APP_PRIVATE_SECRET": secret}):
             expected = runner.environment_digest(runner._test_environment(dict(os.environ), runner.ExecutionSettings()))
             report = self.execute()
@@ -490,18 +491,31 @@ class ReplayBundleTests(unittest.TestCase):
 
     def test_cli_requires_explicit_execution_authority_and_preserves_failure_verdict(self):
         (self.after / "case.test.js").write_text("print('changed')\n")
+        # Match the runner's capture of os.environ. Terminal libraries may
+        # independently inject LINES and COLUMNS into libc's environment.
+        environment = dict(os.environ)
         report = self.execute()
-        prefix = [sys.executable, str(SOURCE), "--replay-bundle", str(self.bundle), "--json"]
-        missing = subprocess.run(prefix, capture_output=True, check=False, timeout=10)
+
+        def replay_cli(*args, env=environment, timeout=10):
+            return subprocess.run(
+                [sys.executable, str(SOURCE), "--replay-bundle", str(self.bundle), "--json", *args],
+                env=env, capture_output=True, check=False, timeout=timeout,
+            )
+
+        missing = replay_cli()
         self.assertEqual(missing.returncode, 2)
-        full = prefix + ["--expected-bundle-sha256", report["replay_bundle"]["sha256"],
+        authority = ["--expected-bundle-sha256", report["replay_bundle"]["sha256"],
             "--baseline-command", json.dumps(self.command), "--migration-command", json.dumps(self.command)]
-        completed = subprocess.run(full, capture_output=True, check=False, timeout=15)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+        changed = dict(environment, COLUMNS=environment.get("COLUMNS", "") + "1")
+        drift = replay_cli(*authority, env=changed, timeout=15)
+        self.assertEqual(drift.returncode, 2, drift.stderr + drift.stdout)
+        self.assertIn("effective environment differs", json.loads(drift.stdout)["errors"][0]["message"])
+        completed = replay_cli(*authority, timeout=15)
+        self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
         result = json.loads(completed.stdout)
         self.assertEqual(result["replay_outcome"], "REPRODUCED", result)
         self.assertEqual(result["execution"]["summary"]["verdict"], "FAIL")
-        blocked = subprocess.run(full + ["--out", str(self.bundle)], capture_output=True, check=False, timeout=10)
+        blocked = replay_cli(*authority, "--out", str(self.bundle))
         self.assertEqual(blocked.returncode, 2)
 
     def test_inspection_cli_verifies_without_a_runtime_and_rejects_corruption(self):

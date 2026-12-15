@@ -247,6 +247,7 @@ class CancellationTests(unittest.TestCase):
         source += "\nelse:\n    print('same')\n"
         for root in (self.before, self.after):
             (root / "case.test.js").write_text(source)
+        environment = dict(os.environ)
         report = self.execute()
         self.assertEqual(report["summary"]["verdict"], "PASS", report)
         trigger.write_text("block")
@@ -254,7 +255,7 @@ class CancellationTests(unittest.TestCase):
             "--expected-bundle-sha256", report["replay_bundle"]["sha256"],
             "--baseline-command", json.dumps(self.command), "--migration-command", json.dumps(self.command),
             "--json", "--out", str(self.report)]
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         pid = None
         try:
             pid = self.wait_ready(process)

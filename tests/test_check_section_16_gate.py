@@ -218,12 +218,15 @@ class TestPublicationRecords(TestCase):
             check(0)
 
     def test_reviews_and_datasets_require_distinct_linked_records(self) -> None:
-        with TemporaryDirectory(dir=ROOT) as tmp:
+        with TemporaryDirectory() as tmp:
+            self.addCleanup(setattr, mod, "ROOT", mod.ROOT)
+            mod.ROOT = Path(tmp).resolve()
+
             def write(name, body):
-                path = Path(tmp) / name
+                path = mod.ROOT / name
                 data = json.dumps(body).encode()
                 path.write_bytes(data)
-                return str(path.relative_to(ROOT)), hashlib.sha256(data).hexdigest()
+                return str(path.relative_to(mod.ROOT)), hashlib.sha256(data).hexdigest()
 
             reviews = []
             timestamp = "2026-02-20T08:05:00Z"
