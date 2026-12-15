@@ -69,8 +69,24 @@ class MathTests(unittest.TestCase):
 
 
 class CrossImplementationAgreementTests(unittest.TestCase):
-    """The gate is an independent verifier: its math must agree with the
-    emitter's on identical inputs — that agreement is the verification."""
+    """Verify the gate and emitter against the same inputs and known results."""
+
+    def test_central_95_percent_uses_two_and_a_half_percent_tails(self) -> None:
+        # With seed 7 the sorted median order statistics at indices 100
+        # and 3899 are 2 and 8. Trimming 5% per tail instead gives 3 and 7.
+        triples = [(10, 10 * i, 100 * i) for i in range(1, 10)]
+        for bootstrap in (mod.bootstrap_ci_bp, gate._bootstrap_ci_bp):
+            ci = bootstrap([row[:2] for row in triples], 4000, 7)
+            assert (ci["ci95_low_bp"], ci["ci95_high_bp"]) == (20_000, 80_000)
+            # Only one of the 4,000 draws has a nonzero median denominator.
+            sparse = bootstrap([(0, 10)] * 8 + [(1, 20)], 4000, 7)
+            assert (sparse["ci95_low_bp"], sparse["ci95_high_bp"]) == (200_000, 200_000)
+            with self.assertRaises(ValueError):
+                bootstrap([(0, 10)], 40, 7)
+        for bootstrap in (mod.paired_project_bootstrap_ci_bp, gate._paired_project_bootstrap_ci_bp):
+            ci = bootstrap(triples, 4000, 7)
+            assert (ci["ratio_ci95_low_bp"], ci["ratio_ci95_high_bp"]) == (20_000, 80_000)
+            assert (ci["confidence_delta_ci95_low_bp"], ci["confidence_delta_ci95_high_bp"]) == (200, 800)
 
     def test_medians_agree(self) -> None:
         samples = [43, 28, 32, 41, 37, 29, 55]

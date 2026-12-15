@@ -272,8 +272,8 @@ def _bootstrap_ci_bp(pairs: list, resamples: int, seed: int) -> dict:
     if not ratios:
         raise ValueError("bootstrap produced no usable resamples")
     ratios.sort()
-    lo = (2 * resamples) // 40
-    hi = min(len(ratios) - 1, len(ratios) - 1 - (2 * resamples) // 40)
+    lo = len(ratios) // 40
+    hi = len(ratios) - 1 - lo
     return {
         "resamples": resamples,
         "seed": seed,
@@ -312,13 +312,13 @@ def run_checks(summary_path: Path = SUMMARY, evidence_path: Path = EVIDENCE) -> 
     except (ValueError, json.JSONDecodeError) as exc:
         return _verdict("FAIL", "MTP-004", f"artifact parse/float rejection: {exc}")
 
-    _check("summary schema", summary.get("schema_version") == MIGTP_SCHEMA)
-    _check("evidence schema", evidence.get("schema_version") == MIGTP_EVIDENCE_SCHEMA)
     if not (
         _check("summary is object", isinstance(summary, dict))
         and _check("evidence is object", isinstance(evidence, dict))
     ):
         return _verdict("FAIL", "MTP-004", "artifact roots must be objects")
+    _check("summary schema", summary.get("schema_version") == MIGTP_SCHEMA)
+    _check("evidence schema", evidence.get("schema_version") == MIGTP_EVIDENCE_SCHEMA)
 
     # Signature over the canonical unsigned payload.
     unsigned = {key: value for key, value in summary.items() if key != "signature"}
@@ -835,10 +835,10 @@ def _paired_project_bootstrap_ci_bp(
         raise ValueError("paired bootstrap produced no usable ratio resamples")
     ratios.sort()
     deltas.sort()
-    lo_r = (2 * len(ratios)) // 40
-    hi_r = min(len(ratios) - 1, len(ratios) - 1 - (2 * len(ratios)) // 40)
-    lo_d = (2 * len(deltas)) // 40
-    hi_d = min(len(deltas) - 1, len(deltas) - 1 - (2 * len(deltas)) // 40)
+    lo_r = len(ratios) // 40
+    hi_r = len(ratios) - 1 - lo_r
+    lo_d = len(deltas) // 40
+    hi_d = len(deltas) - 1 - lo_d
     return {
         "resamples": resamples,
         "seed": seed,
@@ -1523,6 +1523,12 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     parser.add_argument("--self-test", action="store_true", help="Run internal self-test and exit.")
     parser.add_argument(
+        "--throughput-summary", type=Path, help="Signed v1 summary from a live measurement."
+    )
+    parser.add_argument(
+        "--throughput-evidence", type=Path, help="Matching v1 census for --throughput-summary."
+    )
+    parser.add_argument(
         "--paired-study",
         type=Path,
         default=None,
@@ -1551,6 +1557,10 @@ def main() -> int:
         help="Optional output path for redacted per-project verification JSONL.",
     )
     args = parser.parse_args()
+    if (args.throughput_summary is None) != (args.throughput_evidence is None):
+        parser.error("--throughput-summary and --throughput-evidence must be supplied together")
+    summary = args.throughput_summary or SUMMARY
+    evidence = args.throughput_evidence or EVIDENCE
 
     if args.self_test:
         ok = self_test()
@@ -1568,7 +1578,7 @@ def main() -> int:
             check_frozen=not args.no_frozen_check,
             jsonl_out=args.jsonl_out,
         )
-        v1_res = run_checks()
+        v1_res = run_checks(summary, evidence)
         paired_res["decision_comparison"] = {
             "v1_verdict": v1_res["verdict"],
             "paired_verdict": paired_res["verdict"],
@@ -1589,7 +1599,7 @@ def main() -> int:
                 print(f"- {status}: {check['check']} ({check['detail']})")
         return 0 if paired_res["verdict"] == "PASS" else 1
 
-    result = run_checks()
+    result = run_checks(summary, evidence)
     study_target = args.paired_study or PAIRED_STUDY
     if study_target.is_file() or args.require_paired_study:
         paired_res = run_paired_study_checks(

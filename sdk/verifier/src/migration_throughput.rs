@@ -425,10 +425,10 @@ pub fn bootstrap_ci_bp(pairs: &[(u64, u64)], resamples: u64, seed: u64) -> Optio
         return None;
     }
     ratios.sort_unstable();
-    let count = u64::try_from(ratios.len()).ok()?;
-    let lo_index = usize::try_from((2 * resamples) / 40).ok()?;
-    let hi_offset = (2 * resamples) / 40;
-    let hi_index = usize::try_from(count.saturating_sub(1).saturating_sub(hi_offset)).ok()?;
+    // Discard 2.5% at each end of the defined ratios. Zero-median
+    // denominators above can leave fewer ratios than requested draws.
+    let lo_index = ratios.len() / 40;
+    let hi_index = ratios.len() - 1 - lo_index;
     Some(BootstrapCi95 {
         resamples,
         seed,

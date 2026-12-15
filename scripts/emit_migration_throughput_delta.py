@@ -271,8 +271,9 @@ def bootstrap_ci_bp(pairs: list, resamples: int, seed: int) -> dict:
     if not ratios:
         raise ValueError("bootstrap produced no usable resamples")
     ratios.sort()
-    lo_index = (2 * resamples) // 40  # floor(2.5%)
-    hi_index = min(resamples - 1, resamples - 1 - (2 * resamples) // 40)  # ceil(97.5%)-1
+    # Trim 2.5% per tail, using only draws with a defined ratio.
+    lo_index = len(ratios) // 40
+    hi_index = len(ratios) - 1 - lo_index
     return {
         "resamples": resamples,
         "seed": seed,
@@ -935,10 +936,10 @@ def paired_project_bootstrap_ci_bp(
         raise ValueError("paired project bootstrap produced no usable ratio resamples")
     ratios.sort()
     deltas.sort()
-    lo_r = (2 * len(ratios)) // 40
-    hi_r = min(len(ratios) - 1, len(ratios) - 1 - (2 * len(ratios)) // 40)
-    lo_d = (2 * len(deltas)) // 40
-    hi_d = min(len(deltas) - 1, len(deltas) - 1 - (2 * len(deltas)) // 40)
+    lo_r = len(ratios) // 40
+    hi_r = len(ratios) - 1 - lo_r
+    lo_d = len(deltas) // 40
+    hi_d = len(deltas) - 1 - lo_d
     return {
         "resamples": resamples,
         "seed": seed,

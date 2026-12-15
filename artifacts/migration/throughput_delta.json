@@ -1,7 +1,7 @@
 {
   "bootstrap_ci95": {
-    "ci95_high_bp": 37500,
-    "ci95_low_bp": 29500,
+    "ci95_high_bp": 39000,
+    "ci95_low_bp": 29250,
     "resamples": 10000,
     "seed": 20260820
   },
@@ -25,7 +25,7 @@
   "schema_version": "franken-node/migration-throughput/v1",
   "signature": {
     "algorithm": "ed25519",
-    "signature_hex": "6c3a9ab5fe61861e0f9d329a009db2cdaea80fc972ea6c26d5d133d522c4d31b742ba458cd0f712acfa40ff685a7c5526706ab7f1739175fdaf540b7175aa50d",
+    "signature_hex": "0de2364e257bef86e8ec5136909f2db49cd704dde175b0c0f5ed158e6e5bfbc5b08eb2df6d67acabd3f0b46afabf5b57b55fccc20c184d837a0375159f166709",
     "signer_key_id": "franken-node-migration-throughput-harness-v1",
     "signer_public_key_hex": "c8d3959a4260a1264d5b7a9532a8f9e2616916687b5d9ae93b700ccf05eaf3ad"
   },

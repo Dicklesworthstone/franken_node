@@ -284,6 +284,22 @@ fn integer_math_matches_the_python_emitter() {
 }
 
 #[test]
+fn percentile_interval_trims_one_fortieth_of_each_tail() {
+    let pairs: Vec<_> = (1..=9).map(|i| (10, 10 * i)).collect();
+    let ci = bootstrap_ci_bp(&pairs, 4_000, 7).expect("bootstrap");
+    // Independent sorted draws at indices 100 and 3899
+    // distinguish the 95% interval from the old central 90% [3x, 7x].
+    assert_eq!((ci.ci95_low_bp, ci.ci95_high_bp), (20_000, 80_000));
+
+    // Exactly one of these draws has a nonzero median denominator.
+    let mut sparse = [(0, 10); 9];
+    sparse[8] = (1, 20);
+    let ci = bootstrap_ci_bp(&sparse, 4_000, 7).expect("one usable draw");
+    assert_eq!((ci.ci95_low_bp, ci.ci95_high_bp), (200_000, 200_000));
+    assert!(bootstrap_ci_bp(&[(0, 10)], 40, 7).is_none());
+}
+
+#[test]
 fn delta_struct_round_trips_the_committed_bytes() {
     let delta: SignedThroughputDelta =
         serde_json::from_slice(&delta_bytes()).expect("parse committed delta");

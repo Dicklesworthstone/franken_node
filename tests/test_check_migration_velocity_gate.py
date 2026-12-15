@@ -123,6 +123,21 @@ class SignatureTests(unittest.TestCase):
 
 
 class GateCliTests(unittest.TestCase):
+    def test_external_measurement_requires_both_files_and_checks_the_supplied_pair(self) -> None:
+        command = [sys.executable, str(SCRIPT), "--json", "--throughput-summary", str(mod.SUMMARY)]
+        partial = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        assert partial.returncode == 2 and "supplied together" in partial.stderr
+        # A supplied summary used as a census must fail. Falling back to
+        # the checked-in measurement would incorrectly produce a pass.
+        bad = subprocess.run(
+            [*command, "--throughput-evidence", str(mod.SUMMARY)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert bad.returncode == 1, bad.stderr
+        assert json.loads(bad.stdout)["verdict"] == "FAIL"
+
     def test_self_test_exit_zero(self) -> None:
         completed = subprocess.run(
             [sys.executable, str(SCRIPT), "--self-test", "--json"],
