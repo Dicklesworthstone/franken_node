@@ -14,6 +14,9 @@ Rules:
     INVALID (a fast wrong answer is not a latency result).
   * A workload PASSes HC-003 only if the upper bound of the 95% bootstrap CI
     of median(franken) / median(node) is <= 1.10.
+  * `--require-faster-than-bun` also requires the upper bound against Bun to
+    be strictly below 1.0 on every workload. The signed report keeps the Bun
+    result separate from the HC-003 verdict.
   * Each runtime records cold-start latency + RSS, warm-dispatch p50/p95/p99
     with exact distribution-free binomial order-statistic confidence intervals,
     and per-invocation peak RSS (`ru_maxrss` via `os.wait4`).
@@ -332,6 +335,36 @@ def overall_verdict(workload_verdicts: list[str]) -> str:
     if all(v == "PASS" for v in workload_verdicts):
         return "PASS"
     return "FAIL"
+
+
+def bun_workload_verdict(entry: dict[str, Any]) -> str:
+    if (
+        entry.get("verdict") not in ("PASS", "FAIL")
+        or entry.get("interleave_mode") != "randomized_triad"
+    ):
+        return "INVALID"
+    low, high = entry.get("franken_vs_bun_ratio_ci95", (0, 0))
+    return "PASS" if 0 < low <= high < 1 else "FAIL"
+
+
+def bun_speed_verdict(workloads: dict[str, Any]) -> str:
+    """Require a complete triad and a strict median advantage on every workload."""
+    if workloads.keys() != WORKLOADS.keys():
+        return "ERROR"
+    return overall_verdict([bun_workload_verdict(entry) for entry in workloads.values()])
+
+
+def benchmark_exit_code(report: dict[str, Any], *, require_faster: bool, enforce_cold: bool) -> int:
+    if report["verdict"] == "ERROR":
+        return 2
+    if require_faster:
+        if report.get("bun_verdict") not in ("PASS", "FAIL"):
+            return 2
+        if report["verdict"] != "PASS" or report["bun_verdict"] != "PASS":
+            return 1
+    if enforce_cold:
+        return 0 if report.get("cold_start_budget", {}).get("verdict") == "PASS" else 1
+    return {"PASS": 0, "FAIL": 1}.get(report["verdict"], 2)
 
 
 def _normalize_ru_maxrss_kb(raw_maxrss: int) -> int:
@@ -878,10 +911,9 @@ def _measure_in(
                     "franken_vs_bun_median_ratio": round(
                         median_ratio(samples_ms["franken-node"], samples_ms["bun"]), 4
                     ),
-                    "franken_vs_bun_ratio_ci95": [
-                        round(bun_ci_low, 4),
-                        round(bun_ci_high, 4),
-                    ],
+                    # Preserve the actual decision boundary in the signed report.
+                    # Both a narrow win and a narrow loss can round to 1.0000.
+                    "franken_vs_bun_ratio_ci95": [bun_ci_low, bun_ci_high],
                 }
             )
         results[name] = entry
@@ -906,6 +938,11 @@ def main() -> int:
     parser.add_argument("--no-bun", action="store_true", help="skip bun even if installed")
     parser.add_argument(
         "--require-bun", action="store_true", help="fail with ERROR if bun is not installed"
+    )
+    parser.add_argument(
+        "--require-faster-than-bun",
+        action="store_true",
+        help="require HC-003 and a median ratio CI entirely below 1.0 vs live Bun on all six workloads",
     )
     parser.add_argument(
         "--policy", default="balanced", choices=["strict", "balanced", "legacy-risky"]
@@ -941,8 +978,8 @@ def main() -> int:
     effective_budget_profile = args.enforce_cold_start_budget or args.budget_profile
     runs = args.runs
     warmup = args.warmup
-    if args.enforce_cold_start_budget and budgets is not None:
-        meta = budgets.get("meta", {})
+    if args.require_faster_than_bun or (args.enforce_cold_start_budget and budgets is not None):
+        meta = (budgets or {}).get("meta", {})
         runs = max(runs, int(meta.get("min_iterations", 30)))
         warmup = max(warmup, int(meta.get("warmup_iterations", 5)))
 
@@ -980,12 +1017,15 @@ def main() -> int:
             return 2
         signing_key_bytes = key_file.read_bytes()
 
-    if binary is None or node is None or (args.require_bun and bun is None):
+    require_bun = args.require_bun or args.require_faster_than_bun
+    if binary is None or node is None or (require_bun and bun is None):
         report["verdict"] = "ERROR"
         if binary is None:
             report["detail"] = "franken-node binary not found (pass --bin or set FRANKEN_NODE_BIN)"
         elif node is None:
             report["detail"] = f"reference runtime {args.node!r} not found on PATH"
+        elif args.no_bun:
+            report["detail"] = "--no-bun conflicts with requiring Bun"
         else:
             report["detail"] = f"incumbent runtime {args.bun!r} not found on PATH"
     else:
@@ -1012,10 +1052,16 @@ def main() -> int:
                 report["verdict"] = "ERROR"
                 report["detail"] = " | ".join(failures)
             elif report["host"]["franken_node_commit"] is None and (
-                report["verdict"] == "PASS" or args.enforce_cold_start_budget
+                report["verdict"] == "PASS"
+                or args.enforce_cold_start_budget
+                or args.require_faster_than_bun
             ):
                 report["verdict"] = "ERROR"
                 report["detail"] = "candidate returned no verifiable compiled source revisions"
+            if args.require_faster_than_bun:
+                report["bun_verdict"] = (
+                    "ERROR" if report["verdict"] == "ERROR" else bun_speed_verdict(report["workloads"])
+                )
             effective_key = signing_key_bytes if signing_key_bytes is not None else workspace_key
             if effective_key is not None:
                 sig = sign_report_ed25519(report, effective_key)
@@ -1043,6 +1089,9 @@ def main() -> int:
                 fn_rt = entry["runtimes"]["franken-node"]
                 bun_col = (
                     f"  bun {entry['bun_median_ms']:7.1f} ms"
+                    f" (ratio {entry['franken_vs_bun_median_ratio']:.3f},"
+                    f" upper 95% {entry['franken_vs_bun_ratio_ci95'][1]:.4f},"
+                    f" {bun_workload_verdict(entry)})"
                     if "bun_median_ms" in entry
                     else ""
                 )
@@ -1054,6 +1103,8 @@ def main() -> int:
                     f"  ratio {entry['median_ratio']:.2f}"
                     f"  ci95 [{entry['ratio_ci95'][0]:.2f}, {entry['ratio_ci95'][1]:.2f}]"
                 )
+        if "bun_verdict" in report:
+            print(f"  faster than Bun on every workload: {report['bun_verdict']}")
         if "cold_start_budget" in report:
             cs = report["cold_start_budget"]
             print(
@@ -1063,12 +1114,11 @@ def main() -> int:
         if "detail" in report:
             print(f"  {report['detail']}")
 
-    if args.enforce_cold_start_budget:
-        if report.get("verdict") == "ERROR":
-            return 2
-        cs_verdict = report.get("cold_start_budget", {}).get("verdict")
-        return 0 if cs_verdict == "PASS" else 1
-    return {"PASS": 0, "FAIL": 1}.get(report["verdict"], 2)
+    return benchmark_exit_code(
+        report,
+        require_faster=args.require_faster_than_bun,
+        enforce_cold=bool(args.enforce_cold_start_budget),
+    )
 
 
 if __name__ == "__main__":

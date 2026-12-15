@@ -71,6 +71,66 @@ def test_overall_verdict_requires_every_workload_to_pass():
     assert bench.overall_verdict([]) == "ERROR"
 
 
+def test_bun_advantage_needs_all_six_valid_triads_and_excludes_ties():
+    # A narrow win, a tie and a narrow loss all print as 1.0000 at four places.
+    # Use real bootstrap samples so the comparison exercises the unrounded CI.
+    bun = [10.0] * 30
+    win = bench.bootstrap_ratio_ci([9.9999] * 30, bun)
+    workloads = {
+        name: {
+            "verdict": "PASS",
+            "interleave_mode": "randomized_triad",
+            "franken_vs_bun_ratio_ci95": win,
+        }
+        for name in bench.WORKLOADS
+    }
+    assert bench.bun_speed_verdict(workloads) == "PASS"
+    probe = workloads["require_pkg"]
+    # HC-003 has a separate incumbent and may disagree with the Bun result.
+    probe["verdict"] = "FAIL"
+    assert bench.bun_speed_verdict(workloads) == "PASS"
+    for candidate in (bun, [10.0001] * 30, [8.0] * 16 + [12.0] * 14):
+        probe["franken_vs_bun_ratio_ci95"] = bench.bootstrap_ratio_ci(candidate, bun)
+        assert bench.bun_speed_verdict(workloads) == "FAIL"
+    probe["franken_vs_bun_ratio_ci95"] = win
+    probe["interleave_mode"] = "randomized_pair"
+    assert bench.bun_speed_verdict(workloads) == "FAIL"
+    probe["interleave_mode"] = "randomized_triad"
+    probe["verdict"] = "INVALID"
+    assert bench.bun_speed_verdict(workloads) == "FAIL"
+    workloads.pop("require_pkg")
+    assert bench.bun_speed_verdict(workloads) == "ERROR"
+
+
+def test_strict_bun_exit_requires_both_incumbents_even_with_cold_start_canary():
+    report = {"verdict": "PASS", "cold_start_budget": {"verdict": "PASS"}}
+    assert bench.benchmark_exit_code(report, require_faster=True, enforce_cold=False) == 2
+    report["bun_verdict"] = "FAIL"
+    assert bench.benchmark_exit_code(report, require_faster=False, enforce_cold=False) == 0
+    assert bench.benchmark_exit_code(report, require_faster=True, enforce_cold=True) == 1
+    report["bun_verdict"] = "PASS"
+    assert bench.benchmark_exit_code(report, require_faster=True, enforce_cold=True) == 0
+    report["verdict"] = "FAIL"
+    assert bench.benchmark_exit_code(report, require_faster=True, enforce_cold=True) == 1
+    assert bench.benchmark_exit_code(report, require_faster=False, enforce_cold=True) == 0
+    report["verdict"] = "PASS"
+    report["cold_start_budget"]["verdict"] = "FAIL"
+    assert bench.benchmark_exit_code(report, require_faster=True, enforce_cold=True) == 1
+
+
+@pytest.mark.parametrize("bun_args", [("--no-bun",), ("--bun", "/nonexistent/bun")])
+def test_require_faster_than_bun_never_falls_back_to_pair(bun_args):
+    result = run_script(
+        "--bin", sys.executable, "--node", sys.executable,
+        "--require-faster-than-bun", *bun_args, "--json",
+    )
+    report = json.loads(result.stdout)
+    assert result.returncode == 2
+    assert report["verdict"] == "ERROR"
+    assert "bun" in report["detail"].lower()
+    assert "workloads" not in report
+
+
 def test_order_statistic_quantile_ci_exact_binomial_coverage():
     samples = [float(i) for i in range(1, 31)]
     ci50 = bench.order_statistic_quantile_ci(samples, 0.50, confidence=0.95)
