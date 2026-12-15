@@ -28,6 +28,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from scripts import check_oracle_close_condition as oracle
 from scripts import check_section_14_gate as s14
 from scripts import check_section_15_gate as s15
 from scripts.lib.test_logger import configure_test_logging
@@ -171,7 +172,7 @@ DEFAULT_PATHS: dict[str, Path] = {
     "claims_registry": ROOT / "docs" / "CLAIMS_REGISTRY.md",
     "dsr_receipt": ROOT / "artifacts" / "oracle" / "dsr_release_receipt.json",
     "l1_verdict": ROOT / "artifacts" / "oracle" / "l1_product_verdict.json",
-    "l2_verdict": ROOT / "artifacts" / "oracle" / "l2_engine_verdict.json",
+    "l2_verdict": ROOT / "artifacts" / "oracle" / "l2_engine_boundary_verdict.json",
     "onboarding_timing": ROOT / "artifacts" / "13" / "onboarding_timing_report.json",
     "independent_replication": ROOT / "artifacts" / "13" / "independent_replication_report.json",
     "production_use": ROOT / "artifacts" / "adoption" / "ibd_production_use.json",
@@ -390,6 +391,46 @@ def _detect_rollback(
     return reasons
 
 
+def _candidate_l2(
+    directory: Path, candidate: dict[str, Any], now: dt.datetime, max_age_days: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """H1 must consume the same observations as the close-condition gate."""
+    try:
+        primary = directory / "l2_engine_boundary_verdict.json"
+        doc, _, error = _read_json(primary)
+        if doc is None:
+            return None, error
+        details = oracle.validate_l2_evidence(directory, doc)
+        if doc["verdict"] != "GREEN":
+            return None, f"verdict={doc['verdict']}"
+        if details is None or "by_category" not in doc["evidence"].get("test262_language_slice", {}):
+            return None, "missing measured Test262 snapshot"
+        if doc.get("blocking_findings"):
+            return None, "unresolved L2 blocking findings"
+        errors = oracle.validate_source_revision(
+            doc, label="L2",
+            expected_franken_node=str(candidate.get("product_commit") or ""),
+            expected_franken_engine=str(candidate.get("engine_commit") or ""),
+        )
+        errors.extend(oracle.validate_evidence_freshness(
+            doc.get("timestamp"), label="L2 timestamp", now=now,
+            max_age=dt.timedelta(days=max_age_days),
+        ))
+        prov = details["provenance"]
+        refs = candidate.get("reference_versions")
+        if not isinstance(refs, dict) or refs.get("node") != prov["node_version"]:
+            errors.append("L2 Node reference mismatch")
+        if candidate.get("profile") != prov["profile"]:
+            errors.append("L2 profile mismatch")
+        if str(candidate.get("binary_sha256")).removeprefix("sha256:") != prov["binary_sha256"]:
+            errors.append("L2 candidate binary mismatch")
+        if errors:
+            return None, ", ".join(errors)
+        return details, None
+    except (ValueError, OSError, TypeError, OverflowError) as error:
+        return None, f"invalid L2 evidence: {error}"
+
+
 def build_candidate_decision(
     *,
     target_candidate: dict[str, Any] | None = None,
@@ -401,7 +442,7 @@ def build_candidate_decision(
     section_16_report: dict[str, Any] | None = None,
     dsr_receipt: dict[str, Any] | None = None,
     l1_verdict: dict[str, Any] | None = None,
-    l2_verdict: dict[str, Any] | None = None,
+    l2_artifacts_dir: Path | None = None,
     onboarding_report: dict[str, Any] | None = None,
     replication_report: dict[str, Any] | None = None,
     production_use_report: dict[str, Any] | None = None,
@@ -421,8 +462,6 @@ def build_candidate_decision(
         dsr_receipt, dsr_dig, _ = _read_json(DEFAULT_PATHS["dsr_receipt"])
     if l1_verdict is None:
         l1_verdict, _, _ = _read_json(DEFAULT_PATHS["l1_verdict"])
-    if l2_verdict is None:
-        l2_verdict, _, _ = _read_json(DEFAULT_PATHS["l2_verdict"])
     if onboarding_report is None:
         onboarding_report, _, _ = _read_json(DEFAULT_PATHS["onboarding_timing"])
     if replication_report is None:
@@ -502,7 +541,10 @@ def build_candidate_decision(
         f_resil = s14_fams.get("bd-2ps7") or {}
         f_mig = s14_fams.get("bd-2fkq") or {}
 
-        l2_green = isinstance(l2_verdict, dict) and str(l2_verdict.get("verdict", "")).upper() == "GREEN"
+        l2_details, l2_error = _candidate_l2(
+            l2_artifacts_dir or DEFAULT_PATHS["l2_verdict"].parent, candidate_identity, now, max_age_days,
+        )
+        l2_green = l2_details is not None
         h1_compat_pass = bool(f_compat.get("measured_pass")) and l2_green
         h1_state = (
             "measured_pass"
@@ -515,18 +557,23 @@ def build_candidate_decision(
             "section": "13/14",
             "state": h1_state,
             "denominator": f_compat.get("denominator", 0),
-            "evidence_digest": f_compat.get("raw_input_digest"),
+            "evidence_digest": (
+                "sha256:" + hashlib.sha256(_canonical_json({
+                    "compat": f_compat.get("raw_input_digest"),
+                    "test262": l2_details["case_log_sha256"],
+                }).encode()).hexdigest() if l2_details else f_compat.get("raw_input_digest")
+            ),
             "signer_identity": "l1_l2_oracle",
             "reason": (
                 "compatibility >=95% + all bands/families + L2 Test262 GREEN"
                 if h1_compat_pass
-                else f"bd-18ie={f_compat.get('measured_status')} (losses={len(f_compat.get('raw_losses') or [])}), l2_verdict={(l2_verdict or {}).get('verdict')}"
+                else f"bd-18ie={f_compat.get('measured_status')} (losses={len(f_compat.get('raw_losses') or [])}), L2={l2_error or 'GREEN'}"
             ),
             "join_keys": {
                 "claim": "CLAIM-001",
                 "version": (f_compat.get("candidate") or {}).get("version"),
                 "product_commit": (f_compat.get("candidate") or {}).get("commit"),
-                "engine_commit": candidate_identity.get("engine_commit") if l2_green else None,
+                "engine_commit": l2_details["provenance"]["franken_engine_commit"] if l2_details else None,
                 "binary_sha256": (f_compat.get("candidate") or {}).get("binary_sha256"),
                 "corpus_digest": (f_compat.get("candidate") or {}).get("corpus_version"),
                 "profile": f_compat.get("mode"),
@@ -1283,6 +1330,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--markdown-out", type=Path, help="Write Markdown summary to PATH.")
     parser.add_argument("--sdk-summary-out", type=Path, help="Write SDK public summary JSON to PATH.")
     parser.add_argument("--jsonl-out", type=Path, help="Write redacted per-claim JSONL to PATH.")
+    parser.add_argument(
+        "--l2-artifacts-dir", type=Path,
+        help="Read the two L2 verdicts and their referenced Test262 run from this oracle directory.",
+    )
     parser.add_argument("--execute-sections", action="store_true", help="Live-execute Section 14/15 gates instead of reading cached reports.")
     parser.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS)
     parser.add_argument("--now-utc", help="Optional fixed RFC3339 timestamp.")
@@ -1298,6 +1349,7 @@ def main(argv: list[str] | None = None) -> int:
         now_utc=now_utc,
         max_age_days=args.max_age_days,
         execute_sections=args.execute_sections,
+        l2_artifacts_dir=args.l2_artifacts_dir,
     )
     sdk_summary = build_sdk_public_summary(decision)
     md_text = render_markdown_summary(decision)

@@ -43,13 +43,14 @@ from typing import Any
 
 import yaml
 
-try:
-    from scripts.project_compat_runner import reject_runtime_overrides
-except ModuleNotFoundError:
-    from project_compat_runner import reject_runtime_overrides
-
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_PINNED_COMMIT = "d0c1b4555b03dd404873fd6422a4b5da00136500"
+sys.path.insert(0, str(ROOT))
+from scripts import check_oracle_close_condition as oracle
+from scripts.project_compat_runner import reject_runtime_overrides
+
+DEFAULT_PINNED_COMMIT = oracle.TEST262_REVISION
+SUMMARY_REF = "artifacts/compat/test262_language_slice.json"
+CASE_LOG_REF = oracle.DEFAULT_L2_CASE_LOG_REF
 SETUP_TIMEOUT_SECS = 30
 ASYNC_DONE_SENTINEL = "__TEST262_ASYNC_DONE__"
 # Test262's detachArrayBuffer.js delegates to a host operation. Capture
@@ -681,6 +682,63 @@ def clean_test262_revision(root: Path, *, built_ins: bool) -> str:
     return commit
 
 
+def publish_l2_snapshot(root: Path, summary: dict[str, Any]) -> str:
+    """Write the measured L2 component last, after the immutable run data."""
+    prov = summary["provenance"]
+    totals = summary["totals"]
+    groups = summary["selection_policy"]["by_category"]
+    blockers = []
+    for field in ("franken_failed", "franken_timed_out", "franken_panics", "node_timed_out"):
+        if totals[field]:
+            blockers.append(f"{field}={totals[field]}")
+    if groups.get("language", {}).get("executed", 0) < oracle.TEST262_MIN_LANGUAGE_CASES:
+        blockers.append("Insufficient language cases in the stratified sample")
+    verdict = {
+        "dimension": "l2_engine_boundary",
+        "owner_track": "10.17",
+        "timestamp": summary["generated_at_utc"],
+        "verdict": "RED" if blockers else "GREEN",
+        "source_revision": {
+            "schema_version": oracle.SOURCE_REVISION_SCHEMA,
+            "franken_node_commit": prov["franken_node_git_sha"],
+            "franken_engine_commit": prov["franken_engine_commit"],
+        },
+        "evidence": {
+            "tests_passed": totals["franken_passed"],
+            "tests_failed": totals["franken_failed"],
+            "tests_skipped": 0,
+            "coverage_pct": totals["franken_pass_rate_pct"],
+            "details_ref": SUMMARY_REF,
+            "case_log_ref": CASE_LOG_REF,
+            "case_log_sha256": summary["case_log_sha256"],
+            "test262_language_slice": {
+                "schema_version": summary["schema_version"],
+                "full_suite_claim_allowed": False,
+                "by_category": groups,
+                **{k: prov[k] for k in (
+                    "test262_repo", "test262_commit", "profile", "runtime", "node_version",
+                    "node_sha256", "binary_sha256", "health_check_pass", "engine_pin_source",
+                    "timeout_secs", "frozen_modules",
+                )},
+                **{k: v for k, v in totals.items() if k != "elapsed_seconds"},
+            },
+        },
+        "subjects": ["test262_language_conformance_slice"],
+        "blocking_findings": blockers,
+        "notes": ["Measured Test262 slice only. Split-contract checks and signed release evidence are separate."],
+    }
+    directory = root / "artifacts" / "oracle"
+    directory.mkdir()
+    encoded = json.dumps(verdict, indent=2) + "\n"
+    with (directory / "l2_engine_verdict.json").open("x", encoding="utf-8") as mirror:
+        mirror.write(encoded)
+    # A missing primary fails closed if validation or the write is interrupted.
+    oracle.validate_l2_evidence(directory, verdict)
+    with (directory / "l2_engine_boundary_verdict.json").open("x", encoding="utf-8") as primary:
+        primary.write(encoded)
+    return verdict["verdict"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run deterministic official Test262 language slice")
     parser.add_argument("--test262-root", required=True, type=Path)
@@ -702,20 +760,27 @@ def main() -> int:
     parser.add_argument("--built-in-cases", type=int, default=0, help="Additional test/built-ins cases")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout-secs", type=float, default=5.0)
+    parser.add_argument("--output-json", type=Path)
+    parser.add_argument("--output-jsonl", type=Path)
     parser.add_argument(
-        "--output-json",
-        type=Path,
-        default=ROOT / "artifacts" / "compat" / "test262_language_slice.json",
-    )
-    parser.add_argument(
-        "--output-jsonl",
-        type=Path,
-        default=ROOT / "artifacts" / "compat" / "test262_language_slice_cases.jsonl",
+        "--l2-output-root", type=Path,
+        help="Create a new directory with the measured summary, case log and both L2 verdicts",
     )
     args = parser.parse_args()
 
     if args.workers < 1 or not math.isfinite(args.timeout_secs) or args.timeout_secs <= 0:
         parser.error("workers and timeout must be finite and positive")
+    snapshot = args.l2_output_root
+    if snapshot is not None:
+        if args.output_json or args.output_jsonl:
+            parser.error("--l2-output-root cannot be combined with individual output paths")
+        if snapshot.exists() or snapshot.is_symlink():
+            parser.error("--l2-output-root must be a new directory")
+        if args.profile != "balanced" or args.timeout_secs > 5 or args.expected_commit != DEFAULT_PINNED_COMMIT:
+            parser.error("L2 requires the pinned Test262 revision, balanced profile and <=5s timeout")
+    base = snapshot or ROOT
+    args.output_json = args.output_json or base / SUMMARY_REF
+    args.output_jsonl = args.output_jsonl or base / CASE_LOG_REF
     summary, cases = args.output_json, args.output_jsonl
     if summary.resolve() == cases.resolve() or (
         summary.exists() and cases.exists() and summary.samefile(cases)
@@ -764,6 +829,15 @@ def main() -> int:
         franken_prov["franken_engine_commit"], franken_prov["engine_pin_source"] = engine_revision(
             franken_prov["franken_engine_commit"], args.franken_engine_commit.strip()
         )
+        if snapshot is not None:
+            if node_version != "v26.3.0":
+                parser.error("L2 requires the live Node v26.3.0 reference")
+            if franken_prov["health_check_pass"] is not True:
+                parser.error("L2 requires a passing ops health-check in the invocation project")
+            if franken_prov["engine_pin_source"] != "binary" or not re.fullmatch(
+                r"[a-f0-9]{40}", str(franken_prov["franken_node_git_sha"])
+            ):
+                parser.error("L2 requires both source revisions embedded in the binary")
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     harness = load_harness_cache(args.test262_root)
@@ -825,6 +899,7 @@ def main() -> int:
                 + "(fs.readFileSync(process.argv[1],'utf8'), {filename: process.argv[1]});",
                 entry,
             ]
+        case_start = time.monotonic()
         node_timed_out = False
         try:
             node_proc = subprocess.run(
@@ -881,8 +956,18 @@ def main() -> int:
 
         return {
             "test_id": case["test_id"],
+            "case_id": case["test_id"],
             "trace_id": trace,
             "category": case["category"],
+            "node_outcome": node_detail,
+            "franken_outcome": fn_detail,
+            "classification": {
+                (True, True): "both_pass",
+                (True, False): "native_only_failure",
+                (False, True): "reference_only_failure",
+                (False, False): "both_fail",
+            }[(node_pass, fn_pass)],
+            "duration_ms": round((time.monotonic() - case_start) * 1000.0, 2),
             "goal": "module" if module else "script",
             "source_sha256": source_digest,
             "refusal_stage": failure.get("refusal_stage"),
@@ -890,6 +975,7 @@ def main() -> int:
             "flags": case["flags"],
             "negative": case["negative"],
             "node_pass": node_pass,
+            "node_timed_out": node_timed_out,
             "node_detail": node_detail,
             "franken_pass": fn_pass,
             "franken_detail": fn_detail,
@@ -984,6 +1070,7 @@ def main() -> int:
             "node_version": node_version,
             "node_sha256": node_sha256,
             "profile": args.profile,
+            "timeout_secs": args.timeout_secs,
             "runtime": "franken-engine",
             "frozen_modules": True,
             "script_goal": "ecmascript-script",
@@ -1016,6 +1103,7 @@ def main() -> int:
         "totals": {
             "executed": executed,
             "node_passed": node_passed,
+            "node_timed_out": sum(r["node_timed_out"] for r in results),
             "node_pass_rate_pct": round(100.0 * node_passed / executed, 2) if executed else 0.0,
             "franken_passed": franken_passed,
             "franken_failed": executed - franken_passed,
@@ -1032,7 +1120,8 @@ def main() -> int:
         "failure_categories": dict(failure_categories.most_common()),
         "registry_diagnostics": dict(registry_diagnostics.most_common()),
         "by_directory": by_dir,
-        "case_log_path": str(args.output_jsonl.resolve().relative_to(ROOT))
+        "case_log_path": CASE_LOG_REF if snapshot is not None
+        else str(args.output_jsonl.resolve().relative_to(ROOT))
         if args.output_jsonl.resolve().is_relative_to(ROOT)
         else str(args.output_jsonl),
         "limitations": [
@@ -1041,13 +1130,26 @@ def main() -> int:
         ],
     }
 
+    if snapshot is not None:
+        try:
+            snapshot.mkdir(parents=True, exist_ok=False)
+        except OSError as error:
+            parser.error(f"cannot create L2 snapshot: {error}")
     args.output_json.parent.mkdir(parents=True, exist_ok=True)
     args.output_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    with args.output_jsonl.open("w", encoding="utf-8") as f:
+    mode = "x" if snapshot is not None else "w"
+    with args.output_jsonl.open(mode, encoding="utf-8") as f:
         for r in results:
             f.write(json.dumps(r, separators=(",", ":")) + "\n")
     summary["case_log_sha256"] = sha256_file(args.output_jsonl)
-    args.output_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    with args.output_json.open(mode, encoding="utf-8") as f:
+        f.write(json.dumps(summary, indent=2) + "\n")
+    if snapshot is not None:
+        try:
+            status = publish_l2_snapshot(snapshot, summary)
+        except (ValueError, OSError) as error:
+            parser.error(f"cannot publish L2 snapshot: {error}")
+        print(f"[test262] L2={status} under {snapshot}", flush=True)
 
     print(
         f"[test262] DONE in {elapsed_s}s: executed={executed}, "

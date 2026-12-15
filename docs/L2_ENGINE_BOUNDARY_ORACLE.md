@@ -81,6 +81,35 @@ Unlike L1, which has mode-dependent behavior for different bands, **L2 failures 
 | Release pipeline | L2 verdict feeds into aggregate gate |
 | Divergence ledger | L2 violations recorded as critical entries |
 
+## Measuring the Test262 component
+
+Run from an initialized project where a real native execution has written
+a receipt and `franken-node ops health-check --json` reports `pass=true`.
+Use an absolute path for each binary. The Node reference is v26.3.0 and
+the clean tc39/test262 checkout must be at
+`d0c1b4555b03dd404873fd6422a4b5da00136500`.
+
+```bash
+python3 "$REPO/scripts/run_test262_slice.py" \
+  --test262-root "$TEST262" --node-bin "$NODE" --franken-node-bin "$NATIVE" \
+  --profile balanced --workers 2 --timeout-secs 5 \
+  --target-cases 1200 --module-cases 100 --built-in-cases 100 \
+  --l2-output-root "$NEW_RUN"
+python3 "$REPO/scripts/check_candidate_qualification.py" --json \
+  --l2-artifacts-dir "$NEW_RUN/artifacts/oracle"
+```
+
+`NEW_RUN` must be a new directory. Its `artifacts/compat` holds the
+summary and raw case log. Its `artifacts/oracle` holds both verdicts.
+The runner checks the raw log and mirror before writing the primary.
+An exit code of zero means measurement completed. Check the printed
+L2 color before using the result. Any native failure, panic or timeout,
+reference timeout, or fewer than 1,000 language cases keeps the slice RED.
+Modules and built-ins have separate quotas. The measured slice supplies
+one component of L2. Release still requires the split checks, the remaining
+dimensions and signed evidence described in the
+[close condition](DUAL_ORACLE_CLOSE_CONDITION.md).
+
 ## 6. References
 
 - [ENGINE_SPLIT_CONTRACT.md](ENGINE_SPLIT_CONTRACT.md) — Split boundary definition

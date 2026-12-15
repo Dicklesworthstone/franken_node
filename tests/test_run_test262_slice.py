@@ -534,6 +534,39 @@ def test_positive_async_requires_done_sentinel() -> None:
     assert detail == "ok"
 
 
+@pytest.mark.parametrize("extra,reason", [
+    (["--output-json", "summary.json"], "individual output paths"),
+    (["--output-jsonl", "cases.jsonl"], "individual output paths"),
+    (["--expected-commit", ""], "pinned Test262"),
+    (["--profile", "legacy-risky"], "balanced profile"),
+    (["--timeout-secs", "6"], "timeout"),
+])
+def test_snapshot_rejects_mixed_outputs_and_unqualified_settings(
+    tmp_path, monkeypatch, capsys, extra, reason
+):
+    dest = tmp_path / "new"
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--test262-root", ".", "--l2-output-root", str(dest), *extra,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        MOD.main()
+    assert exc.value.code == 2 and reason in capsys.readouterr().err
+    assert not dest.exists()
+
+
+def test_snapshot_refuses_existing_destination(tmp_path, monkeypatch, capsys):
+    existing = tmp_path / MOD.CASE_LOG_REF
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"previous run")
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--test262-root", ".", "--l2-output-root", str(tmp_path),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        MOD.main()
+    assert exc.value.code == 2 and "new directory" in capsys.readouterr().err
+    assert existing.read_bytes() == b"previous run"
+
+
 def test_committed_test262_slice_artifact_schema_and_provenance() -> None:
     summary_path = ROOT / "artifacts" / "compat" / "test262_language_slice.json"
     jsonl_path = ROOT / "artifacts" / "compat" / "test262_language_slice_cases.jsonl"

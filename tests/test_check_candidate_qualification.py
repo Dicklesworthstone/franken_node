@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "check_candidate_qualification.py"
@@ -24,6 +27,7 @@ oracle_spec = importlib.util.spec_from_file_location("check_oracle_cc_90", ORACL
 assert oracle_spec is not None and oracle_spec.loader is not None
 oracle_mod = importlib.util.module_from_spec(oracle_spec)
 oracle_spec.loader.exec_module(oracle_mod)
+from scripts import run_test262_slice as runner
 
 FIXED_NOW = dt.datetime(2026, 12, 13, 18, 0, 0, tzinfo=dt.timezone.utc)
 FRESH_TS = "2026-12-13T12:00:00Z"
@@ -113,6 +117,145 @@ def _make_complete_passing_rows() -> list[dict]:
             "join_keys": _matching_join_keys(cid),
         })
     return rows
+
+
+def _snapshot(root: Path, *, language=1000, modules=1, failures=0, node_timeouts=0):
+    """Supply raw observations to the production publisher, never an H1 row override."""
+    log = root / runner.CASE_LOG_REF
+    log.parent.mkdir(parents=True)
+    with log.open("x", encoding="utf-8") as stream:
+        for i in range(language + modules):
+            stream.write(json.dumps({
+                "test_id": f"language/case-{i}.js",
+                "category": "language" if i < language else "module",
+                "node_pass": i >= node_timeouts,
+                "node_timed_out": i < node_timeouts,
+                "franken_pass": i >= failures,
+                "franken_timed_out": False,
+            }) + "\n")
+    total = language + modules
+    summary = {
+        "schema_version": "franken-node/test262-language-slice/v1",
+        "generated_at_utc": FRESH_TS,
+        "full_suite_claim_allowed": False,
+        "case_log_path": runner.CASE_LOG_REF,
+        "case_log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
+        "provenance": {
+            "franken_node_git_sha": PROD_COMMIT, "franken_engine_commit": ENG_COMMIT,
+            "test262_repo": "tc39/test262", "test262_commit": runner.DEFAULT_PINNED_COMMIT,
+            "node_version": "v26.3.0", "runtime": "franken-engine", "profile": "balanced",
+            "binary_sha256": "a" * 64, "node_sha256": "b" * 64, "engine_pin_source": "binary",
+            "health_check_pass": True, "timeout_secs": 5, "frozen_modules": True,
+        },
+        "selection_policy": {"by_category": {
+            "language": {"executed": language, "node_passed": language - node_timeouts,
+                         "franken_passed": language - failures},
+            "module": {"executed": modules, "node_passed": modules, "franken_passed": modules},
+        }},
+        "totals": {
+            "executed": total, "franken_passed": total - failures, "franken_failed": failures,
+            "node_passed": total - node_timeouts, "node_timed_out": node_timeouts,
+            "franken_pass_rate_pct": round(100 * (total - failures) / total, 2),
+            "franken_timed_out": 0, "franken_panics": 0,
+        },
+    }
+    (root / runner.SUMMARY_REF).write_text(json.dumps(summary))
+    return runner.publish_l2_snapshot(root, summary)
+
+
+def _h1(root: Path, **changes) -> dict:
+    target = {**TARGET_CANDIDATE, "mode": "balanced", "profile": "balanced", **changes}
+    family = {
+        "measured_pass": True, "measured_status": "PASS", "denominator": 1200,
+        "raw_input_digest": CORPUS_DIGEST, "mode": "balanced",
+        "references": [{"name": "node", "version": "v26.3.0"}, {"name": "bun", "version": "1.4.5"}],
+        "candidate": {"version": "0.2.0", "commit": target["product_commit"],
+                      "binary_sha256": target["binary_sha256"], "corpus_version": CORPUS_DIGEST},
+        "run_window": {"recorded_at_utc": FRESH_TS},
+    }
+    decision = mod.build_candidate_decision(
+        target_candidate=target, dsr_receipt=AUTH_DSR_RECEIPT, now_utc=FIXED_NOW,
+        l2_artifacts_dir=root / "artifacts/oracle",
+        section_14_report={"measured_families": {"bd-18ie": family}},
+        section_13_report={}, section_15_report={}, section_16_report={},
+    )
+    return next(row for row in decision["joined_rows"] if row["row_id"] == "H1_COMPATIBILITY_95PCT")
+
+
+def test_h1_checks_both_oracles_and_binds_the_case_log(tmp_path):
+    assert _snapshot(tmp_path) == "GREEN"
+    row = _h1(tmp_path)
+    assert row["state"] == "measured_pass" and row["join_complete"]
+    assert row["join_keys"]["engine_commit"] == ENG_COMMIT
+    assert _snapshot(tmp_path / "larger", language=1001) == "GREEN"
+    assert row["evidence_digest"] != _h1(tmp_path / "larger")["evidence_digest"]
+    with (tmp_path / runner.CASE_LOG_REF).open("a") as log:
+        log.write("\n")
+    rejected = _h1(tmp_path)
+    assert rejected["state"] == "failed" and "case_log_sha256" in rejected["reason"]
+
+
+def test_h1_rejects_standalone_green_mirror(tmp_path):
+    directory = tmp_path / "artifacts/oracle"
+    directory.mkdir(parents=True)
+    (directory / "l2_engine_verdict.json").write_text('{"verdict":"GREEN"}')
+    row = _h1(tmp_path)
+    assert row["state"] == "failed" and "missing" in row["reason"]
+    assert row["join_keys"]["engine_commit"] is None
+
+
+def test_candidate_cli_reads_selected_l2_directory_without_checkout_fallback(tmp_path):
+    directory = tmp_path / "artifacts/oracle"
+    _snapshot(tmp_path)
+    with (tmp_path / runner.CASE_LOG_REF).open("a") as log:
+        log.write("\n")
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--json", "--l2-artifacts-dir", str(directory)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1
+    decision = json.loads(result.stdout)
+    h1 = next(r for r in decision["joined_rows"] if r["row_id"] == "H1_COMPATIBILITY_95PCT")
+    assert h1["state"] == "failed" and "case_log_sha256" in h1["reason"]
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"engine_commit": OTHER_COMMIT}, "franken_engine_commit"),
+    ({"product_commit": OTHER_COMMIT}, "franken_node_commit"),
+    ({"binary_sha256": PRIOR_BIN_SHA}, "binary mismatch"),
+    ({"profile": "strict"}, "profile mismatch"),
+    ({"reference_versions": {"node": "v26.15.0"}}, "reference mismatch"),
+])
+def test_h1_rejects_results_from_other_candidates(tmp_path, changes, reason):
+    _snapshot(tmp_path)
+    row = _h1(tmp_path, **changes)
+    assert row["state"] == "failed" and reason in row["reason"]
+
+
+@pytest.mark.parametrize("options", [{"language": 999}, {"failures": 1}, {"node_timeouts": 1}])
+def test_snapshot_keeps_undersized_or_losing_runs_red(tmp_path, options):
+    assert _snapshot(tmp_path, **options) == "RED"
+    assert _h1(tmp_path)["state"] == "failed"
+    dimension = oracle_mod.check_dimension(
+        tmp_path / "artifacts/oracle", oracle_mod.REQUIRED_DIMENSIONS[1], require_green=False
+    )
+    assert dimension["error"] is None and dimension["verdict"] == "RED"
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("by_category", {"language": {"executed": 1001}}, "by_category"),
+    ("node_passed", 0, "node_passed"),
+    ("health_check_pass", False, "health_check_pass"),
+    ("engine_pin_source", "operator_declaration", "engine_pin_source"),
+])
+def test_h1_checks_matching_pair_against_log_and_details(tmp_path, field, value, reason):
+    _snapshot(tmp_path)
+    for path in (tmp_path / "artifacts/oracle").glob("*.json"):
+        doc = json.loads(path.read_text())
+        doc["evidence"]["test262_language_slice"][field] = value
+        path.write_text(json.dumps(doc))
+    row = _h1(tmp_path)
+    assert row["state"] == "failed" and reason in row["reason"]
 
 
 def test_self_test_passes():

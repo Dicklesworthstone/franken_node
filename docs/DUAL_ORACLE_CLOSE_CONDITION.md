@@ -184,14 +184,33 @@ The local doctor and Python gate require both L2 files. Only their top-level
 commits. A referenced Test262 summary must agree with both commits, the
 Test262 revision and the pass and failure counts.
 
-Copy `case_log_sha256` from the slice runner's summary into `evidence` in
-both verdicts. It is the lowercase 64-digit SHA-256 of the original JSONL
+Use the [Test262 snapshot command](L2_ENGINE_BOUNDARY_ORACLE.md#measuring-the-test262-component)
+to write the summary, JSONL and both verdicts together. The runner copies
+`case_log_sha256` from the summary into `evidence` in both verdicts.
+It is the lowercase 64-digit SHA-256 of the original JSONL
 bytes, including line endings. Both readers check this hash before counting
 distinct observations. The file limit is 128 MiB. An explicit `--l2-case-log`
 selects the input file and still requires the same hash. A missing file,
 duplicate ID, changed observation or inconsistent total blocks GREEN. The
 signed `/dsr` receipt independently binds the canonical digest of sorted
 observations and the release source pins.
+
+Candidate qualification also requires H1 to match the measured Test262
+binary, profile, Node reference, product and engine revisions, and freshness
+window. H1 binds the compatibility input digest and the Test262 log digest.
+It requires per-category counts, a passing health check and an embedded
+engine revision. Historical verdicts without this information can still be
+inspected by the consistency checker.
+
+The H1 join was compared with `f191f136f` on 18 isolated inputs with a
+passing compatibility family. These are fixture results for one headline.
+
+| H1 outcome | Count | Inputs |
+|---|---:|---|
+| Accepted by both | 2 | Valid snapshot, different explanatory notes |
+| Accepted only before | 10 | Mirror alone, RED primary, changed bytes, empty log, stale measurement, summary pin drift, incorrect category count, different product revision, different engine revision, different binary |
+| Accepted only after | 0 | None |
+| Rejected by both | 6 | Missing pair, measured failure, undersized language sample, Node timeout, different Node version, different profile |
 
 The Python ship gate was compared with `1dec44e19` on 18 local inputs with
 GREEN L1 and release linkage for `bd-reality-20260923-26n9r.51`.
