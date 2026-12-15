@@ -5214,6 +5214,29 @@ impl RunProjectPaths {
         Ok(directory_graph)
     }
 
+    /// Apply the same file and package selection rules to the supervisor's
+    /// snapshot. The wire report names exactly one operand, so only that
+    /// operand can match its hash and the worker can consume the report once.
+    #[cfg(all(unix, any(feature = "engine", test)))]
+    fn restore_frozen_source(
+        &self,
+        snapshot: source_graph::capsule::AdmittedSourceGraphWire,
+        file: &str,
+        options: &source_graph::GraphOptions,
+        pin: Option<&str>,
+    ) -> Option<source_graph::CapturedModuleGraph> {
+        let root = self.project_root();
+        if snapshot.entrypoint() == file {
+            return snapshot.verify_live_and_reconstruct(root, file, options, pin);
+        }
+        if snapshot.entrypoint() != "." || !self.targets_package_main() || pin.is_none() {
+            return None;
+        }
+        snapshot
+            .verify_live_and_reconstruct(root, ".", options, pin)
+            .filter(|graph| graph.admitted_entrypoint() == file)
+    }
+
     /// The shared root for trust state, modules, and guest filesystem effects.
     #[must_use]
     pub fn project_root(&self) -> &Path {
@@ -10411,9 +10434,7 @@ fn prepare_native_frozen_modules(
     expected_graph_hash: Option<&str>,
     publisher_approval: Option<&PublisherSourceGraphApproval>,
     trust_requirements: &RunTrustRequirements,
-    #[cfg(unix)] admitted_source_snapshot: Option<
-        &crate::supply_chain::module_resolution_graph::file_resolution::source_graph::capsule::AdmittedSourceGraphWire,
-    >,
+    #[cfg(unix)] admitted_source_snapshot: Option<source_graph::capsule::AdmittedSourceGraphWire>,
 ) -> std::result::Result<FrozenNativeModules, FrozenModulePreparationError> {
     #[cfg(not(unix))]
     {
@@ -10468,16 +10489,12 @@ fn prepare_native_frozen_modules(
         } else {
             let options = native_graph_options(runtime);
             if let Some(verified) = admitted_source_snapshot.and_then(|snapshot| {
-                snapshot
-                    .verify_live_and_reconstruct(root, entrypoint, &options, expected_graph_hash)
-                    .or_else(|| {
-                        if !project_paths.targets_package_main() || expected_graph_hash.is_none() {
-                            return None;
-                        }
-                        snapshot
-                            .verify_live_and_reconstruct(root, ".", &options, expected_graph_hash)
-                            .filter(|graph| graph.admitted_entrypoint() == entrypoint)
-                    })
+                project_paths.restore_frozen_source(
+                    snapshot,
+                    entrypoint,
+                    &options,
+                    expected_graph_hash,
+                )
             }) {
                 verified
             } else {
@@ -13998,21 +14015,15 @@ impl EngineDispatcher {
             .as_ref()
             .map(|retained| retained.binding().clone());
         #[cfg(unix)]
-        let admitted_source_snapshot = if trust_requirements.registry_artifact_approval.is_none() {
-            admitted_source_graph
-                .as_ref()
-                .zip(retained_source_capsule.as_ref())
-                .and_then(|(graph, retained)| {
-                    crate::supply_chain::module_resolution_graph::file_resolution::source_graph::capsule::AdmittedSourceGraphWire::from_graph_and_capsule(
-                        graph,
-                        retained.encoded_capsule(),
-                    )
-                })
-        } else {
-            None
-        };
-        #[cfg(unix)]
-        drop(admitted_source_graph);
+        let admitted_source_snapshot = admitted_source_graph
+            .filter(|_| trust_requirements.registry_artifact_approval.is_none())
+            .zip(retained_source_capsule.as_ref())
+            .and_then(|(graph, retained)| {
+                source_graph::capsule::AdmittedSourceGraphWire::from_graph_and_capsule(
+                    graph,
+                    retained.encoded_capsule(),
+                )
+            });
         #[cfg(not(unix))]
         let retained_source_capsule: Option<
             crate::ops::native_session_inventory::RetainedNativeSessionSourceCapsule,
@@ -16461,7 +16472,7 @@ impl EngineDispatcher {
                     trust_requirements.registry_artifact_approval.as_ref(),
                     &trust_requirements,
                     #[cfg(unix)]
-                    admitted_source_snapshot.as_ref(),
+                    admitted_source_snapshot,
                 )
                 .map_err(|error| {
                     let failure = native_engine_spawn_error_with_telemetry_cleanup(
@@ -26596,7 +26607,7 @@ exec "$2" pinned-worker-image"#,
     #[test]
     fn frozen_directory_checks_the_operator_pin_and_the_selected_file() {
         use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::{
-            GraphOptions, capture,
+            GraphOptions, capsule, capture,
         };
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -26614,14 +26625,41 @@ exec "$2" pinned-worker-image"#,
         let file_pin = pinned("app.cjs");
         let package_pin = pinned(".");
         assert_ne!(file_pin, package_pin);
+        let file_paths = RunProjectPaths::resolve(Path::new("app.cjs"), root).unwrap();
+        let options = GraphOptions::default();
         for pin in [&file_pin, &package_pin] {
             let selected = paths
                 .capture_frozen_source("app.cjs", GraphOptions::default(), Some(pin))
                 .unwrap();
             assert_eq!(&selected.report().input_hash, pin);
             assert_eq!(selected.admitted_entrypoint(), "app.cjs");
+            let encoded = capsule::encode(&selected).unwrap();
+            let snapshot =
+                capsule::AdmittedSourceGraphWire::from_graph_and_capsule(selected, &encoded)
+                    .unwrap();
+            if pin == &package_pin {
+                assert!(
+                    paths
+                        .restore_frozen_source(snapshot.clone(), "app.cjs", &options, None)
+                        .is_none()
+                );
+                assert!(
+                    file_paths
+                        .restore_frozen_source(snapshot.clone(), "app.cjs", &options, Some(pin))
+                        .is_none()
+                );
+                assert!(
+                    paths
+                        .restore_frozen_source(snapshot.clone(), "other.cjs", &options, Some(pin))
+                        .is_none()
+                );
+            }
+            let restored = paths
+                .restore_frozen_source(snapshot, "app.cjs", &options, Some(pin))
+                .expect("file and directory snapshots must retain their own selection");
+            assert_eq!(restored.admitted_entrypoint(), "app.cjs");
+            assert_eq!(&restored.report().input_hash, pin);
         }
-        let file_paths = RunProjectPaths::resolve(Path::new("app.cjs"), root).unwrap();
         let file = file_paths
             .capture_frozen_source("app.cjs", GraphOptions::default(), None)
             .unwrap();
@@ -32831,10 +32869,10 @@ exec "$2" pinned-worker-image"#,
             let snap_graph =
                 capture(snap_dir.path(), "app.js", GraphOptions::default()).expect("capture graph");
             let snap_cap = capsule::encode(&snap_graph).expect("encode capsule");
-            let snap_wire =
-                capsule::AdmittedSourceGraphWire::from_graph_and_capsule(&snap_graph, &snap_cap)
-                    .expect("build wire snapshot");
             let snap_pin = snap_graph.report().input_hash.clone();
+            let snap_wire =
+                capsule::AdmittedSourceGraphWire::from_graph_and_capsule(snap_graph, &snap_cap)
+                    .expect("build wire snapshot");
 
             let mut snap_req: NativeSessionRequest =
                 decode_native_session_frame(&frame, NATIVE_SESSION_MAX_REQUEST_BYTES, false)

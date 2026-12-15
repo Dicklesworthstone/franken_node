@@ -115,18 +115,25 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(hash.finalize()))
 }
 
-fn frame(header: &Header, payload: &[u8]) -> Result<Vec<u8>> {
+fn frame(header: &Header, files: &[&[u8]]) -> Result<Vec<u8>> {
+    let payload_len = files.iter().try_fold(0_usize, |len, file| {
+        len.checked_add(file.len())
+            .filter(|total| *total <= MAX_CAPTURE)
+            .ok_or_else(limit)
+    })?;
     let metadata =
         serde_json::to_vec(header).map_err(|_| invalid("cannot encode capsule header"))?;
-    if metadata.len() > MAX_HEADER_BYTES || payload.len() > MAX_CAPTURE {
+    if metadata.len() > MAX_HEADER_BYTES {
         return Err(limit());
     }
     let length = u32::try_from(metadata.len()).map_err(|_| limit())?;
-    let mut bytes = Vec::with_capacity(PREFIX_BYTES + metadata.len() + payload.len());
+    let mut bytes = Vec::with_capacity(PREFIX_BYTES + metadata.len() + payload_len);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(&metadata);
-    bytes.extend_from_slice(payload);
+    for file in files {
+        bytes.extend_from_slice(file);
+    }
     Ok(bytes)
 }
 
@@ -134,18 +141,20 @@ fn frame(header: &Header, payload: &[u8]) -> Result<Vec<u8>> {
 /// analysis. No source pathname is reopened, including manifests and links.
 /// The payload uses raw bytes, not JSON numbers/base64 or a filesystem archive.
 pub fn encode(graph: &CapturedModuleGraph) -> Result<EncodedCapsule> {
-    let mut payload = Vec::new();
-    let mut inputs = Vec::new();
+    if graph.inputs.len() > MAX_PROBES {
+        return Err(limit());
+    }
+    // Keep source slices in the same order as the header. Each file goes
+    // straight into the final frame, including when multiple paths share bytes.
+    let mut files = Vec::with_capacity(graph.inputs.len());
+    let mut inputs = Vec::with_capacity(graph.inputs.len());
     for (path, entry) in &graph.inputs {
         let content = match entry.as_ref() {
             Entry::Missing => Content::Missing,
             Entry::Directory(_) => Content::Directory,
             Entry::FileMetadata { .. } => Content::FileMetadata,
             Entry::File { bytes, sha256 } => {
-                if payload.len().saturating_add(bytes.len()) > MAX_CAPTURE {
-                    return Err(limit());
-                }
-                payload.extend_from_slice(bytes);
+                files.push(bytes.as_slice());
                 Content::File {
                     bytes: bytes.len(),
                     sha256: sha256.clone(),
@@ -160,9 +169,6 @@ pub fn encode(graph: &CapturedModuleGraph) -> Result<EncodedCapsule> {
             path: path.clone(),
             content,
         });
-        if inputs.len() > MAX_PROBES {
-            return Err(limit());
-        }
     }
     let header = Header {
         schema_version: SCHEMA.into(),
@@ -171,7 +177,7 @@ pub fn encode(graph: &CapturedModuleGraph) -> Result<EncodedCapsule> {
         options: graph.report.options.clone(),
         inputs,
     };
-    let bytes = frame(&header, &payload)?;
+    let bytes = frame(&header, &files)?;
     Ok(EncodedCapsule {
         digest: digest(&bytes),
         bytes,
@@ -441,7 +447,7 @@ pub(crate) struct AdmittedSourceGraphWire {
 #[cfg(any(feature = "engine", test))]
 impl AdmittedSourceGraphWire {
     pub(crate) fn from_graph_and_capsule(
-        graph: &CapturedModuleGraph,
+        graph: CapturedModuleGraph,
         encoded: &EncodedCapsule,
     ) -> Option<Self> {
         use base64::Engine as _;
@@ -449,7 +455,7 @@ impl AdmittedSourceGraphWire {
         if encoded.bytes().len() > MAX_ADMITTED_WIRE_CAPSULE_BYTES {
             return None;
         }
-        let report = graph.report();
+        let report = graph.report;
         if !report.diagnostics.is_empty()
             || report.probes.len() > 1024
             || report.edges.len() > 1024
@@ -458,50 +464,50 @@ impl AdmittedSourceGraphWire {
             return None;
         }
         let mut edges = Vec::with_capacity(report.edges.len());
-        for edge in &report.edges {
-            let wire_error = match &edge.error {
+        for edge in report.edges {
+            let wire_error = match edge.error {
                 Some(err) => {
                     static_resolution_error_code(err.code)?;
                     Some(WireResolutionError {
                         code: err.code.to_owned(),
-                        detail: err.detail.clone(),
+                        detail: err.detail,
                     })
                 }
                 None => None,
             };
             edges.push(WireSourceEdge {
-                importer: edge.importer.clone(),
-                site: edge.site.clone(),
+                importer: edge.importer,
+                site: edge.site,
                 kind: edge.kind,
                 deferred_or_conditional: edge.deferred_or_conditional,
-                specifier: edge.specifier.clone(),
+                specifier: edge.specifier,
                 dirname_request: edge.dirname_request,
                 normalized_dirname_request: edge.normalized_dirname_request,
-                resolved_filename_request: edge.resolved_filename_request.clone(),
-                resolved_filename_binding: edge.resolved_filename_binding.clone(),
-                commonjs_search: edge.commonjs_search.clone(),
-                import_attributes: edge.import_attributes.clone(),
-                conditions: edge.conditions.clone(),
+                resolved_filename_request: edge.resolved_filename_request,
+                resolved_filename_binding: edge.resolved_filename_binding,
+                commonjs_search: edge.commonjs_search,
+                import_attributes: edge.import_attributes,
+                conditions: edge.conditions,
                 state: edge.state,
-                target: edge.target.clone(),
-                resolved_url: edge.resolved_url.clone(),
+                target: edge.target,
+                resolved_url: edge.resolved_url,
                 error: wire_error,
-                mappings: edge.mappings.clone(),
+                mappings: edge.mappings,
             });
         }
         Some(Self {
             capsule_digest: encoded.digest().to_owned(),
             capsule_base64: base64::engine::general_purpose::STANDARD.encode(encoded.bytes()),
-            schema_version: report.schema_version.clone(),
-            scope: report.scope.clone(),
-            entrypoint: report.entrypoint.clone(),
-            resolved_entrypoint: report.resolved_entrypoint.clone(),
-            options: report.options.clone(),
-            modules: report.modules.clone(),
-            resolution_targets: report.resolution_targets.clone(),
+            schema_version: report.schema_version,
+            scope: report.scope,
+            entrypoint: report.entrypoint,
+            resolved_entrypoint: report.resolved_entrypoint,
+            options: report.options,
+            modules: report.modules,
+            resolution_targets: report.resolution_targets,
             edges,
-            probes: report.probes.clone(),
-            input_hash: report.input_hash.clone(),
+            probes: report.probes,
+            input_hash: report.input_hash,
             fully_resolved: report.fully_resolved,
             runtime_completeness: report.runtime_completeness,
             type_resolution_performed: report.type_resolution_performed,
@@ -514,8 +520,12 @@ impl AdmittedSourceGraphWire {
         &self.input_hash
     }
 
+    pub(crate) fn entrypoint(&self) -> &str {
+        &self.entrypoint
+    }
+
     pub(crate) fn verify_live_and_reconstruct(
-        &self,
+        self,
         project: &Path,
         entrypoint: &str,
         expected_options: &GraphOptions,
@@ -554,6 +564,7 @@ impl AdmittedSourceGraphWire {
         let capsule_bytes = base64::engine::general_purpose::STANDARD
             .decode(&self.capsule_base64)
             .ok()?;
+        drop(self.capsule_base64);
         if capsule_bytes.len() > MAX_ADMITTED_WIRE_CAPSULE_BYTES
             || digest(&capsule_bytes) != self.capsule_digest
         {
@@ -568,6 +579,7 @@ impl AdmittedSourceGraphWire {
             return None;
         }
         let mut recorded = recorded_resolver(&header, payload).ok()?;
+        drop(capsule_bytes);
         let (selected, _, directory_operand) =
             super::select_entrypoint(&mut recorded, entrypoint).ok()?;
         if selected != self.resolved_entrypoint.path
@@ -581,45 +593,45 @@ impl AdmittedSourceGraphWire {
         }
 
         let mut edges = Vec::with_capacity(self.edges.len());
-        for edge in &self.edges {
-            let error = match &edge.error {
+        for edge in self.edges {
+            let error = match edge.error {
                 Some(err) => Some(ResolutionError {
                     code: static_resolution_error_code(&err.code)?,
-                    detail: err.detail.clone(),
+                    detail: err.detail,
                 }),
                 None => None,
             };
             edges.push(SourceEdge {
-                importer: edge.importer.clone(),
-                site: edge.site.clone(),
+                importer: edge.importer,
+                site: edge.site,
                 kind: edge.kind,
                 deferred_or_conditional: edge.deferred_or_conditional,
-                specifier: edge.specifier.clone(),
+                specifier: edge.specifier,
                 dirname_request: edge.dirname_request,
                 normalized_dirname_request: edge.normalized_dirname_request,
-                resolved_filename_request: edge.resolved_filename_request.clone(),
-                resolved_filename_binding: edge.resolved_filename_binding.clone(),
-                commonjs_search: edge.commonjs_search.clone(),
-                import_attributes: edge.import_attributes.clone(),
-                conditions: edge.conditions.clone(),
+                resolved_filename_request: edge.resolved_filename_request,
+                resolved_filename_binding: edge.resolved_filename_binding,
+                commonjs_search: edge.commonjs_search,
+                import_attributes: edge.import_attributes,
+                conditions: edge.conditions,
                 state: edge.state,
-                target: edge.target.clone(),
-                resolved_url: edge.resolved_url.clone(),
+                target: edge.target,
+                resolved_url: edge.resolved_url,
                 error,
-                mappings: edge.mappings.clone(),
+                mappings: edge.mappings,
             });
         }
         let mut report = SourceGraphReport {
-            schema_version: self.schema_version.clone(),
-            scope: self.scope.clone(),
-            entrypoint: self.entrypoint.clone(),
-            resolved_entrypoint: self.resolved_entrypoint.clone(),
-            options: self.options.clone(),
-            modules: self.modules.clone(),
-            resolution_targets: self.resolution_targets.clone(),
+            schema_version: self.schema_version,
+            scope: self.scope,
+            entrypoint: self.entrypoint,
+            resolved_entrypoint: self.resolved_entrypoint,
+            options: self.options,
+            modules: self.modules,
+            resolution_targets: self.resolution_targets,
             edges,
             diagnostics: Vec::new(),
-            probes: self.probes.clone(),
+            probes: self.probes,
             input_hash: String::new(),
             fully_resolved: self.fully_resolved,
             runtime_completeness: self.runtime_completeness,
@@ -743,7 +755,7 @@ mod tests {
     fn modify(capsule: &EncodedCapsule, edit: impl FnOnce(&mut Header)) -> Vec<u8> {
         let (mut header, payload) = parse_frame(capsule.bytes()).unwrap();
         edit(&mut header);
-        frame(&header, payload).unwrap()
+        frame(&header, &[payload]).unwrap()
     }
 
     fn failure(bytes: &[u8]) -> String {
@@ -755,6 +767,79 @@ mod tests {
     }
 
     #[test]
+    fn capsule_frames_raw_files_in_probe_order_and_bounds_the_combined_size() {
+        let root = tempfile::tempdir().unwrap();
+        let app = b"import './z.mjs'; import './empty.mjs'; import './a.mjs';";
+        let large = format!("/*{}*/", "x".repeat(256 * 1024));
+        put(root.path(), "z.mjs", "export const z = 1;");
+        put(root.path(), "empty.mjs", "");
+        put(root.path(), "app.mjs", app);
+        put(root.path(), "a.mjs", &large);
+        let graph = capture(root.path(), "app.mjs", GraphOptions::default()).unwrap();
+        let encoded = encode(&graph).unwrap();
+        let (header, payload) = parse_frame(encoded.bytes()).unwrap();
+        // The v1 payload follows physical path order, independent of discovery
+        // order. Empty files have a header entry but contribute no padding.
+        let expected = [large.as_bytes(), app, b"export const z = 1;"].concat();
+        assert_eq!(payload, expected);
+        let metadata = serde_json::to_vec(&header).unwrap();
+        let mut legacy = b"FNSGCAP1".to_vec();
+        legacy.extend_from_slice(&u32::try_from(metadata.len()).unwrap().to_le_bytes());
+        legacy.extend_from_slice(&metadata);
+        legacy.extend_from_slice(&expected);
+        assert_eq!(encoded.bytes(), legacy);
+        assert_eq!(encoded.digest(), digest(&legacy));
+        let restored = replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(restored.report(), graph.report());
+        assert!(AdmittedSourceGraphWire::from_graph_and_capsule(graph, &encoded).is_none());
+
+        let chunk = vec![0_u8; 64 * 1024];
+        let mut files = vec![chunk.as_slice(); MAX_CAPTURE / chunk.len()];
+        files.push(b"x");
+        assert_eq!(
+            frame(&header, &files).unwrap_err().code,
+            "ERR_MODULE_CAPSULE_LIMIT"
+        );
+    }
+
+    #[test]
+    fn admitted_wire_moves_module_and_edge_storage_through_reconstruction() {
+        let root = tempfile::tempdir().unwrap();
+        let graph = simple(root.path());
+        let encoded = encode(&graph).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let modules = graph.report().modules.as_ptr();
+        let probes = graph.report().probes.as_ptr();
+        let specifier = graph.report().edges[0].specifier.as_ref().unwrap().as_ptr();
+        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(graph, &encoded).unwrap();
+        assert_eq!(wire.modules.as_ptr(), modules);
+        assert_eq!(wire.probes.as_ptr(), probes);
+        assert_eq!(
+            wire.edges[0].specifier.as_ref().unwrap().as_ptr(),
+            specifier
+        );
+        let restored = wire
+            .verify_live_and_reconstruct(
+                root.path(),
+                "app.mjs",
+                &GraphOptions::default(),
+                Some(&pin),
+            )
+            .unwrap();
+        assert_eq!(restored.report().modules.as_ptr(), modules);
+        assert_eq!(restored.report().probes.as_ptr(), probes);
+        assert_eq!(
+            restored.report().edges[0]
+                .specifier
+                .as_ref()
+                .unwrap()
+                .as_ptr(),
+            specifier
+        );
+        assert_eq!(encode(&restored).unwrap().bytes(), encoded.bytes());
+    }
+
+    #[test]
     fn directory_entry_wire_and_capsule_require_the_sealed_selection_inputs() {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "nested/package.json", r#"{"main":"./lib"}"#);
@@ -762,13 +847,15 @@ mod tests {
         let options = GraphOptions::default();
         let graph = capture(root.path(), "nested", options.clone()).unwrap();
         let encoded = encode(&graph).unwrap();
-        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(&graph, &encoded).unwrap();
-        let pin = &graph.report().input_hash;
+        let expected = graph.report().clone();
+        let pin = &expected.input_hash;
+        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(graph, &encoded).unwrap();
         let restored = wire
+            .clone()
             .verify_live_and_reconstruct(root.path(), "nested", &options, Some(pin))
             .unwrap();
         assert_eq!(restored.admitted_entrypoint(), "nested/lib/index.js");
-        assert_eq!(restored.report(), graph.report());
+        assert_eq!(restored.report(), &expected);
 
         for path in ["nested.js", "nested/lib.js"] {
             let missing = modify(&encoded, |header| {
@@ -854,13 +941,15 @@ mod tests {
             let options = GraphOptions::default();
             let graph = capture(root.path(), "app.cjs", options.clone()).unwrap();
             let encoded = encode(&graph).unwrap();
-            let wire = AdmittedSourceGraphWire::from_graph_and_capsule(&graph, &encoded)
+            let expected = graph.report().clone();
+            let wire = AdmittedSourceGraphWire::from_graph_and_capsule(graph, &encoded)
                 .expect("wire records both successful filenames and explicit capture refusals");
-            let pin = graph.report().input_hash.as_str();
+            let pin = expected.input_hash.as_str();
             let restored = wire
+                .clone()
                 .verify_live_and_reconstruct(root.path(), "app.cjs", &options, Some(pin))
                 .expect("unchanged snapshot must retain filename provenance");
-            assert_eq!(restored.report(), graph.report());
+            assert_eq!(restored.report(), &expected);
             let derived = restored
                 .report()
                 .edges
@@ -947,31 +1036,34 @@ mod tests {
         let options = GraphOptions::default();
         let captured = capture(root.path(), "app.js", options.clone()).unwrap();
         let encoded = encode(&captured).unwrap();
-        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(&captured, &encoded)
+        let expected = replay(encoded.bytes(), encoded.digest()).unwrap();
+        let pin = expected.report().input_hash.clone();
+        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(captured, &encoded)
             .expect("clean graph converts to wire snapshot");
-        let pin = captured.report().input_hash.clone();
 
         // Exact match on unchanged live disk reconstructs identical graph.
         let reconstructed = wire
+            .clone()
             .verify_live_and_reconstruct(root.path(), "app.js", &options, Some(&pin))
             .expect("unchanged live project must verify");
-        assert_eq!(reconstructed.report(), captured.report());
-        for module in &captured.report().modules {
+        assert_eq!(reconstructed.report(), expected.report());
+        for module in &expected.report().modules {
             assert_eq!(
                 reconstructed.source_bytes(&module.id),
-                captured.source_bytes(&module.id)
+                expected.source_bytes(&module.id)
             );
         }
 
         // Wrong pin is refused.
         assert!(
-            wire.verify_live_and_reconstruct(
-                root.path(),
-                "app.js",
-                &options,
-                Some(&format!("sha256:{}", "0".repeat(64))),
-            )
-            .is_none()
+            wire.clone()
+                .verify_live_and_reconstruct(
+                    root.path(),
+                    "app.js",
+                    &options,
+                    Some(&format!("sha256:{}", "0".repeat(64))),
+                )
+                .is_none()
         );
 
         // Tampered wire field fails recomputed input_hash check.
@@ -990,7 +1082,8 @@ mod tests {
             "module.exports = 99;",
         );
         assert!(
-            wire.verify_live_and_reconstruct(root.path(), "app.js", &options, Some(&pin))
+            wire.clone()
+                .verify_live_and_reconstruct(root.path(), "app.js", &options, Some(&pin))
                 .is_none()
         );
 
@@ -1002,7 +1095,8 @@ mod tests {
             "module.exports = 42;",
         );
         assert!(
-            wire.verify_live_and_reconstruct(root.path(), "app.js", &options, Some(&pin))
+            wire.clone()
+                .verify_live_and_reconstruct(root.path(), "app.js", &options, Some(&pin))
                 .is_some()
         );
         put(root.path(), "package.json", r#"{"type":"module"}"#);
@@ -1039,7 +1133,7 @@ mod tests {
         }
         let (offset, count) = removed.unwrap();
         let shortened = [&payload[..offset], &payload[offset + count..]].concat();
-        let bytes = frame(&header, &shortened).unwrap();
+        let bytes = frame(&header, &[&shortened]).unwrap();
         assert_eq!(failure(&bytes), "ERR_MODULE_CAPSULE_INPUT_MISSING");
     }
 
