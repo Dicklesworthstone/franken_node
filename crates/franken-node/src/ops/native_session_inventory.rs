@@ -1312,6 +1312,136 @@ fn source_capsule_path(
         .join(format!("{digest}.fnsgcap")))
 }
 
+#[cfg(unix)]
+const PARALLEL_CAPACITY_STAT_THRESHOLD: usize = 128;
+#[cfg(unix)]
+const MAX_PARALLEL_CAPACITY_STAT_WORKERS: usize = 4;
+
+#[cfg(unix)]
+fn inspect_private_directory_entry(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+    expected_uid: u32,
+    item_kind: &str,
+) -> Result<usize> {
+    use rustix::fs::{AtFlags, FileType, statat};
+
+    let stat = match statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => {
+            bail!("retained native-session {item_kind} disappeared during capacity accounting");
+        }
+        Err(error) => {
+            return Err(std::io::Error::from(error))
+                .with_context(|| format!("inspect retained native-session {item_kind}"));
+        }
+    };
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+    if file_type == FileType::Symlink {
+        bail!(
+            "native-session inventory path {} is a symlink",
+            name.to_string_lossy()
+        );
+    }
+    if file_type != FileType::RegularFile {
+        bail!(
+            "runtime evidence key material {} must be a regular file",
+            name.to_string_lossy()
+        );
+    }
+    if (stat.st_mode & 0o077) != 0 {
+        bail!(
+            "runtime evidence key material {} must not grant group or other access",
+            name.to_string_lossy()
+        );
+    }
+    if stat.st_nlink != 1 || stat.st_uid != expected_uid {
+        bail!("native-session inventory file must be owned and have a single link");
+    }
+    let len = u64::try_from(stat.st_size)
+        .context("retained native-session file reported negative size")?;
+    usize::try_from(len).context("retained native-session file size overflows usize")
+}
+
+#[cfg(unix)]
+struct PrivateDirectoryEntryNames {
+    buf: Vec<u8>,
+    spans: Vec<(usize, usize)>,
+}
+
+#[cfg(unix)]
+fn collect_private_directory_entry_names(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    plural_kind: &str,
+) -> Result<PrivateDirectoryEntryNames> {
+    let mut names_buf = Vec::new();
+    let mut spans = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::RawDir;
+
+        // A 64 KiB read buffer fetches large retained evidence directories in a
+        // couple of `getdents64` syscalls instead of dozens of tiny incremental
+        // buffer growths in `Dir::read_from`.
+        let mut raw_buf = Vec::<u8>::with_capacity(65_536);
+        loop {
+            let mut need_grow = false;
+            let mut iter = RawDir::new(dir_fd, raw_buf.spare_capacity_mut());
+            while let Some(entry) = iter.next() {
+                match entry {
+                    Err(rustix::io::Errno::INVAL) => {
+                        need_grow = true;
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(std::io::Error::from(error)).with_context(|| {
+                            format!("enumerate retained native-session {plural_kind}")
+                        });
+                    }
+                    Ok(entry) => {
+                        let bytes = entry.file_name().to_bytes();
+                        if matches!(bytes, b"." | b"..") {
+                            continue;
+                        }
+                        let start = names_buf.len();
+                        names_buf.extend_from_slice(bytes);
+                        names_buf.push(0);
+                        spans.push((start, names_buf.len()));
+                    }
+                }
+            }
+            if !need_grow {
+                break;
+            }
+            let next_cap = raw_buf.capacity().saturating_mul(2).max(131_072);
+            raw_buf.reserve(next_cap);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use rustix::fs::Dir;
+
+        let dir_iter = Dir::read_from(dir_fd)
+            .with_context(|| format!("enumerate retained native-session {plural_kind}"))?;
+        for entry in dir_iter {
+            let entry = entry
+                .with_context(|| format!("enumerate retained native-session {plural_kind}"))?;
+            let bytes = entry.file_name().to_bytes();
+            if matches!(bytes, b"." | b"..") {
+                continue;
+            }
+            let start = names_buf.len();
+            names_buf.extend_from_slice(bytes);
+            names_buf.push(0);
+            spans.push((start, names_buf.len()));
+        }
+    }
+    Ok(PrivateDirectoryEntryNames {
+        buf: names_buf,
+        spans,
+    })
+}
+
 fn check_private_directory_capacity(
     directory: &Path,
     additional_files: usize,
@@ -1325,7 +1455,9 @@ fn check_private_directory_capacity(
     let mut bytes = additional_bytes;
     #[cfg(unix)]
     {
-        use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, statat};
+        use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+        use std::ffi::CStr;
+        use std::os::fd::AsFd as _;
 
         let expected_uid = rustix::process::geteuid().as_raw();
         let dir_fd = open(
@@ -1342,53 +1474,118 @@ fn check_private_directory_capacity(
         {
             bail!("retained native-session {plural_kind} directory must be private and owned");
         }
-        let dir_iter = Dir::read_from(&dir_fd)
-            .with_context(|| format!("enumerate retained native-session {plural_kind}"))?;
-        for entry in dir_iter {
-            let entry = entry
-                .with_context(|| format!("enumerate retained native-session {plural_kind}"))?;
-            let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            let stat = match statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(stat) => stat,
-                Err(rustix::io::Errno::NOENT) => {
+        let PrivateDirectoryEntryNames {
+            buf: names_buf,
+            spans,
+        } = collect_private_directory_entry_names(dir_fd.as_fd(), plural_kind)?;
+        let workers = if spans.len() >= PARALLEL_CAPACITY_STAT_THRESHOLD {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .clamp(1, MAX_PARALLEL_CAPACITY_STAT_WORKERS)
+        } else {
+            1
+        };
+
+        if workers <= 1 {
+            for &(start, end) in &spans {
+                let name = CStr::from_bytes_with_nul(&names_buf[start..end])
+                    .context("decode retained native-session entry name")?;
+                let len =
+                    inspect_private_directory_entry(dir_fd.as_fd(), name, expected_uid, item_kind)?;
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(len);
+                if files > max_files || bytes > max_bytes {
                     bail!(
-                        "retained native-session {item_kind} disappeared during capacity accounting"
+                        "native-session {item_kind} capacity exceeded: {files}/{max_files} retained \
+                         files, {bytes}/{max_bytes} bytes; refusing to discard retained {plural_kind}"
                     );
                 }
-                Err(error) => {
-                    return Err(std::io::Error::from(error))
-                        .with_context(|| format!("inspect retained native-session {item_kind}"));
-                }
-            };
-            let file_type = FileType::from_raw_mode(stat.st_mode);
-            if file_type == FileType::Symlink {
-                bail!(
-                    "native-session inventory path {} is a symlink",
-                    name.to_string_lossy()
-                );
             }
-            if file_type != FileType::RegularFile {
-                bail!(
-                    "runtime evidence key material {} must be a regular file",
-                    name.to_string_lossy()
-                );
-            }
-            if (stat.st_mode & 0o077) != 0 {
-                bail!(
-                    "runtime evidence key material {} must not grant group or other access",
-                    name.to_string_lossy()
-                );
-            }
-            if stat.st_nlink != 1 || stat.st_uid != expected_uid {
-                bail!("native-session inventory file must be owned and have a single link");
-            }
-            let len = u64::try_from(stat.st_size)
-                .context("retained native-session file reported negative size")?;
-            files = files.saturating_add(1);
-            bytes = bytes.saturating_add(usize::try_from(len)?);
+        } else {
+            let chunk_size = spans.len().div_ceil(workers);
+            let names_ref = names_buf.as_slice();
+            let dir_ref = &dir_fd;
+            let (counted_files, counted_bytes) =
+                std::thread::scope(|scope| -> Result<(usize, usize)> {
+                    let mut chunks = spans.chunks(chunk_size);
+                    let first_chunk = chunks.next().unwrap_or(&[]);
+                    let handles: Vec<_> = chunks
+                        .map(|chunk| {
+                            scope.spawn(move || -> Result<(usize, usize)> {
+                                let mut local_files = 0usize;
+                                let mut local_bytes = 0usize;
+                                for &(start, end) in chunk {
+                                    let name = CStr::from_bytes_with_nul(&names_ref[start..end])
+                                        .context("decode retained native-session entry name")?;
+                                    let len = inspect_private_directory_entry(
+                                        dir_ref.as_fd(),
+                                        name,
+                                        expected_uid,
+                                        item_kind,
+                                    )?;
+                                    local_files = local_files.saturating_add(1);
+                                    local_bytes = local_bytes.saturating_add(len);
+                                }
+                                Ok((local_files, local_bytes))
+                            })
+                        })
+                        .collect();
+
+                    let mut total_files = 0usize;
+                    let mut total_bytes = 0usize;
+                    let mut first_error: Option<anyhow::Error> = None;
+                    for &(start, end) in first_chunk {
+                        let name = match CStr::from_bytes_with_nul(&names_ref[start..end])
+                            .context("decode retained native-session entry name")
+                        {
+                            Ok(name) => name,
+                            Err(err) => {
+                                first_error = Some(err);
+                                break;
+                            }
+                        };
+                        match inspect_private_directory_entry(
+                            dir_ref.as_fd(),
+                            name,
+                            expected_uid,
+                            item_kind,
+                        ) {
+                            Ok(len) => {
+                                total_files = total_files.saturating_add(1);
+                                total_bytes = total_bytes.saturating_add(len);
+                            }
+                            Err(err) => {
+                                first_error = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    for handle in handles {
+                        let worker_result = handle.join().unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!(
+                                "native-session capacity accounting thread panicked"
+                            ))
+                        });
+                        match worker_result {
+                            Ok((chunk_files, chunk_bytes)) => {
+                                total_files = total_files.saturating_add(chunk_files);
+                                total_bytes = total_bytes.saturating_add(chunk_bytes);
+                            }
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_error {
+                        return Err(err);
+                    }
+                    Ok((total_files, total_bytes))
+                })?;
+            files = files.saturating_add(counted_files);
+            bytes = bytes.saturating_add(counted_bytes);
             if files > max_files || bytes > max_bytes {
                 bail!(
                     "native-session {item_kind} capacity exceeded: {files}/{max_files} retained \
@@ -2201,32 +2398,45 @@ fn retain_pre_spawn_artifacts_with_root(
     let receipt_path = admission_receipt_path(protected_root, &admission.session_nonce);
     let record_path = admission_record_path(protected_root, &admission.session_nonce);
 
-    // Sign the admission receipt first so both the staged effect journal and
-    // staged supervisor lease bind to the exact `admission_sha256` inside the
-    // same parallel flush barrier.
-    let receipt =
-        NativeSessionAdmissionReceipt::issue_with_verifying_key(admission, root, verifying_key)?;
-    let receipt_bytes = bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)?;
-    let admission_sha256 = receipt.admission_sha256.clone();
+    // Overlap in-memory admission-receipt Ed25519 signing with the read-only
+    // `session-admission-records/` directory validation & capacity accounting.
+    // Both complete BEFORE Phase 1 creates any temp files so a failure still
+    // fails fast cleanly and preserves the exact coalesced jbd2 commit barrier.
+    let (receipt_prep, record_prep) = std::thread::scope(|scope| {
+        let receipt_handle = scope.spawn(|| -> Result<(String, String)> {
+            let receipt = NativeSessionAdmissionReceipt::issue_with_verifying_key(
+                admission,
+                root,
+                verifying_key,
+            )?;
+            let receipt_bytes = bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)?;
+            Ok((receipt_bytes, receipt.admission_sha256))
+        });
 
-    // Validate `session-admission-records/` directory and capacity BEFORE
-    // spawning Phase 1 threads so a capacity refusal fails fast without
-    // creating throwaway temp files and so all 5 `fsync`s fire together in one
-    // coalesced ext4 jbd2 commit instead of splitting the admission record into
-    // a trailing serial barrier.
-    ensure_runtime_evidence_directory(&record_dir, true)?;
-    let record_exists = validate_private_path_if_present(&record_path)?;
-    check_admission_record_capacity(
-        &record_dir,
-        usize::from(!record_exists),
-        if record_exists {
-            0
-        } else {
-            admission_json.len()
-        },
-        MAX_STORED_SESSIONS,
-        MAX_RETAINED_ADMISSION_BYTES,
-    )?;
+        let record_result = (|| -> Result<bool> {
+            ensure_runtime_evidence_directory(&record_dir, true)?;
+            let record_exists = validate_private_path_if_present(&record_path)?;
+            check_admission_record_capacity(
+                &record_dir,
+                usize::from(!record_exists),
+                if record_exists {
+                    0
+                } else {
+                    admission_json.len()
+                },
+                MAX_STORED_SESSIONS,
+                MAX_RETAINED_ADMISSION_BYTES,
+            )?;
+            Ok(record_exists)
+        })();
+
+        let receipt_result = receipt_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("admission receipt signing thread panicked")));
+        (receipt_result, record_result)
+    });
+    let (receipt_bytes, admission_sha256) = receipt_prep?;
+    let record_exists = record_prep?;
 
     // Phase 1: Stage and `fsync` all pre-spawn temp files concurrently so ext4
     // jbd2 coalesces up to 5 file `fsync`s into one journal commit. No final
@@ -11702,6 +11912,56 @@ mod tests {
         let sym_path = dir.join("sym.bin");
         symlink(&file_a, &sym_path).unwrap();
         assert!(check_source_capsule_capacity(&dir, 0, 0, 10, 1024).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_capacity_parallel_path_enforces_limits_and_rejects_unsafe_entries() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cap-dir-parallel");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let file_count = PARALLEL_CAPACITY_STAT_THRESHOLD + 12;
+        let payload = b"0123456789";
+        let total_bytes = file_count * payload.len();
+        for idx in 0..file_count {
+            let p = dir.join(format!("entry-{idx:04}.bin"));
+            std::fs::write(&p, payload).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Exact boundary passes; +1 file or +1 byte fails closed.
+        assert!(check_source_capsule_capacity(&dir, 0, 0, file_count, total_bytes).is_ok());
+        assert!(check_source_capsule_capacity(&dir, 1, 0, file_count, total_bytes).is_err());
+        assert!(check_source_capsule_capacity(&dir, 0, 1, file_count, total_bytes).is_err());
+        assert!(check_admission_record_capacity(&dir, 0, 0, file_count, total_bytes).is_ok());
+
+        // Group-readable entry in the middle of the parallel scan must fail closed.
+        let probe = dir.join(format!("entry-{:04}.bin", file_count / 2));
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(
+            check_source_capsule_capacity(&dir, 0, 0, file_count + 10, total_bytes + 1024).is_err()
+        );
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Hardlink (nlink > 1) must fail closed even in the parallel path.
+        let link_path = temp.path().join("parallel-hardlink.bin");
+        std::fs::hard_link(&probe, &link_path).unwrap();
+        assert!(
+            check_admission_record_capacity(&dir, 0, 0, file_count + 10, total_bytes + 1024)
+                .is_err()
+        );
+        std::fs::remove_file(&link_path).unwrap();
+
+        // Symlink inside the parallel-scanned directory must fail closed.
+        let sym_path = dir.join("parallel-sym.bin");
+        symlink(&probe, &sym_path).unwrap();
+        assert!(
+            check_source_capsule_capacity(&dir, 0, 0, file_count + 10, total_bytes + 1024).is_err()
+        );
     }
 
     #[cfg(unix)]

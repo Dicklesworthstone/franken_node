@@ -25,7 +25,7 @@
      lockstep syscall audit, and native `--execute` replay fail closed explicitly
      rather than silently bypassing containment.
 
-## Machine-Checked Gate Matrix (24 Files, 360 Occurrences)
+## Machine-Checked Gate Matrix (25 Files, 362 Occurrences)
 
 <!-- PARITY_MATRIX_START -->
 | File | Total | Linux | Not-Linux | Category | Non-Linux Contract | Rationale |
@@ -47,6 +47,7 @@
 | `crates/franken-node/src/ops/compat_corpus_run.rs` | 28 | 21 | 7 | `kernel_and_containment` | `cross_platform_fallback` | Linux process-group/procfs cleanup & unix permission helpers with `not(target_os = "linux")` fallback execution path. |
 | `crates/franken-node/src/ops/engine_dispatcher.rs` | 67 | 63 | 4 | `kernel_and_containment` | `fail_closed_non_linux` | Linux Bubblewrap (`bwrap`) containment, procfs/namespace probe timeouts, private native factory cache directory (`not(target_os = "linux")` forces `FRANKEN_NATIVE_CACHE=0`), and `not(target_os = "linux")` fail-closed containment refusal while preserving uncontained native JS execution. |
 | `crates/franken-node/src/ops/native_replay.rs` | 18 | 14 | 4 | `kernel_and_containment` | `fail_closed_non_linux` | Linux-contained native replay (`--execute`) and time-travel robot execution; paired `not(target_os = "linux")` branches fail closed while offline integrity verification stays cross-platform. |
+| `crates/franken-node/src/ops/native_session_inventory.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux 64 KiB `rustix::fs::RawDir` directory enumeration in `collect_private_directory_entry_names` with `not(target_os = "linux")` `Dir::read_from` fallback; identical per-entry `statat` security checks on all Unix platforms. |
 | `crates/franken-node/src/runtime/executable_identity.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux `rustix::fs::open` regular-file verification (`O_NOFOLLOW`) with `not(target_os = "linux")` `symlink_metadata` + `File::open` fallback for admitted runtime identity checks. |
 | `crates/franken-node/src/runtime/lockstep_harness.rs` | 26 | 9 | 17 | `kernel_and_containment` | `cross_platform_fallback` | Linux `strace` syscall-audit capture, Linux-only `/proc/self/fd` execution pinning, and `--compare-filesystem` workspace capture (`not(target_os = "linux")` fails closed on `--compare-filesystem`) vs cross-platform/Unix pipe-draining fallback (`not(target_os = "linux")`). |
 | `crates/franken-node/src/security/impossible_default.rs` | 3 | 2 | 1 | `kernel_and_containment` | `fail_closed_non_linux` | Active Linux containment trust-anchor loader; paired `not(target_os = "linux")` refuses unverified process-spawn containment claims. |
