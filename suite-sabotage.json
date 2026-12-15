@@ -1,0 +1,220 @@
+{
+ "out": "proof-final",
+ "recorded_on": "2026-12-15",
+ "source_report_sha256": "f18f18939f8d402bbf98e3ba52a15b682ec9fb48bbe0f460003cf2c2fdf81744",
+ "scope": "sabotage_check.py on isolated copies, mounted at the original paths in a network-isolated Linux sandbox. Each named test ran three times per fault. The comparison panel used the four default test files below.",
+ "panel": [
+  "tests/test_installed_runtime.py",
+  "tests/test_bench_runtime_vs_node.py",
+  "tests/test_install_release_lifecycle.py",
+  "tests/test_migration_rollout.py"
+ ],
+ "mutations": {
+  "installer-checksum": "Omit offline sidecar verification.",
+  "installer-prefix": "Install into libexec instead of bin under the chosen prefix.",
+  "triad-bun": "Publish Node samples as Bun samples without changing the reported interval.",
+  "triad-signature": "Replace the signature bytes with zeros."
+ },
+ "restored_sha256": {
+  "install.sh": "80f6b03f495ccdae3403c8140ab85bdbae62f3288da7ea21a0ee3d83e415ed86",
+  "scripts/bench_runtime_vs_node.py": "5dbbb1675c3fa9640081a429d0f1a306dc28e00aee114c0510e43088995eb888"
+ },
+ "runs": 3,
+ "breaks": [
+  {
+   "id": "installer-checksum",
+   "file": "install.sh",
+   "claim": "Refuse a mismatched archive before installing",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_offline_release_first_run_and_receipt": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: accepted a digest for the wrong file"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": [
+     "tests.test_install_release_lifecycle.ReleaseInstallation::test_offline_corrupt_or_malformed_checksum_preserves_install",
+     "tests.test_install_release_lifecycle.ReleaseInstallation::test_offline_requires_checksum_before_running_payload",
+     "tests.test_installed_runtime::test_offline_release_first_run_and_receipt"
+    ],
+    "gone": [],
+    "reached": true,
+    "real": [
+     "tests.test_installed_runtime::test_offline_release_first_run_and_receipt"
+    ]
+   },
+   "left_behind": null,
+   "withdrawn": []
+  },
+  {
+   "id": "installer-prefix",
+   "file": "install.sh",
+   "claim": "Make the verified command available on the documented user PATH",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_offline_release_first_run_and_receipt": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: assert None == '/tmp/pytest-of-ubuntu/pytest-0/test_offline_release_first_run0/home/.local/bin/franken-node'"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": [
+     "tests.test_installed_runtime::test_offline_release_first_run_and_receipt"
+    ],
+    "gone": [],
+    "reached": true,
+    "real": [
+     "tests.test_installed_runtime::test_offline_release_first_run_and_receipt"
+    ]
+   },
+   "left_behind": null,
+   "withdrawn": []
+  },
+  {
+   "id": "triad-bun",
+   "file": "bench_runtime_vs_node.py",
+   "claim": "The replayed Bun interval must use Bun observations",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_live_triad_signed_report_and_independent_replay": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: {'contradictions': ['workload_compute_loop.franken_vs_bun_ratio_ci95:[0.8072865003539779, 0.9705130319298662]!=recompu...2"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": [
+     "tests.test_bench_runtime_vs_node::test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt",
+     "tests.test_installed_runtime::test_live_triad_signed_report_and_independent_replay"
+    ],
+    "gone": [],
+    "reached": true,
+    "real": [
+     "tests.test_installed_runtime::test_live_triad_signed_report_and_independent_replay"
+    ]
+   },
+   "left_behind": null,
+   "withdrawn": []
+  },
+  {
+   "id": "triad-signature",
+   "file": "bench_runtime_vs_node.py",
+   "claim": "Publication requires a verifiable signature on the live report",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_live_triad_signed_report_and_independent_replay": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: {'contradictions': [], 'malformed': ['invalid_benchmark_signature'], 'publication': 'FAIL', 'structural': 'PASS'}"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": [
+     "tests.test_bench_runtime_vs_node::test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt",
+     "tests.test_installed_runtime::test_live_triad_signed_report_and_independent_replay"
+    ],
+    "gone": [],
+    "reached": true,
+    "real": [
+     "tests.test_installed_runtime::test_live_triad_signed_report_and_independent_replay"
+    ]
+   },
+   "left_behind": null,
+   "withdrawn": []
+  }
+ ],
+ "baseline": {
+  "test_offline_release_first_run_and_receipt": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 3
+  },
+  "test_live_triad_signed_report_and_independent_replay": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 3
+  },
+  "suite": {
+   "pass": 63,
+   "fail": 0,
+   "skip": 23,
+   "passed_both_runs": 63,
+   "left_out": [],
+   "match_real": 2
+  }
+ },
+ "final": {
+  "named_not_passing": {},
+  "suite_not_passing": []
+ },
+ "restored": true,
+ "left_behind_listed": null,
+ "reading": {
+  "unguarded_breaks": [],
+  "breaks_no_test_ran": [],
+  "breaks_unsettled": [],
+  "breaks_no_test_failed": [],
+  "test_offline_release_first_run_and_receipt": {
+   "tags": [],
+   "noticed": [
+    "installer-checksum",
+    "installer-prefix"
+   ],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  },
+  "test_live_triad_signed_report_and_independent_replay": {
+   "tags": [],
+   "noticed": [
+    "triad-bun",
+    "triad-signature"
+   ],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  },
+  "suite_sole_detectors": {
+   "tests.test_installed_runtime::test_offline_release_first_run_and_receipt": [
+    "installer-prefix"
+   ]
+  }
+ }
+}

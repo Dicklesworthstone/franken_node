@@ -120,6 +120,19 @@ OUTPUTS = {
     'timers-callback-control': 'result.txt',
 }
 
+# Some projects generate inputs or rename an intermediate file. Compare the
+# full filesystem delta with the references even for files missing at exit.
+# Grant the timer callback its exact destination so a blocked write cannot
+# hide a callback that should never have fired.
+TRANSIENT_WRITES = {
+    'fs-callback-package-descriptor-transfer': 'copy.txt',
+    'promise-write-package-publication': 'release.txt.pending',
+    'recursive-readdir-promisified-alias-inventory': 'tree/alias',
+    'read-lines-esm-range': 'input.bin',
+    'buffer-validation-file-manifest': 'invalid.bin',
+    'timers-unref-package-does-not-pin-exit': 'late.txt',
+}
+
 
 class PipelineProjectTests(unittest.TestCase):
     corpus_path = CORPUS
@@ -134,6 +147,10 @@ class PipelineProjectTests(unittest.TestCase):
         for case in corpus['cases']:
             for path in OUTPUTS[case['id']].split():
                 self.assertIsNotNone(case['expected']['files'].get(path), (case['id'], path))
+            if case['id'] in TRANSIENT_WRITES:
+                path = TRANSIENT_WRITES[case['id']]
+                self.assertNotIn(path, case['files'])
+                self.assertIsNone(case['expected']['files'].get(path))
 
     @unittest.skipUnless(shutil.which('node'), 'requires a real Node reference')
     def test_every_project_matches_exact_streams_exit_status_and_files(self):
@@ -173,6 +190,8 @@ class PipelineProjectTests(unittest.TestCase):
             for case in corpus['cases']:
                 for path in OUTPUTS[case['id']].split():
                     command.extend(['--grant-output', case['id'], path])
+                if case['id'] in TRANSIENT_WRITES:
+                    command.extend(['--grant-output', case['id'], TRANSIENT_WRITES[case['id']]])
                 if case['id'] == 'recursive-readdir-callback-template-build':
                     command.extend(['--stage-output-dir', case['id'], 'dist',
                                     '--grant-output-root', case['id'], 'dist'])
@@ -189,7 +208,7 @@ class PipelineProjectTests(unittest.TestCase):
                     self.assertEqual(row['reference_disagreements'], [])
                     self.assertEqual(row['candidate']['differences'], [])
                     self.assertEqual(row['candidate']['filesystem_delta']['status'], 'complete')
-                    if OUTPUTS[row['id']]:
+                    if OUTPUTS[row['id']] or row['id'] in TRANSIENT_WRITES:
                         self.assertEqual(row['candidate']['output_grant_receipt']['status'], 'matched')
             self.assertEqual(result.returncode, 0, report['transcript']['phase_counts'])
             self.assertEqual(report['passing_cases'], self.case_count)

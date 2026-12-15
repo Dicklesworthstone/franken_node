@@ -5,6 +5,9 @@
     "2026-12-15 comparison of CLI help, native dispatch, verifier SDK and live runtime measurements",
     "Owner review requested 2026-12-15, unconfirmed"
   ],
+  "accepted": [
+    "scripts/check_test_coverage_gate.py: The mock library names on line 254 are a description of a source scan in a report string. Neither the installed-runtime tests nor the installer, benchmark or Section 14 reader imports this coverage checker."
+  ],
   "flows": [
     {
       "id": "install",
