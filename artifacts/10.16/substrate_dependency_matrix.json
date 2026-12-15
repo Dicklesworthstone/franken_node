@@ -8422,6 +8422,17 @@
       "justification": "Runtime execution, recovery, lane-scheduling, or speculation surface (bd-2gr: product-layer epoch transition coordination.)."
     },
     {
+      "path": "crates/franken-node/src/runtime/executable_identity.rs",
+      "kind": "file",
+      "consumer": "lockstep runtime launcher identity verification (src/runtime/lockstep_harness.rs)",
+      "cfg_gate": "default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [],
+      "justification": "Pinned executable regular-file opening and SHA-256 identity digest verification for lockstep runtime execution."
+    },
+    {
       "path": "crates/franken-node/src/runtime/hardware_planner.rs",
       "kind": "file",
       "consumer": "lane scheduling, crash-loop recovery, bulkheads, and speculation engine",
@@ -12858,9 +12869,9 @@
   ],
   "unmapped_modules": [],
   "coverage_summary": {
-    "module_count": 615,
+    "module_count": 616,
     "directory_count": 41,
-    "file_count": 574,
+    "file_count": 575,
     "planes": {
       "presentation": 48,
       "persistence": 258,
@@ -12874,5 +12885,5 @@
       "fastapi_rust": 202
     }
   },
-  "map_digest": "sha256:083bfdd761b968fc014bb982986cd1819b41816fc38c00a62813024d75e5963d"
+  "map_digest": "sha256:23a9d67547e121c3ac6d77d595b2759e4e53197e8901c58378b82bd240bf0c53"
 }

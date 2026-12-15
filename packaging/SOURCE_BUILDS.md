@@ -70,6 +70,35 @@ are not filesystem locks against a concurrent hostile process. They establish th
 observed source selection, not bit-for-bit cross-platform reproducibility or a
 standalone release certificate.
 
+## Binary size profiles and ELF section attribution
+
+`packaging/profiles.toml` sets binary size budgets of `local <= 25 MiB` (stripped),
+`dev <= 60 MiB`, and `enterprise <= 80 MiB` (stripped), enforced by
+`scripts/check_binary_size_budget.py` (`Cargo.toml` defines `[profile.release-enterprise]`
+and `[profile.release-local]`, while `[profile.release-perf]` remains untouched).
+
+Measured x86_64 Linux binaries after `main.rs` decomposition (`bd-reality-20260923-26n9r.56`):
+
+- **`release-enterprise`** (default features, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`):
+  **`69,741,384` bytes (`66.51 MiB`)** — **PASS** `enterprise <= 80.00 MiB` (`13.49 MiB` headroom;
+  `-42.27 MiB` / `-38.9%` vs unstripped `108.78 MiB` default release; `.text` `46.46 MiB`,
+  `.symtab/.strtab` `0`, `0` violations).
+- **`release-local`** (`--no-default-features --features engine,external-commands`,
+  `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`,
+  `sha256:a3ada383acc0c53618cacb9f8bd72817faea673911eb43785a5268cec987649b`):
+  **`62,822,776` bytes (`59.91 MiB`)** — **PASS** `dev <= 60.00 MiB` and `enterprise <= 80.00 MiB`,
+  **FAIL (`BSB-001`, `+34.91 MiB`)** against `local <= 25.00 MiB` with `0` strippable bytes
+  (`has_symtab = false`, `has_debug_sections = false`).
+  - ELF attribution of the `59.91 MiB` irreducible static-link floor: `.text` `36.79 MiB`
+    (`38,580,560 B`), `.rodata` `9.21 MiB` (`9,661,864 B`), unwind tables
+    (`.eh_frame` `8.36 MiB` + `.gcc_except_table` `2.30 MiB` + `.eh_frame_hdr` `1.08 MiB` =
+    `11.74 MiB`, retained for `catch_unwind` containment), `.data.rel.ro`/`.got`/`.data`/`.bss`
+    `2.16 MiB`.
+  - Because `.text` alone (`36.79 MiB`) exceeds `25 MiB` when statically linking `franken_engine`,
+    `fsqlite` (with ICU), `tree-sitter`, and `frankentui`, `packaging/profiles.toml` is **not**
+    weakened unilaterally; either dynamic component splitting or an explicit owner-approved budget
+    revision is required before `local` can report PASS.
+
 ## Tests
 
 ```bash
