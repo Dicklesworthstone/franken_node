@@ -1888,6 +1888,8 @@ export {answer};
 
         #[test]
         fn preparation_retains_only_changed_text_and_preserves_the_original_registry_bytes() {
+            use sha2::{Digest, Sha256};
+
             let root = tempfile::tempdir().unwrap();
             let app = "require('./large.js'); require('./blank.js'); require('./bin.js');";
             let large = format!("/*{}*/ module.exports = 42;", "x".repeat(128 * 1024));
@@ -1925,9 +1927,36 @@ export {answer};
 
             let pin = graph.report().input_hash.clone();
             let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+            assert_eq!(resolver.summary().graph_input_hash, pin);
             let chain = resolver
                 .resolve_chain(&resolver.entry_request(), &context(), &granted())
                 .unwrap();
+            assert_eq!(chain.len(), 4);
+            for module in resolver.registry.modules() {
+                let path = module.origin().path.as_str();
+                let (captured, delivered) = match path {
+                    "app.js" => (app, app),
+                    "large.js" => (large.as_str(), large.as_str()),
+                    "blank.js" => ("", ""),
+                    "bin.js" => (bin, rewritten),
+                    other => panic!("unexpected registered module {other}"),
+                };
+                assert_eq!(module.source(), captured, "{path}");
+                let outcome = chain
+                    .iter()
+                    .find(|outcome| outcome.module.record.id == module.id())
+                    .expect("every dependency must resolve by its pinned identity");
+                assert_eq!(outcome.module.record.source, delivered, "{path}");
+                let ingestion = &preparer.prepared.modules[path].summary.source_ingestion;
+                assert_eq!(
+                    ingestion.original_source_hash,
+                    format!("sha256:{:x}", Sha256::digest(captured.as_bytes()))
+                );
+                assert_eq!(
+                    ingestion.normalized_source_hash,
+                    format!("sha256:{:x}", Sha256::digest(delivered.as_bytes()))
+                );
+            }
             let sources: BTreeSet<_> = chain
                 .iter()
                 .map(|outcome| outcome.module.record.source.as_str())
@@ -1936,6 +1965,23 @@ export {answer};
                 sources,
                 BTreeSet::from([app, large.as_str(), "", rewritten])
             );
+        }
+
+        #[test]
+        fn empty_replacement_does_not_restore_original_text() {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), "app.js", "module.exports = 42;");
+            let mut resolver = resolver(root.path(), "app.js");
+            let module = resolver.registry.modules().next().unwrap();
+            assert_eq!(
+                resolver.prepared_sources.source(module),
+                "module.exports = 42;"
+            );
+            // Exercise the storage boundary directly. Today's TS normalizer
+            // emits a semicolon for a file containing only type declarations.
+            let prepared = resolver.prepared_sources.modules.get_mut("app.js").unwrap();
+            prepared.source = Some("".into());
+            assert_eq!(resolver.prepared_sources.source(module), "");
         }
 
         #[test]
