@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """
 Connector State Root/Object Model Verification (bd-18o).
@@ -8,14 +7,13 @@ Usage:
 """
 
 import json
-import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from datetime import datetime, timezone
-from pathlib import Path
+from scripts.check_inline_lib_tests import run_inline_module_gate
 
 
 STATE_MODEL_TYPES = ["stateless", "key_value", "document", "append_only"]
@@ -57,17 +55,7 @@ def check_error_codes() -> dict:
 
 def check_rust_tests() -> dict:
     """STATE-TESTS: Rust unit tests pass."""
-    try:
-        result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "test", "-p", "frankenengine-node", "--", "connector::state_model"],
-            capture_output=True, text=True, timeout=3600, cwd=str(ROOT),
-        )
-        lines = result.stdout.strip().split("\n")
-        summary = [l for l in lines if "test result:" in l]
-        return {"id": "STATE-TESTS", "status": "PASS" if result.returncode == 0 else "FAIL",
-                "details": {"summary": summary[-1] if summary else ""}}
-    except Exception as e:
-        return {"id": "STATE-TESTS", "status": "FAIL", "details": {"error": str(e)}}
+    return run_inline_module_gate(ROOT, "STATE-TESTS", "connector::state_model::")
 
 
 def check_samples() -> dict:

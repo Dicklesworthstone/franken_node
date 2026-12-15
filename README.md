@@ -4495,8 +4495,9 @@ and across the test surface:
 - **Which tests run depends on the package, features and target.** The CLI
   suites `fleet_cli_e2e`, `trust_cli_e2e` and `migrate_cli_e2e` require
   `--features test-support`. Many conformance tests require
-  `--features advanced-features`. The node library also requires
-  `--cfg franken_node_inline_tests` for its inline tests.
+  `--features advanced-features`. The node library and CLI inline tests
+  are compiled out of a default `cargo test`. Enable them with
+  `--cfg franken_node_inline_tests` and select `--lib` or `--bin franken-node`.
 - Loom-based concurrency interleaving tests for the auth failure limiter,
   operator process-start initialization, evidence-ledger append ordering,
   and the remote-cap replay token set.

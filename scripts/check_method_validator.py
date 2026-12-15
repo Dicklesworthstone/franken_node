@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """
 Connector Method Contract Validator Verification (bd-1h6).
@@ -12,14 +11,13 @@ Usage:
 """
 
 import json
-import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from datetime import datetime, timezone
-from pathlib import Path
+from scripts.check_inline_lib_tests import run_inline_module_gate
 
 
 STANDARD_METHODS = [
@@ -83,20 +81,7 @@ def check_error_codes_impl() -> dict:
 
 def check_rust_tests() -> dict:
     """METHOD-TESTS: Rust unit tests pass."""
-    try:
-        result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "test", "-p", "frankenengine-node", "--", "conformance::connector_method_validator"],
-            capture_output=True, text=True, timeout=3600, cwd=str(ROOT),
-        )
-        lines = result.stdout.strip().split("\n")
-        summary = [l for l in lines if "test result:" in l]
-        return {
-            "id": "METHOD-TESTS",
-            "status": "PASS" if result.returncode == 0 else "FAIL",
-            "details": {"summary": summary[-1] if summary else ""},
-        }
-    except Exception as e:
-        return {"id": "METHOD-TESTS", "status": "FAIL", "details": {"error": str(e)}}
+    return run_inline_module_gate(ROOT, "METHOD-TESTS", "conformance::connector_method_validator::")
 
 
 def check_contract_report() -> dict:

@@ -242,7 +242,7 @@ def shard_command(
     exact_targets: Sequence[str] | None = None,
 ) -> list[str]:
     target_args = ["--lib"] if target_kind == "lib" else ["--bin", bin_name]
-    prefix = [rch_bin, "exec", "--"] if use_rch else []
+    prefix = [rch_bin, "exec", "--require-remote", "--"] if use_rch else []
     command = [
         *prefix,
         "env",
@@ -250,6 +250,7 @@ def shard_command(
         f"RUSTFLAGS=--cfg {override_cfg}",
         "cargo",
         "test",
+        "--locked",
         "-p",
         "frankenengine-node",
         *target_args,
@@ -361,6 +362,55 @@ def test_results_from_run(output: str) -> dict[str, str]:
         if match:
             results[match.group("name")] = match.group("status")
     return results
+
+
+def inline_module_result(
+    check_id: str, modules: Sequence[str], result: subprocess.CompletedProcess[str]
+) -> dict[str, object]:
+    """Require actual passing libtest rows for every module, even on exit zero."""
+    output = result.stdout + "\n" + result.stderr
+    observed = test_results_from_run(output)
+    passing = [name for name, status in observed.items() if status == "ok"]
+    missing = [module for module in modules if not any(name.startswith(module + "::") for name in passing)]
+    summaries = [
+        line.strip() for line in strip_ansi(output).splitlines()
+        if line.strip().startswith("test result:")
+    ]
+    summary = summaries[-1] if summaries else ""
+    expected = f"test result: ok. {len(passing)} passed; 0 failed;"
+    passed = (
+        result.returncode == 0
+        and bool(passing)
+        and not missing
+        and "FAILED" not in observed.values()
+        and len(summaries) == 1
+        and summary.startswith(expected)
+    )
+    return {
+        "id": check_id,
+        "status": "PASS" if passed else "FAIL",
+        "details": {
+            "returncode": result.returncode,
+            "summary": summary,
+            "observed_passes": len(passing),
+            "missing_modules": missing,
+        },
+    }
+
+
+def run_inline_module_gate(
+    root: Path, check_id: str, test_filter: str, *required_modules: str
+) -> dict[str, object]:
+    """Run only the library harness. The ordinary Cargo lane compiles its tests out."""
+    command = shard_command(test_filter, False, "rch", DEFAULT_OVERRIDE_CFG)
+    try:
+        result = subprocess.run(
+            [*command, "--", "--format=pretty"],
+            cwd=root, capture_output=True, text=True, timeout=3600, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"id": check_id, "status": "FAIL", "details": {"error": str(exc)}}
+    return inline_module_result(check_id, required_modules or (test_filter.rstrip(":"),), result)
 
 
 def stream_summary(text: str, max_chars: int = 1200) -> str:

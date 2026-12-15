@@ -20,6 +20,7 @@ from check_inline_lib_tests import (  # noqa: E402
     build_shard_plan,
     classify_outcome,
     evaluate,
+    inline_module_result,
     inline_test_names,
     main,
     preflight,
@@ -246,6 +247,30 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
 
 
 class InlineLibShardPlanTest(unittest.TestCase):
+    def test_module_gate_requires_named_passes_and_a_matching_summary(self) -> None:
+        modules = ("connector::health_gate", "connector::rollout_state")
+        health = "test connector::health_gate::tests::all_pass_gate_passes ... ok\n"
+        rollout = "test connector::rollout_state::tests::new_state_has_version_1 ... ok\n"
+        summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out\n"
+
+        def evaluate_rows(output: str, code: int = 0) -> str:
+            run = subprocess.CompletedProcess(["cargo", "test"], code, "", output)
+            return inline_module_result("HEALTH-TESTS", modules, run)["status"]
+
+        self.assertEqual(evaluate_rows(health + rollout + summary), "PASS")
+        self.assertEqual(evaluate_rows(health + rollout + summary, 1), "FAIL")
+        for output in (
+            "",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 202 filtered out",
+            health + rollout.replace("rollout_state", "rollout_state_other") + summary,
+            health + rollout.replace("... ok", "... ignored") + summary.replace("2 passed", "1 passed"),
+            health + rollout + summary.replace("2 passed", "3 passed"),
+            health + rollout + summary + summary,
+            health + rollout + "test connector::health_gate::tests::other ... FAILED\n" + summary,
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(evaluate_rows(output), "FAIL")
+
     def test_shard_plan_groups_by_prefix_and_preserves_rch_command_shape(self) -> None:
         plan = build_shard_plan(
             SHARD_LIST_OUTPUT,
@@ -262,16 +287,18 @@ class InlineLibShardPlanTest(unittest.TestCase):
         self.assertFalse(shard["exact"])
         self.assertEqual(shard["timeout_seconds"], 900)
         self.assertEqual(
-            shard["command"][:12],
+            shard["command"][:14],
             [
                 "rch",
                 "exec",
+                "--require-remote",
                 "--",
                 "env",
                 "CARGO_INCREMENTAL=0",
                 "RUSTFLAGS=--cfg franken_node_inline_tests",
                 "cargo",
                 "test",
+                "--locked",
                 "-p",
                 "frankenengine-node",
                 "--lib",

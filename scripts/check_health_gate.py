@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """
 Health Gate and Rollout-State Persistence Verification (bd-1rk).
@@ -11,14 +10,13 @@ Usage:
 """
 
 import json
-import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from datetime import datetime, timezone
-from pathlib import Path
+from scripts.check_inline_lib_tests import run_inline_module_gate
 
 
 # --- Health gate specification ---
@@ -107,20 +105,9 @@ def check_error_codes() -> dict:
 
 def check_rust_tests() -> dict:
     """HEALTH-TESTS: Rust unit tests pass."""
-    try:
-        result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "test", "-p", "frankenengine-node", "--", "connector::"],
-            capture_output=True, text=True, timeout=3600, cwd=str(ROOT),
-        )
-        lines = result.stdout.strip().split("\n")
-        summary = [l for l in lines if "test result:" in l]
-        return {
-            "id": "HEALTH-TESTS",
-            "status": "PASS" if result.returncode == 0 else "FAIL",
-            "details": {"summary": summary[-1] if summary else "", "returncode": result.returncode},
-        }
-    except Exception as e:
-        return {"id": "HEALTH-TESTS", "status": "FAIL", "details": {"error": str(e)}}
+    return run_inline_module_gate(
+        ROOT, "HEALTH-TESTS", "connector::", "connector::health_gate", "connector::rollout_state"
+    )
 
 
 def check_replay_log() -> dict:

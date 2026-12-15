@@ -66,17 +66,18 @@ class TestCheckCoverage(unittest.TestCase):
 
 
 class TestSelfTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report = mv.self_test()
+
     def test_verdict_pass(self):
-        result = mv.self_test()
-        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(self.report["verdict"], "PASS", self.report["checks"])
 
     def test_all_checks_present(self):
-        result = mv.self_test()
-        self.assertGreaterEqual(result["summary"]["total_checks"], 8)
+        self.assertGreaterEqual(self.report["summary"]["total_checks"], 8)
 
     def test_no_failures(self):
-        result = mv.self_test()
-        self.assertEqual(result["summary"]["failing_checks"], 0)
+        self.assertEqual(self.report["summary"]["failing_checks"], 0)
 
 
 if __name__ == "__main__":

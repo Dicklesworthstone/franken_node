@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """
 Singleton-Writer Fencing Verification (bd-1cm).
@@ -8,14 +7,13 @@ Usage:
 """
 
 import json
-import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from datetime import datetime, timezone
-from pathlib import Path
+from scripts.check_inline_lib_tests import run_inline_module_gate
 
 
 ERROR_CODES = ["WRITE_UNFENCED", "WRITE_STALE_FENCE", "LEASE_EXPIRED", "LEASE_OBJECT_MISMATCH"]
@@ -44,17 +42,7 @@ def check_error_codes() -> dict:
 
 def check_rust_tests() -> dict:
     """FENCE-TESTS: Rust unit tests pass."""
-    try:
-        result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "test", "-p", "frankenengine-node", "--", "connector::fencing"],
-            capture_output=True, text=True, timeout=3600, cwd=str(ROOT),
-        )
-        lines = result.stdout.strip().split("\n")
-        summary = [l for l in lines if "test result:" in l]
-        return {"id": "FENCE-TESTS", "status": "PASS" if result.returncode == 0 else "FAIL",
-                "details": {"summary": summary[-1] if summary else ""}}
-    except Exception as e:
-        return {"id": "FENCE-TESTS", "status": "FAIL", "details": {"error": str(e)}}
+    return run_inline_module_gate(ROOT, "FENCE-TESTS", "connector::fencing::")
 
 
 def check_conformance() -> dict:

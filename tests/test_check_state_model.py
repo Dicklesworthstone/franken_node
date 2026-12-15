@@ -41,14 +41,18 @@ class TestChecks(unittest.TestCase):
 
 
 class TestSelfTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report = sm.self_test()
+
     def test_verdict_pass(self):
-        self.assertEqual(sm.self_test()["verdict"], "PASS")
+        self.assertEqual(self.report["verdict"], "PASS", self.report["checks"])
 
     def test_no_failures(self):
-        self.assertEqual(sm.self_test()["summary"]["failing_checks"], 0)
+        self.assertEqual(self.report["summary"]["failing_checks"], 0)
 
     def test_all_checks_present(self):
-        self.assertGreaterEqual(sm.self_test()["summary"]["total_checks"], 7)
+        self.assertGreaterEqual(self.report["summary"]["total_checks"], 7)
 
 
 if __name__ == "__main__":
