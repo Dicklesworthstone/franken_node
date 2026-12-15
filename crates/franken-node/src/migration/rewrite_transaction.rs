@@ -230,6 +230,8 @@ pub struct RewriteTransaction {
     _lock: File,
     /// Directories whose entries changed since the last phase flush.
     dirty: std::cell::RefCell<DirtyDirectories>,
+    /// Only the current locked operation may reuse a verified v6 snapshot.
+    pack: std::cell::RefCell<Option<VerifiedSessionPack>>,
 }
 
 impl Drop for RewriteTransaction {
@@ -264,6 +266,8 @@ thread_local! {
     /// Ordered record of durability barriers issued on this thread (tests only).
     static DURABILITY_LOG: std::cell::RefCell<Vec<&'static str>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static PACK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXIT_BEFORE_RENAME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 fn record_barrier(kind: &'static str) {
@@ -546,8 +550,9 @@ fn stage_publish_unflushed(
 
 /// Owned Wave-2 staging handle allowing N replacement files to be written to page
 /// cache first, synced together before any rename, and then atomically renamed.
-struct OwnedStagedReplacement {
+struct OwnedStagedReplacement<'a> {
     record_index: usize,
+    session: Option<&'a File>,
     parent: File,
     target_name: OsString,
     expected_before_metadata: Metadata,
@@ -557,10 +562,75 @@ struct OwnedStagedReplacement {
     installed: bool,
 }
 
-impl Drop for OwnedStagedReplacement {
+impl<'a> OwnedStagedReplacement<'a> {
+    fn stage(
+        session: Option<&'a File>,
+        record_index: usize,
+        parent: File,
+        target_name: OsString,
+        current: Contents,
+        bytes: &[u8],
+        mode: u32,
+    ) -> Result<Self> {
+        // A killed process cannot run Drop. Keep the entire v6 batch in
+        // its private journal directory, just like queued file creations.
+        let staged_name = if session.is_some() {
+            format!("{record_index}.new")
+        } else {
+            unique_name(".rewrite-stage")
+        };
+        let staged_file = File::from(openat(
+            session.unwrap_or(&parent),
+            staged_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?);
+        let mut staged = Self {
+            record_index,
+            session,
+            parent,
+            target_name,
+            expected_before_metadata: current.metadata,
+            expected_before_bytes: current.bytes,
+            staged_file,
+            staged_name,
+            installed: false,
+        };
+        staged.staged_file.write_all(bytes)?;
+        staged
+            .staged_file
+            .set_permissions(Permissions::from_mode(mode))?;
+        Ok(staged)
+    }
+
+    fn install(&mut self, record: &Record, dirty: &mut DirtyDirectories) -> Result<()> {
+        let checked = read_required(&self.parent, &self.target_name, MAX_FILE_BYTES)?;
+        ensure!(
+            same_version(&self.expected_before_metadata, &checked.metadata)
+                && checked.bytes == self.expected_before_bytes,
+            "rewrite source changed while staging: {}",
+            record.path
+        );
+        renameat_with(
+            self.session.unwrap_or(&self.parent),
+            self.staged_name.as_str(),
+            &self.parent,
+            &self.target_name,
+            RenameFlags::empty(),
+        )?;
+        self.installed = true;
+        dirty.mark(&self.parent)
+    }
+}
+
+impl Drop for OwnedStagedReplacement<'_> {
     fn drop(&mut self) {
         if !self.installed {
-            let _ = unlinkat(&self.parent, self.staged_name.as_str(), AtFlags::empty());
+            let _ = unlinkat(
+                self.session.unwrap_or(&self.parent),
+                self.staged_name.as_str(),
+                AtFlags::empty(),
+            );
         }
     }
 }
@@ -615,15 +685,18 @@ fn encode_session_pack(entries: &[(u32, u8, &[u8])]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn read_session_pack_entry(
-    session: &File,
-    ordinal: usize,
-    kind: u8,
-    limit: usize,
-) -> Result<Contents> {
+struct VerifiedSessionPack {
+    session_id: String,
+    pack: Contents,
+    entries: BTreeMap<(u32, u8), std::ops::Range<usize>>,
+}
+
+fn read_session_pack(session: &File, session_id: &str) -> Result<VerifiedSessionPack> {
     let max_pack_bytes = MAX_PLAN_BYTES
         .saturating_mul(2)
         .saturating_add(2 * 1024 * 1024);
+    #[cfg(test)]
+    PACK_READS.set(PACK_READS.get() + 1);
     let pack = read_required(session, OsStr::new(SESSION_PACK_FILE), max_pack_bytes)?;
     ensure!(
         pack.metadata.mode() & 0o7777 == 0o600,
@@ -656,9 +729,8 @@ fn read_session_pack_entry(
         "truncated rewrite session pack index"
     );
 
-    let target_ordinal = u32::try_from(ordinal).context("invalid session pack ordinal")?;
     let mut expected_cursor = table_end;
-    let mut found: Option<(usize, usize)> = None;
+    let mut entries = BTreeMap::new();
     for row_idx in 0..count {
         let row_start = prefix_len + row_idx * SESSION_PACK_ROW_BYTES;
         let row = &bytes[row_start..row_start + SESSION_PACK_ROW_BYTES];
@@ -685,23 +757,57 @@ fn read_session_pack_entry(
         );
         expected_cursor = end;
 
-        if row_ordinal == target_ordinal && row_kind == kind {
-            ensure!(found.is_none(), "duplicate entry in rewrite session pack");
-            found = Some((offset, length));
-        }
+        ensure!(
+            entries
+                .insert((row_ordinal, row_kind), offset..end)
+                .is_none(),
+            "duplicate entry in rewrite session pack"
+        );
     }
     ensure!(
         expected_cursor == bytes.len(),
         "trailing unauthenticated bytes in rewrite session pack"
     );
 
-    let (offset, length) = found.context("missing entry in rewrite session pack")?;
-    ensure!(length <= limit, "session pack entry exceeds byte limit");
-    let slice = &bytes[offset..offset + length];
-    Ok(Contents {
-        bytes: slice.to_vec(),
-        metadata: pack.metadata,
+    Ok(VerifiedSessionPack {
+        session_id: session_id.to_owned(),
+        pack,
+        entries,
     })
+}
+
+impl VerifiedSessionPack {
+    fn check_current(&self, session: &File) -> Result<()> {
+        // Check the *name*, including unlink/replacement, without opening a
+        // device or blocking on a FIFO. Never mix versions during recovery.
+        let current = File::from(openat(
+            session,
+            SESSION_PACK_FILE,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+        .metadata()?;
+        ensure!(
+            current.is_file()
+                && current.nlink() == 1
+                && same_version(&self.pack.metadata, &current),
+            "rewrite session pack changed during transaction"
+        );
+        Ok(())
+    }
+
+    fn entry(&self, ordinal: usize, kind: u8, limit: usize) -> Result<&[u8]> {
+        let ordinal = u32::try_from(ordinal).context("invalid session pack ordinal")?;
+        let range = self
+            .entries
+            .get(&(ordinal, kind))
+            .context("missing entry in rewrite session pack")?;
+        ensure!(
+            range.len() <= limit,
+            "session pack entry exceeds byte limit"
+        );
+        Ok(&self.pack.bytes[range.clone()])
+    }
 }
 
 fn verify_image(contents: &Contents, sha256: &str, length: usize, mode: Option<u32>) -> bool {
@@ -751,6 +857,7 @@ impl RewriteTransaction {
             store,
             _lock: lock,
             dirty: Default::default(),
+            pack: Default::default(),
         };
         if recover {
             transaction
@@ -972,6 +1079,11 @@ impl RewriteTransaction {
         let mut total = 0_usize;
         let mut paths = BTreeSet::new();
         // Complete preflight BEFORE creating backups or replacing source files.
+        let staging_device = if packed {
+            Some(self.store.metadata()?.dev())
+        } else {
+            None
+        };
         for edit in edits {
             validate_path(edit.path)?;
             ensure!(paths.insert(edit.path), "duplicate rewrite target");
@@ -986,6 +1098,13 @@ impl RewriteTransaction {
                 "rewrite plan byte limit exceeded"
             );
             let (parent, name) = parent_and_name(&self.root, edit.path, false)?;
+            if let Some(device) = staging_device {
+                ensure!(
+                    parent.metadata()?.dev() == device,
+                    "group-commit target and transaction must share a filesystem: {}",
+                    edit.path
+                );
+            }
             let source = read_required(&parent, &name, MAX_FILE_BYTES)?;
             ensure!(
                 source.bytes == edit.before,
@@ -1272,6 +1391,39 @@ impl RewriteTransaction {
     /// Select recovery material only from the validated journal's schema and
     /// record ordinal. Never try a legacy or another session's backup when a
     /// versioned preimage is missing or damaged. Callers verify its content hash.
+    fn session_pack<'a>(
+        &'a self,
+        session: &File,
+        journal: &Journal,
+    ) -> Result<std::cell::Ref<'a, VerifiedSessionPack>> {
+        let mut slot = self.pack.borrow_mut();
+        match slot.as_ref() {
+            Some(snapshot) if snapshot.session_id == journal.session => {
+                snapshot.check_current(session)?;
+            }
+            _ => *slot = Some(read_session_pack(session, &journal.session)?),
+        }
+        drop(slot);
+        Ok(std::cell::Ref::map(self.pack.borrow(), |slot| {
+            slot.as_ref().expect("verified session pack")
+        }))
+    }
+
+    fn read_session_pack_entry(
+        &self,
+        session: &File,
+        journal: &Journal,
+        index: usize,
+        kind: u8,
+        limit: usize,
+    ) -> Result<Contents> {
+        let snapshot = self.session_pack(session, journal)?;
+        Ok(Contents {
+            bytes: snapshot.entry(index, kind, limit)?.to_vec(),
+            metadata: snapshot.pack.metadata.clone(),
+        })
+    }
+
     fn read_preimage(&self, journal: &Journal, index: usize) -> Result<Contents> {
         let record = journal
             .records
@@ -1301,7 +1453,13 @@ impl RewriteTransaction {
             }
             PACKED_JOURNAL_VERSION => {
                 let session = directory(&self.store, Path::new(&journal.session), false)?;
-                read_session_pack_entry(&session, index, PACK_KIND_BEFORE, MAX_FILE_BYTES)
+                self.read_session_pack_entry(
+                    &session,
+                    journal,
+                    index,
+                    PACK_KIND_BEFORE,
+                    MAX_FILE_BYTES,
+                )
             }
             _ => bail!("unsupported rewrite preimage schema"),
         }
@@ -1315,7 +1473,7 @@ impl RewriteTransaction {
     ) -> Result<Contents> {
         let session = directory(&self.store, Path::new(&journal.session), false)?;
         if journal.schema_version == PACKED_JOURNAL_VERSION {
-            read_session_pack_entry(&session, index, PACK_KIND_AFTER, limit)
+            self.read_session_pack_entry(&session, journal, index, PACK_KIND_AFTER, limit)
         } else {
             read_required(&session, OsStr::new(&format!("{index}.after")), limit)
         }
@@ -1357,6 +1515,7 @@ impl RewriteTransaction {
 
     fn replace_image(
         &self,
+        session: Option<&File>,
         record: &Record,
         expected_hash: &str,
         expected_length: usize,
@@ -1369,7 +1528,20 @@ impl RewriteTransaction {
             "rewrite conflict; refusing to overwrite changed source: {}",
             record.path
         );
-        let mut staged = stage(&parent, bytes, record.mode)?;
+        // Historical v6 journals can span devices. They still need the old
+        // same-parent recovery path because rename cannot cross devices.
+        let staging_parent = match session {
+            Some(dir) if dir.metadata()?.dev() == parent.metadata()?.dev() => {
+                ensure!(
+                    dir.metadata()?.mode() & 0o7777 == 0o700,
+                    "rewrite recovery directory must remain private"
+                );
+                self.dirty.borrow_mut().mark(dir)?;
+                dir
+            }
+            _ => &parent,
+        };
+        let mut staged = stage(staging_parent, bytes, record.mode)?;
         // Recheck after potentially slow staging, immediately before rename.
         let checked = read_required(&parent, &name, MAX_FILE_BYTES)?;
         ensure!(
@@ -1378,7 +1550,7 @@ impl RewriteTransaction {
             record.path
         );
         renameat_with(
-            &parent,
+            staging_parent,
             staged.name.as_str(),
             &parent,
             &name,
@@ -1406,7 +1578,11 @@ impl RewriteTransaction {
         if record.created {
             return self.install_created(journal, index);
         }
+        let session = (journal.schema_version == PACKED_JOURNAL_VERSION)
+            .then(|| directory(&self.store, Path::new(&journal.session), false))
+            .transpose()?;
         self.replace_image(
+            session.as_ref(),
             record,
             &record.before_sha256,
             record.before_bytes,
@@ -1431,7 +1607,8 @@ impl RewriteTransaction {
             .context("decode bounded pending rewrite journal")?;
         Self::validate_journal(&journal)?;
         // Verify the session exists and is not a symlink before any restoration.
-        let _session = directory(&self.store, Path::new(&journal.session), false)?;
+        let session = directory(&self.store, Path::new(&journal.session), false)?;
+        let packed_session = (journal.schema_version == PACKED_JOURNAL_VERSION).then_some(&session);
         let mut errors = Vec::new();
         for (index, record) in journal.records.iter().enumerate().rev() {
             let restored = (|| -> Result<()> {
@@ -1468,6 +1645,7 @@ impl RewriteTransaction {
                     record.path
                 );
                 self.replace_image(
+                    packed_session,
                     record,
                     &record.after_sha256,
                     record.after_bytes,
@@ -1484,6 +1662,7 @@ impl RewriteTransaction {
             errors.join("; ")
         );
         // Restored sources must be durable before the journal is retired.
+        self.pack.take();
         self.flush_dirty()?;
         self.archive(&journal, "rolled-back.json")?;
         Ok(true)
@@ -1597,6 +1776,11 @@ impl RewriteTransaction {
             files: journal.records.len(),
         };
         let result = (|| -> Result<()> {
+            let session = directory(&self.store, Path::new(&journal.session), false)?;
+            ensure!(
+                session.metadata()?.mode() & 0o7777 == 0o700,
+                "rewrite recovery directory must remain private"
+            );
             let mut staged_replacements = Vec::with_capacity(journal.records.len());
 
             // Wave 2A: Preflight every target and write all replacement staging files
@@ -1611,15 +1795,16 @@ impl RewriteTransaction {
                     self.check_creation_ready(&journal, index)?;
                     continue;
                 }
-                let before = self.read_preimage(&journal, index)?;
+                let pack = self.session_pack(&session, &journal)?;
+                let before = pack.entry(index, PACK_KIND_BEFORE, MAX_FILE_BYTES)?;
                 ensure!(
-                    verify_image(&before, &record.before_sha256, record.before_bytes, None),
+                    before.len() == record.before_bytes && digest(before) == record.before_sha256,
                     "transaction preimage integrity failed before installation: {}",
                     record.path
                 );
-                let after = self.read_after_image_bounded(&journal, index, MAX_FILE_BYTES)?;
+                let after = pack.entry(index, PACK_KIND_AFTER, MAX_FILE_BYTES)?;
                 ensure!(
-                    verify_image(&after, &record.after_sha256, record.after_bytes, None),
+                    after.len() == record.after_bytes && digest(after) == record.after_sha256,
                     "staged rewrite bytes changed: {}",
                     record.path
                 );
@@ -1636,30 +1821,15 @@ impl RewriteTransaction {
                     record.path
                 );
 
-                let staged_name = unique_name(".rewrite-stage");
-                let mut staged_file = File::from(openat(
-                    &parent,
-                    staged_name.as_str(),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o600),
-                )?);
-                let owned = OwnedStagedReplacement {
-                    record_index: index,
+                staged_replacements.push(OwnedStagedReplacement::stage(
+                    Some(&session),
+                    index,
                     parent,
                     target_name,
-                    expected_before_metadata: current.metadata,
-                    expected_before_bytes: current.bytes,
-                    staged_file: staged_file.try_clone()?,
-                    staged_name,
-                    installed: false,
-                };
-                staged_file.write_all(&after.bytes)?;
-                staged_file.set_permissions(Permissions::from_mode(record.mode))?;
-                staged_replacements.push(owned);
+                    current,
+                    after,
+                    record.mode,
+                )?);
             }
 
             // Wave 2B: Persist all staged replacement inodes to stable media BEFORE
@@ -1675,11 +1845,13 @@ impl RewriteTransaction {
                         .context("rewrite durability barrier failed (wave2_data)")?;
                 }
                 record_barrier("wave2_data");
+                self.session_pack(&session, &journal)?;
+                self.dirty.borrow_mut().mark(&session)?;
             }
 
             // Wave 2C: Execute tight atomic rename batch (rechecking unchanged source
             // immediately prior to each rename) + creations/trees.
-            let mut replacement_iter = staged_replacements.iter_mut().peekable();
+            let mut replacement_iter = staged_replacements.iter_mut();
             for (index, record) in journal.records.iter().enumerate() {
                 if record.tree.is_some() {
                     self.install_tree(&journal, index)?;
@@ -1693,28 +1865,18 @@ impl RewriteTransaction {
                     .next()
                     .filter(|item| item.record_index == index)
                     .context("internal group-commit replacement index mismatch")?;
-                let checked = read_required(&staged.parent, &staged.target_name, MAX_FILE_BYTES)?;
-                ensure!(
-                    same_version(&staged.expected_before_metadata, &checked.metadata)
-                        && checked.bytes == staged.expected_before_bytes,
-                    "rewrite source changed while staging: {}",
-                    record.path
-                );
-                renameat_with(
-                    &staged.parent,
-                    staged.staged_name.as_str(),
-                    &staged.parent,
-                    &staged.target_name,
-                    RenameFlags::empty(),
-                )?;
-                staged.installed = true;
-                self.dirty.borrow_mut().mark(&staged.parent)?;
+                #[cfg(test)]
+                if EXIT_BEFORE_RENAME.get() == Some(index) {
+                    std::process::exit(73);
+                }
+                staged.install(record, &mut self.dirty.borrow_mut())?;
             }
 
             // Wave 2D: Flush each unique dirty parent directory once, then archive.
             self.flush_dirty()?;
             self.archive(&journal, "applied.json")
         })();
+        self.pack.take();
         if let Err(error) = result {
             return match self.recover_pending() {
                 Ok(true) => {
@@ -1783,9 +1945,9 @@ impl RewriteTransaction {
             // in the batch into page cache first, issue every per-file
             // `durable_sync("file")` back-to-back so the OS journal coalesces
             // them into a single flush, then recheck and atomically rename.
-            let mut staged_replacements: Vec<OwnedStagedReplacement> =
+            let mut staged_replacements: Vec<OwnedStagedReplacement<'_>> =
                 Vec::with_capacity(verified_edits.len().min(STAGE_SYNC_BATCH_LIMIT));
-            let flush_install_batch = |batch: &mut Vec<OwnedStagedReplacement>| -> Result<()> {
+            let flush_install_batch = |batch: &mut Vec<OwnedStagedReplacement<'_>>| -> Result<()> {
                 if batch.is_empty() {
                     return Ok(());
                 }
@@ -1795,23 +1957,7 @@ impl RewriteTransaction {
                 }
                 for staged in batch.iter_mut() {
                     let record = &journal.records[staged.record_index];
-                    let checked =
-                        read_required(&staged.parent, &staged.target_name, MAX_FILE_BYTES)?;
-                    ensure!(
-                        same_version(&staged.expected_before_metadata, &checked.metadata)
-                            && checked.bytes == staged.expected_before_bytes,
-                        "rewrite source changed while staging: {}",
-                        record.path
-                    );
-                    renameat_with(
-                        &staged.parent,
-                        staged.staged_name.as_str(),
-                        &staged.parent,
-                        &staged.target_name,
-                        RenameFlags::empty(),
-                    )?;
-                    staged.installed = true;
-                    self.dirty.borrow_mut().mark(&staged.parent)?;
+                    staged.install(record, &mut self.dirty.borrow_mut())?;
                 }
                 batch.clear();
                 Ok(())
@@ -1833,31 +1979,15 @@ impl RewriteTransaction {
                     .next()
                     .filter(|(idx, ..)| *idx == index)
                     .context("internal rewrite installation index mismatch")?;
-                let staged_name = unique_name(".rewrite-stage");
-                let mut staged_file = File::from(openat(
-                    &parent,
-                    staged_name.as_str(),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o600),
-                )?);
-                let owned = OwnedStagedReplacement {
-                    record_index: edit_idx,
+                staged_replacements.push(OwnedStagedReplacement::stage(
+                    None,
+                    edit_idx,
                     parent,
                     target_name,
-                    expected_before_metadata: current.metadata,
-                    expected_before_bytes: current.bytes,
-                    staged_file: staged_file.try_clone()?,
-                    staged_name,
-                    installed: false,
-                };
-                staged_file.write_all(&after_bytes)?;
-                staged_file.set_permissions(Permissions::from_mode(record.mode))?;
-                drop(staged_file);
-                staged_replacements.push(owned);
+                    current,
+                    &after_bytes,
+                    record.mode,
+                )?);
                 if staged_replacements.len() >= STAGE_SYNC_BATCH_LIMIT {
                     flush_install_batch(&mut staged_replacements)?;
                 }
@@ -3275,10 +3405,12 @@ mod request_tests {
 
         let group_tx = RewriteTransaction::open(group_root.path()).unwrap();
         DURABILITY_LOG.with(|log| log.borrow_mut().clear());
+        PACK_READS.set(0);
         let receipt = group_tx
             .apply_group_commit_with_receipt(&plan)
             .unwrap()
             .unwrap();
+        assert_eq!(PACK_READS.get(), 1, "one full pack read for all 16 images");
         let group_barriers = DURABILITY_LOG.with(|log| log.borrow().clone());
         drop(group_tx);
 
@@ -3316,6 +3448,7 @@ mod request_tests {
             );
         }
 
+        PACK_READS.set(0);
         let rb = rollback::run_pinned(
             group_root.path(),
             &receipt.transaction_id,
@@ -3323,6 +3456,11 @@ mod request_tests {
             true,
         );
         assert_eq!(rb.status, RollbackStatus::RolledBack, "{rb:?}");
+        assert_eq!(
+            PACK_READS.get(),
+            1,
+            "rollback preflight and recovery share a pack"
+        );
         for i in 0..8 {
             assert_eq!(
                 fs::read(group_root.path().join(&paths[i])).unwrap(),
@@ -3443,6 +3581,100 @@ mod request_tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn group_commit_v6_exit_during_staged_batch_leaves_no_source_debris() {
+        const CHILD: &str = "FRANKEN_NODE_TEST_STAGED_EXIT_ROOT";
+        const COUNT: &str = "FRANKEN_NODE_TEST_STAGED_EXIT_COUNT";
+        let dirs = ["config", "lib/core", "src", "src/nested"];
+        let paths: Vec<_> = (0..9)
+            .map(|i| format!("{}/file-{i}.cjs", dirs[i % dirs.len()]))
+            .collect();
+        if let Some(root) = std::env::var_os(CHILD) {
+            let tx = RewriteTransaction::open(Path::new(&root)).unwrap();
+            let edits: Vec<_> = paths
+                .iter()
+                .map(|path| Edit {
+                    path,
+                    before: b"original",
+                    after: b"rewritten",
+                })
+                .collect();
+            EXIT_BEFORE_RENAME.set(Some(std::env::var(COUNT).unwrap().parse().unwrap()));
+            tx.apply_group_commit_with_receipt(&edits).unwrap();
+            panic!("batch ran past requested exit point");
+        }
+
+        for count in [0, 4] {
+            let root = tempfile::tempdir().unwrap();
+            for dir in dirs {
+                fs::create_dir_all(root.path().join(dir)).unwrap();
+            }
+            for path in &paths {
+                fs::write(root.path().join(path), b"original").unwrap();
+            }
+            let unrelated = root.path().join("src/.rewrite-stage-owned-by-user");
+            fs::write(&unrelated, b"preserve").unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!(
+                "{module}::group_commit_v6_exit_during_staged_batch_leaves_no_source_debris"
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(CHILD, root.path())
+                .env(COUNT, count.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(73), "{output:?}");
+            for (i, path) in paths.iter().enumerate() {
+                let expected: &[u8] = if i < count { b"rewritten" } else { b"original" };
+                assert_eq!(fs::read(root.path().join(path)).unwrap(), expected);
+            }
+            let inventory = || {
+                dirs.iter()
+                    .flat_map(|dir| fs::read_dir(root.path().join(dir)).unwrap())
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.is_file())
+                    .collect::<BTreeSet<_>>()
+            };
+            let mut expected: BTreeSet<_> = paths.iter().map(|p| root.path().join(p)).collect();
+            expected.insert(unrelated.clone());
+            assert_eq!(inventory(), expected);
+            drop(RewriteTransaction::open(root.path()).unwrap());
+            assert_eq!(inventory(), expected);
+            assert_eq!(fs::read(unrelated).unwrap(), b"preserve");
+            for path in &paths {
+                assert_eq!(fs::read(root.path().join(path)).unwrap(), b"original");
+            }
+        }
+    }
+
+    #[test]
+    fn group_commit_v6_rechecks_cached_pack_identity_and_entry_limits() {
+        let root = project();
+        let tx = RewriteTransaction::open(root.path()).unwrap();
+        let journal = tx
+            .prepare_bound_plan(&edits(), &[], &[], PACKED_JOURNAL_VERSION, None)
+            .unwrap();
+        let image = tx
+            .read_after_image_bounded(&journal, 0, MAX_FILE_BYTES)
+            .unwrap();
+        assert_eq!(image.bytes, b"after");
+        assert!(tx.read_after_image_bounded(&journal, 0, 4).is_err());
+        assert!(tx.read_preimage(&journal, 0).is_ok());
+        let session = root
+            .path()
+            .join(".migrate-backup")
+            .join(STORE)
+            .join(&journal.session);
+        let pack = session.join(SESSION_PACK_FILE);
+        let saved = session.join("saved.pack");
+        fs::rename(&pack, &saved).unwrap();
+        assert!(tx.read_preimage(&journal, 0).is_err());
+        fs::copy(&saved, &pack).unwrap();
+        assert!(tx.read_preimage(&journal, 0).is_err());
+        assert_eq!(fs::read(root.path().join("app.cjs")).unwrap(), b"before");
     }
 
     #[test]

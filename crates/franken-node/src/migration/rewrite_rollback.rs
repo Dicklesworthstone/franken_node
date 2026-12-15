@@ -163,6 +163,7 @@ fn open_existing(project: &Path) -> Result<Option<RewriteTransaction>> {
         store,
         _lock: lock,
         dirty: Default::default(),
+        pack: Default::default(),
     }))
 }
 
@@ -1168,6 +1169,7 @@ mod tests {
                 let before = read_required(&parent, &name, MAX_FILE_BYTES).unwrap();
                 transaction
                     .replace_image(
+                        None,
                         record,
                         &record.after_sha256,
                         record.after_bytes,
