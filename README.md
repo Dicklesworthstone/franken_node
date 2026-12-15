@@ -12,7 +12,7 @@
 ![Security](https://img.shields.io/badge/security-trust--native-1f6feb)
 ![Unsafe](https://img.shields.io/badge/unsafe-forbidden-success)
 ![Compatibility](https://img.shields.io/badge/compatibility-node%20%2B%20bun-5b3cc4)
-![Tests](https://img.shields.io/badge/tests-4.8k%2B%20e2e%20%2B%2025k%20inline-blue)
+![Test attributes](https://img.shields.io/badge/test%20attributes-5k%20integration%20%2B%2025k%20inline-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20OpenAI%2FAnthropic%20Rider-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-2024-orange)
 
@@ -2310,6 +2310,7 @@ flowchart TB
 |---|---|
 | `Cargo.toml` | Workspace manifest (`crates/franken-node`, `crates/franken-security-macros`, `sdk/verifier`) |
 | `crates/franken-node/src/main.rs` | Binary entrypoint and CLI dispatch |
+| `crates/franken-node/src/cli_handlers/` | Command implementations and shared CLI helpers |
 | `crates/franken-node/src/lib.rs` | Library exports, bounded I/O helpers, lock utilities |
 | `crates/franken-node/src/cli.rs` | Stable CLI argument shapes (the contract downstream tests assert) |
 | `crates/franken-node/src/config.rs` | Config discovery, profile resolution, CLI override merging |
@@ -2317,8 +2318,8 @@ flowchart TB
 | `sdk/verifier/src/lib.rs` | Public verifier-facing SDK (`frankenengine-verifier-sdk`) |
 | `docs/specs/**` | Product contracts (gates, schemas, runbooks) |
 | `tests/**`, `crates/franken-node/tests/**` | Integration, conformance, contract, e2e, golden, security, perf tests |
-| `scripts/check_*.py` | 430+ Python validators wired into CI gates |
-| `.github/workflows/` | Gate-oriented CI: claim gates, conformance gates, closer-discipline, mutants, coverage, security-golden-artifacts, etc. |
+| `scripts/check_*.py` | About 450 Python validators for contracts, conformance, evidence and release checks |
+| `.github/workflows/` | 57 legacy workflow definitions retained as static references. This repository uses `/dsr` for CI and releases. |
 | `packaging/profiles.toml` | Packaging profile metadata (`local`, `dev`, `enterprise`) |
 
 ### Core source domains
@@ -4453,34 +4454,24 @@ and across the test surface:
   and `verify release`.
 - **Schema version pinning** in `schema_versions.rs` with upgrade and
   downgrade helpers for every serialized artifact.
-- **CI gates** at `.github/workflows/` enforce closer discipline, golden
-  artifact integrity, no-contract-no-merge, claim gates (ATC, BPET, DGIS,
-  VEF), and execution-normalization; ~436 `scripts/check_*.py` validators
-  back individual contracts.
+- **Contract checks** under `scripts/check_*.py` verify evidence, golden
+  artifact integrity, claim gates (ATC, BPET, DGIS, VEF), and execution
+  normalization. Run the relevant validator locally or through `/dsr`.
 
 ---
 
 ## Testing and Verification
 
-- ~4,100 `#[test]` cases in the workspace test trees (`tests/integration`,
-  `tests/conformance`, `tests/contract`, `tests/e2e`, `tests/golden`,
-  `tests/security`, `tests/perf`) are registered on the default
-  `cargo test -p frankenengine-node` target, but the suites are
-  **feature-gated**: the flagship CLI e2e families (`fleet_cli_e2e`,
-  `trust_cli_e2e`, `migrate_cli_e2e`) require `--features test-support`
-  and most `bd_*` conformance families require `--features
-  advanced-features`, so a truly default-feature run executes only the
-  ungated subset. CI and the verification lanes run with those features
-  enabled. Another ~22,000 inline `#[cfg(test)]` unit tests are
-  **compiled out of a default `cargo test`** by the crate-level
-  `#![cfg(any(not(test), franken_node_inline_tests))]` gate and only run on
-  the dedicated inline lane (see below).
-  The inline library-test portion is guarded by
-  `.github/workflows/inline-lib-tests-gate.yml`. Pull requests run a
-  cheap preflight that asserts the dedicated inline-test override remains
-  wired; the expensive full lane is invoked manually with
-  `run_full_inline_tests=true`, which runs the extended-surfaces/test-support
-  `cargo test --lib` harness under `--cfg franken_node_inline_tests`.
+- The [source census](docs/ARCHITECTURE_OVERVIEW.md#test-organization) counts
+  about 5,000 Rust test attributes across `tests/`, `crates/franken-node/tests/`
+  and `sdk/verifier/tests/`, plus about 25,000 inline attributes across the
+  workspace. Recompute the figures with
+  `python3 scripts/check_claims_manifest.py --ci --check-honesty`.
+- **Which tests run depends on the package, features and target.** The CLI
+  suites `fleet_cli_e2e`, `trust_cli_e2e` and `migrate_cli_e2e` require
+  `--features test-support`. Many conformance tests require
+  `--features advanced-features`. The node library also requires
+  `--cfg franken_node_inline_tests` for its inline tests.
 - Loom-based concurrency interleaving tests for the auth failure limiter,
   operator process-start initialization, evidence-ledger append ordering,
   and the remote-cap replay token set.
@@ -4507,16 +4498,16 @@ and across the test surface:
 Run focused suites:
 
 ```bash
-cargo test -p frankenengine-node                       # ~4.1k integration tests registered; ungated subset runs on default features (CLI e2e need --features test-support; inline unit tests need the inline lane)
-cargo test -p frankenengine-node fleet_cli_e2e         # CLI/integration
-cargo test -p frankenengine-node verify_release_cli_e2e
-cargo test -p frankenengine-node doctor_policy_activation_e2e
+rch exec -- cargo test -p frankenengine-node --features test-support --test fleet_cli_e2e
+rch exec -- cargo test -p frankenengine-node --features test-support --test verify_release_cli_e2e
+rch exec -- cargo test -p frankenengine-node --features test-support --test doctor_policy_activation_e2e
+RUSTFLAGS="--cfg franken_node_inline_tests" RCH_ENV_ALLOWLIST=RUSTFLAGS rch exec -- cargo test -p frankenengine-node --lib --features test-support ops::close_condition::tests::
 ```
 
 For the verifier SDK in isolation:
 
 ```bash
-cargo test -p frankenengine-verifier-sdk
+rch exec -- cargo test -p frankenengine-verifier-sdk
 ```
 
 For the complete multi-file compatibility project collection:
@@ -6483,14 +6474,11 @@ domain-matched seed corpora across all 146 registered cargo-fuzz targets
 and replay every promoted crasher and per-target seed corpus in
 `verification-target-compile-gate.yml`. Coverage data lives in
 `fuzz/coverage/`; raw discovery crashers live in `fuzz/artifacts/`. The
-`mutants-gate.yml` workflow is configured to run `cargo-mutants` against the test
-surface as a separate effective-coverage signal: a mutant that
-survives indicates a gap in the test surface, not a bug per se. The gate
-requires a **registered mutation-adequacy floor** (`MUTATION_SCORE_FLOOR_BP`)
-on `main` pushes (and pull requests) that touch the focused modules. It also requires nonzero
-inline-test discovery for every focused module and readable, nonempty mutant
-outcomes. Hosted execution and an actual mutation score remain unverified;
-workflow configuration and gate-control tests do not supply that measurement.
+static `mutants-gate.yml` definition documents the mutation check. To report
+a score, run `cargo-mutants` and retain the outcomes. Each focused module
+must discover inline tests, and the score must meet the registered
+`MUTATION_SCORE_FLOOR_BP`. A surviving mutant identifies a behavior that
+the current tests may miss.
 
 ### Effective coverage, not a raw count
 
@@ -6501,7 +6489,7 @@ single token count:
 1. **Registered test surfaces** for `cargo test -p frankenengine-node`
    (thousands registered; the flagship CLI e2e suites require `--features
    test-support`, most conformance families `--features advanced-features`,
-   and the ~22k inline unit tests run only on the dedicated inline lane).
+   and node library unit tests require the dedicated inline lane).
    The Honesty Manifest recomputes source counts from the committed tree
    ([Honesty Manifest](#honesty-manifest)); those counts do not establish
    discovery, execution, or success. Retain actual test-run results separately.
@@ -6882,9 +6870,12 @@ builtin facades can still use their recorded I/O transcript.
 
 ## The Close-Condition Oracle
 
-`franken-node doctor close-condition` emits a dual-oracle close-condition
-receipt: the gate that determines whether the platform is *complete
-enough to ship*. The contract is documented in
+`franken-node doctor close-condition` prints a diagnostic verdict without a
+signing key. To export a signed receipt, run
+`franken-node doctor --structured-logs-jsonl close-condition --json --receipt-signing-key PATH`.
+This writes `artifacts/oracle/close_condition_receipt.json` in the current
+workspace. Release qualification additionally requires `--release-mode` and
+authenticated `/dsr` evidence. See
 [`docs/DUAL_ORACLE_CLOSE_CONDITION.md`](docs/DUAL_ORACLE_CLOSE_CONDITION.md).
 
 Three oracle dimensions must all be GREEN:
@@ -6892,7 +6883,7 @@ Three oracle dimensions must all be GREEN:
 | Dimension | Owner | Validates | Artifact |
 |---|---|---|---|
 | **L1 Product Oracle** | Track 10.2 | Targeted compatibility corpus vs Node (spec). Bun is a second reference; matching only Bun stays fail. `child_process` native-eval aborts remain fail (not recategorized as pass). | `artifacts/oracle/l1_product_verdict.json` |
-| **L2 Engine-Boundary Oracle** | Track 10.17 | franken_engine integration points conform to the engine-split contract | `artifacts/oracle/l2_engine_verdict.json` |
+| **L2 Engine-Boundary Oracle** | Track 10.17 | Engine split checks and digest-bound Test262 case observations | `artifacts/oracle/l2_engine_boundary_verdict.json` and `artifacts/oracle/l2_engine_verdict.json` |
 | **Release Policy Linkage** | Track 10.2 | Release gates consume both verdicts and enforce pass-through | `artifacts/oracle/release_policy_verdict.json` |
 
 The gate is conjunctive:
@@ -6912,9 +6903,10 @@ Declaring L1 GREEN below the corpus floor is still FAIL in both modes.
 See [`docs/DUAL_ORACLE_CLOSE_CONDITION.md`](docs/DUAL_ORACLE_CLOSE_CONDITION.md)
 (Consistency mode vs release/ship mode).
 
-Receipts emitted by the close-condition oracle are signed and chained into
-the evidence ledger so a later audit can verify exactly which inputs
-produced the verdict. Live L1 is currently RED: `artifacts/13/compatibility_corpus_results.json`
+The committed L2 language slice is **RED** at 1,092/1,200 (91.00%) on
+2026-12-11. The two L2 verdicts must agree on every field except `notes`.
+Both bind the raw observation log through `evidence.case_log_sha256`.
+The 2026-11-18 L1 report in `artifacts/13/compatibility_corpus_results.json`
 records **`545/560` (`97.32%`)** overall (`0` IFC refusals, `11/16` families at `100%`
 including `child_process 30/30` and `tls 40/40`, all `16/16` families `>= 80%`), but the
 `core` band is `249/254` (`98.03% < 99.00%` threshold) and release checks require `--min-cases 1000`.
@@ -8765,10 +8757,8 @@ Things operators wish they had known on day one:
 4. **`registry publish` requires both `--version` and `--signing-key`.**
    There is no implicit version (it would defeat reproducibility), and
    there is no anonymous publish path.
-5. **`master` is for legacy URL compatibility only.** Real work happens
-   on `main`. The two branches are kept synchronized; if you push to
-   `main`, also `git push origin main:master` so install URLs stay
-   fresh.
+5. **Develop on `main`.** Follow the [repository instructions](AGENTS.md)
+   to keep the legacy URL mirror synchronized after pushing.
 6. **`br sync --flush-only` never runs git.** Beads stays non-invasive
    about VCS by design. After `br sync --flush-only` you must
    `git add .beads/` and commit manually.
@@ -9716,12 +9706,10 @@ of the runtime that produced them.
 
 ### How are CI gates organized?
 
-Gate-oriented and path-scoped. Each contract has a `docs/specs/<gate>.md`,
-a `scripts/check_<gate>.py` validator, and one or more
-`.github/workflows/*-gate.yml` workflows that run the validator on changed
-paths. Closer-discipline, no-contract-no-merge, claim gates (ATC, BPET,
-DGIS, VEF), connector conformance, replay coverage, canonical vectors,
-mutation testing, and security golden artifacts are all enforced.
+CI and release automation run through `/dsr`. Look up the contract under
+`docs/specs/` and run the corresponding `scripts/check_<gate>.py` validator
+to reproduce a check. GitHub Actions is disabled. The workflow files serve
+as static references for the checks and the paths they cover.
 
 ### How does franken-node prevent SSRF and DNS rebinding?
 
