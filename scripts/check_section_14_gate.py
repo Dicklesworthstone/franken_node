@@ -28,6 +28,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import random
 import re
 import statistics
 import subprocess
@@ -37,6 +38,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts import bench_runtime_vs_node as runtime_bench
 from scripts.lib.test_logger import configure_test_logging
 
 BEAD_ID = "bd-2l4i"
@@ -745,6 +747,23 @@ def evaluate_compatibility_family(
     )
 
 
+_HC003_WORKLOADS = {"hello", "json_roundtrip", "compute_loop", "fs_read", "loopback_http", "require_pkg"}
+_HC003_BOOTSTRAP_SEED = 20260924
+_HC003_RESAMPLES = 2000
+
+
+def _hc003_interval(candidate: list[float], reference: list[float]) -> list[float]:
+    """Replay the prescribed percentile bootstrap in recorded round order."""
+    rng = random.Random(_HC003_BOOTSTRAP_SEED)
+    ratios = []
+    for _ in range(_HC003_RESAMPLES):
+        numerator = statistics.median(rng.choices(candidate, k=len(candidate)))
+        denominator = statistics.median(rng.choices(reference, k=len(reference)))
+        ratios.append(numerator / denominator)
+    ratios.sort()
+    return [ratios[int(q * (len(ratios) - 1))] for q in (0.025, 0.975)]
+
+
 def evaluate_performance_hardening_family(
     path: Path | None,
     *,
@@ -794,16 +813,41 @@ def evaluate_performance_hardening_family(
     losses: list[dict[str, Any]] = []
     disq: list[str] = []
 
+    if "signature" in payload:
+        try:
+            signature_valid = runtime_bench.verify_report_ed25519(payload)
+        except (TypeError, ValueError):
+            signature_valid = False
+        if not signature_valid:
+            malformed.append("invalid_benchmark_signature")
+    if payload.get("claim_id") != "HC-003" or payload.get("schema_version") != runtime_bench.SCHEMA_VERSION:
+        malformed.append("invalid_hc003_report")
+
     host = payload.get("host") if isinstance(payload.get("host"), dict) else {}
-    ratio_ceiling_raw = payload.get("ratio_ceiling", 1.10)
-    if not _is_finite_number(ratio_ceiling_raw) or float(ratio_ceiling_raw) <= 0:
+    ratio_ceiling_raw = payload.get("ratio_ceiling")
+    if not _is_finite_number(ratio_ceiling_raw) or not 0 < ratio_ceiling_raw <= 1.10:
         malformed.append(f"invalid_ratio_ceiling:{ratio_ceiling_raw}")
         ratio_ceiling = 1.10
     else:
         ratio_ceiling = float(ratio_ceiling_raw)
 
+    # Older publications rounded both samples and intervals. Keep their losses
+    # visible, but never qualify a build from such a report.
+    exact = "bootstrap_seed" in payload or "bootstrap_resamples" in payload
+    if not exact:
+        disq.append("missing_bootstrap_parameters")
+    elif (payload.get("bootstrap_seed"), payload.get("bootstrap_resamples")) != (
+        _HC003_BOOTSTRAP_SEED, _HC003_RESAMPLES
+    ):
+        malformed.append("invalid_bootstrap_parameters")
+
     cold_budget_obj = payload.get("cold_start_budget") if isinstance(payload.get("cold_start_budget"), dict) else {}
-    cold_budget_ms = float(cold_budget_obj.get("cold_start_budget_ms", 200.0))
+    budgets = runtime_bench.load_perf_budgets() or {}
+    profile = cold_budget_obj.get("profile")
+    cold_budget_ms = budgets.get("profiles", {}).get(str(profile), {}).get("cold_start_ms")
+    if not _is_finite_number(cold_budget_ms) or cold_budget_obj.get("cold_start_budget_ms") != cold_budget_ms:
+        malformed.append("invalid_cold_start_budget")
+        cold_budget_ms = 200.0
     budget = {"ratio_ceiling": ratio_ceiling, "cold_start_budget_ms": cold_budget_ms}
 
     candidate = {
@@ -851,8 +895,25 @@ def evaluate_performance_hardening_family(
             same_version_different_digest=same_ver_diff_dig,
         )
 
+    if set(workloads) != _HC003_WORKLOADS:
+        malformed.append(f"unexpected_workload_set:{sorted(set(workloads) ^ _HC003_WORKLOADS)}")
+    triad = payload.get("active_runtimes") == ["node", "franken-node", "bun"]
+    if not triad and payload.get("active_runtimes") != ["node", "franken-node"]:
+        malformed.append("invalid_active_runtimes")
+    def replay_interval(name: str, field: str, candidate_ms: list[float], reference_ms: list[float]) -> list[float]:
+        interval = _hc003_interval(candidate_ms, reference_ms)
+        reported = workloads[name].get(field)
+        if not (isinstance(reported, list) and len(reported) == 2
+                and all(_is_finite_number(x) for x in reported) and 0 < reported[0] <= reported[1]):
+            malformed.append(f"workload_{name}_invalid_{field}")
+        elif exact and reported != interval:
+            contradictions.append(f"workload_{name}.{field}:{reported}!=recomputed:{interval}")
+        return interval
+
     recomputed_workloads: dict[str, dict[str, Any]] = {}
     ci95_summary: dict[str, Any] = {}
+    bun_intervals: dict[str, list[float]] = {}
+    outcomes_match = True
     total_samples = 0
 
     for wname, w in sorted(workloads.items()):
@@ -870,6 +931,15 @@ def evaluate_performance_hardening_family(
         if any(not _is_finite_number(x) or float(x) <= 0.0 for x in n_samples):
             malformed.append(f"workload_{wname}_nonpositive_node_duration")
             continue
+        if len(f_samples) != len(n_samples) or len(f_samples) != w.get("runs") or len(f_samples) < 3:
+            malformed.append(f"workload_{wname}_incomplete_rounds")
+            continue
+        warmup = w.get("warmup")
+        if type(warmup) is not int or warmup < 0:
+            malformed.append(f"workload_{wname}_invalid_warmup")
+        elif (len(f_samples) < budgets.get("meta", {}).get("min_iterations", 30)
+              or warmup < budgets.get("meta", {}).get("warmup_iterations", 5)):
+            disq.append(f"workload_{wname}_insufficient_iterations")
 
         f_vals = [float(x) for x in f_samples]
         n_vals = [float(x) for x in n_samples]
@@ -890,37 +960,49 @@ def evaluate_performance_hardening_family(
         if _is_finite_number(decl_ratio) and abs(float(decl_ratio) - ratio) > 0.005:
             contradictions.append(f"workload_{wname}.median_ratio:{decl_ratio}!=recomputed:{ratio:.4f}")
 
-        ci95 = w.get("ratio_ci95")
-        ci95_low: float | None = None
-        ci95_high: float | None = None
-        if isinstance(ci95, list) and len(ci95) == 2 and all(_is_finite_number(x) for x in ci95):
-            ci95_low, ci95_high = float(ci95[0]), float(ci95[1])
-            if ci95_low > ci95_high or ci95_low <= 0:
-                malformed.append(f"workload_{wname}_invalid_ratio_ci95:{ci95}")
-        else:
-            malformed.append(f"workload_{wname}_missing_ratio_ci95")
+        ci95_low, ci95_high = replay_interval(wname, "ratio_ci95", f_vals, n_vals)
 
         interleave = str(w.get("interleave_mode", "")).strip()
-        if not interleave:
-            malformed.append(f"workload_{wname}_missing_interleave_mode")
+        if interleave != ("randomized_triad" if triad else "randomized_pair"):
+            malformed.append(f"workload_{wname}_invalid_interleave_mode")
 
-        f_exit = w.get("franken_exit_code", 0)
-        n_exit = w.get("node_exit_code", 0)
+        f_exit = w.get("franken_exit_code")
+        n_exit = w.get("node_exit_code", None if exact else 0)
+        for runtime in (("franken", "node", "bun") if triad else ("franken", "node")):
+            if not isinstance(w.get(f"{runtime}_stdout"), str):
+                malformed.append(f"workload_{wname}_missing_{runtime}_stdout")
+            if type(w.get(f"{runtime}_exit_code")) is not int and (runtime != "node" or exact):
+                malformed.append(f"workload_{wname}_missing_{runtime}_exit_code")
         stdout_match = w.get("franken_stdout") == w.get("node_stdout")
 
         w_losses: list[str] = []
+        if triad:
+            b_samples = w.get("bun_samples_ms")
+            if (not isinstance(b_samples, list) or len(b_samples) != len(f_vals)
+                    or any(not _is_finite_number(x) or x <= 0 for x in b_samples)):
+                malformed.append(f"workload_{wname}_invalid_bun_samples")
+            else:
+                bun_intervals[wname] = replay_interval(wname, "franken_vs_bun_ratio_ci95", f_vals, b_samples)
+            if w.get("bun_exit_code") != 0 or w.get("bun_stdout") != w.get("node_stdout"):
+                w_losses.append("bun_exit_or_stdout_mismatch")
+        elif "bun_samples_ms" in w or "franken_vs_bun_ratio_ci95" in w:
+            malformed.append(f"workload_{wname}_unexpected_bun_result")
         if f_exit != 0 or n_exit != 0:
             w_losses.append(f"nonzero_exit:franken={f_exit},node={n_exit}")
         if not stdout_match:
             w_losses.append("stdout_mismatch_vs_node")
+        if w_losses:
+            outcomes_match = False
         # Exact equality passes, one-over fails!
-        if ratio > ratio_ceiling + 1e-12:
+        if ratio > ratio_ceiling:
             w_losses.append(f"median_ratio_exceeds_ceiling:{ratio:.4f}>{ratio_ceiling:.4f}")
-        if ci95_high is not None and ci95_high > ratio_ceiling + 1e-12:
+        if ci95_high > ratio_ceiling:
             w_losses.append(f"ratio_ci95_high_exceeds_ceiling:{ci95_high:.4f}>{ratio_ceiling:.4f}")
 
         if str(w.get("verdict", "")).upper() == "PASS" and w_losses:
             contradictions.append(f"workload_{wname}.verdict=PASS contradicts recomputed losses:{w_losses}")
+        elif w.get("verdict") != "PASS" and not w_losses:
+            disq.append(f"workload_{wname}_not_reported_passing")
 
         if w_losses:
             losses.append({
@@ -928,7 +1010,7 @@ def evaluate_performance_hardening_family(
                 "franken_median_ms": round(f_med, 3),
                 "node_median_ms": round(n_med, 3),
                 "median_ratio": round(ratio, 4),
-                "ratio_ci95": [ci95_low, ci95_high] if ci95_low is not None else None,
+                "ratio_ci95": [ci95_low, ci95_high],
                 "ratio_ceiling": ratio_ceiling,
                 "reasons": w_losses,
             })
@@ -938,21 +1020,28 @@ def evaluate_performance_hardening_family(
             "franken_median_ms": round(f_med, 3),
             "node_median_ms": round(n_med, 3),
             "median_ratio": round(ratio, 4),
-            "ratio_ci95": [ci95_low, ci95_high] if ci95_low is not None else None,
+            "ratio_ci95": [ci95_low, ci95_high],
             "interleave_mode": interleave,
             "stdout_match": stdout_match,
             "within_budget": len(w_losses) == 0,
         }
         ci95_summary[wname] = [ci95_low, ci95_high]
 
+    # The producer's top-level verdict covers the Node ratios. Its separate
+    # cold-start verdict and the optional Bun race have their own thresholds.
+    if str(payload.get("verdict", "")).upper() == "PASS" and losses:
+        contradictions.append("top_level verdict=PASS contradicts recomputed workload losses")
+    elif payload.get("verdict") != "PASS" and not losses:
+        disq.append("benchmark_not_reported_passing")
+
     if "hello" in recomputed_workloads and cold_budget_obj:
-        hello_med = recomputed_workloads["hello"]["franken_median_ms"]
+        hello_med = statistics.median(workloads["hello"]["franken_samples_ms"])
         decl_hello = cold_budget_obj.get("hello_p50_ms")
         if _is_finite_number(decl_hello) and abs(float(decl_hello) - hello_med) > 0.05:
             contradictions.append(
                 f"cold_start_budget.hello_p50_ms:{decl_hello}!=recomputed:{hello_med}"
             )
-        if hello_med > cold_budget_ms + 1e-9:
+        if hello_med > cold_budget_ms:
             losses.append({
                 "workload": "cold_start_hello_p50",
                 "franken_median_ms": hello_med,
@@ -960,8 +1049,12 @@ def evaluate_performance_hardening_family(
                 "reasons": [f"cold_start_exceeds_budget:{hello_med}>{cold_budget_ms}"],
             })
 
-    if str(payload.get("verdict", "")).upper() == "PASS" and losses:
-        contradictions.append("top_level verdict=PASS contradicts recomputed workload losses")
+    bun_verdict = None
+    if triad and set(bun_intervals) == _HC003_WORKLOADS:
+        faster = outcomes_match and all(high < 1.0 for _, high in bun_intervals.values())
+        bun_verdict = "PASS" if faster else "FAIL"
+    if "bun_verdict" in payload and payload["bun_verdict"] != bun_verdict:
+        contradictions.append(f"bun_verdict:{payload['bun_verdict']}!=recomputed:{bun_verdict}")
 
     if losses:
         disq.append(f"performance_budget_losses:{len(losses)}")
@@ -978,10 +1071,12 @@ def evaluate_performance_hardening_family(
         denominator=len(recomputed_workloads),
         units="latency_ratio_vs_node",
         budget=budget,
-        uncertainty={"sample_pairs_total": total_samples, "ratio_ci95_by_workload": ci95_summary},
+        uncertainty={"sample_pairs_total": total_samples, "ratio_ci95_by_workload": ci95_summary,
+                     "franken_vs_bun_ratio_ci95_by_workload": bun_intervals},
         run_window=run_window,
         raw_recomputed={
             "workloads_evaluated": len(recomputed_workloads),
+            "bun_verdict": bun_verdict,
             "workloads_within_budget": sum(1 for v in recomputed_workloads.values() if v["within_budget"]),
             "workloads": recomputed_workloads,
         },

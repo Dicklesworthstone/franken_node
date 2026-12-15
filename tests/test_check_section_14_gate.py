@@ -46,6 +46,56 @@ def _write_json(path: Path, payload: dict) -> Path:
     return path
 
 
+def _performance_panel(
+    ts: str = FRESH_TS,
+    binary_sha: str = TARGET_SHA,
+    commit: str = TARGET_COMMIT,
+    version: str = "0.2.0",
+) -> dict:
+    # Exact cold-start and HC-003 boundaries. One observation on either
+    # side leaves the middle two observations stable under resampling.
+    workloads = {}
+    for name in ("hello", "fs_read", "json_roundtrip", "compute_loop", "loopback_http", "require_pkg"):
+        candidate, reference, ratio = (110.0, 100.0, 1.10) if name == "fs_read" else (200.0, 200.0, 1.0)
+        output = "1048576" if name == "fs_read" else name
+        workloads[name] = {
+            "runs": 30,
+            "warmup": 5,
+            "franken_samples_ms": [candidate - 1] + [candidate] * 28 + [candidate + 1],
+            "node_samples_ms": [reference - 1] + [reference] * 28 + [reference + 1],
+            "franken_median_ms": candidate,
+            "node_median_ms": reference,
+            "median_ratio": ratio,
+            "ratio_ci95": [ratio, ratio],
+            "interleave_mode": "randomized_pair",
+            "franken_exit_code": 0,
+            "node_exit_code": 0,
+            "franken_stdout": output,
+            "node_stdout": output,
+            "verdict": "PASS",
+        }
+    return {
+        "schema_version": "franken-node/runtime-vs-node-bench/v2",
+        "claim_id": "HC-003",
+        "generated_at_utc": ts,
+        "bootstrap_seed": 20260924,
+        "bootstrap_resamples": 2000,
+        "active_runtimes": ["node", "franken-node"],
+        "policy": "balanced",
+        "ratio_ceiling": 1.10,
+        "verdict": "PASS",
+        "host": {
+            "franken_node_version": f"franken-node {version}",
+            "franken_node_sha256": binary_sha,
+            "franken_node_commit": commit,
+            "franken_engine_commit": "e" * 40,
+            "node_version": "v26.3.0",
+        },
+        "cold_start_budget": {"profile": "ci_dev", "cold_start_budget_ms": 200.0, "hello_p50_ms": 200.0, "verdict": "PASS"},
+        "workloads": workloads,
+    }
+
+
 def _make_passing_six_family_inputs(
     tmp_path: Path,
     *,
@@ -109,53 +159,7 @@ def _make_passing_six_family_inputs(
     }
 
     # 2. bd-ka0n: Performance under hardening (ratio exactly 1.10 equality, hello 200.0ms equality)
-    perf = {
-        "schema_version": "franken-node/runtime-vs-node-bench/v2",
-        "claim_id": "HC-003",
-        "generated_at_utc": ts,
-        "policy": "balanced",
-        "ratio_ceiling": 1.10,
-        "verdict": "PASS",
-        "host": {
-            "franken_node_version": f"franken-node {version}",
-            "franken_node_sha256": binary_sha,
-            "franken_node_commit": commit,
-            "franken_engine_commit": "e" * 40,
-            "node_version": "v26.3.0",
-            "bun_version": "1.4.5",
-        },
-        "cold_start_budget": {"cold_start_budget_ms": 200.0, "hello_p50_ms": 200.0, "verdict": "PASS"},
-        "workloads": {
-            "hello": {
-                "franken_samples_ms": [199.0, 200.0, 201.0],
-                "node_samples_ms": [199.0, 200.0, 201.0],
-                "franken_median_ms": 200.0,
-                "node_median_ms": 200.0,
-                "median_ratio": 1.0,
-                "ratio_ci95": [0.98, 1.05],
-                "interleave_mode": "randomized_triad",
-                "franken_exit_code": 0,
-                "node_exit_code": 0,
-                "franken_stdout": "hello",
-                "node_stdout": "hello",
-                "verdict": "PASS",
-            },
-            "fs_read": {
-                "franken_samples_ms": [109.0, 110.0, 111.0],
-                "node_samples_ms": [99.0, 100.0, 101.0],
-                "franken_median_ms": 110.0,
-                "node_median_ms": 100.0,
-                "median_ratio": 1.10,
-                "ratio_ci95": [1.05, 1.10],
-                "interleave_mode": "randomized_triad",
-                "franken_exit_code": 0,
-                "node_exit_code": 0,
-                "franken_stdout": "1048576",
-                "node_stdout": "1048576",
-                "verdict": "PASS",
-            },
-        },
-    }
+    perf = _performance_panel(ts, binary_sha, commit, version)
 
     # 3. bd-2a6g: Containment & revocation latency (p95 == 50.0ms equality)
     containment = {
@@ -374,6 +378,112 @@ class TestRealRepoSeparation:
         assert data["release_qualification_verdict"] == "BLOCKED"
 
 
+def test_hc003_replays_interval_even_when_the_median_passes(tmp_path: Path):
+    path = tmp_path / "perf.json"
+    perf = _performance_panel()
+    # Median 1.0, but enough slow rounds that the upper bound is 1.2.
+    row = perf["workloads"]["compute_loop"]
+    row["node_samples_ms"] = [200.0] * 30
+    row["franken_samples_ms"] = [200.0] * 16 + [240.0] * 14
+    row["ratio_ci95"] = [1.0, 1.10]
+    result = mod.evaluate_performance_hardening_family(
+        _write_json(path, perf), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+    )
+    assert result["publication_status"] == "MALFORMED"
+    assert result["raw_recomputed"]["workloads"]["compute_loop"]["ratio_ci95"] == [1.0, 1.2]
+    assert result["raw_recomputed"]["workloads_within_budget"] == 5
+    assert any("compute_loop.ratio_ci95" in reason for reason in result["summary_contradictions"])
+
+    row["ratio_ci95"] = [1.0, 1.2]
+    row["verdict"] = perf["verdict"] = "FAIL"
+    honest = mod.evaluate_performance_hardening_family(
+        _write_json(path, perf), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+    )
+    assert honest["publication_status"] == "VALID_LOSS"
+    assert honest["raw_losses"][0]["reasons"] == ["ratio_ci95_high_exceeds_ceiling:1.2000>1.1000"]
+
+    perf["ratio_ceiling"] = 5.0
+    row["verdict"] = perf["verdict"] = "PASS"
+    inflated = mod.evaluate_performance_hardening_family(
+        _write_json(path, perf), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+    )
+    assert inflated["publication_status"] == "MALFORMED"
+    assert inflated["budget"]["ratio_ceiling"] == 1.10
+    assert inflated["raw_losses"] == honest["raw_losses"]
+
+
+def test_hc003_requires_every_workload_round_and_fixed_bootstrap(tmp_path: Path):
+    path = tmp_path / "perf.json"
+    original = _performance_panel()
+    for edit, expected_reason in [
+        (lambda p: p["workloads"].pop("fs_read"), "unexpected_workload_set"),
+        (lambda p: p["workloads"]["hello"]["node_samples_ms"].pop(), "incomplete_rounds"),
+        (lambda p: p["workloads"]["hello"].pop("node_exit_code"), "missing_node_exit_code"),
+        (lambda p: p.update(bootstrap_seed=0), "invalid_bootstrap_parameters"),
+        (lambda p: p.update(bootstrap_resamples=1), "invalid_bootstrap_parameters"),
+        (lambda p: p["cold_start_budget"].update(cold_start_budget_ms=500), "invalid_cold_start_budget"),
+        (lambda p: p.update(signature={}), "invalid_benchmark_signature"),
+    ]:
+        perf = copy.deepcopy(original)
+        edit(perf)
+        result = mod.evaluate_performance_hardening_family(
+            _write_json(path, perf), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+        )
+        assert result["publication_status"] == "MALFORMED"
+        assert any(expected_reason in reason for reason in result["malformed_reasons"])
+    for edit, expected_reason in [
+        (lambda p: (p.pop("bootstrap_seed"), p.pop("bootstrap_resamples")), "missing_bootstrap_parameters"),
+        (lambda p: p.update(verdict="ERROR"), "benchmark_not_reported_passing"),
+        (lambda p: p["workloads"]["hello"].update(warmup=4), "workload_hello_insufficient_iterations"),
+    ]:
+        perf = copy.deepcopy(original)
+        edit(perf)
+        result = mod.evaluate_performance_hardening_family(
+            _write_json(path, perf), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+        )
+        assert result["measured_pass"] is False
+        assert expected_reason in result["disqualification_reasons"]
+
+
+def test_hc003_recomputes_bun_independently_and_ties_are_losses(tmp_path: Path):
+    path = tmp_path / "perf.json"
+    perf = _performance_panel()
+    perf["active_runtimes"].append("bun")
+    perf["host"]["bun_version"] = "1.4.5"
+    for row in perf["workloads"].values():
+        row.update(interleave_mode="randomized_triad", bun_exit_code=0, bun_stdout=row["node_stdout"],
+                   bun_samples_ms=[2 * row["franken_median_ms"]] * 30,
+                   franken_vs_bun_ratio_ci95=[0.5, 0.5])
+    perf["bun_verdict"] = "PASS"
+
+    def measure():
+        return mod.evaluate_performance_hardening_family(
+            _write_json(path, perf), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+        )
+
+    win = measure()
+    assert win["publication_status"] == "VALID_PASS"
+    assert win["raw_recomputed"]["bun_verdict"] == "PASS"
+    row = perf["workloads"]["hello"]
+    row["bun_exit_code"] = 1
+    failed = measure()
+    assert failed["publication_status"] == "MALFORMED"
+    assert failed["raw_recomputed"]["bun_verdict"] == "FAIL"
+    row["bun_exit_code"] = 0
+    row["bun_samples_ms"] = [200.0] * 30
+    altered = measure()
+    assert altered["publication_status"] == "MALFORMED"
+    assert altered["raw_recomputed"]["bun_verdict"] == "FAIL"
+    assert len(altered["summary_contradictions"]) == 2
+    row["franken_vs_bun_ratio_ci95"] = [1.0, 1.0]
+    perf["bun_verdict"] = "FAIL"
+    tie = measure()
+    assert tie["publication_status"] == "VALID_PASS"  # HC-003 measures against Node.
+    assert tie["raw_recomputed"]["bun_verdict"] == "FAIL"
+    row["bun_samples_ms"].pop()
+    assert measure()["publication_status"] == "MALFORMED"
+
+
 class TestThreeMandatoryPublicationDistinctions:
     def test_isolated_all_six_families_qualify_with_execute_true(self, tmp_path: Path):
         inputs = _make_passing_six_family_inputs(tmp_path)
@@ -407,10 +517,10 @@ class TestThreeMandatoryPublicationDistinctions:
         inputs = _make_passing_six_family_inputs(tmp_path)
         perf = json.loads(inputs["bd-ka0n"].read_text(encoding="utf-8"))
         # Honest failing fs_read (2.5x vs 1.10x ceiling, summary accurately reports FAIL)
-        perf["workloads"]["fs_read"]["franken_samples_ms"] = [249.0, 250.0, 251.0]
+        perf["workloads"]["fs_read"]["franken_samples_ms"] = [249.0] + [250.0] * 28 + [251.0]
         perf["workloads"]["fs_read"]["franken_median_ms"] = 250.0
         perf["workloads"]["fs_read"]["median_ratio"] = 2.5
-        perf["workloads"]["fs_read"]["ratio_ci95"] = [2.4, 2.6]
+        perf["workloads"]["fs_read"]["ratio_ci95"] = [2.5, 2.5]
         perf["workloads"]["fs_read"]["verdict"] = "FAIL"
         perf["verdict"] = "FAIL"
         _write_json(inputs["bd-ka0n"], perf)
@@ -443,7 +553,7 @@ class TestThreeMandatoryPublicationDistinctions:
         inputs = _make_passing_six_family_inputs(tmp_path)
         perf = json.loads(inputs["bd-ka0n"].read_text(encoding="utf-8"))
         # Raw samples are 2.5x (FAIL), but deceptive favorable summary claims PASS & 1.02x!
-        perf["workloads"]["fs_read"]["franken_samples_ms"] = [249.0, 250.0, 251.0]
+        perf["workloads"]["fs_read"]["franken_samples_ms"] = [249.0] + [250.0] * 28 + [251.0]
         perf["workloads"]["fs_read"]["franken_median_ms"] = 102.0
         perf["workloads"]["fs_read"]["median_ratio"] = 1.02
         perf["workloads"]["fs_read"]["ratio_ci95"] = [1.0, 1.05]
@@ -626,10 +736,10 @@ class TestEdgeCasesAndBoundaryConditions:
 
         # bd-ka0n: ratio 1.1001 > 1.10
         p = json.loads(inputs["bd-ka0n"].read_text(encoding="utf-8"))
-        p["workloads"]["fs_read"]["franken_samples_ms"] = [109.0, 110.01, 111.0]
+        p["workloads"]["fs_read"]["franken_samples_ms"] = [109.0] + [110.01] * 28 + [111.0]
         p["workloads"]["fs_read"]["franken_median_ms"] = 110.01
         p["workloads"]["fs_read"]["median_ratio"] = 1.1001
-        p["workloads"]["fs_read"]["ratio_ci95"] = [1.08, 1.1001]
+        p["workloads"]["fs_read"]["ratio_ci95"] = [1.1001, 1.1001]
         p["workloads"]["fs_read"]["verdict"] = "FAIL"
         p["verdict"] = "FAIL"
         r2 = mod.evaluate_performance_hardening_family(
@@ -764,10 +874,10 @@ class TestEdgeCasesAndBoundaryConditions:
         # Case 2: Valid published loss -> old PASS, new FAIL (old_only)
         in_loss = _make_passing_six_family_inputs(tmp_path / "c2")
         p_loss = json.loads(in_loss["bd-ka0n"].read_text(encoding="utf-8"))
-        p_loss["workloads"]["fs_read"]["franken_samples_ms"] = [250.0, 250.0, 250.0]
+        p_loss["workloads"]["fs_read"]["franken_samples_ms"] = [250.0] * 30
         p_loss["workloads"]["fs_read"]["franken_median_ms"] = 250.0
         p_loss["workloads"]["fs_read"]["median_ratio"] = 2.5
-        p_loss["workloads"]["fs_read"]["ratio_ci95"] = [2.4, 2.6]
+        p_loss["workloads"]["fs_read"]["ratio_ci95"] = [2.5, 2.5]
         p_loss["workloads"]["fs_read"]["verdict"] = "FAIL"
         p_loss["verdict"] = "FAIL"
         _write_json(in_loss["bd-ka0n"], p_loss)
@@ -779,7 +889,7 @@ class TestEdgeCasesAndBoundaryConditions:
         # Case 3: Malformed favorable summary -> old PASS, new FAIL (old_only)
         in_mal = _make_passing_six_family_inputs(tmp_path / "c3")
         p_mal = json.loads(in_mal["bd-ka0n"].read_text(encoding="utf-8"))
-        p_mal["workloads"]["fs_read"]["franken_samples_ms"] = [250.0, 250.0, 250.0]
+        p_mal["workloads"]["fs_read"]["franken_samples_ms"] = [250.0] * 30
         p_mal["workloads"]["fs_read"]["verdict"] = "PASS"
         p_mal["verdict"] = "PASS"
         _write_json(in_mal["bd-ka0n"], p_mal)
