@@ -25,6 +25,7 @@ import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +92,14 @@ class RuleSpec:
 class RepoFile:
     path: str
     text: str
-    test_lines: frozenset[int]
+
+    @cached_property
+    def test_lines(self) -> frozenset[int]:
+        # Only a matching line outside a test path needs scope classification.
+        # Keep the result with this snapshot so another scan observes new edits.
+        if not _is_rust_source(self.path):
+            return frozenset()
+        return frozenset(_rust_test_lines(self.text))
 
 
 @dataclass(frozen=True)
@@ -471,12 +479,7 @@ def _iter_repo_files(root: Path = ROOT) -> dict[str, RepoFile]:
             if not path.is_file() or path.suffix not in SCAN_EXTENSIONS:
                 continue
             rel_path = path.relative_to(root).as_posix()
-            text = path.read_text(encoding="utf-8")
-            files[rel_path] = RepoFile(
-                path=rel_path,
-                text=text,
-                test_lines=frozenset(_rust_test_lines(text) if _is_rust_source(rel_path) else set()),
-            )
+            files[rel_path] = RepoFile(path=rel_path, text=path.read_text(encoding="utf-8"))
     return files
 
 
@@ -703,6 +706,10 @@ def _find_occurrences(rule: RuleSpec, repo_files: dict[str, RepoFile]) -> list[O
         if repo_file.path == INVENTORY_DOC_REL:
             continue
         if not _matches_any(repo_file.path, rule.search_paths):
+            continue
+        # Even identifier matches require the exact substring. Keep every
+        # candidate for the original per-line boundary and context checks.
+        if not any(marker in repo_file.text for marker in rule.markers):
             continue
         for line_no, raw_line in enumerate(repo_file.text.splitlines(), start=1):
             for marker in rule.markers:

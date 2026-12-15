@@ -212,6 +212,26 @@ class EvaluateRuleTests(unittest.TestCase):
         self.assertEqual(result["unexpected_occurrences"][0]["context"], "production")
         self.assertEqual(result["unexpected_occurrences"][0]["line"], 6)
 
+    def test_moving_a_replay_marker_out_of_test_scope_changes_the_next_scan(self) -> None:
+        rule = _rule("time_travel_fixture_identity_replay_boundary")
+        path = "crates/franken-node/src/replay/dispatch.rs"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            body = (
+                "fn replay_fixture_identity_backup() {}\n"
+                "fn dispatch() { replay(fixture_identity_replay); }\n"
+            )
+            _write_file(root, path, "#[cfg(test)]\nmod cases {\n" + body + "}\n")
+            first = mod._find_occurrences(rule, mod._iter_repo_files(root))
+            self.assertEqual([(hit.line, hit.context) for hit in first], [(4, "test")])
+
+            _write_file(root, path, body)
+            second = mod._find_occurrences(rule, mod._iter_repo_files(root))
+            self.assertEqual(
+                [(hit.line, hit.context, hit.marker) for hit in second],
+                [(2, "production", "fixture_identity_replay")],
+            )
+
     def test_bare_fn_pointer_fixture_identity_replay_escape_is_detected(self) -> None:
         rule = _rule("time_travel_fixture_identity_replay_boundary")
         with tempfile.TemporaryDirectory() as tmpdir:
