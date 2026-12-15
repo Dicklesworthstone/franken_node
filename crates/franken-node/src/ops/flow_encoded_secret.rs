@@ -187,7 +187,7 @@ mod tests {
 
     fn matched(secret: &[u8], outbound: &[u8]) -> bool {
         let pattern = SecretPattern::new(secret.to_vec(), false);
-        contains(secret, &pattern.failure, outbound)
+        contains(secret, pattern.failure(), outbound)
     }
 
     #[test]
@@ -241,10 +241,11 @@ mod tests {
         let sample = SecretSample::new(b"secret-token");
         let encoded = STANDARD.encode(b"xsecret-tokeny");
         assert!(
-            !sample
-                .patterns
-                .iter()
-                .any(|pattern| pattern.occurs_in(encoded.as_bytes()))
+            !sample.raw.occurs_in(encoded.as_bytes())
+                && !sample
+                    .encodings()
+                    .iter()
+                    .any(|pattern| pattern.occurs_in(encoded.as_bytes()))
         );
         assert!(sample.occurs_in(encoded.as_bytes()));
         assert!(!sample.occurs_in(STANDARD.encode(b"xpublic-tokeny").as_bytes()));

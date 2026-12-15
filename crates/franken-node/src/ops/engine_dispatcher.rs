@@ -17351,6 +17351,7 @@ impl EngineDispatcher {
         signing_authority: &RuntimeEvidenceAuthority,
         signed_epoch: SecurityEpoch,
     ) -> Result<HostEffectLedger> {
+        use crate::ops::flow_gated_host_io::SecretPattern;
         use crate::runtime::effect_receipt::{
             EFFECT_RECEIPT_EMPTY_LABEL_SET_COMMITMENT, EFFECT_RECEIPT_EMPTY_LINEAGE_HASH,
             EffectKind, EffectLineageFields, EffectReceipt, EffectReceiptChain, FlowPolicyVerdict,
@@ -17388,19 +17389,6 @@ impl EngineDispatcher {
             encoded
         }
 
-        // True when `needle` occurs as a contiguous subsequence of `haystack`.
-        fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
-            !needle.is_empty()
-                && needle.len() <= haystack.len()
-                && haystack
-                    .windows(needle.len())
-                    .any(|window| window == needle)
-        }
-
-        // The entire ordered journal stays immutable through signing. A
-        // bounded sample can borrow its exact bytes across later entries.
-        type ReceiptSecretSample<'a> = (&'a [u8], &'static str);
-
         fn source_commitment(labels: &std::collections::BTreeSet<String>) -> Result<String> {
             label_set_commitment(labels)
                 .map(|hash| format!("sha256:{hash}"))
@@ -17421,84 +17409,59 @@ impl EngineDispatcher {
 
         fn process_request_carries_secret(
             request: &frankenengine_extension_host::process_spawn::ProcessSpawnRequest,
-            samples: &[ReceiptSecretSample<'_>],
+            pattern: &SecretPattern<'_>,
             fixed_env: Option<&std::collections::BTreeMap<String, String>>,
         ) -> bool {
             use frankenengine_extension_host::process_spawn::{ProcessLaunch, ProcessSpawnRequest};
 
-            fn field_carries_secret(field: &[u8], samples: &[ReceiptSecretSample<'_>]) -> bool {
-                !field.is_empty()
-                    && samples
-                        .iter()
-                        .any(|(sample, _)| slice_contains(field, sample))
-            }
-
-            fn launch_carries_secret(
-                launch: &ProcessLaunch,
-                samples: &[ReceiptSecretSample<'_>],
-                fixed_env: Option<&std::collections::BTreeMap<String, String>>,
-            ) -> bool {
-                field_carries_secret(launch.executable.as_bytes(), samples)
+            let launch_carries_secret = |launch: &ProcessLaunch| {
+                pattern.occurs_in(launch.executable.as_bytes())
                     || launch
                         .argv
                         .iter()
-                        .any(|argument| field_carries_secret(argument.as_bytes(), samples))
+                        .any(|argument| pattern.occurs_in(argument.as_bytes()))
                     || launch.env.iter().any(|(key, value)| {
-                        field_carries_secret(key.as_bytes(), samples)
-                            || field_carries_secret(value.as_bytes(), samples)
+                        pattern.occurs_in(key.as_bytes()) || pattern.occurs_in(value.as_bytes())
                     })
                     || launch
                         .cwd
                         .as_deref()
-                        .is_some_and(|cwd| field_carries_secret(cwd.as_bytes(), samples))
+                        .is_some_and(|cwd| pattern.occurs_in(cwd.as_bytes()))
                     || fixed_env.is_some_and(|environment| {
                         environment.iter().any(|(key, value)| {
-                            field_carries_secret(key.as_bytes(), samples)
-                                || field_carries_secret(value.as_bytes(), samples)
+                            pattern.occurs_in(key.as_bytes()) || pattern.occurs_in(value.as_bytes())
                         })
                     })
-            }
+            };
 
             match request {
                 ProcessSpawnRequest::Run { launch, stdin, .. } => {
-                    launch_carries_secret(launch, samples, fixed_env)
-                        || field_carries_secret(stdin, samples)
+                    launch_carries_secret(launch) || pattern.occurs_in(stdin)
                 }
-                ProcessSpawnRequest::Spawn { launch } => {
-                    launch_carries_secret(launch, samples, fixed_env)
-                }
+                ProcessSpawnRequest::Spawn { launch } => launch_carries_secret(launch),
                 ProcessSpawnRequest::WriteStdin { handle, data } => {
-                    field_carries_secret(handle.as_bytes(), samples)
-                        || field_carries_secret(data, samples)
+                    pattern.occurs_in(handle.as_bytes()) || pattern.occurs_in(data)
                 }
                 ProcessSpawnRequest::CloseStdin { handle }
                 | ProcessSpawnRequest::Wait { handle, .. }
                 | ProcessSpawnRequest::Kill { handle, .. }
-                | ProcessSpawnRequest::Cleanup { handle } => {
-                    field_carries_secret(handle.as_bytes(), samples)
-                }
+                | ProcessSpawnRequest::Cleanup { handle } => pattern.occurs_in(handle.as_bytes()),
             }
         }
 
         fn process_response_carries_secret(
             response: &frankenengine_extension_host::process_spawn::ProcessSpawnResponse,
-            samples: &[ReceiptSecretSample<'_>],
+            pattern: &SecretPattern<'_>,
         ) -> bool {
             use frankenengine_extension_host::process_spawn::ProcessSpawnResponse;
 
-            let field_carries_secret = |field: &[u8]| {
-                !field.is_empty()
-                    && samples
-                        .iter()
-                        .any(|(sample, _)| slice_contains(field, sample))
-            };
             match response {
                 ProcessSpawnResponse::Run { stdout, stderr, .. }
                 | ProcessSpawnResponse::Waited { stdout, stderr, .. }
                 | ProcessSpawnResponse::Killed { stdout, stderr, .. } => {
-                    field_carries_secret(stdout) || field_carries_secret(stderr)
+                    pattern.occurs_in(stdout) || pattern.occurs_in(stderr)
                 }
-                ProcessSpawnResponse::Spawned { handle } => field_carries_secret(handle.as_bytes()),
+                ProcessSpawnResponse::Spawned { handle } => pattern.occurs_in(handle.as_bytes()),
                 ProcessSpawnResponse::StdinWritten { .. }
                 | ProcessSpawnResponse::StdinClosed
                 | ProcessSpawnResponse::Cleaned { .. } => false,
@@ -17530,7 +17493,9 @@ impl EngineDispatcher {
         const MIN_SECRET_SAMPLE_LEN: usize = 8;
         const MAX_SECRET_SAMPLE_LEN: usize = 64 * 1024;
         const MAX_SECRET_SAMPLES: usize = 16;
-        let mut secret_samples: Vec<ReceiptSecretSample<'_>> = Vec::new();
+        // Borrow immutable journal bytes and reuse each literal matcher across
+        // fields. Decoded views belong to the live gate, not these receipts.
+        let mut secret_samples: Vec<(SecretPattern<'_>, &'static str)> = Vec::new();
         let mut observed_sources = std::collections::BTreeSet::new();
 
         for (index, entry) in journal.enumerate() {
@@ -17576,10 +17541,10 @@ impl EngineDispatcher {
                     );
                     let request_labels: std::collections::BTreeSet<String> = secret_samples
                         .iter()
-                        .filter(|sample| {
+                        .filter(|(pattern, _)| {
                             process_request_carries_secret(
                                 request,
-                                std::slice::from_ref(*sample),
+                                pattern,
                                 process_execution_policy.map(|policy| &policy.fixed_env),
                             )
                         })
@@ -17596,11 +17561,8 @@ impl EngineDispatcher {
                             labels.extend(
                                 secret_samples
                                     .iter()
-                                    .filter(|sample| {
-                                        process_response_carries_secret(
-                                            response,
-                                            std::slice::from_ref(*sample),
-                                        )
+                                    .filter(|(pattern, _)| {
+                                        process_response_carries_secret(response, pattern)
                                     })
                                     .map(|sample| sample.1.to_owned()),
                             );
@@ -17799,7 +17761,7 @@ impl EngineDispatcher {
                 labels.extend(
                     secret_samples
                         .iter()
-                        .filter(|(sample, _)| slice_contains(input_bytes, sample))
+                        .filter(|(pattern, _)| pattern.occurs_in(input_bytes))
                         .map(|(_, label)| (*label).to_owned()),
                 );
             }
@@ -17867,7 +17829,7 @@ impl EngineDispatcher {
                         && let Some(sample) = secret_sample
                         && (MIN_SECRET_SAMPLE_LEN..=MAX_SECRET_SAMPLE_LEN).contains(&sample.len())
                     {
-                        secret_samples.push((sample, label));
+                        secret_samples.push((SecretPattern::literal(sample), label));
                     }
                     allowed_count = allowed_count.saturating_add(1);
                     // An ALLOWED effect that carries the secret is recorded
@@ -31940,6 +31902,108 @@ exec "$2" pinned-worker-image"#,
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn signed_lineage_matches_exact_bytes_within_one_host_or_process_field() {
+        use crate::runtime::effect_receipt::EFFECT_RECEIPT_EMPTY_LABEL_SET_COMMITMENT;
+        use crate::security::lineage_tracker::{
+            SECRET_ENVIRONMENT_LABEL, SECRET_FILE_LABEL, label_set_commitment,
+            secret_environment_label_set_commitment, secret_file_label_set_commitment,
+        };
+        use frankenengine_extension_host::host_io::HostIoResponse;
+        use frankenengine_extension_host::process_spawn::{
+            ProcessExit, ProcessLaunch, ProcessSpawnRequest, ProcessSpawnResponse,
+        };
+
+        let write = |data: &[u8]| HostEffectJournalEntry::HostIo {
+            request: HostIoRequest::FsWrite {
+                path: "result.bin".into(),
+                data: data.to_vec(),
+            },
+            outcome: Ok(HostIoResponse::FsWrite {
+                bytes_written: u64::try_from(data.len()).unwrap(),
+            }),
+        };
+        let process =
+            |arg: &str, stdout: &[u8], stderr: &[u8]| HostEffectJournalEntry::ProcessSpawn {
+                request: ProcessSpawnRequest::Run {
+                    launch: ProcessLaunch {
+                        executable: "/usr/bin/printf".into(),
+                        argv: vec![arg.into(), "Token".into()],
+                        env: Default::default(),
+                        cwd: None,
+                        shell: false,
+                        stdio: Default::default(),
+                    },
+                    stdin: Vec::new(),
+                    timeout_millis: Some(1_000),
+                },
+                outcome: Ok(ProcessSpawnResponse::Run {
+                    exit: ProcessExit {
+                        success: true,
+                        code: Some(0),
+                        signal: None,
+                    },
+                    stdout: stdout.to_vec(),
+                    stderr: stderr.to_vec(),
+                }),
+            };
+        let journal = [
+            HostEffectJournalEntry::HostIo {
+                request: HostIoRequest::FsRead {
+                    path: ".env".into(),
+                },
+                outcome: Ok(HostIoResponse::FsRead {
+                    bytes: b"\0\xffababab".to_vec(),
+                }),
+            },
+            HostEffectJournalEntry::HostIo {
+                request: HostIoRequest::EnvRead {
+                    name: "TOKEN".into(),
+                },
+                outcome: Ok(HostIoResponse::EnvRead {
+                    value: Some("CaseToken".into()),
+                }),
+            },
+            write(b"caseToken 00ff616261626162"),
+            write(b"prefix\0\xffababab suffix"),
+            process("prefix-Case", b"prefix\0\xffab", b"abab suffix"),
+            process("xCaseToken", b"", b""),
+            process("public", b"", b"--\0\xffababab--"),
+            process("CaseToken", b"\0\xffababab", b""),
+        ];
+        let authority = host_effect_ledger_authority_for_test();
+        let admission = ChildProcessSpawnAdmission::verified_for_test(
+            u64::MAX,
+            PathBuf::from("/usr/bin/bwrap"),
+        );
+        let ledger = EngineDispatcher::build_host_effect_journal_ledger(
+            "literal-lineage",
+            &journal,
+            Some(&admission),
+            None,
+            &authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
+        .unwrap();
+        let both = label_set_commitment(&std::collections::BTreeSet::from([
+            SECRET_FILE_LABEL.to_owned(),
+            SECRET_ENVIRONMENT_LABEL.to_owned(),
+        ]))
+        .unwrap();
+        let file = secret_file_label_set_commitment();
+        let env = secret_environment_label_set_commitment();
+        let empty = EFFECT_RECEIPT_EMPTY_LABEL_SET_COMMITMENT;
+        let combined = format!("sha256:{both}");
+        let expected: [&str; 8] = [&file, &env, empty, &file, empty, &env, &file, &combined];
+        assert_eq!(ledger.entries.len(), expected.len());
+        for (entry, expected) in ledger.entries.iter().zip(expected) {
+            assert_eq!(entry.receipt.label_set_commitment, expected);
+        }
+        validate_host_effect_ledger(&ledger, &authority.verification_identity()).unwrap();
+        assert_ledger_sdk_verifiable(&ledger);
     }
 
     /// bd-x85a7/bd-at11s: process effects share the same journal and signed

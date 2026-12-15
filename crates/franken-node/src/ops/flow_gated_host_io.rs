@@ -69,11 +69,13 @@
 mod encoded_secret;
 
 #[cfg(feature = "engine")]
+use std::borrow::Cow;
+#[cfg(feature = "engine")]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "engine")]
 use std::path::Path;
 #[cfg(feature = "engine")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "engine")]
 use base64::Engine as _;
@@ -93,7 +95,7 @@ use crate::security::lineage_tracker::{
 
 /// Bounds for containment tracking. Reads outside these bounds are NOT public:
 /// a nonempty untrackable read permanently closes the network gate. Each source
-/// owns four bounded patterns and their u32 failure tables (under 29 MiB total
+/// owns up to four bounded patterns and their u32 failure tables (under 29 MiB total
 /// pattern storage at the maximum sample count). Encodings do not consume extra
 /// source slots. Empty reads reveal no bytes and do not consume the budget.
 #[cfg(feature = "engine")]
@@ -230,45 +232,71 @@ impl FileLineage {
     }
 }
 
-/// Compiled KMP pattern. Neither bytes nor failure tables implement Debug:
+/// KMP pattern. Neither bytes nor failure tables implement Debug:
 /// even derived encodings and prefix lengths disclose protected source data.
-/// Compilation is linear in the bounded sample; matching is linear in outbound
-/// bytes and allocates nothing, including adversarial repeated-prefix inputs.
+/// Build a failure table once, on demand for substring and decoded searches.
+/// The live gate owns its samples. Receipt generation can borrow the journal.
 #[cfg(feature = "engine")]
-struct SecretPattern {
-    bytes: Vec<u8>,
-    failure: Vec<u32>,
+pub(super) struct SecretPattern<'a> {
+    bytes: Cow<'a, [u8]>,
+    failure: OnceLock<Vec<u32>>,
     ascii_case_insensitive: bool,
 }
 
 #[cfg(feature = "engine")]
-impl SecretPattern {
+impl SecretPattern<'static> {
     fn new(mut bytes: Vec<u8>, ascii_case_insensitive: bool) -> Self {
         if ascii_case_insensitive {
             bytes.make_ascii_lowercase();
         }
-        let mut failure = vec![0_u32; bytes.len()];
-        let mut matched = 0;
-        for index in 1..bytes.len() {
-            while matched > 0 && bytes[index] != bytes[matched] {
-                matched = failure[matched - 1] as usize;
-            }
-            if bytes[index] == bytes[matched] {
-                matched += 1;
-            }
-            failure[index] = u32::try_from(matched).expect("bounded secret pattern length");
-        }
         Self {
-            bytes,
-            failure,
+            bytes: Cow::Owned(bytes),
+            failure: OnceLock::new(),
             ascii_case_insensitive,
         }
     }
+}
 
-    fn occurs_in(&self, outbound: &[u8]) -> bool {
+#[cfg(feature = "engine")]
+impl<'a> SecretPattern<'a> {
+    pub(super) fn literal(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes: Cow::Borrowed(bytes),
+            failure: OnceLock::new(),
+            ascii_case_insensitive: false,
+        }
+    }
+
+    fn failure(&self) -> &[u32] {
+        self.failure.get_or_init(|| {
+            let bytes = self.bytes.as_ref();
+            let mut failure = vec![0_u32; bytes.len()];
+            let mut matched = 0;
+            for index in 1..bytes.len() {
+                while matched > 0 && bytes[index] != bytes[matched] {
+                    matched = failure[matched - 1] as usize;
+                }
+                if bytes[index] == bytes[matched] {
+                    matched += 1;
+                }
+                failure[index] = u32::try_from(matched).expect("bounded secret pattern length");
+            }
+            failure
+        })
+    }
+
+    pub(super) fn occurs_in(&self, outbound: &[u8]) -> bool {
         if self.bytes.is_empty() || self.bytes.len() > outbound.len() {
             return false;
         }
+        if self.bytes.len() == outbound.len() {
+            return if self.ascii_case_insensitive {
+                outbound.eq_ignore_ascii_case(&self.bytes)
+            } else {
+                outbound == self.bytes.as_ref()
+            };
+        }
+        let failure = self.failure();
         let mut matched = 0;
         for byte in outbound {
             let byte = if self.ascii_case_insensitive {
@@ -277,7 +305,7 @@ impl SecretPattern {
                 *byte
             };
             while matched > 0 && byte != self.bytes[matched] {
-                matched = self.failure[matched - 1] as usize;
+                matched = failure[matched - 1] as usize;
             }
             if byte == self.bytes[matched] {
                 matched += 1;
@@ -292,7 +320,8 @@ impl SecretPattern {
 
 #[cfg(feature = "engine")]
 struct SecretSample {
-    patterns: [SecretPattern; 4],
+    raw: SecretPattern<'static>,
+    encodings: OnceLock<Vec<SecretPattern<'static>>>,
     labels: BTreeSet<&'static str>,
 }
 
@@ -304,33 +333,49 @@ impl SecretSample {
     }
 
     fn with_label(bytes: &[u8], label: &'static str) -> Self {
-        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
         Self {
-            patterns: [
-                SecretPattern::new(bytes.to_vec(), false),
-                SecretPattern::new(hex::encode(bytes).into_bytes(), true),
-                // Omitting terminal padding matches both padded and unpadded
-                // forms as substrings. Base64 itself remains case-sensitive.
-                SecretPattern::new(STANDARD_NO_PAD.encode(bytes).into_bytes(), false),
-                SecretPattern::new(URL_SAFE_NO_PAD.encode(bytes).into_bytes(), false),
-            ],
+            raw: SecretPattern::new(bytes.to_vec(), false),
+            encodings: OnceLock::new(),
             labels: BTreeSet::from([label]),
         }
     }
 
     fn source_bytes(&self) -> &[u8] {
-        &self.patterns[0].bytes
+        &self.raw.bytes
+    }
+
+    fn encodings(&self) -> &[SecretPattern<'static>] {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+        self.encodings.get_or_init(|| {
+            let bytes = self.source_bytes();
+            // Unpadded substrings also match padded forms. The two alphabets
+            // produce identical bytes unless the standard form uses + or /.
+            let standard = STANDARD_NO_PAD.encode(bytes).into_bytes();
+            let distinct_url = standard.contains(&b'+') || standard.contains(&b'/');
+            let mut patterns = Vec::with_capacity(if distinct_url { 3 } else { 2 });
+            patterns.push(SecretPattern::new(hex::encode(bytes).into_bytes(), true));
+            patterns.push(SecretPattern::new(standard, false));
+            if distinct_url {
+                patterns.push(SecretPattern::new(
+                    URL_SAFE_NO_PAD.encode(bytes).into_bytes(),
+                    false,
+                ));
+            }
+            patterns
+        })
     }
 
     fn occurs_in(&self, outbound: &[u8]) -> bool {
-        self.patterns
-            .iter()
-            .any(|pattern| pattern.occurs_in(outbound))
-            || encoded_secret::contains(
-                &self.patterns[0].bytes,
-                &self.patterns[0].failure,
-                outbound,
-            )
+        // All supported encoded views can only expand the source on the wire.
+        if outbound.len() < self.source_bytes().len() {
+            return false;
+        }
+        self.raw.occurs_in(outbound)
+            || self
+                .encodings()
+                .iter()
+                .any(|pattern| pattern.occurs_in(outbound))
+            || encoded_secret::contains(self.source_bytes(), self.raw.failure(), outbound)
     }
 }
 
@@ -1491,6 +1536,9 @@ mod tests {
                         }
                     });
                     assert_eq!(pattern.occurs_in(haystack), expected);
+                    if !fold {
+                        assert_eq!(SecretPattern::literal(needle).occurs_in(haystack), expected);
+                    }
                 }
             }
         }
@@ -1500,6 +1548,47 @@ mod tests {
             false,
         );
         assert!(!pattern.occurs_in(&vec![b'a'; MAX_SECRET_SAMPLE_LEN * 4]));
+    }
+
+    #[test]
+    fn literal_matcher_borrows_and_reuses_one_table_across_independent_fields() {
+        assert!(!SecretPattern::literal(b"").occurs_in(b""));
+        let mut bytes = vec![0xff; MAX_SECRET_SAMPLE_LEN];
+        bytes[MAX_SECRET_SAMPLE_LEN - 1] = 0;
+        let pattern = SecretPattern::literal(&bytes);
+        assert!(std::ptr::eq(pattern.bytes.as_ref(), bytes.as_slice()));
+        assert!(!pattern.occurs_in(&bytes[1..]));
+        assert!(pattern.occurs_in(&bytes));
+        assert!(pattern.failure.get().is_none());
+        let mut field = vec![0xff; MAX_SECRET_SAMPLE_LEN * 8];
+        assert!(!pattern.occurs_in(&field));
+        let table = pattern.failure.get().expect("long field required a table");
+        assert_eq!(table[MAX_SECRET_SAMPLE_LEN - 2], 65_534);
+        assert_eq!(table[MAX_SECRET_SAMPLE_LEN - 1], 0);
+        field.push(0);
+        assert!(pattern.occurs_in(&field));
+        assert!(!pattern.occurs_in(&field[1..MAX_SECRET_SAMPLE_LEN + 2]));
+    }
+
+    #[test]
+    fn live_samples_defer_encoded_searches_and_only_share_identical_alphabets() {
+        let plain = SecretSample::new(b"abcdefgh");
+        assert!(!plain.occurs_in(b"abc"));
+        assert!(plain.occurs_in(b"abcdefgh"));
+        assert!(plain.encodings.get().is_none());
+        assert!(plain.raw.failure.get().is_none());
+        assert!(plain.occurs_in(b"--YWJjZGVmZ2g=--"));
+        assert_eq!(plain.encodings().len(), 2);
+        for (byte, standard, url_safe) in [
+            (0xfb, b"+/v7+/v7+/s".as_slice(), b"-_v7-_v7-_s".as_slice()),
+            (0xf8, b"+Pj4+Pj4+Pg", b"-Pj4-Pj4-Pg"),
+            (0xff, b"//////////8", b"__________8"),
+        ] {
+            let sample = SecretSample::new(&[byte; 8]);
+            assert!(sample.occurs_in(standard));
+            assert!(sample.occurs_in(url_safe));
+            assert_eq!(sample.encodings().len(), 3);
+        }
     }
 
     #[test]
