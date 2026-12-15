@@ -437,9 +437,10 @@ pub fn scan_text(
     // Destructuring property reads are discovered in the binding pass. Keep
     // their public order tied to source locations, never parser node addresses.
     results.sort_by_key(|usage| {
-        usage.byte_range.as_ref().map_or((usize::MAX, usize::MAX), |span| {
-            (span.start, span.end)
-        })
+        usage
+            .byte_range
+            .as_ref()
+            .map_or((usize::MAX, usize::MAX), |span| (span.start, span.end))
     });
     results
 }
@@ -1099,7 +1100,8 @@ impl<'source, 'tree> Bindings<'source, 'tree> {
                 key.map_or(base, |key| self.property(base, key))
             }
             Binding::Alias(value, projections) => {
-                let mut target = value.map_or(Target::Local, |value| self.resolve(value, depth + 1));
+                let mut target =
+                    value.map_or(Target::Local, |value| self.resolve(value, depth + 1));
                 for &projection in projections {
                     target = self.project(target, projection, depth);
                 }
@@ -1320,7 +1322,10 @@ fn scan_operations(
             }
         }
         if bindings.loader(site) {
-            if matches!(bindings.resolve(site, 0), Target::Dynamic | Target::DynamicBuiltin) {
+            if matches!(
+                bindings.resolve(site, 0),
+                Target::Dynamic | Target::DynamicBuiltin
+            ) {
                 record("unresolved", "dynamic_module", Some(site));
             }
             continue;
@@ -1575,7 +1580,10 @@ mod tests {
                 "const { save } = { save: fs.writeFileSync };",
                 "save('marker', 'ok')",
             ),
-            ("const { save = fs.writeFileSync } = {};", "save('marker', 'ok')"),
+            (
+                "const { save = fs.writeFileSync } = {};",
+                "save('marker', 'ok')",
+            ),
             (
                 "const original = fs.writeFileSync; const { original: save } = { original };",
                 "save('marker', 'ok')",
@@ -1673,8 +1681,7 @@ mod tests {
         let names: Vec<_> = usages.iter().map(|usage| usage.api_name.as_str()).collect();
         assert_eq!(names, ["readFileSync", "env", "writeFileSync", "env"]);
         assert!(usages.windows(2).all(|pair| {
-            pair[0].byte_range.as_ref().unwrap().start
-                < pair[1].byte_range.as_ref().unwrap().start
+            pair[0].byte_range.as_ref().unwrap().start < pair[1].byte_range.as_ref().unwrap().start
         }));
     }
 

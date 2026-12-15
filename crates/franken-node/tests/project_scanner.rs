@@ -503,7 +503,11 @@ fn nested_destructuring_retains_operations_without_executing_the_project() {
         MigrationReadiness::Partial
     );
     assert_eq!(report.api_usage.len(), 2, "{report:?}");
-    let write = report.api_usage.iter().find(|u| u.api_family == "fs").unwrap();
+    let write = report
+        .api_usage
+        .iter()
+        .find(|u| u.api_family == "fs")
+        .unwrap();
     assert_eq!(write.api_name, "writeFile");
     assert_eq!(write.required_capability(), Some("fs_write"));
     assert_eq!(write.line_number, Some(2));

@@ -4,13 +4,13 @@ use crate::migration::validation_suite::executable_identity;
 #[cfg(not(target_os = "linux"))]
 #[path = "executable_identity.rs"]
 mod executable_identity;
-use executable_identity::ExecutableIdentity;
 use crate::runtime::nversion_oracle::{
     BoundaryScope, CheckOutcome, DivergenceReport, OracleVerdict, RiskTier, RuntimeEntry,
     RuntimeOracle, SemanticDivergence,
 };
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use executable_identity::ExecutableIdentity;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -528,9 +528,16 @@ impl LockstepHarness {
         scope: &crate::runtime::safe_mode::AdmittedSafeModeProject,
     ) -> Result<BTreeMap<String, ExecutableIdentity>> {
         scope.enforce_reference_execution()?;
-        let programs: Vec<_> = self.runtimes.iter().map(|runtime| {
-            (runtime.clone(), PathBuf::from(Self::resolve_runtime_binary(runtime)))
-        }).collect();
+        let programs: Vec<_> = self
+            .runtimes
+            .iter()
+            .map(|runtime| {
+                (
+                    runtime.clone(),
+                    PathBuf::from(Self::resolve_runtime_binary(runtime)),
+                )
+            })
+            .collect();
         let cwd = Path::new(".").canonicalize()?;
         let search_path = std::env::var_os("PATH");
         // Refuse aliases before even probing --version, which is still a real
@@ -543,17 +550,23 @@ impl LockstepHarness {
         )?;
         for (runtime, identity) in &mut identities {
             scope.enforce_reference_execution()?;
-            let binary = identity.executable.to_str().context("runtime executable path is not UTF-8")?;
+            let binary = identity
+                .executable
+                .to_str()
+                .context("runtime executable path is not UTF-8")?;
             if Self::runtime_uses_js_entrypoints(runtime)
                 || (Self::is_franken_runtime(runtime) && Self::is_product_binary(binary))
             {
-                identity.probe_version(Instant::now() + RUNTIME_IDENTITY_TIMEOUT, |command| {
-                    Self::execute_command_guarded(
-                        command, RUNTIME_VERSION_TIMEOUT,
-                        crate::config::timeouts::LOCKSTEP_PIPE_DRAIN_JOIN_TIMEOUT,
-                        &|| scope.enforce_reference_execution(),
-                    )
-                }).with_context(|| format!("read version for runtime {runtime}"))?;
+                identity
+                    .probe_version(Instant::now() + RUNTIME_IDENTITY_TIMEOUT, |command| {
+                        Self::execute_command_guarded(
+                            command,
+                            RUNTIME_VERSION_TIMEOUT,
+                            crate::config::timeouts::LOCKSTEP_PIPE_DRAIN_JOIN_TIMEOUT,
+                            &|| scope.enforce_reference_execution(),
+                        )
+                    })
+                    .with_context(|| format!("read version for runtime {runtime}"))?;
             }
             // Custom executables have no promised version ABI. Their digest
             // is recorded, and version remains explicitly unprobed (null).
@@ -600,7 +613,8 @@ impl LockstepHarness {
             });
         }
 
-        let report = self.verify_lockstep_entry(app_path, emit_fixtures, &input_scope, &identities)?;
+        let report =
+            self.verify_lockstep_entry(app_path, emit_fixtures, &input_scope, &identities)?;
         Self::ensure_report_passes(&report)
     }
 
@@ -799,11 +813,17 @@ impl LockstepHarness {
         scopes: &[crate::runtime::safe_mode::AdmittedSafeModeProject],
         identities: &BTreeMap<String, ExecutableIdentity>,
     ) -> Result<BTreeMap<String, RuntimeLegOutput>> {
-        let selected = self.runtimes.iter().map(|runtime| {
-            identities.get(runtime).cloned()
-                .map(|identity| (runtime.clone(), identity))
-                .context("runtime identity was not admitted")
-        }).collect::<Result<Vec<_>>>()?;
+        let selected = self
+            .runtimes
+            .iter()
+            .map(|runtime| {
+                identities
+                    .get(runtime)
+                    .cloned()
+                    .map(|identity| (runtime.clone(), identity))
+                    .context("runtime identity was not admitted")
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut handles = Vec::with_capacity(self.runtimes.len());
         let mut execution_error = None;
         for (rt, identity) in selected {
@@ -812,7 +832,12 @@ impl LockstepHarness {
             let conditions = self.module_conditions.clone();
             let worker = thread::Builder::new().spawn(move || {
                 let output = Self::execute_runtime_admitted(
-                    &rt, &identity, &app_path_buf, &scopes, &conditions, None,
+                    &rt,
+                    &identity,
+                    &app_path_buf,
+                    &scopes,
+                    &conditions,
+                    None,
                 )?;
                 Ok::<_, anyhow::Error>((rt, output))
             });
@@ -877,7 +902,10 @@ impl LockstepHarness {
                 .all(|rt| Self::runtime_uses_js_entrypoints(rt)
                     || (Self::is_franken_runtime(rt)
                         && identities.get(rt).is_some_and(|identity| {
-                            identity.executable.to_str().is_some_and(Self::is_product_binary)
+                            identity
+                                .executable
+                                .to_str()
+                                .is_some_and(Self::is_product_binary)
                         }))),
             "--compare-filesystem supports Node, Bun and the native product CLI only"
         );
@@ -915,7 +943,9 @@ impl LockstepHarness {
                 .with_context(|| format!("observe initial {rt} workspace"))?;
             let mut leg = Self::execute_runtime_admitted(
                 rt,
-                identities.get(rt).context("runtime identity was not admitted")?,
+                identities
+                    .get(rt)
+                    .context("runtime identity was not admitted")?,
                 &staged,
                 &[scope],
                 &self.module_conditions,
@@ -968,11 +998,16 @@ impl LockstepHarness {
         let mut oracle = RuntimeOracle::new("lockstep-harness-trace", 100);
 
         for rt in &self.runtimes {
-            let identity = identities.get(rt).context("runtime identity was not admitted")?;
+            let identity = identities
+                .get(rt)
+                .context("runtime identity was not admitted")?;
             // Refuse an unusable self invocation before a reference process
             // can perform guest I/O. The worker revalidates at launch.
             if Self::is_franken_runtime(rt)
-                && identity.executable.to_str().is_some_and(Self::is_product_binary)
+                && identity
+                    .executable
+                    .to_str()
+                    .is_some_and(Self::is_product_binary)
             {
                 Self::native_run_operand(&Path::new(".").canonicalize()?, &target)?;
             }
@@ -980,7 +1015,10 @@ impl LockstepHarness {
                 .register_runtime(RuntimeEntry {
                     runtime_id: rt.clone(),
                     runtime_name: rt.clone(),
-                    version: identity.version.clone().unwrap_or_else(|| "unprobed-custom-runtime".to_string()),
+                    version: identity
+                        .version
+                        .clone()
+                        .unwrap_or_else(|| "unprobed-custom-runtime".to_string()),
                     is_reference: !Self::is_franken_runtime(rt),
                 })
                 .map_err(|e| anyhow::anyhow!("Oracle registration error: {}", e))?;
@@ -994,7 +1032,10 @@ impl LockstepHarness {
             #[cfg(target_os = "linux")]
             {
                 let (legs, evidence) = self.execute_in_workspaces(
-                    &target, &input_payload, original_scope, identities,
+                    &target,
+                    &input_payload,
+                    original_scope,
+                    identities,
                 )?;
                 (legs, Some(evidence))
             }
@@ -1445,9 +1486,13 @@ impl LockstepHarness {
     }
 
     fn is_product_binary(bin_path: &str) -> bool {
-        crate::resolve_product_cli_executable().and_then(|exe| exe.canonicalize()).is_ok_and(|exe| {
-            Path::new(bin_path).canonicalize().is_ok_and(|selected| selected == exe)
-        })
+        crate::resolve_product_cli_executable()
+            .and_then(|exe| exe.canonicalize())
+            .is_ok_and(|exe| {
+                Path::new(bin_path)
+                    .canonicalize()
+                    .is_ok_and(|selected| selected == exe)
+            })
     }
 
     fn append_runtime_args(
@@ -2731,7 +2776,8 @@ mod tests {
         let identity = ExecutableIdentity::capture(
             &Path::new("/bin/sh").canonicalize().unwrap(),
             Instant::now() + RUNTIME_IDENTITY_TIMEOUT,
-        ).unwrap();
+        )
+        .unwrap();
         let error = LockstepHarness::execute_runtime_admitted(
             "/missing/runtime",
             &identity,
@@ -2816,7 +2862,8 @@ mod tests {
         let alias = directory.path().join("alias");
         symlink(&executable, &alias).unwrap();
         let harness = LockstepHarness::new(vec![
-            executable.to_str().unwrap().into(), alias.to_str().unwrap().into(),
+            executable.to_str().unwrap().into(),
+            alias.to_str().unwrap().into(),
         ]);
         let error = harness.verify_lockstep(&app, false).unwrap_err();
         assert!(error.to_string().contains("same executable"), "{error:#}");
@@ -2837,7 +2884,8 @@ mod tests {
             std::fs::write(
                 &executable,
                 format!("#!/bin/sh\n# {name} protocol fixture\nprintf invoked > \"$0.called\"\n"),
-            ).unwrap();
+            )
+            .unwrap();
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
             runtimes.push(executable.to_str().unwrap().into());
         }
@@ -2845,7 +2893,11 @@ mod tests {
         let scope = LockstepHarness::capture_input_scope(&app).unwrap();
         let identities = harness.prepare_runtime_identities(&scope).unwrap();
         assert_eq!(identities.len(), 2);
-        assert!(identities.values().all(|identity| identity.version.is_none()));
+        assert!(
+            identities
+                .values()
+                .all(|identity| identity.version.is_none())
+        );
         assert!(!directory.path().join("first.called").exists());
         assert!(!directory.path().join("second.called").exists());
     }

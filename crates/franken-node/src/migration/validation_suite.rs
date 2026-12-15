@@ -615,7 +615,8 @@ impl Invocation {
     }
 
     fn identity(&self, deadline: Instant) -> Result<RuntimeIdentity> {
-        let identity = executable_identity::ExecutableIdentity::capture(&self.executable, deadline)?;
+        let identity =
+            executable_identity::ExecutableIdentity::capture(&self.executable, deadline)?;
         Ok(RuntimeIdentity {
             executable: identity.executable,
             sha256: identity.sha256,
