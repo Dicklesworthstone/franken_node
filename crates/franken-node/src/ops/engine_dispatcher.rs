@@ -161,6 +161,8 @@ const NATIVE_SESSION_MAX_OUTPUT_STREAM_BYTES: usize = NATIVE_SESSION_MAX_EFFECT_
 #[cfg(feature = "engine")]
 pub(super) const NATIVE_SESSION_MAX_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 #[cfg(feature = "engine")]
+const NATIVE_SESSION_PIPE_READ_BYTES: usize = 8192;
+#[cfg(feature = "engine")]
 const NATIVE_SESSION_MAX_GUEST_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 #[cfg(feature = "engine")]
 const NATIVE_SESSION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
@@ -1845,14 +1847,39 @@ struct NativeSessionDurableOutput {
 
 #[cfg(feature = "engine")]
 impl NativeSessionDurableOutput {
-    fn observe(&mut self, output: &[u8]) -> std::result::Result<(), String> {
+    fn observe_read(
+        &mut self,
+        output: &mut Vec<u8>,
+        cap: usize,
+    ) -> std::result::Result<(), String> {
+        let missing = self.observe(output)?;
+        // The length is bounded but unauthenticated until the whole frame
+        // arrives. Never preallocate on a header alone. Once a quarter of
+        // this frame has arrived, skip the last geometric reallocations.
+        let received = output.len().saturating_sub(self.offset);
+        if missing > output.capacity() - output.len()
+            && missing <= cap.saturating_sub(output.len())
+            && received >= NATIVE_SESSION_PIPE_READ_BYTES
+            && missing <= received.saturating_mul(3)
+        {
+            // This is a hint only. A failed reservation must not reject an
+            // otherwise valid stream that can still grow incrementally.
+            let _ = output.try_reserve_exact(missing);
+        }
+        Ok(())
+    }
+
+    /// Return the bytes missing from an incomplete frame with a checked
+    /// header, or zero when no length is available. Only complete, verified
+    /// frames advance the offset or authorize an acknowledgement.
+    fn observe(&mut self, output: &[u8]) -> std::result::Result<usize, String> {
         if !self.started {
             if self.allow_test_harness_noise {
                 let Some(offset) = output
                     .windows(NATIVE_SESSION_FRAME_MAGIC.len())
                     .position(|window| window == NATIVE_SESSION_FRAME_MAGIC)
                 else {
-                    return Ok(());
+                    return Ok(0);
                 };
                 self.offset = offset;
             }
@@ -1861,14 +1888,14 @@ impl NativeSessionDurableOutput {
         while self.offset < output.len() {
             if self.final_seen {
                 return if self.allow_test_harness_noise {
-                    Ok(())
+                    Ok(0)
                 } else {
                     Err("native-session output followed its terminal response".to_string())
                 };
             }
             let remaining = &output[self.offset..];
             if remaining.len() < NATIVE_SESSION_FRAME_HEADER_BYTES {
-                return Ok(());
+                return Ok(0);
             }
             if !remaining.starts_with(NATIVE_SESSION_FRAME_MAGIC) {
                 return Err("native-session live frame magic mismatch".to_string());
@@ -1896,7 +1923,7 @@ impl NativeSessionDurableOutput {
                 .checked_add(payload_bytes)
                 .ok_or_else(|| "native-session live frame length overflowed".to_string())?;
             if remaining.len() < frame_len {
-                return Ok(());
+                return Ok(frame_len - remaining.len());
             }
             let frame: NativeSessionJournalFrame = decode_native_session_frame(
                 &remaining[..frame_len],
@@ -1967,7 +1994,7 @@ impl NativeSessionDurableOutput {
             }
             self.offset += frame_len;
         }
-        Ok(())
+        Ok(0)
     }
 
     fn validate_event(
@@ -13408,7 +13435,7 @@ impl EngineDispatcher {
                 .spawn(move || {
                     let _wakeup_on_exit = NativeSupervisorWakeupOnDrop(supervisor_wakeup.clone());
                     let mut output = Vec::new();
-                    let mut chunk = [0u8; 8192];
+                    let mut chunk = [0u8; NATIVE_SESSION_PIPE_READ_BYTES];
                     let mut exceeded = false;
                     loop {
                         match stream.read(&mut chunk) {
@@ -13423,7 +13450,7 @@ impl EngineDispatcher {
                                     let result = if exceeded {
                                         Err("native-session output exceeded its durable reader bound".to_string())
                                     } else {
-                                        observer.observe(&output)
+                                        observer.observe_read(&mut output, cap)
                                     };
                                     if let Err(error) = result {
                                         if let Some(failure) = &durable_failure {
@@ -33773,6 +33800,58 @@ exec "$2" pinned-worker-image"#,
         }
         assert_eq!(flushes.load(Ordering::Acquire), 1);
         assert!(gate.acknowledge(0, hash).is_err());
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn durable_observer_reserves_only_a_bounded_partially_received_frame() {
+        let (_directory, mut observer, receiver, _key, _path) = durable_observer_fixture();
+        let mut wire = native_session_test_wal_prefix(2, &observer.nonce);
+        let start = wire.len();
+        let frame = encode_native_session_frame(
+            &NativeSessionOutputFrame::Final {
+                response: Box::new(NativeSessionResponse::TelemetryFailed {
+                    schema_version: NATIVE_SESSION_SCHEMA.to_string(),
+                    nonce: observer.nonce.clone(),
+                    message: "x".repeat(8 * NATIVE_SESSION_PIPE_READ_BYTES),
+                }),
+            },
+            NATIVE_SESSION_MAX_RESPONSE_BYTES,
+        )
+        .unwrap();
+        let total = start + frame.len();
+        let quarter = frame.len().div_ceil(4);
+        wire.reserve_exact(quarter);
+        let original = wire.capacity();
+        wire.extend_from_slice(&frame[..NATIVE_SESSION_FRAME_HEADER_BYTES]);
+        observer.observe_read(&mut wire, total).unwrap();
+        assert_eq!(wire.capacity(), original);
+        assert_eq!(observer.offset, start);
+        assert!(receiver.try_recv().is_ok());
+
+        wire.extend_from_slice(&frame[NATIVE_SESSION_FRAME_HEADER_BYTES..quarter - 1]);
+        observer.observe_read(&mut wire, total).unwrap();
+        assert_eq!(wire.capacity(), original, "exclude the prior WAL prefix");
+        wire.push(frame[quarter - 1]);
+        observer.observe_read(&mut wire, total - 1).unwrap();
+        assert_eq!(wire.capacity(), original, "honor the stream bound");
+        observer.observe_read(&mut wire, total).unwrap();
+        assert!(wire.capacity() >= total);
+        assert!(!observer.final_seen);
+        let allocation = wire.as_ptr();
+        for chunk in frame[quarter..].chunks(NATIVE_SESSION_PIPE_READ_BYTES) {
+            wire.extend_from_slice(chunk);
+            observer.observe_read(&mut wire, total).unwrap();
+            assert_eq!(wire.as_ptr(), allocation);
+        }
+        assert!(observer.final_seen);
+        assert_eq!(observer.offset, total);
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            parse_native_session_output(&wire, false)
+                .protocol_error
+                .is_none()
+        );
     }
 
     #[cfg(feature = "engine")]
