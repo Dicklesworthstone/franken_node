@@ -2180,6 +2180,16 @@ pub(crate) enum RunOnlyCommand {
     Run(cli::RunArgs),
 }
 
+// Audit, rewrite and validate often run as three consecutive processes.
+// Build only the migration subtree on success, without adding it to the
+// run parser. The full CLI below owns all diagnostics and help text.
+#[derive(Debug, clap::Parser)]
+#[command(name = "franken-node", version, propagate_version = true)]
+pub(crate) enum MigrationOnlyCli {
+    #[command(subcommand)]
+    Migrate(cli::MigrateCommand),
+}
+
 pub(crate) fn try_parse_cli_from<I, T>(args: I) -> std::result::Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -2193,6 +2203,14 @@ where
     {
         return Ok(Cli {
             command: Command::Run(run_args),
+        });
+    }
+    if args.get(1).is_some_and(|arg| arg == "migrate")
+        && let Ok(MigrationOnlyCli::Migrate(command)) =
+            MigrationOnlyCli::try_parse_from(args.iter())
+    {
+        return Ok(Cli {
+            command: Command::Migrate(command),
         });
     }
     Cli::try_parse_from(args)

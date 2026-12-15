@@ -1928,6 +1928,49 @@ mod init_tests {
     }
 
     #[test]
+    fn migration_fast_path_matches_full_cli_for_each_subcommand() {
+        let cases: &[&[&str]] = &[
+            &["audit", "project", "--format", "json"],
+            &["audit", "--json"],
+            &[
+                "rewrite",
+                "project",
+                "--apply",
+                "--emit-rollback",
+                "rollback.json",
+            ],
+            &["validate", "project", "--static-only", "--format", "json"],
+            &["rollback", "project", "--transaction", "txn-1", "--apply"],
+            &["autopilot", "project", "--execute", "--apply"],
+            &["rollout", "project", "--action", "status"],
+            &["kit-plan", "--archetype", "express"],
+            &["scan-sources", "--json"],
+        ];
+        for tail in cases {
+            let argv = ["franken-node", "migrate"]
+                .into_iter()
+                .chain(tail.iter().copied())
+                .collect::<Vec<_>>();
+            // Exercise the narrow parser directly so a fallback on every
+            // request cannot silently remove the startup optimization.
+            let crate::MigrationOnlyCli::Migrate(narrow) =
+                <crate::MigrationOnlyCli as clap::Parser>::try_parse_from(argv.iter().copied())
+                    .unwrap();
+            let fast = try_parse_cli_from(argv.iter().copied()).unwrap();
+            let full = <cli::Cli as clap::Parser>::try_parse_from(argv.iter().copied()).unwrap();
+            assert_eq!(format!("{fast:?}"), format!("{full:?}"), "argv={argv:?}");
+            let cli::Command::Migrate(expected) = full.command else {
+                panic!("unexpected command for {argv:?}");
+            };
+            assert_eq!(
+                format!("{narrow:?}"),
+                format!("{expected:?}"),
+                "argv={argv:?}"
+            );
+        }
+    }
+
+    #[test]
     fn try_parse_cli_from_run_fast_path_matches_full_cli_parser() {
         let valid_cases: &[&[&str]] = &[
             &["franken-node", "run", "hello.js"],
@@ -1968,6 +2011,14 @@ mod init_tests {
             &["franken-node", "run", "--version"],
             &["franken-node", "run", "--json", "--console-only", "app.js"],
             &["franken-node", "run", "--unknown-flag", "app.js"],
+            &["franken-node", "migrate"],
+            &["franken-node", "migrate", "--help"],
+            &["franken-node", "migrate", "audit", "--version"],
+            &["franken-node", "migrate", "rewrite", "--verify"],
+            &["franken-node", "migrate", "rollback", "--apply"],
+            &["franken-node", "migrate", "validate", "--unknown", "--json"],
+            &["franken-node", "migrate", "rollout", "--ramp-pct", "101"],
+            &["franken-node", "migrate", "rewrit"],
             &["franken-node", "--version"],
         ];
         for argv in fallback_error_cases {
