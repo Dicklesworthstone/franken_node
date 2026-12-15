@@ -609,6 +609,21 @@ dependencies = ["asupersync 0.7.0"]
                     else:
                         self.assertIn(f"consumer 1.0.0 -> {dep}: {expected}", "; ".join(failures))
 
+    def test_waiver_cannot_ignore_an_unidentified_consumer(self) -> None:
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Cargo.lock"
+            for identity in ('name = "consumer"', 'version = "1.0.0"', 'name = "consumer"\nversion = 1'):
+                with self.subTest(identity=identity):
+                    path.write_text(
+                        lock + f'\n[[package]]\n{identity}\n'
+                        'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                        'dependencies = ["asupersync 0.3.10"]\n',
+                        encoding="utf-8",
+                    )
+                    failures = [c["detail"] for c in mod.check_cargo_lock(path) if not c["pass"]]
+                    self.assertIn("invalid package identity", "; ".join(failures))
+
     def test_same_version_in_two_sources_is_not_one_package(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Cargo.lock"

@@ -205,10 +205,12 @@ def _check_substrate_edges(
     sources: dict[tuple[str, str], str | None] = {}
     for pkg in packages:
         name, ver = pkg.get("name"), pkg.get("version")
-        if not isinstance(name, str) or not name.startswith(CARDINALITY_ONE_PREFIXES):
+        # A package omitted by the importer trace cannot establish that every
+        # consumer of a waived version is authorized, even outside the suite.
+        if not all(isinstance(part, str) and part.strip() for part in (name, ver)):
+            problems.append(f"invalid package identity: name={name!r} version={ver!r}")
             continue
-        if not isinstance(ver, str) or not ver:
-            problems.append(f"{name}: missing version")
+        if not name.startswith(CARDINALITY_ONE_PREFIXES):
             continue
         source = pkg.get("source")
         if (name, ver) in sources:
@@ -219,7 +221,11 @@ def _check_substrate_edges(
 
     for pkg in packages:
         importer = f"{pkg.get('name')} {pkg.get('version')}"
-        for dep in pkg.get("dependencies", []):
+        dependencies = pkg.get("dependencies", [])
+        if not isinstance(dependencies, list):
+            problems.append(f"{importer}: dependencies must be an array")
+            continue
+        for dep in dependencies:
             if not isinstance(dep, str):
                 problems.append(f"{importer}: malformed dependency {dep!r}")
                 continue
