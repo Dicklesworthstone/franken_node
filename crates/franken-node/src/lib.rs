@@ -1753,6 +1753,32 @@ mod tests {
 
 #[cfg(feature = "control-plane")]
 pub mod api;
+/// Minimal CLI-only subset of `api` exposed when `control-plane` is disabled so
+/// the `franken-node` binary imports every API type from `frankenengine_node`
+/// with zero `#[path]` re-includes or dual compilation in `main.rs`.
+#[cfg(not(feature = "control-plane"))]
+#[doc(hidden)]
+#[allow(dead_code)]
+#[path = "api"]
+pub mod cli_api {
+    pub mod error;
+    pub mod fleet_quarantine;
+    pub mod middleware;
+    pub mod session_auth;
+    pub mod trust_card_routes;
+
+    pub fn utf8_prefix(input: &str, max_chars: usize) -> &str {
+        if max_chars == 0 {
+            return "";
+        }
+
+        let end = input
+            .char_indices()
+            .nth(max_chars)
+            .map_or(input.len(), |(idx, _)| idx);
+        &input[..end]
+    }
+}
 #[cfg(any(test, feature = "advanced-features"))]
 pub mod atc;
 pub mod capacity_defaults;

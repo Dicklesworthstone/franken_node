@@ -23,6 +23,7 @@ IMPL = ROOT / "crates" / "franken-node" / "src" / "runtime" / "safe_mode.rs"
 MOD_RS = ROOT / "crates" / "franken-node" / "src" / "runtime" / "mod.rs"
 CLI = ROOT / "crates" / "franken-node" / "src" / "cli.rs"
 MAIN = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+SAFE_MODE_CLI = ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "safe_mode.rs"
 API_SAFE_MODE = ROOT / "crates" / "franken-node" / "src" / "api" / "safe_mode_routes.rs"
 API_MOD = ROOT / "crates" / "franken-node" / "src" / "api" / "mod.rs"
 API_SERVICE = ROOT / "crates" / "franken-node" / "src" / "api" / "service.rs"
@@ -257,6 +258,8 @@ def check_cli_operator_surface() -> None:
         return
     cli_text = CLI.read_text()
     main_text = MAIN.read_text()
+    if SAFE_MODE_CLI.is_file():
+        main_text += "\n" + SAFE_MODE_CLI.read_text()
     required_cli = [
         "SafeMode(SafeModeCommand)",
         "pub enum SafeModeCommand",

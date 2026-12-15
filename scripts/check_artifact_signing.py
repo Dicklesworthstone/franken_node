@@ -22,6 +22,7 @@ RUST_IMPL_PATH = ROOT / "crates" / "franken-node" / "src" / "supply_chain" / "ar
 MOD_PATH = ROOT / "crates" / "franken-node" / "src" / "supply_chain" / "mod.rs"
 CLI_PATH = ROOT / "crates" / "franken-node" / "src" / "cli.rs"
 MAIN_PATH = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+VERIFY_HANDLER_PATH = ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "verify.rs"
 
 EVIDENCE_DIR = ROOT / "artifacts" / "section_10_6" / "bd-2pw"
 EVIDENCE_PATH = EVIDENCE_DIR / "verification_evidence.json"
@@ -152,6 +153,16 @@ def check_content(name: str, path: Path, required: list[str]) -> dict[str, Any]:
     return {"pass": len(missing) == 0, "found": found, "missing": missing}
 
 
+def check_content_any(name: str, paths: list[Path], required: list[str]) -> dict[str, Any]:
+    existing = [path for path in paths if path.is_file()]
+    if not existing:
+        return {"pass": False, "reason": f"{name} file not found", "found": [], "missing": required}
+    content = "\n".join(path.read_text(encoding="utf-8") for path in existing)
+    found = [item for item in required if item in content]
+    missing = [item for item in required if item not in content]
+    return {"pass": len(missing) == 0, "found": found, "missing": missing}
+
+
 def check_mod_registration() -> dict[str, Any]:
     if not MOD_PATH.is_file():
         return {"pass": False, "reason": "mod.rs not found"}
@@ -249,6 +260,7 @@ def run_all_checks() -> dict[str, Any]:
             "mod_rs": check_file_exists(MOD_PATH),
             "cli": check_file_exists(CLI_PATH),
             "main": check_file_exists(MAIN_PATH),
+            "verify_handler": check_file_exists(VERIFY_HANDLER_PATH),
         },
         "spec_invariants": check_content("spec", SPEC_PATH, REQUIRED_INVARIANTS),
         "spec_event_codes": check_content("spec", SPEC_PATH, REQUIRED_EVENT_CODES),
@@ -257,7 +269,7 @@ def run_all_checks() -> dict[str, Any]:
         "rust_event_codes": check_content("rust", RUST_IMPL_PATH, REQUIRED_EVENT_CODES),
         "rust_tests": check_content("rust", RUST_IMPL_PATH, REQUIRED_TESTS),
         "cli_patterns": check_content("cli", CLI_PATH, REQUIRED_CLI_PATTERNS),
-        "main_patterns": check_content("main", MAIN_PATH, REQUIRED_MAIN_PATTERNS),
+        "main_patterns": check_content_any("main", [MAIN_PATH, VERIFY_HANDLER_PATH], REQUIRED_MAIN_PATTERNS),
         "mod_registration": check_mod_registration(),
         "test_count": check_test_count(),
         "signing_scheme": check_signing_scheme(),

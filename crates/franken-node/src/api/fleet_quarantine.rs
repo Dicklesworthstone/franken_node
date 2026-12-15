@@ -4088,8 +4088,8 @@ pub fn handle_reconcile(
 
 #[cfg(test)]
 mod tests {
+    use super::middleware::AuthMethod;
     use super::*;
-    use crate::api::middleware::AuthMethod;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     fn lock_handler_test_state() -> MutexGuard<'static, ()> {

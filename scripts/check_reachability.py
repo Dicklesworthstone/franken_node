@@ -494,10 +494,11 @@ def run_census(repo_root: str, crate_dir: str) -> Tuple[Census, Dict[str, str]]:
         # Path references are collected from TEST-STRIPPED text so a module used
         # only by #[cfg(test)] code still reads as an island.
         refs_by_rel[rel] = path_referenced_idents(stripped)
-        if rel == "main.rs":
+        if rel == "main.rs" or rel.startswith("cli_handlers" + os.sep):
             live_refs, handler_refs = split_self_test_handler_refs(stripped)
             live_refs_by_rel[rel] = live_refs
-            self_test_handler_refs = handler_refs
+            for h_name, h_refs in handler_refs.items():
+                self_test_handler_refs.setdefault(h_name, set()).update(h_refs)
         else:
             live_refs_by_rel[rel] = refs_by_rel[rel]
         prod_decls_by_rel[rel] = parse_declarations(stripped)

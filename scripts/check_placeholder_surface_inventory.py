@@ -112,6 +112,9 @@ RULES: tuple[RuleSpec, ...] = (
         search_paths=("crates/**/*.rs", "tests/**/*.rs"),
         allowed_paths=(
             "crates/franken-node/src/main.rs",
+            "crates/franken-node/src/cli_handlers/run_trust_gate_tests.rs",
+            "crates/franken-node/src/cli_handlers/trust.rs",
+            "crates/franken-node/src/cli_handlers/trust_scan.rs",
             "crates/franken-node/src/supply_chain/trust_card.rs",
             "crates/franken-node/src/supply_chain/trust_graph.rs",
             "crates/franken-node/src/api/trust_card_routes.rs",
@@ -155,7 +158,7 @@ RULES: tuple[RuleSpec, ...] = (
         surface="legacy demo receipt export path removed from live CLI",
         classification="disallowed_live_shortcut",
         markers=("maybe_export_demo_receipts(", "maybe_export_signed_receipts("),
-        search_paths=("crates/franken-node/src/main.rs",),
+        search_paths=("crates/franken-node/src/main.rs", "crates/franken-node/src/cli_handlers/*.rs"),
         required_anchor_markers=(
             "fn export_signed_receipts(",
             "struct ReceiptExportContext",
@@ -165,6 +168,7 @@ RULES: tuple[RuleSpec, ...] = (
         ),
         anchor_paths=(
             "crates/franken-node/src/main.rs",
+            "crates/franken-node/src/cli_handlers/shared.rs",
             "crates/franken-node/src/config.rs",
         ),
         inventory_id="PSI-002",
@@ -179,6 +183,7 @@ RULES: tuple[RuleSpec, ...] = (
         search_paths=("crates/**/*.rs",),
         allowed_paths=(
             "crates/franken-node/src/main.rs",
+            "crates/franken-node/src/cli_handlers/incident.rs",
             "crates/franken-node/src/tools/replay_bundle.rs",
             "crates/franken-node/tests/incident_replay_counterfactual_cli_e2e.rs",
         ),
@@ -228,15 +233,27 @@ RULES: tuple[RuleSpec, ...] = (
         surface="migration surface stays explicitly audit/rewrite/validate only",
         classification="truthful_partial_surface",
         markers=(),
-        search_paths=("crates/franken-node/src/main.rs", "crates/franken-node/src/migration/mod.rs"),
-        documented_paths=("crates/franken-node/src/main.rs", "crates/franken-node/src/migration/mod.rs"),
+        search_paths=(
+            "crates/franken-node/src/main.rs",
+            "crates/franken-node/src/cli_handlers/migrate.rs",
+            "crates/franken-node/src/migration/mod.rs",
+        ),
+        documented_paths=(
+            "crates/franken-node/src/main.rs",
+            "crates/franken-node/src/cli_handlers/migrate.rs",
+            "crates/franken-node/src/migration/mod.rs",
+        ),
         required_anchor_markers=(
             "MigrateCommand::Rewrite(args)",
             "MigrateCommand::Validate(args)",
             "MigrationRewriteAction::ManualScriptReview",
             "engines.node",
         ),
-        anchor_paths=("crates/franken-node/src/main.rs", "crates/franken-node/src/migration/mod.rs"),
+        anchor_paths=(
+            "crates/franken-node/src/main.rs",
+            "crates/franken-node/src/cli_handlers/migrate.rs",
+            "crates/franken-node/src/migration/mod.rs",
+        ),
         inventory_id="PSI-005",
         remediation_bead="bd-2fqyv.6",
     ),

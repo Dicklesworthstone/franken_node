@@ -22,8 +22,8 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
         self.assertEqual(report["undocumented_files"], [])
         self.assertEqual(report["stale_spec_files"], [])
         self.assertEqual(report["count_drifts"], [])
-        self.assertEqual(report["observed_file_count"], 20)
-        self.assertEqual(report["observed_total_gates"], 348)
+        self.assertEqual(report["observed_file_count"], 23)
+        self.assertEqual(report["observed_total_gates"], 356)
 
     def test_detects_undocumented_linux_gate_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

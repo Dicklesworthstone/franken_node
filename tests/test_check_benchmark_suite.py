@@ -155,7 +155,7 @@ class TestRustImplementation(unittest.TestCase):
     def test_default_cli_check_rejects_invalid_main_routes(self):
         # Leave the library's measured-provider markers intact: they must not
         # conceal a broken default route in the actual product command.
-        original = checker.RUST_MAIN_PATH.read_text(encoding="utf-8")
+        original = checker.RUST_BENCH_HANDLER_PATH.read_text(encoding="utf-8")
         mutations = [
             (
                 "let (rendered, summary) = if args.fixture_mode {",
@@ -178,10 +178,10 @@ class TestRustImplementation(unittest.TestCase):
             with self.subTest(expected_missing=expected_missing):
                 self.assertEqual(original.count(old), 1, old)
                 with tempfile.TemporaryDirectory(prefix="bench-main-check-") as temp_dir:
-                    main = Path(temp_dir) / "main.rs"
-                    main.write_text(original.replace(old, new, 1), encoding="utf-8")
+                    bench_handler = Path(temp_dir) / "bench.rs"
+                    bench_handler.write_text(original.replace(old, new, 1), encoding="utf-8")
                     checker.RESULTS.clear()
-                    with patch.object(checker, "RUST_MAIN_PATH", main):
+                    with patch.object(checker, "RUST_BENCH_HANDLER_PATH", bench_handler):
                         check = checker.check_rust_default_cli_uses_measured_provider()
                 self.assertFalse(check["pass"])
                 self.assertIn(expected_missing, check["detail"])

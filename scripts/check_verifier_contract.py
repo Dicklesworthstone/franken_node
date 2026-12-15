@@ -31,6 +31,10 @@ TITLE = "Verifier CLI conformance contract tests"
 CONTRACT_PATH = ROOT / "spec" / "verifier_cli_contract.toml"
 CLI_PATH = ROOT / "crates" / "franken-node" / "src" / "cli.rs"
 MAIN_PATH = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+VERIFY_HANDLER_PATH = ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "verify.rs"
+VERIFY_COMPAT_HANDLER_PATH = (
+    ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "verify_compat.rs"
+)
 SPEC_CONTRACT_PATH = ROOT / "docs" / "specs" / "section_10_7" / "bd-3ex_contract.md"
 DEFAULT_BINARY_PATH = ROOT / "target" / "debug" / "franken-node"
 RUNNER_ENV = "FRANKEN_NODE_VERIFY_BIN"
@@ -438,9 +442,17 @@ def run_checks(
     cli_ok = all(marker in cli_text for marker in CLI_MARKERS)
     checks.append(_check("cli_exposes_required_subcommands", cli_ok, "module/migration/compatibility/corpus variants present"))
 
-    main_text = _load_text(MAIN_PATH)
+    main_text = "\n".join(
+        _load_text(path) for path in (MAIN_PATH, VERIFY_HANDLER_PATH, VERIFY_COMPAT_HANDLER_PATH)
+    )
     main_ok = all(marker in main_text for marker in MAIN_MARKERS)
-    checks.append(_check("main_routes_required_subcommands", main_ok, "main.rs routes required verifier command variants"))
+    checks.append(
+        _check(
+            "main_routes_required_subcommands",
+            main_ok,
+            "main.rs and cli_handlers/verify*.rs route required verifier command variants",
+        )
+    )
 
     spec_text = _load_text(SPEC_CONTRACT_PATH)
     spec_ok = bool(spec_text.strip()) and all(

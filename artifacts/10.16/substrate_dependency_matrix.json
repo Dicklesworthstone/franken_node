@@ -41,9 +41,10 @@
     }
   ],
   "cx_lifecycle_summary": {
-    "active_cx_module_count": 6,
+    "active_cx_module_count": 7,
     "active_cx_paths": [
       "crates/franken-node/src",
+      "crates/franken-node/src/cli_handlers/fleet_agent.rs",
       "crates/franken-node/src/control_plane",
       "crates/franken-node/src/control_plane/fleet_http_server.rs",
       "crates/franken-node/src/control_plane/fleet_policy_rollout.rs",
@@ -825,6 +826,512 @@
         "direct_import:frankensqlite"
       ],
       "justification": "Primary operator CLI/TUI flag contract (--screen frankentui panels routed to tools::operator_screens, clap command schema)."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers",
+      "kind": "directory",
+      "consumer": "franken-node binary CLI command dispatch (src/main.rs)",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "active_cx_lifecycle",
+      "disposition": "plane_adapter_consumer",
+      "substrates": [
+        {
+          "name": "frankentui",
+          "plane": "presentation",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "frankensqlite",
+          "plane": "persistence",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "fastapi_rust",
+          "plane": "service",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "cfg:[[bin]] default",
+        "asupersync_cx_symbol_present"
+      ],
+      "justification": "Domain-scoped CLI command handler modules extracted from src/main.rs (bd-reality-20260923-26n9r.56), coordinating operator presentation, SQLite state stores, typed models, and fleet HTTP/asupersync surfaces."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/bench.rs",
+      "kind": "file",
+      "consumer": "franken-node bench CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch and report formatting for `franken-node bench`; delegates execution to tools::benchmark_suite."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/debug.rs",
+      "kind": "file",
+      "consumer": "franken-node debug CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node debug` time-travel and diagnostic subcommands."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/deploy.rs",
+      "kind": "file",
+      "consumer": "franken-node deploy CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node deploy` manifest generation and deployment verification."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/doctor.rs",
+      "kind": "file",
+      "consumer": "franken-node doctor CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "frankentui",
+          "plane": "presentation",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "direct_import:frankentui",
+        "direct_import:sqlmodel_rust",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI diagnostics for `franken-node doctor`, rendering operator surfaces via frankentui and inspecting typed SQLite/sqlmodel readiness."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/fleet.rs",
+      "kind": "file",
+      "consumer": "franken-node fleet CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "frankentui",
+          "plane": "presentation",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "direct_import:frankentui",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node fleet` quarantine, release, status, and reconcile commands with frankentui operator screen output."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/fleet_agent.rs",
+      "kind": "file",
+      "consumer": "franken-node fleet serve/agent CLI subcommands",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "active_cx_lifecycle",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "fastapi_rust",
+          "plane": "service",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "direct_import:fastapi_rust",
+        "asupersync_cx_symbol_present",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI orchestration for `franken-node fleet serve` (fastapi_rust HTTP server) and `fleet agent` over asupersync Cx transport."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/incident.rs",
+      "kind": "file",
+      "consumer": "franken-node incident CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node incident` bundle generation, deterministic replay, and counterfactual simulation."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/init.rs",
+      "kind": "file",
+      "consumer": "franken-node init CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI workspace initialization and profile config template scaffolding for `franken-node init`."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/ltv.rs",
+      "kind": "file",
+      "consumer": "franken-node ltv CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node ltv` long-term verification and evidence archive checks."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/migrate.rs",
+      "kind": "file",
+      "consumer": "franken-node migrate and migrate-report CLI subcommands",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "frankensqlite",
+          "plane": "persistence",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "direct_import:frankensqlite",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node migrate` audit, rewrite, validate, autopilot, rollback, and SQLite-backed rollout persistence."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/mod.rs",
+      "kind": "file",
+      "consumer": "franken-node CLI handler module hub",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "Module declaration and pub(crate) re-export hub for domain-scoped CLI handlers."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/ops.rs",
+      "kind": "file",
+      "consumer": "franken-node ops CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "frankentui",
+          "plane": "presentation",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "fastapi_rust",
+          "plane": "service",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "direct_import:frankentui",
+        "direct_import:sqlmodel_rust",
+        "direct_import:fastapi_rust",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node ops` operational metrics, screens, and service health commands."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/ops_audit.rs",
+      "kind": "file",
+      "consumer": "franken-node ops audit CLI subcommands",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "frankentui",
+          "plane": "presentation",
+          "integration_type": "should_use"
+        },
+        {
+          "name": "sqlmodel_rust",
+          "plane": "model",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "direct_import:frankentui",
+        "direct_import:sqlmodel_rust",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI operational audit and telemetry surface verification handlers."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/proofs.rs",
+      "kind": "file",
+      "consumer": "franken-node proofs CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node proofs` receipt and verification bundle commands."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/registry.rs",
+      "kind": "file",
+      "consumer": "franken-node registry CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node registry` signed extension publication, search, and admission checks."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/remotecap.rs",
+      "kind": "file",
+      "consumer": "franken-node remotecap CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "frankensqlite",
+          "plane": "persistence",
+          "integration_type": "should_use"
+        }
+      ],
+      "evidence": [
+        "direct_import:frankensqlite",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node remotecap` capability token issuance and durable SQLite revocation store management."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/run.rs",
+      "kind": "file",
+      "consumer": "franken-node run CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node run`, engine session launch, policy activation, and trust gate enforcement."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/run_trust_gate_tests.rs",
+      "kind": "file",
+      "consumer": "inline unit tests for run trust gate CLI handlers",
+      "cfg_gate": "#[cfg(test)]",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:#[cfg(test)]"
+      ],
+      "justification": "Test-only inline unit test module covering `run` trust gate behavior."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/runtime.rs",
+      "kind": "file",
+      "consumer": "franken-node runtime CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node runtime` lane scheduling and runtime posture inspection."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/safe_mode.rs",
+      "kind": "file",
+      "consumer": "franken-node safe-mode CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node safe-mode` entry, status, and recovery commands."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/security_tests.rs",
+      "kind": "file",
+      "consumer": "inline unit tests for CLI security hardening",
+      "cfg_gate": "#[cfg(test)]",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:#[cfg(test)]"
+      ],
+      "justification": "Test-only inline unit test module covering CLI parser-bomb and security hardening invariants."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/shared.rs",
+      "kind": "file",
+      "consumer": "shared CLI helpers across franken-node command handlers",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "direct_substrate_binding",
+      "substrates": [
+        {
+          "name": "frankentui",
+          "plane": "presentation",
+          "integration_type": "mandatory"
+        }
+      ],
+      "evidence": [
+        "direct_import:frankentui",
+        "cfg:[[bin]] default"
+      ],
+      "justification": "Shared CLI utilities including frankentui operator surface rendering, config/key loading, and signed receipt export."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/signing_key_tests.rs",
+      "kind": "file",
+      "consumer": "inline unit tests for CLI signing key parsing",
+      "cfg_gate": "#[cfg(test)]",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:#[cfg(test)]"
+      ],
+      "justification": "Test-only inline unit test module covering Ed25519 signing key parsing and rejection edge cases."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/trust.rs",
+      "kind": "file",
+      "consumer": "franken-node trust CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node trust` posture, quarantine, revocation, and receipt commands."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/trust_audit.rs",
+      "kind": "file",
+      "consumer": "franken-node trust audit CLI subcommands",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node trust` governance, supervision, and cryptographic audit commands."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/trust_card.rs",
+      "kind": "file",
+      "consumer": "franken-node trust-card CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node trust-card` show, export, list, compare, and diff commands."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/trust_scan.rs",
+      "kind": "file",
+      "consumer": "franken-node trust scan CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node trust scan` workspace and dependency risk analysis."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/verify.rs",
+      "kind": "file",
+      "consumer": "franken-node verify CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node verify` module, migration, corpus, release, and lockstep verification."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/verify_compat.rs",
+      "kind": "file",
+      "consumer": "franken-node verify compatibility CLI subcommand",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI dispatch for `franken-node verify compatibility` profile matrix and contract checks."
+    },
+    {
+      "path": "crates/franken-node/src/cli_handlers/zk_vef.rs",
+      "kind": "file",
+      "consumer": "franken-node VEF/ZK CLI helpers",
+      "cfg_gate": "[[bin]] default",
+      "cx_lifecycle": "sync_domain_logic",
+      "disposition": "internal_pure_no_substrate",
+      "substrates": [],
+      "evidence": [
+        "cfg:[[bin]] default"
+      ],
+      "justification": "CLI helpers for verifiable execution fabric (VEF) control contexts and proof verification."
     },
     {
       "path": "crates/franken-node/src/config",
@@ -12351,21 +12858,21 @@
   ],
   "unmapped_modules": [],
   "coverage_summary": {
-    "module_count": 584,
-    "directory_count": 40,
-    "file_count": 544,
+    "module_count": 615,
+    "directory_count": 41,
+    "file_count": 574,
     "planes": {
-      "presentation": 42,
-      "persistence": 255,
-      "model": 473,
-      "service": 199
+      "presentation": 48,
+      "persistence": 258,
+      "model": 477,
+      "service": 202
     },
     "substrates": {
-      "frankentui": 42,
-      "frankensqlite": 255,
-      "sqlmodel_rust": 473,
-      "fastapi_rust": 199
+      "frankentui": 48,
+      "frankensqlite": 258,
+      "sqlmodel_rust": 477,
+      "fastapi_rust": 202
     }
   },
-  "map_digest": "sha256:1781dd275b9dbb0b70e61640c4d6cc38118fa6b71fed8dc87bb27c9d0586c06f"
+  "map_digest": "sha256:083bfdd761b968fc014bb982986cd1819b41816fc38c00a62813024d75e5963d"
 }

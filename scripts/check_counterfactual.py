@@ -14,7 +14,9 @@ from scripts.lib.test_logger import configure_test_logging  # noqa: E402
 
 IMPL = ROOT / "crates" / "franken-node" / "src" / "tools" / "counterfactual_replay.rs"
 MOD_RS = ROOT / "crates" / "franken-node" / "src" / "tools" / "mod.rs"
-MAIN_RS = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+DEFAULT_MAIN_RS = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+MAIN_RS = DEFAULT_MAIN_RS
+INCIDENT_HANDLER_RS = ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "incident.rs"
 SPEC = ROOT / "docs" / "specs" / "section_10_5" / "bd-2fa_contract.md"
 FIXTURE = ROOT / "fixtures" / "interop" / "interop_test_vectors.json"
 EVIDENCE = ROOT / "artifacts" / "section_10_5" / "bd-2fa" / "verification_evidence.json"
@@ -228,6 +230,30 @@ def check_contains(path: Path, patterns: list[str], label: str, *, strip_comment
     return checks
 
 
+def check_contains_any(
+    paths: list[Path],
+    patterns: list[str],
+    label: str,
+    *,
+    strip_comments: bool = False,
+) -> list[dict[str, Any]]:
+    existing = [path for path in paths if path.is_file()]
+    if not existing:
+        return [{"check": f"{label}: {pattern}", "pass": False, "detail": "file missing"} for pattern in patterns]
+    reader = read_rust_source if strip_comments else read_text
+    content = "\n".join(reader(path) for path in existing)
+    checks = []
+    for pattern in patterns:
+        checks.append(
+            {
+                "check": f"{label}: {pattern}",
+                "pass": pattern in content,
+                "detail": "found" if pattern in content else "not found",
+            }
+        )
+    return checks
+
+
 def check_rust_tests() -> list[dict[str, Any]]:
     if not IMPL.is_file():
         return [{"check": "rust tests: implementation readable", "pass": False, "detail": "file missing"}]
@@ -333,9 +359,10 @@ def run_checks() -> dict[str, Any]:
     checks.append(check_file(SPEC, "contract"))
     checks.extend(check_contains(IMPL, REQUIRED_IMPL_PATTERNS, "impl", strip_comments=True))
     checks.extend(check_contains(MOD_RS, ["pub mod counterfactual_replay;"], "module wiring", strip_comments=True))
+    cli_paths = [MAIN_RS, INCIDENT_HANDLER_RS] if MAIN_RS == DEFAULT_MAIN_RS else [MAIN_RS]
     checks.extend(
-        check_contains(
-            MAIN_RS,
+        check_contains_any(
+            cli_paths,
             [
                 "incident counterfactual",
                 "CounterfactualReplayEngine",

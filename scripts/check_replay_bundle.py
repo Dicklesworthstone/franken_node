@@ -18,6 +18,7 @@ from typing import Any
 IMPL = ROOT / "crates" / "franken-node" / "src" / "tools" / "replay_bundle.rs"
 MOD_RS = ROOT / "crates" / "franken-node" / "src" / "tools" / "mod.rs"
 MAIN_RS = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+INCIDENT_HANDLER_RS = ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "incident.rs"
 SPEC = ROOT / "docs" / "specs" / "section_10_5" / "bd-vll_contract.md"
 FIXTURE = ROOT / "fixtures" / "interop" / "interop_test_vectors.json"
 
@@ -242,6 +243,23 @@ def check_contains(path: Path, patterns: list[str], label: str) -> list[dict[str
     return checks
 
 
+def check_contains_any(paths: list[Path], patterns: list[str], label: str) -> list[dict[str, Any]]:
+    existing = [path for path in paths if path.is_file()]
+    if not existing:
+        return [{"check": f"{label}: {p}", "pass": False, "detail": "file missing"} for p in patterns]
+    content = "\n".join(path.read_text() for path in existing)
+    checks = []
+    for pattern in patterns:
+        checks.append(
+            {
+                "check": f"{label}: {pattern}",
+                "pass": pattern in content,
+                "detail": "found" if pattern in content else "not found",
+            }
+        )
+    return checks
+
+
 def run_checks() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     checks.append(check_file(IMPL, "replay bundle implementation"))
@@ -250,8 +268,8 @@ def run_checks() -> dict[str, Any]:
     checks.extend(check_contains(IMPL, REQUIRED_IMPL_PATTERNS, "impl"))
     checks.extend(check_contains(MOD_RS, ["pub mod replay_bundle;"], "module wiring"))
     checks.extend(
-        check_contains(
-            MAIN_RS,
+        check_contains_any(
+            [MAIN_RS, INCIDENT_HANDLER_RS],
             [
                 "generate_replay_bundle",
                 "generate_replay_bundle_from_evidence",

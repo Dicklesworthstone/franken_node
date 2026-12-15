@@ -22,6 +22,7 @@ API_IMPL = ROOT / "crates" / "franken-node" / "src" / "api" / "trust_card_routes
 API_MOD = ROOT / "crates" / "franken-node" / "src" / "api" / "mod.rs"
 CLI_IMPL = ROOT / "crates" / "franken-node" / "src" / "cli.rs"
 MAIN_IMPL = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+TRUST_CARD_HANDLER_IMPL = ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "trust_card.rs"
 LIB_IMPL = ROOT / "crates" / "franken-node" / "src" / "lib.rs"
 SPEC = ROOT / "docs" / "specs" / "section_10_4" / "bd-2yh_contract.md"
 TRUST_CARD_INTEGRATION = (
@@ -258,6 +259,18 @@ def _contains(path: Path, pattern: str, label: str) -> dict[str, Any]:
     if not path.is_file():
         return _check(f"{label}: {pattern}", False, "file missing")
     content = path.read_text(encoding="utf-8")
+    return _check(
+        f"{label}: {pattern}",
+        pattern in content,
+        "found" if pattern in content else "not found",
+    )
+
+
+def _contains_any(paths: list[Path], pattern: str, label: str) -> dict[str, Any]:
+    existing = [path for path in paths if path.is_file()]
+    if not existing:
+        return _check(f"{label}: {pattern}", False, "file missing")
+    content = "\n".join(path.read_text(encoding="utf-8") for path in existing)
     return _check(
         f"{label}: {pattern}",
         pattern in content,
@@ -526,6 +539,7 @@ def run_checks() -> dict[str, Any]:
             _file_exists(API_MOD, "api module"),
             _file_exists(CLI_IMPL, "cli surface"),
             _file_exists(MAIN_IMPL, "main command wiring"),
+            _file_exists(TRUST_CARD_HANDLER_IMPL, "trust card cli handler"),
             _file_exists(SPEC, "bd-2yh contract"),
             _file_exists(TRUST_CARD_INTEGRATION, "trust-card integration conformance"),
             _file_exists(TRUST_CARD_API_CONFORMANCE, "trust-card api conformance"),
@@ -566,7 +580,10 @@ def run_checks() -> dict[str, Any]:
     )
     checks.extend(_contains(API_IMPL, p, "trust_card_routes.rs") for p in REQUIRED_API_PATTERNS)
     checks.extend(_contains(CLI_IMPL, p, "cli.rs") for p in REQUIRED_CLI_PATTERNS)
-    checks.extend(_contains(MAIN_IMPL, p, "main.rs") for p in REQUIRED_MAIN_PATTERNS)
+    checks.extend(
+        _contains_any([MAIN_IMPL, TRUST_CARD_HANDLER_IMPL], p, "main.rs")
+        for p in REQUIRED_MAIN_PATTERNS
+    )
     checks.extend(_contains(LIB_IMPL, p, "lib.rs") for p in REQUIRED_LIB_PATTERNS)
 
     if SUPPLY_CHAIN_MOD.is_file():

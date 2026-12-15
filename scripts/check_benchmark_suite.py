@@ -24,6 +24,7 @@ SPEC_PATH = ROOT / "docs" / "specs" / "section_10_6" / "bd-k4s_contract.md"
 POLICY_PATH = ROOT / "docs" / "policy" / "benchmark_suite.md"
 RUST_IMPL_PATH = ROOT / "crates" / "franken-node" / "src" / "tools" / "benchmark_suite.rs"
 RUST_MAIN_PATH = ROOT / "crates" / "franken-node" / "src" / "main.rs"
+RUST_BENCH_HANDLER_PATH = ROOT / "crates" / "franken-node" / "src" / "cli_handlers" / "bench.rs"
 TOOLS_MOD_PATH = ROOT / "crates" / "franken-node" / "src" / "tools" / "mod.rs"
 BENCH_E2E_PATH = ROOT / "crates" / "franken-node" / "tests" / "bench_run_e2e.rs"
 FRANKEN_NODE_CARGO_TOML = ROOT / "crates" / "franken-node" / "Cargo.toml"
@@ -304,10 +305,12 @@ def check_rust_default_cli_uses_measured_provider() -> dict[str, Any]:
         )
     text = RUST_IMPL_PATH.read_text(encoding="utf-8")
     main_text = RUST_MAIN_PATH.read_text(encoding="utf-8")
+    if RUST_BENCH_HANDLER_PATH.is_file():
+        main_text += "\n" + RUST_BENCH_HANDLER_PATH.read_text(encoding="utf-8")
     # Inspect the product command, not a legacy library helper that the CLI
     # might never call. This is a wiring check, not evidence of a measured run.
     handler_match = re.search(
-        r"^fn handle_bench_run\b[\s\S]*?^\}", main_text, re.MULTILINE
+        r"^(?:pub(?:\([^)]*\))?\s+)?fn handle_bench_run\b[\s\S]*?^\}", main_text, re.MULTILINE
     )
     handler = handler_match.group(0) if handler_match else ""
     branches = re.search(

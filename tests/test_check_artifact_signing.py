@@ -185,7 +185,9 @@ class TestCLIPatterns(TestCase):
         self.assertTrue(result["pass"], f"missing CLI patterns: {result.get('missing', [])}")
 
     def test_main_patterns(self) -> None:
-        result = mod.check_content("main", mod.MAIN_PATH, mod.REQUIRED_MAIN_PATTERNS)
+        result = mod.check_content_any(
+            "main", [mod.MAIN_PATH, mod.VERIFY_HANDLER_PATH], mod.REQUIRED_MAIN_PATTERNS
+        )
         self.assertTrue(result["pass"], f"missing main patterns: {result.get('missing', [])}")
 
 

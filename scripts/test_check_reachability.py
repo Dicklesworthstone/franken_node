@@ -305,6 +305,41 @@ def test_self_test_harness_only_modules_are_classified_separately():
         assert census.self_test_only_lines == 1
 
 
+def test_self_test_harness_handlers_in_cli_handlers_are_classified_separately():
+    with tempfile.TemporaryDirectory() as repo:
+        crate = "crate"
+        _write(
+            repo,
+            f"{crate}/src/lib.rs",
+            "pub mod live_mod;\npub mod audit_only_mod;\n",
+        )
+        _write(
+            repo,
+            f"{crate}/src/main.rs",
+            "mod cli_handlers;\nfn main() { cli_handlers::dispatch(); }\n",
+        )
+        _write(
+            repo,
+            f"{crate}/src/cli_handlers/mod.rs",
+            "mod trust_audit;\npub(crate) use trust_audit::*;\npub(crate) fn dispatch() {}\n",
+        )
+        _write(
+            repo,
+            f"{crate}/src/cli_handlers/trust_audit.rs",
+            "pub(crate) fn handle_run() { crate::live_mod::serve(); }\n"
+            "pub(crate) fn handle_trust_governance_audit() { crate::audit_only_mod::synthetic_probe(); }\n",
+        )
+        _write(repo, f"{crate}/src/live_mod.rs", "pub fn serve() {}\n")
+        _write(repo, f"{crate}/src/audit_only_mod.rs", "pub fn synthetic_probe() {}\n")
+
+        census, _ = g.run_census(repo, crate)
+        assert census.islands == []
+        assert census.self_test_harness_handlers == ["handle_trust_governance_audit"]
+        assert [(m.name, m.handlers) for m in census.self_test_only_modules] == [
+            ("audit_only_mod", ["handle_trust_governance_audit"])
+        ]
+
+
 def _run_all() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0
