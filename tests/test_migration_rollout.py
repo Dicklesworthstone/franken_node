@@ -58,6 +58,7 @@ class TestMigrationRollout(unittest.TestCase):
             text=True,
             capture_output=True,
             check=False,
+            timeout=30,
         )
 
     def test_missing_project_path_fails_closed_with_json_envelope(self) -> None:
@@ -87,59 +88,48 @@ class TestMigrationRollout(unittest.TestCase):
         self.assertEqual(data["stage"], "shadow")
         self.assertEqual(data["ramp_pct"], 0)
 
-        # 2a. Leaving Shadow without lockstep evidence fails closed.
-        proc = self.run_rollout([proj, "--action", "promote", "--json"])
-        self.assertNotEqual(proc.returncode, 0)
-        data = json.loads(proc.stdout)
-        self.assertFalse(data.get("ok", True))
-        self.assertIn("requires lockstep evidence", data.get("error", ""))
-
-        # 2b. A forced promotion proceeds but never claims lockstep verification
-        # (bd-reality-20260923-26n9r.16: the flag was previously hard-coded true).
-        proc = self.run_rollout([proj, "--action", "promote", "--force", "--json"])
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["stage"], "canary")
-        self.assertEqual(data["ramp_pct"], 5)
-        self.assertFalse(data["lockstep_verified"])
-        self.assertIn("forced without lockstep evidence", data["message"])
-
-        # 3. Promote Canary -> Ramp
-        proc = self.run_rollout([proj, "--action", "promote", "--json"])
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["stage"], "ramp")
-        self.assertEqual(data["ramp_pct"], 30)
-
-        # 4. Promote Ramp with explicit 100%
-        proc = self.run_rollout([proj, "--action", "promote", "--stage", "ramp", "--ramp-pct", "100", "--json"])
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["stage"], "ramp")
-        self.assertEqual(data["ramp_pct"], 100)
-
-        # 5. Promote Ramp 100% -> Default
-        proc = self.run_rollout([proj, "--action", "promote", "--json"])
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["stage"], "default")
-        self.assertEqual(data["status"], "completed")
-        self.assertEqual(data["ramp_pct"], 100)
-
-        # Verify durable state on disk
+        # A forced promotion grants no evidence for the next transition,
+        # including a percentage change within the same stage.
         state_dir = self.project_path / ".franken-node" / "state" / "rollout"
-        self.assertTrue(state_dir.is_dir())
         state_files = list(state_dir.glob("*.json"))
         self.assertEqual(len(state_files), 1)
+        state = state_files[0]
+        history = []
+        for stage, pct, options in [
+            ("canary", 5, []),
+            ("ramp", 30, []),
+            ("ramp", 100, ["--stage", "ramp", "--ramp-pct", "100"]),
+            ("default", 100, []),
+        ]:
+            with self.subTest(stage=stage, pct=pct):
+                args = [proj, "--action", "promote", *options, "--json"]
+                before = state.read_bytes()
+                refused = self.run_rollout(args)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                error = json.loads(refused.stdout)
+                self.assertFalse(error["ok"])
+                self.assertIn("requires lockstep evidence", error["error"])
+                self.assertEqual(state.read_bytes(), before)
 
-        saved_state = json.loads(state_files[0].read_text(encoding="utf-8"))
-        self.assertEqual(saved_state["current_stage"], "default")
-        self.assertEqual(saved_state["status"], "completed")
-        self.assertGreaterEqual(len(saved_state["history"]), 4)
+                forced = self.run_rollout([*args, "--force"])
+                self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+                data = json.loads(forced.stdout)
+                self.assertTrue(data["ok"])
+                self.assertEqual((data["stage"], data["ramp_pct"]), (stage, pct))
+                self.assertFalse(data["lockstep_verified"])
+                self.assertIn("forced without lockstep evidence", data["message"])
+                status = "completed" if stage == "default" else "active"
+                self.assertEqual(data["status"], status)
+
+                saved = json.loads(state.read_bytes())
+                self.assertEqual((saved["current_stage"], saved["ramp_pct"]), (stage, pct))
+                self.assertEqual(saved["status"], status)
+                self.assertFalse(saved["lockstep_verified"])
+                history.append((stage, pct))
+                self.assertEqual(
+                    [(event["to_stage"], event["ramp_pct"]) for event in saved["history"]],
+                    history,
+                )
 
     def test_rollout_rollback_action(self) -> None:
         if not self.binary.is_file():
@@ -148,7 +138,9 @@ class TestMigrationRollout(unittest.TestCase):
         proj = str(self.project_path)
 
         # Promote to Canary first (forced: no lockstep evidence in this test)
-        self.run_rollout([proj, "--action", "promote", "--force", "--json"])
+        promoted = self.run_rollout([proj, "--action", "promote", "--force", "--json"])
+        self.assertEqual(promoted.returncode, 0, promoted.stdout + promoted.stderr)
+        self.assertEqual(json.loads(promoted.stdout)["stage"], "canary")
 
         # Execute Rollback
         proc = self.run_rollout([proj, "--action", "rollback", "--json"])
