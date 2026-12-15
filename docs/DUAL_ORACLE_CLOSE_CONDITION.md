@@ -9,7 +9,7 @@ This gate enforces the completion close condition for the franken_node platform:
 | Dimension | Owner Track | Description | Artifact |
 |-----------|------------|-------------|----------|
 | L1 Product Oracle | 10.2 | Spec-first compatibility oracle validates product-level semantics against Node/Bun behavior and requires proof-carrying host-effect evidence for first-tranche effects | `artifacts/oracle/l1_product_verdict.json` |
-| L2 Engine-Boundary Oracle | 10.17 | Engine-boundary oracle validates that franken_engine integration points conform to spec | `artifacts/oracle/l2_engine_verdict.json` |
+| L2 Engine-Boundary Oracle | 10.17 | Engine split checks and measured Test262 observations | `artifacts/oracle/l2_engine_boundary_verdict.json` and `artifacts/oracle/l2_engine_verdict.json` |
 | Release Policy Linkage | 10.2 | Policy linkage validates that release gates consume both L1 and L2 verdicts and enforce pass-through | `artifacts/oracle/release_policy_verdict.json` |
 
 ## Gate Logic
@@ -19,7 +19,8 @@ PASS if and only if:
   L1.verdict == "GREEN"
   AND L2.verdict == "GREEN"
   AND release_policy.verdict == "GREEN"
-  AND all three artifacts exist and are well-formed
+  AND both L2 publications agree with the Test262 case log
+  AND all required artifacts exist and are well-formed
   AND the L1 compatibility result contains verified proof-carrying
       EffectReceipt evidence for fs.read, fs.write, and http.request
 
@@ -176,6 +177,32 @@ The producer fails closed (nothing is written) on any lockstep divergence,
 missing bun reference runtime, fallback-runtime engine run, or proof-evidence
 shortfall.
 
+### L2 case log and mirror
+
+The local doctor and Python gate require both L2 files. Only their top-level
+`notes` may differ. The `source_revision` object records the node and engine
+commits. A referenced Test262 summary must agree with both commits, the
+Test262 revision and the pass and failure counts.
+
+Copy `case_log_sha256` from the slice runner's summary into `evidence` in
+both verdicts. It is the lowercase 64-digit SHA-256 of the original JSONL
+bytes, including line endings. Both readers check this hash before counting
+distinct observations. The file limit is 128 MiB. An explicit `--l2-case-log`
+selects the input file and still requires the same hash. A missing file,
+duplicate ID, changed observation or inconsistent total blocks GREEN. The
+signed `/dsr` receipt independently binds the canonical digest of sorted
+observations and the release source pins.
+
+The Python ship gate was compared with `1dec44e19` on 18 local inputs with
+GREEN L1 and release linkage for `bd-reality-20260923-26n9r.51`.
+
+| Result | Cases | Inputs |
+|---|---:|---|
+| Accepted by both | 2 | Valid pair, differing explanatory notes |
+| Accepted only before the fix | 14 | Missing mirror, RED mirror, mirror source drift, mirror hash drift, missing hash, changed hash in both files, one-byte row edit, false counts with a matching hash, source mismatch in summary, missing log, summary count mismatch, wrong dimension, duplicate case, timeout |
+| Accepted only after the fix | 0 | None |
+| Rejected by both | 2 | Missing primary, measured failure declared RED in the fixture |
+
 ## Verdict Artifact Schema
 
 Each oracle dimension produces a verdict artifact:
@@ -297,7 +324,7 @@ In `--release-mode`, release linkage NEVER trusts URL syntax or self-signed keys
    - **L1 (`oracle_l1_case_observations_digest_v1:`)**: Recomputed directly from `compatibility_corpus_results.json` (`per_test_results` `result_digest` + `runtime_observations_digest` + `l1_product_verdict.json` verdict + total/passed/failed counts). Release qualification requires `>= 1,000` cases and triad (`node` + `bun` + `franken-engine-native`) observations.
    - **L2 (`oracle_l2_case_observations_digest_v1:`)**: Recomputed directly from sorted per-case JSONL rows in `artifacts/compat/test262_language_slice_cases.jsonl` (or `--l2-case-log`) cross-checked against `l2_engine_boundary_verdict.json` counts (`tests_passed`, `tests_failed`, `test262_language_slice.*`). Cross-language parity is pinned in both Rust (`dsr_oracle_digests_cross_language_parity_pin_r62`) and Python (`test_dsr_oracle_digests_cross_language_parity_pin_r62`) at `sha256:1cbc121a31c45dfda70e2813b2d3340a665b50b9b9a428f1aed66ea213721694`.
 4. **Honest Authenticated RED Consumption**: When a real `/dsr` run signs and consumes measured RED oracle(s) with matching recomputed digests and honest `verdict: "RED"`, both gates report `consumption_authenticated: true`, `qualifies_for_release: false`, composite verdict `RED`/`FAIL`, and exit code `1`. Any mixed receipt claiming `verdict: "GREEN"` over a RED oracle fails closed (`consumption_authenticated: false`).
-5. **Structured JSONL Audit Log**: Both `scripts/check_oracle_close_condition.py --jsonl-out` and `franken-node doctor close-condition --structured-logs-jsonl` record run ID, attempt, receipt SHA-256, signer key ID, signer ID, recomputed L1/L2 digests, `consumption_authenticated`, `qualifies_for_release`, verdict, and reasons without leaking private key material.
+5. **Structured JSONL audit log**. Use `scripts/check_oracle_close_condition.py --jsonl-out PATH` or `franken-node doctor --structured-logs-jsonl close-condition --json --receipt-signing-key PATH`. Release diagnostics include run ID, attempt, receipt SHA-256, signer key ID, signer ID, recomputed L1/L2 digests, `consumption_authenticated`, `qualifies_for_release`, verdict, and reasons.
 
 #### Old vs. New Release Gate Acceptance Split (`bd-reality-20260923-26n9r.62`)
 

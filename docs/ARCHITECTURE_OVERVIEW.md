@@ -9,7 +9,7 @@
 **Key Stats:**
 - **Language:** Rust 2024 Edition (`nightly-2026-09-21` pinned in `rust-toolchain.toml`, required by `fsqlite-pager` `core_intrinsics`)
 - **Architecture:** 3-kernel design (franken_engine + asupersync + franken_node)
-- **Test Coverage:** 4,876 integration tests (`tests/`, `crates/franken-node/tests/`, `sdk/verifier/tests/`), 25,036 inline `#[test]` cases (behind `--cfg franken_node_inline_tests`), 146 registered cargo-fuzz harnesses, 13 Criterion benchmarks, 446 gate validators (see `docs/claims_manifest.json`)
+- **Test inventory** includes about 5,000 integration and SDK test attributes, 25,000 inline test attributes, 146 cargo-fuzz harnesses and 13 benchmark targets. See the [source census](#test-organization) for scope.
 - **Package:** `frankenengine-node` (binary: `franken-node`)
 
 ## 3-Kernel Architecture
@@ -278,13 +278,18 @@ Every high-impact mutating or authority-bearing CLI/API flow binds explicit capa
 ## Test Infrastructure
 
 ### Test Organization
+
+The 2026-12-14 census counts source attributes and registered targets. Feature
+selection determines which tests actually run. Recompute the counts and compare
+them with the signed snapshot using `python3 scripts/check_claims_manifest.py --ci --check-honesty`.
+
 | Test Type | Count | Location | Purpose |
 |-----------|-------|----------|---------|
-| **Unit Tests** | 25,036 (inline lane) | `crates/franken-node/src/**/*.rs`, `sdk/verifier/src/`, `crates/franken-security-macros/src/` | Module-level validation (compiled under `--cfg franken_node_inline_tests`) |
-| **Integration / Conformance / E2E / Golden Tests** | 4,876 | `tests/**/*.rs`, `crates/franken-node/tests/*.rs`, `sdk/verifier/tests/*.rs` | End-to-end, conformance, metamorphic, security, and golden output verification |
+| **Unit Tests** | 25,120 | `crates/franken-node/src/**/*.rs`, `sdk/verifier/src/`, `crates/franken-security-macros/src/` | Module-level validation. The node library uses `--cfg franken_node_inline_tests`. |
+| **Integration / Conformance / E2E / Golden Tests** | 5,005 | `tests/**/*.rs`, `crates/franken-node/tests/*.rs`, `sdk/verifier/tests/*.rs` | End-to-end, conformance, metamorphic, security, and golden output verification |
 | **Fuzz Harnesses** | 146 registered | `fuzz/fuzz_targets/*.rs` (`fuzz/Cargo.toml`) | Crash detection, parser/verifier round-trip validation |
 | **Benchmarks** | 13 Criterion targets | `crates/franken-node/benches/*.rs` | Microbenchmark and performance regression tracking |
-| **Gate Validators** | 446 scripts | `scripts/check_*.py` | Contract, schema, artifact, and honesty verification |
+| **Gate Validators** | 450 scripts | `scripts/check_*.py` | Contract, schema, artifact, and honesty verification |
 
 ### Cross-Substrate Conformance
 | Component | Location | Purpose |
