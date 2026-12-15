@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import hmac
 import importlib.util
 import json
 import re
@@ -479,13 +480,12 @@ def release_receipt(
                 "qualifies_for_release": dsr_verdict == "GREEN",
             },
         }
-    failing = []
-    if l1_verdict != "GREEN":
-        failing.append("L1_product_oracle")
-    if l2_verdict != "GREEN":
-        failing.append("L2_engine_boundary_oracle")
-    if linkage["verdict"] != "GREEN":
-        failing.append("release_policy_linkage")
+    dimensions = {
+        "L1_product_oracle": l1_verdict,
+        "L2_engine_boundary_oracle": l2_verdict,
+        "release_policy_linkage": linkage["verdict"],
+    }
+    failing = [name for name, verdict in dimensions.items() if verdict != "GREEN"]
     core = {
         "schema_version": "oracle-close-condition-receipt/v1",
         "receipt_path": "artifacts/oracle/close_condition_receipt.json",
@@ -1596,13 +1596,13 @@ class TestReleaseEvidenceBinding:
         assert l2["passed_cases"] == 1
         assert l2["failed_cases"] == 1
         assert l2["verdict"] == "RED"
-        assert (
-            l2["digest"]
-            == "sha256:1cbc121a31c45dfda70e2813b2d3340a665b50b9b9a428f1aed66ea213721694"
+        assert hmac.compare_digest(
+            l2["digest"],
+            "sha256:1cbc121a31c45dfda70e2813b2d3340a665b50b9b9a428f1aed66ea213721694",
         )
-        assert (
-            mod.derive_artifact_signing_key_id(bytes.fromhex(_RELEASE_TEST_PUBLIC_KEY))
-            == _RELEASE_TEST_KEY_ID
+        assert hmac.compare_digest(
+            mod.derive_artifact_signing_key_id(bytes.fromhex(_RELEASE_TEST_PUBLIC_KEY)),
+            _RELEASE_TEST_KEY_ID,
         )
 
     def test_release_mode_accepts_signed_dsr_receipt_and_1000_case_triad(self, tmp_path):

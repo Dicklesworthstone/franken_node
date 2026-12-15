@@ -48,7 +48,8 @@ L1_LOCKSTEP_VERDICT_SCHEMA = "franken-node/l1-lockstep-verdict/v1"
 NVERSION_ORACLE_REPORT_SCHEMA = "nvo-v1.0"
 DEFAULT_CLOSE_RECEIPT = DEFAULT_ARTIFACTS_DIR / "close_condition_receipt.json"
 DEFAULT_DSR_RECEIPT = DEFAULT_ARTIFACTS_DIR / "dsr_release_receipt.json"
-DEFAULT_L2_CASE_LOG = ROOT / "artifacts" / "compat" / "test262_language_slice_cases.jsonl"
+DEFAULT_L2_CASE_LOG_REF = "artifacts/compat/test262_language_slice_cases.jsonl"
+MAX_L2_CASE_LOG_BYTES = 128 << 20
 DEFAULT_SIBLINGS_TSV = ROOT / "packaging" / "source-siblings.tsv"
 SOURCE_REVISION_SCHEMA = "franken-node/source-revision/v1"
 DSR_RELEASE_RECEIPT_SCHEMA = "franken-node/dsr-release-receipt/v1"
@@ -1292,8 +1293,8 @@ def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
     if not case_log_path.is_file():
         raise ValueError(f"L2 case log missing or not a regular file: {case_log_path}")
     with case_log_path.open("rb") as stream:
-        raw = stream.read((128 << 20) + 1)
-    if len(raw) > 128 << 20:
+        raw = stream.read(MAX_L2_CASE_LOG_BYTES + 1)
+    if len(raw) > MAX_L2_CASE_LOG_BYTES:
         raise ValueError("L2 case log exceeds 128 MiB")
     if not hmac.compare_digest(expected, hashlib.sha256(raw).hexdigest()):
         raise ValueError("L2 evidence.case_log_sha256 disagrees with raw case log")
@@ -2109,7 +2110,7 @@ def _validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None
     if not isinstance(evidence, dict):
         raise ValueError("L2 evidence object missing")
     if case_log is None:
-        ref = evidence.get("case_log_ref", "artifacts/compat/test262_language_slice_cases.jsonl")
+        ref = evidence.get("case_log_ref", DEFAULT_L2_CASE_LOG_REF)
         case_log = _l2_evidence_path(artifacts_dir, ref)
     _recompute_l2_observations(data, case_log)
     if "details_ref" not in evidence:
@@ -2133,8 +2134,12 @@ def _validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None
             or not isinstance(provenance, dict) or provenance.get(pin) != expected
         ):
             raise ValueError(f"L2 details missing or inconsistent {pin}")
-    if "case_log_sha256" in details and details["case_log_sha256"] != evidence["case_log_sha256"]:
-        raise ValueError("L2 details case_log_sha256 disagrees with verdict")
+    if "case_log_sha256" in details:
+        pin = details["case_log_sha256"]
+        if not isinstance(pin, str) or not pin.isascii() or not hmac.compare_digest(
+            pin, evidence["case_log_sha256"]
+        ):
+            raise ValueError("L2 details case_log_sha256 disagrees with verdict")
 
 
 def check_dimension(
@@ -2351,7 +2356,7 @@ def _resolve_l2_case_log(artifacts_dir: Path, explicit: Path | None) -> Path:
     doc = json.loads(l2_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or not isinstance(doc.get("evidence"), dict):
         raise ValueError("L2 evidence object missing")
-    ref = doc["evidence"].get("case_log_ref", "artifacts/compat/test262_language_slice_cases.jsonl")
+    ref = doc["evidence"].get("case_log_ref", DEFAULT_L2_CASE_LOG_REF)
     return _l2_evidence_path(artifacts_dir, ref)
 
 

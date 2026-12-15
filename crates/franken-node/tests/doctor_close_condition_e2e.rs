@@ -1,3 +1,4 @@
+use anyhow::Context;
 use assert_cmd::Command;
 use frankenengine_node::ops::close_condition::MAX_CLOSE_CONDITION_CARGO_FILES;
 #[cfg(feature = "engine")]
@@ -756,7 +757,7 @@ fn doctor_parent_json_close_condition_emits_receipt_json_not_human() {
 }
 
 #[test]
-fn doctor_close_condition_requires_trusted_signing_key() {
+fn doctor_close_condition_requires_trusted_signing_key() -> anyhow::Result<()> {
     let root = fixture_root();
     let mut command = Command::cargo_bin("franken-node").expect("franken-node binary");
     let output = command
@@ -771,24 +772,28 @@ fn doctor_close_condition_requires_trusted_signing_key() {
         "doctor close-condition should fail closed without a trusted key"
     );
     // --json failures are the doctor-error-cli envelope on stdout (99b80878b).
-    let error = json_error_message(&output);
+    let error = json_error_message(&output)?;
     assert!(
         error.contains("no signing key was configured"),
         "unexpected error: {error}"
     );
+    Ok(())
 }
 
-fn json_error_message(output: &std::process::Output) -> String {
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "--json failure must be a JSON envelope on stdout: {err}; stdout={} stderr={}",
+fn json_error_message(output: &std::process::Output) -> anyhow::Result<String> {
+    let report: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "Expected a JSON error envelope on stdout. stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         )
-    });
+    })?;
     assert_eq!(report["schema_version"], "franken-node/doctor-error-cli/v1");
     assert_eq!(report["ok"], false);
-    report["error"].as_str().expect("error string").to_string()
+    Ok(report["error"]
+        .as_str()
+        .context("missing error string")?
+        .to_owned())
 }
 
 /// bd-9zrqh: the dual-oracle VERDICT is a diagnostic and must not require
@@ -827,7 +832,8 @@ fn doctor_close_condition_prints_verdict_without_signing_key() {
 }
 
 #[test]
-fn doctor_close_condition_fails_closed_when_release_policy_ci_output_is_missing() {
+fn doctor_close_condition_fails_closed_when_release_policy_ci_output_is_missing()
+-> anyhow::Result<()> {
     let root = fixture_root_with_ci_gate(false);
     let (signing_key_path, _) =
         write_test_signing_key(root.path(), ".franken-node/keys/oracle-close.key", 52);
@@ -858,7 +864,7 @@ fn doctor_close_condition_fails_closed_when_release_policy_ci_output_is_missing(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let error = json_error_message(&output);
+    let error = json_error_message(&output)?;
     assert!(
         error.contains("failed generating close-condition receipt"),
         "unexpected error: {error}"
@@ -882,6 +888,7 @@ fn doctor_close_condition_fails_closed_when_release_policy_ci_output_is_missing(
         !stdout.contains("oracle-close-condition-receipt") && !stdout.contains("\"verdict\""),
         "no receipt or verdict on fail-closed linkage outage: {stdout}"
     );
+    Ok(())
 }
 
 /// Acceptance-bar event stream, PASS arm (bd-f5b04.2.4.1): with parity AND
