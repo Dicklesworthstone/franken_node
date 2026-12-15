@@ -571,11 +571,6 @@ pub(crate) fn handle_migrate_scan_sources(json: bool) -> Result<()> {
 }
 
 pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
-    use connector::activation_pipeline::{
-        ActivationInput, DefaultExecutor, StageExecutor, activate, verify_stage_order,
-    };
-    use connector::device_profile::{DeviceProfile, DeviceProfileRegistry};
-    use connector::error_surface::{ProductSurface, is_registered_product_prefix};
     use supply_chain::migration_kit::{
         Archetype, CompatibilityMapping, MigrationComplexity, MigrationKitEcosystem,
         MigrationPhase, MigrationStep, MkeConfig, StepStatus,
@@ -749,6 +744,89 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         .generate_plan(&kit_id, &args.trace_id)
         .map_err(|err| anyhow::anyhow!("{err}"))?
         .clone();
+
+    // The kit describes an archetype template. Its compatibility mapping is
+    // never a measurement of the caller's application or an activation grant.
+    let self_test = args.project_path.is_none() && args.capsule.is_none();
+    let mut payload = serde_json::json!({
+        "schema_version": "franken-node/migrate-kit-plan-cli/v1",
+        "command": "migrate.kit-plan",
+        "source": source,
+        "evidence_class": match (&args.project_path, &args.capsule) {
+            (Some(_), Some(_)) => "project_scan_and_capsule_analysis",
+            (Some(_), None) => "project_scan",
+            (None, Some(_)) => "capsule_minimization",
+            (None, None) => "synthetic_self_test",
+        },
+        "input_source": if self_test { "archetype_probe" } else { source },
+        "live_state_backed": args.project_path.is_some(),
+        "kit": {
+            "kit_id": plan.kit_id,
+            "archetype": archetype.label(),
+            "kit_version": plan.kit_version,
+            "step_count": plan.steps.len(),
+            "content_hash": plan.content_hash,
+            "source": "archetype_template",
+            "project_coverage_measured": false,
+        },
+        "audit_records": mke.audit_log().len(),
+    });
+    if let Some(inspection) = source_fix_inspection {
+        payload["source_fix_inspection"] = inspection;
+    }
+    let minimized = minimization_report.is_some();
+    if let Some(report) = minimization_report {
+        payload["minimization_report"] = report;
+    }
+    if let Some(written) = minimized_capsule {
+        payload["minimized_capsule"] = written;
+    }
+    let scanned_project = (args.project_path.is_some() || self_test)
+        && add_migration_project_scan(args, &mut payload)?;
+    let ok = if self_test {
+        handle_migrate_kit_preflight_audit(args, archetype, &mut payload)?
+    } else {
+        // Successful inspection does not imply a project is ready to migrate.
+        scanned_project || minimized
+    };
+    payload["ok"] = serde_json::json!(ok);
+    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "migrate kit-plan: source={source} ok={} kit_id={} archetype={} steps={}",
+            ok,
+            plan.kit_id,
+            archetype.label(),
+            plan.steps.len(),
+        );
+        if self_test {
+            println!(
+                "  Self-test preview completed={}",
+                payload["activation_preview"]["completed"]
+            );
+        }
+    }
+    if !ok {
+        if args.json {
+            fail_closed_after_json();
+        }
+        anyhow::bail!("migrate kit-plan failed closed");
+    }
+    Ok(())
+}
+
+fn handle_migrate_kit_preflight_audit(
+    args: &MigrateKitPlanArgs,
+    archetype: supply_chain::migration_kit::Archetype,
+    payload: &mut serde_json::Value,
+) -> Result<bool> {
+    use connector::activation_pipeline::{
+        ActivationInput, DefaultExecutor, StageExecutor, activate, verify_stage_order,
+    };
+    use connector::device_profile::{DeviceProfile, DeviceProfileRegistry};
+    use connector::error_surface::{ProductSurface, is_registered_product_prefix};
 
     let activation_input = ActivationInput {
         connector_id: args.connector_id.clone(),
@@ -937,6 +1015,42 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         && artifact_contract_ok
         && tree_tx_ok;
 
+    payload["activation_preview"] = serde_json::json!({
+        "connector_id": preview_transcript.connector_id,
+        "live_execution": false,
+        "execution_kind": "plan_preflight_validation",
+        "default_executor_fails_closed": default_executor_fails_closed,
+        "completed": preview_transcript.completed,
+        "stage_order_valid": stage_order_valid,
+        "stage_count": preview_transcript.stages.len(),
+    });
+    payload["singularity_pipeline"] = serde_json::json!({
+        "cohort_id": pipeline_state.cohort_id,
+        "stage": pipeline_state.current_stage.label(),
+        "stage_transitions": pipeline_state.stage_history.len(),
+        "receipt_signature_verified": pipeline_receipt_valid,
+        "success_rate": cohort_summary.success_rate,
+    });
+    payload["migration_artifact_contract"] = serde_json::json!({
+        "artifact_schema_version": ref_artifact.schema_version,
+        "artifact_valid": ref_artifact_validation.valid,
+        "artifact_signatures_verified": ref_artifact_sig_ok,
+        "behavioral_certificate_schema_version": ref_bcc.schema_version,
+        "behavioral_certificate_valid": ref_bcc_validation.valid,
+        "behavioral_certificate_signature_verified": ref_bcc_sig_ok,
+    });
+    payload["tree_transaction_audit"] = tree_tx_audit;
+    payload["device_registry"] = serde_json::json!({
+        "registered_devices": device_registry.count(),
+        "cli_error_prefix_registered": cli_prefix_registered,
+    });
+    Ok(ok)
+}
+
+fn add_migration_project_scan(
+    args: &MigrateKitPlanArgs,
+    payload: &mut serde_json::Value,
+) -> Result<bool> {
     let scanner_registry = supply_chain::project_scanner::load_default_registry()?;
     let project_scan = args
         .project_path
@@ -977,64 +1091,12 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
             }
         };
 
-    let mut payload = serde_json::json!({
-        "schema_version": "franken-node/migrate-kit-plan-cli/v1",
-        "command": "migrate.kit-plan",
-        "source": source,
-        "evidence_class": if args.project_path.is_some() {
-            "project_scan_with_preflight_self_test"
-        } else if args.capsule.is_some() {
-            "capsule_minimization_with_preflight_self_test"
-        } else {
-            "synthetic_self_test"
-        },
-        "input_source": if args.capsule.is_some() { source } else { scanner_source },
-        "live_state_backed": args.project_path.is_some(),
-        "ok": ok,
-        "kit": {
-            "kit_id": plan.kit_id,
-            "archetype": archetype.label(),
-            "kit_version": plan.kit_version,
-            "step_count": plan.steps.len(),
-            "content_hash": plan.content_hash,
-        },
-        "activation_preview": {
-            "connector_id": preview_transcript.connector_id,
-            "live_execution": false,
-            "execution_kind": "plan_preflight_validation",
-            "default_executor_fails_closed": default_executor_fails_closed,
-            "completed": preview_transcript.completed,
-            "stage_order_valid": stage_order_valid,
-            "stage_count": preview_transcript.stages.len(),
-        },
-        "singularity_pipeline": {
-            "cohort_id": pipeline_state.cohort_id,
-            "stage": pipeline_state.current_stage.label(),
-            "stage_transitions": pipeline_state.stage_history.len(),
-            "receipt_signature_verified": pipeline_receipt_valid,
-            "success_rate": cohort_summary.success_rate,
-        },
-        "migration_artifact_contract": {
-            "artifact_schema_version": ref_artifact.schema_version,
-            "artifact_valid": ref_artifact_validation.valid,
-            "artifact_signatures_verified": ref_artifact_sig_ok,
-            "behavioral_certificate_schema_version": ref_bcc.schema_version,
-            "behavioral_certificate_valid": ref_bcc_validation.valid,
-            "behavioral_certificate_signature_verified": ref_bcc_sig_ok,
-        },
-        "tree_transaction_audit": tree_tx_audit,
-        "project_scanner": {
-            "source": scanner_source,
-            "registry_entries": scanner_registry.len(),
-            "apis_detected": scanner_apis_detected,
-            "readiness": scanner_readiness,
-            "risk_distribution": scanner_risk,
-        },
-        "device_registry": {
-            "registered_devices": device_registry.count(),
-            "cli_error_prefix_registered": cli_prefix_registered,
-        },
-        "audit_records": mke.audit_log().len(),
+    payload["project_scanner"] = serde_json::json!({
+        "source": scanner_source,
+        "registry_entries": scanner_registry.len(),
+        "apis_detected": scanner_apis_detected,
+        "readiness": scanner_readiness,
+        "risk_distribution": scanner_risk,
     });
     if let Some(scan) = &project_scan {
         // Retain a bounded list from each category so a large set of API
@@ -1156,36 +1218,7 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
             }
         }
     }
-    if let Some(inspection) = source_fix_inspection {
-        payload["source_fix_inspection"] = inspection;
-    }
-    if let Some(report) = minimization_report {
-        payload["minimization_report"] = report;
-    }
-    if let Some(written) = minimized_capsule {
-        payload["minimized_capsule"] = written;
-    }
-
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-    } else {
-        println!(
-            "migrate kit-plan: source={source} ok={} kit_id={} archetype={} steps={} preview_completed={}",
-            ok,
-            plan.kit_id,
-            archetype.label(),
-            plan.steps.len(),
-            preview_transcript.completed
-        );
-    }
-    if !ok {
-        if args.json {
-            fail_closed_after_json();
-        }
-        anyhow::bail!("migrate kit-plan failed closed");
-    }
-    Ok(())
+    Ok(project_scan.is_some())
 }
 
 pub(crate) fn dispatch_migrate_command(sub: MigrateCommand) -> Result<()> {

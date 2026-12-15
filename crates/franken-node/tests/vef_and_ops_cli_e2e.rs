@@ -1052,10 +1052,23 @@ fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
         "project_path",
     );
     assert_eq!(kit_with_proj["project_scanner"]["source"], "project_path");
-    assert_eq!(
-        kit_with_proj["evidence_class"],
-        "project_scan_with_preflight_self_test"
-    );
+    assert_eq!(kit_with_proj["evidence_class"], "project_scan");
+    assert_eq!(kit_with_proj["input_source"], "project_path");
+    assert_eq!(kit_with_proj["kit"]["source"], "archetype_template");
+    assert_eq!(kit_with_proj["kit"]["project_coverage_measured"], false);
+    for field in [
+        "activation_preview",
+        "singularity_pipeline",
+        "migration_artifact_contract",
+        "tree_transaction_audit",
+        "device_registry",
+    ] {
+        assert!(kit.get(field).is_some(), "self-test omitted {field}");
+        assert!(
+            kit_with_proj.get(field).is_none(),
+            "scan fabricated {field}"
+        );
+    }
     assert_eq!(kit_with_proj["live_state_backed"], true);
     assert!(
         kit_with_proj["project_scanner"]["apis_detected"]

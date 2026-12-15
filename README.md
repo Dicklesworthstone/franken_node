@@ -2039,7 +2039,10 @@ and `live_state_backed: false`. Use `migrate kit-plan --project-path .` to scan 
 or supply a pinned capsule for minimization. `ops dgis-fixture-suite` accepts
 `--fixture-file` or `--seed-file` alongside its built-in examples. Both commands
 require `--self-test-fixture` when you supply no input. Explicit inputs take
-precedence and failed reads stop the command.
+precedence and failed reads stop the command. A project scan reports the
+archetype template separately from observed capabilities. Only the explicit
+kit self-test runs the sample activation, cohort, device registration and
+reference signature checks. A successful scan can still find migration blockers.
 
 Add `--structured-logs-jsonl` to these commands or to `bench run` for evidence
 classification and input provenance on stderr. Use `--json` to keep human
