@@ -9350,10 +9350,17 @@ fn has_explicit_engine_override(inputs: &DispatchResolutionInputs<'_>) -> bool {
             .is_some_and(|value| !value.trim().is_empty())
 }
 
-fn captured_output_from(output: Output) -> CapturedProcessOutput {
+fn captured_output_from(stdout: Vec<u8>, stderr: Vec<u8>) -> CapturedProcessOutput {
+    // Both the native decoder and external pipe readers already own the bytes.
+    // Transfer valid UTF-8 directly, retaining replacement characters for
+    // arbitrary binary output from a guest.
+    let decode = |bytes| {
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    };
     CapturedProcessOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stdout: decode(stdout),
+        stderr: decode(stderr),
     }
 }
 
@@ -11140,10 +11147,7 @@ fn decode_failed_guest_output(
             "it exceeded the {NATIVE_SESSION_MAX_GUEST_OUTPUT_BYTES}-byte guest output bound"
         ));
     }
-    Ok(CapturedProcessOutput {
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-    })
+    Ok(captured_output_from(stdout, stderr))
 }
 
 /// Render captured console output into separated stdout/stderr byte streams.
@@ -11166,6 +11170,9 @@ fn render_console_streams(
             ConsoleLevel::Log | ConsoleLevel::Info => &mut stdout,
             ConsoleLevel::Warn | ConsoleLevel::Error => &mut stderr,
         };
+        // A single large message otherwise fills the buffer exactly and
+        // forces a second allocation just to append the newline.
+        sink.reserve(entry.message.len() + 1);
         sink.extend_from_slice(entry.message.as_bytes());
         sink.push(b'\n');
     }
@@ -12726,7 +12733,7 @@ impl EngineDispatcher {
             exit_code,
             terminated_by_signal,
             telemetry: inputs.telemetry,
-            captured_output: captured_output_from(inputs.output),
+            captured_output: captured_output_from(inputs.output.stdout, inputs.output.stderr),
             host_effect_ledger: inputs.host_effect_ledger,
             #[cfg(feature = "engine")]
             runtime_evidence_identity_capture: inputs.runtime_evidence_identity_capture,
@@ -28501,6 +28508,23 @@ exec "$2" pinned-worker-image"#,
         assert_eq!(report.exit_code, None);
         assert!(report.terminated_by_signal);
         assert_eq!(report.captured_output.stderr, "signal");
+    }
+
+    #[test]
+    fn captured_output_reuses_utf8_streams_and_repairs_only_invalid_bytes() {
+        let stdout = "λ\0hello\n".repeat(8192).into_bytes();
+        let stderr = b"warning\n".to_vec();
+        let stdout_ptr = stdout.as_ptr();
+        let stderr_ptr = stderr.as_ptr();
+        let captured = captured_output_from(stdout, stderr);
+        assert_eq!(captured.stdout.as_ptr(), stdout_ptr);
+        assert_eq!(captured.stderr.as_ptr(), stderr_ptr);
+        assert_eq!(captured.stdout, "λ\0hello\n".repeat(8192));
+        assert_eq!(captured.stderr, "warning\n");
+
+        let mixed = captured_output_from(Vec::new(), vec![b'a', 0xff, b'b', 0xe2, 0x82]);
+        assert!(mixed.stdout.is_empty());
+        assert_eq!(mixed.stderr, "a\u{fffd}b\u{fffd}");
     }
 
     #[test]
