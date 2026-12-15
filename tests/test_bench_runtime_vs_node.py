@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import random
 import shutil
@@ -154,6 +155,40 @@ def test_order_statistic_quantile_ci_exact_binomial_coverage():
     assert single["rank_low"] == 1
     assert single["rank_high"] == 1
     assert single["actual_coverage"] == 0.0
+
+
+def test_strict_bun_sample_floor_bounds_the_p99_upper_tail():
+    # Even using the largest observation, a draw from the upper 1% can
+    # be absent. Compare that probability to 1/40 without rounding.
+    n = bench.MIN_P99_RUNS
+    assert 40 * 99**n <= 100**n
+    assert 40 * 99 ** (n - 1) > 100 ** (n - 1)
+    for count in (30, 150):
+        ci = bench.order_statistic_quantile_ci(list(range(count)), 0.99)
+        assert ci["actual_coverage"] < 0.95
+
+
+@pytest.mark.parametrize("percentile", [50, 95, 99])
+@pytest.mark.parametrize("n", [368, 1200])
+def test_order_statistics_match_exact_binomial_tail_counts(n, percentile):
+    # Integer enumeration is independent of the production recurrence.
+    # At 1200 samples even converting the central coefficient to f64 fails.
+    mass = [
+        math.comb(n, k) * percentile**k * (100 - percentile) ** (n - k)
+        for k in range(n + 1)
+    ]
+    total = 100**n
+    samples = [float(i) for i in range(n, 0, -1)]
+    ci = bench.order_statistic_quantile_ci(samples, percentile / 100)
+    lo, hi = ci["rank_low"], ci["rank_high"]
+    assert 1 <= lo < hi <= n
+    assert (ci["ci_low"], ci["ci_high"]) == (lo, hi)
+    # Both ranks use the full available tail budget. Moving either endpoint
+    # inwards by one order statistic would exceed that tail's 2.5% bound.
+    assert 40 * sum(mass[:lo]) <= total < 40 * sum(mass[: lo + 1])
+    assert 40 * sum(mass[hi:]) <= total < 40 * sum(mass[hi - 1 :])
+    assert 40 * sum(mass[lo:hi]) >= 38 * total
+    assert ci["actual_coverage"] == round(sum(mass[lo:hi]) / total, 6)
 
 
 @pytest.mark.skipif(not hasattr(os, "wait4"), reason="POSIX wait4 required for ru_maxrss")

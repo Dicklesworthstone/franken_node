@@ -2050,6 +2050,11 @@ summaries out of the diagnostic stream. For the six-workload runtime comparison,
 `scripts/bench_runtime_vs_node.py --require-faster-than-bun` requires the upper
 95% bootstrap bound on the median time ratio to be strictly below 1.0 against
 live Bun for every workload. The Node acceptance criteria still apply.
+This comparison takes at least 368 measured runs per runtime and workload,
+plus warmups. At that sample size each tail of the p99 order-statistic interval
+has probability at most 2.5% under independent sampling. For a shorter
+exploratory run, use `--require-bun --runs 30` and check
+`warm_dispatch.p99_ci95.actual_coverage` before interpreting the interval.
 
 > [!WARNING]
 > **Fail-closed commands.** `incident replay` and `incident

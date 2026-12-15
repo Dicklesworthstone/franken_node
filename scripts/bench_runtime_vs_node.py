@@ -15,8 +15,9 @@ Rules:
   * A workload PASSes HC-003 only if the upper bound of the 95% bootstrap CI
     of median(franken) / median(node) is <= 1.10.
   * `--require-faster-than-bun` also requires the upper bound against Bun to
-    be strictly below 1.0 on every workload. The signed report keeps the Bun
-    result separate from the HC-003 verdict.
+    be strictly below 1.0 on every workload. It takes at least 368 measured
+    samples per runtime so both p99 interval tails fit their 2.5% budgets.
+    The signed report keeps the Bun result separate from the HC-003 verdict.
   * Each runtime records cold-start latency + RSS, warm-dispatch p50/p95/p99
     with exact distribution-free binomial order-statistic confidence intervals,
     and per-invocation peak RSS (`ru_maxrss` via `os.wait4`).
@@ -60,6 +61,9 @@ RATIO_CEILING = 1.10
 BOOTSTRAP_RESAMPLES = 2000
 BOOTSTRAP_SEED = 20260924
 INTERLEAVE_SEED = 20261118
+# Even the maximum observation misses the population p99 with probability
+# 0.99**n under independent sampling. Warmups and cold starts do not count.
+MIN_P99_RUNS = math.ceil(math.log(0.025) / math.log(0.99))
 RUN_TIMEOUT_SECONDS = 60
 LOOPBACK_PORT_PLACEHOLDER = "__LOOPBACK_PORT__"
 LOOPBACK_RESPONSE_BODY = b"loopback-bench-ok:42"
@@ -229,8 +233,10 @@ def order_statistic_quantile_ci(
     """Exact distribution-free binomial order-statistic CI for quantile q.
 
     For sorted X_(1) <= ... <= X_(n), P(X_(r) <= Q_q <= X_(s)) equals
-    sum_{k=r}^{s-1} C(n, k) q^k (1-q)^(n-k). When n is too small to achieve
-    `confidence`, clamps to [X_(1), X_(n)] and reports exact `actual_coverage`.
+    sum_{k=r}^{s-1} C(n, k) q^k (1-q)^(n-k) for independent draws from a
+    continuous distribution. If one tail cannot meet its probability budget,
+    only that endpoint is clamped to the corresponding sample extreme.
+    `actual_coverage` reports the binomial mass between the chosen ranks.
     """
     if not samples:
         raise ValueError("order_statistic_quantile_ci requires at least one sample")
@@ -253,7 +259,18 @@ def order_statistic_quantile_ci(
             "actual_coverage": 0.0,
         }
 
-    probs = [math.comb(n, k) * (q ** k) * ((1.0 - q) ** (n - k)) for k in range(n + 1)]
+    # Start at a binomial mode and step outwards using adjacent mass ratios.
+    # Relative weights stay at most one, even when C(n, k) overflows a float
+    # or both endpoint probabilities underflow. Normalize once in linear time.
+    mode = min(n, math.floor((n + 1) * q))
+    probs = [0.0] * (n + 1)
+    probs[mode] = 1.0
+    for k in range(mode, 0, -1):
+        probs[k - 1] = probs[k] * (k * (1.0 - q)) / ((n - k + 1) * q)
+    for k in range(mode, n):
+        probs[k + 1] = probs[k] * ((n - k) * q) / ((k + 1) * (1.0 - q))
+    total = math.fsum(probs)
+    probs = [mass / total for mass in probs]
     alpha_half = (1.0 - confidence) / 2.0
 
     # Largest 1-indexed r in [1, n] with P(Q_q < X_(r)) = sum_{k=0}^{r-1} probs[k] <= alpha_half.
@@ -283,7 +300,7 @@ def order_statistic_quantile_ci(
     if r >= s:
         r = max(1, s - 1)
 
-    coverage = max(0.0, min(1.0, sum(probs[r:s])))
+    coverage = max(0.0, min(1.0, math.fsum(probs[r:s])))
     return {
         "estimate": round(estimate, 3),
         "ci_low": round(ordered[r - 1], 3),
@@ -946,7 +963,10 @@ def main() -> int:
     parser.add_argument(
         "--require-faster-than-bun",
         action="store_true",
-        help="require HC-003 and a median ratio CI entirely below 1.0 vs live Bun on all six workloads",
+        help=(
+            "require HC-003 and a median ratio CI entirely below 1.0 vs live Bun "
+            f"on all six workloads (at least {MIN_P99_RUNS} runs per runtime for p99)"
+        ),
     )
     parser.add_argument(
         "--policy", default="balanced", choices=["strict", "balanced", "legacy-risky"]
@@ -986,6 +1006,8 @@ def main() -> int:
         meta = (budgets or {}).get("meta", {})
         runs = max(runs, int(meta.get("min_iterations", 30)))
         warmup = max(warmup, int(meta.get("warmup_iterations", 5)))
+    if args.require_faster_than_bun:
+        runs = max(runs, MIN_P99_RUNS)
 
     if runs < 3:
         parser.error("--runs must be at least 3")
