@@ -1,7 +1,7 @@
 {
   "schema_version": "franken-node/docs-claim-traceability/v1",
   "bead_id": "bd-38hez.8",
-  "generated_at_utc": "2026-06-18T16:28:09Z",
+  "generated_at_utc": "2026-12-16T04:40:49Z",
   "summary": {
     "total_claims": 4,
     "covered": 4,
@@ -17,8 +17,8 @@
       "claim_kind": "current",
       "source": {
         "path": "README.md",
-        "line": 636,
-        "claim_text": "| `franken-node doctor` | Diagnose environment and policy setup. Flags: `--config`, `--profile`, `--policy-activation-input`, `--verbose`, `--json`, `--structured-logs-jsonl`. |"
+        "line": 1164,
+        "claim_text": "| `franken-node doctor` | Local diagnostics: config/profile, close-condition, evidence snapshot, workspace pressure, bwrap. Exits 1 when the overall verdict is `fail` (after printing the full report) and 0 for `pass`/`warn`. Workspace pressure (host load, builds, disk) is advisory in this command and never fails it; `doctor workspace-pressure` gives the full signal. `--policy-activation-input` is a snapshot JSON file (not a live guardrail probe). Flags: `--config`, `--profile`, `--policy-activation-input`, `--verbose`, `--json` (early failures `franken-node/doctor-error-cli/v1`), `--structured-logs-jsonl`, `--screen` (the operator screen: frankentui summary and checks panels, width from `COLUMNS`; excludes `--json`). |"
       },
       "command_surfaces": [
         "franken-node doctor"
@@ -39,9 +39,17 @@
           "evidence_id": "doctor-diagnostics-gate",
           "kind": "gate",
           "coverage": "direct",
-          "status": "fresh",
+          "status": "blocked",
           "path": "tests/test_doctor_command_diagnostics_gate.py",
-          "description": "Checks the doctor diagnostics matrix and command contract artifacts."
+          "description": "Checks the diagnostics matrix. The live policy allow probe on this workspace produced a warning and failed the zero-warning expectation."
+        },
+        {
+          "evidence_id": "doctor-screen-e2e",
+          "kind": "test",
+          "coverage": "direct",
+          "status": "fresh",
+          "path": "crates/franken-node/tests/operator_screens_cli_e2e.rs",
+          "description": "doctor_screen_lists_every_check compares the total and the first five check codes with the JSON report."
         }
       ],
       "classification": "covered",
@@ -52,8 +60,8 @@
       "claim_kind": "current",
       "source": {
         "path": "README.md",
-        "line": 689,
-        "claim_text": "| `franken-node fleet status` | Show policy and quarantine state across nodes. Flags: `--zone`, `--verbose`, `--json`. |"
+        "line": 1409,
+        "claim_text": "| `franken-node fleet status` | Show fleet/quarantine state from the configured store. `activated` is true only when a live coordinator answered. Flags: `--zone`, `--verbose`, `--json`, `--screen` (the operator screen: frankentui summary, node-heartbeat and pending-convergence panels drawn from the same report, width from `COLUMNS`; excludes `--json`). |"
       },
       "command_surfaces": [
         "franken-node fleet status"
@@ -69,6 +77,14 @@
           "status": "fresh",
           "path": "crates/franken-node/tests/fleet_cli_e2e.rs",
           "description": "Covers fleet status JSON and human command behavior."
+        },
+        {
+          "evidence_id": "fleet-screen-e2e",
+          "kind": "test",
+          "coverage": "direct",
+          "status": "fresh",
+          "path": "crates/franken-node/tests/operator_screens_cli_e2e.rs",
+          "description": "Exercises a real fleet store, checks node and quarantine panels, and requires rejection of combined --screen and --json."
         }
       ],
       "classification": "covered",
@@ -79,8 +95,8 @@
       "claim_kind": "current",
       "source": {
         "path": "README.md",
-        "line": 642,
-        "claim_text": "| `franken-node migrate audit <path>` | Inventory migration risk. Flags: `--format` (json\\|text\\|sarif), `--out`. |"
+        "line": 1170,
+        "claim_text": "| `franken-node migrate audit <path>` | Inventory migration risk. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Flags: `--format` (json\\|text\\|sarif), `--json` (alias for `--format json`), `--out`. |"
       },
       "command_surfaces": [
         "franken-node migrate audit"

@@ -9,7 +9,7 @@
 
 | Claim | Source | Classification | Direct | Proxy | Required Action |
 |---|---|---:|---:|---:|---|
-| `DOC-CLI-DOCTOR-POLICY` | `README.md` | `covered` | `2` | `0` | `none` |
-| `DOC-CLI-FLEET-STATUS` | `README.md` | `covered` | `1` | `0` | `none` |
+| `DOC-CLI-DOCTOR-POLICY` | `README.md` | `covered` | `3` | `0` | `none` |
+| `DOC-CLI-FLEET-STATUS` | `README.md` | `covered` | `2` | `0` | `none` |
 | `DOC-CLI-MIGRATE-AUDIT` | `README.md` | `covered` | `2` | `0` | `none` |
 | `DOC-CLI-VERIFY-RELEASE` | `docs/policy/artifact_signing_verification.md` | `covered` | `2` | `0` | `none` |

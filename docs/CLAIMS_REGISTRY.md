@@ -397,8 +397,9 @@ Each claim entry uses this structure:
 - **Claim**: Roughly 30k `#[test]` attributes across inline
   `#[cfg(test)]` modules (behind `--cfg franken_node_inline_tests`) and the
   workspace integration/conformance/e2e/SDK test trees.
-- **Evidence artifact**: The 2026-12-11 signed [honesty manifest](honesty_manifest.json)
-  records 4,876 integration and SDK test attributes and 25,037 inline.
+- **Evidence artifact**: [`docs/honesty_manifest.json`](honesty_manifest.json)
+- **Census history**: The signed manifest from 2026-12-11 records
+  4,876 integration and SDK test attributes and 25,037 inline.
   The 2026-12-14 source census found 5,005 and 25,120 respectively.
 - **Verification command**:
   `python3 scripts/check_claims_manifest.py --ci --check-honesty`
