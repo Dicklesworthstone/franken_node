@@ -92,7 +92,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Dicklesworthstone/franken_engine
-          ref: eb987a52504391dab0407ef641c6d49dcc24ed6e
+          ref: 2b8f9e1dd9f89d8cba8721243405c020555679ad
           path: franken_engine
           persist-credentials: false
       - uses: actions/setup-node@v4
