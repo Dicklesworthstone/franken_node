@@ -10,6 +10,9 @@ use frankenengine_node::tools::operator_screens::{
     FleetScreenConvergence, FleetScreenModel, FleetScreenNode, render_fleet_screen,
 };
 
+#[path = "../../../tests/tui/frankentui_snapshots.rs"]
+mod frankentui_snapshots;
+
 fn cli(workspace: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_franken-node"))
         .current_dir(workspace)
@@ -238,7 +241,7 @@ fn operator_console_interactive_event_loop_updates_tabs_filters_reprobes_and_qui
         .expect("spawn interactive operator-console");
     {
         let stdin = child.stdin.as_mut().expect("child stdin");
-        writeln!(stdin, "tab\nr\nresize:110x28\nq").expect("write stdin events");
+        writeln!(stdin, "tab\nr\nresize:110x28\nq,never-read").expect("write stdin events");
     }
     let interactive = child.wait_with_output().expect("wait interactive console");
     assert!(
@@ -260,4 +263,44 @@ fn operator_console_interactive_event_loop_updates_tabs_filters_reprobes_and_qui
     let stderr = String::from_utf8_lossy(&interactive.stderr);
     assert!(stderr.contains("FTUI_OPERATOR_CONSOLE_FRAME"), "{stderr}");
     assert!(stderr.contains("FTUI_OPERATOR_CONSOLE_QUIT"), "{stderr}");
+    let frames: Vec<_> = stderr
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("frame JSONL"))
+        .collect();
+    let steps = irep["simulation"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 4);
+    assert_eq!(frames.len(), steps.len());
+    assert_eq!(irep["simulation"]["frame_count"], 5);
+    let mut total = 0;
+    for (i, token) in ["tab", "r", "resize:110x28", "q"].iter().enumerate() {
+        let log = &frames[i];
+        let step = &steps[i];
+        assert_eq!(log["token"], *token);
+        assert_eq!(log["step_index"], i);
+        assert_eq!(log["running"], *token != "q");
+        assert_eq!(
+            log["event_code"],
+            if *token == "q" {
+                "FTUI_OPERATOR_CONSOLE_QUIT"
+            } else {
+                "FTUI_OPERATOR_CONSOLE_FRAME"
+            }
+        );
+        for key in [
+            "step_index",
+            "active_tab",
+            "filter",
+            "scroll_offset",
+            "visible_rows",
+            "changed_cells",
+            "diff_runs",
+            "running",
+        ] {
+            assert_eq!(log[key], step[key], "frame {i} field {key}");
+        }
+        total += step["changed_cells"].as_u64().unwrap();
+    }
+    assert_eq!(steps[2]["changed_cells"], 110 * 28);
+    assert_eq!(steps[2]["diff_runs"], 28);
+    assert_eq!(irep["simulation"]["total_changed_cells"], total);
 }

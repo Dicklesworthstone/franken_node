@@ -4244,7 +4244,7 @@ pub struct OpsOperatorConsoleArgs {
     #[arg(long, default_value_t = 100)]
     pub width: u16,
 
-    /// Console frame height in rows (clamped to `>= 12`).
+    /// Console height in rows (minimum 12, capped at 1,048,576 cells per frame including resizes).
     #[arg(long, default_value_t = 26)]
     pub height: u16,
 

@@ -10,7 +10,7 @@
 use frankentui::core::geometry::Rect;
 use frankentui::layout::{Constraint, Flex};
 use frankentui::render::buffer::Buffer;
-use frankentui::render::diff::BufferDiff;
+use frankentui::render::diff::{BufferDiff, ChangeRun};
 use frankentui::render::frame::Frame;
 use frankentui::render::grapheme_pool::GraphemePool;
 use frankentui::runtime::simulator::ProgramSimulator;
@@ -28,6 +28,19 @@ pub const MIN_SCREEN_WIDTH: u16 = 60;
 pub const DEFAULT_SCREEN_WIDTH: u16 = 100;
 /// Rows shown per table before the screen reports how many were omitted.
 pub const MAX_TABLE_ROWS: usize = 200;
+/// Bound the dense cell allocation even for dimensions supplied by stdin.
+/// A console keeps its columns, while a panel keeps all of its bounded rows.
+const MAX_FRAME_CELLS: usize = 1 << 20;
+
+fn bounded_axis(requested: u16, other: u16) -> u16 {
+    let limit = MAX_FRAME_CELLS / usize::from(other.max(1));
+    requested.min(u16::try_from(limit).unwrap_or(u16::MAX))
+}
+
+fn console_dimensions(width: u16, height: u16) -> (u16, u16) {
+    let width = width.max(MIN_SCREEN_WIDTH);
+    (width, bounded_axis(height.max(MIN_CONSOLE_HEIGHT), width))
+}
 
 /// One node as the fleet store reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,11 +105,11 @@ impl DoctorScreenModel {
 /// Lay out `panels` top to bottom, each a fixed number of rows, render each
 /// into its area of one frame, and return the frame as text.
 fn render_panels(width: u16, panels: &[(u16, &dyn Widget)]) -> String {
-    let width = width.max(MIN_SCREEN_WIDTH);
     let height = panels
         .iter()
         .fold(0_u16, |total, (rows, _)| total.saturating_add(*rows))
         .max(1);
+    let width = bounded_axis(width.max(MIN_SCREEN_WIDTH), height);
     let mut pool = GraphemePool::new();
     let mut frame = Frame::new(width, height, &mut pool);
     let areas = Flex::vertical()
@@ -105,21 +118,7 @@ fn render_panels(width: u16, panels: &[(u16, &dyn Widget)]) -> String {
     for ((_, widget), area) in panels.iter().zip(areas.iter()) {
         widget.render(*area, &mut frame);
     }
-    let buffer = &frame.buffer;
-    let mut lines = Vec::with_capacity(usize::from(height));
-    for y in 0..buffer.height() {
-        let mut line = String::with_capacity(usize::from(width));
-        for x in 0..buffer.width() {
-            line.push(
-                buffer
-                    .get(x, y)
-                    .and_then(|cell| cell.content.as_char())
-                    .unwrap_or(' '),
-            );
-        }
-        lines.push(line.trim_end().to_string());
-    }
-    lines.join("\n")
+    buffer_to_string(&frame.buffer)
 }
 
 /// Bounded table rows plus an "omitted" note when the list was cut.
@@ -462,8 +461,7 @@ impl OperatorConsoleModel {
 
     #[must_use]
     pub fn with_dimensions(mut self, width: u16, height: u16) -> Self {
-        self.width = width.max(MIN_SCREEN_WIDTH);
-        self.height = height.max(MIN_CONSOLE_HEIGHT);
+        (self.width, self.height) = console_dimensions(width, height);
         self
     }
 
@@ -545,8 +543,7 @@ impl Model for OperatorConsoleModel {
                 Cmd::none()
             }
             OperatorConsoleMsg::Resize { width, height } => {
-                self.width = width.max(MIN_SCREEN_WIDTH);
-                self.height = height.max(MIN_CONSOLE_HEIGHT);
+                (self.width, self.height) = console_dimensions(width, height);
                 Cmd::none()
             }
             OperatorConsoleMsg::RefreshRequested => {
@@ -765,20 +762,22 @@ impl Model for OperatorConsoleModel {
 /// Convert a rendered [`Buffer`] into trimmed newline-joined text.
 #[must_use]
 pub fn buffer_to_string(buffer: &Buffer) -> String {
-    let mut lines = Vec::with_capacity(usize::from(buffer.height()));
+    let mut text = String::with_capacity(buffer.cells().len());
+    let mut line = String::with_capacity(usize::from(buffer.width()));
     for y in 0..buffer.height() {
-        let mut line = String::with_capacity(usize::from(buffer.width()));
-        for x in 0..buffer.width() {
-            line.push(
-                buffer
-                    .get(x, y)
-                    .and_then(|cell| cell.content.as_char())
-                    .unwrap_or(' '),
-            );
+        if y != 0 {
+            text.push('\n');
         }
-        lines.push(line.trim_end().to_string());
+        line.clear();
+        line.extend(
+            buffer
+                .row_cells(y)
+                .iter()
+                .map(|cell| cell.content.as_char().unwrap_or(' ')),
+        );
+        text.push_str(line.trim_end());
     }
-    lines.join("\n")
+    text
 }
 
 /// Parse one symbolic key/event token (`tab`, `1`, `2`, `f`, `j`, `k`, `g`, `r`, `tick`, `q`, `resize:110x28`).
@@ -851,6 +850,123 @@ pub struct OperatorConsoleSimulationReport {
     pub final_screen: String,
 }
 
+/// Stateful renderer shared by the scripted, live stdin and library paths.
+/// The simulator dispatches events. Rendering directly into a pair of frames
+/// keeps the exact diffs and event history without retaining every screen.
+pub struct OperatorConsoleSession {
+    sim: ProgramSimulator<OperatorConsoleModel>,
+    pool: GraphemePool,
+    current: Buffer,
+    spare: Option<Buffer>,
+    diff: BufferDiff,
+    runs: Vec<ChangeRun>,
+    steps: Vec<OperatorConsoleStepFrame>,
+    total_changed_cells: usize,
+}
+
+impl OperatorConsoleSession {
+    #[must_use]
+    pub fn new(model: OperatorConsoleModel, width: u16, height: u16) -> Self {
+        let mut sim = ProgramSimulator::new(model.with_dimensions(width, height));
+        sim.init();
+        let mut pool = GraphemePool::new();
+        let current = {
+            let mut frame = Frame::new(sim.model().width, sim.model().height, &mut pool);
+            sim.model().view(&mut frame);
+            frame.buffer
+        };
+        Self {
+            sim,
+            pool,
+            current,
+            spare: None,
+            diff: BufferDiff::new(),
+            runs: Vec::new(),
+            steps: Vec::new(),
+            total_changed_cells: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.sim.is_running()
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &OperatorConsoleModel {
+        self.sim.model()
+    }
+
+    pub fn replace_snapshots(&mut self, doctor: DoctorScreenModel, fleet: FleetScreenModel) {
+        self.sim.model_mut().replace_snapshots(doctor, fleet);
+    }
+
+    /// Record one event, including the final quit frame. CLI callers supply
+    /// the original key token for the existing JSON and JSONL labels.
+    pub fn step(&mut self, event: Event, token: Option<&str>) -> Option<&OperatorConsoleStepFrame> {
+        if !self.sim.is_running() {
+            return None;
+        }
+        let mut event_label = event.event_type_label().to_string();
+        if let Some(token) = token {
+            event_label.push(':');
+            event_label.push_str(token);
+        }
+        self.sim.inject_event(event);
+        let model = self.sim.model();
+        let (width, height) = (model.width, model.height);
+        let same_size = |b: &Buffer| b.width() == width && b.height() == height;
+        let mut frame = if let Some(mut buffer) = self.spare.take().filter(same_size) {
+            buffer.reset_for_frame();
+            Frame::from_buffer(buffer, &mut self.pool)
+        } else {
+            Frame::new(width, height, &mut self.pool)
+        };
+        model.view(&mut frame);
+        let (changed_cells, diff_runs) = if same_size(&self.current) {
+            self.diff.compute_into(&self.current, &frame.buffer);
+            self.diff.runs_into(&mut self.runs);
+            (self.diff.len(), self.runs.len())
+        } else {
+            (frame.buffer.cells().len(), usize::from(height))
+        };
+        self.total_changed_cells = self.total_changed_cells.saturating_add(changed_cells);
+        self.spare = Some(std::mem::replace(&mut self.current, frame.buffer));
+        self.steps.push(OperatorConsoleStepFrame {
+            step_index: self.steps.len(),
+            event_label,
+            active_tab: model.active_tab,
+            filter: model.filter,
+            scroll_offset: model.scroll_offset,
+            visible_rows: model.visible_row_total(),
+            changed_cells,
+            diff_runs,
+            running: self.sim.is_running(),
+        });
+        self.steps.last()
+    }
+
+    #[must_use]
+    pub fn finish(self) -> OperatorConsoleSimulationReport {
+        let model = self.sim.model();
+        OperatorConsoleSimulationReport {
+            initialized: model.initialized,
+            running_at_end: self.sim.is_running(),
+            quit_requested: model.quit_requested,
+            active_tab: model.active_tab,
+            filter: model.filter,
+            scroll_offset: model.scroll_offset,
+            events_processed: model.events_processed,
+            refreshes_requested: model.refreshes_requested,
+            ticks_observed: model.ticks_observed,
+            frame_count: self.steps.len() + 1,
+            total_changed_cells: self.total_changed_cells,
+            steps: self.steps,
+            final_screen: buffer_to_string(&self.current),
+        }
+    }
+}
+
 /// Execute [`OperatorConsoleModel`] through [`ProgramSimulator`] with exact [`BufferDiff`] cell accounting.
 #[must_use]
 pub fn run_operator_console_simulation(
@@ -859,65 +975,13 @@ pub fn run_operator_console_simulation(
     width: u16,
     height: u16,
 ) -> OperatorConsoleSimulationReport {
-    let w = width.max(MIN_SCREEN_WIDTH);
-    let h = height.max(MIN_CONSOLE_HEIGHT);
-    let mut sim = ProgramSimulator::new(model.with_dimensions(w, h));
-    sim.init();
-    let mut prev_buffer = sim.capture_frame(w, h).clone();
-    let mut steps = Vec::with_capacity(events.len());
-    let mut total_changed_cells = 0_usize;
-
-    for (idx, event) in events.iter().enumerate() {
-        if !sim.is_running() {
+    let mut session = OperatorConsoleSession::new(model, width, height);
+    for event in events {
+        if session.step(event.clone(), None).is_none() {
             break;
         }
-        sim.inject_event(event.clone());
-        let cur_w = sim.model().width;
-        let cur_h = sim.model().height;
-        let next_buffer = sim.capture_frame(cur_w, cur_h).clone();
-        let (changed_cells, diff_runs) = if prev_buffer.width() == next_buffer.width()
-            && prev_buffer.height() == next_buffer.height()
-        {
-            let diff = BufferDiff::compute(&prev_buffer, &next_buffer);
-            (diff.len(), diff.runs().len())
-        } else {
-            (
-                usize::from(next_buffer.width()) * usize::from(next_buffer.height()),
-                usize::from(next_buffer.height()),
-            )
-        };
-        total_changed_cells = total_changed_cells.saturating_add(changed_cells);
-        prev_buffer = next_buffer;
-        steps.push(OperatorConsoleStepFrame {
-            step_index: idx,
-            event_label: event.event_type_label().to_string(),
-            active_tab: sim.model().active_tab,
-            filter: sim.model().filter,
-            scroll_offset: sim.model().scroll_offset,
-            visible_rows: sim.model().visible_row_total(),
-            changed_cells,
-            diff_runs,
-            running: sim.is_running(),
-        });
     }
-
-    let final_screen = buffer_to_string(&prev_buffer);
-    let m = sim.model();
-    OperatorConsoleSimulationReport {
-        initialized: m.initialized,
-        running_at_end: sim.is_running(),
-        quit_requested: m.quit_requested,
-        active_tab: m.active_tab,
-        filter: m.filter,
-        scroll_offset: m.scroll_offset,
-        events_processed: m.events_processed,
-        refreshes_requested: m.refreshes_requested,
-        ticks_observed: m.ticks_observed,
-        frame_count: sim.frame_count(),
-        total_changed_cells,
-        steps,
-        final_screen,
-    }
+    session.finish()
 }
 
 #[cfg(test)]
@@ -1021,6 +1085,108 @@ mod tests {
         let screen = render_doctor_screen(&model, 100);
         assert!(screen.contains("pass 1  warn 1  fail 0"), "{screen}");
         assert!(screen.contains("DR-SECURITY-013"), "{screen}");
+    }
+
+    #[test]
+    fn operator_console_bounds_initial_and_resized_frames_before_allocation() {
+        assert_eq!(
+            console_dimensions(0, 0),
+            (MIN_SCREEN_WIDTH, MIN_CONSOLE_HEIGHT)
+        );
+        assert_eq!(console_dimensions(1024, 1024), (1024, 1024));
+        assert_eq!(console_dimensions(1024, 1025), (1024, 1024));
+        let doctor = DoctorScreenModel {
+            overall_status: "pass".into(),
+            profile: "strict".into(),
+            checks: vec![],
+        };
+        let mut model =
+            OperatorConsoleModel::new(doctor, fleet_model()).with_dimensions(u16::MAX, u16::MAX);
+        assert_eq!((model.width, model.height), (u16::MAX, 16));
+        let resize = parse_console_key_token("resize:512x65535").unwrap();
+        let _ = model.update(resize.into());
+        assert_eq!((model.width, model.height), (512, 2048));
+        assert!(parse_console_key_token("resize:65536x1").is_err());
+        assert!(parse_console_key_token("resize:1x-1").is_err());
+    }
+
+    #[test]
+    fn operator_console_reuses_two_buffers_and_matches_every_simulator_frame() {
+        let doctor = DoctorScreenModel {
+            overall_status: "warn".into(),
+            profile: "balanced".into(),
+            checks: (0..25)
+                .map(|index| DoctorScreenCheck {
+                    status: ["pass", "warn", "fail"][index % 3].into(),
+                    code: format!("DR-{index:04}"),
+                    scope: "storage".into(),
+                    message: format!("health check {index} — café"),
+                })
+                .collect(),
+        };
+        let model = OperatorConsoleModel::new(doctor.clone(), fleet_model());
+        let mut reference = ProgramSimulator::new(model.clone().with_dimensions(80, 24));
+        reference.init();
+        let mut session = OperatorConsoleSession::new(model, 80, 24);
+        let mut previous = reference.capture_frame(80, 24).clone();
+        assert_eq!(session.current.cells(), previous.cells());
+        let mut addresses = std::collections::BTreeSet::new();
+        let mut changed = 0;
+        let inputs =
+            "down,j,f,tab,tick,k,home,doctor,refresh,resize:105x27,f,fleet,resize:80x24,tab,tick,q";
+        for (i, token) in inputs.split(',').enumerate() {
+            if token == "refresh" {
+                let mut fresh = doctor.clone();
+                fresh.checks.clear();
+                session.replace_snapshots(fresh.clone(), fleet_model());
+                reference
+                    .model_mut()
+                    .replace_snapshots(fresh, fleet_model());
+            }
+            let event = parse_console_key_token(token).unwrap();
+            reference.inject_event(event.clone());
+            let width = reference.model().width;
+            let height = reference.model().height;
+            let expected = reference.capture_frame(width, height);
+            let (cells, runs) = if previous.width() == width && previous.height() == height {
+                let diff = BufferDiff::compute(&previous, expected);
+                (diff.len(), diff.runs().len())
+            } else {
+                (
+                    usize::from(width) * usize::from(height),
+                    usize::from(height),
+                )
+            };
+            let step = session.step(event, Some(token)).unwrap();
+            assert_eq!(step.step_index, i);
+            assert_eq!(
+                (step.changed_cells, step.diff_runs),
+                (cells, runs),
+                "{token}"
+            );
+            assert_eq!(session.current.cells(), expected.cells(), "{token}");
+            assert_eq!(
+                session.sim.frame_count(),
+                0,
+                "retained a screen for {token}"
+            );
+            if i < 9 {
+                addresses.insert(session.current.cells().as_ptr());
+            }
+            changed += cells;
+            previous = expected.clone();
+        }
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(session.model(), reference.model());
+        assert!(session.step(Event::Tick, None).is_none());
+        let report = session.finish();
+        assert_eq!(report.frame_count, reference.frame_count());
+        assert_eq!(report.total_changed_cells, changed);
+        assert_eq!(report.steps.len() + 1, report.frame_count);
+        assert!(report.quit_requested);
+        assert!(!report.running_at_end);
+        assert_eq!(report.final_screen.lines().count(), 24);
+        assert!(report.final_screen.contains("(no matching checks)"));
     }
 
     #[test]

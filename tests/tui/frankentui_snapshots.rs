@@ -1,12 +1,10 @@
 //! bd-1719: deterministic snapshot and interaction replay tests for frankentui-backed surfaces.
 //!
-//! These tests are intentionally headless and deterministic:
-//! - fixed terminal dimensions (80x24)
-//! - fixed seed marker
-//! - canonical string snapshots stored under fixtures/tui/snapshots
+//! Compare actual CLI output with a complete 80x24 screen. The historical
+//! fixtures separately describe component assignments and interaction
+//! examples. Their eight-digit identifiers are not rendered frame hashes.
 
-#![allow(unused)]
-
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -14,6 +12,8 @@ use std::path::PathBuf;
 const SNAPSHOT_DIR: &str = "fixtures/tui/snapshots";
 const DIMENSIONS: &str = "80x24";
 const SEED: &str = "bd-1719";
+const INVENTORY: &str = include_str!("../../artifacts/10.16/frankentui_surface_inventory.csv");
+const REPORT: &str = include_str!("../../artifacts/10.16/frankentui_snapshot_report.json");
 
 const INVENTORY_SURFACES: &[&str] = &[
     "cli_command_output",
@@ -81,9 +81,9 @@ const NAVIGATION_EVENTS: &[InteractionEvent] = &[
     InteractionEvent::Up,
     InteractionEvent::Tab,
 ];
-const CONFIRMATION_EVENTS: &[InteractionEvent] =
-    &[InteractionEvent::Down, InteractionEvent::Enter];
-const CANCELLATION_EVENTS: &[InteractionEvent] = &[InteractionEvent::Escape, InteractionEvent::CtrlC];
+const CONFIRMATION_EVENTS: &[InteractionEvent] = &[InteractionEvent::Down, InteractionEvent::Enter];
+const CANCELLATION_EVENTS: &[InteractionEvent] =
+    &[InteractionEvent::Escape, InteractionEvent::CtrlC];
 const SCROLLING_EVENTS: &[InteractionEvent] = &[
     InteractionEvent::PageDown,
     InteractionEvent::PageDown,
@@ -122,7 +122,9 @@ const REPLAY_SCRIPTS: &[ReplayScript] = &[
 ];
 
 fn fixture_path(snapshot_name: &str) -> PathBuf {
-    let mut path = PathBuf::from(SNAPSHOT_DIR);
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(SNAPSHOT_DIR);
     path.push(format!("{snapshot_name}.snap"));
     path
 }
@@ -131,28 +133,6 @@ fn read_fixture(snapshot_name: &str) -> String {
     let path = fixture_path(snapshot_name);
     fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed reading snapshot fixture {}: {e}", path.display()))
-}
-
-fn render_surface_snapshot(surface_name: &str) -> String {
-    let (component, checksum) = match surface_name {
-        "cli_command_output" => ("CommandSurface", "4d9ef76c"),
-        "main_panel_render" => ("Panel", "a51c1a6f"),
-        "main_table_render" => ("Table", "5f6f436c"),
-        "main_status_bar" => ("StatusBar", "64bd157f"),
-        "correctness_alert" => ("AlertBanner", "6a75dd9e"),
-        "boundary_alert" => ("AlertBanner", "d4128c4f"),
-        "boundary_table" => ("Table", "dd8d3af4"),
-        "evidence_status_bar" => ("StatusBar", "3da165f0"),
-        "evidence_table" => ("Table", "36f68532"),
-        "ledger_log_stream" => ("LogStreamPanel", "e3f4180d"),
-        "replay_diff_panel" => ("DiffPanel", "fbe9c8d9"),
-        "replay_alert" => ("AlertBanner", "3c3205ba"),
-        other => panic!("unknown surface `{other}`"),
-    };
-
-    format!(
-        "SURFACE: {surface_name}\nCOMPONENT: {component}\nDIMENSIONS: {DIMENSIONS}\nSEED: {SEED}\nSTATE: stable\nCHECKSUM: {checksum}\n"
-    )
 }
 
 fn apply_event(state: &mut ReplayState, event: InteractionEvent) {
@@ -206,16 +186,55 @@ fn render_replay_snapshot(script: &ReplayScript) -> String {
     )
 }
 
-fn assert_surface_snapshot(surface_name: &str) {
-    let expected = read_fixture(surface_name);
-    let actual = render_surface_snapshot(surface_name);
+fn assert_surface_snapshot(surface_name: &str, test_name: &str) {
+    let columns = INVENTORY
+        .lines()
+        .skip(1)
+        .map(|line| line.splitn(6, ',').collect::<Vec<_>>())
+        .find(|fields| fields.get(1) == Some(&surface_name))
+        .expect("surface listed in the migration inventory");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(columns[0]);
+    assert!(source.is_file(), "missing source for {surface_name}");
+    assert_eq!(columns[2], "complete");
+    let fixture = read_fixture(surface_name);
+    let (descriptor, identifier) = fixture.split_once("CHECKSUM: ").unwrap();
     assert_eq!(
-        actual, expected,
-        "snapshot mismatch for surface `{surface_name}`"
+        descriptor,
+        format!(
+            "SURFACE: {surface_name}\nCOMPONENT: {}\nDIMENSIONS: {DIMENSIONS}\nSEED: {SEED}\nSTATE: stable\n",
+            columns[3]
+        )
     );
+    assert_eq!(identifier.trim_end().len(), 8);
+    assert!(identifier.trim_end().bytes().all(|b| b.is_ascii_hexdigit()));
+    let report: serde_json::Value = serde_json::from_str(REPORT).unwrap();
+    let row = report["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["surface_name"] == surface_name)
+        .expect("surface has an entry in the published snapshot report");
+    assert_eq!(row["test_name"], test_name);
+    assert_eq!(
+        row["baseline_path"],
+        format!("{SNAPSHOT_DIR}/{surface_name}.snap")
+    );
+    assert_eq!(row["status"], "pass");
+    assert!(row["diff_path"].is_null());
 }
 
 fn assert_replay_snapshot(script: &ReplayScript) {
+    let report: serde_json::Value = serde_json::from_str(REPORT).unwrap();
+    let row = report["interaction_replays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["replay_name"] == script.replay_name)
+        .expect("interaction listed in the published report");
+    assert_eq!(row["pattern"], script.pattern);
+    assert_eq!(row["steps_count"], script.events.len());
+    assert_eq!(row["status"], "pass");
+    assert_eq!(row["final_snapshot_match"], true);
     let expected = read_fixture(script.expected_snapshot);
     let actual = render_replay_snapshot(script);
     assert_eq!(
@@ -229,7 +248,7 @@ macro_rules! snapshot_test {
     ($test_name:ident, $surface_name:literal) => {
         #[test]
         fn $test_name() {
-            assert_surface_snapshot($surface_name);
+            assert_surface_snapshot($surface_name, stringify!($test_name));
         }
     };
 }
@@ -269,9 +288,33 @@ fn replay_scrolling_cycle_matches_snapshot() {
 
 #[test]
 fn all_inventory_surfaces_have_snapshot_tests() {
-    let listed = INVENTORY_SURFACES.iter().copied().collect::<BTreeSet<_>>();
+    let listed = INVENTORY
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').nth(1).unwrap())
+        .collect::<BTreeSet<_>>();
     let actual = INVENTORY_SURFACES.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(listed, actual);
+    assert_eq!(listed.len(), INVENTORY.lines().skip(1).count());
+    let report: serde_json::Value = serde_json::from_str(REPORT).unwrap();
+    assert_eq!(report["snapshots"].as_array().unwrap().len(), listed.len());
+    assert_eq!(report["terminal"]["seed"], SEED);
+    assert_eq!(report["terminal"]["width"], 80);
+    assert_eq!(report["terminal"]["height"], 24);
+    let mut digest = Sha256::new();
+    let mut files = listed;
+    files.extend(REPLAY_SCRIPTS.iter().map(|script| script.expected_snapshot));
+    for name in files {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(fs::read(fixture_path(name)).unwrap());
+    }
+    // Pin the original sixteen fixtures verbatim, including the opaque
+    // component identifiers. The live render assertion below is separate.
+    assert_eq!(
+        hex::encode(digest.finalize()),
+        "7aa6ab60485c7eb332d4153a7a568474d94725d8104a2ca607e421d4bc80b5ac"
+    );
 }
 
 #[test]
@@ -284,4 +327,66 @@ fn mandatory_interaction_patterns_are_covered() {
         .into_iter()
         .collect::<BTreeSet<_>>();
     assert_eq!(patterns, required);
+}
+
+#[test]
+fn operator_console_fleet_screen_matches_in_json_and_plain_text() {
+    // The empty initialized fleet has no timestamps or machine-specific
+    // diagnostics. Keep the whole final frame, including every blank row.
+    const SCREEN: &str =
+        "┌ franken-node operator console (frankentui::Model) ───────────────────────────┐
+│ 1:doctor   [2:FLEET*]  |  filter=all  scroll=0  events=3  refreshes=0        │
+│keys: Tab/1/2 switch  f filter  j/k scroll  g top  r refresh  q quit          │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ fleet: zone all ─────────────────────────────────────────────────────────────┐
+│transport file  live_cp=no  activated=no  nodes 0/0  quarantines 0  revocation│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ fleet nodes (filter=all, offset=0) ──────────────────────────────────────────┐
+│node  zone  health  quarantine v  last seen                                   │
+│(no matching fleet nodes)                                                     │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ pending convergence ─────────────────────────────────────────────────────────┐
+│incident               │kind        │target                         │progress │
+│(none)                 │            │                               │         │
+└──────────────────────────────────────────────────────────────────────────────┘";
+
+    let workspace = super::workspace();
+    let mut args = vec![
+        "ops",
+        "operator-console",
+        "--width",
+        "80",
+        "--height",
+        "24",
+        "--keys",
+        "fleet,tick,q,never-read",
+    ];
+    let human = super::cli(workspace.path(), &args);
+    assert!(human.status.success(), "{human:?}");
+    assert_eq!(
+        String::from_utf8(human.stdout).unwrap(),
+        format!("{SCREEN}\n")
+    );
+    args.push("--json");
+    let machine = super::cli(workspace.path(), &args);
+    assert!(machine.status.success(), "{machine:?}");
+    let payload: serde_json::Value = serde_json::from_slice(&machine.stdout).unwrap();
+    assert_eq!(payload["fleet_node_count"], 0);
+    let sim = &payload["simulation"];
+    assert_eq!(sim["final_screen"], SCREEN);
+    assert_eq!(sim["frame_count"], 4);
+    assert_eq!(sim["events_processed"], 3);
+    assert_eq!(sim["ticks_observed"], 1);
+    assert_eq!(sim["running_at_end"], false);
+    assert_eq!(sim["steps"][2]["event_label"], "key:q");
+    assert_eq!(sim["steps"][2]["changed_cells"], 1);
 }

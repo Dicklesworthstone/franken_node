@@ -1408,34 +1408,20 @@ pub(crate) fn build_operator_console_models(
 
 pub(crate) fn handle_ops_operator_console(args: &cli::OpsOperatorConsoleArgs) -> Result<()> {
     use frankenengine_node::tools::operator_screens::{
-        MIN_CONSOLE_HEIGHT, MIN_SCREEN_WIDTH, OperatorConsoleModel,
-        OperatorConsoleSimulationReport, OperatorConsoleStepFrame, buffer_to_string,
-        parse_console_key_token,
+        OperatorConsoleModel, OperatorConsoleSession, parse_console_key_token,
     };
-    use frankentui::render::diff::BufferDiff;
-    use frankentui::runtime::simulator::ProgramSimulator;
     use std::io::BufRead as _;
 
     let (doc_model, fleet_model) = build_operator_console_models(&args.workspace, &args.zone)?;
-    let width = args.width.max(MIN_SCREEN_WIDTH);
-    let height = args.height.max(MIN_CONSOLE_HEIGHT);
-    let mut sim = ProgramSimulator::new(
-        OperatorConsoleModel::new(doc_model, fleet_model).with_dimensions(width, height),
+    let mut session = OperatorConsoleSession::new(
+        OperatorConsoleModel::new(doc_model, fleet_model),
+        args.width,
+        args.height,
     );
-    sim.init();
-    let mut prev_buffer = sim.capture_frame(width, height).clone();
-    let mut steps = Vec::new();
-    let mut total_changed_cells = 0_usize;
     let mut live_reprobes = 0_u64;
 
-    let apply_token = |raw_token: &str,
-                       sim: &mut ProgramSimulator<OperatorConsoleModel>,
-                       prev_buffer: &mut frankentui::Buffer,
-                       steps: &mut Vec<OperatorConsoleStepFrame>,
-                       total_changed_cells: &mut usize,
-                       live_reprobes: &mut u64|
-     -> Result<bool> {
-        if !sim.is_running() {
+    let mut apply_token = |raw_token: &str, session: &mut OperatorConsoleSession| -> Result<bool> {
+        if !session.is_running() {
             return Ok(false);
         }
         let event = parse_console_key_token(raw_token).map_err(|e| anyhow::anyhow!(e))?;
@@ -1444,42 +1430,17 @@ pub(crate) fn handle_ops_operator_console(args: &cli::OpsOperatorConsoleArgs) ->
         if is_refresh {
             let (fresh_doc, fresh_fleet) =
                 build_operator_console_models(&args.workspace, &args.zone)?;
-            sim.model_mut().replace_snapshots(fresh_doc, fresh_fleet);
-            *live_reprobes = live_reprobes.saturating_add(1);
+            session.replace_snapshots(fresh_doc, fresh_fleet);
+            live_reprobes = live_reprobes.saturating_add(1);
         }
-        sim.inject_event(event.clone());
-        let cur_w = sim.model().width;
-        let cur_h = sim.model().height;
-        let next_buffer = sim.capture_frame(cur_w, cur_h).clone();
-        let (changed_cells, diff_runs) = if prev_buffer.width() == next_buffer.width()
-            && prev_buffer.height() == next_buffer.height()
-        {
-            let diff = BufferDiff::compute(prev_buffer, &next_buffer);
-            (diff.len(), diff.runs().len())
-        } else {
-            (
-                usize::from(next_buffer.width()) * usize::from(next_buffer.height()),
-                usize::from(next_buffer.height()),
-            )
-        };
-        *total_changed_cells = total_changed_cells.saturating_add(changed_cells);
-        *prev_buffer = next_buffer;
-        let step = OperatorConsoleStepFrame {
-            step_index: steps.len(),
-            event_label: format!("{}:{}", event.event_type_label(), raw_token.trim()),
-            active_tab: sim.model().active_tab,
-            filter: sim.model().filter,
-            scroll_offset: sim.model().scroll_offset,
-            visible_rows: sim.model().visible_row_total(),
-            changed_cells,
-            diff_runs,
-            running: sim.is_running(),
+        let Some(step) = session.step(event, Some(raw_token.trim())) else {
+            return Ok(false);
         };
         if args.structured_logs_jsonl {
             eprintln!(
                 "{}",
                 serde_json::json!({
-                    "event_code": if sim.is_running() {
+                    "event_code": if step.running {
                         "FTUI_OPERATOR_CONSOLE_FRAME"
                     } else {
                         "FTUI_OPERATOR_CONSOLE_QUIT"
@@ -1496,26 +1457,18 @@ pub(crate) fn handle_ops_operator_console(args: &cli::OpsOperatorConsoleArgs) ->
                 })
             );
         }
-        steps.push(step);
-        Ok(sim.is_running())
+        Ok(step.running)
     };
 
     if let Some(script) = &args.keys {
         for raw in script.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if !apply_token(
-                raw,
-                &mut sim,
-                &mut prev_buffer,
-                &mut steps,
-                &mut total_changed_cells,
-                &mut live_reprobes,
-            )? {
+            if !apply_token(raw, &mut session)? {
                 break;
             }
         }
     }
 
-    if args.interactive_stdin && sim.is_running() {
+    if args.interactive_stdin && session.is_running() {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
             let line = line.context("failed reading interactive stdin line")?;
@@ -1525,14 +1478,7 @@ pub(crate) fn handle_ops_operator_console(args: &cli::OpsOperatorConsoleArgs) ->
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if !apply_token(
-                    raw,
-                    &mut sim,
-                    &mut prev_buffer,
-                    &mut steps,
-                    &mut total_changed_cells,
-                    &mut live_reprobes,
-                )? {
+                if !apply_token(raw, &mut session)? {
                     keep_running = false;
                     break;
                 }
@@ -1543,23 +1489,9 @@ pub(crate) fn handle_ops_operator_console(args: &cli::OpsOperatorConsoleArgs) ->
         }
     }
 
-    let final_screen = buffer_to_string(&prev_buffer);
-    let m = sim.model();
-    let summary = OperatorConsoleSimulationReport {
-        initialized: m.initialized,
-        running_at_end: sim.is_running(),
-        quit_requested: m.quit_requested,
-        active_tab: m.active_tab,
-        filter: m.filter,
-        scroll_offset: m.scroll_offset,
-        events_processed: m.events_processed,
-        refreshes_requested: m.refreshes_requested,
-        ticks_observed: m.ticks_observed,
-        frame_count: sim.frame_count(),
-        total_changed_cells,
-        steps,
-        final_screen,
-    };
+    let doctor_check_count = session.model().doctor.checks.len();
+    let fleet_node_count = session.model().fleet.nodes.len();
+    let summary = session.finish();
 
     if args.json {
         let payload = serde_json::json!({
@@ -1569,8 +1501,8 @@ pub(crate) fn handle_ops_operator_console(args: &cli::OpsOperatorConsoleArgs) ->
             "workspace": args.workspace.display().to_string(),
             "zone": args.zone,
             "live_reprobes": live_reprobes,
-            "doctor_check_count": m.doctor.checks.len(),
-            "fleet_node_count": m.fleet.nodes.len(),
+            "doctor_check_count": doctor_check_count,
+            "fleet_node_count": fleet_node_count,
             "simulation": summary,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
