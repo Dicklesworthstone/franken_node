@@ -19,6 +19,7 @@
 //! architectural decision record. Bare `// TOKIO_DRIFT_EXCEPTION` without
 //! a bead reference is rejected.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use crate::push_bounded;
@@ -60,7 +61,7 @@ const EXCEPTION_PREFIX: &str = "// TOKIO_DRIFT_EXCEPTION(";
 const EXCEPTION_PREFIX_TOML: &str = "# TOKIO_DRIFT_EXCEPTION(";
 
 /// A single violation found by the drift checker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DriftViolation {
     pub file: PathBuf,
     pub line_number: usize,
@@ -83,7 +84,7 @@ impl std::fmt::Display for DriftViolation {
 }
 
 /// Result of a drift check run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct DriftCheckResult {
     pub violations: Vec<DriftViolation>,
     pub files_scanned: usize,
@@ -238,15 +239,16 @@ fn check_line_for_violations(
     exceptions_honored: &mut usize,
 ) {
     let in_test_context = is_in_test_context(all_lines, line_number.saturating_sub(1));
-    check_line_for_violations_with_context(
+    if let Some(violation) = check_line_for_violations_with_context(
         line,
         line_number,
         preceding_line,
         file,
         in_test_context,
-        violations,
         exceptions_honored,
-    );
+    ) {
+        push_bounded(violations, violation, MAX_VIOLATIONS);
+    }
 }
 
 /// Core line checker with a precomputed test-context flag, so whole-file scans
@@ -258,19 +260,18 @@ fn check_line_for_violations_with_context(
     preceding_line: Option<&str>,
     file: &Path,
     in_test_context: bool,
-    violations: &mut Vec<DriftViolation>,
     exceptions_honored: &mut usize,
-) {
+) -> Option<DriftViolation> {
     let trimmed = line.trim();
 
     // Skip comments (but not attribute macros which start with #[)
     if trimmed.starts_with("//") && !trimmed.starts_with("//!") {
-        return;
+        return None;
     }
 
     // Skip lines in test context
     if in_test_context {
-        return;
+        return None;
     }
 
     // Check banned bootstrap patterns
@@ -278,23 +279,18 @@ fn check_line_for_violations_with_context(
         if trimmed.contains(pattern) && !is_inside_string_literal(trimmed, pattern) {
             if is_valid_exception(preceding_line) {
                 *exceptions_honored = exceptions_honored.saturating_add(1);
-                return;
+                return None;
             }
-            push_bounded(
-                &mut *violations,
-                DriftViolation {
-                    file: file.to_path_buf(),
-                    line_number,
-                    line_content: line.to_string(),
-                    pattern: (*pattern).to_string(),
-                    reason: "Forbidden Tokio runtime bootstrap pattern detected. \
+            return Some(DriftViolation {
+                file: file.to_path_buf(),
+                line_number,
+                line_content: line.to_string(),
+                pattern: (*pattern).to_string(),
+                reason: "Forbidden Tokio runtime bootstrap pattern detected. \
                          This crate must not reintroduce ambient executor scaffolding. \
                          If a real async boundary is needed, add a TOKIO_DRIFT_EXCEPTION \
                          marker referencing an architectural decision bead.",
-                },
-                MAX_VIOLATIONS,
-            );
-            return; // One violation per line is enough
+            });
         }
     }
 
@@ -303,25 +299,21 @@ fn check_line_for_violations_with_context(
         if trimmed.contains(pattern) && !is_inside_string_literal(trimmed, pattern) {
             if is_valid_exception(preceding_line) {
                 *exceptions_honored = exceptions_honored.saturating_add(1);
-                return;
+                return None;
             }
-            push_bounded(
-                &mut *violations,
-                DriftViolation {
-                    file: file.to_path_buf(),
-                    line_number,
-                    line_content: line.to_string(),
-                    pattern: (*pattern).to_string(),
-                    reason: "Direct Tokio import detected in production code. \
+            return Some(DriftViolation {
+                file: file.to_path_buf(),
+                line_number,
+                line_content: line.to_string(),
+                pattern: (*pattern).to_string(),
+                reason: "Direct Tokio import detected in production code. \
                          This crate removed its Tokio dependency in bd-1now.2. \
                          If async runtime support is genuinely needed, add a \
                          TOKIO_DRIFT_EXCEPTION marker referencing a decision bead.",
-                },
-                MAX_VIOLATIONS,
-            );
-            return;
+            });
         }
     }
+    None
 }
 
 /// Check a single line for API transport-boundary trigger patterns.
@@ -338,15 +330,18 @@ fn check_api_transport_boundary_line_for_violations(
     exceptions_honored: &mut usize,
 ) {
     let in_test_context = is_in_test_context(all_lines, line_number.saturating_sub(1));
-    check_api_transport_boundary_line_for_violations_with_context(
-        line,
-        line_number,
-        preceding_line,
-        file,
-        in_test_context,
-        violations,
-        exceptions_honored,
-    );
+    if is_api_source_file(file)
+        && let Some(violation) = check_api_transport_boundary_line_for_violations_with_context(
+            line,
+            line_number,
+            preceding_line,
+            file,
+            in_test_context,
+            exceptions_honored,
+        )
+    {
+        push_bounded(violations, violation, MAX_VIOLATIONS);
+    }
 }
 
 /// Core API transport-boundary line checker with a precomputed test-context
@@ -357,47 +352,38 @@ fn check_api_transport_boundary_line_for_violations_with_context(
     preceding_line: Option<&str>,
     file: &Path,
     in_test_context: bool,
-    violations: &mut Vec<DriftViolation>,
     exceptions_honored: &mut usize,
-) {
-    if !is_api_source_file(file) {
-        return;
-    }
-
+) -> Option<DriftViolation> {
     let trimmed = line.trim();
 
     if trimmed.starts_with("//") && !trimmed.starts_with("//!") {
-        return;
+        return None;
     }
 
     if in_test_context {
-        return;
+        return None;
     }
 
     for pattern in API_TRANSPORT_BOUNDARY_PATTERNS {
         if trimmed.contains(pattern) && !is_inside_string_literal(trimmed, pattern) {
             if is_valid_exception(preceding_line) {
                 *exceptions_honored = exceptions_honored.saturating_add(1);
-                return;
+                return None;
             }
-            push_bounded(
-                &mut *violations,
-                DriftViolation {
-                    file: file.to_path_buf(),
-                    line_number,
-                    line_content: line.to_string(),
-                    pattern: (*pattern).to_string(),
-                    reason: "API transport boundary pattern detected in production code. \
+            return Some(DriftViolation {
+                file: file.to_path_buf(),
+                line_number,
+                line_content: line.to_string(),
+                pattern: (*pattern).to_string(),
+                reason: "API transport boundary pattern detected in production code. \
                          This is the wake-up condition for deferred Asupersync \
                          request-region work (bd-1now.6). Add a TOKIO_DRIFT_EXCEPTION \
                          marker referencing the decision bead if the boundary is \
                          intentional and fully reviewed.",
-                },
-                MAX_VIOLATIONS,
-            );
-            return;
+            });
         }
     }
+    None
 }
 
 /// Check `Cargo.toml` for a direct tokio dependency.
@@ -554,131 +540,141 @@ fn check_cargo_toml(
     }
 }
 
-/// Collect all `.rs` source files under a directory, excluding well-known
-/// non-production paths.
-fn collect_source_files(src_dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    collect_source_files_recursive(src_dir, &mut files);
-    files.sort();
-    files
+/// An incomplete scan has no source line and cannot be waived with a comment.
+fn incomplete_scan(path: &Path, reason: &'static str) -> DriftViolation {
+    DriftViolation {
+        file: path.to_owned(),
+        line_number: 0,
+        line_content: String::new(),
+        pattern: "incomplete scan".to_owned(),
+        reason,
+    }
 }
 
-fn collect_source_files_recursive(dir: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            collect_source_files_recursive(&path, files);
-        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-            push_bounded(files, path, MAX_SOURCE_FILES);
+/// Keep directory depth off the call stack. Never replace a source that
+/// must be checked with a later entry when the inventory hits its limit.
+fn collect_source_files(src_dir: &Path, limit: usize) -> Result<Vec<PathBuf>, DriftViolation> {
+    let mut files = Vec::new();
+    let mut pending = vec![src_dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|_| incomplete_scan(&dir, "Cannot read source directory"))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| incomplete_scan(&dir, "Cannot list source entry"))?;
+            let kind = entry
+                .file_type()
+                .map_err(|_| incomplete_scan(&entry.path(), "Cannot inspect source entry"))?;
+            if kind.is_dir() {
+                if pending.len() >= limit {
+                    return Err(incomplete_scan(src_dir, "Too many pending directories"));
+                }
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "rs") {
+                    if files.len() >= limit {
+                        return Err(incomplete_scan(src_dir, "Too many Rust source files"));
+                    }
+                    files.push(path);
+                }
+            }
         }
     }
+    if files.is_empty() {
+        return Err(incomplete_scan(src_dir, "No Rust source files found"));
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[derive(Clone, Copy)]
+enum ScanScope {
+    Tokio,
+    ApiTransport,
 }
 
 /// Run the full Tokio drift check on the `frankenengine-node` crate.
 ///
 /// `crate_root` should point to `crates/franken-node/`.
 pub fn check_tokio_drift(crate_root: &Path) -> DriftCheckResult {
-    let mut violations = Vec::new();
-    let mut files_scanned: usize = 0;
-    let mut exceptions_honored: usize = 0;
-
-    // 1. Check Cargo.toml
-    let cargo_toml_path = crate_root.join("Cargo.toml");
-    if let Ok(content) = std::fs::read_to_string(&cargo_toml_path) {
-        check_cargo_toml(
-            &content,
-            &cargo_toml_path,
-            &mut violations,
-            &mut exceptions_honored,
-        );
-        files_scanned = files_scanned.saturating_add(1);
-    }
-
-    // 2. Check all .rs files under src/
-    let src_dir = crate_root.join("src");
-    let source_files = collect_source_files(&src_dir);
-
-    for file_path in &source_files {
-        let Ok(content) = std::fs::read_to_string(file_path) else {
-            continue;
-        };
-        files_scanned = files_scanned.saturating_add(1);
-
-        let lines: Vec<&str> = content.lines().collect();
-        let test_context = test_context_map(&lines);
-        for (idx, line) in lines.iter().enumerate() {
-            let line_number = idx.saturating_add(1);
-            let preceding = if idx > 0 { Some(lines[idx - 1]) } else { None };
-            check_line_for_violations_with_context(
-                line,
-                line_number,
-                preceding,
-                file_path,
-                test_context.get(idx).copied().unwrap_or(false),
-                &mut violations,
-                &mut exceptions_honored,
-            );
-        }
-    }
-
-    DriftCheckResult {
-        violations,
-        files_scanned,
-        exceptions_honored,
-    }
+    scan_crate(crate_root, ScanScope::Tokio, MAX_SOURCE_FILES)
 }
 
 /// Detect whether `src/api/**` has grown a real transport boundary that should
 /// wake deferred request-region architecture work.
 pub fn check_api_transport_boundary_trigger(crate_root: &Path) -> DriftCheckResult {
-    let mut violations = Vec::new();
-    let mut files_scanned: usize = 0;
-    let mut exceptions_honored: usize = 0;
+    scan_crate(crate_root, ScanScope::ApiTransport, MAX_SOURCE_FILES)
+}
 
-    let src_dir = crate_root.join("src");
-    let source_files = collect_source_files(&src_dir);
+fn scan_crate(crate_root: &Path, scope: ScanScope, limit: usize) -> DriftCheckResult {
+    let mut report = DriftCheckResult::default();
+    if matches!(scope, ScanScope::Tokio) {
+        let manifest = crate_root.join("Cargo.toml");
+        match std::fs::read_to_string(&manifest) {
+            Ok(content) => {
+                check_cargo_toml(
+                    &content,
+                    &manifest,
+                    &mut report.violations,
+                    &mut report.exceptions_honored,
+                );
+                report.files_scanned += 1;
+            }
+            Err(_) => report.violations.push(incomplete_scan(
+                &manifest,
+                "Cannot read Cargo.toml as UTF-8",
+            )),
+        }
+    }
 
-    for file_path in &source_files {
-        if !is_api_source_file(file_path) {
+    let sources = match collect_source_files(&crate_root.join("src"), limit) {
+        Ok(files) => files,
+        Err(error) => {
+            push_bounded(&mut report.violations, error, MAX_VIOLATIONS);
+            return report;
+        }
+    };
+    // Keep the same last-N report in scan order without shifting every
+    // retained diagnostic on every subsequent violating line.
+    let mut recent = VecDeque::from(report.violations);
+    let mut record = |violation| {
+        if recent.len() == MAX_VIOLATIONS {
+            recent.pop_front();
+        }
+        recent.push_back(violation);
+    };
+    let check = match scope {
+        ScanScope::Tokio => check_line_for_violations_with_context,
+        ScanScope::ApiTransport => check_api_transport_boundary_line_for_violations_with_context,
+    };
+    for path in sources {
+        if matches!(scope, ScanScope::ApiTransport) && !is_api_source_file(&path) {
             continue;
         }
-
-        let Ok(content) = std::fs::read_to_string(file_path) else {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            record(incomplete_scan(&path, "Cannot read Rust source as UTF-8"));
             continue;
         };
-        files_scanned = files_scanned.saturating_add(1);
+        report.files_scanned += 1;
 
         let lines: Vec<&str> = content.lines().collect();
-        let test_context = test_context_map(&lines);
-        for (idx, line) in lines.iter().enumerate() {
-            let line_number = idx.saturating_add(1);
-            let preceding = if idx > 0 { Some(lines[idx - 1]) } else { None };
-            check_api_transport_boundary_line_for_violations_with_context(
+        let mut preceding = None;
+        for (idx, (&line, in_test)) in lines.iter().zip(test_context_map(&lines)).enumerate() {
+            if let Some(violation) = check(
                 line,
-                line_number,
+                idx + 1,
                 preceding,
-                file_path,
-                test_context.get(idx).copied().unwrap_or(false),
-                &mut violations,
-                &mut exceptions_honored,
-            );
+                &path,
+                in_test,
+                &mut report.exceptions_honored,
+            ) {
+                record(violation);
+            }
+            preceding = Some(line);
         }
     }
-
-    DriftCheckResult {
-        violations,
-        files_scanned,
-        exceptions_honored,
-    }
+    report.violations = recent.into();
+    report
 }
 
 /// Format a drift check result into a human-readable report.
@@ -707,11 +703,16 @@ pub fn format_drift_report(result: &DriftCheckResult) -> String {
                 v.reason,
             ));
         }
-        report.push_str(
-            "Remediation: Remove the forbidden pattern, or add a TOKIO_DRIFT_EXCEPTION \
+        if result.violations.iter().any(|v| v.line_number == 0) {
+            report.push_str("Restore all required scan inputs before retrying.\n");
+        }
+        if result.violations.iter().any(|v| v.line_number > 0) {
+            report.push_str(
+                "Remediation: Remove the forbidden pattern, or add a TOKIO_DRIFT_EXCEPTION \
              marker on the preceding line referencing an architectural decision bead:\n\
              \n  // TOKIO_DRIFT_EXCEPTION(bd-XXXX): <justification>\n",
-        );
+            );
+        }
     }
 
     report
@@ -1674,53 +1675,55 @@ mod tokio_drift_checker_boundary_negative_tests {
     use super::*;
     use std::fs;
 
-    // FIXME(bd-yom8c): targets removed API `TokioDriftChecker` (the checker struct,
-    // its fallible `check_directory`/`check_file` methods, and the `DriftCheckError`
-    // enum were replaced by the infallible free fns `check_tokio_drift` /
-    // `collect_source_files`); gated until rewritten against the current API.
-    #[cfg(any())]
-    fn malicious_checker() -> TokioDriftChecker {
-        TokioDriftChecker::new()
+    fn scan_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("temporary crate");
+        fs::write(dir.path().join("Cargo.toml"), "[dependencies]\n").unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        dir
     }
 
-    // FIXME(bd-yom8c): targets removed API `TokioDriftChecker::check_directory` /
-    // `DriftCheckError`; the directory check is now the infallible `check_tokio_drift`.
-    #[cfg(any())]
     #[test]
     fn negative_checker_rejects_nonexistent_directory_path() {
-        let checker = malicious_checker();
-
-        let result = checker.check_directory(Path::new("/nonexistent/malicious/path"));
-
-        assert!(result.is_err());
-        match result {
-            Err(DriftCheckError::IoError(_)) => (), // Expected
-            Err(other) => panic!("expected IoError, got {other:?}"),
-            Ok(_) => panic!("expected error for nonexistent directory"),
+        let dir = scan_fixture();
+        let missing = dir.path().join("missing");
+        for root in [missing.as_path(), dir.path()] {
+            for result in [
+                check_tokio_drift(root),
+                check_api_transport_boundary_trigger(root),
+            ] {
+                assert!(!result.is_clean());
+                assert!(result.violations.iter().any(|v| v.file == root.join("src")));
+                let report = format_drift_report(&result);
+                assert!(report.contains("Status: FAIL") && report.contains("incomplete scan"));
+                assert!(!report.contains("TOKIO_DRIFT_EXCEPTION"));
+            }
         }
+        let source_only = dir.path().join("source_only");
+        fs::create_dir_all(source_only.join("src")).unwrap();
+        fs::write(source_only.join("src/lib.rs"), "pub fn example() {}").unwrap();
+        let partial = check_tokio_drift(&source_only);
+        assert_eq!(partial.files_scanned, 1);
+        assert_eq!(partial.violations.len(), 1);
+        assert_eq!(partial.violations[0].file, source_only.join("Cargo.toml"));
     }
 
-    // FIXME(bd-yom8c): targets removed API `TokioDriftChecker::check_file` /
-    // `DriftCheckError`; there is no public single-file fallible check on the current API.
-    #[cfg(any())]
     #[test]
     fn negative_checker_handles_file_with_invalid_utf8_encoding() {
-        let checker = malicious_checker();
-        let temp_dir = tempfile::tempdir().expect("temp dir creation");
-        let malicious_file = temp_dir.path().join("invalid_utf8.rs");
-
-        // Create file with invalid UTF-8 sequence
-        fs::write(&malicious_file, &[0xFF, 0xFE, 0xFD]).expect("write invalid UTF-8");
-
-        let result = checker.check_file(&malicious_file);
-
-        // Should handle gracefully, not panic
-        match result {
-            Err(DriftCheckError::IoError(_)) => (), // Expected
-            Ok(violations) => {
-                // If it somehow succeeds, should have no violations for unreadable content
-                assert!(violations.is_empty());
-            }
+        let dir = scan_fixture();
+        let api = dir.path().join("src/api");
+        fs::create_dir(&api).unwrap();
+        let invalid = api.join("invalid.rs");
+        fs::write(&invalid, [0xff, 0xfe, 0xfd]).unwrap();
+        fs::write(api.join("valid.rs"), "pub fn example() {}").unwrap();
+        let full = check_tokio_drift(dir.path());
+        let transport = check_api_transport_boundary_trigger(dir.path());
+        assert_eq!(full.files_scanned, 2);
+        assert_eq!(transport.files_scanned, 1);
+        for result in [full, transport] {
+            assert!(!result.is_clean());
+            assert_eq!(result.violations.len(), 1);
+            assert_eq!(result.violations[0].file, invalid);
+            assert!(result.violations[0].reason.contains("UTF-8"));
         }
     }
 
@@ -1773,33 +1776,20 @@ mod tokio_drift_checker_boundary_negative_tests {
         );
     }
 
-    // FIXME(bd-yom8c): targets removed API `TokioDriftChecker::check_file`;
-    // there is no public single-file check on the current API.
-    #[cfg(any())]
     #[test]
     fn negative_check_file_handles_extremely_long_lines_without_panic() {
-        let checker = malicious_checker();
-        let temp_dir = tempfile::tempdir().expect("temp dir creation");
-        let malicious_file = temp_dir.path().join("long_lines.rs");
-
-        // Create file with extremely long line containing banned pattern
-        let mut extremely_long_line = "// ".to_string();
-        extremely_long_line.push_str(&"a".repeat(1_000_000)); // 1MB line
-        extremely_long_line.push_str(" #[tokio::main]");
-
-        fs::write(&malicious_file, extremely_long_line).expect("write long line file");
-
-        let result = checker.check_file(&malicious_file);
-
-        // Should handle gracefully without panicking
-        match result {
-            Ok(violations) => {
-                // Should still detect the violation despite the long line
-                assert!(!violations.is_empty());
-                assert!(violations[0].pattern == "#[tokio::main]");
-            }
-            Err(_) => (), // Error handling is also acceptable
-        }
+        let dir = scan_fixture();
+        let source = dir.path().join("src/long.rs");
+        let line = format!("/*{}*/ #[tokio::main]", "a".repeat(1_000_000));
+        fs::write(&source, format!("// {line}\n{line}")).unwrap();
+        let result = check_tokio_drift(dir.path());
+        assert_eq!(result.files_scanned, 2);
+        assert_eq!(result.violations.len(), 1);
+        let row = &result.violations[0];
+        assert_eq!(row.file, source);
+        assert_eq!(row.line_number, 2);
+        assert_eq!(row.pattern, "#[tokio::main]");
+        assert_eq!(row.line_content, line);
     }
 
     #[test]
@@ -1820,9 +1810,6 @@ mod tokio_drift_checker_boundary_negative_tests {
         assert!(!report.contains("FAIL"));
     }
 
-    // FIXME(bd-yom8c): targets removed API (DriftViolation no longer derives serde::Serialize,
-    // and `reason` is now `&'static str` not `String`); gated until rewritten against current API.
-    #[cfg(any())]
     #[test]
     fn negative_drift_violation_with_nul_bytes_in_file_path_serializes_safely() {
         let violation = DriftViolation {
@@ -1830,85 +1817,63 @@ mod tokio_drift_checker_boundary_negative_tests {
             line_number: 42,
             line_content: "#[tokio::main]".to_string(),
             pattern: "#[tokio::main]".to_string(),
-            reason: "Forbidden pattern".to_string(),
+            reason: "Forbidden pattern",
         };
-
-        // Should serialize without panic despite nul bytes in path
-        let serialized = serde_json::to_string(&violation);
-        match serialized {
-            Ok(json) => {
-                // Should not contain actual nul bytes in JSON
-                assert!(!json.as_bytes().contains(&0));
-            }
-            Err(_) => (), // Serialization failure is also acceptable
-        }
+        let encoded = serde_json::to_string(&violation).unwrap();
+        assert!(!encoded.as_bytes().contains(&0));
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded["file"], "src/malicious\0injection.rs");
+        assert_eq!(decoded["line_number"], 42);
     }
 
-    // FIXME(bd-yom8c): targets removed API `TokioDriftChecker::check_directory`;
-    // the directory check is now the infallible free fn `check_tokio_drift`.
-    #[cfg(any())]
+    #[cfg(unix)]
     #[test]
     fn negative_check_directory_with_circular_symlinks_terminates() {
-        let checker = malicious_checker();
-        let temp_dir = tempfile::tempdir().expect("temp dir creation");
-
-        // Create circular symlink if possible (skip if not supported on platform)
-        let link_a = temp_dir.path().join("link_a");
-        let link_b = temp_dir.path().join("link_b");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            if symlink(&link_b, &link_a).is_ok() && symlink(&link_a, &link_b).is_ok() {
-                let result = checker.check_directory(temp_dir.path());
-
-                // Should terminate without infinite loop
-                match result {
-                    Ok(_) => (),  // Success is fine
-                    Err(_) => (), // Error handling is also acceptable
-                }
-            }
-        }
-
-        #[cfg(not(unix))]
-        {
-            // Skip test on platforms without symlink support
-        }
+        use std::os::unix::fs::symlink;
+        let dir = scan_fixture();
+        let src = dir.path().join("src");
+        symlink("b", src.join("a")).unwrap();
+        symlink("a", src.join("b")).unwrap();
+        symlink(".", src.join("self")).unwrap();
+        fs::write(src.join("lib.rs"), "#[tokio::main]").unwrap();
+        let result = check_tokio_drift(dir.path());
+        assert_eq!(result.files_scanned, 2);
+        assert_eq!(result.violations.len(), 1);
+        assert_eq!(result.violations[0].file, src.join("lib.rs"));
+        assert_eq!(result.violations[0].pattern, "#[tokio::main]");
     }
 
-    // FIXME(bd-yom8c): targets removed API `DriftCheckError` (the error enum was
-    // removed; `check_tokio_drift` is now infallible); gated until rewritten.
-    #[cfg(any())]
     #[test]
-    fn negative_serde_rejects_unknown_drift_check_error_variant() {
-        let result: Result<DriftCheckError, _> = serde_json::from_str(r#""UnknownError""#);
-
-        assert!(result.is_err());
+    fn negative_incomplete_inventory_reports_its_error_in_json() {
+        let dir = scan_fixture();
+        fs::write(dir.path().join("src/a.rs"), "").unwrap();
+        assert!(scan_crate(dir.path(), ScanScope::Tokio, 1).is_clean());
+        fs::write(dir.path().join("src/b.rs"), "").unwrap();
+        let result = scan_crate(dir.path(), ScanScope::Tokio, 1);
+        assert!(!result.is_clean());
+        let json = serde_json::to_value(result).unwrap();
+        assert_eq!(json["files_scanned"], 1);
+        assert_eq!(json["violations"][0]["pattern"], "incomplete scan");
+        assert_eq!(
+            json["violations"][0]["reason"],
+            "Too many Rust source files"
+        );
     }
 
     #[test]
     fn negative_violations_vector_unbounded_growth_during_mass_scanning() {
-        // Test unbounded Vec::push operations on violations
-        // Lines 234, 255, 300, 417, 441 use violations.push() without bounds checking
-        let temp_dir = tempfile::tempdir().expect("temp dir creation");
-        // bd-o776s: `check_tokio_drift` scans `<crate_root>/src/**.rs`, so the violation
-        // files must live under `src/` to be collected (prod scopes the walk to `src/`).
+        let temp_dir = scan_fixture();
         let src_dir = temp_dir.path().join("src");
-        std::fs::create_dir_all(&src_dir).expect("create src dir");
-
-        // Create many files with violations to stress the violations vector
+        let content = "// This file has multiple violations\n\
+                       use tokio::runtime::Runtime;\n\
+                       #[tokio::main]\n\
+                       async fn main() {\n\
+                           Runtime::new().unwrap();\n\
+                           Builder::new_multi_thread().enable_all().build();\n\
+                       }";
         for i in 0..5000 {
-            let violation_file = src_dir.join(format!("violation_{:04}.rs", i));
-            let content = format!(
-                "// This file has multiple violations\n\
-                 use tokio::runtime::Runtime;\n\
-                 #[tokio::main]\n\
-                 async fn main() {{\n\
-                     Runtime::new().unwrap();\n\
-                     Builder::new_multi_thread().enable_all().build();\n\
-                 }}"
-            );
-            std::fs::write(&violation_file, content).expect("write violation file");
+            let violation_file = src_dir.join(format!("violation_{i:04}.rs"));
+            fs::write(violation_file, content).expect("write violation file");
         }
 
         // Add Cargo.toml with tokio dependency violation
@@ -1918,15 +1883,14 @@ mod tokio_drift_checker_boundary_negative_tests {
         // Run drift check - this will stress the violations vector
         let result = check_tokio_drift(temp_dir.path());
 
-        // Verify that checking completes without memory exhaustion
-        assert!(
-            result.violations.len() > 1000,
-            "Should find many violations"
-        );
-        assert!(result.files_scanned > 100, "Should scan many files");
-
-        // Verify all violations have valid data
-        for (i, violation) in result.violations.iter().enumerate().take(100) {
+        // One manifest diagnostic followed by four lines per file. The
+        // retained suffix must start at the first line of file 2500.
+        assert_eq!(result.violations.len(), 10_000);
+        assert_eq!(result.files_scanned, 5001);
+        for (i, violation) in result.violations.iter().enumerate() {
+            let file = format!("violation_{:04}.rs", 2500 + i / 4);
+            assert_eq!(violation.file, src_dir.join(file));
+            assert_eq!(violation.line_number, [2, 3, 5, 6][i % 4]);
             assert!(
                 !violation.pattern.is_empty(),
                 "Violation {} should have pattern",
@@ -1943,42 +1907,26 @@ mod tokio_drift_checker_boundary_negative_tests {
                 i
             );
         }
-
-        // The current implementation has no bounds on violations vector growth
-        // A hardened version might use push_bounded(&mut *violations, violation, MAX_VIOLATIONS)
-        // or implement early termination when violation count exceeds a threshold
     }
 
     #[test]
     fn negative_file_collection_recursive_depth_without_bounds() {
-        // Test unbounded recursion in collect_source_files_recursive
-        // Line 476: recursive call without depth limits could cause stack overflow
         let temp_dir = tempfile::tempdir().expect("temp dir creation");
 
         // Create deeply nested directory structure
         let mut deep_path = temp_dir.path().to_path_buf();
-        for level in 0..200 {
+        for level in 0..64 {
             deep_path = deep_path.join(format!("level_{:03}", level));
             std::fs::create_dir_all(&deep_path).expect("create deep directory");
 
             // Add a rust file at each level
             let rust_file = deep_path.join("deep.rs");
             std::fs::write(&rust_file, "// Deep file content").expect("write deep file");
-
-            // Stop at reasonable depth to avoid actual stack overflow in tests
-            if level > 50 {
-                break;
-            }
         }
 
-        // Collect source files - this will recurse deeply
-        let collected_files = collect_source_files(temp_dir.path());
-
-        // Verify collection completes without stack overflow
-        assert!(
-            collected_files.len() > 10,
-            "Should collect files from deep structure"
-        );
+        let collected_files = collect_source_files(temp_dir.path(), 64).expect("all 64 levels");
+        assert_eq!(collected_files.len(), 64);
+        assert!(collected_files.contains(&deep_path.join("deep.rs")));
 
         // Verify all collected files are valid
         for file_path in &collected_files {
@@ -1992,23 +1940,12 @@ mod tokio_drift_checker_boundary_negative_tests {
                 "Should only collect .rs files"
             );
         }
-
-        // The current implementation has no recursion depth limits
-        // A hardened version might implement:
-        // - Maximum recursion depth counter
-        // - Early termination for excessively deep structures
-        // - Stack size monitoring
     }
 
     #[test]
     fn negative_line_indexing_with_array_bounds_edge_cases() {
-        // Test array indexing safety in preceding line access
-        // Lines 336, 412, 436, 516, 559 use lines[idx - 1] with checks
-        let temp_dir = tempfile::tempdir().expect("temp dir creation");
-        // bd-o776s: `check_tokio_drift` only walks `<crate_root>/src/**.rs`; place the
-        // fixtures under `src/` so they are actually scanned.
+        let temp_dir = scan_fixture();
         let src_dir = temp_dir.path().join("src");
-        std::fs::create_dir_all(&src_dir).expect("create src dir");
         let test_file = src_dir.join("bounds_test.rs");
 
         // Create file with edge case line structures
@@ -2079,6 +2016,7 @@ mod tokio_drift_checker_boundary_negative_tests {
         for (line_idx, test_line) in test_lines.iter().enumerate() {
             let is_in_string_first = is_inside_string_literal(test_line, "tokio::runtime::Runtime");
             let is_in_string_second = is_inside_string_literal(test_line, "tokio::runtime");
+            assert_eq!(is_in_string_second, line_idx != 4, "{test_line}");
 
             match line_idx {
                 0..=3 => {
@@ -2155,7 +2093,7 @@ mod tokio_drift_checker_boundary_negative_tests {
             ),
         ];
 
-        for pattern in extreme_brace_patterns {
+        for (index, pattern) in extreme_brace_patterns.into_iter().enumerate() {
             let delta = brace_delta(&pattern);
 
             // Should handle extreme cases without overflow
@@ -2165,11 +2103,9 @@ mod tokio_drift_checker_boundary_negative_tests {
             );
 
             // Test in context detection with extreme nesting
-            let lines = vec!["#[cfg(test)]", &pattern, "more content"];
-            let line_refs: Vec<&str> = lines.iter().map(|s| *s).collect();
-
-            let in_test_context = is_in_test_context(&line_refs, 2);
-            // Should not panic on extreme brace counts
+            let lines = ["#[cfg(test)]", &pattern, "more content"];
+            // Only the all-opening sequence leaves the test module open.
+            assert_eq!(is_in_test_context(&lines, 2), index == 0);
         }
 
         // Test depth tracking with saturation
