@@ -1892,7 +1892,7 @@ fn registry_error(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{GraphOptions, capsule, capture};
+    use super::super::{EdgeState, GraphOptions, capsule, capture};
     use super::*;
     use frankenengine_engine::module_resolver::{AllowAllPolicy, CapabilityPolicyHook};
     use std::cell::{Cell, RefCell};
@@ -3467,16 +3467,47 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
 
     #[test]
     fn unsupported_builtin_providers_and_indirect_loaders_remain_refused() {
+        // A single-assignment string and a literal builtin metadata request
+        // can name one exact terminal. Both still need an engine provider.
+        for (file, source, specifier) in [
+            ("app.cjs", "let name='buffer'; require(name);", "buffer"),
+            (
+                "app.cjs",
+                "require.resolve('buffer', {paths: ['/tmp']});",
+                "buffer",
+            ),
+            ("app.mjs", "let name='buffer'; import(name);", "buffer"),
+            (
+                "app.mjs",
+                "let name = 'node:path'; import(name);",
+                "node:path",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), file, source);
+            let graph = capture(root.path(), file, GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(report.diagnostics.is_empty(), "{source}");
+            assert_eq!(report.edges.len(), 1, "{source}");
+            assert_eq!(report.edges[0].specifier.as_deref(), Some(specifier));
+            assert_eq!(report.edges[0].state, EdgeState::RuntimeRequired);
+            let pin = report.input_hash.clone();
+            let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
+            assert_eq!(resolver.summary().graph_input_hash, pin);
+        }
         for (file, source) in [
             ("app.cjs", "require('worker_threads');"),
             ("app.cjs", "require('node:unknown');"),
-            ("app.cjs", "let name='buffer'; require(name);"),
-            ("app.cjs", "require.resolve('buffer', {paths: ['/tmp']});"),
+            ("app.cjs", "let name='buffer'; name=input; require(name);"),
+            ("app.cjs", "require.resolve(input, {paths: ['/tmp']});"),
             ("app.cjs", "require('#builtin');"),
             ("app.mjs", "import 'node:worker_threads';"),
             ("app.mjs", "import('node:unknown');"),
-            ("app.mjs", "let name='buffer'; import(name);"),
-            ("app.mjs", "let name = 'node:path'; import(name);"),
+            ("app.mjs", "let name='buffer'; name=input; import(name);"),
+            (
+                "app.mjs",
+                "let name = 'node:path'; name=input; import(name);",
+            ),
             ("app.mjs", "import '#path';"),
             ("app.mjs", "import '#workers';"),
         ] {
@@ -7012,7 +7043,30 @@ console.log(namespace.default.answer, namespace.default.counter, Object.keys(nam
                 let reference = node_reference_output(&root, "app.mjs");
                 assert_eq!(reference, "true true\n42 7 default\n");
                 let graph = capture(&root, "app.mjs", GraphOptions::default()).unwrap();
-                assert!(graph.report().fully_resolved, "{:?}", graph.report());
+                let report = graph.report();
+                assert!(report.diagnostics.is_empty(), "{report:?}");
+                assert_eq!(report.edges.len(), 4);
+                assert_eq!(
+                    report
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.state == EdgeState::RuntimeRequired)
+                        .count(),
+                    1
+                );
+                for edge in &report.edges {
+                    if edge.specifier.as_deref() == Some("node:module") {
+                        assert_eq!(edge.state, EdgeState::RuntimeRequired);
+                    } else {
+                        assert_eq!(edge.state, EdgeState::Resolved);
+                        assert_eq!(
+                            edge.target.as_ref().unwrap().path,
+                            "node_modules/data-kit/payload.json"
+                        );
+                    }
+                }
+                CapturedEngineResolver::validate_source_closure(&graph, &report.input_hash)
+                    .expect("all JSON edges and the native createRequire provider must be present");
                 let encoded = capsule::encode(&graph).unwrap();
                 std::fs::rename(&root, parent.path().join("original-project")).unwrap();
                 put(&root, "app.mjs", "throw Error('ambient replacement');");

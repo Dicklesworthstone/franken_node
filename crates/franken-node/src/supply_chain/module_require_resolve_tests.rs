@@ -448,20 +448,33 @@ fn resolution_only_files_do_not_read_package_format_or_grant_dynamic_loads() {
             .any(|probe| probe.path == "nested/package.json")
     );
 
-    // Resolve's returned filename is not a new literal/importer route permit.
+    // A directly nested call is linked to exactly one metadata request.
+    // Transforming its result must never authorize the new filename.
     let (loads, _, _) = scan_source(
         "require(require.resolve('./dep.cjs'));",
         SourceLanguage::JavaScript,
     );
     assert_eq!(loads.len(), 2);
     assert_eq!(loads[0].kind, LoadKind::Require);
-    assert!(loads[0].specifier.is_none());
+    assert_eq!(loads[0].specifier.as_deref(), Some("./dep.cjs"));
+    assert_eq!(
+        loads[0].resolved_filename_request.as_ref(),
+        Some(&loads[1].site)
+    );
     assert_eq!(loads[1].kind, LoadKind::RequireResolve);
     assert_eq!(loads[1].specifier.as_deref(), Some("./dep.cjs"));
+    let (unknown, _, _) = scan_source(
+        "require(transform(require.resolve('./dep.cjs')));",
+        SourceLanguage::JavaScript,
+    );
+    assert_eq!(unknown.len(), 2);
+    assert_eq!(unknown[0].kind, LoadKind::Require);
+    assert!(unknown[0].specifier.is_none());
+    assert!(unknown[0].resolved_filename_request.is_none());
     put(
         root.path(),
         "app.cjs",
-        "require(require.resolve('./nested/asset.js'));",
+        "require(transform(require.resolve('./nested/asset.js')));",
     );
     let dynamic = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
     assert_eq!(dynamic.report().resolution_targets.len(), 1);
@@ -1246,6 +1259,19 @@ fn dirname_requests_reject_mutation_shadowing_escaped_bindings_and_unknown_suffi
     let root = tempfile::tempdir().unwrap();
     put(root.path(), "dep.cjs", "module.exports=42;");
     for source in [
+        "let suffix='/dep.cjs'; require(__dirname+suffix);",
+        "let name='dep'; require(__dirname + '/' + name + '.cjs');",
+    ] {
+        put(root.path(), "app.cjs", source);
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let registry = PinnedModuleRegistry::new(graph, &pin).ok().unwrap();
+        let target = registry
+            .lookup_dirname(Some(registry.entrypoint()), "./dep.cjs")
+            .unwrap();
+        assert_eq!(target.origin().path, "dep.cjs");
+    }
+    for source in [
         "__dirname='/foreign'; require(__dirname+'/dep.cjs');",
         "function f(__dirname){return require(__dirname+'/dep.cjs');}",
         "{ const __dirname='/foreign'; require(__dirname+'/dep.cjs'); }",
@@ -1254,14 +1280,14 @@ fn dirname_requests_reject_mutation_shadowing_escaped_bindings_and_unknown_suffi
         "const args=arguments; require(__dirname+'/dep.cjs');",
         "eval('change()'); require(__dirname+'/dep.cjs');",
         "__dirn\\u0061me='/foreign'; require(__dirname+'/dep.cjs');",
-        "let suffix='/dep.cjs'; require(__dirname+suffix);",
+        "let suffix='/dep.cjs'; suffix=input; require(__dirname+suffix);",
         "require(__dirname+suffix); const suffix='/dep.cjs';",
         "require(__dirname+(flag?'/dep.cjs':unknown));",
         "require(`${__dirname}/${unknown}`);",
         "require(`prefix${__dirname}/dep.cjs`);",
         "require(`${__dirname}/${__dirname}/dep.cjs`);",
         "require(tag`${__dirname}/dep.cjs`);",
-        "let name='dep'; require(__dirname + '/' + name + '.cjs');",
+        "let name='dep'; name=input; require(__dirname + '/' + name + '.cjs');",
         "require(`${__dirname}${flag ? '/dep.cjs' : 'no-separator'}`);",
         "function f(__dirname) { return require(`${__dirname}/dep.cjs`); }",
         "require(__dirname+('x'+sideEffect()));",
@@ -1593,6 +1619,8 @@ console.log(require.resolve(path.resolve(__dirname,'dep.cjs','./')).endsWith('/n
         .current_dir(root.path())
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH")
+        .env_remove("FORCE_COLOR")
+        .env("NO_COLOR", "1")
         .output()
         .expect("Node reference for lexical path normalization");
     assert!(
@@ -1709,6 +1737,8 @@ try { require(__dirname+'/optional.cjs'); } catch(error) { console.log('absent',
         let reference = std::process::Command::new("node")
             .arg("app.cjs")
             .current_dir(&root)
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .output()
             .expect("Node reference for dirname requests");
         assert!(
@@ -1803,6 +1833,8 @@ catch (error) { console.log('absent', error.code); }
                 .current_dir(&root)
                 .env_remove("NODE_OPTIONS")
                 .env_remove("NODE_PATH")
+                .env_remove("FORCE_COLOR")
+                .env("NO_COLOR", "1")
                 .output()
                 .expect("Node reference for path-derived requests");
             assert!(
@@ -2193,6 +2225,8 @@ console.log('alias-dir',lookup.paths('./asset.cjs')[0]===__dirname);
         let reference = std::process::Command::new("node")
             .arg("app.cjs")
             .current_dir(&root)
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .output()
             .expect("Node reference executable");
         assert!(
@@ -2341,12 +2375,14 @@ console.log('directory',lookup.paths('./asset')[0]===import.meta.dirname);
                 let failure = engine
                     .execute_resolved_entry_with_resolver(&package(), &entry, installed)
                     .expect_err("metadata policy denial cannot select another root or be caught");
-                assert!(
-                    failure
-                        .to_string()
-                        .contains("closed-world module resolution refused"),
-                    "{lane:?}: {failure}"
-                );
+                let expected_boundary = if source.contains("require.resolve.paths(") {
+                    "closed-world module lookup paths refused"
+                } else {
+                    "closed-world module resolution refused"
+                };
+                let detail = failure.to_string();
+                assert!(detail.contains(expected_boundary), "{lane:?}: {failure}");
+                assert!(detail.contains("denied by policy"), "{lane:?}: {failure}");
                 assert_eq!(changing.0.load(Ordering::SeqCst), 2);
                 assert_eq!(engine.last_failed_console_output().len(), 1);
                 assert!(
@@ -2617,6 +2653,8 @@ module.exports = { value: value, lookup: lookup, resolved: resolved };
         let reference = std::process::Command::new("node")
             .arg("app.cjs")
             .current_dir(root)
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .output()
             .expect("Node supplies the optional-package reference result");
         assert!(
@@ -2728,6 +2766,8 @@ module.exports = { load: load, lookup: lookup, optional: optional };
         let reference = std::process::Command::new("node")
             .arg("app.cjs")
             .current_dir(root)
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .output()
             .expect("Node supplies the scoped-package reference result");
         assert!(

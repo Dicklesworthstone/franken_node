@@ -3666,7 +3666,11 @@ fn recover_javascript_tokens(
             })
     }
 
-    fn in_generator(mut token: Node<'_>, budget: &mut Budget) -> Result<bool> {
+    fn in_generator(
+        mut token: Node<'_>,
+        recovered_generators: &BTreeSet<usize>,
+        budget: &mut Budget,
+    ) -> Result<bool> {
         while let Some(parent) = token.parent() {
             let method = parent.kind() == "method_definition";
             budget.ast_nodes += if method { parent.child_count() + 1 } else { 1 };
@@ -3676,7 +3680,9 @@ fn recover_javascript_tokens(
             match parent.kind() {
                 "generator_function" | "generator_function_declaration" => return Ok(true),
                 "function_declaration" | "function_expression" => return Ok(false),
-                "method_definition" => return Ok(keyword(parent, "*")),
+                "method_definition" => {
+                    return Ok(recovered_generators.contains(&parent.id()) || keyword(parent, "*"));
+                }
                 _ => token = parent,
             }
         }
@@ -3692,6 +3698,7 @@ fn recover_javascript_tokens(
     let mut expected = Vec::new();
     let mut input = source.as_bytes().to_vec();
     let mut cursor = root.walk();
+    let mut recovered_generators = BTreeSet::new();
     // Five preceding non-comment leaves cover "for ( await using name".
     // An error node can split the head across several unrelated parents.
     let mut previous = [root; 5];
@@ -3703,7 +3710,7 @@ fn recover_javascript_tokens(
         let range = token.byte_range();
         if token.kind() == "yield"
             && source.get(range.clone()) == Some("yield")
-            && !in_generator(token, budget)?
+            && !in_generator(token, &recovered_generators, budget)?
         {
             budget.site()?;
             input[range.clone()].fill(b'x');
@@ -3771,7 +3778,7 @@ fn recover_javascript_tokens(
             if token.kind() == "*"
                 && matches!(following.kind(), "get" | "set")
                 && text(following) == Some(following.kind())
-                && following.parent().is_some_and(|method| {
+                && let Some(method) = following.parent().filter(|method| {
                     method.kind() == "method_definition"
                         && method
                             .parent()
@@ -3786,6 +3793,11 @@ fn recover_javascript_tokens(
                 // of the inert property name for ASI so even a one-byte
                 // newline retains its original line and column mapping.
                 budget.site()?;
+                // The first tree puts the star inside an ERROR child of
+                // the accessor. Preserve this method's yield tokens while
+                // repairing the field boundary. Nested functions and other
+                // methods still determine their own generator status.
+                recovered_generators.insert(method.id());
                 let end = following.end_byte() - 1;
                 input[end] = b';';
                 expected.push((
@@ -3852,6 +3864,9 @@ fn recover_javascript_tokens(
     if root.has_error() {
         return Ok(None);
     }
+    // Node identities belong to the initial parse. Validate every role
+    // against the final syntax, including the generator marker itself.
+    recovered_generators.clear();
     for (range, role) in expected {
         let Some(token) = root.descendant_for_byte_range(range.start, range.end) else {
             return Ok(None);
@@ -3895,7 +3910,8 @@ fn recover_javascript_tokens(
             }
             Role::Name
                 if matches!(token.kind(), "identifier" | "statement_identifier")
-                    && (source.get(range) != Some("yield") || !in_generator(token, budget)?) => {}
+                    && (source.get(range) != Some("yield")
+                        || !in_generator(token, &recovered_generators, budget)?) => {}
             Role::Resource { loop_start, name } if token.kind() == "const" => {
                 let Some(decl) = token.parent().filter(|n| n.kind() == "lexical_declaration")
                 else {
@@ -10152,6 +10168,11 @@ if (false) { import.meta.resolve('./unused.node'); }
     fn module_dispatch_tables_capture_own_finite_properties_and_string_aliases() {
         for (source, language, expected) in [
             (
+                "const table={dev:'./dev.cjs'}; let key='dev'; require(table[key]);",
+                SourceLanguage::JavaScript,
+                vec!["./dev.cjs"],
+            ),
+            (
                 "const prefix='./'; const table=[prefix+'dev.cjs', /* prod */ './prod.cjs',]; require(table[0]); require.resolve(table[flag ? 1 : '0']); import(table['1']);",
                 SourceLanguage::JavaScript,
                 vec!["./dev.cjs", "./dev.cjs", "./prod.cjs", "./prod.cjs"],
@@ -10276,7 +10297,7 @@ if (false) { import.meta.resolve('./unused.node'); }
             "require(table.dev); const table={dev:'./dev.cjs'};",
             "const table={dev:name}; const name='./dev.cjs'; require(table.dev);",
             "const name='./dev.cjs'; const table={dev:name}; name='./other.cjs'; require(table.dev);",
-            "const table={dev:'./dev.cjs'}; let key='dev'; require(table[key]);",
+            "const table={dev:'./dev.cjs'}; let key='dev'; key=runtime; require(table[key]);",
             "const table={dev:'./dev.cjs'}; require(table[flag?'dev':'missing']);",
             "const table={dev:'./dev.cjs'}; require(table[()=>'dev']);",
             "const table={dev:'./dev.cjs'}; require(table[(sideEffect(),'dev')]);",
@@ -11070,6 +11091,8 @@ console.log(load('./allowed.cjs'));
                 let reference = std::process::Command::new("node")
                     .env_remove("NODE_OPTIONS")
                     .env_remove("NODE_PATH")
+                    .env_remove("FORCE_COLOR")
+                    .env("NO_COLOR", "1")
                     .arg(root.path().join("app.cjs"))
                     .output()
                     .unwrap();
@@ -11093,6 +11116,8 @@ console.log(load('./allowed.cjs'));
         let reference = std::process::Command::new("node")
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .arg(root.path().join("app.cjs"))
             .output()
             .unwrap();
@@ -11135,6 +11160,8 @@ console.log(load('./allowed.cjs'));
             let reference = std::process::Command::new("node")
                 .env_remove("NODE_OPTIONS")
                 .env_remove("NODE_PATH")
+                .env_remove("FORCE_COLOR")
+                .env("NO_COLOR", "1")
                 .arg(root.path().join("app.cjs"))
                 .output()
                 .unwrap();
@@ -11366,6 +11393,8 @@ console.log(require(request));
                 .args(["app.cjs", mode])
                 .env_remove("NODE_OPTIONS")
                 .env_remove("NODE_PATH")
+                .env_remove("FORCE_COLOR")
+                .env("NO_COLOR", "1")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -11457,7 +11486,7 @@ console.log(require(request));
                     .unwrap();
                 assert_eq!(
                     app.content_sha256,
-                    format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+                    hex::encode(Sha256::digest(source.as_bytes()))
                 );
                 let capsule = capsule::encode(&graph).unwrap();
                 let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
@@ -11473,6 +11502,7 @@ console.log(require(request));
         for source in [
             "class C { get\n *items(){ yield require('./dep.cjs'); } }",
             "class C { static set\r\n *items(){ yield require('./dep.cjs'); } }",
+            "class C { set\n *items(){ yield 0; yield* require('./dep.cjs'); } }",
             "class C { get\n *[require('./dep.cjs')]() {} }",
             r#"tag`\xg`; require('./dep.cjs');"#,
             r#"tag`\u{g`; require('./dep.cjs');"#,
@@ -11538,6 +11568,7 @@ console.log(require(request));
         for source in [
             "class C { get *items(){} }",
             "class C { set\n *items(){ yield require(request); } }",
+            "class C { get\n *items(){ yield = 1; require('./dep.cjs'); } }",
             "class C { static get\n *[eval(source)](){} }",
             "class C { get\n *items(){ yield import(path); } }",
             r#"const untagged = `\u00g`;"#,
@@ -11632,7 +11663,7 @@ console.log(require(request));
                 .unwrap();
             assert_eq!(
                 app.content_sha256,
-                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+                hex::encode(Sha256::digest(source.as_bytes()))
             );
             let capsule = capsule::encode(&graph).unwrap();
             let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
@@ -11716,7 +11747,7 @@ console.log(require(request));
                 .unwrap();
             assert_eq!(
                 app.content_sha256,
-                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+                hex::encode(Sha256::digest(source.as_bytes()))
             );
             let [edge] = report.edges.as_slice() else {
                 panic!("expected exactly one dependency for {clause}");
@@ -11811,7 +11842,7 @@ console.log(require(request));
                 .unwrap();
             assert_eq!(
                 app.content_sha256,
-                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+                hex::encode(Sha256::digest(source.as_bytes()))
             );
             let [edge] = report.edges.as_slice() else {
                 panic!("expected exactly one dependency for {prefix}");
@@ -11892,7 +11923,7 @@ console.log(require(request));
             assert_eq!(entry.content_bytes, source.len());
             assert_eq!(
                 entry.content_sha256,
-                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+                hex::encode(Sha256::digest(source.as_bytes()))
             );
             let [edge] = report.edges.as_slice() else {
                 panic!("expected one runtime edge after {ending:?}");
@@ -11929,7 +11960,7 @@ console.log(require(request));
                 .unwrap();
             assert_eq!(
                 entry.content_sha256,
-                format!("sha256:{}", hex::encode(Sha256::digest(source.as_bytes())))
+                hex::encode(Sha256::digest(source.as_bytes()))
             );
             let [edge] = report.edges.as_slice() else {
                 panic!("expected exactly the load after the literal");
@@ -15447,6 +15478,8 @@ const fromPackage = require('string-' + 'fixture');
                 .current_dir(root.path())
                 .env_remove("NODE_OPTIONS")
                 .env_remove("NODE_PATH")
+                .env_remove("FORCE_COLOR")
+                .env("NO_COLOR", "1")
                 .output()
                 .expect("Node is required for the independent entry-module coercion oracle");
             assert!(reference.status.success(), "{operator}: {reference:?}");
@@ -15555,6 +15588,8 @@ else{module.exports=load('./library.cjs');}
             .current_dir(root.path())
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .output()
             .expect("Node is required for the independent CommonJS entry oracle");
         assert!(reference.status.success(), "{reference:?}");
@@ -15954,6 +15989,8 @@ console.log(call.call(add, receiver, 20, 12),
         let output = match std::process::Command::new("node")
             .arg("app.cjs")
             .current_dir(root.path())
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .output()
         {
             Ok(output) => output,
@@ -16389,6 +16426,8 @@ if (typeof module.require === 'function') { module.require('./other.cjs'); }
         let reference = std::process::Command::new("node")
             .arg("app.cjs")
             .current_dir(root.path())
+            .env_remove("FORCE_COLOR")
+            .env("NO_COLOR", "1")
             .output()
             .expect("Node is required as the native UMD package test's reference runtime");
         assert!(

@@ -3485,6 +3485,7 @@ mod engine {
         ExecutionOrchestrator, ExtensionPackage, FailedExecutionReplayContext, LossMatrixPreset,
         OrchestratorConfig, OrchestratorError, OrchestratorResult, ProcessSpawnAttemptAuthority,
     };
+    use frankenengine_engine::hash_tiers::ContentHash;
     use frankenengine_engine::ifc_artifacts::Label;
     use frankenengine_engine::ir_contract::{
         ExecutionOutcome, Ir0Module, Ir3Module, Ir4Module, WitnessEventKind,
@@ -7748,6 +7749,8 @@ mod engine {
     struct PreparedTimeTravelCore {
         ir3: Ir3Module,
         config: InterpreterConfig,
+        entry_flow_label_ceiling: Label,
+        module_resolver: Option<(ExecutionModuleResolver, ContentHash, ResolutionContext)>,
         expected_trace: NondeterminismTrace,
         trace_id: String,
         expected_execution_value: String,
@@ -7814,9 +7817,19 @@ mod engine {
             } else {
                 Ir0Module::from_syntax_tree_with_source(syntax_tree, label, source_text)
             };
+            // Recreate the orchestrator's decision identity from the authenticated
+            // attempt. A prefix can itself contain colons.
+            let prefix = &payload.orchestrator.trace_id_prefix;
+            let attempt = expected
+                .trace_id
+                .strip_prefix(prefix.as_str())
+                .and_then(|tail| tail.strip_prefix(':'))
+                .and_then(|index| index.parse::<u64>().ok())
+                .ok_or("offline state reconstruction has an invalid attempt identifier")?;
+            let decision_id = format!("{prefix}:decision:{attempt}");
             let mut lowering_ctx = LoweringContext::new(
                 expected.trace_id.as_str(),
-                "native-time-travel",
+                decision_id.as_str(),
                 payload.orchestrator.policy_id.as_str(),
             )
             .with_ambient_authority_grant(payload.ambient_authority)
@@ -7873,22 +7886,31 @@ mod engine {
             // Match orchestrated execution: generated functions may only use
             // capabilities already granted to the captured caller.
             config.restrict_codegen_to_caller_grants = true;
-            if payload.orchestrator.auto_size_register_window {
-                let widest_frame = lowering_output
-                    .ir3
-                    .function_table
-                    .iter()
-                    .map(|function| function.frame_size)
-                    .max()
-                    .unwrap_or(0);
-                if widest_frame > config.max_registers {
-                    config.max_registers = widest_frame;
-                }
-            }
+            let (config, entry_flow_label_ceiling) = config
+                .prepare_lowered_entry(
+                    &lowering_output,
+                    payload.host_io_exception_provenance,
+                    payload.orchestrator.auto_size_register_window,
+                )
+                .map_err(|error| format!("offline state reconstruction entry budget: {error}"))?;
+            // A lowering-only entry has no runtime source authority. For a
+            // delivered entry, use only its authenticated in-memory closure.
+            let module_resolver = modules.and_then(|(entry, resolver, lowering_only)| {
+                (!lowering_only).then(|| {
+                    let context = ResolutionContext::new(
+                        &expected.trace_id,
+                        decision_id,
+                        &payload.orchestrator.policy_id,
+                    );
+                    (resolver, entry.module.content_hash, context)
+                })
+            });
 
             Ok(Self {
                 ir3: lowering_output.ir3,
                 config,
+                entry_flow_label_ceiling,
+                module_resolver,
                 expected_trace: expected.nondeterminism_trace.clone(),
                 trace_id: expected.trace_id.clone(),
                 expected_execution_value: expected.execution_value.clone(),
@@ -7910,6 +7932,10 @@ mod engine {
                 return Err(format!("tick {tick} out of range 0..={max_tick}"));
             }
             let mut core = InterpreterCore::new(self.config.clone(), self.trace_id.as_str());
+            core.set_entry_flow_label_ceiling(self.entry_flow_label_ceiling.clone());
+            if let Some((resolver, hash, context)) = &self.module_resolver {
+                core.set_module_resolver(resolver.clone(), *hash, context.clone());
+            }
             if let Some(epoch_ms) = self.clock_epoch_ms {
                 core.set_clock_epoch_ms(epoch_ms);
             }
@@ -14060,6 +14086,45 @@ mod engine {
 
         #[test]
         #[cfg(unix)]
+        fn native_time_travel_repeated_seeks_use_only_the_frozen_module_graph() {
+            on_native_stack(|| {
+                let root = tempfile::tempdir().expect("tempdir");
+                let dep = root.path().join("dep.cjs");
+                std::fs::write(&dep, "module.exports = 'FROZEN_ENTRY_VALUE';").unwrap();
+                let capture = record_frozen_counterfactual(
+                    root.path(),
+                    "const value = require('./dep.cjs'); performance.now(); console.log(value); value;",
+                );
+                std::fs::rename(&dep, root.path().join("original.cjs")).unwrap();
+                std::fs::write(&dep, "throw new Error('live dependency consulted');").unwrap();
+                std::fs::rename(root.path().join("app.cjs"), root.path().join("old.cjs")).unwrap();
+
+                let (payload, baseline) = verify_completed_baseline(&capture, true).unwrap();
+                assert!(baseline.completed_guest_execution_matches());
+                let CapturedAttempt::Completed(expected) = &payload.expected else {
+                    panic!("module execution must complete");
+                };
+                assert_eq!(expected.execution_value, "FROZEN_ENTRY_VALUE");
+                let mut prepared = PreparedTimeTravelCore::prepare(&payload, expected).unwrap();
+                assert!(prepared.config.module_root.is_none());
+                let end = expected.nondeterminism_trace.event_count() as u64;
+                assert!(end >= 1);
+                let last = prepared.snapshot_at(end).expect("seek across require");
+                assert!(
+                    serde_json::to_string(&last)
+                        .unwrap()
+                        .contains("FROZEN_ENTRY_VALUE")
+                );
+                prepared.snapshot_at(0).expect("rewind to entry");
+                assert_eq!(prepared.snapshot_at(end).unwrap(), last);
+                prepared.expected_trace.deterministic_witness.digest ^= 1;
+                let error = prepared.snapshot_at(0).unwrap_err();
+                assert!(error.contains("deterministic witness"), "{error}");
+            });
+        }
+
+        #[test]
+        #[cfg(unix)]
         fn native_time_travel_inspect_and_robot_reconstruct_host_io_state_offline() {
             on_native_stack(|| {
                 let root = tempfile::tempdir().expect("tempdir");
@@ -14113,7 +14178,11 @@ summary.tag;
                 assert_eq!(report.schema_version, NATIVE_TIME_TRAVEL_REPORT_SCHEMA);
                 assert_eq!(report.verification_scope, POLICY_EQUIVALENCE_SCOPE);
                 assert!(report.policy_equivalence_certified);
-                assert!(report.state_snapshot_verified);
+                assert!(
+                    report.state_snapshot_verified,
+                    "offline snapshot unavailable: {:?}",
+                    report.state_snapshot_unavailable_reason
+                );
                 assert!(report.state_snapshot_unavailable_reason.is_none());
                 assert!(
                     report.total_ticks >= 2,

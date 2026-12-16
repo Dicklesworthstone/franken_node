@@ -10981,92 +10981,20 @@ fn verify_configured_ifc_declassifications(
     Ok(Some((hex::encode(verifying_key.to_bytes()), grants)))
 }
 
-#[cfg(feature = "engine")]
-const ZERO_ANOMALY_CAPABILITY_BREADTH_BENIGN_FLOOR_MILLIONTHS: i64 = 800_000;
-
-/// Reconcile the engine's raw expected-loss containment verdict at the product
-/// boundary after sibling `franken-engine` removed its internal
-/// `benign_completion_downgrade` (`93e847e1e`) while retaining static
-/// `ELEVATED_CAPABILITY_BREADTH_FLOOR = 6` (`4e5807dc5`).
-///
-/// Under `Posterior::default_prior()` (`850_000` benign), a completed guest run
-/// with `6..=10` canonical declared capabilities (such as `Profile::Balanced`'s
-/// 6 default capabilities) and ZERO observed behavioral anomalies yields
-/// `posterior.p_benign = 810_491`, where `LossMatrix::balanced()` selects
-/// `Challenge` (`3.158M < 3.647M`) solely from static capability breadth +
-/// prior mass. Any behavioral likelihood branch (elevated hostcall rate,
-/// denial rate, resource > 70%, timing anomaly, or `>= 11` capabilities) drops
-/// `p_benign` below `780_000`; any optimal-stopping trigger sets
-/// `algorithm != "none"`; any guardplane hook containment marks
-/// `ir4_witness.outcome == Contained` or populates `hook_requested_action`;
-/// and any capability-membrane denial sets `!decision.allowed` — all of which
-/// bypass this downgrade and preserve `Challenge`/`Sandbox`/`Suspend`/
-/// `Terminate`/`Quarantine` (`exit 91..=95`) fail-closed.
-#[cfg(feature = "engine")]
-fn effective_product_containment_verdict(
-    result: &frankenengine_engine::execution_orchestrator::OrchestratorResult,
-) -> (
-    frankenengine_engine::expected_loss_selector::ContainmentAction,
-    i64,
-    bool,
-) {
-    use frankenengine_engine::bayesian_posterior::RiskState;
-    use frankenengine_engine::expected_loss_selector::ContainmentAction;
-    use frankenengine_engine::ir_contract::ExecutionOutcome;
-
-    let security_entry = result.evidence_entries.iter().find(|entry| {
-        entry.decision_type == frankenengine_engine::evidence_ledger::DecisionType::SecurityAction
-    });
-    let stopping_clear = result
-        .optimal_stopping_certificate
-        .as_ref()
-        .is_none_or(|cert| cert.algorithm == "none");
-    let hook_clear = result.ir4_witness.outcome == ExecutionOutcome::Completed
-        && security_entry.is_none_or(|entry| !entry.metadata.contains_key("hook_requested_action"));
-    let hostcall_membrane_clear = result
-        .ir4_witness
-        .hostcall_decisions
-        .iter()
-        .all(|decision| decision.allowed);
-    let benign_completion_downgrade = matches!(
-        result.containment_action,
-        ContainmentAction::Challenge | ContainmentAction::Sandbox
-    ) && result.risk_state == RiskState::Benign
-        && result.posterior.p_benign >= ZERO_ANOMALY_CAPABILITY_BREADTH_BENIGN_FLOOR_MILLIONTHS
-        && stopping_clear
-        && hook_clear
-        && hostcall_membrane_clear;
-
-    if benign_completion_downgrade {
-        let allow_loss = result
-            .action_decision
-            .explanation
-            .all_expected_losses
-            .get(&ContainmentAction::Allow.to_string())
-            .copied()
-            .unwrap_or(result.expected_loss_millionths);
-        (ContainmentAction::Allow, allow_loss, true)
-    } else {
-        (
-            result.containment_action,
-            result.expected_loss_millionths,
-            false,
-        )
-    }
-}
-
+/// Derive process status and the reported decision from the same final action.
+/// The engine accounts for static grants in its posterior and applies any
+/// stopping or hook overrides before it signs the decision.
 #[cfg(feature = "engine")]
 fn engine_containment_decision(
     result: &frankenengine_engine::execution_orchestrator::OrchestratorResult,
     parser_budget: RuntimeParseBudget,
     execution_limits: EngineExecutionLimitsReport,
     ambient_authority_grant: AmbientAuthorityGrant,
-) -> EngineContainmentDecision {
-    let (
-        effective_containment_action,
-        effective_expected_loss_millionths,
-        benign_completion_downgrade,
-    ) = effective_product_containment_verdict(result);
+) -> (i32, EngineContainmentDecision) {
+    let exit_code = run_exit_status(
+        exit_code_for_containment_severity(result.containment_action.severity()),
+        result.exit_code,
+    );
     let stopping = result.optimal_stopping_certificate.as_ref();
     let security_entry = result.evidence_entries.iter().find(|entry| {
         entry.decision_type == frankenengine_engine::evidence_ledger::DecisionType::SecurityAction
@@ -11076,18 +11004,18 @@ fn engine_containment_decision(
         if raw.contains("benign_completion_downgrade=") {
             raw.clone()
         } else {
-            format!("{raw}, benign_completion_downgrade={benign_completion_downgrade}")
+            format!("{raw}, benign_completion_downgrade=false")
         }
     });
-    EngineContainmentDecision {
-        containment_action: effective_containment_action.to_string(),
+    let decision = EngineContainmentDecision {
+        containment_action: result.containment_action.to_string(),
         selector_action: result.action_decision.action.to_string(),
         risk_state: result.risk_state.to_string(),
         posterior_benign_millionths: result.posterior.p_benign,
         posterior_anomalous_millionths: result.posterior.p_anomalous,
         posterior_malicious_millionths: result.posterior.p_malicious,
         posterior_unknown_millionths: result.posterior.p_unknown,
-        expected_loss_millionths: effective_expected_loss_millionths,
+        expected_loss_millionths: result.expected_loss_millionths,
         stopping_trigger: stopping.map(|certificate| certificate.algorithm.clone()),
         stopping_observations: stopping.map(|certificate| certificate.observations_before_stop),
         cusum_statistic_millionths: stopping
@@ -11106,7 +11034,8 @@ fn engine_containment_decision(
         clock_epoch_ms: None,
         package_attribution: None,
         declassification_receipts: Vec::new(),
-    }
+    };
+    (exit_code, decision)
 }
 
 /// Enforce the source-byte budget before allocating the complete entrypoint.
@@ -17330,20 +17259,17 @@ impl EngineDispatcher {
             _ => None,
         };
 
-        // bd-5r99w.2: derive the REAL exit code from the runtime's containment
-        // verdict instead of always stamping synthetic success; with no
-        // containment, the program's own `process.exit` code (bd-my9hk).
-        let (effective_containment_action, _, _) =
-            effective_product_containment_verdict(&execution_result);
-        let exit_code = run_exit_status(
-            exit_code_for_containment_severity(effective_containment_action.severity()),
-            execution_result.exit_code,
+        let (exit_code, mut engine_decision) = engine_containment_decision(
+            &execution_result,
+            parser_budget,
+            execution_limits,
+            ambient_authority_grant,
         );
 
         tracing::info!(
             execution_mode = "native",
             phase = "execution",
-            containment_action = %effective_containment_action,
+            containment_action = %execution_result.containment_action,
             selector_action = %execution_result.action_decision.action,
             exit_code,
             console_entries = execution_result.console_output.len(),
@@ -17355,12 +17281,6 @@ impl EngineDispatcher {
             stdout,
             stderr,
         };
-        let mut engine_decision = engine_containment_decision(
-            &execution_result,
-            parser_budget,
-            execution_limits,
-            ambient_authority_grant,
-        );
         engine_decision.frozen_modules = frozen_module_summary;
         engine_decision.filesystem_write_policy = invocation_settings.filesystem_write_policy;
         engine_decision.clock_epoch_ms = resolved_clock_epoch_ms;
@@ -27430,7 +27350,8 @@ exec "$2" pinned-worker-image"#,
 
     #[cfg(feature = "engine")]
     #[test]
-    fn effective_product_containment_verdict_downgrades_only_zero_anomaly_prior_tax() {
+    fn signed_containment_action_and_loss_reach_report_and_exit_status() {
+        use frankenengine_engine::execution_orchestrator::OrchestratorResult;
         use frankenengine_engine::expected_loss_selector::ContainmentAction;
         use frankenengine_engine::ir_contract::{
             CapabilityTag, ExecutionOutcome, HostcallDecisionRecord,
@@ -27464,51 +27385,86 @@ exec "$2" pinned-worker-image"#,
                 .expect("benign execution completes")
         };
 
-        // Balanced default grants 6 capabilities (`ELEVATED_CAPABILITY_BREADTH_FLOOR = 6`),
-        // producing raw selector Challenge (`posterior.p_benign = 810_491`) with zero
-        // observed behavioral anomalies -> reconciled to Allow (`benign_completion_downgrade = true`).
-        let mut balanced = run_profile(Profile::Balanced);
-        assert_eq!(balanced.containment_action, ContainmentAction::Challenge);
-        assert_eq!(balanced.posterior.p_benign, 810_491);
-        let (action, allow_loss, downgraded) = effective_product_containment_verdict(&balanced);
-        assert_eq!(action, ContainmentAction::Allow);
-        assert!(downgraded);
-        assert_eq!(allow_loss, 3_647_090);
+        let convert = |result: &OrchestratorResult, profile| {
+            let config = Config::for_profile(profile);
+            let runtime = EngineDispatcher::map_config_to_runtime_config(&config);
+            engine_containment_decision(
+                result,
+                config.runtime.effective_parse_budget(profile),
+                EngineExecutionLimitsReport::from_execution_config(&runtime.execution),
+                EngineDispatcher::map_config_to_ambient_authority_grant(&config),
+            )
+        };
+        let check_signed = |profile, loss| {
+            let result = run_profile(profile);
+            let entry = result
+                .evidence_entries
+                .iter()
+                .find(|entry| {
+                    entry.decision_type
+                        == frankenengine_engine::evidence_ledger::DecisionType::SecurityAction
+                })
+                .expect("signed security decision");
+            entry
+                .verify_with_trusted_identity(&result.evidence_verification_identity)
+                .unwrap();
+            assert_eq!(entry.chosen_action.action_name, "allow");
+            assert_eq!(entry.chosen_action.expected_loss_millionths, loss);
+            assert_eq!(result.posterior.p_benign, 850_000);
+            assert_eq!(result.action_decision.action, ContainmentAction::Allow);
+            assert_eq!(result.containment_action, ContainmentAction::Allow);
+            let (exit, report) = convert(&result, profile);
+            assert_eq!(exit, 0);
+            assert_eq!(report.containment_action, entry.chosen_action.action_name);
+            assert_eq!(report.expected_loss_millionths, loss);
+            assert_eq!(report.selector_action, "allow");
+            assert_eq!(report.stopping_trigger.as_deref(), Some("none"));
+            result
+        };
+        check_signed(Profile::Strict, 2_580_000);
+        check_signed(Profile::LegacyRisky, 1_400_000);
+        let mut balanced = check_signed(Profile::Balanced, 2_200_000);
 
-        // Strict default grants 4 capabilities (`< 6`), so raw selector already chooses Allow.
-        let strict = run_profile(Profile::Strict);
-        assert_eq!(strict.containment_action, ContainmentAction::Allow);
-        let (strict_action, _, strict_downgraded) = effective_product_containment_verdict(&strict);
-        assert_eq!(strict_action, ContainmentAction::Allow);
-        assert!(!strict_downgraded);
+        // Exercise the product conversion independently of how the engine
+        // arrived at the final action. Even a benign prior, clean completion
+        // and Allow selector cannot override a final Challenge or Sandbox.
+        let check_final = |result: &OrchestratorResult, expected: ContainmentAction, code| {
+            let (exit, report) = convert(result, Profile::Balanced);
+            assert_eq!(exit, code);
+            assert_eq!(report.containment_action, expected.to_string());
+            assert_eq!(report.selector_action, "allow");
+            assert_eq!(report.expected_loss_millionths, 3_158_000);
+        };
+        balanced.exit_code = Some(17);
+        balanced.expected_loss_millionths = 3_158_000;
+        balanced.posterior.p_benign = 810_491;
+        for (action, code) in [
+            (ContainmentAction::Challenge, 91),
+            (ContainmentAction::Sandbox, 92),
+            (ContainmentAction::Suspend, 93),
+            (ContainmentAction::Terminate, 94),
+            (ContainmentAction::Quarantine, 95),
+        ] {
+            balanced.containment_action = action;
+            check_final(&balanced, action, code);
+        }
 
-        // Behavioral posterior drop (`< 800_000`) MUST NOT be downgraded.
+        balanced.containment_action = ContainmentAction::Challenge;
         balanced.posterior.p_benign = 650_199;
-        let (anomalous_action, _, anomalous_downgraded) =
-            effective_product_containment_verdict(&balanced);
-        assert_eq!(anomalous_action, ContainmentAction::Challenge);
-        assert!(!anomalous_downgraded);
+        check_final(&balanced, ContainmentAction::Challenge, 91);
         balanced.posterior.p_benign = 810_491;
 
-        // Optimal-stopping trigger (`algorithm != "none"`) MUST NOT be downgraded.
-        if let Some(cert) = balanced.optimal_stopping_certificate.as_mut() {
-            cert.algorithm = "cusum".into();
-        }
-        assert_eq!(
-            effective_product_containment_verdict(&balanced),
-            (
-                ContainmentAction::Challenge,
-                balanced.expected_loss_millionths,
-                false
-            )
-        );
-        if let Some(cert) = balanced.optimal_stopping_certificate.as_mut() {
-            cert.algorithm = "none".into();
-        }
+        let stopping = balanced.optimal_stopping_certificate.as_mut().unwrap();
+        stopping.algorithm = "cusum".into();
+        check_final(&balanced, ContainmentAction::Challenge, 91);
+        balanced
+            .optimal_stopping_certificate
+            .as_mut()
+            .unwrap()
+            .algorithm = "none".into();
 
-        // Guardplane hook containment (`ExecutionOutcome::Contained`) MUST NOT be downgraded.
         balanced.ir4_witness.outcome = ExecutionOutcome::Contained;
-        assert!(!effective_product_containment_verdict(&balanced).2);
+        check_final(&balanced, ContainmentAction::Challenge, 91);
         balanced.ir4_witness.outcome = ExecutionOutcome::Completed;
 
         // Capability-membrane denial (`allowed: false`) MUST NOT be downgraded.
@@ -27521,20 +27477,7 @@ exec "$2" pinned-worker-image"#,
                 allowed: false,
                 instruction_index: 0,
             });
-        assert!(!effective_product_containment_verdict(&balanced).2);
-        balanced.ir4_witness.hostcall_decisions.clear();
-
-        // High-severity verdicts (`Suspend`, `Terminate`, `Quarantine`) MUST NEVER be downgraded.
-        for severe in [
-            ContainmentAction::Suspend,
-            ContainmentAction::Terminate,
-            ContainmentAction::Quarantine,
-        ] {
-            balanced.containment_action = severe;
-            let (verdict, _, was_downgraded) = effective_product_containment_verdict(&balanced);
-            assert_eq!(verdict, severe);
-            assert!(!was_downgraded);
-        }
+        check_final(&balanced, ContainmentAction::Challenge, 91);
     }
 
     #[cfg(feature = "engine")]
@@ -32178,7 +32121,7 @@ exec "$2" pinned-worker-image"#,
         .expect("global process receipt chain integrity");
         assert_ledger_sdk_verifiable(&ledger);
 
-        let missing_admission = EngineDispatcher::build_host_effect_journal_ledger(
+        let error = EngineDispatcher::build_host_effect_journal_ledger(
             "trace-process-ledger-missing-admission",
             &journal[1..2],
             None,
@@ -32186,7 +32129,25 @@ exec "$2" pinned-worker-image"#,
             &signing_authority,
             SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
         )
+        .err()
+        .expect("an unauthenticated completed spawn must not yield a signed denial");
+        assert!(
+            error
+                .to_string()
+                .contains("authenticated admission is missing for a possibly effectful outcome"),
+            "{error:#}"
+        );
+        let missing_admission = EngineDispatcher::build_host_effect_journal_ledger(
+            "trace-process-ledger-unadmitted-denial",
+            &journal[2..3],
+            None,
+            None,
+            &signing_authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
         .expect("sign missing-admission host-effect ledger");
+        assert_eq!(missing_admission.effect_count, 1);
+        assert_ledger_sdk_verifiable(&missing_admission);
         assert_eq!(missing_admission.allowed_count, 0);
         assert_eq!(missing_admission.denied_count, 1);
         assert!(matches!(
