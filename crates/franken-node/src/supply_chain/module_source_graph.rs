@@ -4221,6 +4221,7 @@ fn scan(
     let mut path_bindings = None;
     let mut function_methods = None;
     let mut isolated_scopes = None;
+    let mut local_require_sites: Option<BTreeSet<usize>> = None;
     let mut loads = Vec::new();
     let mut notices = Vec::new();
     let mut cursor = tree.walk();
@@ -4269,6 +4270,16 @@ fn scan(
                 node.child_by_field_name("source")
                     .map(|s| (LoadKind::Require, s))
             }
+            "call_expression"
+                if local_require_sites
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains(&node.id())) =>
+            {
+                // This call reads a lexical callback, not the module loader.
+                // The normal cursor still visits all its children.
+                budget.site()?;
+                None
+            }
             "call_expression" => {
                 let resolve = node
                     .child_by_field_name("function")
@@ -4316,6 +4327,24 @@ fn scan(
                 if !erased && !external.contains(&Some(node.id())) =>
             {
                 let spelling = node.utf8_text(bytes).unwrap_or("");
+                // A formal always precedes its body in the cursor walk.
+                // Ordinary require calls pay for no extra module walk.
+                if spelling == "require"
+                    && language == SourceLanguage::JavaScript
+                    && local_require_sites.is_none()
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "formal_parameters")
+                    && bindings.loaders.is_empty()
+                    && bindings.factories.is_empty()
+                    && bindings.metadata_resolvers.is_empty()
+                {
+                    local_require_sites = Some(local_require_callback_sites(
+                        tree.root_node(),
+                        text,
+                        budget,
+                    )?);
+                }
                 if (!bindings.commonjs_aliases.is_empty() || bindings.commonjs_metadata_origin)
                     && spelling == "arguments"
                     && commonjs_wrapper_arguments(node)
@@ -4415,6 +4444,9 @@ fn scan(
                         });
                     }
                 } else if spelling == "require"
+                    && !local_require_sites
+                        .as_ref()
+                        .is_some_and(|sites| sites.contains(&node.id()))
                     && !direct_callee(node, text)
                     && !loader_typeof_probe(node)
                     && !commonjs_main_guard(node, text)
@@ -5863,6 +5895,211 @@ fn runtime_operand(mut node: Node<'_>) -> Node<'_> {
         node = inner;
     }
     node
+}
+
+/// A private function can take a callback named `require`. Prove both the
+/// binding and every invocation before excluding any call from the graph.
+/// Restrict the body to returning the callback result or an own data field.
+/// In particular a sloppy function cannot leak through caller reflection
+/// during coercion, a getter, a default argument or an arbitrary callback.
+fn local_require_callback_sites(
+    root: Node<'_>,
+    source: &str,
+    budget: &mut Budget,
+) -> Result<BTreeSet<usize>> {
+    struct Candidate {
+        declaration: usize,
+        formal: usize,
+        call: usize,
+        field: Option<Vec<u16>>,
+        called: bool,
+        valid: bool,
+    }
+
+    fn primitive(node: Node<'_>) -> bool {
+        matches!(node.kind(), "number" | "string" | "true" | "false" | "null")
+    }
+
+    fn candidate<'a>(
+        declaration: Node<'_>,
+        source: &'a str,
+        budget: &mut Budget,
+    ) -> Option<(&'a str, Candidate)> {
+        if declaration.kind() != "function_declaration" || keyword(declaration, "async") {
+            return None;
+        }
+        let name = declaration.child_by_field_name("name")?;
+        let spelling = name.utf8_text(source.as_bytes()).ok()?;
+        if matches!(
+            spelling,
+            "require" | "module" | "exports" | "arguments" | "eval"
+        ) {
+            return None;
+        }
+        let formal = only_branch_child(declaration.child_by_field_name("parameters")?, budget)?;
+        if formal.kind() != "identifier" || formal.utf8_text(source.as_bytes()) != Ok("require") {
+            return None;
+        }
+        let statement = only_branch_child(declaration.child_by_field_name("body")?, budget)?;
+        if statement.kind() != "return_statement" {
+            return None;
+        }
+        let result = runtime_operand(only_branch_child(statement, budget)?);
+        let (call, field) = if result.kind() == "member_expression" {
+            let key = module_table_literal_key(result.child_by_field_name("property")?, source)?;
+            (
+                runtime_operand(result.child_by_field_name("object")?),
+                Some(key),
+            )
+        } else {
+            (result, None)
+        };
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let callee = runtime_operand(call.child_by_field_name("function")?);
+        let args = call.child_by_field_name("arguments")?;
+        if callee.kind() != "identifier"
+            || callee.utf8_text(source.as_bytes()) != Ok("require")
+            || args.kind() != "arguments"
+        {
+            return None;
+        }
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            budget.ast_nodes += 1;
+            if budget.ast_nodes > MAX_AST_NODES || (arg.kind() != "comment" && !primitive(arg)) {
+                return None;
+            }
+        }
+        Some((
+            spelling,
+            Candidate {
+                declaration: name.id(),
+                formal: formal.id(),
+                call: call.id(),
+                field,
+                called: false,
+                valid: true,
+            },
+        ))
+    }
+
+    fn data_callback(
+        call: Node<'_>,
+        field: Option<&[u16]>,
+        source: &str,
+        budget: &mut Budget,
+    ) -> Option<()> {
+        let args = call.child_by_field_name("arguments")?;
+        if args.kind() != "arguments" {
+            return None;
+        }
+        let callback = runtime_operand(only_branch_child(args, budget)?);
+        if callback.kind() != "arrow_function" || keyword(callback, "async") {
+            return None;
+        }
+        if let Some(params) = callback.child_by_field_name("parameters") {
+            let mut cursor = params.walk();
+            for param in params.named_children(&mut cursor) {
+                budget.ast_nodes += 1;
+                if budget.ast_nodes > MAX_AST_NODES
+                    || !matches!(param.kind(), "comment" | "identifier")
+                {
+                    return None;
+                }
+            }
+        }
+        let result = runtime_operand(callback.child_by_field_name("body")?);
+        if result.kind() != "object" {
+            return (field.is_none() && primitive(result)).then_some(());
+        }
+        let mut found = field.is_none();
+        let mut cursor = result.walk();
+        for member in result.named_children(&mut cursor) {
+            budget.ast_nodes += 1;
+            if budget.ast_nodes > MAX_AST_NODES {
+                return None;
+            }
+            if member.kind() == "comment" {
+                continue;
+            }
+            if member.kind() != "pair" || !primitive(member.child_by_field_name("value")?) {
+                return None;
+            }
+            let key = module_table_literal_key(member.child_by_field_name("key")?, source)?;
+            if key.iter().copied().eq("__proto__".encode_utf16()) {
+                return None;
+            }
+            found |= field == Some(key.as_slice());
+        }
+        found.then_some(())
+    }
+
+    let mut candidates = BTreeMap::new();
+    let mut cursor = root.walk();
+    for declaration in root.named_children(&mut cursor) {
+        budget.ast_nodes += 1;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return Err(limit());
+        }
+        if let Some((name, proof)) = candidate(declaration, source, budget) {
+            if candidates.len() >= MAX_SITES {
+                return Err(limit());
+            }
+            candidates.insert(name, proof);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    // Validate all candidates in the same bounded pass, including calls
+    // before hoisted declarations, exports, writes and shorthand aliases.
+    let mut cursor = root.walk();
+    loop {
+        budget.ast_nodes += 1;
+        if budget.ast_nodes > MAX_AST_NODES {
+            return Err(limit());
+        }
+        let node = cursor.node();
+        if node.kind() == "with_statement" {
+            return Ok(BTreeSet::new());
+        }
+        if matches!(
+            node.kind(),
+            "identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
+        ) {
+            let name = node.utf8_text(source.as_bytes()).unwrap_or("");
+            if name.contains('\\') || matches!(name, "eval" | "arguments") {
+                return Ok(BTreeSet::new());
+            }
+            if let Some(proof) = candidates.get_mut(name)
+                && proof.declaration != node.id()
+            {
+                proof.called = true;
+                proof.valid &= private_function_call(node)
+                    .and_then(|call| data_callback(call, proof.field.as_deref(), source, budget))
+                    .is_some();
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return Ok(candidates
+                    .into_values()
+                    .filter(|proof| proof.called && proof.valid)
+                    .flat_map(|proof| [proof.formal, proof.call])
+                    .collect());
+            }
+        }
+    }
 }
 
 fn direct_callee(mut node: Node<'_>, source: &str) -> bool {
@@ -15844,6 +16081,155 @@ console.log(call.call(add, receiver, 20, 12),
                     .any(|notice| notice.code == "INDIRECT_REQUIRE"),
                 "a type probe cannot establish loader identity for {source}: {notices:?}"
             );
+        }
+    }
+
+    #[test]
+    fn local_require_callbacks_keep_external_edges_sites_and_capsule_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            const first = require('./one.cjs');
+            const a = read(() => ({ value: 7 }));
+            function read(require) { return require('./unreachable.cjs').value; }
+            function run(require) { return (require)('other', true); }
+            const b = run(name => 'local');
+            const c = read((name) => ({ 'value': 'other', extra: false }));
+            const last = require('./two.cjs');
+        "#;
+        put(root.path(), "app.cjs", source);
+        put(root.path(), "one.cjs", "module.exports = 1;");
+        put(root.path(), "two.cjs", "module.exports = 2;");
+        put(
+            root.path(),
+            "unreachable.cjs",
+            "throw new Error('not a dependency');",
+        );
+        let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+        let report = graph.report();
+        assert!(report.fully_resolved, "{:?}", report.diagnostics);
+        assert_eq!(paths(&graph), ["app.cjs", "one.cjs", "two.cjs"]);
+        assert!(
+            !report
+                .probes
+                .iter()
+                .any(|probe| probe.path == "unreachable.cjs")
+        );
+        assert_eq!(report.edges.len(), 2);
+        for (edge, path) in report.edges.iter().zip(["./one.cjs", "./two.cjs"]) {
+            assert_eq!(edge.specifier.as_deref(), Some(path));
+            assert_eq!(
+                edge.site.start_byte,
+                source.find(&format!("require('{path}')")).unwrap()
+            );
+            assert_eq!(edge.kind, LoadKind::Require);
+            assert_eq!(edge.state, EdgeState::Resolved);
+        }
+        let encoded = capsule::encode(&graph).unwrap();
+        let replay = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
+        assert_eq!(replay.report(), report);
+        assert_eq!(
+            replay.source_bytes(&report.resolved_entrypoint),
+            Some(source.as_bytes())
+        );
+    }
+
+    #[test]
+    fn local_require_callback_proof_rejects_escape_rebinding_and_active_code() {
+        let declaration = "function read(require){return require('./inner.cjs').value;}";
+        for extra in [
+            "read(require);",
+            "read(x => ({ value: x }));",
+            "read((name = other()) => ({value: 1}));",
+            "read(() => ({get value(){return 1;}}));",
+            "read(() => ({other: 1}));",
+            "read(() => ({__proto__: null, value: 1}));",
+            "read(() => ({value: 1, ...other}));",
+            "read(() => ({[key]: 1}));",
+            "read(() => ({value: 1}), 2);",
+            "read.call(null, loader);",
+            "read = other;",
+            "consume(read);",
+            "const table = { read };",
+            "module.exports = read;",
+            "export { read };",
+            "function nested(read) { return read; }",
+            "function read(other) {}",
+            "consume(r\\u0065ad);",
+            "with (scope) { read(other); }",
+            "eval('read(require)');",
+            "consume(arguments);",
+        ] {
+            let source = format!("{declaration} read(() => ({{value:42}})); {extra}");
+            let (_, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed, "{extra}: {notices:?}");
+            assert!(
+                notices.iter().any(|n| n.code == "INDIRECT_REQUIRE"),
+                "{extra}: {notices:?}"
+            );
+        }
+        for source in [
+            "function read(require){return require('./a');}",
+            "function read(require){return require.resolve('./a');} read(() => 1);",
+            "function read(require){require=load;return require('a');} read(() => 1);",
+            "function read(require){return require(x());} read(() => 1);",
+            "function read(require){return require(...items);} read(() => 1);",
+            "function read(require){return require;} read(() => 1);",
+        ] {
+            let (_, notices, analyzed) = scan(
+                &mut Parser::new(),
+                source.as_bytes(),
+                SourceLanguage::JavaScript,
+                &mut Budget::default(),
+            )
+            .unwrap();
+            assert!(analyzed, "{source}");
+            assert!(
+                notices.iter().any(|n| n.code == "INDIRECT_REQUIRE"),
+                "{source}: {notices:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_require_callbacks_keep_real_stream_routes_and_scan_limits() {
+        let source = b"const a=require('stream'); const b=require('node:stream'); function local(require){return require('stream').marker;} local(()=>({marker:'local'}));";
+        let mut budget = Budget::default();
+        let (loads, notices, analyzed) = scan(
+            &mut Parser::new(),
+            source,
+            SourceLanguage::JavaScript,
+            &mut budget,
+        )
+        .unwrap();
+        assert!(analyzed && notices.is_empty(), "{notices:?}");
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[0].specifier.as_deref(), Some("stream"));
+        assert_eq!(loads[1].specifier.as_deref(), Some("node:stream"));
+        for mut short in [
+            Budget {
+                sites: MAX_SITES - 2,
+                ..Budget::default()
+            },
+            Budget {
+                ast_nodes: MAX_AST_NODES - budget.ast_nodes + 1,
+                ..Budget::default()
+            },
+        ] {
+            let error = scan(
+                &mut Parser::new(),
+                source,
+                SourceLanguage::JavaScript,
+                &mut short,
+            )
+            .err()
+            .expect("bounded callback proof");
+            assert_eq!(error.code, "ERR_MODULE_GRAPH_LIMIT");
         }
     }
 
