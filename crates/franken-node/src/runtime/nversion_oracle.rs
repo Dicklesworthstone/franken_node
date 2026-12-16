@@ -2891,61 +2891,42 @@ mod tests {
     fn negative_quorum_manipulation_attacks() {
         let mut oracle = RuntimeOracle::new("trace-quorum", 66);
 
-        // Register minimal runtimes for quorum
         oracle.register_runtime(sample_runtime("rt1")).unwrap();
         oracle.register_runtime(sample_runtime("rt2")).unwrap();
 
-        // Attempt to manipulate quorum through voting injection
-        let manipulated_votes = vec![
-            // Votes from non-existent runtimes
-            {
-                let mut votes = BTreeMap::new();
-                votes.insert("ghost-runtime".to_string(), vec![1, 1, 1]);
-                votes.insert("phantom-runtime".to_string(), vec![1, 1, 1]);
-                votes
+        // Even a unanimous retained tally from two unknown runtimes is invalid.
+        oracle.voting_results.insert(
+            "forged".into(),
+            VotingResult {
+                check_id: "forged".into(),
+                votes: BTreeMap::from([
+                    ("ghost-runtime".into(), vec![1, 1, 1]),
+                    ("phantom-runtime".into(), vec![1, 1, 1]),
+                ]),
+                quorum_reached: true,
+                quorum_threshold: 2,
+                total_voters: 2,
+                agreeing_voters: 2,
             },
-            // Votes with mismatched vote counts
-            {
-                let mut votes = BTreeMap::new();
-                votes.insert("rt1".to_string(), vec![1, 0]); // 2 votes
-                votes.insert("rt2".to_string(), vec![1, 1, 0, 1]); // 4 votes
-                votes
-            },
-            // Votes with invalid vote values
-            {
-                let mut votes = BTreeMap::new();
-                votes.insert("rt1".to_string(), vec![99, 255, 200]); // Out of range (valid votes are 0/1)
-                votes.insert("rt2".to_string(), vec![1, 0, 1]);
-                votes
-            },
-        ];
+        );
+        assert_eq!(
+            oracle.tally_votes("forged").unwrap_err().code,
+            error_codes::ERR_NVO_RUNTIME_NOT_FOUND
+        );
 
-        for (i, votes) in manipulated_votes.iter().enumerate() {
-            let check_id = format!("manipulated-check-{}", i);
-
-            // Manually insert manipulated voting result
-            oracle.voting_results.insert(
-                check_id.clone(),
-                VotingResult {
-                    check_id: check_id.clone(),
-                    votes: votes.clone(),
-                    quorum_reached: false,
-                    quorum_threshold: 2,
-                    total_voters: 2,
-                    agreeing_voters: 0,
-                },
-            );
-
-            // Attempt to tally manipulated votes
-            let result = oracle.tally_votes(&check_id);
-
-            // Should detect manipulation and reject
-            if let Err(err) = result {
-                assert!(
-                    err.code == error_codes::ERR_NVO_NO_RUNTIMES
-                        || err.code == error_codes::ERR_NVO_QUORUM_FAILED
-                );
-            }
+        // A runtime casts one vote for its entire byte string. Length,
+        // repeated bytes and non-binary data cannot confer extra votes.
+        for (check, first, second) in [
+            ("length", vec![1, 0], vec![1, 1, 0, 1]),
+            ("binary", vec![99, 255, 200], vec![1, 0, 1]),
+        ] {
+            oracle.vote(check, "rt1", first).unwrap();
+            oracle.vote(check, "rt2", second).unwrap();
+            let result = oracle.tally_votes(check).unwrap();
+            assert!(!result.quorum_reached, "{check}");
+            assert_eq!(result.quorum_threshold, 2);
+            assert_eq!(result.total_voters, 2);
+            assert_eq!(result.agreeing_voters, 1);
         }
     }
 

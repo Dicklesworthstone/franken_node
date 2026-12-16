@@ -7044,12 +7044,21 @@ authorized_api_keys = ["test-api-key"]
     fn load_preserves_regular_config_symlinks_and_refuses_directories() {
         let dir = tempfile::tempdir().expect("config fixture");
         let path = dir.path().join("operator.toml");
-        std::fs::write(&path, admitted_config_fixture()).expect("regular config");
+        let mut config = valid_base_config(Profile::Balanced);
+        config.runtime.max_instructions = Some(9000);
+        std::fs::write(&path, config.to_toml().expect("full config")).expect("regular config");
         let link = dir.path().join("franken_node.toml");
         std::os::unix::fs::symlink(&path, &link).expect("intentional config link");
         let loaded = Config::load(&link).expect("regular config symlinks remain supported");
         assert_eq!(loaded.profile, Profile::Balanced);
         assert_eq!(loaded.runtime.max_instructions, Some(9000));
+        // A layered override is valid for resolve_pinned, but the full
+        // loader must still reject it through the very same symlink.
+        std::fs::write(&path, admitted_config_fixture()).expect("partial profile");
+        assert!(matches!(
+            Config::load(&link),
+            Err(ConfigError::ParseFailed(rejected, _)) if rejected == link
+        ));
         let error = Config::load(dir.path()).expect_err("a directory is not config input");
         assert!(error.to_string().contains("regular file"));
     }

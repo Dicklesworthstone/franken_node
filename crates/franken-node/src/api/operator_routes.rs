@@ -593,6 +593,10 @@ pub(crate) fn seed_bootstrapped_process_start_for_tests(
     elapsed: std::time::Duration,
     wall_clock_rfc3339: &str,
 ) {
+    // A fresh test process has no published baseline. Complete the real
+    // initializer before replacing its values, or the first reader will
+    // initialize the clock over the seed.
+    init_process_start();
     let start_offset_nanos = now_epoch_nanos().saturating_sub(duration_to_nanos(elapsed));
     install_process_start(start_offset_nanos, wall_clock_rfc3339.to_string());
 }
@@ -1295,6 +1299,10 @@ mod tests {
         let before_offset = installed_process_start_offset_nanos_for_tests();
         let before_wall_clock = installed_process_start_wall_clock_for_tests();
 
+        assert_eq!(
+            PROCESS_START_STATE.load(Ordering::Acquire),
+            INIT_STATE_INITIALIZED
+        );
         let before = get_rollout(&identity, &trace).expect("rollout before reseed");
         assert_eq!(before.data.last_transition, "2026-03-20T12:34:56Z");
         assert_eq!(before_wall_clock, "2026-03-20T12:34:56Z");

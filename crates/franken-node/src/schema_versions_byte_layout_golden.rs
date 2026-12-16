@@ -70,23 +70,9 @@ mod frozen_canonical_byte_layout_golden_tests {
 
     #[test]
     fn schema_registry_entry_count_frozen_canonical_byte_layout_golden() {
-        // This is the SIMPLEST canonical-byte layout in the suite (domain
-        // separator + LE64 count). It catches schema registry size changes,
-        // which indicate API surface modifications.
-        //
-        // IMPORTANT: This test will print the actual hash for first-time setup.
-        // Copy the printed hash to replace the expected hash below when creating
-        // the golden baseline.
-
         let versions = schema_versions::all_versions();
         let entry_count = versions.len();
         let count_hash = schema_registry_entry_count_hash();
-
-        // First time setup: print the hash for manual copying
-        println!("\n=== GOLDEN HASH FOR FIRST-TIME SETUP ===");
-        println!("Entry count: {}", entry_count);
-        println!("Hash to copy: {}", count_hash);
-        println!("=========================================\n");
 
         // Basic sanity checks
         assert!(
@@ -100,17 +86,11 @@ mod frozen_canonical_byte_layout_golden_tests {
             entry_count
         );
 
-        // Pin expected count - this will fail first time, showing the actual count
-        let expected_count = 137; // Update this when adding schemas
-        if entry_count != expected_count {
-            panic!(
-                "Schema registry has {} entries, expected {}. \
-                   If this is correct, update expected_count to {}.",
-                entry_count, expected_count, entry_count
-            );
-        }
+        // All 137 entries from 59d584374 remain byte-identical. daeb5761b
+        // added the DSR release receipt and aece9dc58 added 26 CLI and
+        // artifact schemas, including their explicit version transitions.
+        assert_eq!(entry_count, 137 + 1 + 26, "review the registry delta");
 
-        // For now, we accept any valid hash format as a baseline
         assert!(
             count_hash.starts_with("sha256:"),
             "Hash should be in sha256: format"
@@ -121,16 +101,12 @@ mod frozen_canonical_byte_layout_golden_tests {
             "SHA-256 hash should be 71 chars (sha256: + 64 hex chars)"
         );
 
-        // Golden hash baseline - any change indicates schema registry modification
-        // (re-blessed for bd-bg2hy: +run_sentinel_report AND folding in three
-        // prior unblessed registry additions — the pinned 133 had silently
-        // drifted from the real 136 before this bead; now 137)
         let expected_hash =
-            "sha256:ce056c7a2aaa12e682ddf7c81dcca4ae1e52c5521b04ed06722209d7565e58c7";
+            "sha256:79ff22c1851340cb3323d086f9c4a36b660fb11a5408e8189b4ba02fa167bf37";
         assert_eq!(
             count_hash, expected_hash,
             "Schema registry entry count hash changed - this indicates API surface modification.\
-                   \nExpected: {}\nActual: {}\nIf this is expected, update the golden hash.",
+                   \nExpected: {}\nActual: {}\nReview added and removed schema names.",
             expected_hash, count_hash
         );
     }
@@ -222,20 +198,6 @@ mod frozen_canonical_byte_layout_golden_tests {
         let structure_hash = schema_registry_structure_hash();
         let versions = schema_versions::all_versions();
 
-        // First time setup: print comprehensive info for baseline establishment
-        println!("\n=== SCHEMA REGISTRY STRUCTURE GOLDEN HASH ===");
-        println!("Total entries: {}", versions.len());
-        println!("Structure hash: {}", structure_hash);
-
-        // Show first few entries to verify structure
-        let mut sorted_versions = versions.clone();
-        sorted_versions.sort_by_key(|(name, _)| *name);
-        println!("First 5 entries (sorted by name):");
-        for (i, (name, version)) in sorted_versions.iter().enumerate().take(5) {
-            println!("  {}: {} = {}", i + 1, name, version);
-        }
-        println!("============================================\n");
-
         // Verify structural integrity
         assert!(
             versions.len() > 50,
@@ -274,19 +236,14 @@ mod frozen_canonical_byte_layout_golden_tests {
             "Schema registry should have no duplicate names"
         );
 
-        // Golden hash baseline - any change indicates schema registry structure modification
-        // (re-blessed for bd-bwn5a / 1005a0135: HOST_EFFECT_LEDGER
-        // host-effect-ledger-v2.0 -> v3.0 for the `failed` policy outcome, the
-        // only registry change since the previous blessing; before that
-        // bd-opsnv: +HOST_EFFECT_LEDGER v2.0 signed runtime-evidence
-        // registration; bd-bg2hy +run_sentinel_report + three prior additions;
-        // see the entry-count golden above)
+        // Independently encoded the 164 sorted pairs after the two additive
+        // changes documented in the entry-count test above.
         let expected_hash =
-            "sha256:2fef7e237af48331575ebfe62cfa3be28091dc62047e46f68f390ebe3ae7eedf";
+            "sha256:f96579fcf9655697eee69d56a31db48f919aa5107b7f8161b03c6b20ef060402";
         assert_eq!(
             structure_hash, expected_hash,
             "Schema registry structure hash changed - this indicates schema modification (add/remove/rename).\
-                   \nExpected: {}\nActual: {}\nIf this is expected, update the golden hash.",
+                   \nExpected: {}\nActual: {}\nReview the exact name and version delta.",
             expected_hash, structure_hash
         );
     }

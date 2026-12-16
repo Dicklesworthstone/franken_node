@@ -2185,7 +2185,13 @@ mod tests {
             assert_eq!(roundtrip, authority);
             let fixture = Fixture::new("console.log(42);\n").with_runtime_authority(&authority);
             let approval = fixture.approval();
-            assert_eq!(approval.runtime_authority(), Some(&authority));
+            let mut canonical = authority.clone();
+            canonical.allowed_capabilities.sort();
+            assert_eq!(approval.runtime_authority(), Some(&canonical));
+            assert_eq!(
+                canonical.commitment().unwrap(),
+                authority.commitment().unwrap()
+            );
             let ceiling = approval
                 .enforce_attenuated_capability_envelope(&crate::config::Config::for_profile(
                     crate::config::Profile::LegacyRisky,

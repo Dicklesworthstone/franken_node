@@ -9,6 +9,7 @@
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use crate::control_plane::mmr_proofs::{self, Hash, InclusionProof, MmrRoot};
 
@@ -487,8 +488,8 @@ fn push_accepted_bounded(
 pub struct TrustState {
     records: BTreeMap<String, TrustRecord>,
     current_epoch: u64,
-    /// MMR root digest (simplified as XOR of all record digests).
-    root_digest: [u8; 32],
+    /// Ordered, domain-separated SHA-256, invalidated on every accepted write.
+    root_digest: OnceLock<[u8; 32]>,
 }
 
 impl TrustState {
@@ -496,7 +497,9 @@ impl TrustState {
         Self {
             records: BTreeMap::new(),
             current_epoch: epoch,
-            root_digest: [0u8; 32],
+            // Preserve the initial empty-state sentinel until the first
+            // accepted write or an explicit recomputation.
+            root_digest: OnceLock::from([0; 32]),
         }
     }
 
@@ -510,18 +513,31 @@ impl TrustState {
     }
 
     fn insert_with_capacity(&mut self, record: TrustRecord, capacity: usize) -> bool {
+        self.retain_record(record, capacity, true)
+    }
+
+    fn insert_with_capacity_batch(&mut self, record: TrustRecord, capacity: usize) -> bool {
+        // Reconciliation counts only strictly newer versions as applied.
+        self.retain_record(record, capacity, false)
+    }
+
+    fn retain_record(&mut self, record: TrustRecord, capacity: usize, replace_equal: bool) -> bool {
         if capacity == 0 {
             return false;
         }
 
-        if let Some(existing) = self.records.get(&record.id)
-            && matches!(existing.precedence_cmp(&record), Ordering::Greater)
-        {
-            return false;
+        if let Some(existing) = self.records.get_mut(&record.id) {
+            match existing.precedence_cmp(&record) {
+                Ordering::Greater => return false,
+                Ordering::Equal if !replace_equal => return false,
+                _ => {}
+            }
+            *existing = record;
+            self.root_digest.take();
+            return true;
         }
 
         if self.records.len() >= capacity
-            && !self.records.contains_key(&record.id)
             && let Some(lowest_record) = self.records.values().min_by(|a, b| a.precedence_cmp(b))
         {
             if !matches!(lowest_record.precedence_cmp(&record), Ordering::Less) {
@@ -533,58 +549,33 @@ impl TrustState {
         }
 
         self.records.insert(record.id.clone(), record);
-        self.recompute_root_digest();
+        self.root_digest.take();
         true
     }
 
-    /// Recompute root digest as SHA-256 over all record digests in deterministic order.
-    pub fn recompute_root_digest(&mut self) {
+    fn compute_root_digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(ROOT_DIGEST_DOMAIN);
         for rec in self.records.values() {
             hasher.update(rec.digest());
         }
-        self.root_digest = hasher.finalize().into();
+        hasher.finalize().into()
     }
 
-    /// Insert a record without recomputing the root digest.
-    /// This is for batch operations where multiple records are inserted.
-    /// Call `recompute_root_digest()` once after all inserts are complete.
-    fn insert_with_capacity_batch(&mut self, record: TrustRecord, capacity: usize) -> bool {
-        if capacity == 0 {
-            return false;
-        }
-
-        if let Some(existing) = self.records.get(&record.id)
-            && existing.precedence_cmp(&record) != Ordering::Less
-        {
-            return false;
-        }
-
-        while self.records.len() >= capacity
-            && !self.records.contains_key(&record.id)
-            && let Some(lowest_record) = self.records.values().min_by(|a, b| a.precedence_cmp(b))
-        {
-            let lowest_key = lowest_record.id.clone();
-            if record.precedence_cmp(lowest_record) != Ordering::Greater {
-                return false;
-            }
-            self.records.remove(&lowest_key);
-        }
-
-        self.records.insert(record.id.clone(), record);
-        // Note: NOT calling recompute_root_digest() here - deferred to batch completion
-        true
+    /// Compute the ordered root immediately, including for an empty state.
+    pub fn recompute_root_digest(&mut self) {
+        self.root_digest = OnceLock::from(self.compute_root_digest());
     }
 
-    /// Insert a record for batch operations without immediate digest recomputation.
+    /// Insert a record for reconciliation, rejecting equal-precedence updates.
     pub fn insert_batch(&mut self, record: TrustRecord) -> bool {
         self.insert_with_capacity_batch(record, MAX_TRUST_RECORDS)
     }
 
-    /// Get the MMR root digest.
+    /// Read the current root. Consecutive writes pay for one ordered hash
+    /// traversal at the next read, even when multiple readers race.
     pub fn root_digest(&self) -> &[u8; 32] {
-        &self.root_digest
+        self.root_digest.get_or_init(|| self.compute_root_digest())
     }
 
     /// Get the current epoch.
@@ -1387,6 +1378,52 @@ mod tests {
 
         assert_digest_eq(&record.digest(), &expected);
         assert_digest_ne(&record.digest(), &wrong_domain);
+    }
+
+    #[test]
+    fn ordered_root_tracks_writes_evictions_and_independent_snapshots() {
+        let mut state = TrustState::new(4);
+        assert_eq!(state.root_digest(), &[0; 32]);
+        let (z, _) = make_record("z", 1);
+        let (a, _) = make_record("a", 2);
+        let (m, _) = make_record("m", 3);
+        assert!(!state.insert_with_capacity(z.clone(), 0));
+        assert_eq!(state.root_digest(), &[0; 32]);
+        state.recompute_root_digest();
+        assert_eq!(
+            state.root_digest(),
+            &root_digest_with_domain(&[], b"anti_entropy_root_v1:")
+        );
+
+        assert!(state.insert(z.clone()));
+        assert!(state.insert_batch(a.clone()));
+        assert!(state.root_digest.get().is_none());
+        let snapshot = state.clone();
+        let expected = root_digest_with_domain(&[a.clone(), z.clone()], ROOT_DIGEST_DOMAIN);
+        assert_eq!(state.root_digest(), &expected);
+        let mut replacement = a.clone();
+        replacement.payload.push(17);
+        assert!(!state.insert_batch(replacement.clone()));
+        assert!(!state.insert_with_capacity(make_record("b", 1).0, 2));
+        assert_eq!(state.root_digest.get(), Some(&expected));
+
+        // Ordinary inserts allow same-precedence payload replacements.
+        assert!(state.insert(replacement.clone()));
+        assert_eq!(
+            state.root_digest(),
+            &root_digest_with_domain(&[replacement.clone(), z], ROOT_DIGEST_DOMAIN)
+        );
+        assert!(state.insert_with_capacity_batch(m.clone(), 2));
+        assert!(!state.contains("z"));
+        let after_eviction = root_digest_with_domain(&[replacement, m], ROOT_DIGEST_DOMAIN);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(state.root_digest(), &after_eviction));
+            }
+        });
+        assert_eq!(snapshot.root_digest(), &expected);
+        state.recompute_root_digest();
+        assert_eq!(state.root_digest(), &after_eviction);
     }
 
     #[test]

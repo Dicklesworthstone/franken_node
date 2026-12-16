@@ -659,13 +659,34 @@ mod tests {
         );
     }
 
+    fn assert_build_provenance(object: &serde_json::Value) {
+        match (
+            option_env!("FRANKEN_NODE_SOURCE_GIT_SHA"),
+            option_env!("FRANKEN_ENGINE_SOURCE_GIT_SHA"),
+        ) {
+            (None, None) => assert!(
+                object.get("source_revision").is_none(),
+                "an unbound development binary must not emit release provenance"
+            ),
+            (Some(node), Some(engine)) => assert_eq!(
+                object["source_revision"],
+                serde_json::json!({
+                    "schema_version": "franken-node/source-revision/v1",
+                    "franken_node_commit": node,
+                    "franken_engine_commit": engine,
+                })
+            ),
+            _ => panic!("a partially bound build must never reach a successful merge"),
+        }
+    }
+
     #[test]
     fn merge_replaces_proof_block_and_preserves_siblings() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let corpus_path = dir.path().join("compatibility_corpus_results.json");
         std::fs::write(
             &corpus_path,
-            r#"{"corpus": {}, "totals": {"total_test_cases": 7}, "proof_carrying_effects": {"schema_version": "franken-node/l1-proof-carrying-effects/v1"}}"#,
+            r#"{"corpus": {"source_revision":{"franken_node_commit":"stale"}}, "totals": {"total_test_cases": 7}, "proof_carrying_effects": {"schema_version": "franken-node/l1-proof-carrying-effects/v1"}}"#,
         )
         .expect("write corpus fixture");
 
@@ -684,10 +705,7 @@ mod tests {
             merged[PROOF_CARRYING_EFFECTS_KEY]["effect_receipts_verified"],
             3
         );
-        assert!(
-            merged["corpus"].get("source_revision").is_none(),
-            "an unbound development binary must not emit release provenance"
-        );
+        assert_build_provenance(&merged["corpus"]);
     }
 
     #[test]
@@ -769,7 +787,7 @@ mod tests {
         let verdict_path = dir.path().join("l1_product_verdict.json");
         std::fs::write(
             &verdict_path,
-            r#"{"dimension": "l1_product", "verdict": "RED", "owner_track": "10.2", "evidence": {"tests_passed": 7}}"#,
+            r#"{"dimension": "l1_product", "source_revision":{"franken_engine_commit":"stale"}, "verdict": "RED", "owner_track": "10.2", "evidence": {"tests_passed": 7}}"#,
         )
         .expect("write verdict fixture");
 
@@ -803,10 +821,7 @@ mod tests {
             merged["evidence"][LOCKSTEP_VERDICT_KEY]["report"]["verdict"],
             "Pass"
         );
-        assert!(
-            merged.get("source_revision").is_none(),
-            "an unbound development binary must not emit release provenance"
-        );
+        assert_build_provenance(&merged);
     }
 
     #[test]
