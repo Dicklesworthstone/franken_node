@@ -1129,51 +1129,83 @@ module.exports = require(filename as string);
         assert!(!failure.detail.contains("private_name"));
     }
 
-    #[test]
-    fn typescript_erasure_cannot_hide_an_oversized_entry_or_dependency() {
+    fn assert_original_typescript_budget(source: &str) -> String {
         use super::super::super::{GraphOptions, capture};
         use super::super::CapturedEngineResolver;
 
         let root = tempfile::tempdir().unwrap();
-        let source = format!(
-            "type PrivatePadding = \"{}\";\nexport const value = 1;\n",
-            "private_padding".repeat(512)
-        );
-        put_json_fixture(root.path(), "payload.mts", &source);
+        put_json_fixture(root.path(), "payload.mts", source);
         put_json_fixture(root.path(), "app.mjs", "import './payload.mts';");
-        let options = source_budget(256);
-        // Establish that the actual engine erases enough text to fit the
-        // budget: checking only its output would admit the oversized input.
+        assert!(source.len() > 256);
+        for entry in ["payload.mts", "app.mjs"] {
+            let graph = capture(root.path(), entry, GraphOptions::default()).unwrap();
+            assert!(graph.report().fully_resolved);
+            let pin = graph.report().input_hash.clone();
+            CapturedEngineResolver::new_with_parser_options(
+                graph,
+                &pin,
+                source_budget(source.len()),
+            )
+            .expect("the same graph must be admitted at the inclusive original byte limit");
+            for bytes in [256, source.len() - 1] {
+                let graph = capture(root.path(), entry, GraphOptions::default()).unwrap();
+                let failure = CapturedEngineResolver::new_with_parser_options(
+                    graph,
+                    &pin,
+                    source_budget(bytes),
+                )
+                .err()
+                .expect("the original TypeScript input exceeds the budget");
+                assert_eq!(failure.code, "ERR_MODULE_ENGINE_PARSE_LIMIT", "{entry}");
+                assert!(!failure.detail.contains("private_padding"));
+            }
+        }
         let normalized = prepare_source_entry_for_public_entrypoints(
-            &source,
+            source,
             "payload.mts",
             "source-byte-regression",
             "source-byte-regression",
             "source-byte-regression",
         )
-        .unwrap();
-        assert!(source.len() > 256);
-        assert!(normalized.prepared_source.len() < 256);
-        assert!(
-            detect_kind_with_options(
-                &normalized.prepared_source,
-                Some(ModuleKind::EsModule),
-                &options,
-            )
-            .is_ok()
-        );
+        .unwrap()
+        .prepared_source;
+        assert!(!normalized.contains("private_padding"));
+        assert!(normalized.contains("export const value = 1;"));
+        normalized
+    }
 
-        for entry in ["payload.mts", "app.mjs"] {
-            let graph = capture(root.path(), entry, GraphOptions::default()).unwrap();
-            assert!(graph.report().fully_resolved);
-            let pin = graph.report().input_hash.clone();
-            let failure =
-                CapturedEngineResolver::new_with_parser_options(graph, &pin, options.clone())
-                    .err()
-                    .unwrap();
-            assert_eq!(failure.code, "ERR_MODULE_ENGINE_PARSE_LIMIT", "{entry}");
-            assert!(!failure.detail.contains("private_padding"));
-        }
+    #[test]
+    fn typescript_erasure_cannot_hide_an_oversized_entry_or_dependency() {
+        // Type-only imports disappear entirely. A check on normalized text
+        // alone would accept both the entrypoint and transitive module.
+        let source = format!(
+            "import type {{ {} }} from './absent.d.ts';\nexport const value = 1;\n",
+            "private_padding".repeat(512)
+        );
+        let normalized = assert_original_typescript_budget(&source);
+        assert!(normalized.len() < 256);
+        assert_eq!(
+            detect_kind_with_options(&normalized, Some(ModuleKind::EsModule), &source_budget(256))
+                .unwrap(),
+            ModuleKind::EsModule
+        );
+    }
+
+    #[test]
+    fn typescript_erased_alias_keeps_offsets_and_original_byte_limit() {
+        // The type eraser blanks declarations in place to keep source offsets.
+        let source = format!(
+            "type PrivatePadding = \"{}\";\nexport const value = 1;\n",
+            "private_padding".repeat(512)
+        );
+        let normalized = assert_original_typescript_budget(&source);
+        assert_eq!(normalized.find("export const"), source.find("export const"));
+        assert_eq!(
+            detect_kind_with_options(&normalized, Some(ModuleKind::EsModule), &source_budget(256))
+                .unwrap_err()
+                .code,
+            "ERR_MODULE_ENGINE_PARSE_LIMIT"
+        );
     }
 
     #[test]
