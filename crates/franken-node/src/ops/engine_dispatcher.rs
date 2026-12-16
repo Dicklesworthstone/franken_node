@@ -1855,6 +1855,40 @@ fn native_effect_ack_hash(request_hash: &str) -> std::result::Result<[u8; 32], S
     Ok(bytes)
 }
 
+/// At most one extra pipe read after writing a return. A lone return must
+/// never depend on the worker issuing another request.
+#[cfg(feature = "engine")]
+fn native_return_read_window(last_sync: std::time::Duration) -> std::time::Duration {
+    use std::time::Duration;
+    if last_sync < Duration::from_micros(400) {
+        Duration::ZERO
+    } else {
+        (last_sync / 4).min(Duration::from_micros(250))
+    }
+}
+
+/// This pipe has one reader. A positive readiness indication cannot be
+/// consumed by a competing reader. Never retry a timeout or interrupted poll.
+#[cfg(all(feature = "engine", target_os = "linux"))]
+fn read_adjacent_native_frame(
+    stream: &mut (impl Read + std::os::fd::AsFd),
+    timeout: std::time::Duration,
+    buffer: &mut [u8],
+) -> io::Result<usize> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let mut descriptors = [PollFd::new(&*stream, PollFlags::IN)];
+    let limit = rustix_timespec_from_duration(timeout);
+    if poll(&mut descriptors, Some(&limit)) != Ok(1)
+        || !descriptors[0].revents().contains(PollFlags::IN)
+    {
+        return Ok(0);
+    }
+    match stream.read(buffer) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(0),
+        result => result,
+    }
+}
+
 /// Owned by the response reader, never the supervisor's deadline loop. Each
 /// complete admission is signed and synchronized before its ACK is queued.
 #[cfg(feature = "engine")]
@@ -1873,12 +1907,49 @@ struct NativeSessionDurableOutput {
 
 #[cfg(feature = "engine")]
 impl NativeSessionDurableOutput {
-    fn observe_read(
+    /// Synchronize even if the frame after a valid return is partial,
+    /// malformed, or unreadable. A successfully admitted next call already
+    /// synchronized both records before its ACK.
+    fn observe_batch(
+        &mut self,
+        process: impl FnOnce(&mut Self) -> std::result::Result<usize, String>,
+    ) -> std::result::Result<usize, String> {
+        let result = process(self);
+        self.journal
+            .sync_return()
+            .map_err(|error| format!("cannot synchronize native provider return: {error}"))?;
+        result
+    }
+
+    fn observe_pipe(
         &mut self,
         output: &mut Vec<u8>,
         cap: usize,
+        read_adjacent: impl FnOnce(std::time::Duration, &mut [u8]) -> io::Result<usize>,
     ) -> std::result::Result<(), String> {
-        let missing = self.observe(output)?;
+        let missing = self.observe_batch(|reader| {
+            let missing = reader.observe_frames(output)?;
+            if reader.offset != output.len()
+                || reader.final_seen
+                || reader.process_outcomes_seen
+                || output.len() >= cap
+            {
+                return Ok(missing);
+            }
+            let Some(cost) = reader.journal.pending_return_sync_cost() else {
+                return Ok(missing);
+            };
+            let mut chunk = [0_u8;
+                NATIVE_SESSION_FRAME_HEADER_BYTES + NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES];
+            let available = (cap - output.len()).min(chunk.len());
+            let count = read_adjacent(native_return_read_window(cost), &mut chunk[..available])
+                .map_err(|error| format!("native-session response read failed: {error}"))?;
+            if count == 0 {
+                return Ok(missing);
+            }
+            output.extend_from_slice(&chunk[..count]);
+            reader.observe_frames(output)
+        })?;
         // The length is bounded but unauthenticated until the whole frame
         // arrives. Never preallocate on a header alone. Once a quarter of
         // this frame has arrived, skip the last geometric reallocations.
@@ -1895,10 +1966,15 @@ impl NativeSessionDurableOutput {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn observe(&mut self, output: &[u8]) -> std::result::Result<usize, String> {
+        self.observe_batch(|reader| reader.observe_frames(output))
+    }
+
     /// Return the bytes missing from an incomplete frame with a checked
     /// header, or zero when no length is available. Only complete, verified
     /// frames advance the offset or authorize an acknowledgement.
-    fn observe(&mut self, output: &[u8]) -> std::result::Result<usize, String> {
+    fn observe_frames(&mut self, output: &[u8]) -> std::result::Result<usize, String> {
         if !self.started {
             if self.allow_test_harness_noise {
                 let Some(offset) = output
@@ -1950,6 +2026,13 @@ impl NativeSessionDurableOutput {
                 .ok_or_else(|| "native-session live frame length overflowed".to_string())?;
             if remaining.len() < frame_len {
                 return Ok(frame_len - remaining.len());
+            }
+            if payload_bytes > NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES {
+                // No admission can be this large. Do not defer a pending
+                // return through hashing or parsing a terminal payload.
+                self.journal.sync_return().map_err(|error| {
+                    format!("cannot synchronize native provider return: {error}")
+                })?;
             }
             let payload = verified_native_session_payload(
                 &remaining[..frame_len],
@@ -2014,7 +2097,7 @@ impl NativeSessionDurableOutput {
                     sequence,
                 } => {
                     self.validate_event(&schema_version, &nonce, payload_len)?;
-                    self.journal.complete(sequence).map_err(|error| {
+                    self.journal.append_return(sequence).map_err(|error| {
                         format!("cannot retain native provider return: {error}")
                     })?;
                 }
@@ -13455,7 +13538,8 @@ impl EngineDispatcher {
         }
 
         fn spawn_bounded_reader(
-            mut stream: impl Read + Send + 'static,
+            #[cfg(target_os = "linux")] mut stream: impl Read + Send + std::os::fd::AsFd + 'static,
+            #[cfg(not(target_os = "linux"))] mut stream: impl Read + Send + 'static,
             cap: usize,
             label: &'static str,
             mut durable: Option<NativeSessionDurableOutput>,
@@ -13486,7 +13570,15 @@ impl EngineDispatcher {
                                     let result = if exceeded {
                                         Err("native-session output exceeded its durable reader bound".to_string())
                                     } else {
-                                        observer.observe_read(&mut output, cap)
+                                        #[cfg(target_os = "linux")]
+                                        let read_adjacent = |timeout, bytes: &mut [u8]| {
+                                            read_adjacent_native_frame(&mut stream, timeout, bytes)
+                                        };
+                                        // Other platforms still share a barrier for frames
+                                        // received together, with no extra blocking read.
+                                        #[cfg(not(target_os = "linux"))]
+                                        let read_adjacent = |_, _: &mut [u8]| Ok(0);
+                                        observer.observe_pipe(&mut output, cap, read_adjacent)
                                     };
                                     if let Err(error) = result {
                                         if let Some(failure) = &durable_failure {
@@ -34033,24 +34125,29 @@ exec "$2" pinned-worker-image"#,
         wire.reserve_exact(quarter);
         let original = wire.capacity();
         wire.extend_from_slice(&frame[..NATIVE_SESSION_FRAME_HEADER_BYTES]);
-        observer.observe_read(&mut wire, total).unwrap();
+        let no_extra = |_, _: &mut [u8]| -> io::Result<usize> {
+            panic!("a partial terminal frame must not trigger an extra read")
+        };
+        observer.observe_pipe(&mut wire, total, no_extra).unwrap();
         assert_eq!(wire.capacity(), original);
         assert_eq!(observer.offset, start);
         assert!(receiver.try_recv().is_ok());
 
         wire.extend_from_slice(&frame[NATIVE_SESSION_FRAME_HEADER_BYTES..quarter - 1]);
-        observer.observe_read(&mut wire, total).unwrap();
+        observer.observe_pipe(&mut wire, total, no_extra).unwrap();
         assert_eq!(wire.capacity(), original, "exclude the prior WAL prefix");
         wire.push(frame[quarter - 1]);
-        observer.observe_read(&mut wire, total - 1).unwrap();
+        observer
+            .observe_pipe(&mut wire, total - 1, no_extra)
+            .unwrap();
         assert_eq!(wire.capacity(), original, "honor the stream bound");
-        observer.observe_read(&mut wire, total).unwrap();
+        observer.observe_pipe(&mut wire, total, no_extra).unwrap();
         assert!(wire.capacity() >= total);
         assert!(!observer.final_seen);
         let allocation = wire.as_ptr();
         for chunk in frame[quarter..].chunks(NATIVE_SESSION_PIPE_READ_BYTES) {
             wire.extend_from_slice(chunk);
-            observer.observe_read(&mut wire, total).unwrap();
+            observer.observe_pipe(&mut wire, total, no_extra).unwrap();
             assert_eq!(wire.as_ptr(), allocation);
         }
         assert!(observer.final_seen);
@@ -34227,6 +34324,129 @@ exec "$2" pinned-worker-image"#,
                     observer.observe(&valid).is_err(),
                     "a failed store must never resume admission"
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn durable_return_window_is_bounded_even_on_a_stalled_filesystem() {
+        use std::time::Duration;
+        for (elapsed_us, budget_us) in [(0, 0), (399, 0), (400, 100), (860, 215), (1_500, 250)] {
+            assert_eq!(
+                native_return_read_window(Duration::from_micros(elapsed_us)),
+                Duration::from_micros(budget_us)
+            );
+        }
+        assert_eq!(
+            native_return_read_window(Duration::MAX),
+            Duration::from_micros(250)
+        );
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn durable_observer_groups_only_a_ready_verified_admission_on_the_response_pipe() {
+        for case in [
+            "adjacent",
+            "partial",
+            "corrupt",
+            "idle",
+            "eof",
+            "bounded",
+            "full",
+            "unreadable",
+        ] {
+            let (directory, mut observer, receiver, key, path) = durable_observer_fixture();
+            let (mut input, mut sender) = io::pipe().unwrap();
+            let nonce = observer.nonce.clone();
+            let admission = native_session_test_wal_prefix(1, &nonce);
+            observer.observe(&admission).unwrap();
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                NativeSessionControlCommand::DurableEffectAdmitted { sequence: 0, .. }
+            ));
+
+            let mut wire = native_session_test_wal_prefix(2, &observer.nonce);
+            let end = wire.len();
+            let mut next = durable_observer_admission(&observer.nonce, 1);
+            let mut cap = NATIVE_SESSION_MAX_OUTPUT_STREAM_BYTES;
+            match case {
+                "eof" => drop(sender),
+                "idle" | "unreadable" => {}
+                "full" => cap = end,
+                "partial" => sender.write_all(&next[..next.len() - 1]).unwrap(),
+                "corrupt" => {
+                    next[24] ^= 1;
+                    sender.write_all(&next).unwrap();
+                }
+                "bounded" => {
+                    cap = end + 1;
+                    sender.write_all(&next).unwrap();
+                }
+                _ => sender.write_all(&next).unwrap(),
+            }
+            let result = observer.observe_pipe(&mut wire, cap, |window, bytes| {
+                assert_ne!(case, "full");
+                assert!(receiver.try_recv().is_err());
+                // The signed return is written before polling the pipe.
+                let prefix =
+                    frankenengine_verifier_sdk::native_session::verify_native_session_effect_journal(
+                        &std::fs::read(&path).unwrap(),
+                        &key,
+                        &nonce,
+                        &"ab".repeat(32),
+                    )
+                    .unwrap();
+                assert_eq!(prefix.returned_provider_calls, 1);
+                assert_eq!(prefix.admitted_provider_calls, 1);
+                if case == "unreadable" {
+                    return std::fs::File::open(directory.path())?.read(bytes);
+                }
+                read_adjacent_native_frame(&mut input, window, bytes)
+            });
+            assert_eq!(
+                result.is_err(),
+                matches!(case, "corrupt" | "unreadable"),
+                "{case}: {result:?}"
+            );
+            assert!(observer.journal.pending_return_sync_cost().is_none());
+            let expected = match case {
+                "idle" | "eof" | "full" | "unreadable" => 0,
+                "partial" => next.len() - 1,
+                "bounded" => 1,
+                _ => next.len(),
+            };
+            assert_eq!(&wire[end..], &next[..expected], "{case}");
+            let retained =
+                frankenengine_verifier_sdk::native_session::verify_native_session_effect_journal(
+                    &std::fs::read(&path).unwrap(),
+                    &key,
+                    &observer.nonce,
+                    &"ab".repeat(32),
+                )
+                .unwrap();
+            assert_eq!(retained.returned_provider_calls, 1);
+            if case == "adjacent" {
+                assert_eq!(retained.admitted_provider_calls, 2);
+                assert_eq!(retained.indeterminate_provider_calls, 1);
+                assert!(matches!(
+                    receiver.try_recv().unwrap(),
+                    NativeSessionControlCommand::DurableEffectAdmitted { sequence: 1, request_hash }
+                        if request_hash == [0xab; 32]
+                ));
+            } else {
+                assert_eq!(retained.admitted_provider_calls, 1);
+                assert_eq!(retained.indeterminate_provider_calls, 0);
+                assert!(receiver.try_recv().is_err(), "{case}");
+                if case == "partial" {
+                    wire.push(*next.last().unwrap());
+                    observer.observe(&wire).unwrap();
+                    assert!(matches!(
+                        receiver.try_recv().unwrap(),
+                        NativeSessionControlCommand::DurableEffectAdmitted { sequence: 1, .. }
+                    ));
+                }
             }
         }
     }

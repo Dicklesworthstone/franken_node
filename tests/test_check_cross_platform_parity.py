@@ -23,7 +23,7 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
         self.assertEqual(report["stale_spec_files"], [])
         self.assertEqual(report["count_drifts"], [])
         self.assertEqual(report["observed_file_count"], 25)
-        self.assertEqual(report["observed_total_gates"], 370)
+        self.assertEqual(report["observed_total_gates"], 376)
 
     def test_compound_cfgs_count_negations_per_operand(self) -> None:
         cases = [
