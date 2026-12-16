@@ -12,34 +12,41 @@ use std::{fs, path::PathBuf};
 pub fn assert_golden(test_name: &str, actual: &str) {
     let golden_path = golden_path_for(test_name);
 
-    if std::env::var("UPDATE_GOLDENS").is_ok() {
+    if std::env::var("UPDATE_GOLDENS").as_deref() == Ok("1") {
         fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
         fs::write(&golden_path, actual).unwrap();
         eprintln!("[GOLDEN] Updated: {}", golden_path.display());
         return;
     }
 
-    let expected = fs::read_to_string(&golden_path).unwrap_or_else(|_| {
-        panic!(
-            "Golden file missing: {}\n\
-             Run with UPDATE_GOLDENS=1 to create it\n\
-             Then review and commit: git diff tests/golden/",
-            golden_path.display()
-        )
-    });
+    let expected = fs::read_to_string(&golden_path)
+        .unwrap_or_else(|error| panic!("Cannot read golden {}: {error}", golden_path.display()));
 
     if actual != expected {
-        let actual_path = golden_path.with_extension("actual");
-        fs::write(&actual_path, actual).unwrap();
-
+        // A failed assertion must leave the worker's source tree untouched.
+        // Include escaped context so color codes and final newlines are visible.
+        let offset = expected
+            .bytes()
+            .zip(actual.bytes())
+            .take_while(|(left, right)| left == right)
+            .count();
         panic!(
-            "GOLDEN MISMATCH: {test_name}\n\n\
-             To update: UPDATE_GOLDENS=1 cargo test -- {test_name}\n\
-             To review: diff {} {}",
+            "GOLDEN MISMATCH: {} at byte {offset}\n\
+             expected ({} bytes): {:?}\n\
+             actual   ({} bytes): {:?}",
             golden_path.display(),
-            actual_path.display(),
+            expected.len(),
+            mismatch_context(&expected, offset),
+            actual.len(),
+            mismatch_context(actual, offset),
         );
     }
+}
+
+fn mismatch_context(text: &str, offset: usize) -> &str {
+    let start = text.floor_char_boundary(offset.saturating_sub(40));
+    let end = text.floor_char_boundary(offset.saturating_add(100));
+    &text[start..end]
 }
 
 /// Assert golden for JSON with automatic pretty-printing.
@@ -131,12 +138,25 @@ pub fn scrub_dynamic_values(input: &str) -> String {
 
 /// Get path to golden file for test
 fn golden_path_for(test_name: &str) -> PathBuf {
-    PathBuf::from("tests/golden").join(format!("{}.golden", test_name))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(format!("{test_name}.golden"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mismatch_context_bounds_long_lines_and_preserves_partial_utf8_matches() {
+        let text = format!("{}🔴\x1b[31merror\n{}", "界".repeat(80), "界".repeat(80));
+        let offset = text.find('🔴').unwrap() + 2;
+        let context = mismatch_context(&text, offset);
+        assert!(context.contains("🔴\x1b[31merror\n"));
+        assert!(context.len() <= 143);
+        assert_eq!(mismatch_context("", 0), "");
+        assert_eq!(mismatch_context("ok\n", 3), "ok\n");
+    }
 
     #[test]
     fn test_scrubber_handles_uuids() {

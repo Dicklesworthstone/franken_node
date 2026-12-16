@@ -46,25 +46,22 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn output_artifact_path(test_name: &str, relative_leaf: &str) -> (TempDir, PathBuf, String) {
-    let repo = repo_root();
-    let artifact_root = repo.join("target/migrate-cli-e2e-output");
-    std::fs::create_dir_all(&artifact_root).expect("test output artifact root");
-    let temp = tempfile::Builder::new()
-        .prefix(test_name)
-        .tempdir_in(&artifact_root)
-        .expect("test output artifact temp dir");
-    let output_path = temp.path().join(relative_leaf);
-    let output_arg = output_path
-        .strip_prefix(&repo)
-        .expect("artifact path must stay below repo root")
-        .to_string_lossy()
-        .to_string();
-    (temp, output_path, output_arg)
-}
+// Artifact arguments must be relative to the CLI working directory. Run
+// these commands in the private parent of the project, keeping their
+// outputs outside both the source checkout and the audited project.
+const ROLLBACK_ARG: &str = "rollback/plan.json";
+const LOCKSTEP_POLICY: &str = "FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION";
 
 fn franken_node_command() -> Command {
     Command::cargo_bin("franken-node").expect("franken-node binary")
+}
+
+// Smoke is an explicit operator choice. Balanced validation otherwise
+// requires a captured test inventory and both reference runtimes.
+fn native_smoke_command() -> Command {
+    let mut command = franken_node_command();
+    command.env(LOCKSTEP_POLICY, "false");
+    command
 }
 
 fn initialize_native_project(project: &Path, with_state: bool) {
@@ -116,14 +113,10 @@ fn npm_hooks_require_opt_in_and_produce_an_ordered_native_receipt() {
     });
     let validate = |manifest: &serde_json::Value, opt_in: bool| {
         std::fs::write(project.path().join("package.json"), manifest.to_string()).unwrap();
-        let mut command = franken_node_command();
+        let mut command = native_smoke_command();
         command
             .current_dir(project.path())
             .args(["migrate", "validate", ".", "--json"])
-            .env(
-                "FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION",
-                "false",
-            )
             .env_remove("FRANKEN_NODE_ALLOW_DEGRADED_RUNTIME_FALLBACK");
         if opt_in {
             command.arg("--include-npm-script-hooks");
@@ -208,7 +201,7 @@ fn typed_project_smoke_validation_runs_native_manifest_script_and_fallback_entri
         )
         .unwrap();
         initialize_native_project(project.path(), false);
-        let mut command = franken_node_command();
+        let mut command = native_smoke_command();
         command
             .current_dir(repo_root())
             .args(["migrate", "validate"])
@@ -228,6 +221,10 @@ fn typed_project_smoke_validation_runs_native_manifest_script_and_fallback_entri
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(report["status"], "pass", "{report}");
+        assert_eq!(report["lockstep_required"], false);
+        assert_eq!(report["lockstep_performed"], false);
+        assert!(report["runtime_smoke"].is_object());
+        assert!(report.get("lockstep_suite").is_none());
         assert!(
             report.get("test_suite").is_none(),
             "must exercise smoke selection: {report}"
@@ -300,16 +297,12 @@ fn native_migration_smoke_preserves_script_arguments_without_changing_process_re
         config.runtime.allow_process_shape = Some(process_read_allowed);
         let config_bytes = toml::to_string(&config).unwrap();
         std::fs::write(&config_path, &config_bytes).unwrap();
-        let mut command = franken_node_command();
+        let mut command = native_smoke_command();
         command
             .current_dir(repo_root())
             .args(["migrate", "validate"])
             .arg(project.path())
             .arg("--json")
-            .env(
-                "FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION",
-                "false",
-            )
             .env_remove("FRANKEN_NODE_ALLOW_DEGRADED_RUNTIME_FALLBACK")
             .env_remove("FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE");
         let output = native_smoke_supervisor::run_command_with_timeout(
@@ -374,7 +367,7 @@ fn typed_native_smoke_failure_and_declaration_only_projects_cannot_pass_validati
         )
         .unwrap();
         initialize_native_project(project.path(), false);
-        let mut command = franken_node_command();
+        let mut command = native_smoke_command();
         command
             .current_dir(repo_root())
             .args(["migrate", "validate"])
@@ -465,9 +458,10 @@ mod native_smoke_admission_regressions {
             }
         }
 
-        fn environment(&self) -> [(&'static str, String); 3] {
+        fn environment(&self) -> [(&'static str, String); 4] {
             [
                 ("PATH", self.path.clone()),
+                (LOCKSTEP_POLICY, "false".to_owned()),
                 (
                     "FN_TEST_REFERENCE_MARKER",
                     self.marker.to_string_lossy().into_owned(),
@@ -482,6 +476,10 @@ mod native_smoke_admission_regressions {
 
     fn assert_native_failure(report: &serde_json::Value) {
         assert_eq!(report["status"], "fail", "{report}");
+        assert_eq!(report["lockstep_required"], false);
+        assert!(report.get("runtime_smoke").is_none());
+        assert!(report.get("test_suite").is_none());
+        assert!(report.get("lockstep_suite").is_none());
         let checks = report["checks"].as_array().expect("validation checks");
         for id in [
             "mig-validate-001",
@@ -1283,17 +1281,19 @@ fn migration_demo_pipeline_runs_live_migrate_commands_end_to_end() {
         }),
     );
 
-    let (_rollback_temp, rollback_plan_path, rollback_arg) =
-        output_artifact_path(test_name, "rollback/plan.json");
-    let rewrite_output = run_cli(&[
-        "migrate",
-        "rewrite",
-        &project_arg,
-        "--apply",
-        "--json",
-        "--emit-rollback",
-        &rollback_arg,
-    ]);
+    let rollback_plan_path = temp.path().join(ROLLBACK_ARG);
+    let rewrite_output = run_cli_in_dir(
+        &[
+            "migrate",
+            "rewrite",
+            &project_arg,
+            "--apply",
+            "--json",
+            "--emit-rollback",
+            ROLLBACK_ARG,
+        ],
+        temp.path(),
+    );
     assert!(
         rewrite_output.status.success(),
         "migrate rewrite --apply failed: stdout={} stderr={}",
@@ -1336,7 +1336,11 @@ fn migration_demo_pipeline_runs_live_migrate_commands_end_to_end() {
         }),
     );
 
-    let validate_output = run_cli(&["migrate", "validate", &project_arg, "--format", "json"]);
+    let validate_output = native_smoke_command()
+        .current_dir(temp.path())
+        .args(["migrate", "validate", &project_arg, "--format", "json"])
+        .output()
+        .expect("validate rewritten entrypoint");
     assert!(
         validate_output.status.success(),
         "migrate validate failed: stdout={} stderr={}",
@@ -1465,8 +1469,8 @@ fn migrate_report_html_output_writes_escaped_report_file() {
     let temp = TempDir::new().expect("temp dir");
     let project_path = temp.path().join("project<demo&report>");
     write_risky_report_project(&project_path);
-    let (_output_temp, output_path, output_arg) =
-        output_artifact_path(test_name, "reports/migration-report.html");
+    let output_arg = "reports/migration-report.html";
+    let output_path = temp.path().join(output_arg);
     let project_arg = project_path.to_string_lossy().to_string();
     log_phase(
         test_name,
@@ -1477,14 +1481,17 @@ fn migrate_report_html_output_writes_escaped_report_file() {
         }),
     );
 
-    let output = run_cli(&[
-        "migrate-report",
-        &project_arg,
-        "--format",
-        "html",
-        "--output",
-        &output_arg,
-    ]);
+    let output = run_cli_in_dir(
+        &[
+            "migrate-report",
+            &project_arg,
+            "--format",
+            "html",
+            "--output",
+            output_arg,
+        ],
+        temp.path(),
+    );
     log_phase(
         test_name,
         "command_executed",
@@ -1508,7 +1515,7 @@ fn migrate_report_html_output_writes_escaped_report_file() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("migration report written:") && stderr.contains(&output_arg),
+        stderr.contains("migration report written:") && stderr.contains(output_arg),
         "stderr should identify the written HTML report: {stderr}"
     );
     let html = std::fs::read_to_string(&output_path).expect("HTML report should be written");
@@ -1620,8 +1627,8 @@ fn migrate_audit_sarif_out_writes_artifact_without_stdout_payload() {
     let project_path = temp.path().join("project");
     write_risky_report_project(&project_path);
 
-    let (_out_temp, out_path, out_arg) =
-        output_artifact_path(test_name, "reports/migration-audit.sarif");
+    let out_arg = "reports/migration-audit.sarif";
+    let out_path = temp.path().join(out_arg);
     let project_arg = project_path.to_string_lossy().to_string();
     log_phase(
         test_name,
@@ -1632,15 +1639,18 @@ fn migrate_audit_sarif_out_writes_artifact_without_stdout_payload() {
         }),
     );
 
-    let output = run_cli(&[
-        "migrate",
-        "audit",
-        &project_arg,
-        "--format",
-        "sarif",
-        "--out",
-        &out_arg,
-    ]);
+    let output = run_cli_in_dir(
+        &[
+            "migrate",
+            "audit",
+            &project_arg,
+            "--format",
+            "sarif",
+            "--out",
+            out_arg,
+        ],
+        temp.path(),
+    );
     log_phase(
         test_name,
         "command_executed",
@@ -1668,7 +1678,7 @@ fn migrate_audit_sarif_out_writes_artifact_without_stdout_payload() {
         "SARIF --out mode must log the artifact path on stderr: {stderr}"
     );
     assert!(
-        stderr.contains(&out_arg),
+        stderr.contains(out_arg),
         "stderr should include the concrete SARIF path: {stderr}"
     );
 
@@ -1714,8 +1724,8 @@ fn migrate_audit_json_out_writes_artifact_without_stdout_payload() {
     let project_path = temp.path().join("project");
     write_risky_report_project(&project_path);
 
-    let (_out_temp, out_path, out_arg) =
-        output_artifact_path(test_name, "reports/migration-audit.json");
+    let out_arg = "reports/migration-audit.json";
+    let out_path = temp.path().join(out_arg);
     let project_arg = project_path.to_string_lossy().to_string();
     log_phase(
         test_name,
@@ -1726,15 +1736,18 @@ fn migrate_audit_json_out_writes_artifact_without_stdout_payload() {
         }),
     );
 
-    let output = run_cli(&[
-        "migrate",
-        "audit",
-        &project_arg,
-        "--format",
-        "json",
-        "--out",
-        &out_arg,
-    ]);
+    let output = run_cli_in_dir(
+        &[
+            "migrate",
+            "audit",
+            &project_arg,
+            "--format",
+            "json",
+            "--out",
+            out_arg,
+        ],
+        temp.path(),
+    );
     log_phase(
         test_name,
         "command_executed",
@@ -1762,7 +1775,7 @@ fn migrate_audit_json_out_writes_artifact_without_stdout_payload() {
         "JSON --out mode must log the artifact path on stderr: {stderr}"
     );
     assert!(
-        stderr.contains(&out_arg),
+        stderr.contains(out_arg),
         "stderr should include the concrete JSON path: {stderr}"
     );
 
@@ -1832,17 +1845,19 @@ fn migrate_rewrite_apply_emits_rollback_plan_and_updates_manifest() {
     let project_path = temp.path().join("project");
     write_basic_rewrite_project(&project_path);
 
-    let (_rollback_temp, rollback_path, rollback_arg) =
-        output_artifact_path("migrate_rewrite_apply_rollback", "rollback/plan.json");
+    let rollback_path = temp.path().join(ROLLBACK_ARG);
     let project_arg = project_path.to_string_lossy().to_string();
-    let output = run_cli(&[
-        "migrate",
-        "rewrite",
-        &project_arg,
-        "--apply",
-        "--emit-rollback",
-        &rollback_arg,
-    ]);
+    let output = run_cli_in_dir(
+        &[
+            "migrate",
+            "rewrite",
+            &project_arg,
+            "--apply",
+            "--emit-rollback",
+            ROLLBACK_ARG,
+        ],
+        temp.path(),
+    );
 
     assert!(
         output.status.success(),
@@ -1871,12 +1886,12 @@ fn migrate_rewrite_apply_emits_rollback_plan_and_updates_manifest() {
     log_phase(
         "migrate_rewrite_apply_emits_rollback_plan_and_updates_manifest",
         "human_output_checked",
-        serde_json::json!({"stdout_len": stdout.len(), "rollback_path": rollback_arg}),
+        serde_json::json!({"stdout_len": stdout.len(), "rollback_path": ROLLBACK_ARG}),
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("migration rollback artifact written:"));
-    let stderr_for_golden = stderr.replace(&rollback_arg, "/tmp/rollback-plan.json");
+    let stderr_for_golden = stderr.replace(ROLLBACK_ARG, "/tmp/rollback-plan.json");
     golden::assert_scrubbed_golden("migrate/rewrite_apply_stderr", &stderr_for_golden);
 
     let rollback_json =
@@ -1923,18 +1938,20 @@ fn migrate_rewrite_preserves_commonjs_and_checks_reference_migcert_fixture() {
     let source_path = project_path.join("index.js");
     let original_source = std::fs::read_to_string(&source_path).expect("read original source");
 
-    let (_rollback_temp, rollback_path, rollback_arg) =
-        output_artifact_path(test_name, "rollback/plan.json");
+    let rollback_path = temp.path().join(ROLLBACK_ARG);
     let project_arg = project_path.to_string_lossy().to_string();
-    let output = run_cli(&[
-        "migrate",
-        "rewrite",
-        &project_arg,
-        "--apply",
-        "--json",
-        "--emit-rollback",
-        &rollback_arg,
-    ]);
+    let output = run_cli_in_dir(
+        &[
+            "migrate",
+            "rewrite",
+            &project_arg,
+            "--apply",
+            "--json",
+            "--emit-rollback",
+            ROLLBACK_ARG,
+        ],
+        temp.path(),
+    );
     assert!(
         output.status.success(),
         "migrate rewrite --apply --json failed: stdout={} stderr={}",
@@ -2284,8 +2301,7 @@ fn migrate_rewrite_apply_json_keeps_rollback_artifact_separate() {
     let temp = TempDir::new().expect("temp dir");
     let project_path = temp.path().join("project");
     write_basic_rewrite_project(&project_path);
-    let (_rollback_temp, rollback_path, rollback_arg) =
-        output_artifact_path(test_name, "rollback/plan.json");
+    let rollback_path = temp.path().join(ROLLBACK_ARG);
     log_phase(
         test_name,
         "project_created",
@@ -2296,15 +2312,18 @@ fn migrate_rewrite_apply_json_keeps_rollback_artifact_separate() {
     );
 
     let project_arg = project_path.to_string_lossy().to_string();
-    let output = run_cli(&[
-        "migrate",
-        "rewrite",
-        &project_arg,
-        "--apply",
-        "--json",
-        "--emit-rollback",
-        &rollback_arg,
-    ]);
+    let output = run_cli_in_dir(
+        &[
+            "migrate",
+            "rewrite",
+            &project_arg,
+            "--apply",
+            "--json",
+            "--emit-rollback",
+            ROLLBACK_ARG,
+        ],
+        temp.path(),
+    );
     log_phase(
         test_name,
         "command_executed",
@@ -2512,7 +2531,11 @@ fn migrate_validate_fails_for_risky_project_and_returns_non_zero_exit() {
     .expect("write package manifest");
 
     let project_arg = project_path.to_string_lossy().to_string();
-    let output = run_cli(&["migrate", "validate", &project_arg]);
+    let output = native_smoke_command()
+        .current_dir(temp.path())
+        .args(["migrate", "validate", &project_arg])
+        .output()
+        .expect("validate risky project with native smoke selected");
     assert!(
         !output.status.success(),
         "validate should fail for risky project"
@@ -2551,7 +2574,12 @@ fn migrate_validate_json_fails_closed_for_risky_project() {
     .expect("write package manifest");
 
     let project_arg = project_path.to_string_lossy().to_string();
-    let output = run_cli(&["migrate", "validate", &project_arg, "--json"]);
+    let output = franken_node_command()
+        .current_dir(temp.path())
+        .env(LOCKSTEP_POLICY, "true")
+        .args(["migrate", "validate", &project_arg, "--json"])
+        .output()
+        .expect("validate risky project with required lockstep");
     assert!(
         !output.status.success(),
         "validate --json should fail for risky project"
@@ -2562,6 +2590,14 @@ fn migrate_validate_json_fails_closed_for_risky_project() {
         panic!("migrate validate --json fail-closed stdout must be JSON ({err}):\n{stdout}")
     });
     assert_eq!(payload["status"], serde_json::json!("fail"));
+    assert_eq!(payload["lockstep_required"], true);
+    assert_eq!(payload["lockstep_performed"], false);
+    assert_eq!(
+        payload["checks"][4]["message"],
+        "required lockstep skipped because static validation checks failed"
+    );
+    assert!(payload.get("runtime_smoke").is_none());
+    assert!(payload.get("lockstep_suite").is_none());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !stderr.contains("Error: migration validation failed for"),
@@ -2632,10 +2668,7 @@ fn validate_native_package(with_typescript: bool) -> MigrationValidateReport {
         .env("XDG_CONFIG_HOME", home.path())
         .env("XDG_STATE_HOME", home.path())
         .env("TMPDIR", home.path())
-        .env(
-            "FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION",
-            "false",
-        )
+        .env(LOCKSTEP_POLICY, "false")
         .output()
         .expect("validate with the product CLI");
     assert!(
@@ -2710,7 +2743,37 @@ fn migrate_validate_passes_for_hardened_project() {
     .expect("write lockfile");
 
     let project_arg = project_path.to_string_lossy().to_string();
-    let output = run_cli(&["migrate", "validate", &project_arg]);
+    // The balanced default must refuse the same runnable project until an
+    // inventory exists, even when its native entrypoint would pass smoke.
+    let required = franken_node_command()
+        .current_dir(temp.path())
+        .env_clear()
+        .env("HOME", temp.path())
+        .env("USERPROFILE", temp.path())
+        .env("XDG_CONFIG_HOME", temp.path())
+        .args(["migrate", "validate", &project_arg, "--json"])
+        .output()
+        .expect("default validation without captured tests");
+    let report = parse_json_stdout(&required, "missing lockstep inventory");
+    assert!(!required.status.success(), "{report}");
+    assert_eq!(report["status"], "fail");
+    assert_eq!(report["lockstep_required"], true);
+    assert_eq!(report["lockstep_performed"], false);
+    assert!(report.get("runtime_smoke").is_none());
+    assert!(report.get("test_suite").is_none());
+    assert!(report.get("lockstep_suite").is_none());
+    let refusal = if cfg!(target_os = "linux") {
+        "required lockstep has no captured test inventory; single-runtime smoke cannot satisfy the migration policy"
+    } else {
+        "required Node/Bun/native captured lockstep is currently supported on Linux only"
+    };
+    assert_eq!(report["checks"][4]["id"], "mig-validate-005");
+    assert_eq!(report["checks"][4]["message"], refusal);
+    let output = native_smoke_command()
+        .current_dir(temp.path())
+        .args(["migrate", "validate", &project_arg])
+        .output()
+        .expect("validate hardened project with native smoke selected");
     assert!(
         output.status.success(),
         "validate should pass for hardened project: {}",
@@ -2790,6 +2853,7 @@ fn migrate_validate_native_failure_never_launches_hanging_reference() {
             Duration::from_secs(20),
             &[
                 ("PATH", shimmed_path),
+                (LOCKSTEP_POLICY, "false".to_owned()),
                 (
                     "FN_TEST_REFERENCE_MARKER",
                     marker.to_string_lossy().into_owned(),

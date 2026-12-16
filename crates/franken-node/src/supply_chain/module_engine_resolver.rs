@@ -3495,11 +3495,25 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
             assert_eq!(resolver.summary().graph_input_hash, pin);
         }
+        // A computed request cannot establish a builtin terminal. Its
+        // absolute search path must be rejected before registry creation.
+        let root = tempfile::tempdir().unwrap();
+        put(
+            root.path(),
+            "app.cjs",
+            "require.resolve(input, {paths: ['/tmp']});",
+        );
+        let refused = capture(root.path(), "app.cjs", GraphOptions::default())
+            .err()
+            .expect("an absolute search path must not enter the graph");
+        assert_eq!(refused.code, "ERR_INVALID_MODULE_SPECIFIER");
+        assert_eq!(refused.detail, "unsupported path spelling");
+
         for (file, source) in [
             ("app.cjs", "require('worker_threads');"),
             ("app.cjs", "require('node:unknown');"),
             ("app.cjs", "let name='buffer'; name=input; require(name);"),
-            ("app.cjs", "require.resolve(input, {paths: ['/tmp']});"),
+            ("app.cjs", "require.resolve(input, {paths: ['./local']});"),
             ("app.cjs", "require('#builtin');"),
             ("app.mjs", "import 'node:worker_threads';"),
             ("app.mjs", "import('node:unknown');"),
@@ -7003,7 +7017,8 @@ console.log(data.counter, data.answer, data.__proto__.safe, Object.keys(namespac
 
     #[test]
     fn native_dynamic_json_imports_match_node_in_both_cache_orders_after_replay() {
-        use frankenengine_engine::baseline_interpreter::LaneChoice;
+        use frankenengine_engine::baseline_interpreter::{InterpreterError, LaneChoice};
+        use frankenengine_engine::execution_orchestrator::OrchestratorError;
 
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
             for commonjs_first in [false, true] {
@@ -7077,11 +7092,33 @@ console.log(namespace.default.answer, namespace.default.counter, Object.keys(nam
                 );
                 let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
                 assert_eq!(replayed.report(), graph.report());
-                let result = execute_module_graph_with_policy_for_test(
+                // Authenticating a graph does not grant createRequire. A
+                // module-load-only policy must still deny the native bridge.
+                let denied = execute_module_graph_with_policy_for_test(
                     &root,
                     replayed,
                     lane,
                     Arc::new(granted()),
+                    || {},
+                )
+                .expect_err("node:module needs the builtin capability");
+                assert!(
+                    matches!(
+                        denied.primary_error(),
+                        OrchestratorError::Interpreter(InterpreterError::ModuleLoweringFailed {
+                            specifier, error
+                        }) if specifier == "node:module" && error.contains("missing capabilities [builtin]")
+                    ),
+                    "{denied}"
+                );
+                let result = execute_module_graph_with_policy_for_test(
+                    &root,
+                    capsule::replay(encoded.bytes(), encoded.digest()).unwrap(),
+                    lane,
+                    Arc::new(CapabilityPolicyHook::new(BTreeSet::from([
+                        RuntimeCapability::ModuleLoad,
+                        RuntimeCapability::Builtin,
+                    ]))),
                     || {},
                 )
                 .expect("dynamic JSON imports execute from the authenticated captured graph");

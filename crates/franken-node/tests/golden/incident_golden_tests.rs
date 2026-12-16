@@ -4,14 +4,14 @@
 //! - Bundle JSON format (.fnbundle files)
 //! - Counterfactual output JSON
 //! - Replay result text output
-//! - Receipt export JSON
+//! - Unsupported receipt export diagnostics
 //! - Error messages for corruption cases
 //!
 //! Addresses bd-1jybn: replace ad-hoc assertions with comprehensive
 //! fixture validation that catches structural changes.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 use frankenengine_node::tools::replay_bundle::{
@@ -22,67 +22,60 @@ use serde_json::json;
 
 use crate::golden::assert_scrubbed_golden;
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn resolve_binary_path() -> PathBuf {
-    if let Some(exe) = std::env::var_os("CARGO_BIN_EXE_franken-node") {
-        return PathBuf::from(exe);
-    }
-    repo_root().join("target/debug/franken-node")
-}
-
 fn run_cli_in_workspace(workspace: &Path, args: &[&str]) -> Output {
-    let binary_path = resolve_binary_path();
-    assert!(
-        binary_path.is_file(),
-        "franken-node binary not found at {}",
-        binary_path.display()
-    );
-    Command::new(&binary_path)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_franken-node"));
+    // Use this fixture's profile and signing authority, even when the runner
+    // has its own operator settings and forces colored diagnostics.
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"FRANKEN_NODE_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("XDG_CONFIG_HOME", workspace.join("config"))
+        .env("XDG_STATE_HOME", workspace.join("state"))
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("FORCE_COLOR")
         .current_dir(workspace)
         .args(args)
         .output()
         .unwrap_or_else(|err| panic!("failed running `{}`: {err}", args.join(" ")))
 }
 
-fn config_only_workspace() -> tempfile::TempDir {
+fn signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[42_u8; 32])
+}
+
+fn incident_workspace() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(
         dir.path().join("franken_node.toml"),
-        "profile = \"balanced\"\n",
-    )
-    .expect("write config");
-    dir
-}
-
-fn write_receipt_signing_key(path: &Path) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create key dir");
-    }
-    fs::write(path, hex::encode([42_u8; 32])).expect("write receipt signing key");
-}
-
-fn replay_bundle_trusted_key_id() -> String {
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[42_u8; 32]);
-    frankenengine_node::supply_chain::artifact_signing::KeyId::from_verifying_key(
-        &signing_key.verifying_key(),
-    )
-    .to_string()
-}
-
-fn configure_replay_bundle_signing_key(workspace: &Path) {
-    fs::write(
-        workspace.join("franken_node.toml"),
         "profile = \"balanced\"\n\n[security]\ndecision_receipt_signing_key_path = \"keys/receipt-signing.key\"\n",
     )
     .expect("write config with signing key");
-    write_receipt_signing_key(&workspace.join("keys/receipt-signing.key"));
+    let keys = dir.path().join("keys");
+    fs::create_dir(&keys).expect("create key dir");
+    let key = signing_key();
+    fs::write(
+        keys.join("receipt-signing.key"),
+        hex::encode(key.to_bytes()),
+    )
+    .expect("write receipt signing key");
+    fs::write(
+        keys.join("anchor.pub"),
+        hex::encode(key.verifying_key().to_bytes()),
+    )
+    .expect("write replay trust anchor");
+    dir
+}
+
+fn replay_bundle_trusted_key_id() -> String {
+    frankenengine_node::supply_chain::artifact_signing::KeyId::from_verifying_key(
+        &signing_key().verifying_key(),
+    )
+    .to_string()
 }
 
 fn write_fixture_incident_evidence(path: &Path, incident_id: &str) {
@@ -155,29 +148,16 @@ fn write_fixture_incident_evidence(path: &Path, incident_id: &str) {
     fs::write(path, json_str).expect("write evidence file");
 }
 
-// Note: Using the existing golden module scrubbing which handles:
-// - UUIDs, timestamps, paths, durations, hashes, etc.
-// - The fixture timestamps (2026-02-20T10:0X:XX.XXXXXXZ) are deterministic
-//   and preserved in the golden files as reference values
-
-#[test]
-fn golden_bundle_basic_structure_and_integrity() {
-    let workspace = config_only_workspace();
-    configure_replay_bundle_signing_key(workspace.path());
-    let evidence_path = workspace
-        .path()
-        .join("fixtures/incidents/INC-GOLDEN-001/evidence.v1.json");
-    write_fixture_incident_evidence(&evidence_path, "INC-GOLDEN-001");
-    let evidence_arg = evidence_path.to_string_lossy().to_string();
-
-    // Generate bundle
+fn generate_bundle(workspace: &Path, incident_id: &str) {
+    let evidence_arg = format!("fixtures/incidents/{incident_id}/evidence.v1.json");
+    write_fixture_incident_evidence(&workspace.join(&evidence_arg), incident_id);
     let output = run_cli_in_workspace(
-        workspace.path(),
+        workspace,
         &[
             "incident",
             "bundle",
             "--id",
-            "INC-GOLDEN-001",
+            incident_id,
             "--evidence-path",
             &evidence_arg,
             "--verify",
@@ -189,6 +169,12 @@ fn golden_bundle_basic_structure_and_integrity() {
         "Bundle generation failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn golden_bundle_basic_structure_and_integrity() {
+    let workspace = incident_workspace();
+    generate_bundle(workspace.path(), "INC-GOLDEN-001");
 
     // Read and scrub the bundle JSON for golden comparison
     let bundle_path = workspace.path().join("INC-GOLDEN-001.fnbundle");
@@ -214,30 +200,11 @@ fn golden_bundle_basic_structure_and_integrity() {
 
 #[test]
 fn golden_counterfactual_output_format() {
-    let workspace = config_only_workspace();
-    configure_replay_bundle_signing_key(workspace.path());
+    let workspace = incident_workspace();
+    generate_bundle(workspace.path(), "INC-CF-001");
 
-    // Create test bundle first
-    let evidence_path = workspace
-        .path()
-        .join("fixtures/incidents/INC-CF-001/evidence.v1.json");
-    write_fixture_incident_evidence(&evidence_path, "INC-CF-001");
-    let evidence_arg = evidence_path.to_string_lossy().to_string();
-
-    let _bundle_output = run_cli_in_workspace(
-        workspace.path(),
-        &[
-            "incident",
-            "bundle",
-            "--id",
-            "INC-CF-001",
-            "--evidence-path",
-            &evidence_arg,
-        ],
-    );
-
-    // Run counterfactual analysis
-    let cf_output = run_cli_in_workspace(
+    // The existing goldens capture clap's rejection of the positional syntax.
+    let usage = run_cli_in_workspace(
         workspace.path(),
         &[
             "incident",
@@ -248,52 +215,84 @@ fn golden_counterfactual_output_format() {
         ],
     );
 
-    // Capture both stdout and stderr for golden comparison
-    let stdout_str = String::from_utf8_lossy(&cf_output.stdout);
-    let stderr_str = String::from_utf8_lossy(&cf_output.stderr);
-
+    assert_eq!(usage.status.code(), Some(2));
+    let stdout_str = String::from_utf8_lossy(&usage.stdout);
+    let stderr_str = String::from_utf8_lossy(&usage.stderr);
     assert_scrubbed_golden("incident/counterfactual_strict.stdout", &stdout_str);
-
     assert_scrubbed_golden("incident/counterfactual_strict.stderr", &stderr_str);
+
+    let output = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "counterfactual",
+            "--bundle",
+            "INC-CF-001.fnbundle",
+            "--trusted-public-key",
+            "keys/anchor.pub",
+            "--policy",
+            "strict",
+            "--json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("counterfactual report");
+    assert_eq!(
+        report["schema_version"],
+        "franken-node/incident-counterfactual-report/v2"
+    );
+    assert_eq!(report["incident_id"], "INC-CF-001");
+    assert_eq!(report["policy"], "strict");
+    assert_eq!(report["total_decisions"], 3);
+    assert_eq!(report["changed_decisions"], 3);
 }
 
 #[test]
 fn golden_replay_result_format() {
-    let workspace = config_only_workspace();
-    configure_replay_bundle_signing_key(workspace.path());
+    let workspace = incident_workspace();
+    generate_bundle(workspace.path(), "INC-REPLAY-001");
 
-    let evidence_path = workspace
-        .path()
-        .join("fixtures/incidents/INC-REPLAY-001/evidence.v1.json");
-    write_fixture_incident_evidence(&evidence_path, "INC-REPLAY-001");
-    let evidence_arg = evidence_path.to_string_lossy().to_string();
-
-    let _bundle_output = run_cli_in_workspace(
-        workspace.path(),
-        &[
-            "incident",
-            "bundle",
-            "--id",
-            "INC-REPLAY-001",
-            "--evidence-path",
-            &evidence_arg,
-        ],
-    );
-
-    // Run standard replay
-    let replay_output = run_cli_in_workspace(
+    let usage = run_cli_in_workspace(
         workspace.path(),
         &["incident", "replay", "INC-REPLAY-001.fnbundle"],
     );
+    assert_eq!(usage.status.code(), Some(2));
+    assert_scrubbed_golden(
+        "incident/replay_result.txt",
+        &String::from_utf8_lossy(&usage.stdout),
+    );
 
-    let replay_text = String::from_utf8_lossy(&replay_output.stdout);
-    assert_scrubbed_golden("incident/replay_result.txt", &replay_text);
+    let replay_output = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "replay",
+            "--bundle",
+            "INC-REPLAY-001.fnbundle",
+            "--trusted-public-key",
+            "keys/anchor.pub",
+        ],
+    );
+    assert!(
+        replay_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay_output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&replay_output.stdout),
+        "incident replay: incident_id=INC-REPLAY-001 kind=recorded_trace matched=true \
+         timeline_events=3 (verified 3 recorded steps)\n"
+    );
 }
 
 #[test]
 fn golden_receipt_export_format() {
-    let workspace = config_only_workspace();
-    configure_replay_bundle_signing_key(workspace.path());
+    let workspace = incident_workspace();
 
     let evidence_path = workspace
         .path()
@@ -314,22 +313,19 @@ fn golden_receipt_export_format() {
         ],
     );
 
-    // Check if receipt was exported to expected location
+    // This flag is unsupported. Reject it before publishing either artifact.
+    assert_eq!(bundle_output.status.code(), Some(2));
+    assert!(bundle_output.stdout.is_empty());
     let receipt_path = workspace.path().join("INC-RECEIPT-001.receipt.json");
-    if receipt_path.is_file() {
-        let receipt_json = fs::read_to_string(&receipt_path).expect("read receipt file");
-        assert_scrubbed_golden("incident/receipt_export.json", &receipt_json);
-    } else {
-        // If no receipt file, capture the stderr output for golden comparison
-        let stderr_str = String::from_utf8_lossy(&bundle_output.stderr);
-        assert_scrubbed_golden("incident/receipt_export_stderr.txt", &stderr_str);
-    }
+    assert!(!receipt_path.exists());
+    assert!(!workspace.path().join("INC-RECEIPT-001.fnbundle").exists());
+    let stderr_str = String::from_utf8_lossy(&bundle_output.stderr);
+    assert_scrubbed_golden("incident/receipt_export_stderr.txt", &stderr_str);
 }
 
 #[test]
 fn golden_corrupt_bundle_error_messages() {
-    let workspace = config_only_workspace();
-    configure_replay_bundle_signing_key(workspace.path());
+    let workspace = incident_workspace();
 
     // Create a corrupted bundle by writing invalid JSON
     let corrupt_bundle_path = workspace.path().join("CORRUPT.fnbundle");
@@ -339,44 +335,48 @@ fn golden_corrupt_bundle_error_messages() {
     )
     .expect("write corrupt bundle");
 
-    // Try to replay the corrupt bundle
-    let corrupt_output = run_cli_in_workspace(
+    let usage = run_cli_in_workspace(
         workspace.path(),
         &["incident", "replay", "CORRUPT.fnbundle"],
     );
-
-    // Should fail with specific error message
-    assert!(!corrupt_output.status.success());
-
-    let error_text = String::from_utf8_lossy(&corrupt_output.stderr);
+    assert_eq!(usage.status.code(), Some(2));
+    let error_text = String::from_utf8_lossy(&usage.stderr);
     assert_scrubbed_golden("incident/corrupt_error.txt", &error_text);
+
+    // Reach the bundle parser with a valid invocation and an independent key.
+    let corrupt = run_cli_in_workspace(
+        workspace.path(),
+        &[
+            "incident",
+            "replay",
+            "--bundle",
+            "CORRUPT.fnbundle",
+            "--trusted-public-key",
+            "keys/anchor.pub",
+            "--json",
+        ],
+    );
+    assert_eq!(corrupt.status.code(), Some(1));
+    let failure: serde_json::Value =
+        serde_json::from_slice(&corrupt.stdout).expect("structured corrupt bundle error");
+    assert_eq!(
+        failure["schema_version"],
+        "franken-node/incident-error-cli/v1"
+    );
+    assert_eq!(failure["command"], "incident.replay");
+    assert_eq!(failure["ok"], false);
+    assert_eq!(
+        failure["error"],
+        "failed reading replay bundle CORRUPT.fnbundle: json serialization error: expected value at line 1 column 32"
+    );
 }
 
 #[test]
 fn conformance_round_trip_bundle_integrity() {
     // This test ensures that bundles can be written, read, and re-written
     // with perfect fidelity (no data loss or corruption)
-    let workspace = config_only_workspace();
-    configure_replay_bundle_signing_key(workspace.path());
-
-    let evidence_path = workspace
-        .path()
-        .join("fixtures/incidents/INC-ROUND-001/evidence.v1.json");
-    write_fixture_incident_evidence(&evidence_path, "INC-ROUND-001");
-    let evidence_arg = evidence_path.to_string_lossy().to_string();
-
-    // Generate original bundle
-    let _output1 = run_cli_in_workspace(
-        workspace.path(),
-        &[
-            "incident",
-            "bundle",
-            "--id",
-            "INC-ROUND-001",
-            "--evidence-path",
-            &evidence_arg,
-        ],
-    );
+    let workspace = incident_workspace();
+    generate_bundle(workspace.path(), "INC-ROUND-001");
 
     let bundle_path = workspace.path().join("INC-ROUND-001.fnbundle");
     let trusted_key_id = replay_bundle_trusted_key_id();

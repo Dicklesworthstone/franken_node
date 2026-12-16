@@ -14087,6 +14087,8 @@ mod engine {
         #[test]
         #[cfg(unix)]
         fn native_time_travel_repeated_seeks_use_only_the_frozen_module_graph() {
+            use frankenengine_engine::baseline_interpreter::Value;
+
             on_native_stack(|| {
                 let root = tempfile::tempdir().expect("tempdir");
                 let dep = root.path().join("dep.cjs");
@@ -14104,18 +14106,29 @@ mod engine {
                 let CapturedAttempt::Completed(expected) = &payload.expected else {
                     panic!("module execution must complete");
                 };
-                assert_eq!(expected.execution_value, "FROZEN_ENTRY_VALUE");
+                // CommonJS discards the wrapper's completion value. Observe
+                // the dependency through the guest's output and registers.
+                assert!(payload.orchestrator.commonjs_entry);
+                assert_eq!(expected.execution_value, "undefined");
+                assert_eq!(expected.console_output.len(), 1);
+                assert_eq!(expected.console_output[0].level, ConsoleLevel::Log);
+                assert_eq!(expected.console_output[0].message, "FROZEN_ENTRY_VALUE");
                 let mut prepared = PreparedTimeTravelCore::prepare(&payload, expected).unwrap();
                 assert!(prepared.config.module_root.is_none());
                 let end = expected.nondeterminism_trace.event_count() as u64;
                 assert!(end >= 1);
                 let last = prepared.snapshot_at(end).expect("seek across require");
+                assert_eq!(last.tick, end);
+                let frozen = Value::str("FROZEN_ENTRY_VALUE");
                 assert!(
-                    serde_json::to_string(&last)
-                        .unwrap()
-                        .contains("FROZEN_ENTRY_VALUE")
+                    last.registers
+                        .iter()
+                        .any(|slot| slot.value == frozen && slot.label == Label::Internal),
+                    "the frozen import must retain its module-load label"
                 );
-                prepared.snapshot_at(0).expect("rewind to entry");
+                let first = prepared.snapshot_at(0).expect("rewind to entry");
+                assert_eq!(first.tick, 0);
+                assert!(!first.registers.iter().any(|slot| slot.value == frozen));
                 assert_eq!(prepared.snapshot_at(end).unwrap(), last);
                 prepared.expected_trace.deterministic_witness.digest ^= 1;
                 let error = prepared.snapshot_at(0).unwrap_err();

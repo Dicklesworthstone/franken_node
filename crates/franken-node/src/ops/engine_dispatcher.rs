@@ -11147,14 +11147,25 @@ fn native_execution_failure_message(
     use frankenengine_engine::execution_orchestrator::OrchestratorError;
     use frankenengine_engine::parser::ParseErrorCode;
 
-    let detail = format!("Native execution failed: {error}");
+    let mut detail = format!("Native execution failed: {error}");
     // ModuleParseFailed retains the parser diagnostic as text. Inspect only
     // that diagnostic, never a guest exception or user-controlled source path.
     let parser_budget_exceeded = match error.primary_error() {
-        OrchestratorError::Parse(error) => matches!(
-            error.code,
-            ParseErrorCode::BudgetExceeded | ParseErrorCode::SourceTooLarge
-        ),
+        OrchestratorError::Parse(error) => {
+            // An entry parsed by the orchestrator must expose the same code
+            // as one parsed while freezing the module graph. Keep the engine
+            // diagnostic (including its stage prefix and location) intact.
+            let limited = matches!(
+                error.code,
+                ParseErrorCode::BudgetExceeded | ParseErrorCode::SourceTooLarge
+            );
+            detail.push_str(if limited {
+                " [ERR_MODULE_ENGINE_PARSE_LIMIT]"
+            } else {
+                " [ERR_MODULE_ENGINE_PARSE]"
+            });
+            limited
+        }
         OrchestratorError::Interpreter(InterpreterError::ModuleParseFailed { error, .. }) => {
             error.starts_with("BudgetExceeded:")
                 || error.starts_with("SourceTooLarge:")
@@ -22924,6 +22935,55 @@ mod tests {
 
     #[cfg(feature = "engine")]
     #[test]
+    fn native_entry_parser_preserves_diagnostics_and_distinguishes_limits() {
+        use frankenengine_engine::execution_orchestrator::OrchestratorError;
+        use frankenengine_engine::parser::{CanonicalEs2020Parser, ParseGoal, ParserOptions};
+
+        let defaults = Config::default()
+            .runtime
+            .effective_parse_budget(Profile::Balanced);
+        for (source_bytes, tokens, limited) in [
+            (defaults.max_source_bytes, defaults.max_token_count, false),
+            (2, defaults.max_token_count, true),
+            (defaults.max_source_bytes, 1, true),
+        ] {
+            let mut options = ParserOptions::default();
+            options.budget.max_source_bytes = source_bytes;
+            options.budget.max_token_count = tokens;
+            let failure = CanonicalEs2020Parser
+                .parse_with_options("const broken = ;", ParseGoal::Script, &options)
+                .expect_err("invalid syntax or an earlier parser limit");
+            let error = OrchestratorError::Parse(Box::new(failure));
+            let budget = RuntimeParseBudget {
+                max_source_bytes: source_bytes,
+                max_token_count: tokens,
+                ..defaults
+            };
+            let message = native_execution_failure_message(&error, budget);
+            assert!(
+                message.starts_with("Native execution failed: parse:"),
+                "{message}"
+            );
+            assert!(message.contains(&error.to_string()), "{message}");
+            assert_eq!(message.matches("ERR_MODULE_ENGINE_PARSE").count(), 1);
+            if limited {
+                assert!(
+                    message.contains("[ERR_MODULE_ENGINE_PARSE_LIMIT]"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(&format!("runtime.max_parse_source_bytes={source_bytes}"))
+                );
+                assert!(message.contains(&format!("runtime.max_parse_tokens={tokens}")));
+            } else {
+                assert!(message.ends_with("[ERR_MODULE_ENGINE_PARSE]"), "{message}");
+                assert!(!message.contains("effective parser limits"), "{message}");
+            }
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
     fn native_parser_budget_hints_require_a_parser_failure() {
         use frankenengine_engine::baseline_interpreter::InterpreterError;
         use frankenengine_engine::execution_orchestrator::OrchestratorError;
@@ -22943,6 +23003,7 @@ mod tests {
                     error: detail.to_string(),
                 });
             let message = native_execution_failure_message(&module_error, budget);
+            assert!(!message.contains("ERR_MODULE_ENGINE_PARSE"), "{message}");
             assert!(
                 message.contains("runtime.max_parse_tokens=65536"),
                 "{message}"
@@ -22971,6 +23032,7 @@ mod tests {
             let message =
                 native_execution_failure_message(&OrchestratorError::Interpreter(error), budget);
             assert!(!message.contains("effective parser limits"), "{message}");
+            assert!(!message.contains("ERR_MODULE_ENGINE_PARSE"), "{message}");
         }
     }
     #[test]
@@ -27331,7 +27393,7 @@ exec "$2" pinned-worker-image"#,
             CapabilityTag, ExecutionOutcome, HostcallDecisionRecord,
         };
 
-        let run_profile = |profile: Profile| {
+        let run_profile = |profile: Profile, authority: RuntimeEvidenceAuthority| {
             let config = Config::for_profile(profile);
             let capabilities =
                 EngineDispatcher::resolve_capabilities_for_execution(&config, None).unwrap();
@@ -27343,7 +27405,7 @@ exec "$2" pinned-worker-image"#,
                     orchestrator_config,
                     runtime_config,
                     ambient,
-                    host_effect_ledger_authority_for_test(),
+                    authority,
                 )
                 .unwrap();
             orchestrator
@@ -27369,8 +27431,21 @@ exec "$2" pinned-worker-image"#,
                 EngineDispatcher::map_config_to_ambient_authority_grant(&config),
             )
         };
-        let check_signed = |profile, loss| {
-            let result = run_profile(profile);
+        let check_signed = |profile, expected_epoch, loss| {
+            // Pin the signer at the expected profile epoch independently of
+            // the dispatcher's mapping. A balanced root is too new for legacy.
+            let epoch = SecurityEpoch::from_raw(expected_epoch);
+            let authority = RuntimeEvidenceAuthority::from_signing_key(
+                "franken-node.test-containment",
+                EngineEvidenceSigningKey::from_bytes([0xA7; 32]).expect("valid test seed"),
+                epoch,
+                1,
+                None,
+            )
+            .expect("construct test containment authority");
+            let trusted_identity = authority.verification_identity();
+            let result = run_profile(profile, authority);
+            assert_eq!(result.evidence_verification_identity, trusted_identity);
             let entry = result
                 .evidence_entries
                 .iter()
@@ -27379,8 +27454,9 @@ exec "$2" pinned-worker-image"#,
                         == frankenengine_engine::evidence_ledger::DecisionType::SecurityAction
                 })
                 .expect("signed security decision");
+            assert_eq!(entry.epoch_id, epoch);
             entry
-                .verify_with_trusted_identity(&result.evidence_verification_identity)
+                .verify_with_trusted_identity(&trusted_identity)
                 .unwrap();
             assert_eq!(entry.chosen_action.action_name, "allow");
             assert_eq!(entry.chosen_action.expected_loss_millionths, loss);
@@ -27395,9 +27471,9 @@ exec "$2" pinned-worker-image"#,
             assert_eq!(report.stopping_trigger.as_deref(), Some("none"));
             result
         };
-        check_signed(Profile::Strict, 2_580_000);
-        check_signed(Profile::LegacyRisky, 1_400_000);
-        let mut balanced = check_signed(Profile::Balanced, 2_200_000);
+        check_signed(Profile::Strict, CURRENT_SECURITY_EPOCH, 2_580_000);
+        check_signed(Profile::LegacyRisky, LEGACY_SECURITY_EPOCH, 1_400_000);
+        let mut balanced = check_signed(Profile::Balanced, STANDARD_SECURITY_EPOCH, 2_200_000);
 
         // Exercise the product conversion independently of how the engine
         // arrived at the final action. Even a benign prior, clean completion

@@ -7,8 +7,8 @@
 mod rewrite_transactions;
 
 use super::{
-    TempDir, franken_node_command, initialize_native_project, native_smoke_supervisor,
-    parse_json_stdout, repo_root,
+    LOCKSTEP_POLICY, TempDir, franken_node_command, initialize_native_project,
+    native_smoke_supervisor, parse_json_stdout, repo_root,
 };
 use std::path::Path;
 use std::process::Output;
@@ -52,6 +52,9 @@ fn invoke_with_archive(
     let mut command = franken_node_command();
     command
         .current_dir(repo_root())
+        // These cases assert the two-runtime suite and its failure archive.
+        // Required three-runtime behavior is checked separately below.
+        .env(LOCKSTEP_POLICY, "false")
         .env_remove(FAILURE_DIRECTORY);
     if let Some(directory) = archive {
         command.env(FAILURE_DIRECTORY, directory);
@@ -497,6 +500,98 @@ fn autopilot_real_triad_preview_apply_and_exact_transaction_rollback() {
 
 #[cfg(feature = "engine")]
 #[test]
+fn balanced_validation_and_explicit_bun_require_three_measured_runtimes() {
+    let suite = project("console.log(6*7);\n");
+    initialize_native_project(suite.path(), false);
+    let home = TempDir::new().unwrap();
+    let bun = real_bun();
+    let run = |project: &Path, report: bool, executable: Option<&Path>| {
+        let mut command = franken_node_command();
+        command
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_STATE_HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env(
+                "PATH",
+                std::env::var_os("PATH").expect("runtime search path"),
+            );
+        if report {
+            command.arg("migrate-report");
+        } else {
+            command.args(["migrate", "validate"]);
+        }
+        command.arg(project).arg("--json");
+        if let Some(path) = executable {
+            // Explicit Bun must select lockstep even when paired execution
+            // would otherwise be allowed.
+            command
+                .env(LOCKSTEP_POLICY, "false")
+                .arg("--bun-bin")
+                .arg(path);
+        }
+        let output = native_smoke_supervisor::run_command_with_timeout(
+            &mut command,
+            Duration::from_secs(120),
+            Duration::from_secs(1),
+        )
+        .expect("bounded lockstep invocation");
+        let mut result = parse_json_stdout(&output, "primary lockstep validation");
+        if report {
+            assert!(output.status.success(), "{result}");
+            result = result["validation"].take();
+        }
+        assert_eq!(result["lockstep_required"], true, "{result}");
+        assert!(result.get("test_suite").is_none());
+        assert!(result.get("runtime_smoke").is_none());
+        (output.status.success(), result)
+    };
+
+    for (report, executable) in [(false, None), (true, Some(bun.as_path()))] {
+        let (ok, result) = run(suite.path(), report, executable);
+        assert!(ok, "{result}");
+        assert_eq!(result["status"], "pass", "{result}");
+        assert_eq!(result["lockstep_performed"], true);
+        let measured = &result["lockstep_suite"];
+        assert_eq!(measured["release_certification"], false);
+        assert_eq!(measured["distinct_reference_binaries"], true);
+        assert_eq!(measured["verdict"], "PASS");
+        assert_eq!(measured["passed"], 2);
+        let rows = measured["cases"].as_array().expect("lockstep cases");
+        assert_eq!(rows.len(), 2);
+        for (row, name) in rows.iter().zip(["a.test.js", "b.test.js"]) {
+            assert_eq!(row["test"], name);
+            assert_eq!(row["outcome"], "MATCH");
+            for runtime in ["node", "bun", "native"] {
+                assert_eq!(row[runtime]["exit_code"], 0);
+                assert_eq!(row[runtime]["stdout"]["bytes"], 3);
+                assert_eq!(
+                    row[runtime]["stdout"]["sha256"],
+                    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"42\n"))
+                );
+            }
+        }
+    }
+
+    let missing = home.path().join("missing-bun");
+    let (ok, refused) = run(suite.path(), false, Some(&missing));
+    assert!(!ok, "{refused}");
+    assert_eq!(refused["status"], "fail");
+    assert_eq!(refused["lockstep_performed"], false);
+    assert!(refused.get("lockstep_suite").is_none());
+    assert!(
+        refused["checks"][4]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resolve Bun executable")
+    );
+    assert_no_guest_state(&suite);
+}
+
+#[cfg(feature = "engine")]
+#[test]
 fn successful_native_suite_requires_two_complete_measured_cases() {
     let project = project("console.log(6*7);\n");
     initialize_native_project(project.path(), false);
@@ -507,6 +602,10 @@ fn successful_native_suite_requires_two_complete_measured_cases() {
         "native suite did not pass: {report}"
     );
     assert_eq!(report["status"], "pass");
+    assert_eq!(report["lockstep_required"], false);
+    assert_eq!(report["lockstep_performed"], false);
+    assert!(report.get("lockstep_suite").is_none());
+    assert!(report.get("runtime_smoke").is_none());
     let suite = &report["test_suite"];
     assert_eq!(suite["verdict"], "PASS");
     assert_eq!(suite["passed"], 2);
@@ -764,7 +863,10 @@ fn primary_attestation_flags_cannot_silently_downgrade_or_omit_execution_consent
     let mut cases: Vec<(Vec<&str>, &str)> = vec![
         (vec!["--attest"], "--execute"),
         (complete[..complete.len() - 1].to_vec(), "--execute"),
-        (vec!["--bun-bin", "/missing-bun"], "--attest"),
+        (
+            vec!["--bun-bin", "/missing-bun", "--static-only"],
+            "cannot be used with",
+        ),
         (vec!["--signing-key", "/missing-key"], "--attest"),
         (vec!["--out", "/missing-report"], "--attest"),
         (vec!["--execute"], "--attest"),
