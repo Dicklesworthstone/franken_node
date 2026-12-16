@@ -1725,7 +1725,7 @@ explicit scope, the receipt records the effective write grant and the
 sorted directory and file names. Those fields participate in both the
 receipt ID and its content hash, including when a later operation fails.
 
-The [receipt builder](crates/franken-node/src/main.rs) computes these
+The [receipt builder](crates/franken-node/src/cli_handlers/run.rs) computes these
 values in order for `franken-node/run-execution-receipt/v1`.
 
 1. Serialize the receipt core as compact JSON in field order with an empty
@@ -1745,6 +1745,13 @@ Sorting JSON keys or inserting `null` for an omitted field changes the
 bytes. Matching a digest alone cannot establish who produced the record.
 `incident capture --from-run` checks the receipt against the authenticated
 snapshot, so editing just the declared output list breaks verification.
+
+`run --json` reports the location of the receipt in `receipt_path` after
+that run rotates files. Retention orders receipts by day and filename,
+so a new receipt can go straight into `archive/`. Later runs can move an
+active file there too. Save the `receipt_id` for later use with
+`incident capture --from-run`, which searches both locations. Rotation
+preserves the original signed reference and receipt bytes.
 
 ### Long-term verifiability (LTV)
 

@@ -292,11 +292,17 @@ fn archive_run_receipt(path: &Path, archive_path: &Path) -> std::io::Result<()> 
 }
 
 // Called with the receipt root locked from publication through the last move.
-fn archive_excess_run_receipts(receipts_root: &Path, max_receipts: usize) -> Result<()> {
+// The ID is content-derived. On a busy day even the just-published receipt
+// can be the first to rotate, so return its location under the same lock.
+fn archive_excess_run_receipts(
+    receipts_root: &Path,
+    max_receipts: usize,
+    mut published: PathBuf,
+) -> Result<PathBuf> {
     let mut receipts = active_run_receipt_names(receipts_root)?;
     let overflow = receipts.len().saturating_sub(max_receipts);
     if overflow == 0 {
-        return Ok(());
+        return Ok(published);
     }
     // Steady state needs only the minimum. Still move a larger backlog in
     // the same deterministic order, including when a later move fails.
@@ -319,9 +325,12 @@ fn archive_excess_run_receipts(receipts_root: &Path, max_receipts: usize) -> Res
                 archive_path.display()
             )
         })?;
+        if path == published {
+            published = archive_path;
+        }
     }
 
-    Ok(())
+    Ok(published)
 }
 
 pub(crate) fn planned_run_execution_receipt_path(
@@ -400,8 +409,7 @@ pub(crate) fn persist_run_execution_receipt(
     temp_guard.defuse();
     sync_directory(&day_dir)?;
 
-    archive_excess_run_receipts(&receipts_root, max_receipts)?;
-    Ok(final_path)
+    archive_excess_run_receipts(&receipts_root, max_receipts, final_path)
 }
 
 /// Automatic incident capture (bd-reality-20260923-26n9r.8).

@@ -9712,6 +9712,64 @@ fn benign_json_heavy_run_completes_and_the_engine_explains_the_allow() {
     }
 }
 
+#[test]
+fn receipt_rotation_returns_a_path_accepted_by_authenticated_incident_capture() -> anyhow::Result<()>
+{
+    use anyhow::Context as _;
+
+    let (dir, first) = run_app(COMPUTE_APP, &["--json"]);
+    assert_eq!(first.exit_code, Some(0), "{}", first.stderr);
+    let first_report: Value = serde_json::from_str(&first.stdout)?;
+    let first_path = first_report["receipt_path"]
+        .as_str()
+        .context("first path")?;
+    let original = dir.path().join(first_path);
+    let root = dir.path().join(".franken-node/state/execution-receipts");
+    // Simulate a clock rollback without depending on random receipt ID order.
+    // Keep an actual receipt in the later day so the next run rotates itself.
+    let future = root.join("9999-12-31");
+    std::fs::rename(original.parent().context("first day")?, &future)?;
+    let second = Command::new(franken_node_bin())
+        .args([
+            "run",
+            "app.js",
+            "--policy",
+            "balanced",
+            "--runtime",
+            "franken-engine",
+            "--engine-bin",
+            franken_node_bin(),
+            "--json",
+            "--capture-replay",
+            "--frozen-modules",
+        ])
+        .env_remove("FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE")
+        .env("FRANKEN_NODE_OBSERVABILITY_MAX_RECEIPTS", "1")
+        .current_dir(dir.path())
+        .output()?;
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let report: Value = serde_json::from_slice(&second.stdout)?;
+    let returned = report["receipt_path"].as_str().context("rotated path")?;
+    let actual = dir.path().join(returned);
+    assert!(actual.starts_with(root.join("archive")), "{returned}");
+    let filename = original.file_name().context("first filename")?;
+    assert!(future.join(filename).is_file());
+    let persisted: Value = serde_json::from_slice(&std::fs::read(actual)?)?;
+    assert_eq!(persisted, report["receipt"]);
+    let (capture, captured) = run_workspace_json(
+        dir.path(),
+        &["incident", "capture", "--from-run", returned, "--json"],
+    );
+    assert_eq!(capture.exit_code, Some(0), "{}", capture.stderr);
+    assert_eq!(captured["receipt_id"], persisted["receipt_id"]);
+    assert_eq!(captured["verification"]["receipt_binding"], "authenticated");
+    Ok(())
+}
+
 /// bd-reality-20260923-26n9r.15 deliverable 6: every `run` in an initialized
 /// workspace appends a signed, hash-chained entry to the durable evidence
 /// ledger, signed with the receipt key `init` provisioned.

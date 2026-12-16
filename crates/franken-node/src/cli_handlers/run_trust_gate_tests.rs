@@ -2249,6 +2249,31 @@ mod run_trust_gate_tests {
     }
 
     #[test]
+    fn receipt_rotation_returns_the_archive_for_a_lower_id_on_the_same_day() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let project = tmp.path();
+        write_demo_project(project, &[]);
+        write_fixture_registry_to(project);
+        let preflight = evaluate_preflight(project, Profile::Balanced);
+        let mut pair = [
+            receipt_for_rotation(project, &preflight, 1, 0),
+            receipt_for_rotation(project, &preflight, 1, 1),
+        ];
+        pair.sort_unstable_by(|a, b| a.core.receipt_id.cmp(&b.core.receipt_id));
+        let [lower, higher] = &pair;
+        assert_ne!(lower.core.receipt_id, higher.core.receipt_id);
+        let active = persist_run_execution_receipt(project, higher, 1)?;
+        let rotated = persist_run_execution_receipt(project, lower, 1)?;
+        let root = project.join(".franken-node/state/execution-receipts");
+        let relative = format!("2026-04-01/{}.json", lower.core.receipt_id);
+        assert_eq!(rotated, root.join("archive").join(&relative));
+        assert!(!root.join(relative).exists());
+        assert_eq!(std::fs::read(rotated)?, serde_json::to_vec_pretty(lower)?);
+        assert_eq!(std::fs::read(active)?, serde_json::to_vec_pretty(higher)?);
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_receipt_rotation_preserves_each_payload_and_the_sorted_active_set() {
         let tmp = TempDir::new().unwrap();
         let project = tmp.path();
@@ -2342,7 +2367,15 @@ mod run_trust_gate_tests {
         assert_eq!(list_active_run_receipts(&root).unwrap().len(), 4);
         assert!(!root.join("archive").exists());
         let last = receipt_for_rotation(project, &preflight, 2, 0);
-        persist_run_execution_receipt(project, &last, 0).unwrap();
+        let published = persist_run_execution_receipt(project, &last, 0).unwrap();
+        assert_eq!(
+            published,
+            root.join(format!("archive/2026-04-02/{}.json", last.core.receipt_id))
+        );
+        assert_eq!(
+            std::fs::read(published).unwrap(),
+            serde_json::to_vec_pretty(&last).unwrap()
+        );
         assert!(list_active_run_receipts(&root).unwrap().is_empty());
         assert_eq!(
             list_active_run_receipts(&root.join("archive"))
