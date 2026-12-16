@@ -37,11 +37,12 @@ use super::engine_dispatcher::{
     NativeEffectInterruptionEvidence, NativeEffectWalEntry, NativeEffectWalState,
     RUNTIME_EVIDENCE_CAPTURE_DIR_RELATIVE_PATH, RUNTIME_EVIDENCE_PRODUCT_STATE_DIRECTORY,
     RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH, RUNTIME_EVIDENCE_STATE_DIRECTORY,
-    RuntimeEvidenceIdentityCapture, create_new_runtime_evidence_private_file,
-    ensure_runtime_evidence_directory, ensure_runtime_evidence_directory_with_status,
-    load_or_create_runtime_evidence_product_root, load_runtime_evidence_product_root,
-    prepare_runtime_evidence_directories, read_runtime_evidence_private_file,
-    runtime_evidence_user_state_home, validate_runtime_evidence_private_file_metadata,
+    RuntimeEvidenceIdentityCapture, canonicalize_run_path,
+    create_new_runtime_evidence_private_file, ensure_runtime_evidence_directory,
+    ensure_runtime_evidence_directory_with_status, load_or_create_runtime_evidence_product_root,
+    load_runtime_evidence_product_root, prepare_runtime_evidence_directories,
+    read_runtime_evidence_private_file, runtime_evidence_user_state_home,
+    validate_runtime_evidence_private_file_metadata,
 };
 
 #[path = "native_session_lease.rs"]
@@ -4645,7 +4646,7 @@ fn read_records_in_transaction_matching(
 
 fn inventory_root() -> Result<PathBuf> {
     let state_home = runtime_evidence_user_state_home()?;
-    let state_home = match state_home.canonicalize() {
+    let state_home = match canonicalize_run_path(&state_home) {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => state_home,
         Err(error) => return Err(error).context("resolve native-session user state home"),

@@ -246,7 +246,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                 "guest filesystem root cannot be operator state",
             ));
         }
-        let root = root.canonicalize()?;
+        let root = super::engine_dispatcher::canonicalize_run_path(root)?;
         let root_identity = fs::metadata(&root)?;
         if !root_identity.is_dir() || reserved_path(&root) {
             return Err(io::Error::new(

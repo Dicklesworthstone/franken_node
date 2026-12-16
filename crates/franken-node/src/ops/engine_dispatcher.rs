@@ -1118,7 +1118,7 @@ pub(super) fn prepare_runtime_evidence_directories(
         })?;
     }
     ensure_runtime_evidence_directory(&state_home, false)?;
-    let state_home = state_home.canonicalize().with_context(|| {
+    let state_home = canonicalize_run_path(&state_home).with_context(|| {
         format!(
             "resolve runtime evidence user state home {}",
             state_home.display()
@@ -4810,6 +4810,35 @@ fn path_requires_directory_target(path: &Path) -> bool {
     }
 }
 
+/// An existing absolute path with no aliases already has its canonical
+/// spelling. Ask Linux to check the whole walk in one lookup. Inspect raw
+/// segments because Path::components hides interior dots and extra slashes.
+/// Never cache the result across checks. The usual resolver owns symlinks,
+/// errors, and platforms or sandboxes where openat2 is unavailable.
+pub(super) fn canonicalize_run_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+
+        if let Some(tail) = path.as_os_str().as_encoded_bytes().strip_prefix(b"/")
+            && tail
+                .split(|&byte| byte == b'/')
+                .all(|part| !matches!(part, b"" | b"." | b".."))
+            && openat2(
+                CWD,
+                path,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .is_ok()
+        {
+            return Ok(path.to_path_buf());
+        }
+    }
+    path.canonicalize()
+}
+
 /// Fast path for canonicalizing a path known to sit under an already-canonical
 /// root directory: verifies each relative segment below `known_root` with
 /// `symlink_metadata` (avoiding `O(depth)` `readlink` walks from `/`), and
@@ -4969,7 +4998,7 @@ impl RunProjectPaths {
         validate_fleet_policy_root: bool,
     ) -> Result<Self> {
         validate_guest_source_spelling(working_dir)?;
-        let invocation_root = working_dir.canonicalize().with_context(|| {
+        let invocation_root = canonicalize_run_path(working_dir).with_context(|| {
             format!("resolve run invocation directory {}", working_dir.display())
         })?;
         validate_guest_source_spelling(&invocation_root)?;
@@ -5140,7 +5169,7 @@ impl RunProjectPaths {
         {
             let graph = approval.revalidate_source_graph()?;
             let report = graph.report();
-            let invocation_root = working_dir.canonicalize().with_context(|| {
+            let invocation_root = canonicalize_run_path(working_dir).with_context(|| {
                 format!("resolve run invocation directory {}", working_dir.display())
             })?;
             validate_guest_source_spelling(&invocation_root)?;
@@ -5154,8 +5183,7 @@ impl RunProjectPaths {
             let anchored = resolve_run_target_path(app_path, &requested)
                 .with_context(|| format!("inspect run target {}", requested.display()))?;
             validate_guest_source_spelling(&anchored)?;
-            let target = anchored
-                .canonicalize()
+            let target = canonicalize_run_path(&anchored)
                 .with_context(|| format!("resolve run target {}", anchored.display()))?;
             validate_guest_source_spelling(&target)?;
             let mut paths = if target.is_dir() {
@@ -5551,8 +5579,7 @@ impl RunTrustRequirements {
                                     if let Some(cached) = canonical_parents.get(parent) {
                                         cached.clone()
                                     } else {
-                                        let resolved_parent = parent
-                                            .canonicalize()
+                                        let resolved_parent = canonicalize_run_path(parent)
                                             .context("failed resolving operator protected path")?;
                                         canonical_parents
                                             .insert(parent.to_path_buf(), resolved_parent.clone());
@@ -5801,7 +5828,7 @@ impl RunTrustRequirements {
             let canonical_res = if root_is_canonical {
                 canonicalize_under_known_canonical_root(&candidate, root)
             } else {
-                candidate.canonicalize()
+                canonicalize_run_path(&candidate)
             };
             let canonical_candidate = match canonical_res {
                 Ok(path) => Some(path),
@@ -34708,6 +34735,68 @@ exec "$2" pinned-worker-image"#,
                     .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonicalize_run_path_preserves_exact_spelling_errors_and_live_replacements() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::symlink};
+        use std::path::Path;
+
+        fn check(path: &Path) {
+            let failure = |error: std::io::Error| (error.kind(), error.raw_os_error());
+            let expected = path.canonicalize().map_err(failure);
+            let actual = super::canonicalize_run_path(path).map_err(failure);
+            // Path equality alone normalizes repeated separators and dots.
+            assert_eq!(
+                actual.as_ref().map(|p| p.as_os_str()),
+                expected.as_ref().map(|p| p.as_os_str()),
+                "{path:?}"
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("tree/child")).unwrap();
+        std::fs::write(root.join("tree/child/input"), b"original").unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        symlink("tree/child", root.join("alias")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"opaque-\xff"));
+        std::fs::write(&raw, b"raw").unwrap();
+        check(&raw);
+        for suffix in [
+            "tree",
+            "tree/child/input",
+            "tree//child/input",
+            "tree/./child/.",
+            "tree/child/../",
+            "tree/child/input/",
+            "tree/child/input/.",
+            "tree/child/input/sub",
+            "alias",
+            "alias/input",
+            "alias/..",
+            "dangling",
+            "loop",
+            "missing",
+            "invalid\0name",
+        ] {
+            check(&root.join(suffix));
+        }
+        for path in ["", ".", "..", "/", "//", "/proc/self/exe"] {
+            check(Path::new(path));
+        }
+        let live = root.join("tree");
+        assert_eq!(super::canonicalize_run_path(&live).unwrap(), live);
+        std::fs::rename(&live, root.join("original")).unwrap();
+        symlink("other", &live).unwrap();
+        assert_eq!(
+            super::canonicalize_run_path(&live).unwrap(),
+            root.join("other")
+        );
+        check(&live.join("child/input"));
     }
 
     #[test]
