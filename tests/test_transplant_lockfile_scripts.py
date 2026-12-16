@@ -1,241 +1,175 @@
 #!/usr/bin/env python3
-"""Regression tests for transplant lockfile generation and verification scripts."""
+"""Exercise source identity and drift after the vendored snapshot was retired.
+
+The installer now compares two bootstrap receipts over the same Git inputs.
+Run both passes against real local repositories and check the exact wire bytes.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .test_source_bootstrap import SCRIPT, SourceBootstrapFixture, git
+else:
+    from test_source_bootstrap import SCRIPT, SourceBootstrapFixture, git
 
-ROOT = Path(__file__).resolve().parent.parent
-GENERATE_SCRIPT = ROOT / "transplant" / "generate_lockfile.sh"
-VERIFY_SCRIPT = ROOT / "transplant" / "verify_lockfile.sh"
+DRIFT_GUARD = SCRIPT.with_name("lockfile_drift_guard.py")
 
 
-class TransplantLockfileScriptsTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.work = Path(self.tmpdir.name)
-        self.snapshot = self.work / "snapshot"
-        self.snapshot.mkdir(parents=True, exist_ok=True)
-
-        (self.snapshot / "alpha.txt").write_text("alpha\n", encoding="utf-8")
-        (self.snapshot / "nested").mkdir(parents=True, exist_ok=True)
-        (self.snapshot / "nested" / "beta.txt").write_text("beta\n", encoding="utf-8")
-
-        self.manifest = self.work / "manifest.txt"
-        # Intentionally unsorted to verify canonical ordering in output.
-        self.manifest.write_text(
-            "# comment line\n"
-            "nested/beta.txt\n"
-            "alpha.txt\n",
-            encoding="utf-8",
-        )
-
-    def tearDown(self) -> None:
-        self.tmpdir.cleanup()
-
-    def _run_generate(self, output_path: Path) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(
-            [
-                str(GENERATE_SCRIPT),
-                "--snapshot-dir",
-                str(self.snapshot),
-                "--manifest",
-                str(self.manifest),
-                "--source-root",
-                "/tmp/upstream",
-                "--output",
-                str(output_path),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(
-            result.returncode,
-            0,
-            msg=f"generate_lockfile failed\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
-        )
-        return result
-
-    def _run_verify(self, lockfile_path: Path) -> subprocess.CompletedProcess[str]:
+class SourceLockfileTests(SourceBootstrapFixture):
+    def guard(self, inputs: list[Path], command: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [
-                str(VERIFY_SCRIPT),
-                "--json",
-                "--lockfile",
-                str(lockfile_path),
-                "--snapshot-dir",
-                str(self.snapshot),
-            ],
-            check=False,
+            [sys.executable, str(DRIFT_GUARD), "--root", str(self.root), "--json",
+             *(arg for path in inputs for arg in ("--lockfile", str(path))),
+             "--", *command],
+            env=self.env,
             capture_output=True,
             text=True,
+            timeout=30,
         )
 
     def test_generate_is_deterministic_for_equivalent_inputs(self) -> None:
-        lockfile_one = self.work / "lockfile_one.sha256"
-        lockfile_two = self.work / "lockfile_two.sha256"
-
-        self._run_generate(lockfile_one)
-        self._run_generate(lockfile_two)
-
-        self.assertEqual(lockfile_one.read_bytes(), lockfile_two.read_bytes())
-
-        text = lockfile_one.read_text(encoding="utf-8")
-        self.assertIn("# generated_utc: 1970-01-01T00:00:00Z", text)
-        self.assertIn("# entries: 2", text)
-
-        entries = [
-            line
-            for line in text.splitlines()
-            if line and not line.startswith("#")
-        ]
-        self.assertEqual(entries, sorted(entries))
+        # A non-default manifest order and a final line without a newline
+        # must bind the original bytes and retain every sibling exactly once.
+        order = ["sqlmodel_rust", "frankentui", "fastapi_rust"]
+        rows = [f"{repo}\t{self.pins[repo]}" for repo in order]
+        raw = ("# selected dependencies\n\n" + "\n".join(rows)).encode()
+        self.lock.write_bytes(raw)
+        self.commit_workspace()
+        node = git(self.workspace, "rev-parse", "HEAD", env=self.env)
+        expected = "\n".join([
+            "# franken-node/source-inputs/v1",
+            f"# source-siblings-sha256\t{hashlib.sha256(raw).hexdigest()}",
+            f"franken_node\t{node}",
+            f"franken_engine\t{self.pins['franken_engine']}",
+            *rows, "",
+        ]).encode()
+        self.assert_success(self.run_bootstrap())
+        self.assertEqual(self.receipt.read_bytes(), expected)
+        second = self.root / "verified.tsv"
+        self.assert_success(self.run_bootstrap("--verify-only", receipt=second))
+        self.assertEqual(second.read_bytes(), expected)
 
     def test_verify_passes_on_clean_snapshot(self) -> None:
-        lockfile = self.work / "lockfile.sha256"
-        self._run_generate(lockfile)
-
-        result = self._run_verify(lockfile)
-        self.assertEqual(
-            result.returncode,
-            0,
-            msg=f"verify_lockfile should pass\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
-        )
-
+        self.assert_success(self.run_bootstrap())
+        verified = self.root / "after.tsv"
+        inputs = [self.lock, self.receipt]
+        expected = [hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs]
+        result = self.guard(inputs, [
+            "bash", str(SCRIPT), "--workspace", str(self.workspace), "--verify-only",
+            "--engine-ref", self.pins["franken_engine"], "--receipt", str(verified),
+        ])
+        self.assert_success(result)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["verdict"], "PASS")
-        self.assertEqual(payload["mismatched"], 0)
-        self.assertEqual(payload["missing"], 0)
-        self.assertEqual(payload["extra"], 0)
+        self.assertEqual(payload["changed_paths"], [])
+        self.assertEqual(verified.read_bytes(), self.receipt.read_bytes())
+        for path, digest, entry in zip(inputs, expected, payload["lockfiles"], strict=True):
+            self.assertEqual(entry["path"], path.relative_to(self.root).as_posix())
+            self.assertEqual(entry["status"], "unchanged")
+            self.assertEqual(entry["before_sha256"], digest)
+            self.assertEqual(entry["after_sha256"], digest)
 
     def test_verify_reports_mismatch_missing_and_extra(self) -> None:
-        lockfile = self.work / "lockfile.sha256"
-        self._run_generate(lockfile)
-
-        (self.snapshot / "alpha.txt").write_text("tampered\n", encoding="utf-8")
-        (self.snapshot / "nested" / "beta.txt").unlink()
-        (self.snapshot / "extra.txt").write_text("extra\n", encoding="utf-8")
-
-        result = self._run_verify(lockfile)
-        self.assertEqual(
-            result.returncode,
-            1,
-            msg=f"verify_lockfile should fail\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
-        )
-
+        self.assert_success(self.run_bootstrap())
+        before = self.receipt.read_bytes()
+        original_lock = self.lock.read_bytes()
+        moved = self.root / "moved.tsv"
+        # A successful command can change several files and keep their sizes.
+        # Move the receipt within the fixture so the original bytes survive.
+        result = self.guard([self.lock, self.receipt, moved], [
+            sys.executable, "-c",
+            "from pathlib import Path\n"
+            "p = Path('build/franken_node/packaging/source-siblings.tsv')\n"
+            "p.write_bytes(b'!' + p.read_bytes()[1:])\n"
+            "Path('inputs.tsv').rename('moved.tsv')",
+        ])
+        self.assertEqual(result.returncode, 20, result.stderr)
         payload = json.loads(result.stdout)
-        self.assertIn(payload["verdict"], {"FAIL:MISMATCH", "FAIL:MISSING", "FAIL:EXTRA"})
-        self.assertGreaterEqual(payload["mismatched"], 1)
-        self.assertGreaterEqual(payload["missing"], 1)
-        self.assertGreaterEqual(payload["extra"], 1)
-        self.assertIn("mismatch", payload["failing_categories"])
-        self.assertIn("missing", payload["failing_categories"])
-        self.assertIn("extra", payload["failing_categories"])
+        self.assertEqual(payload["verdict"], "FAIL")
+        self.assertEqual(payload["command_exit_code"], 0)
+        self.assertEqual(payload["guard_exit_code"], 20)
+        self.assertEqual(payload["changed_paths"], [
+            self.lock.relative_to(self.root).as_posix(), "inputs.tsv", "moved.tsv",
+        ])
+        modified, missing, extra = payload["lockfiles"]
+        self.assertEqual(modified["status"], "modified")
+        self.assertEqual(modified["before_sha256"], hashlib.sha256(original_lock).hexdigest())
+        self.assertEqual(modified["after_sha256"], hashlib.sha256(b"!" + original_lock[1:]).hexdigest())
+        self.assertEqual(missing["status"], "deleted")
+        self.assertEqual(missing["before_sha256"], hashlib.sha256(before).hexdigest())
+        self.assertIsNone(missing["after_sha256"])
+        self.assertEqual(extra["status"], "created")
+        self.assertIsNone(extra["before_sha256"])
+        self.assertEqual(extra["after_sha256"], hashlib.sha256(before).hexdigest())
+        self.assertEqual(moved.read_bytes(), before)
 
-    def test_generate_rejects_invalid_generated_utc(self) -> None:
-        output = self.work / "bad_utc_lockfile.sha256"
-        result = subprocess.run(
-            [
-                str(GENERATE_SCRIPT),
-                "--snapshot-dir",
-                str(self.snapshot),
-                "--manifest",
-                str(self.manifest),
-                "--source-root",
-                "/tmp/upstream",
-                "--output",
-                str(output),
-                "--generated-utc",
-                "not-a-timestamp",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("--generated-utc must be ISO-8601 UTC", result.stderr)
-        self.assertFalse(output.exists())
+    def test_generate_rejects_unresolved_engine_identity(self) -> None:
+        # Receipts pin exact commits and carry no mutable generation time.
+        self.assert_success(self.run_bootstrap())
+        original = self.receipt.read_bytes()
+        for ref in ("recorded", self.pins["franken_engine"][:12], "a" * 39 + "g"):
+            with self.subTest(ref=ref):
+                result = self.run_bootstrap("--verify-only", engine=ref, receipt=self.root / "bad.tsv")
+                self.assert_failure(result, "--verify-only requires the resolved engine commit")
+                self.assertFalse((self.root / "bad.tsv").exists())
+                self.assertEqual(self.receipt.read_bytes(), original)
 
     def test_generate_fails_when_manifest_lists_missing_file(self) -> None:
-        output = self.work / "partial_lockfile.sha256"
-        missing_manifest = self.work / "manifest_with_missing.txt"
-        missing_manifest.write_text(
-            "alpha.txt\nmissing.txt\n",
-            encoding="utf-8",
-        )
-
-        result = subprocess.run(
-            [
-                str(GENERATE_SCRIPT),
-                "--snapshot-dir",
-                str(self.snapshot),
-                "--manifest",
-                str(missing_manifest),
-                "--source-root",
-                "/tmp/upstream",
-                "--output",
-                str(output),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("refusing partial lockfile generation", result.stderr)
-        self.assertFalse(output.exists())
+        self.assert_success(self.run_bootstrap())
+        sibling = self.parent / "sqlmodel_rust"
+        manifest = sibling / "crates/sqlmodel-schema/Cargo.toml"
+        manifest.rename(manifest.with_name("absent.toml"))
+        git(sibling, "add", ".", env=self.env)
+        git(sibling, "commit", "--quiet", "-m", "incomplete sibling", env=self.env)
+        self.pins["sqlmodel_rust"] = git(sibling, "rev-parse", "HEAD", env=self.env)
+        self.lock.write_text(self.lock_text())
+        self.commit_workspace()
+        after = self.root / "partial.tsv"
+        result = self.run_bootstrap("--verify-only", receipt=after)
+        self.assert_failure(result, "sqlmodel_rust does not provide required Cargo manifest")
+        self.assertIn("crates/sqlmodel-schema/Cargo.toml", result.stderr)
+        self.assertFalse(after.exists())
 
     def test_verify_reports_parse_error_for_malformed_entry(self) -> None:
-        lockfile = self.work / "lockfile_parse_fail.sha256"
-        self._run_generate(lockfile)
+        self.assert_success(self.run_bootstrap())
+        original = self.receipt.read_bytes()
+        good = self.lock_text()
+        pin = self.pins["fastapi_rust"]
+        for replacement, message in (
+            (pin + "\tignored", "exactly two tab-separated fields"),
+            (pin[:-1] + "z", "fastapi_rust requires an immutable lowercase commit SHA"),
+        ):
+            with self.subTest(replacement=replacement):
+                self.lock.write_text(good.replace(pin, replacement))
+                self.commit_workspace()
+                after = self.root / "malformed.tsv"
+                self.assert_failure(self.run_bootstrap("--verify-only", receipt=after), message)
+                self.assertFalse(after.exists())
+                self.assertEqual(self.receipt.read_bytes(), original)
 
-        with lockfile.open("a", encoding="utf-8") as handle:
-            handle.write("this-is-not-a-valid-sha256-entry\n")
-
-        result = self._run_verify(lockfile)
-        self.assertEqual(
-            result.returncode,
-            1,
-            msg=f"verify_lockfile should fail on parse errors\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
-        )
-
-        payload = json.loads(result.stdout)
-        self.assertEqual(payload["verdict"], "FAIL:PARSE")
-        self.assertGreaterEqual(payload["parse_errors"], 1)
-        self.assertIn("parse", payload["failing_categories"])
-        self.assertIn(
-            "this-is-not-a-valid-sha256-entry",
-            payload["details"]["parse_error_lines"],
-        )
-
-    def test_verify_reports_count_mismatch_for_bad_header(self) -> None:
-        lockfile = self.work / "lockfile_count_fail.sha256"
-        self._run_generate(lockfile)
-
-        lines = lockfile.read_text(encoding="utf-8").splitlines()
-        for index, line in enumerate(lines):
-            if line.startswith("# entries:"):
-                lines[index] = "# entries: 999"
-                break
-        lockfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-        result = self._run_verify(lockfile)
-        self.assertEqual(
-            result.returncode,
-            1,
-            msg=f"verify_lockfile should fail on header count mismatch\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
-        )
-
-        payload = json.loads(result.stdout)
-        self.assertEqual(payload["verdict"], "FAIL:COUNT")
-        self.assertEqual(payload["count_mismatch"], 1)
-        self.assertIn("count", payload["failing_categories"])
+    def test_verify_rejects_incomplete_or_duplicate_inventory(self) -> None:
+        self.assert_success(self.run_bootstrap())
+        good = self.lock_text()
+        row = f"fastapi_rust\t{self.pins['fastapi_rust']}\n"
+        for content, message in (
+            (good.replace(row, ""), "source lock omits fastapi_rust"),
+            (good + row, "duplicate sibling: fastapi_rust"),
+            (good.replace(row, f"frankentui\t{self.pins['frankentui']}\n"),
+             "duplicate sibling: frankentui"),
+        ):
+            with self.subTest(content=content):
+                self.lock.write_text(content)
+                self.commit_workspace()
+                after = self.root / "incomplete.tsv"
+                self.assert_failure(self.run_bootstrap("--verify-only", receipt=after), message)
+                self.assertFalse(after.exists())
 
 
 if __name__ == "__main__":

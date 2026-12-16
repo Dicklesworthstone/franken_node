@@ -170,7 +170,9 @@ class BuildSourceIdentityTests(unittest.TestCase):
         self.assert_revision(self.run_build_script(), revision)
 
 
-class SourceBootstrapTests(unittest.TestCase):
+class SourceBootstrapFixture(unittest.TestCase):
+    """Local Git inputs shared by checkout and lockfile integration tests."""
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="franken source bootstrap ")
         self.addCleanup(self.temp.cleanup)
@@ -237,6 +239,8 @@ class SourceBootstrapTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(text, result.stderr)
 
+
+class SourceBootstrapTests(SourceBootstrapFixture):
     def test_materializes_every_required_sibling_at_pins_not_later_main(self):
         self.assert_success(self.run_bootstrap())
         for name, manifests in MANIFESTS.items():
