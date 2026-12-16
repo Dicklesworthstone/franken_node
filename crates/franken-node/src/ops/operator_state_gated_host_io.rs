@@ -26,6 +26,7 @@ use frankenengine_extension_host::host_io::{
     FsMetaResult, FsOperation, HostIoCapability, HostIoControl, HostIoError,
     HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRequest, HostIoResponse,
 };
+use frankenengine_node::ops::engine_dispatcher::canonicalize_run_path;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -246,7 +247,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                 "guest filesystem root cannot be operator state",
             ));
         }
-        let root = super::engine_dispatcher::canonicalize_run_path(root)?;
+        let root = canonicalize_run_path(root)?;
         let root_identity = fs::metadata(&root)?;
         if !root_identity.is_dir() || reserved_path(&root) {
             return Err(io::Error::new(

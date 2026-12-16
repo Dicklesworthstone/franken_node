@@ -4810,12 +4810,14 @@ fn path_requires_directory_target(path: &Path) -> bool {
     }
 }
 
+/// Resolve an existing run path with the semantics of [`Path::canonicalize`].
+///
 /// An existing absolute path with no aliases already has its canonical
 /// spelling. Ask Linux to check the whole walk in one lookup. Inspect raw
 /// segments because Path::components hides interior dots and extra slashes.
 /// Never cache the result across checks. The usual resolver owns symlinks,
 /// errors, and platforms or sandboxes where openat2 is unavailable.
-pub(super) fn canonicalize_run_path(path: &Path) -> io::Result<PathBuf> {
+pub fn canonicalize_run_path(path: &Path) -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
