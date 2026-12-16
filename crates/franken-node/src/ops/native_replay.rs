@@ -11005,7 +11005,14 @@ mod engine {
                     );
                     for mutate in [
                         (|p: &mut NativeReplayPayload| {
-                            p.host_effect_transcript.remove(0);
+                            let (request, response) = p.host_effect_transcript.remove(0);
+                            assert!(
+                                matches!(request, HostIoRequest::EnvRead { name } if name == "EMPTY")
+                            );
+                            assert!(matches!(
+                                response,
+                                Ok(HostIoResponse::EnvRead { value: Some(value) }) if value.is_empty()
+                            ));
                         }) as fn(&mut NativeReplayPayload),
                         |p| p.host_effect_transcript.swap(0, 1),
                         |p| {
@@ -11801,7 +11808,12 @@ mod engine {
                 }
                 for mutate in [
                     (|p: &mut NativeReplayPayload| {
-                        p.host_effect_transcript.remove(0);
+                        let (request, response) = p.host_effect_transcript.remove(0);
+                        assert!(matches!(request, HostIoRequest::FsRead { .. }));
+                        assert!(matches!(
+                            response,
+                            Ok(HostIoResponse::FsRead { bytes }) if bytes == b"captured-before-stop"
+                        ));
                     }) as fn(&mut NativeReplayPayload),
                     |p| p.host_effect_transcript.swap(0, 1),
                     |p| {
@@ -12029,7 +12041,12 @@ mod engine {
                         serde_json::from_str(&capture.payload_json).unwrap();
                     for mutate in [
                         (|p: &mut NativeReplayPayload| {
-                            p.host_effect_transcript.remove(0);
+                            let (request, response) = p.host_effect_transcript.remove(0);
+                            assert!(matches!(request, HostIoRequest::FsRead { .. }));
+                            assert!(matches!(
+                                response,
+                                Ok(HostIoResponse::FsRead { bytes }) if bytes == b"captured-before-stop"
+                            ));
                         }) as fn(&mut NativeReplayPayload),
                         |p| p.host_effect_transcript.swap(0, 1),
                         |p| p.host_effect_transcript.clear(),

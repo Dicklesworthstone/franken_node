@@ -512,8 +512,7 @@ mod security_extreme_adversarial_negative_tests {
         constant_time,
         network_guard::Protocol,
         remote_cap::{
-            CapabilityGate, CapabilityProvider, ConnectivityMode, RemoteCap, RemoteCapError,
-            RemoteOperation, RemoteScope,
+            CapabilityGate, CapabilityProvider, RemoteCapError, RemoteOperation, RemoteScope,
         },
         revocation_freshness::{
             FreshnessCheck, FreshnessError, FreshnessPolicy, OverrideReceipt, SafetyTier,

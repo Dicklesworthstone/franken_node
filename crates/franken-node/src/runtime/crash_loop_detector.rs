@@ -3586,12 +3586,16 @@ mod tests {
 
                     // Test window calculation safety
                     let window_start = malicious_timestamp.saturating_sub(300); // Safe subtraction
-                    let crashes_alt =
-                        detector.crashes_in_window_for(target_connector, *malicious_timestamp);
+                    let window = window_start..=*malicious_timestamp;
+                    let crashes_alt = detector.crash_times_by_connector[target_connector]
+                        .iter()
+                        .filter(|timestamp| window.contains(*timestamp))
+                        .count();
 
                     // Verify consistent counting
                     assert_eq!(
-                        crash_count, crashes_alt,
+                        usize::try_from(crash_count).expect("bounded crash count"),
+                        crashes_alt,
                         "Timestamp attack {}: Window calculation should be consistent",
                         ts_idx
                     );
@@ -4366,16 +4370,17 @@ mod tests {
                                     }
                                 };
 
-                                let (success, triggered) = match rollback_result {
-                                    Ok(decision) => (true, decision.triggered),
-                                    Err(_) => (false, false),
-                                };
+                                // All setup crashes predate these requests by over 300 seconds.
+                                if let Ok(decision) = &rollback_result {
+                                    assert!(!decision.triggered);
+                                    assert_eq!(decision.crash_count, 0);
+                                }
 
                                 thread_results.push((
                                     thread_id,
                                     attempt,
                                     "rollback".to_string(),
-                                    success,
+                                    rollback_result.is_ok(),
                                 ));
 
                                 // Brief yield to encourage race conditions

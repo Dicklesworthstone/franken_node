@@ -5146,14 +5146,6 @@ fn admission_ticket_at(protected_root: &Path, project_root: &Path) -> Result<u64
         .map(|ticket| ticket.generation)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn admission_ticket_with_connection_at(
-    protected_root: &Path,
-    project_root: &Path,
-) -> Result<NativeSessionAdmissionTicket> {
-    admission_ticket_with_connection_at_preopened(protected_root, project_root, None)
-}
-
 fn admission_ticket_with_connection_at_preopened(
     protected_root: &Path,
     project_root: &Path,
@@ -5248,18 +5240,9 @@ pub(crate) fn native_session_admission_ticket(project_root: &Path) -> Result<u64
 }
 
 /// Same contract as [`native_session_admission_ticket`], retaining the opened
-/// inventory handle so immediate admission on the same database inode can reuse
-/// the already-configured WAL connection instead of opening a second one.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn native_session_admission_ticket_with_connection(
-    project_root: &Path,
-) -> Result<NativeSessionAdmissionTicket> {
-    native_session_admission_ticket_with_preopened(project_root, None)
-}
-
-/// Same contract as [`native_session_admission_ticket_with_connection`],
-/// optionally reusing a background pre-opened connection when both `.db` and
-/// `-wal` fingerprints are unchanged.
+/// inventory handle for immediate admission on the same database inode.
+/// Reuse a background connection only when both `.db` and `-wal`
+/// fingerprints are unchanged.
 pub(crate) fn native_session_admission_ticket_with_preopened(
     project_root: &Path,
     preopened: Option<PreopenedNativeSessionInventory>,

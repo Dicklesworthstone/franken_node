@@ -12,23 +12,21 @@ use super::cancellation_protocol::{
     CancellationProtocol, DrainConfig, ResourceTracker, error_codes as cancel_error_codes,
 };
 use super::control_epoch::{
-    ControlEpoch, EpochError, EpochRejectionReason, EpochSigningKey, EpochStore,
-    ValidityWindowPolicy, check_artifact_epoch,
+    ControlEpoch, EpochRejectionReason, EpochSigningKey, EpochStore, ValidityWindowPolicy,
+    check_artifact_epoch,
 };
 // bd-yom8c: `AbortReason` moved from `cancellation_protocol` to `epoch_transition_barrier`.
 use super::epoch_transition_barrier::{
-    AbortReason, BarrierConfig, BarrierError, BarrierPhase, DrainAck, EpochTransitionBarrier,
+    AbortReason, BarrierConfig, BarrierPhase, DrainAck, EpochTransitionBarrier,
     error_codes as barrier_error_codes,
 };
 use super::fork_detection::{
-    DetectionResult, DivergenceDetector, ForkDetectionError, MarkerProofVerifier, RollbackDetector,
-    StateVector,
+    DetectionResult, DivergenceDetector, MarkerProofVerifier, RollbackDetector, StateVector,
 };
 use crate::control_plane::marker_stream::{MarkerEventType, MarkerStream};
 use crate::lock_utils::try_lock;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 /// bd-kpjrz: `EpochStore` now signs transition events with an HMAC key. One fixed
 /// key across this harness keeps every transition cross-verifiable here.
@@ -335,34 +333,33 @@ fn cancellation_finalize_unknown_workflow_rejected() {
 
 #[test]
 fn barrier_counter_overflow_protection() {
-    let mut barrier = EpochTransitionBarrier::default();
-    barrier.register_participant("test-svc");
-
-    // Simulate many barriers to test counter overflow
-    // In practice this would take a very long time, so we test the edge case directly
     let config = BarrierConfig::default();
     let mut test_barrier = EpochTransitionBarrier::new(config);
     test_barrier.register_participant("svc-1");
 
-    // Manually set counter near overflow (this is implementation testing)
-    // The barrier counter uses saturating_add so it won't overflow
+    // Aborting a proposal must never allow its barrier ID to be reused.
+    let mut seen_ids = std::collections::BTreeSet::new();
     for _ in 0..10 {
-        let _result = test_barrier.propose(0, 1, 1000, "trace-counter");
-        if let Ok(instance) = _result {
-            // Abort each barrier to allow the next proposal
-            let _abort = test_barrier.abort(
+        let instance = test_barrier
+            .propose(0, 1, 1000, "trace-counter")
+            .expect("proposal should succeed after the previous abort");
+        assert!(seen_ids.insert(instance.barrier_id.clone()));
+        let epoch = test_barrier
+            .abort(
                 AbortReason::Cancelled {
                     detail: "test".to_string(),
                 },
                 1001,
                 "trace-counter",
-            );
-        }
+            )
+            .expect("abort should clear the active proposal");
+        assert_eq!(epoch, 0);
     }
 
-    // Should still work without panicking
-    let result = test_barrier.propose(0, 1, 2000, "trace-final");
-    assert!(result.is_ok());
+    let final_proposal = test_barrier
+        .propose(0, 1, 2000, "trace-final")
+        .expect("final proposal should succeed");
+    assert!(!seen_ids.contains(&final_proposal.barrier_id));
 }
 
 #[test]

@@ -1309,7 +1309,6 @@ mod tests {
     fn negative_hash_operations_must_include_domain_separators() {
         // Test that hash operations include domain separators to prevent collision attacks
         // Without domain separation, different data types can produce identical hashes
-        use crate::security::constant_time;
         use sha2::{Digest, Sha256};
 
         let evidence = test_evidence();

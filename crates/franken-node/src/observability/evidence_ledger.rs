@@ -4727,12 +4727,15 @@ mod tests {
 
         #[test]
         fn negative_massive_payload_memory_exhaustion() {
+            use base64::Engine as _;
+            use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
             let mut ledger = EvidenceLedger::new(LedgerCapacity::new(10, 100_000_000));
 
             // Create massive JSON payloads (10MB each)
             let massive_array: Vec<u8> = vec![0x42; 10_000_000];
             let massive_payload = serde_json::json!({
-                "massive_data": base64::encode(&massive_array),
+                "massive_data": BASE64_STANDARD.encode(&massive_array),
                 "description": "memory exhaustion test"
             });
 
@@ -6164,7 +6167,6 @@ mod tests {
 
         #[test]
         fn test_negative_concurrent_access_with_poison_recovery() {
-            use std::sync::Arc;
             use std::thread;
 
             let shared_ledger = SharedEvidenceLedger::new(LedgerCapacity::new(100, 500_000));
@@ -6323,7 +6325,7 @@ mod tests {
             },
         ];
 
-        for (i, malicious_entry) in malicious_entries.iter().enumerate() {
+        for malicious_entry in &malicious_entries {
             let append_result = ledger.append(malicious_entry.clone());
 
             match append_result {
@@ -6332,11 +6334,12 @@ mod tests {
                     let snapshot = ledger.snapshot();
 
                     // Find the appended entry
-                    if let Some((_, found_entry)) = snapshot
+                    if let Some((stored_id, found_entry)) = snapshot
                         .entries
                         .iter()
                         .find(|(_, e)| e.decision_id == malicious_entry.decision_id)
                     {
+                        assert_eq!(*stored_id, entry_id);
                         // Unicode should not create privileged identifiers
                         assert!(
                             !constant_time::ct_eq_bytes(
@@ -6378,6 +6381,8 @@ mod tests {
                             !payload_str.contains("alert('xss')") || payload_str.contains("\\\""),
                             "JavaScript injection should be escaped in JSON"
                         );
+                    } else {
+                        panic!("successful append must retain the entry in the ledger");
                     }
 
                     // Verify deterministic behavior with Unicode content
@@ -6387,8 +6392,11 @@ mod tests {
                         "Unicode content should be handled deterministically"
                     );
                 }
-                Err(_) => {
-                    // Graceful rejection of malformed Unicode entries is acceptable
+                Err(error) => {
+                    assert!(
+                        matches!(error, LedgerError::InvalidControlCharacters { .. }),
+                        "expected rejection of a NUL in a text field, got {error:?}"
+                    );
                 }
             }
         }
@@ -7054,7 +7062,7 @@ mod tests {
 
     #[test]
     fn test_security_concurrent_evidence_access_under_stress() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use std::thread;
 
         let config = EvidenceLedgerConfig {
@@ -9099,7 +9107,6 @@ mod tests {
 
     #[test]
     fn shared_ledger_poison_flag_memory_ordering() {
-        use std::sync::Arc;
         use std::thread;
         use std::time::Duration;
 

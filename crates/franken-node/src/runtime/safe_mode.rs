@@ -5234,8 +5234,6 @@ mod tests {
 
     #[test]
     fn test_security_json_serialization_injection() {
-        use std::collections::HashMap;
-
         // Test serialization of structures with injection attempts
         let status = SafeModeStatus {
             safe_mode_active: true,
@@ -5348,8 +5346,7 @@ mod tests {
         events_count = events_count.saturating_add(10);
         assert_eq!(events_count, u32::MAX, "Counter should saturate at MAX");
 
-        // Test timestamp arithmetic with extreme values
-        let base_time = "2026-04-17T10:00:00Z";
+        // Test round-tripping extreme configuration values.
         let config = SafeModeConfig {
             safe_mode: false,
             crash_loop_threshold: u32::MAX,

@@ -1262,6 +1262,18 @@ mod tests {
         let signature = Ed25519Scheme::sign_with_domain(&sk, domain, message).unwrap();
         let parsed_sig = Ed25519Scheme::signature_from_bytes(signature.as_ref()).unwrap();
         assert_eq!(signature, parsed_sig);
+        assert!(Ed25519Scheme::verify_with_domain(
+            &pk,
+            domain,
+            message,
+            &parsed_sig
+        ));
+        assert!(!Ed25519Scheme::verify_with_domain(
+            &pk,
+            domain,
+            b"changed",
+            &parsed_sig
+        ));
 
         // Test invalid signature length
         let short_sig = [0u8; 32];

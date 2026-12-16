@@ -2529,12 +2529,14 @@ mod tests {
         match result {
             Ok(dispatched) => {
                 // If successful, verify no overflow occurred in budget calculations
+                assert!(dispatched.is_empty(), "job exceeds both tick budgets");
                 let metrics = scheduler.backlog_metrics(1_701_100_005_000, "trace-metrics");
-                assert!(metrics.compute_budget_used_millis <= u64::MAX);
-                assert!(metrics.memory_budget_used_mib <= u64::MAX);
+                assert_eq!(metrics.compute_budget_used_millis, u64::MAX - 500);
+                assert_eq!(metrics.memory_budget_used_mib, u64::MAX - 500);
             }
             Err(err) => {
                 // Should fail gracefully due to budget constraints, not due to overflow
+                assert_eq!(err.code, error_codes::ERR_VEF_SCHED_BUDGET);
                 assert!(!err.message.contains("overflow"));
                 assert!(err.message.contains("budget") || err.message.contains("resource"));
             }

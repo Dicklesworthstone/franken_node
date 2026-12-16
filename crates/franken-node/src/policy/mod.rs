@@ -984,8 +984,12 @@ mod tests {
 
         for (attack_name, malicious_input) in unicode_attack_vectors {
             let injection_result = std::panic::catch_unwind(|| {
-                // Test system state with Unicode-injected values
-                let mut state = SystemState {
+                assert_eq!(
+                    HardeningLevel::from_label(malicious_input),
+                    None,
+                    "unexpected hardening level for {attack_name}"
+                );
+                let state = SystemState {
                     memory_used_bytes: 50,
                     memory_budget_bytes: 100,
                     durability_level: 0.95,
@@ -1071,9 +1075,7 @@ mod tests {
     #[test]
     fn negative_policy_memory_exhaustion_stress() {
         use super::guardrail_monitor::{
-            ConformalRiskGuardrail, DurabilityLossGuardrail, EvidenceEmissionGuardrail,
-            GuardrailMonitorSet, HardeningRegressionGuardrail, MemoryBudgetGuardrail,
-            MemoryTailRiskGuardrail, SystemState,
+            ConformalRiskGuardrail, GuardrailMonitorSet, MemoryBudgetGuardrail, SystemState,
         };
         use super::hardening_state_machine::HardeningLevel;
 
@@ -1837,8 +1839,8 @@ mod tests {
                 ),
             ];
 
-            for (warn_threshold, block_threshold, test_name) in threshold_boundaries {
-                let guardrail = MemoryBudgetGuardrail::new(warn_threshold, block_threshold);
+            for (block_threshold, warn_threshold, test_name) in threshold_boundaries {
+                let guardrail = MemoryBudgetGuardrail::new(block_threshold, warn_threshold);
 
                 // Test with various memory usage scenarios
                 let memory_scenarios = vec![
@@ -1864,13 +1866,12 @@ mod tests {
 
                     let verdict = guardrail.check(&state);
 
-                    // Should handle all boundary combinations consistently
-                    match verdict {
-                        GuardrailVerdict::Allow
-                        | GuardrailVerdict::Warn { .. }
-                        | GuardrailVerdict::Block { .. } => {
-                            // All verdicts are valid for boundary conditions
-                        }
+                    // Even the highest block threshold must stop a full or overdrawn budget.
+                    if memory_used >= memory_budget {
+                        assert!(
+                            matches!(verdict, GuardrailVerdict::Block { .. }),
+                            "{test_name} must block {memory_test}, got {verdict:?}"
+                        );
                     }
                 }
             }

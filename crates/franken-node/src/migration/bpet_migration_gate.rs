@@ -2404,12 +2404,6 @@ mod tests {
             regime_shift_probability: 0.2,
         };
 
-        let trajectory2 = TrajectorySnapshot {
-            instability_score: 0.5,
-            drift_score: 0.3,
-            regime_shift_probability: 0.2,
-        };
-
         // Hash with domain separator (proper approach)
         let mut hasher_with_domain = Sha256::new();
         hasher_with_domain.update(b"bpet_trajectory_v1:");

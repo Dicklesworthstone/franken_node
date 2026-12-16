@@ -823,7 +823,6 @@ impl Default for VirtualTransportLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock_utils::try_lock;
 
     // -- Test 1: schema version
     #[test]
@@ -1568,6 +1567,7 @@ mod tests {
             .unwrap();
         let empty_msg_id = vt_empty.send_message("a", "b", vec![]).unwrap();
         let delivered_empty = vt_empty.deliver_next("a->b").unwrap().unwrap();
+        assert_eq!(delivered_empty.id, empty_msg_id);
         assert!(delivered_empty.payload.is_empty());
 
         // Maximum delay ticks
@@ -2596,6 +2596,7 @@ mod virtual_transport_boundary_negative_tests {
             .expect("send should succeed");
 
         let delivered = vt.deliver_next(&link_id).unwrap().unwrap();
+        assert_eq!(delivered.id, msg_id);
         assert_eq!(delivered.source, unicode_source);
         assert_eq!(delivered.target, unicode_target);
         assert_eq!(delivered.payload, "unicode test".as_bytes());
@@ -2793,7 +2794,8 @@ mod virtual_transport_boundary_negative_tests {
             match result {
                 Ok(link_id) => {
                     // If accepted, link ID should preserve exact representation
-                    let expected_link_id = format!("{}->{}.", source, target);
+                    let expected_link_id = format!("{source}->{target}");
+                    assert_eq!(link_id, expected_link_id);
 
                     // Send a message to verify link works
                     let msg_result = vt.send_message(source, target, b"test".to_vec());
@@ -2834,7 +2836,7 @@ mod virtual_transport_boundary_negative_tests {
             );
 
             match result {
-                Ok(_link_id) => {
+                Ok(link_id) => {
                     // If accepted, sending should handle extreme corruption safely
                     let payload = b"test message for bit corruption".to_vec();
                     let original_len = payload.len();
@@ -2845,6 +2847,8 @@ mod virtual_transport_boundary_negative_tests {
                     match send_result {
                         Ok(_) => {
                             // Corruption should not change message length or cause panic
+                            let delivered = vt.deliver_next(&link_id).unwrap().unwrap();
+                            assert_eq!(delivered.payload.len(), original_len);
                         }
                         Err(_) => {
                             // Implementation may reject extreme corruption
@@ -3348,7 +3352,7 @@ mod additional_comprehensive_negative_tests {
         ];
 
         for (i, link_id) in extreme_link_ids.iter().enumerate() {
-            let source = format!("src_{}", i);
+            let source = format!("src_{i}_{link_id}");
             let target = format!("tgt_{}", i);
 
             match vt.create_link(&source, &target, LinkFaultConfig::no_faults()) {
@@ -3700,6 +3704,7 @@ mod additional_comprehensive_negative_tests {
         // Verify state progression is consistent
         for (i, (tick, msg_id, next_id)) in state_snapshots.iter().enumerate() {
             assert_eq!(*tick, initial_tick + i as u64);
+            assert_eq!(*msg_id, initial_msg_id + i as u64);
             assert_eq!(*next_id, msg_id.wrapping_add(1));
         }
     }
@@ -6524,7 +6529,7 @@ mod additional_comprehensive_negative_tests {
 
                 match send_result {
                     Ok(message_id) => {
-                        assert!(message_id > 0, "Message ID should be positive");
+                        assert!(message_id > 0, "invalid message ID for binary payload {i}");
                         assert!(vt.total_messages > 0, "Total message count should increase");
                     }
                     Err(_) => {

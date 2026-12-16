@@ -1484,7 +1484,6 @@ mod tests {
         // Regression test for bd-51xqb: ensure audit trail overflow calculation
         // uses saturating_sub and saturating_add to prevent arithmetic overflow
         let mut reg = EcosystemRegistry::new();
-        let meta = make_metadata("ext-1", "pub-1", "key-1");
 
         // Fill the audit trail to capacity
         for i in 0..MAX_AUDIT_LOG_ENTRIES {

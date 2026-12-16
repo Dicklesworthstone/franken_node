@@ -1196,7 +1196,6 @@ mod tests {
 
     #[test]
     fn concurrent_key_derivation_and_race_condition_safety_validation() {
-        use crate::security::constant_time;
         use std::sync::{Arc, Mutex};
         use std::thread;
 
@@ -1675,7 +1674,6 @@ mod tests {
                 ControlEpoch::new(123),
                 "drop-test",
             ));
-            let original_bytes = *zeroizing_key.as_bytes();
 
             // Verify the key contains derived material (not zeros)
             let all_zeros = [0u8; DERIVED_KEY_LEN];

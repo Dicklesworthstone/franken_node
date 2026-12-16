@@ -13,7 +13,6 @@
 mod benchmark_suite_edge_cases {
     use super::super::benchmark_suite::*;
     use std::collections::BTreeMap;
-    use std::f64;
 
     // -------------------------------------------------------------------------
     // STATISTICAL FUNCTIONS EDGE CASE TESTS

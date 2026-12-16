@@ -2554,6 +2554,7 @@ mod tests {
                 if let Ok(_) = record_result {
                     let order_id = format!("unicode_test_{i}_{malicious_str}");
                     let ext_id = format!("ext_{malicious_str}");
+                    assert!(reg.is_quarantined(&ext_id));
 
                     // Progress to isolated state for recall testing
                     let _ = reg.enforce_quarantine(&order_id, "2026-01-15T00:02:00Z");
@@ -3587,6 +3588,11 @@ mod tests {
 
             for (confirmed_nodes, total_nodes) in edge_cases {
                 let pct = reg.recall_completion_pct(order_id, total_nodes);
+                assert!(
+                    pct.is_finite(),
+                    "invalid percentage for {confirmed_nodes}/{total_nodes}"
+                );
+                assert!((0.0..=100.0).contains(&pct));
 
                 // Current implementation may produce NaN or Inf without guards
                 if total_nodes == 0 {
@@ -3731,7 +3737,11 @@ mod tests {
                     extension_id: format!("ext-overflow-{i}"),
                 };
 
-                let _ = reg.initiate_quarantine(order);
+                reg.initiate_quarantine(order).expect("distinct extension");
+                assert_eq!(
+                    reg.total_quarantines,
+                    initial_quarantines.saturating_add(i + 1)
+                );
             }
 
             // Should saturate at u64::MAX, not wrap around

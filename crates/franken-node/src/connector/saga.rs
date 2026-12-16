@@ -1639,7 +1639,7 @@ mod tests {
         let saga_id = exec.create_saga(huge_steps, "memory_stress_trace").unwrap();
 
         // Execute steps with large result data
-        for i in 0..1000 {
+        for _ in 0..1000 {
             let massive_result = StepOutcome::Success {
                 result_data: vec![0x42; 100_000], // 100KB per step result
             };

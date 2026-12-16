@@ -1785,9 +1785,6 @@ mod tests {
 
         #[test]
         fn memory_exhaustion_through_massive_health_components() {
-            let identity = test_identity();
-            let trace = test_trace();
-
             // Create artificial health check with massive component list
             let massive_component_count = 10000;
             let mut massive_checks = Vec::new();
@@ -1944,9 +1941,6 @@ mod tests {
 
         #[test]
         fn serialization_attack_vectors_json_injection() {
-            let identity = test_identity();
-            let trace = test_trace();
-
             // Test with malicious JSON injection patterns
             let malicious_node_status = NodeStatus {
                 node_id: "node\"},\"malicious\":\"payload\",\"a\":{\"".to_string(),

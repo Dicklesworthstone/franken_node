@@ -3290,7 +3290,6 @@ mod tests {
 
     #[test]
     fn cleanup_skips_protected_safety_class() {
-        let adapter = MockCleanupAdapter::new();
         let mut protected = cleanup_candidate("/data/source/main.rs", 1024);
         protected.safety_class = ResourceArtifactSafetyClass::SourceNeverDelete;
         let candidates = vec![protected];

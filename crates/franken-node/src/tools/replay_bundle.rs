@@ -6106,8 +6106,6 @@ mod tests {
     // the byte-counting contract and the overflow semantics.
     // ─────────────────────────────────────────────────────────────
 
-    use std::io::Write as _;
-
     #[test]
     fn byte_counter_io_write_returns_correct_size_zero_writes() {
         // Counter starts at 0 and never increments without a write.
@@ -6604,7 +6602,10 @@ mod proptest_replay_bundle_invariants {
             // Should handle oversized bundle gracefully
             match integrity_result {
                 Ok(is_valid) => {
-                    // If validation succeeds, integrity should depend on whether size is actually checked
+                    assert!(
+                        !is_valid,
+                        "changed manifest size must invalidate the bundle"
+                    );
                 }
                 Err(_) => {} // Acceptable - oversized bundle may be rejected
             }

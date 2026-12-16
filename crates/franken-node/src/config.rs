@@ -5823,8 +5823,6 @@ pub enum ConfigError {
 mod tests {
     use std::collections::BTreeMap;
 
-    use base64::Engine as _;
-
     use super::*;
 
     fn test_registry_signing_key() -> String {

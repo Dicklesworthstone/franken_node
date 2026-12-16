@@ -2399,6 +2399,15 @@ mod tests {
         }
 
         let mut scheduler = VefProofScheduler::new(SchedulerPolicy::default());
+        let windows = scheduler
+            .select_windows(
+                chain.entries(),
+                chain.checkpoints(),
+                1_705_000_000_005,
+                "trace-overflow",
+            )
+            .expect("select windows for the five receipts");
+        assert_eq!(windows.iter().map(|w| w.entry_count).sum::<u64>(), 5);
 
         // Test with extreme index values that could cause overflow issues
         let extreme_windows = vec![
@@ -2554,6 +2563,8 @@ mod tests {
         // This tests potential unicode truncation and normalization issues
 
         let (mut input, window, job) = sample_request();
+        assert_eq!(input.window_id, window.window_id);
+        assert_eq!(input.job_id, job.job_id);
 
         // Test with various problematic hash formats that could cause unicode issues
         let long_repeated_hash = "sha256:0123456789abcdef".repeat(10);

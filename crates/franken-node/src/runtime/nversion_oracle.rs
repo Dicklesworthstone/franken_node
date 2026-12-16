@@ -3223,6 +3223,14 @@ mod tests {
             RiskTier::Info,
             &BTreeMap::new(),
         );
-        // Should succeed
+        assert_eq!(simple_divergence_result.trace_id, "trace-nested");
+        assert!(!simple_divergence_result.resolved);
+        assert!(
+            oracle
+                .generate_report(1700000002)
+                .divergences
+                .iter()
+                .any(|entry| entry.divergence_id == "div-simple")
+        );
     }
 }

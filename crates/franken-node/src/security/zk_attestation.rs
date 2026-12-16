@@ -3666,8 +3666,12 @@ mod tests {
             "trace-massive-verify".to_string(),
         );
 
-        // May reject due to size or succeed with performance impact
-        // Either case should not cause memory corruption
+        // A large legacy payload still lacks a supported cryptographic verifier.
+        assert!(matches!(
+            verification_result,
+            ZkVerificationResult::Rejected { error_code, .. }
+                if error_code == error_codes::ERR_ZKA_VERIFIER_UNAVAILABLE
+        ));
     }
 
     #[test]
@@ -3836,6 +3840,16 @@ mod tests {
         // Attempt batch verification with oversized batch
         let oversized_batch = &attestations
             [..MAX_BATCH_SIZE + 5.min(attestations.len().saturating_sub(MAX_BATCH_SIZE))];
+        assert!(oversized_batch.len() > MAX_BATCH_SIZE);
+        let batch = ledger.verify_batch(
+            oversized_batch,
+            &policy,
+            2_000_000,
+            "trace-batch-limit".to_string(),
+        );
+        assert_eq!(batch.total, MAX_BATCH_SIZE);
+        assert_eq!(batch.failed, MAX_BATCH_SIZE);
+        assert_eq!(batch.passed, 0);
 
         for attestation in oversized_batch {
             let result = ledger.verify_proof(
@@ -3845,8 +3859,12 @@ mod tests {
                 "trace-batch-verify".to_string(),
             );
 
-            // Should handle large batches gracefully
-            // May impose size limits or process with degraded performance
+            // These records expire after 600,000 ms, before the verification time.
+            assert!(matches!(
+                result,
+                ZkVerificationResult::Rejected { error_code, .. }
+                    if error_code == error_codes::ERR_ZKA_EXPIRED
+            ));
         }
     }
 
@@ -3890,7 +3908,6 @@ mod tests {
 
     #[test]
     fn negative_schema_version_rollback_attacks() {
-        let mut ledger = AttestationLedger::new();
         let policy = test_policy();
 
         // Create attestations with different schema versions
@@ -3904,7 +3921,7 @@ mod tests {
         ];
 
         for (i, schema_version) in schema_versions.iter().enumerate() {
-            let mut attestation = ZkAttestation {
+            let attestation = ZkAttestation {
                 attestation_id: format!("schema-test-{}", i),
                 policy_id: policy.policy_id.clone(),
                 payload: ZkProofPayload {

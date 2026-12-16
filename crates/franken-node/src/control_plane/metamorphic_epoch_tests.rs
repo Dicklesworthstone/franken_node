@@ -7,38 +7,6 @@
 // this sibling module (E0603); the MR that exercises it is gated below until rewritten
 // against the public `check_artifact_epoch` surface.
 use super::control_epoch::{ControlEpoch, EpochSigningKey, EpochStore};
-#[allow(unused_imports)] // only consumed by the gated `mr_artifact_validation_consistency` mod
-use std::collections::BTreeMap;
-
-#[derive(Debug, Clone)]
-enum EpochOperation {
-    Advance { reason: String },
-    ReadCurrent,
-    ValidateArtifact { artifact_id: String },
-}
-
-/// Generate test epoch operations
-fn generate_epoch_operations() -> Vec<EpochOperation> {
-    vec![
-        EpochOperation::Advance {
-            reason: "test_advance_1".to_string(),
-        },
-        EpochOperation::ReadCurrent,
-        EpochOperation::Advance {
-            reason: "test_advance_2".to_string(),
-        },
-        EpochOperation::ValidateArtifact {
-            artifact_id: "valid/path/file.txt".to_string(),
-        },
-        EpochOperation::Advance {
-            reason: "test_advance_3".to_string(),
-        },
-        EpochOperation::ValidateArtifact {
-            artifact_id: "../invalid/path".to_string(),
-        },
-        EpochOperation::ReadCurrent,
-    ]
-}
 
 /// MR1: Epoch Monotonic Ordering (Equivalence)
 /// Epoch advances should maintain monotonic progression regardless of operation ordering
@@ -131,7 +99,8 @@ mod mr_epoch_monotonic_ordering {
 // `check_artifact_epoch` surface.
 #[cfg(any())]
 mod mr_artifact_validation_consistency {
-    use super::{BTreeMap, invalid_artifact_id_reason};
+    use super::invalid_artifact_id_reason;
+    use std::collections::BTreeMap;
 
     #[test]
     fn artifact_decisions_consistent_under_reorder() {

@@ -1497,6 +1497,8 @@ mod tests {
         let proposal = coordinator
             .propose_transition("operator", "boundary-test", near_max, "trace-near-max")
             .expect("near-max timestamp should work");
+        assert_eq!(proposal.pre_epoch, 1);
+        assert_eq!(proposal.target_epoch, 2);
 
         // Arithmetic should be protected with saturating operations
         coordinator
@@ -1594,6 +1596,8 @@ mod tests {
         let proposal = coordinator
             .propose_transition("operator", "malformed-test", 1000, "trace")
             .expect("should handle malformed service IDs");
+        assert_eq!(proposal.pre_epoch, 5);
+        assert_eq!(proposal.target_epoch, 6);
 
         // Should be able to validate operations against any service
         coordinator

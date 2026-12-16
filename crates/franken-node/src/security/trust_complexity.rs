@@ -1717,7 +1717,7 @@ mod tests {
 
         // Test extreme chain depth values
         let extreme_depths = [0, 1, u32::MAX - 1000, u32::MAX - 1, u32::MAX];
-        let mut extreme_budget = ComplexityBudget::new(u32::MAX); // Allow extreme depths
+        let extreme_budget = ComplexityBudget::new(u32::MAX); // Allow extreme depths
         let mut extreme_gate = TrustComplexityGate::new(extreme_budget, 300);
 
         for (i, &depth) in extreme_depths.iter().enumerate() {
@@ -2145,7 +2145,7 @@ mod tests {
 
         // Test boundary degraded mode durations
         let boundary_durations = [0, 1, u64::MAX];
-        for (i, duration) in boundary_durations.iter().enumerate() {
+        for duration in &boundary_durations {
             let mut duration_gate =
                 TrustComplexityGate::new(ComplexityBudget::default(), *duration);
             duration_gate.enter_degraded_mode("boundary", vec![], "ts");

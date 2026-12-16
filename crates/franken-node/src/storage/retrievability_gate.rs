@@ -3545,8 +3545,8 @@ mod storage_migration_integration_tests {
                 fetch_latency_ms: malicious_latency,
             };
 
-            let test_artifact = aid(&format!("latency_artifact_{}", malicious_latency));
-            let test_segment = sid(&format!("latency_segment_{}", malicious_latency));
+            let test_artifact = aid(&format!("{}_{malicious_latency}", artifact_id.0));
+            let test_segment = sid(&format!("{}_{malicious_latency}", segment_id.0));
 
             register_l3_target(&mut gate, &test_artifact, &test_segment, latency_state);
 
@@ -3621,8 +3621,8 @@ mod storage_migration_integration_tests {
         ];
 
         for (i, spoofed_state) in spoofed_states.iter().enumerate() {
-            let test_artifact = aid(&format!("spoof_artifact_{}", i));
-            let test_segment = sid(&format!("spoof_segment_{}", i));
+            let test_artifact = aid(&format!("{}_{i}", artifact_id.0));
+            let test_segment = sid(&format!("{}_{i}", segment_id.0));
 
             register_l3_target(
                 &mut gate,

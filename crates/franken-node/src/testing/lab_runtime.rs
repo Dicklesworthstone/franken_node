@@ -1252,7 +1252,9 @@ mod tests {
         let mut overflow_vec = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let cap = 5;
         let overflow = overflow_vec.len().saturating_sub(cap).saturating_add(1); // = 6
+        let first_retained = overflow_vec[overflow];
         push_bounded(&mut overflow_vec, 999, cap);
+        assert_eq!(overflow_vec[0], first_retained);
         assert_eq!(overflow_vec.len(), cap);
         assert_eq!(overflow_vec[cap - 1], 999);
     }
@@ -5221,7 +5223,8 @@ mod tests {
         // Verify runtime remains in consistent state
         let rt = try_lock(&runtime, "lab runtime concurrent access final verification")
             .expect("lab runtime mutex should lock for final verification");
-        assert!(rt.now() >= 0);
+        assert_eq!(rt.now(), 10);
+        assert_eq!(rt.link_count(), 1);
     }
 
     #[test]
@@ -5590,7 +5593,7 @@ mod tests {
         ];
 
         for (attack_idx, probs) in precision_attacks.into_iter().enumerate() {
-            let mut accumulated_error = 0.0;
+            let mut accepted_sum = 0.0;
 
             for (i, prob) in probs.into_iter().enumerate() {
                 let fault_profile = FaultProfile {
@@ -5605,7 +5608,7 @@ mod tests {
                     .and_then(|link| runtime.add_link(link))
                 {
                     // Test that accumulated floating-point errors don't cause issues
-                    accumulated_error += prob;
+                    accepted_sum += prob;
 
                     // Should handle precision issues gracefully
                     let test_message = format!("precision_{}", i);
@@ -5614,6 +5617,8 @@ mod tests {
             }
 
             // System should remain stable despite floating-point precision issues
+            let expected_sum = [1.0, 10.0 / 3.0, 49.5][attack_idx];
+            assert!((accepted_sum - expected_sum).abs() < 1e-12);
             let _ = runtime.advance_clock(10);
             let events = runtime.events();
             assert!(events.len() <= MAX_EVENTS);
@@ -6289,8 +6294,14 @@ mod tests {
                     Ok(corrupted_bundle) => {
                         // If parsing succeeds despite corruption, replay must
                         // validate and reject it (no public validate_bundle exists).
-                        let _validation_result =
+                        let validation_result =
                             LabRuntime::replay_bundle(&corrupted_bundle, &|_rt| Ok(true));
+                        if corrupted_json != original_json {
+                            assert!(
+                                validation_result.is_err(),
+                                "corruption case {corruption_idx}"
+                            );
+                        }
                     }
                     Err(_) => {
                         // Corruption should be detected during parsing
@@ -6658,7 +6669,7 @@ mod tests {
             "endpoint".repeat(10000),                  // Extremely long name
         ];
 
-        for (i, malicious_name) in malicious_names.iter().enumerate() {
+        for malicious_name in &malicious_names {
             let profile = FaultProfile::default();
 
             // Test as source name
@@ -8179,6 +8190,7 @@ mod lab_runtime_comprehensive_resilience_and_attack_vector_tests {
             enable_dpor: false,
         };
         let mut runtime = LabRuntime::new(config.clone()).expect("Should create runtime");
+        assert_eq!(runtime.now(), 0);
 
         // Test 1: Clock overflow protection with extreme tick advances
         let overflow_tests = vec![
@@ -8892,6 +8904,11 @@ mod lab_runtime_comprehensive_resilience_and_attack_vector_tests {
                 }
             }
         }
+
+        assert!(
+            !budget_exceeded,
+            "sending alone must not consume DPOR budget"
+        );
 
         // Test 2: DPOR budget configuration edge cases
         let budget_edge_cases = vec![0u64, 1, u64::MAX];

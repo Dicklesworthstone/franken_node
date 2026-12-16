@@ -674,7 +674,7 @@ mod tests {
     #[test]
     fn observability_evidence_tampering_malformed_entry_metadata_injection_attack() {
         use super::evidence_ledger::{DecisionKind, EvidenceEntry};
-        use super::witness_ref::{WitnessKind, WitnessSet, WitnessValidator};
+        use super::witness_ref::{WitnessKind, WitnessValidator};
 
         let mut validator = WitnessValidator::new();
 
@@ -916,10 +916,11 @@ mod tests {
         ];
 
         for (expected_digest, malicious_digest, description) in collision_attempts {
-            let witness = obs_witness("collision-witness", WitnessKind::StateSnapshot, 100);
-            // Manually set the witness digest to the expected value
-            let mut collision_witness = witness;
-            collision_witness = obs_witness("collision-witness", WitnessKind::StateSnapshot, 0);
+            let collision_witness = WitnessRef::new(
+                "collision-witness",
+                WitnessKind::StateSnapshot,
+                expected_digest,
+            );
 
             // Attempt integrity verification with malicious digest
             let integrity_result = validator.verify_integrity(

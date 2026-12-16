@@ -1436,7 +1436,7 @@ mod tests {
             },
         ];
 
-        for (i, auth) in timestamp_attacks.iter().enumerate() {
+        for auth in &timestamp_attacks {
             let is_zero = auth.timestamp_ms == 0;
             assert_eq!(!auth.is_valid(), is_zero); // Only zero timestamp should be invalid
 

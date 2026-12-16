@@ -10,7 +10,6 @@
 
 use super::replay_bundle::*;
 use serde_json::{Map, Value};
-use std::path::Path;
 
 fn sign_test_bundle(bundle: &mut ReplayBundle) {
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[43_u8; 32]);

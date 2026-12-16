@@ -1975,7 +1975,6 @@ mod tests {
         let mut gate = OverheadGate::with_default_policy();
 
         // Create measurement with malicious injection attempts in flamegraph path
-        let budget = default_budget();
         let malicious_result = MeasurementResult {
             hot_path: HotPath::HealthGateEvaluation,
             baseline_p50_us: 100.0,

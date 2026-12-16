@@ -225,7 +225,7 @@ fn test_crypto_constant_time_properties() {
     let valid_signature = Ed25519Scheme::sign_with_domain(&secret_key, domain, message).unwrap();
 
     // Create various types of invalid signatures
-    let mut zero_signature = [0u8; 64];
+    let zero_signature = [0u8; 64];
     let mut flipped_signature = valid_signature;
     flipped_signature[0] ^= 1;
     let mut random_signature = [0u8; 64];

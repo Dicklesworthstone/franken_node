@@ -2445,6 +2445,9 @@ mod tests {
                 )
                 .unwrap();
             // Each deposit creates an audit entry
+            let audit = ledger.state.audit_log.last().expect("deposit audit entry");
+            assert_eq!(audit.stake_id, audit_id);
+            assert_eq!(audit.event_code, STAKE_001);
         }
 
         assert!(
@@ -2455,6 +2458,11 @@ mod tests {
         );
 
         // Verify system remains functional after capacity limits hit
+        let original = ledger
+            .get_stake(base_id)
+            .expect("active stake must survive");
+        assert_eq!(original.state, StakeState::Active);
+        assert_eq!(original.amount, 1000);
         let final_id = ledger
             .deposit("final-test", 200, RiskTier::Medium, 9999)
             .unwrap();
@@ -3974,7 +3982,6 @@ mod staking_governance_boundary_negative_tests {
     // === GOLDEN ARTIFACT TESTING ===
     // Golden file tests for registry receipts with canonicalization
 
-    use insta::Settings;
     use regex::Regex;
 
     /// Scrub non-deterministic values for golden comparison of registry receipts
@@ -4420,6 +4427,9 @@ mod staking_governance_boundary_negative_tests {
         let alice_slash = ledger
             .slash(alice_stake, alice_evidence, 2001)
             .expect("alice slash should succeed");
+        assert_eq!(alice_slash.stake_id, alice_stake);
+        assert_eq!(alice_slash.slash_amount, 100);
+        assert_eq!(alice_slash.post_balance, 900);
 
         // Phase 3: Bob appeals his slash (future slash for test completeness)
         let bob_evidence = SlashEvidence::new(
@@ -4464,6 +4474,9 @@ mod staking_governance_boundary_negative_tests {
         ledger
             .expire(charlie_with_expiry, 4000)
             .expect("charlie expiry should succeed");
+        let enterprise = ledger.get_stake(charlie_stake).expect("enterprise stake");
+        assert_eq!(enterprise.state, StakeState::Active);
+        assert_eq!(enterprise.amount, 50000);
 
         // Phase 6: Diana withdraws her stake
         ledger

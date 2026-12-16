@@ -9,7 +9,6 @@
 // - Large input sequences
 
 use super::bocpd::*;
-use std::f64;
 
 /// Test saturating arithmetic patterns in GaussianSuffStats
 // FIXME(bd-yom8c): accesses private bocpd::GaussianSuffStats internals (private `new`/`update`

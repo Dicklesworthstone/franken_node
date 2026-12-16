@@ -1388,7 +1388,6 @@ fn ensure_parent_dir(path: &Path) -> Result<(), ReceiptError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
     use frankenengine_node::crypto::HybridCriticalAnchorTrustPolicy;
     use serde_json::json;
     use std::sync::{Mutex, OnceLock};

@@ -1682,6 +1682,11 @@ mod tests {
             engine.evaluate_action(json_injection, script_injection, 1_001, sql_injection);
         let decision2 =
             engine.evaluate_action(newline_injection, json_injection, 1_002, script_injection);
+        for decision in [decision1, decision2] {
+            assert!(decision.degraded_annotation);
+            assert!(decision.permitted);
+            assert!(decision.denial_reason.is_none());
+        }
 
         // Verify audit events were created despite injection attempts
         assert!(engine.audit_log().len() >= 3);

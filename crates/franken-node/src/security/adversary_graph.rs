@@ -1168,7 +1168,7 @@ mod tests {
 mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
     use super::*;
     use crate::lock_utils;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::thread;
 
@@ -1613,6 +1613,7 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
         let results = Arc::new(Mutex::new(Vec::new()));
 
         // Create observations for confusing principals concurrently
+        let principal_count = confusing_principals.len();
         let handles: Vec<_> = confusing_principals
             .into_iter()
             .enumerate()
@@ -1622,7 +1623,7 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
 
                 thread::spawn(move || {
                     let observation = AdversaryObservation::new(
-                        principal.clone(),
+                        principal,
                         0.4,
                         10,
                         format!("concurrent_evidence_{}", idx),
@@ -1652,6 +1653,14 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
 
         let final_results = lock_test_mutex(&results, "adversary graph final results mutex");
         let final_graph = lock_test_mutex(&graph_arc, "adversary graph final graph mutex");
+        assert_eq!(final_results.len(), principal_count);
+        for (principal, result) in final_results.iter() {
+            let posterior = result
+                .as_ref()
+                .expect("valid observation should be ingested");
+            assert_eq!(posterior.principal_id, *principal);
+            assert_eq!(posterior.evidence_count, 1);
+        }
 
         // Verify all principals are distinct in the final graph
         let posteriors = final_graph.posteriors();
@@ -2242,7 +2251,7 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
 
                 thread::spawn(move || {
                     // Generate observations while taking snapshots
-                    for i in 0..50 {
+                    for i in 0_u64..50 {
                         let observation = AdversaryObservation::new(
                             format!("snapshot_principal_{}", snapshot_id),
                             0.5,
@@ -2259,6 +2268,9 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
                             );
                             graph_guard.ingest(&observation)
                         };
+                        let posterior = ingest_result.expect("snapshot observation should succeed");
+                        assert_eq!(posterior.principal_id, observation.principal_id);
+                        assert_eq!(posterior.evidence_count, i + 1);
 
                         // Take snapshot every 10 observations
                         if i % 10 == 0 {
@@ -2306,7 +2318,7 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
         for (snapshot_id, iteration, posterior_count) in snapshot_results_final.iter() {
             assert!(
                 *posterior_count > 0,
-                "Snapshot should have posteriors: {} at iteration {}",
+                "Snapshot {snapshot_id} should have posteriors: {} at iteration {}",
                 posterior_count,
                 iteration
             );
@@ -3329,7 +3341,7 @@ mod adversary_graph_comprehensive_attack_resistance_and_boundary_tests {
                 let truncated_json = &json_string[..100000.min(json_string.len())];
                 let partial_parse_result: Result<serde_json::Value, _> =
                     serde_json::from_str(truncated_json);
-                // Partial parse may fail, but should not crash
+                assert!(partial_parse_result.is_err(), "truncated snapshot parsed");
             }
             Err(_) => {
                 // Large serialization may fail due to memory limits - this is acceptable

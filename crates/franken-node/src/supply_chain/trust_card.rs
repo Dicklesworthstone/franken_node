@@ -4743,7 +4743,6 @@ mod tests {
     // inline `mod tests`).
     use super::*;
     use crate::security::trajectory_gaming::{CamouflageHint, CamouflageKind};
-    use base64::Engine as _;
     use std::collections::BTreeMap;
     // bd-o776s: persistence-round-trip tests construct real temp files; the
     // inline lane needs these in scope exactly like the integration suites.
@@ -9087,7 +9086,6 @@ mod tests {
     // === GOLDEN ARTIFACT TESTING ===
     // Golden file tests for trust-card outputs with canonicalization
 
-    use insta::Settings;
     use regex::Regex;
 
     /// Scrub non-deterministic values for golden comparison
@@ -9306,6 +9304,8 @@ mod tests {
         let card = canonical_trust_card_fixture()?;
         let cards = vec![card];
         let canonical_json = to_canonical_json(cards.as_slice())?;
+        let baseline = canonicalize_value(serde_json::to_value(&cards)?);
+        assert_eq!(canonical_json, serde_json::to_string(&baseline)?);
 
         assert!(
             canonical_json.starts_with('['),

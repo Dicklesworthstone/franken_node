@@ -2581,7 +2581,7 @@ mod tests {
 
         // Verify no corruption in router state
         let snapshot = router.metrics_snapshot();
-        assert!(snapshot.total_in_flight >= 0);
+        assert_eq!(snapshot.total_in_flight, 0);
     }
 
     #[test]
@@ -2792,7 +2792,7 @@ mod tests {
 
         // Verify router state remains consistent
         let snapshot = router.metrics_snapshot();
-        assert!(snapshot.total_in_flight >= 0);
+        assert_eq!(snapshot.total_in_flight, 0);
     }
 
     #[test]

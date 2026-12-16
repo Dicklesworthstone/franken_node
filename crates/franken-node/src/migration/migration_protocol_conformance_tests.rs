@@ -423,10 +423,20 @@ impl MigrationProtocolHarness {
             regime_shift_probability: 0.10,
         };
 
-        // This test would need a gate decision function to be implemented
-        // For now, test the data structures are deterministic
-        let verdict1 = super::bpet_migration_gate::GateVerdict::Allow;
-        let verdict2 = super::bpet_migration_gate::GateVerdict::Allow;
+        // An unchanged trajectory below the direct-admission thresholds is stable.
+        let evaluate = || {
+            super::bpet_migration_gate::evaluate_admission(
+                &self.test_context.trace_id,
+                snapshot,
+                snapshot,
+                StabilityThresholds::default(),
+                "v2.0.0",
+            )
+            .verdict
+        };
+        let verdict1 = evaluate();
+        let verdict2 = evaluate();
+        assert_eq!(verdict1, super::bpet_migration_gate::GateVerdict::Allow);
 
         self.assert_eq(
             "BPET-DETERMINISM-001",
@@ -885,8 +895,6 @@ mod tests {
 
     #[test]
     fn test_bpet_trajectory_delta_edge_cases() {
-        let mut harness = MigrationProtocolHarness::new();
-
         // Test with zero values
         let zero_baseline = TrajectorySnapshot {
             instability_score: 0.0,
@@ -909,8 +917,6 @@ mod tests {
 
     #[test]
     fn test_dgis_health_delta_edge_cases() {
-        let mut harness = MigrationProtocolHarness::new();
-
         // Test with maximum u32 values
         let max_baseline = GraphHealthSnapshot {
             cascade_risk: 1.0,

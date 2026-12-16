@@ -2343,17 +2343,17 @@ mod tests {
         // Test 1: State transition boundary attacks and illegal state manipulation
         let illegal_transition_sequences = vec![
             // Attempt direct transition to Quarantined without Diverged
-            ("Normal", "try_quarantine_direct"),
+            ("normal", "try_quarantine_direct"),
             // Attempt Alert from Normal
-            ("Normal", "try_alert_direct"),
+            ("normal", "try_alert_direct"),
             // Attempt Recovery from Normal
-            ("Normal", "try_recover_direct"),
+            ("normal", "try_recover_direct"),
         ];
 
         for (initial_state, attack_description) in illegal_transition_sequences {
             assert_eq!(
                 gate.state().label(),
-                "normal",
+                initial_state,
                 "Should start in Normal state"
             );
 
@@ -3158,11 +3158,13 @@ mod tests {
             (
                 make_sv(100, "state-A", "parent", "node-A"),
                 make_sv(100, "state-A", "parent", "node-B"),
+                DetectionResult::Converged,
             ),
             // Epoch manipulation
             (
                 make_sv(u64::MAX, "state-max", "parent", "node"),
                 make_sv(0, "state-zero", "parent", "node"),
+                DetectionResult::GapDetected,
             ),
             // Empty field attacks
             (
@@ -3175,6 +3177,7 @@ mod tests {
                     node_id: String::new(),
                 },
                 make_sv(200, "normal", "parent", "node"),
+                DetectionResult::Forked,
             ),
             // Timestamp attacks
             (
@@ -3194,6 +3197,7 @@ mod tests {
                     timestamp: u64::MAX,
                     node_id: "node-future".to_string(),
                 },
+                DetectionResult::Converged,
             ),
         ];
 
@@ -3216,9 +3220,21 @@ mod tests {
             );
         }
 
-        for (attack_local, attack_remote) in state_vector_attacks {
+        for (attack_local, attack_remote, expected) in state_vector_attacks {
             let (result, proof, log_event) =
                 gate.check_propagation(&attack_local, &attack_remote, 8001, "state-vector-attack");
+            assert_eq!(result, expected);
+            if expected == DetectionResult::Forked {
+                let proof = proof.expect("a fork must produce evidence for both states");
+                assert_eq!(proof.detection_result, expected);
+                assert_eq!(proof.local_state, attack_local);
+                assert_eq!(proof.remote_state, attack_remote);
+            } else {
+                assert!(
+                    proof.is_none(),
+                    "convergence and gaps have no rollback proof"
+                );
+            }
 
             // System should handle malformed state vectors gracefully.
             // Convergence is keyed on the consensus-relevant state (epoch +
@@ -3274,7 +3290,6 @@ mod tests {
 
     #[test]
     fn negative_resource_exhaustion_concurrent_access_and_race_condition_attacks() {
-        use crate::security::constant_time;
         use std::sync::{Arc, Mutex};
         use std::thread;
 
@@ -3771,15 +3786,14 @@ mod tests {
             vec![0xDE, 0xAD, 0xBE, 0xEF].repeat(250),     // Repeated pattern
         ];
 
-        for (pattern_idx, corrupted_data) in binary_corruption_tests.iter().enumerate() {
+        for corrupted_data in &binary_corruption_tests {
             // Test that system handles arbitrary binary data gracefully
             let corrupted_string = String::from_utf8_lossy(corrupted_data);
 
             // Attempt to parse as various types
-            let _: Result<OperatorAuthorization, _> = serde_json::from_str(&corrupted_string);
-            let _: Result<ResponseMode, _> = serde_json::from_str(&corrupted_string);
-            let _: Result<GateState, _> = serde_json::from_str(&corrupted_string);
-            // These should all fail gracefully without panicking
+            assert!(serde_json::from_str::<OperatorAuthorization>(&corrupted_string).is_err());
+            assert!(serde_json::from_str::<ResponseMode>(&corrupted_string).is_err());
+            assert!(serde_json::from_str::<GateState>(&corrupted_string).is_err());
         }
 
         // Test 3: State consistency after serialization round-trips

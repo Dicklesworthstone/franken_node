@@ -3339,7 +3339,7 @@ mod tests {
 
     #[test]
     fn unicode_injection_and_identity_spoofing_attacks_fail_with_proper_isolation() {
-        let (sks, mut config) = test_config(2, 3);
+        let mut config = test_config(2, 3).1;
 
         // Unicode BiDi override attacks in signer IDs
         let bidi_id = "\u{202E}regnis\u{202C}signer-0"; // "singer" reversed with BiDi override

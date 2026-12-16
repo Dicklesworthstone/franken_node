@@ -2648,6 +2648,7 @@ mod tests {
             .restore_checkpoint::<BTreeMap<String, String>>("trace-time", "orch-time")
             .expect("restore checkpoint")
             .expect("checkpoint exists");
+        assert_eq!(restored.meta.checkpoint_id, checkpoint_id);
 
         // Wall clock time should be a reasonable Unix timestamp in milliseconds
         let now_ms = SystemTime::now()

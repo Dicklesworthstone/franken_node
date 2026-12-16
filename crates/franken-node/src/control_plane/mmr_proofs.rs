@@ -1993,7 +1993,7 @@ mod tests {
     // Negative-path inline tests for edge cases and robustness
     #[test]
     fn negative_massive_tree_size_handles_overflow_gracefully() {
-        let mut checkpoint = MmrCheckpoint::enabled();
+        let checkpoint = MmrCheckpoint::enabled();
 
         // Test with extreme tree sizes that could cause overflow
         let extreme_cases = vec![u64::MAX, u64::MAX - 1, u64::MAX / 2];
@@ -2012,25 +2012,16 @@ mod tests {
                 root_hash: marker_leaf_hash("root"),
             };
 
-            // Verification should handle extreme sizes without panic
-            let result = verify_inclusion(&proof, &root, &"test".to_string());
-
-            // Either succeeds or fails gracefully, but no panic
-            match result {
-                Ok(_) => {} // Acceptable if logic handles it
-                Err(err) => {
-                    // Should have a proper error code, not crash
-                    assert!(!err.code().is_empty());
-                }
-            }
+            let err = verify_inclusion(&proof, &root, &"test".to_string())
+                .expect_err("an empty audit path cannot prove the unrelated root");
+            assert!(!err.code().is_empty());
         }
 
-        // Test tree size arithmetic doesn't overflow
+        // The empty checkpoint contributes zero leaves, even for large counts.
         let massive_leaf_count = u64::MAX / 1000;
-        // This should either work or fail gracefully, not overflow
         assert_eq!(
             checkpoint.tree_size().saturating_add(massive_leaf_count),
-            checkpoint.tree_size().saturating_add(massive_leaf_count)
+            massive_leaf_count
         );
     }
 
@@ -2052,6 +2043,7 @@ mod tests {
             "marker\u{202E}rtl\u{202D}",   // RTL/LTR override
         ];
 
+        let mut accepted = 0;
         for marker in &problematic_markers {
             // Should handle unicode gracefully in hash computation
             let result = checkpoint.append_marker_hash(marker);
@@ -2059,8 +2051,9 @@ mod tests {
             match result {
                 Ok(root) => {
                     // If successful, root should be valid
+                    accepted += 1;
                     assert!(!root.root_hash.is_empty());
-                    assert!(root.tree_size > 0);
+                    assert_eq!(root.tree_size, accepted);
 
                     // Verify hash is deterministic
                     let hash1 = marker_leaf_hash(marker);
@@ -2077,7 +2070,7 @@ mod tests {
         }
 
         // Verify checkpoint state remains consistent
-        assert!(checkpoint.tree_size() >= 0);
+        assert_eq!(checkpoint.tree_size(), accepted);
     }
 
     #[test]

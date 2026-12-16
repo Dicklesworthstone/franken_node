@@ -615,13 +615,13 @@ mod update_len_prefixed_negative_tests {
         // Same data should always produce same hash
         let test_data = b"consistency_test_data";
 
-        let mut hash1 = {
+        let hash1 = {
             let mut hasher = Sha256::new();
             update_len_prefixed(&mut hasher, test_data);
             hasher.finalize()
         };
 
-        let mut hash2 = {
+        let hash2 = {
             let mut hasher = Sha256::new();
             update_len_prefixed(&mut hasher, test_data);
             hasher.finalize()
@@ -2314,7 +2314,15 @@ mod atc_extreme_adversarial_negative_tests {
         let last_idx = similar_surface.len() - 1;
         similar_surface[last_idx] = "urgent_routinx"; // Last char different
 
-        let mut very_different_surface = vec!["zzzzzzzzz"; reference_surface.len()];
+        let very_different_surface = vec!["zzzzzzzzz"; reference_surface.len()];
+        assert_fingerprint_ne(
+            &reference_fingerprint,
+            &surface_fingerprint_hex(&similar_surface),
+        );
+        assert_fingerprint_ne(
+            &reference_fingerprint,
+            &surface_fingerprint_hex(&very_different_surface),
+        );
 
         // Measure timing for fingerprint generation
         let timing_samples = 100;
@@ -2528,8 +2536,6 @@ mod atc_extreme_adversarial_negative_tests {
     #[test]
     fn negative_fingerprint_generation_under_memory_fragmentation_stress() {
         // Test fingerprint generation when memory allocation patterns might be fragmented
-        use sha2::Sha256;
-
         // Create many small allocations to fragment memory
         let mut memory_fragmenters: Vec<Vec<u8>> = Vec::new();
         for i in 0..1000 {
@@ -5170,6 +5176,11 @@ mod atc_extreme_adversarial_negative_tests {
             for (perm_idx, perm) in permutations.into_iter().enumerate() {
                 let perm_refs: Vec<&str> = perm.iter().map(String::as_str).collect();
                 let perm_fingerprint = surface_fingerprint_hex(&perm_refs);
+                if perm_refs == base_refs {
+                    assert_fingerprint_eq(&perm_fingerprint, &base_fingerprint);
+                } else {
+                    assert_fingerprint_ne(&perm_fingerprint, &base_fingerprint);
+                }
 
                 // Each permutation should produce deterministic fingerprint
                 for _ in 0..5 {
@@ -7059,7 +7070,7 @@ mod atc_extreme_adversarial_negative_tests {
                 / u64::try_from(access_times.len()).unwrap_or(u64::MAX);
             let mut outliers = 0u32;
 
-            for (i, &time) in access_times.iter().enumerate() {
+            for time in &access_times {
                 let time_nanos = time.as_nanos() as u64;
                 if time_nanos > avg_time * 10 {
                     // More than 10x average

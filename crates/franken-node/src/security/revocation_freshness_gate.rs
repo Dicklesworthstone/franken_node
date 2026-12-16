@@ -2092,7 +2092,7 @@ mod tests {
 
             // Test that empty credentials are handled properly
             if credentials.iter().any(|c| c.trim().is_empty()) {
-                let mut g = gate();
+                let g = gate();
                 let result = g.verify_proof(&test_proof);
                 assert!(result.is_err()); // Should be rejected
                 assert_eq!(result.unwrap_err().code(), "ERR_RFG_TAMPERED");
@@ -2528,7 +2528,6 @@ mod tests {
 
     #[test]
     fn concurrent_access_and_race_condition_safety_validation() {
-        use crate::security::constant_time;
         use std::sync::{Arc, Mutex};
         use std::thread;
 

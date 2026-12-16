@@ -2025,21 +2025,8 @@ mod problem_detail_schema_negative_tests {
 
     #[test]
     fn negative_problem_detail_field_boundary_value_testing() {
-        // Test boundary values for numeric fields
-        let boundary_test_cases = vec![
-            // Status code boundaries
-            (0, false),        // Below valid HTTP range
-            (99, false),       // Below valid HTTP range
-            (100, true),       // Minimum valid HTTP status
-            (200, true),       // Common success
-            (404, true),       // Common client error
-            (500, true),       // Common server error
-            (599, true),       // Maximum standard HTTP status
-            (600, false),      // Above standard range
-            (u16::MAX, false), // Maximum u16 value
-        ];
-
-        for (status_code, should_be_valid) in boundary_test_cases {
+        // The data model preserves every u16, including values outside HTTP's 100..=599 range.
+        for status_code in [0, 99, 100, 200, 404, 500, 599, 600, u16::MAX] {
             let problem = ProblemDetail::new(
                 "BOUNDARY_TEST",
                 "Boundary test",
@@ -2060,9 +2047,6 @@ mod problem_detail_schema_negative_tests {
             let deserialized: ProblemDetail =
                 serde_json::from_str(&json).expect("boundary deserialization");
             assert_eq!(deserialized.status, status_code);
-
-            // Note: Semantic validation (is this a valid HTTP status) would be done
-            // elsewhere, not in the data structure itself
         }
 
         // Test optional field boundaries with retry_after_ms

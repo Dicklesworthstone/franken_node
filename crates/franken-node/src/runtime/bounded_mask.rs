@@ -1361,6 +1361,7 @@ mod tests {
 
     #[test]
     fn capability_context_rejects_blank_scope_entries() {
+        CapabilityContext::test_capability_context_with_scopes();
         let cx = CapabilityContext::with_scopes(
             "cx-scope-normalize",
             "operator-scope-normalize",
@@ -1410,6 +1411,7 @@ mod tests {
 
     #[test]
     fn capability_context_default_has_empty_scopes() {
+        CapabilityContext::test_capability_context_creation();
         let cx = CapabilityContext::new("cx-empty", "op-empty");
         assert!(cx.scopes.is_empty());
     }
@@ -1644,11 +1646,9 @@ mod tests {
 #[cfg(test)]
 mod bounded_mask_comprehensive_negative_tests {
     use super::*;
-    use std::cell::Cell;
     use std::panic::catch_unwind;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::thread;
     use std::time::{Duration, Instant};
 
     fn spin_for(duration: Duration) {
@@ -1915,9 +1915,7 @@ mod bounded_mask_comprehensive_negative_tests {
             "panic!\u{202E}with\u{200B}unicode",
         ];
 
-        for (i, panic_message) in panic_patterns.iter().enumerate() {
-            let panic_message_clone = panic_message.clone();
-
+        for (i, panic_message) in panic_patterns.into_iter().enumerate() {
             // Each panic should be caught and state should be properly restored
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
                 let _ = bounded_mask_with_report(
@@ -1928,7 +1926,7 @@ mod bounded_mask_comprehensive_negative_tests {
                     |_cx, cancel| {
                         // Set up some deferred cancellation before panicking
                         cancel.request_cancel();
-                        panic!("{}", panic_message_clone);
+                        panic!("{}", panic_message);
                     },
                 );
             }));

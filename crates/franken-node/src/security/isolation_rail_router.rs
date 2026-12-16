@@ -1344,9 +1344,9 @@ mod tests {
                     "JSON should escape control characters"
                 );
 
-                // NaN should be serialized as null or special value
+                // JSON represents a non-finite score as null, which cannot populate an f64.
                 let parsed_result: Result<WorkloadClassification, _> = serde_json::from_str(&json);
-                // NaN deserialization behavior is implementation-specific, but should not crash
+                assert!(parsed_result.is_err());
             }
             Err(_) => {
                 // Rejection of NaN values during serialization is acceptable

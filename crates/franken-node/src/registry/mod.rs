@@ -790,7 +790,7 @@ mod tests {
                 gate.check_stake(&ledger, "test-publisher", &tier, 1000);
 
             // Should handle any valid RiskTier without panicking
-            assert!(!allowed); // Expected since no stake exists
+            assert!(!allowed, "missing stake was accepted for {description}");
             assert_eq!(event_code, super::staking_governance::STAKE_007);
             assert!(detail.contains(ERR_STAKE_NOT_FOUND));
 
@@ -1054,48 +1054,40 @@ mod tests {
 
     #[test]
     fn negative_edge_case_boundary_arithmetic_in_appeal_window() {
-        let (mut ledger, stake_id) = low_stake_ledger();
-
-        // Test appeal window calculation with edge case timestamps
-        let edge_timestamps = vec![
-            (1, u64::MAX - 1, "near overflow with small base"),
-            (u64::MAX - 3600, 1, "large base with small delta"),
-            (u64::MAX / 2, u64::MAX / 2, "both values at half max"),
+        // The low-tier window lasts 12 hours and saturates at u64::MAX.
+        let edge_timestamps = [
+            (1, 1, true, "immediate appeal"),
+            (1, u64::MAX - 1, false, "near overflow with small base"),
+            (u64::MAX - 3600, 1, true, "large base with small delta"),
+            (u64::MAX / 2, u64::MAX / 2, false, "both values at half max"),
         ];
 
-        for (base_time, delta_time, description) in edge_timestamps {
-            let slash_result = ledger.slash(
+        for (base_time, delta_time, in_window, description) in edge_timestamps {
+            let (mut ledger, stake_id) = low_stake_ledger();
+            let slash_event = ledger
+                .slash(
+                    stake_id,
+                    evidence(&format!("edge-{description}")),
+                    base_time,
+                )
+                .expect("fresh stake should be slashable");
+            let appeal_result = ledger.file_appeal(
                 stake_id,
-                evidence(&format!("edge-{}", description)),
-                base_time,
+                slash_event.slash_id,
+                &format!("appeal for {description}"),
+                base_time.saturating_add(delta_time),
             );
 
-            match slash_result {
-                Ok(slash_event) => {
-                    // Test appeal filing with potential overflow scenarios
-                    let appeal_result = ledger.file_appeal(
-                        stake_id,
-                        slash_event.slash_id,
-                        &format!("appeal for {}", description),
-                        base_time.saturating_add(1),
-                    );
-
-                    if let Ok(_appeal) = appeal_result {
-                        // Test that appeal window calculation doesn't overflow
-                        let stake = ledger.get_stake(stake_id).unwrap();
-                        assert_eq!(stake.state, StakeState::UnderAppeal);
-                    }
-
-                    // Only test first case to avoid AlreadySlashed errors
-                    break;
-                }
-                Err(StakingError::AlreadySlashed { .. }) => {
-                    // Expected for subsequent attempts
-                    break;
-                }
-                Err(other) => {
-                    panic!("Unexpected error for {}: {:?}", description, other);
-                }
+            let stake = ledger.get_stake(stake_id).expect("stake after appeal");
+            if in_window {
+                assert!(appeal_result.is_ok(), "{description}: {appeal_result:?}");
+                assert_eq!(stake.state, StakeState::UnderAppeal);
+            } else {
+                assert!(
+                    matches!(appeal_result, Err(StakingError::AppealExpired { .. })),
+                    "{description}: {appeal_result:?}"
+                );
+                assert_eq!(stake.state, StakeState::Slashed);
             }
         }
     }

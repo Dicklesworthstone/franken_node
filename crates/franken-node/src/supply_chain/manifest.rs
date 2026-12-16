@@ -1810,17 +1810,18 @@ mod tests {
         manifest.capabilities = vec![cap("fs_read")];
         manifest.provenance.attestation_chain.clear();
         let result = validate_signed_manifest(&manifest);
-        // May or may not require attestations - implementation dependent
+        assert_eq!(result.unwrap_err().code(), "EMS_MISSING_ATTESTATION_CHAIN");
 
-        // Test empty reproducibility markers
+        // Restore the required attestation before testing optional collections.
+        manifest.provenance.attestation_chain = valid_manifest().provenance.attestation_chain;
         manifest.provenance.reproducibility_markers.clear();
         let result = validate_signed_manifest(&manifest);
-        // Empty markers should be allowed
+        result.expect("empty reproducibility markers are allowed");
 
         // Test empty network zones
         manifest.behavioral_profile.declared_network_zones.clear();
         let result = validate_signed_manifest(&manifest);
-        // Empty zones should be allowed
+        result.expect("empty network zones are allowed");
     }
 
     #[test]

@@ -194,7 +194,6 @@ mod saturating_arithmetic_tests {
 #[cfg(test)]
 mod latency_measurement_tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn test_latency_overflow_protection() {

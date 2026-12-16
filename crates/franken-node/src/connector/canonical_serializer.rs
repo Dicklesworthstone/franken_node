@@ -2440,31 +2440,6 @@ mod tests {
         use serde_json::Value;
         use std::collections::BTreeSet;
 
-        /// Conformance test levels per /testing-conformance-harnesses
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum RequirementLevel {
-            Must,   // INV-CAN-* invariants - critical for correctness
-            Should, // Best practices - important for interop
-            May,    // Optional behaviors - nice to have
-        }
-
-        /// Test result verdict
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        enum TestVerdict {
-            Pass,
-            Fail { reason: String },
-            ExpectedFailure { reason: String }, // XFAIL for known divergences
-        }
-
-        /// Single conformance test case
-        #[derive(Debug, Clone)]
-        struct ConformanceCase {
-            id: &'static str,
-            level: RequirementLevel,
-            invariant: &'static str,
-            description: &'static str,
-        }
-
         /// Generate schema-valid test data for a trust object type.
         fn generate_test_payloads(object_type: TrustObjectType) -> Vec<(&'static str, Vec<u8>)> {
             let sample = sample_payload_for_type(object_type);
@@ -3374,21 +3349,15 @@ mod tests {
             },
         ];
 
+        let mut serializer = CanonicalSerializer::new();
         for schema in problematic_schemas {
-            // Schema creation should not panic
             assert_eq!(schema.domain_tag[0], 0x10);
-            assert!(schema.version <= 255);
-
-            // Field order should be preserved regardless of content
-            let original_len = schema.field_order.len();
-            assert_eq!(schema.field_order.len(), original_len);
-
-            // Should handle large field orders efficiently
-            if schema.field_order.len() > 1000 {
-                // Large field orders should not cause excessive memory use
-                let _first_field = schema.field_order.first();
-                let _last_field = schema.field_order.last();
-            }
+            serializer.register_schema(schema.clone());
+            let registered = serializer
+                .get_schema(schema.object_type)
+                .expect("registered schema should be retrievable");
+            assert_eq!(registered.version, schema.version);
+            assert_eq!(registered.field_order, schema.field_order);
         }
     }
 
@@ -4137,30 +4106,29 @@ mod canonical_serializer_comprehensive_attack_vector_and_boundary_tests {
             no_float: false,                                // Different policy
         };
 
-        let _ = serializer.register_schema(original_schema.clone());
-        let override_result = serializer.register_schema(override_schema.clone());
+        serializer.register_schema(original_schema);
+        serializer.register_schema(override_schema.clone());
 
-        // Test serialization to see which schema is active
+        // The replacement rejects fields that only the original schema allowed.
         let test_data = serde_json::json!({
             "original_field": "test1",
             "malicious_field": "test2"
         });
 
-        let serialize_result =
-            serializer.serialize_canonical(TrustObjectType::PolicyCheckpoint, &test_data);
-
-        match serialize_result {
-            Ok(preimage) => {
-                // Verify which schema was used by checking domain tag
-                println!(
-                    "Schema override test: domain tag used = {:?}",
-                    preimage.domain_tag
-                );
-            }
-            Err(_) => {
-                // Schema conflict may cause serialization to fail
-            }
-        }
+        let error = serializer
+            .serialize_canonical(TrustObjectType::PolicyCheckpoint, &test_data)
+            .expect_err("the original field must be rejected after schema replacement");
+        assert!(matches!(
+            error,
+            SerializerError::NonCanonicalInput { reason, .. }
+                if reason.contains("unknown field `original_field`")
+        ));
+        let replacement_data = serde_json::json!({"malicious_field": "test2"});
+        let preimage = serializer
+            .serialize_canonical(TrustObjectType::PolicyCheckpoint, &replacement_data)
+            .expect("the replacement schema must accept its declared field");
+        assert_eq!(preimage.domain_tag, override_schema.domain_tag);
+        assert_eq!(preimage.version, override_schema.version);
 
         // Test 3: Concurrent schema registration race conditions
         let concurrent_serializer = Arc::new(Mutex::new(CanonicalSerializer::new()));
@@ -4595,7 +4563,7 @@ mod canonical_serializer_comprehensive_attack_vector_and_boundary_tests {
         if let Ok(original_preimage) =
             serializer.serialize_canonical(TrustObjectType::SessionTicket, &base_data)
         {
-            let mut original_bytes = original_preimage.to_bytes();
+            let original_bytes = original_preimage.to_bytes();
 
             // Apply various byte corruptions
             let corruption_positions = vec![
@@ -5149,31 +5117,29 @@ mod canonical_serializer_comprehensive_attack_vector_and_boundary_tests {
         let mut second_run_results = Vec::new();
 
         // First run
-        for (operation, timestamp) in &replay_operations {
+        for &(operation, timestamp) in &replay_operations {
             let test_data = serde_json::json!({
                 "operation": operation,
                 "timestamp": timestamp
             });
 
-            if let Ok(preimage) = integrity_serializer
+            let preimage = integrity_serializer
                 .serialize_canonical(TrustObjectType::OperatorReceipt, &test_data)
-            {
-                first_run_results.push((operation.clone(), preimage.content_hash_prefix()));
-            }
+                .expect("initial audit operation must serialize");
+            first_run_results.push((operation, preimage.content_hash_prefix()));
         }
 
         // Second run (should be identical)
-        for (operation, timestamp) in &replay_operations {
+        for &(operation, timestamp) in &replay_operations {
             let test_data = serde_json::json!({
                 "operation": operation,
                 "timestamp": timestamp
             });
 
-            if let Ok(preimage) = integrity_serializer
+            let preimage = integrity_serializer
                 .serialize_canonical(TrustObjectType::OperatorReceipt, &test_data)
-            {
-                second_run_results.push((operation.clone(), preimage.content_hash_prefix()));
-            }
+                .expect("replayed audit operation must serialize");
+            second_run_results.push((operation, preimage.content_hash_prefix()));
         }
 
         // Verify deterministic replay

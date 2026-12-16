@@ -731,7 +731,6 @@ mod tests {
         StateVector, event_codes, push_bounded,
     };
     use crate::control_plane::marker_stream::{MarkerEventType, MarkerStream};
-    use crate::security::constant_time;
     // bd-yom8c: nested test mod does not inherit the file-level `use sha2::Digest`;
     // re-import so `sha2::Sha256::new()` (a Digest trait fn) resolves.
     use sha2::Digest;
@@ -2176,7 +2175,7 @@ mod tests {
     fn time_math_clock_rewind_attack_simulation() {
         // Simulate scenarios where system clock could be manipulated by attacker
         // This tests the real conditions that the u64::MAX fix protects against
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, UNIX_EPOCH};
 
         // Scenario 1: Clock set to just before UNIX_EPOCH
         let just_before_epoch = UNIX_EPOCH.checked_sub(Duration::from_secs(1));
@@ -2228,7 +2227,7 @@ mod tests {
     #[test]
     fn time_math_boundary_edge_cases() {
         // Test edge cases around time boundaries that could trigger the fallback
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, UNIX_EPOCH};
 
         // Test UNIX_EPOCH exactly
         let epoch_timestamp = UNIX_EPOCH

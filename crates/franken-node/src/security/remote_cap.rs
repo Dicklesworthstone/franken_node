@@ -4993,6 +4993,8 @@ mod tests {
             checker.contains("live-00000"),
             "refusing must not disturb the entries already being enforced"
         );
+        assert_eq!(checker.current_mode(), CheckMode::Fallback);
+        assert_eq!(checker.false_positive_rate(), 0.0);
     }
 
     #[test]
@@ -5385,8 +5387,6 @@ mod tests {
 #[cfg(test)]
 mod remote_cap_comprehensive_negative_tests {
     use super::*;
-    use crate::security::constant_time;
-    use std::collections::HashMap;
 
     fn scope() -> RemoteScope {
         RemoteScope::new(
@@ -5885,16 +5885,18 @@ mod remote_cap_comprehensive_negative_tests {
         // Audit log should be bounded to prevent memory exhaustion
         assert!(gate.audit_log().len() <= MAX_AUDIT_LOG_ENTRIES + 100); // Some tolerance for batch operations
 
-        // Recent events should be preserved (LIFO behavior)
+        // Each iteration emits an upload event followed by a denial.
         let recent_events = gate.audit_log().iter().rev().take(10).collect::<Vec<_>>();
+        assert_eq!(recent_events.len(), 10);
         for (i, event) in recent_events.iter().enumerate() {
-            let expected_trace = format!("trace-flood-deny-{}", 49999 - i);
-            if event.trace_id.contains("flood-deny") {
-                assert!(
-                    event.trace_id.contains("flood"),
-                    "Recent events should be preserved"
-                );
-            }
+            let iteration = 49_999 - i / 2;
+            let expected_trace = if i % 2 == 0 {
+                assert!(!event.allowed);
+                format!("trace-flood-deny-{iteration}")
+            } else {
+                format!("trace-flood-{iteration}")
+            };
+            assert_eq!(event.trace_id, expected_trace, "recent audit event {i}");
         }
 
         // Memory usage should remain reasonable despite flood. bd-yom8c:
@@ -6576,7 +6578,7 @@ mod remote_cap_comprehensive_negative_tests {
     /// Test that ReplayTokenSet Debug output redacts token IDs to prevent pattern analysis
     #[test]
     fn redacted_debug_output_for_replay_token_set() {
-        let mut replay_set = ReplayTokenSet::default();
+        let replay_set = ReplayTokenSet::default();
 
         // Insert some test token IDs
         let test_tokens = vec![

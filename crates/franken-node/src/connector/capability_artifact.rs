@@ -1565,7 +1565,6 @@ fn push_bounded<T>(vec: &mut Vec<T>, item: T, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
     use proptest::prelude::*;
 
     // ── Event codes ──────────────────────────────────────────────────

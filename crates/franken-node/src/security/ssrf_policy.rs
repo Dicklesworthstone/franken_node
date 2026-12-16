@@ -1917,9 +1917,6 @@ mod tests {
 
     #[test]
     fn ssrf_malicious_cidr_bypass_attempts() {
-        // Test various CIDR bypass techniques and edge cases
-        let policy = SsrfPolicyTemplate::default_template("conn-extra".into());
-
         // Test boundary conditions for each standard blocked CIDR
         let bypass_attempts = [
             ("126.255.255.255", true), // Just before 127.0.0.0/8 (126/8 is public)

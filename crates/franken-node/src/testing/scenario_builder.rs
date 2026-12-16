@@ -4094,7 +4094,7 @@ mod tests {
             NodeRole::Coordinator,
         );
 
-        if let Ok(mut builder) = result {
+        if let Ok(builder) = result {
             // If accepted, should handle gracefully in build
             let scenario_result = builder.build();
             if let Ok(scenario) = scenario_result {
@@ -4228,7 +4228,7 @@ mod tests {
             .unwrap()
             .add_link(unicode_link_id, "n1", "n2", true);
 
-        if let Ok(mut builder) = result {
+        if let Ok(builder) = result {
             let scenario = builder.build().unwrap();
             let link = scenario.links.iter().find(|l| l.id == unicode_link_id);
             assert!(link.is_some(), "Unicode link ID should be preserved");
@@ -5077,12 +5077,14 @@ mod tests {
         assert!(result.is_ok());
 
         let scenario = result.unwrap();
-        // Verify deterministic ordering is maintained
-        let sorted_ids: Vec<_> = scenario.nodes.iter().map(|n| &n.id).collect();
+        // The builder retains insertion order even for unusual identifiers.
+        let mut sorted_ids: Vec<_> = scenario.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(sorted_ids, ordering_attack_ids);
+        sorted_ids.sort();
         let mut expected_sorted = ordering_attack_ids.clone();
         expected_sorted.sort();
 
-        // BTreeMap should maintain consistent ordering regardless of insertion order
+        assert_eq!(sorted_ids, expected_sorted);
         assert_eq!(scenario.nodes.len(), ordering_attack_ids.len());
     }
 
@@ -6707,7 +6709,6 @@ mod tests {
     #[cfg(test)]
     mod scenario_builder_comprehensive_attack_vector_and_boundary_tests {
         use super::*;
-        use std::collections::HashMap;
 
         #[test]
         fn test_scenario_name_injection_and_boundary_attacks() {
@@ -6830,7 +6831,7 @@ mod tests {
         #[test]
         fn test_virtual_node_boundary_and_injection_attacks() {
             // Attack 1: Node count boundary testing
-            let mut builder = ScenarioBuilder::new("node_boundary_test").seed(42);
+            let builder = ScenarioBuilder::new("node_boundary_test").seed(42);
 
             // Test minimum node count
             let minimal_build = builder
@@ -6965,7 +6966,7 @@ mod tests {
         #[test]
         fn test_virtual_link_injection_and_topology_attacks() {
             // Attack 1: Link endpoint validation bypass attempts
-            let mut base_builder = ScenarioBuilder::new("link_test")
+            let base_builder = ScenarioBuilder::new("link_test")
                 .seed(42)
                 .add_node("node1", "Node 1", NodeRole::Participant)
                 .expect("Should add node1")
@@ -7263,7 +7264,7 @@ mod tests {
         #[test]
         fn test_scenario_assertion_injection_and_validation_attacks() {
             // Create base scenario
-            let mut base_builder = ScenarioBuilder::new("assertion_test")
+            let base_builder = ScenarioBuilder::new("assertion_test")
                 .seed(42)
                 .add_node("node1", "Node 1", NodeRole::Participant)
                 .expect("Should add node1")
@@ -7532,6 +7533,7 @@ mod tests {
             // Simulate multiple concurrent builds
             for i in 0..10 {
                 let concurrent_build = concurrent_builder.clone().build();
+                assert!(concurrent_build.is_ok(), "concurrent build {i} failed");
 
                 if let Ok(scenario) = concurrent_build {
                     assert_eq!(scenario.name, "concurrent_test");

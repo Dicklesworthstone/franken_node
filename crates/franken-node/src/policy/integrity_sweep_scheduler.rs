@@ -1273,9 +1273,10 @@ mod tests {
             Trend::Degrading,
             1000,
         );
+        sched.update_trajectory(&overflow_evidence);
 
         // Multiple updates should use saturating arithmetic internally
-        for i in 0..10 {
+        for i in 1..=10 {
             let next_evidence = EvidenceTrajectory::new(
                 u32::MAX.saturating_sub(1).saturating_add(1), // Should saturate at MAX
                 u32::MAX.saturating_sub(1).saturating_add(1),
@@ -1289,7 +1290,7 @@ mod tests {
         }
 
         // Verify scheduler remains functional
-        assert!(sched.update_count() > 0);
+        assert_eq!(sched.update_count(), 11);
         assert!(sched.current_band() != PolicyBand::Green); // Should have escalated
     }
 

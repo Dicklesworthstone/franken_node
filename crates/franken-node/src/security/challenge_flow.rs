@@ -2801,6 +2801,10 @@ mod tests {
             ctrl.get_challenge(&cid2).unwrap().state,
             ChallengeState::Promoted
         );
+        assert_eq!(
+            ctrl.get_challenge(&cid).unwrap().state,
+            ChallengeState::ChallengeIssued
+        );
 
         // Test invalid operations on terminal state. Each call borrows `ctrl`
         // mutably, so they are evaluated sequentially into an array of results
@@ -3402,7 +3406,7 @@ mod tests {
 
         // Verify eviction doesn't break challenge ID sequencing
         let challenge_ids: Vec<String> = ctrl.challenges.keys().map(|k| k.0.clone()).collect();
-        for (i, id) in challenge_ids.iter().enumerate() {
+        for id in &challenge_ids {
             assert!(
                 id.starts_with("ch-"),
                 "Challenge ID should have proper format: {}",

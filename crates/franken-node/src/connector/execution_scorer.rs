@@ -1134,7 +1134,6 @@ mod tests {
 #[cfg(test)]
 mod execution_scorer_comprehensive_negative_tests {
     use super::*;
-    use std::collections::HashMap;
 
     /// Negative test: Unicode injection and encoding attacks in device identifiers and trace data
     #[test]
@@ -1375,6 +1374,10 @@ mod execution_scorer_comprehensive_negative_tests {
             precision_validation.is_ok(),
             "Should handle precision-boundary probability sums"
         );
+        let score = score_action("do_nothing", &precision_matrix, &precision_probs)
+            .expect("near-equal probabilities should produce a valid score");
+        assert!((score.expected_loss - 2.0).abs() <= 2.0 * f64::EPSILON);
+        assert_eq!(score.dominant_outcome, "c");
     }
 
     /// Negative test: Memory exhaustion attacks with massive candidate sets and loss matrices

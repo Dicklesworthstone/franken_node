@@ -7,7 +7,9 @@
 //! - Drift checker arithmetic operations
 //! - Process timeout handling and fail-closed semantics
 
-use super::engine_dispatcher::{CapturedProcessOutput, EngineDispatcher, RunDispatchReport};
+use super::engine_dispatcher::{
+    CapturedProcessOutput, EngineDispatcher, RunDispatchReport, RunProjectPaths,
+};
 use super::tokio_drift_checker::{check_api_transport_boundary_trigger, check_tokio_drift};
 use crate::config::PreferredRuntime;
 use std::io::Write;
@@ -175,15 +177,32 @@ fn engine_dispatcher_path_traversal_protection() {
         "\\\\server\\share\\file.exe",
     ];
 
-    // These should not cause the dispatcher to panic or access unexpected files
+    // Keep the entire resolution check inside a disposable project.
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().join("app");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(project.path().join("outside.js"), "0;").unwrap();
     for dangerous_path in &dangerous_paths {
         let path = PathBuf::from(dangerous_path);
-        let _dispatcher = EngineDispatcher::new(Some(path.clone()), PreferredRuntime::Auto);
-
-        // The dispatcher should handle these gracefully without panicking
-        // (actual execution will fail safely when the files don't exist)
-        assert!(true); // Test passes if no panic occurs
+        let dispatcher = EngineDispatcher::new(Some(path), PreferredRuntime::Auto);
+        let config = crate::config::Config::default();
+        let error = dispatcher
+            .dispatch_run(
+                &root.join(".franken-node/state.js"),
+                &config,
+                &config.profile.to_string(),
+                &[],
+                0,
+            )
+            .expect_err("an engine hint cannot authorize an operator file");
+        #[cfg(feature = "engine")]
+        assert!(format!("{error:#}").contains("protected operator state"));
+        #[cfg(not(feature = "engine"))]
+        assert!(format!("{error:#}").contains("Native engine required"));
     }
+    let error = RunProjectPaths::resolve(std::path::Path::new("../outside.js"), &root)
+        .expect_err("relative entry must stay in the invocation root");
+    assert!(error.to_string().contains("escapes invocation directory"));
 }
 
 #[test]
@@ -370,10 +389,14 @@ fn drift_checker_string_boundary_conditions() {
         ("\"#[tokio::main]\"".to_string(), false),
     ];
 
+    let mut expected = Vec::new();
     for (i, (content, should_violate)) in test_cases.iter().enumerate() {
         let file_path = src_dir.join(format!("test_{}.rs", i));
         let mut file = std::fs::File::create(&file_path).unwrap();
         writeln!(file, "{}", content).unwrap();
+        if *should_violate {
+            expected.push(file_path);
+        }
     }
 
     // Create minimal Cargo.toml
@@ -385,12 +408,11 @@ fn drift_checker_string_boundary_conditions() {
 
     let result = check_tokio_drift(temp_dir.path());
 
-    // Should find exactly one violation (from the actual #[tokio::main])
-    let violation_count = test_cases
-        .iter()
-        .filter(|(_, should_violate)| *should_violate)
-        .count();
-    assert_eq!(result.violations.len(), violation_count);
+    assert_eq!(result.files_scanned, test_cases.len() + 1);
+    assert_eq!(result.violations.len(), 1);
+    assert_eq!(result.violations[0].pattern, "#[tokio::main]");
+    assert_eq!(result.violations[0].line_number, 1);
+    assert_eq!(result.violations[0].file, expected[0]);
 }
 
 #[test]
@@ -483,10 +505,8 @@ fn drift_checker_invalid_file_recovery() {
     let mut file = std::fs::File::create(&valid_file).unwrap();
     writeln!(file, "// Valid Rust code").unwrap();
 
-    // Create a file with invalid filename characters (if supported by OS)
     let weird_file = src_dir.join("weird.rs");
-    let mut file = std::fs::File::create(&weird_file).unwrap();
-    writeln!(file, "// File with potential encoding issues").unwrap();
+    std::fs::write(&weird_file, [0xff, 0x80]).unwrap();
 
     // Create minimal Cargo.toml
     let cargo_toml_path = temp_dir.path().join("Cargo.toml");
@@ -495,11 +515,13 @@ fn drift_checker_invalid_file_recovery() {
     writeln!(cargo_file, "name = \"test-crate\"").unwrap();
     writeln!(cargo_file, "version = \"0.1.0\"").unwrap();
 
-    // Should handle problematic files gracefully
+    let failed = check_tokio_drift(temp_dir.path());
+    assert_eq!(failed.files_scanned, 2);
+    assert_eq!(failed.violations.len(), 1);
+    assert_eq!(failed.violations[0].file, weird_file);
+    std::fs::write(&weird_file, "// File with potential encoding issues").unwrap();
     let result = check_tokio_drift(temp_dir.path());
-
-    // Should still process the valid files
-    assert!(result.files_scanned > 0);
+    assert_eq!(result.files_scanned, 3);
     assert!(result.is_clean());
 }
 
@@ -584,11 +606,21 @@ fn ops_full_integration_pipeline() {
     );
 
     // Phase 3: Engine dispatcher should handle the application path
-    let _dispatcher = EngineDispatcher::new(None, PreferredRuntime::Auto);
-
-    // The dispatcher should be able to handle the path without panicking
-    // (Actual execution would require the engine binary to be present)
-    assert!(true); // Test passes if no panic occurs during dispatcher creation
+    let entry = temp_dir.path().join("index.js");
+    std::fs::write(&entry, "console.log('clean');").unwrap();
+    let paths = RunProjectPaths::resolve(temp_dir.path(), temp_dir.path()).unwrap();
+    assert_eq!(
+        paths.project_root(),
+        temp_dir.path().canonicalize().unwrap()
+    );
+    assert_eq!(paths.entrypoint(), entry.canonicalize().unwrap());
+    let protected = EngineDispatcher::operator_protected_paths_with_defaults(
+        &[],
+        paths.project_root(),
+        paths.project_root(),
+    )
+    .unwrap();
+    assert!(protected.is_empty());
 }
 
 #[test]
@@ -598,8 +630,9 @@ fn ops_error_propagation_and_recovery() {
 
     // Test 1: Missing src directory
     let missing_src_result = check_tokio_drift(temp_dir.path());
-    // Should handle gracefully with 0 files scanned
-    assert!(missing_src_result.is_clean());
+    assert_eq!(missing_src_result.files_scanned, 0);
+    assert!(!missing_src_result.is_clean());
+    assert_eq!(missing_src_result.violations.len(), 2);
 
     // Test 2: Directory with only Cargo.toml, no src/
     let cargo_toml = temp_dir.path().join("Cargo.toml");
@@ -608,15 +641,37 @@ fn ops_error_propagation_and_recovery() {
     writeln!(file, "name = \"test\"").unwrap();
 
     let result_with_cargo = check_tokio_drift(temp_dir.path());
-    assert!(result_with_cargo.is_clean());
+    assert!(!result_with_cargo.is_clean());
+    assert_eq!(result_with_cargo.violations.len(), 1);
+    assert_eq!(
+        result_with_cargo.violations[0].file,
+        temp_dir.path().join("src")
+    );
     assert_eq!(result_with_cargo.files_scanned, 1); // Just Cargo.toml
 
-    // Test 3: Engine dispatcher with non-existent paths
-    let nonexistent_path = PathBuf::from("/this/path/does/not/exist/engine");
-    let _dispatcher = EngineDispatcher::new(Some(nonexistent_path), PreferredRuntime::Auto);
+    let src = temp_dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub fn example() {}").unwrap();
+    let recovered = check_tokio_drift(temp_dir.path());
+    assert!(recovered.is_clean());
+    assert_eq!(recovered.files_scanned, 2);
 
-    // Should create successfully (errors occur during dispatch, not construction)
-    assert!(true);
+    let nonexistent_path = temp_dir.path().join("no-engine");
+    let dispatcher = EngineDispatcher::new(Some(nonexistent_path), PreferredRuntime::Auto);
+    let config = crate::config::Config::default();
+    let error = dispatcher
+        .dispatch_run(
+            &temp_dir.path().join("no-entry.js"),
+            &config,
+            &config.profile.to_string(),
+            &[],
+            0,
+        )
+        .expect_err("the dispatch must reject an absent entry");
+    #[cfg(feature = "engine")]
+    assert!(format!("{error:#}").contains("no-entry.js"), "{error:#}");
+    #[cfg(not(feature = "engine"))]
+    assert!(format!("{error:#}").contains("Native engine required"));
 }
 
 #[test]

@@ -730,7 +730,6 @@ impl Default for ExternalVerificationEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
 
     fn sample_metadata() -> BTreeMap<String, String> {
         let mut m = BTreeMap::new();

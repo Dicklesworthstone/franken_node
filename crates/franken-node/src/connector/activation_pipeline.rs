@@ -371,8 +371,15 @@ impl StageExecutor for FixtureActivationExecutor {
 /// (INV-ACT-NO-SECRET-LEAK) and the transcript records the failure point.
 /// Same inputs always produce the same transcript (INV-ACT-DETERMINISTIC).
 pub fn activate(input: &ActivationInput, executor: &dyn StageExecutor) -> ActivationTranscript {
+    activate_with_tracker(input, executor, &mut EphemeralSecretTracker::default())
+}
+
+fn activate_with_tracker(
+    input: &ActivationInput,
+    executor: &dyn StageExecutor,
+    tracker: &mut EphemeralSecretTracker,
+) -> ActivationTranscript {
     let mut stages = Vec::new();
-    let mut tracker = EphemeralSecretTracker::default();
 
     // Input validation (fail early on malformed/oversized inputs)
     if let Err(reason) = validate_activation_input(input) {
@@ -930,14 +937,11 @@ mod tests {
 
     #[test]
     fn secret_cleanup_on_capability_failure() {
-        // Verify INV-ACT-NO-SECRET-LEAK: after capability failure,
-        // the tracker must be clean (tested via pipeline internals).
-        let t = activate(&test_input(), &FailCapability);
+        let mut tracker = EphemeralSecretTracker::default();
+        let t = activate_with_tracker(&test_input(), &FailCapability, &mut tracker);
         assert!(!t.completed);
-        // Pipeline cleaned up secrets before returning — verified
-        // by the pipeline code path. The transcript shows 3 stages
-        // with the third failed.
         assert_eq!(t.stages.len(), 3);
+        assert!(tracker.cleaned && tracker.is_clean());
     }
 
     struct PartialSecretMount;
@@ -2226,8 +2230,16 @@ mod tests {
                 // At-limit inputs might be accepted
                 match validation_result {
                     Ok(_) => {
-                        // If validation passed, activation should handle limits gracefully
+                        // The secret mount stage rejects the exact capacity boundary.
                         let transcript = activate(&limit_input, &FixtureActivationExecutor);
+                        assert!(!transcript.completed);
+                        assert!(matches!(
+                            transcript
+                                .stages
+                                .last()
+                                .and_then(|stage| stage.error.as_ref()),
+                            Some(StageError::SecretMountFailed { .. })
+                        ));
 
                         // Should not exceed documented limits
                         assert!(limit_input.secret_refs.len() <= MAX_MOUNTED_SECRETS);
@@ -2243,28 +2255,31 @@ mod tests {
 
     #[test]
     fn test_security_secret_cleanup_bypass_attempts() {
-        // Custom executor that simulates cleanup failures and bypass attempts
-        struct CleanupBypassExecutor {
-            should_fail_cleanup: bool,
+        // The executor reports mount order. The pipeline owns cleanup.
+        struct ReorderedMounts {
+            reverse_order: bool,
             mounted_secrets: std::cell::RefCell<Vec<String>>,
         }
 
-        impl CleanupBypassExecutor {
-            fn new(should_fail_cleanup: bool) -> Self {
+        impl ReorderedMounts {
+            fn new(reverse_order: bool) -> Self {
                 Self {
-                    should_fail_cleanup,
+                    reverse_order,
                     mounted_secrets: std::cell::RefCell::new(Vec::new()),
                 }
             }
         }
 
-        impl StageExecutor for CleanupBypassExecutor {
+        impl StageExecutor for ReorderedMounts {
             fn create_sandbox(&self, _config: &str) -> Result<(), String> {
                 Ok(())
             }
 
             fn mount_secrets(&self, secret_refs: &[String]) -> Result<Vec<String>, String> {
-                let mounted = secret_refs.to_vec();
+                let mut mounted = secret_refs.to_vec();
+                if self.reverse_order {
+                    mounted.reverse();
+                }
                 *self.mounted_secrets.borrow_mut() = mounted.clone();
                 Ok(mounted)
             }
@@ -2293,7 +2308,7 @@ mod tests {
         };
 
         // Test with normal cleanup
-        let executor_normal = CleanupBypassExecutor::new(false);
+        let executor_normal = ReorderedMounts::new(false);
         let transcript = activate(&cleanup_test_input, &executor_normal);
 
         // Activation should fail at capability stage
@@ -2319,12 +2334,17 @@ mod tests {
         assert!(mounted_secrets.contains(&"secret_2".to_string()));
         assert!(mounted_secrets.contains(&"secret_3".to_string()));
 
-        // Test with cleanup bypass attempt
-        let executor_bypass = CleanupBypassExecutor::new(true);
-        let transcript_bypass = activate(&cleanup_test_input, &executor_bypass);
-
-        // Even with cleanup issues, activation should fail safely
+        let reordered = ReorderedMounts::new(true);
+        let mut tracker = EphemeralSecretTracker::default();
+        let transcript_bypass =
+            activate_with_tracker(&cleanup_test_input, &reordered, &mut tracker);
+        assert_eq!(
+            reordered.mounted_secrets.borrow().as_slice(),
+            ["secret_3", "secret_2", "secret_1"]
+        );
+        assert!(tracker.cleaned && tracker.is_clean());
         assert!(!transcript_bypass.completed, "Activation should still fail");
+        assert_eq!(transcript_bypass.stages.len(), 3);
 
         // Verify error information is preserved for audit
         let capability_stage = transcript_bypass
@@ -2334,9 +2354,12 @@ mod tests {
             .expect("Should have capability stage");
 
         assert!(!capability_stage.success, "Capability stage should fail");
-        if let Some(error) = &capability_stage.error {
-            assert_eq!(error.code(), "ACT_CAPABILITY_FAILED");
-        }
+        let error = capability_stage.error.as_ref().expect("capability failure");
+        assert_eq!(error.code(), "ACT_CAPABILITY_FAILED");
+        assert_eq!(
+            error.to_string(),
+            "ACT_CAPABILITY_FAILED: capability_issue_failed"
+        );
     }
 
     // FIXME(bd-yom8c): targets removed serde Serialize/Deserialize on `ActivationTranscript`

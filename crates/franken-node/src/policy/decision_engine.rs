@@ -1387,7 +1387,7 @@ mod tests {
 
         for test_string in test_strings {
             let id1 = GuardrailId::new(test_string);
-            let id2 = GuardrailId::new(test_string.clone());
+            let id2 = GuardrailId::new(test_string);
 
             // Should maintain string consistency
             assert_eq!(id1.as_str(), test_string);
@@ -1737,7 +1737,7 @@ mod tests {
 
     #[test]
     fn test_security_concurrent_decision_making_safety() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use std::thread;
 
         let engine = Arc::new(engine());
@@ -1767,7 +1767,7 @@ mod tests {
 
                 let mut system_state = healthy_state();
                 system_state.epoch_id = 42 + i as u64;
-                system_state.memory_used_bytes += (i as u64 * 1_000_000); // Varying memory usage
+                system_state.memory_used_bytes += i as u64 * 1_000_000; // Varying memory usage
 
                 let monitors = default_monitors();
                 engine_clone.decide(&candidates, &monitors, &system_state)

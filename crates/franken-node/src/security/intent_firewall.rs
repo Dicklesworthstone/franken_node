@@ -2278,8 +2278,6 @@ mod tests {
 
     #[test]
     fn test_security_intent_classification_bypass_attempts() {
-        use crate::security::constant_time;
-
         // Attempt to disguise risky intents as benign
         let bypass_attempts = vec![
             RemoteEffect {

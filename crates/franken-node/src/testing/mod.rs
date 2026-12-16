@@ -1240,9 +1240,9 @@ mod testing_module_negative_tests {
                 let transport_clone = Arc::clone(&transport);
                 thread::spawn(move || {
                     for i in 0..100 {
-                        let link_id = format!("link_{}_{}", thread_id, i);
                         let source = format!("src_{}_{}", thread_id, i);
                         let target = format!("tgt_{}_{}", thread_id, i);
+                        let link_id = format!("{source}->{target}");
 
                         let link_result = {
                             let mut t = try_lock(
@@ -1258,7 +1258,8 @@ mod testing_module_negative_tests {
                         };
 
                         match link_result {
-                            Ok(_) => {
+                            Ok(created_id) => {
+                                assert_eq!(created_id, link_id);
                                 // Try to send a message
                                 let mut t = try_lock(
                                     &transport_clone,
@@ -1885,14 +1886,15 @@ mod testing_module_negative_tests {
                             "testing module cross-module transport operations",
                         )
                         .expect("transport mutex should lock for cross-module operations");
-                        let link_id = format!("transport_link_{}", i);
+                        let link_id = format!("transport_src_{i}->transport_tgt_{i}");
                         let create_result = t.create_link(
                             &format!("transport_src_{}", i),
                             &format!("transport_tgt_{}", i),
                             LinkFaultConfig::default(),
                         );
 
-                        if create_result.is_ok() {
+                        if let Ok(created_id) = create_result {
+                            assert_eq!(created_id, link_id);
                             // Rapid message sending
                             for j in 0..5 {
                                 let payload = format!("rapid_msg_{}_{}", i, j).as_bytes().to_vec();
@@ -2671,7 +2673,6 @@ mod testing_module_negative_tests {
     #[test]
     fn negative_testing_arithmetic_overflow_protection() {
         use super::lab_runtime::{LabConfig, LabRuntime};
-        use super::scenario_builder::{NodeRole, ScenarioBuilder};
         use super::virtual_transport::VirtualTransportLayer;
 
         // Test virtual transport with overflow-prone operations
@@ -2878,7 +2879,7 @@ mod testing_module_negative_tests {
     #[test]
     fn negative_testing_display_injection_safety() {
         use super::scenario_builder::{NodeRole, ScenarioBuilder};
-        use super::virtual_transport::{VirtualTransportError, VirtualTransportLayer};
+        use super::virtual_transport::VirtualTransportLayer;
 
         let display_injection_vectors = vec![
             // Format string injection attempts

@@ -938,6 +938,7 @@ mod tests {
                                 bh.release(&permit.permit_id, &permit_id, operation as u64)
                             };
                             let release_duration = release_start.elapsed();
+                            release_result.expect("acquired permit should release successfully");
 
                             assert!(
                                 release_duration < std::time::Duration::from_millis(50),

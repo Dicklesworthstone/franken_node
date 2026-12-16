@@ -2515,7 +2515,9 @@ mod tests {
         // Test extreme deviation calculation edge cases
         malicious_baseline.insert(metric, f64::EPSILON);
         let epsilon_alerts = pipeline.detect_anomalies(&malicious_baseline);
-        // Should handle very small baselines safely
+        assert_eq!(epsilon_alerts.len(), 1);
+        assert_eq!(epsilon_alerts[0].severity, AnomalySeverity::Critical);
+        assert!(epsilon_alerts[0].deviation_pct.is_finite());
 
         // Test alert ID generation resistance
         let original_alert_count = pipeline.anomaly_alerts.len();

@@ -1458,7 +1458,6 @@ pub fn generate_reference_verification_result() -> Result<VerificationResult, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
     use ed25519_dalek::{Signer, SigningKey};
 
     // ── Reference generators ────────────────────────────────────────

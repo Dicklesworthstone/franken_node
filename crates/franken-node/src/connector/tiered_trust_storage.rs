@@ -2348,10 +2348,12 @@ mod tests {
 
         // Test L2 eviction with L3 copy (should succeed)
         let evicted_l2 = storage.evict(Tier::L2Warm, &artifact_id).unwrap();
+        assert_eq!(evicted_l2, hierarchy_artifact);
         assert!(!storage.contains(Tier::L2Warm, &artifact_id));
 
         // Test L3 eviction (always allowed - permanent deletion)
         let evicted_l3 = storage.evict(Tier::L3Archive, &artifact_id).unwrap();
+        assert_eq!(evicted_l3, hierarchy_artifact);
         assert!(!storage.contains(Tier::L3Archive, &artifact_id));
 
         // Test eviction of non-existent artifact

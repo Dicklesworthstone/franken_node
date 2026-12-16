@@ -1379,7 +1379,7 @@ mod tests {
             for &p2 in &profiles {
                 // Level comparisons should not overflow
                 let level_diff = p1.level().saturating_sub(p2.level());
-                assert!(level_diff <= 255, "Level difference should be bounded");
+                assert!(level_diff <= 3, "level difference exceeds all four tiers");
 
                 // Downgrade detection should be safe
                 let is_downgrade = p1.is_downgrade_to(&p2);
@@ -1466,8 +1466,6 @@ mod tests {
 
     #[test]
     fn test_security_audit_trail_poisoning_prevention() {
-        let mut tracker = ProfileTracker::new("conn-1".into(), SandboxProfile::Strict);
-
         // Test injection attempts in audit record fields
         let malicious_inputs = [
             (
@@ -1488,7 +1486,8 @@ mod tests {
             ("conn\u{202e}evil", "reason\u{200b}hidden", "ts\u{feff}bom"),
         ];
 
-        for (connector_suffix, reason, timestamp) in &malicious_inputs {
+        for (connector_id, reason, timestamp) in malicious_inputs {
+            let mut tracker = ProfileTracker::new(connector_id.into(), SandboxProfile::Strict);
             let result = set_profile(
                 &mut tracker,
                 SandboxProfile::Moderate,
@@ -1503,21 +1502,23 @@ mod tests {
             );
 
             let latest_audit = tracker.audit_log.last().unwrap();
-            assert_eq!(latest_audit.reason, *reason);
-            assert_eq!(latest_audit.changed_at, *timestamp);
+            assert_eq!(latest_audit.reason, reason);
+            assert_eq!(latest_audit.changed_at, timestamp);
             assert_eq!(latest_audit.connector_id, tracker.connector_id);
+            assert_eq!(latest_audit.connector_id, connector_id);
 
             // Audit trail should preserve exact input without interpretation
             let serialized = serde_json::to_string(latest_audit).unwrap();
             let parsed: ProfileAuditRecord = serde_json::from_str(&serialized).unwrap();
             assert_eq!(parsed, *latest_audit);
 
-            // Reset for next test
-            let _ =
-                tracker.change_profile(SandboxProfile::Strict, "reset".into(), "ts".into(), true);
+            tracker
+                .change_profile(SandboxProfile::Strict, "reset".into(), "ts".into(), true)
+                .expect("restore strict profile");
         }
 
         // Test audit log bounds under injection pressure
+        let mut tracker = ProfileTracker::new("conn-1".into(), SandboxProfile::Strict);
         let long_reason = "x".repeat(10_000); // Very long reason
         let result = set_profile(
             &mut tracker,

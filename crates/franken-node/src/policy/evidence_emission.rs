@@ -1797,8 +1797,6 @@ mod tests {
 
     #[test]
     fn ledger_failure_cascade_and_consistency_guarantees() {
-        let mut checker = EvidenceConformanceChecker::new();
-
         // Test various ledger failure scenarios
         let failure_scenarios = [
             // Zero capacity ledger
@@ -2527,6 +2525,10 @@ mod tests {
                 &stress_action_id,
                 Some(&stress_evidence),
                 &mut ledger,
+            );
+            assert!(
+                stress_outcome.is_executed(),
+                "valid evidence at iteration {stress_iteration} was rejected: {stress_outcome:?}"
             );
 
             // Monitor for counter arithmetic overflow

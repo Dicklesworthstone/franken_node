@@ -1826,19 +1826,10 @@ mod transport_fault_gate_extreme_adversarial_negative_tests {
         ];
 
         for (i, malformed_config) in malformed_configs.iter().enumerate() {
-            // Should reject malformed configs gracefully during validation
-            let validation_result = malformed_config.validate();
-
-            match validation_result {
-                Ok(_) => {
-                    // If validation passes, the harness should handle it gracefully
-                    // without panics or undefined behavior
-                }
-                Err(_) => {
-                    // Expected - malformed configs should be rejected
-                    // This is the preferred outcome for security
-                }
-            }
+            assert!(
+                malformed_config.validate().is_err(),
+                "Malformed fault configuration {i} must be rejected"
+            );
         }
     }
 

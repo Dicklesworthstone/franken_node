@@ -2009,7 +2009,6 @@ mod tests {
     #[test]
     fn negative_constants_validation_and_naming_consistency() {
         // Test that all event constants are well-formed
-        use crate::security::constant_time;
         use event_codes::*;
 
         let event_constants = [
@@ -2124,10 +2123,10 @@ mod tests {
             let slash_fraction = percentage.min(100); // Cap at 100%
 
             // Safe calculation that avoids overflow
-            let slash_amount = if percentage >= 100 {
+            let slash_amount = if slash_fraction == 100 {
                 amount // Full amount
             } else {
-                amount / 100 * percentage as u64 // Safe calculation
+                amount / 100 * u64::from(slash_fraction) // Safe calculation
             };
 
             assert!(

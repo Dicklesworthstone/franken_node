@@ -2550,6 +2550,14 @@ mod tests {
                 })
                 .collect();
 
+            {
+                let state = crate::lock_utils::try_lock(generator.inner.as_ref(), "pre-poison")
+                    .expect("unpoisoned generator");
+                for id in &successful_requests {
+                    assert_eq!(state.requests()[id].status, ProofStatus::Pending);
+                }
+            }
+
             // Simulate mutex poisoning by creating a panicking thread
             let poison_generator = generator.clone();
             let poison_thread = std::thread::spawn(move || {
@@ -2905,7 +2913,7 @@ mod tests {
                         if i % 10 == 0 {
                             // Use a past timeout to force failures
                             let timeout_timestamp = 1_702_000_000_000 + i + 61_000;
-                            generator.enforce_timeouts(timeout_timestamp);
+                            failed_count += generator.enforce_timeouts(timeout_timestamp).len();
                         }
                     }
                     Err(_) => {
@@ -2925,6 +2933,8 @@ mod tests {
 
             let total_counted = pending + generating + complete + failed;
             let total_requests = generator.requests().len();
+            assert_eq!(complete, completed_count);
+            assert_eq!(failed, failed_count);
 
             // All requests should be accounted for in status counts
             assert_eq!(
@@ -3277,12 +3287,11 @@ mod tests {
 
                 match verification {
                     Ok(is_valid) => {
-                        // TestBackend is lenient, but should still detect major tampering
+                        // The backend verifies the proof bytes and their digest.
                         if tampered_proof.proof_data != legitimate_proof.proof_data
                             || tampered_proof.proof_data_hash != legitimate_proof.proof_data_hash
                         {
-                            // Major tampering should ideally be detected
-                            // But TestBackend might be lenient for testing purposes
+                            assert!(!is_valid, "accepted tampered proof variant {i}");
                         }
                     }
                     Err(_) => {
@@ -3521,6 +3530,10 @@ mod tests {
 
                     // Verify timeout calculation safety
                     let timeout_at = original_timestamp.saturating_add(60_000);
+                    assert_eq!(
+                        request_state.timeout_deadline_millis, timeout_at,
+                        "{scenario}"
+                    );
                     assert!(timeout_at >= *original_timestamp); // No overflow
                 }
             }
@@ -3619,7 +3632,6 @@ mod tests {
                 .unwrap();
 
             // Test concurrent state modifications
-            use crate::security::constant_time;
             use std::thread;
 
             let generator1 = Arc::clone(&generator);
@@ -3658,6 +3670,11 @@ mod tests {
             let result1 = handle1.join().expect("Thread 1 should complete");
             let result2 = handle2.join().expect("Thread 2 should complete");
             let timeout_result = handle3.join().expect("Thread 3 should complete");
+            assert!(timeout_result.is_empty(), "deadline is still 59.8s away");
+            let proof = result1.as_ref().or(result2.as_ref()).expect("one winner");
+            assert_eq!(proof.proof_id, format!("proof-{req_id3}"));
+            assert_eq!(proof.receipt_window_ref, window3.window_id);
+            assert!(TestProofBackend::new().verify(proof, &entries3).unwrap());
 
             // Verify state consistency
             match (result1, result2) {

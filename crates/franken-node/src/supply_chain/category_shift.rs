@@ -2132,7 +2132,6 @@ mod tests {
     use super::*;
     #[cfg(feature = "advanced-features")]
     use crate::observability::evidence_ledger::{LedgerCapacity, test_entry};
-    use crate::runtime::clock;
 
     fn sample_evidence(now_secs: u64) -> EvidenceInput {
         let content = r#"{"test":"data"}"#;
@@ -3389,7 +3388,7 @@ mod tests {
     #[test]
     fn real_benchmark_metrics_integration() {
         // Test that the benchmark metrics function uses real data when available
-        let now_secs = clock::wall_now().timestamp() as u64;
+        let now_secs = crate::runtime::clock::wall_now().timestamp() as u64;
 
         // This may fail if benchmark suite can't run, but should not panic
         match generate_benchmark_metrics(now_secs) {

@@ -7042,6 +7042,28 @@ mod tests {
     }
 
     #[test]
+    fn portable_migration_backup_is_nested_idempotent_and_preserves_original_bytes() {
+        let temp = tempfile::tempdir().expect("project");
+        let project = temp.path();
+        let source = project.join("src/nested/app.js");
+        let original = "console.log('Δ');\r\n";
+        write_project_file(project, "src/nested/app.js", original);
+        let backup = write_migration_backup(project, &source, original).expect("first backup");
+        assert_eq!(backup, project.join(".migrate-backup/src/nested/app.js"));
+        assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
+        assert_eq!(
+            write_migration_backup(project, &source, original).expect("identical retry"),
+            backup
+        );
+        write_project_file(project, "src/nested/app.js", "changed");
+        let refusal = write_migration_backup(project, &source, "changed")
+            .expect_err("a second revision cannot replace the original");
+        assert!(refusal.to_string().contains("different content"));
+        assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "changed");
+    }
+
+    #[test]
     fn run_rewrite_rewrites_commonjs_requires_and_writes_backup() {
         let temp = tempfile::tempdir().expect("tempdir");
         let project = temp.path();

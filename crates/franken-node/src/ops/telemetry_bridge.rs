@@ -4224,7 +4224,7 @@ mod tests {
 
     #[test]
     fn test_negative_persist_envelope_with_massive_payload_stress() {
-        let (sender, _receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = mpsc::sync_channel(1);
         let state = test_state(1);
 
         // Test with payload at MAX_EVENT_BYTES boundary
@@ -4235,14 +4235,12 @@ mod tests {
             payload: boundary_payload,
         };
 
-        // Should handle boundary case
-        let result = TelemetryBridge::enqueue_with_timeout(
+        assert!(TelemetryBridge::enqueue_with_timeout(
             &sender,
             boundary_envelope,
             &state,
             Duration::from_millis(1),
-        );
-        // May succeed or fail depending on queue state, but shouldn't panic
+        ));
 
         // Test with payload exceeding MAX_EVENT_BYTES
         let oversized_payload = vec![b'B'; MAX_EVENT_BYTES + 1];
@@ -4252,20 +4250,29 @@ mod tests {
             payload: oversized_payload,
         };
 
-        // Should handle oversized gracefully (likely shed/drop)
-        let result = TelemetryBridge::enqueue_with_timeout(
+        // No consumer can drain this single-slot queue until after the
+        // second send. Overflow must leave the accepted payload intact.
+        assert!(!TelemetryBridge::enqueue_with_timeout(
             &sender,
             oversized_envelope,
             &state,
             Duration::from_millis(1),
-        );
+        ));
 
-        // Verify state accounting remains consistent regardless of outcome
         let locked_state = try_lock(&state, "inspect telemetry bridge stress accounting")
             .expect("telemetry bridge test state mutex should not be poisoned");
-        let total_events =
-            locked_state.accepted_total + locked_state.shed_total + locked_state.dropped_total;
-        assert!(total_events <= 2, "event accounting must remain consistent");
+        assert_eq!(locked_state.accepted_total, 1);
+        assert_eq!(locked_state.shed_total, 1);
+        assert_eq!(locked_state.dropped_total, 0);
+        assert_eq!(locked_state.queue_depth, 1);
+        drop(locked_state);
+        let accepted = receiver.try_recv().expect("accepted boundary event");
+        assert_eq!((accepted.connection_id, accepted.bridge_seq), (1, 1));
+        assert_eq!(accepted.payload, vec![b'A'; MAX_EVENT_BYTES]);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
     }
 
     #[test]

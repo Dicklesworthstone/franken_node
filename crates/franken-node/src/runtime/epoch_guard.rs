@@ -1189,7 +1189,6 @@ mod tests {
     #[test]
     fn negative_tagged_artifact_signature_verification_with_corrupted_signatures() {
         let root = root_secret();
-        let alternate_root = alternate_root_secret();
 
         // Create a valid artifact
         let valid_artifact = EpochTaggedArtifact::new_signed(

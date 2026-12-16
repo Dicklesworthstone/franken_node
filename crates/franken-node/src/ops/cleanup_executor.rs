@@ -718,7 +718,7 @@ pub fn extract_cleanup_candidates_from_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     fn create_test_candidate(path: &str, size: u64, reason: &str) -> CleanupCandidate {

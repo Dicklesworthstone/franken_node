@@ -13370,45 +13370,6 @@ impl EngineDispatcher {
     /// absolute deadline, panic detection, and detailed error context.
     #[cfg(feature = "engine")]
     #[allow(clippy::type_complexity)]
-    // The same independently-sourced supervision inputs as
-    // `run_engine_native_with_timeout` below, minus the deadline.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn run_engine_native_with_error_handling(
-        app_path: &Path,
-        project_paths: &RunProjectPaths,
-        trust_requirements: &RunTrustRequirements,
-        fleet_policy: Option<&ActiveFleetPolicy>,
-        config: &Config,
-        policy_mode: &str,
-        telemetry_socket_path: &Path,
-        native_session_worker_path: &Path,
-        process_spawn_admission: Option<&ChildProcessSpawnAdmission>,
-        process_spawn_trust_key_hex: Option<&str>,
-        app_args: &[String],
-        capture_replay: bool,
-    ) -> Result<NativeEngineDispatchSuccess> {
-        Self::run_engine_native_with_error_handling_and_finalizer(
-            app_path,
-            project_paths,
-            trust_requirements,
-            fleet_policy,
-            config,
-            policy_mode,
-            telemetry_socket_path,
-            native_session_worker_path,
-            process_spawn_admission,
-            process_spawn_trust_key_hex,
-            app_args,
-            capture_replay,
-            None,
-            None,
-            None,
-        )
-    }
-
-    #[cfg(feature = "engine")]
-    #[allow(clippy::type_complexity)]
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::option_option)]
     fn run_engine_native_with_error_handling_and_finalizer(
@@ -23211,7 +23172,7 @@ mod tests {
     use crate::supply_chain::trust_card::{
         BehavioralProfile, CapabilityDeclaration, CapabilityRisk, CertificationLevel,
         ExtensionIdentity, ProvenanceSummary, PublisherIdentity, ReputationTrend, RevocationStatus,
-        RiskAssessment, RiskLevel, TrustCard, TrustCardInput, TrustCardMutation,
+        RiskAssessment, RiskLevel, TrustCardInput, TrustCardMutation,
     };
     use std::fs;
     use tempfile::TempDir;
@@ -27234,8 +27195,11 @@ exec "$2" pinned-worker-image"#,
             &trusted_extensions,
             now_secs,
         );
-        // Note: This may fail due to missing engine binary, but should not fail due to trust validation
-        // The important thing is that it doesn't fail with a trust revocation error
+        if let Err(error) = result1 {
+            let message = format!("{error:#}");
+            assert!(!message.contains("TOCTOU test revocation"), "{message}");
+            assert!(!message.contains("prevents TOCTOU attacks"), "{message}");
+        }
 
         // Now simulate TOCTOU attack: revoke the extension in the registry
         let mut registry = TrustCardRegistry::load_authoritative_state_from_config(
@@ -27298,7 +27262,6 @@ exec "$2" pinned-worker-image"#,
             "got: {error_msg}"
         );
     }
-    use super::*;
     use crate::ops::telemetry_bridge::{BridgeLifecycleState, event_codes, reason_codes};
     use std::collections::BTreeSet;
     #[cfg(unix)]
@@ -29592,7 +29555,7 @@ exec "$2" pinned-worker-image"#,
                     started_at_utc: report_inputs.started_at.to_rfc3339(),
                     finished_at_utc: (report_inputs.started_at
                         + chrono::Duration::from_std(report_inputs.duration)
-                            .unwrap_or_else(|_| chrono::Duration::max_value()))
+                            .unwrap_or(chrono::Duration::MAX))
                     .to_rfc3339(),
                     duration_ms: u64::try_from(report_inputs.duration.as_millis())
                         .unwrap_or(u64::MAX),
@@ -30765,127 +30728,78 @@ exec "$2" pinned-worker-image"#,
 
     #[test]
     fn test_vector_operations_push_bounded_pattern() {
-        // Engine dispatcher uses Vec::push for candidate paths - test overflow protection
-        fn push_bounded<T>(vec: &mut Vec<T>, item: T, max_capacity: usize) -> bool {
-            if vec.len() >= max_capacity {
-                false
-            } else {
-                vec.push(item);
-                true
-            }
+        let mut paths = Vec::new();
+        for i in 0..1000 {
+            crate::push_bounded(&mut paths, PathBuf::from(format!("engine{i}")), 1000);
         }
-
-        let mut candidates = Vec::new();
-        let max_candidates = 1000;
-
-        // Test normal operation
-        let success1 = push_bounded(&mut candidates, PathBuf::from("engine1"), max_candidates);
-        assert!(success1);
-        assert_eq!(candidates.len(), 1);
-
-        // Test overflow protection
-        candidates.resize(max_candidates, PathBuf::from("filler"));
-        let overflow_attempt =
-            push_bounded(&mut candidates, PathBuf::from("overflow"), max_candidates);
-        assert!(!overflow_attempt);
-        assert_eq!(candidates.len(), max_candidates);
-
-        // Test Unicode injection in paths
-        let malicious_path = "engine".to_string() + &"\u{202E}".repeat(1000) + "malicious";
-        let result = push_bounded(&mut Vec::new(), PathBuf::from(malicious_path), 10);
-        assert!(result); // Should handle but be bounded
+        assert_eq!(paths.len(), 1000);
+        assert_eq!(paths[0], Path::new("engine0"));
+        let unicode = PathBuf::from(format!("engine{}name", "\u{202E}".repeat(1000)));
+        crate::push_bounded(&mut paths, unicode.clone(), 1000);
+        assert_eq!(paths.len(), 1000);
+        assert_eq!(paths[0], Path::new("engine1"));
+        assert_eq!(paths.last(), Some(&unicode));
+        crate::push_bounded(&mut paths, PathBuf::from("end"), 2);
+        assert_eq!(paths, [unicode, PathBuf::from("end")]);
+        crate::push_bounded(&mut paths, PathBuf::from("ignored"), 0);
+        assert!(paths.is_empty());
     }
 
     #[test]
     fn test_length_casting_safety_try_from() {
-        // Engine dispatcher checks path lengths - test safe casting patterns
-        let test_cases: Vec<(String, usize)> = vec![
-            ("normal_path".to_string(), 11usize),
-            (String::new(), 0usize),
-            ("x".repeat(u32::MAX as usize + 1), u32::MAX as usize + 1),
-            ("long".repeat(100000), 400000usize),
-        ];
-
-        for (path, expected_len) in test_cases {
-            let actual_len = path.len();
-            assert_eq!(actual_len, expected_len);
-
-            // Safe casting with overflow protection (pattern used in hardening)
-            let safe_len_u32 = u32::try_from(actual_len).unwrap_or(u32::MAX);
-
-            if expected_len > u32::MAX as usize {
-                assert_eq!(safe_len_u32, u32::MAX);
-            } else {
-                assert_eq!(safe_len_u32, expected_len as u32);
+        for (value, len) in [
+            ("normal_path".to_string(), 11),
+            (String::new(), 0),
+            ("long".repeat(100_000), 400_000),
+        ] {
+            let captured = captured_output_from(value.into_bytes(), Vec::new());
+            assert_eq!(captured.stdout.len(), len);
+            assert!(captured.stderr.is_empty());
+        }
+        #[cfg(feature = "engine")]
+        {
+            // Exercise the real 64-bit length field without constructing a
+            // 4 GiB string. A narrowing cast would accept 2^32 as zero.
+            let mut frame = encode_native_session_frame(&0, 1).unwrap();
+            for declared in [u64::from(u32::MAX), 1 << 32, (1 << 32) + 1, u64::MAX] {
+                frame[16..24].copy_from_slice(&declared.to_be_bytes());
+                let error = native_session_frame_extent(&frame, 1).unwrap_err();
+                if usize::try_from(declared).is_err() {
+                    assert_eq!(error, "native-session frame length does not fit usize");
+                } else {
+                    assert_eq!(error, "native-session frame payload exceeded 1 bytes");
+                }
             }
-
-            // Test boundary conditions for length-based truncation
-            let truncation_threshold = 80usize;
-            let should_truncate = actual_len > truncation_threshold;
-            if should_truncate {
-                let safe_truncate_len = std::cmp::min(actual_len, truncation_threshold);
-                assert!(safe_truncate_len <= truncation_threshold);
-            }
+            frame[16..24].copy_from_slice(&(usize::MAX as u64).to_be_bytes());
+            assert_eq!(
+                native_session_frame_extent(&frame, usize::MAX).unwrap_err(),
+                "native-session frame length overflowed"
+            );
         }
     }
 
     #[test]
     fn test_boundary_validation_fail_closed() {
-        // Engine dispatcher validates path lengths and sizes - test fail-closed semantics
-        struct ValidationLimits {
-            max_path_display: usize,
-            max_output_size: usize,
-            max_truncation_size: usize,
-        }
-
-        let limits = ValidationLimits {
-            max_path_display: 80,
-            max_output_size: 50000,
-            max_truncation_size: 10000,
-        };
-
-        let test_sizes = vec![
-            (79, "under_limit"),
-            (80, "at_limit"),
-            (81, "over_limit"),
-            (49999, "output_under"),
-            (50000, "output_at"),
-            (50001, "output_over"),
-            (9999, "trunc_under"),
-            (10000, "trunc_at"),
-            (10001, "trunc_over"),
-        ];
-
-        for (size, case_name) in test_sizes {
-            let test_data = vec![b'A'; size];
-
-            // Path display logic (fail-closed: size > limit triggers truncation)
-            let should_truncate_path = size > limits.max_path_display;
-            if should_truncate_path {
-                assert!(
-                    size > limits.max_path_display,
-                    "Case {}: path truncation boundary",
-                    case_name
+        for size in [79, 80, 81, 9999, 10_000, 10_001, 49_999, 50_000, 50_001] {
+            let value = "A".repeat(size);
+            let captured = captured_output_from(value.as_bytes().to_vec(), vec![b'B']);
+            assert_eq!(captured.stdout, value);
+            assert_eq!(captured.stderr, "B");
+            #[cfg(feature = "engine")]
+            {
+                let cap = size + 2;
+                let frame = encode_native_session_frame(&captured.stdout, cap).unwrap();
+                assert_eq!(frame.len(), NATIVE_SESSION_FRAME_HEADER_BYTES + cap);
+                assert_eq!(
+                    decode_native_session_frame::<String>(&frame, cap, false).unwrap(),
+                    value
                 );
-            }
-
-            // Output size validation (fail-closed: size > limit triggers handling)
-            let is_large_output = size > limits.max_output_size;
-            if is_large_output {
-                assert!(
-                    size > limits.max_output_size,
-                    "Case {}: output size boundary",
-                    case_name
-                );
-            }
-
-            // Truncation size logic (fail-closed: size > limit triggers truncation)
-            let should_truncate_output = size > limits.max_truncation_size;
-            if should_truncate_output {
-                assert!(
-                    size > limits.max_truncation_size,
-                    "Case {}: truncation boundary",
-                    case_name
+                assert!(encode_native_session_frame(&value, cap - 1).is_err());
+                assert!(decode_native_session_frame::<String>(&frame, cap - 1, false).is_err());
+                let short = &frame[..frame.len() - 1];
+                assert_eq!(
+                    native_session_frame_extent(short, cap).unwrap_err(),
+                    "native-session frame payload was truncated"
                 );
             }
         }
@@ -30893,203 +30807,143 @@ exec "$2" pinned-worker-image"#,
 
     #[test]
     fn test_path_validation_security() {
-        // Engine dispatcher handles untrusted paths - test security validation
-        let long_path = "x".repeat(100000);
-        let malicious_paths = vec![
-            "normal/path",
-            "../../../etc/passwd",
-            "path/with/../traversal",
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("app/child/src");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.js"), "0;").unwrap();
+        std::fs::write(project.path().join("outside.js"), "1;").unwrap();
+        let selected = RunProjectPaths::resolve(Path::new("main"), &root).unwrap();
+        assert_eq!(
+            selected.entrypoint(),
+            root.join("main.js").canonicalize().unwrap()
+        );
+        let outside = RunProjectPaths::resolve(Path::new("../../../outside.js"), &root)
+            .expect_err("explicit parent path outside the invocation");
+        assert!(outside.to_string().contains("escapes invocation directory"));
+        for spelling in [
+            ".FrAnKeN-NoDe/state.js",
+            "app/franken_NODE.TOML",
+            ".franken-node/../main.js",
+        ] {
+            let refusal = RunProjectPaths::resolve(Path::new(spelling), &root).unwrap_err();
+            assert!(refusal.to_string().contains("protected operator state"));
+        }
+        // These are absent or unrepresentable, so they cannot silently
+        // resolve to the valid sibling.
+        let long_path = "x".repeat(100_000);
+        for spelling in [
             "path\\with\\backslashes",
-            "path\0with\0nulls",
-            "path/with/\u{202E}unicode\u{202D}injection",
-            long_path.as_str(), // Very long path
-        ];
-
-        for malicious_path in malicious_paths {
-            // Path segment validation (reject .. segments)
-            let has_traversal = malicious_path.split('/').any(|segment| segment == "..");
-            let has_backslash = malicious_path.contains('\\');
-            let has_null_byte = malicious_path.contains('\0');
-            let has_unicode_controls = malicious_path
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t');
-
-            if has_traversal || has_backslash || has_null_byte || has_unicode_controls {
-                // These patterns should be rejected in security contexts
-                assert!(
-                    has_traversal || has_backslash || has_null_byte || has_unicode_controls,
-                    "Path security validation for: {}",
-                    malicious_path
-                );
-            }
-
-            // Length validation with safe casting
-            let path_len = malicious_path.len();
-            let safe_len = u32::try_from(path_len).unwrap_or(u32::MAX);
-            assert!(safe_len <= u32::MAX);
+            "main.js\0ignored",
+            "main.\u{202E}sj\u{202D}",
+            long_path.as_str(),
+        ] {
+            assert!(RunProjectPaths::resolve(Path::new(spelling), &root).is_err());
         }
     }
 
     #[test]
     fn test_resource_exhaustion_protection() {
-        // Engine dispatcher accumulates data in vectors - test memory exhaustion protection
-        fn simulate_candidate_accumulation() -> Vec<PathBuf> {
-            let mut candidates = Vec::new();
-            let max_candidates = 10000; // Reasonable limit
-
-            // Simulate candidate discovery loop with bounded accumulation
-            for i in 0..15000 {
-                // Try to exceed limit
-                if candidates.len() >= max_candidates {
-                    break; // Fail-closed: stop accumulating at limit
-                }
-                candidates.push(PathBuf::from(format!("candidate_{}", i)));
-            }
-
-            candidates
+        // Both limits apply before the dispatcher deduplicates identities.
+        let mut ids = vec!["pkg".to_owned(); 81_920];
+        let admitted = RunTrustRequirements::new(&ids, &[], false).unwrap();
+        assert_eq!(admitted.dependency_ids, ["pkg"]);
+        ids.push("pkg".to_owned());
+        for (dependencies, required) in [(ids.as_slice(), &[][..]), (&[][..], ids.as_slice())] {
+            let error = RunTrustRequirements::new(dependencies, required, false).unwrap_err();
+            assert!(error.to_string().contains("dependency identity limit"));
         }
 
-        let result = simulate_candidate_accumulation();
-        assert!(
-            result.len() <= 10000,
-            "Should be bounded to prevent memory exhaustion"
-        );
-
-        // Test thread result accumulation (from concurrent tests)
-        fn bounded_thread_results() -> Vec<(usize, usize, String, bool)> {
-            let mut results = Vec::new();
-            let max_results = 1000;
-
-            // Simulate thread result collection with bounding
-            for thread_id in 0..2000 {
-                if results.len() >= max_results {
-                    break; // Prevent unbounded accumulation
-                }
-                results.push((thread_id, 1, "test_operation".to_string(), true));
-            }
-
-            results
+        let bytes = vec!["a".repeat(256); 8192];
+        RunTrustRequirements::new(&bytes, &[], false).unwrap();
+        let error = RunTrustRequirements::new(&bytes, &["b".to_owned()], true).unwrap_err();
+        assert!(error.to_string().contains("identity byte limit"));
+        for id in ["é".repeat(129), " ".to_owned(), "bad\nid".to_owned()] {
+            let error = RunTrustRequirements::new(&[id], &[], false).unwrap_err();
+            assert!(error.to_string().contains("invalid extension identity"));
         }
-
-        let thread_results = bounded_thread_results();
-        assert!(
-            thread_results.len() <= 1000,
-            "Thread results should be bounded"
-        );
     }
 
     #[test]
     fn test_comprehensive_engine_dispatcher_hardening() {
-        // Comprehensive validation of hardening patterns in engine dispatcher context
-
-        // Test 1: Vector capacity management
-        let mut test_vectors: Vec<Vec<String>> = Vec::new();
-        let max_vector_count = 100;
-
-        for i in 0..150 {
-            if test_vectors.len() >= max_vector_count {
-                break; // Bounded collection growth
-            }
-            test_vectors.push(vec![format!("item_{}", i)]);
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("no-entry.js");
+        let dispatcher = EngineDispatcher::new(None, PreferredRuntime::Auto);
+        let mut config = Config::for_profile(Profile::Balanced);
+        config.runtime.max_registers = Some(65_536);
+        config.runtime.max_call_depth = Some(10_000);
+        config.runtime.max_parse_source_bytes = Some(2_097_152);
+        config.runtime.max_parse_tokens = Some(131_072);
+        config.runtime.validate_execution_budget().unwrap();
+        config.runtime.validate_parse_budget().unwrap();
+        let refused = |config: &Config, field: &str| {
+            let error = dispatcher
+                .dispatch_run(&missing, config, "balanced", &[], 0)
+                .expect_err("invalid limits must fail before target selection");
+            assert!(error.to_string().contains(field), "{field}: {error:#}");
+        };
+        for n in [0, 65_537, u32::MAX] {
+            let mut invalid = config.clone();
+            invalid.runtime.max_registers = Some(n);
+            refused(&invalid, "runtime.max_registers");
         }
-        assert!(test_vectors.len() <= max_vector_count);
-
-        // Test 2: String processing with length validation
-        let medium_input = "medium".repeat(100);
-        let long_input = "very_long_string".repeat(10000);
-        let test_inputs = vec!["short", medium_input.as_str(), long_input.as_str()];
-
-        for input in test_inputs {
-            let len = input.len();
-            let safe_len = u32::try_from(len).unwrap_or(u32::MAX);
-
-            // Simulated output processing with length bounds
-            let processed = if len > 1000 {
-                format!("{}...(truncated)", &input[..1000])
-            } else {
-                input.to_string()
-            };
-
-            assert!(processed.len() <= len + 20); // Bounded output size
-            assert!(safe_len <= u32::MAX); // Safe casting verified
+        for n in [0, 10_001, usize::MAX] {
+            let mut invalid = config.clone();
+            invalid.runtime.max_call_depth = Some(n);
+            refused(&invalid, "runtime.max_call_depth");
         }
-
-        // Test 3: Configuration validation
-        struct DispatcherConfig {
-            max_candidates: usize,
-            max_output_bytes: usize,
-            timeout_secs: u64,
+        for n in [0, 2_097_153, u64::MAX] {
+            let mut invalid = config.clone();
+            invalid.runtime.max_parse_source_bytes = Some(n);
+            refused(&invalid, "runtime.max_parse_source_bytes");
         }
-
-        let configs = vec![
-            DispatcherConfig {
-                max_candidates: 0,
-                max_output_bytes: 0,
-                timeout_secs: 0,
-            },
-            DispatcherConfig {
-                max_candidates: 1000,
-                max_output_bytes: 100000,
-                timeout_secs: 30,
-            },
-            DispatcherConfig {
-                max_candidates: usize::MAX,
-                max_output_bytes: usize::MAX,
-                timeout_secs: u64::MAX,
-            },
-        ];
-
-        for config in configs {
-            // Validate configuration bounds
-            let effective_max_candidates = std::cmp::min(config.max_candidates, 10000);
-            let effective_max_output = std::cmp::min(config.max_output_bytes, 1000000);
-            let effective_timeout = std::cmp::min(config.timeout_secs, 300);
-
-            assert!(effective_max_candidates <= 10000);
-            assert!(effective_max_output <= 1000000);
-            assert!(effective_timeout <= 300);
+        for n in [0, 131_073, u64::MAX] {
+            let mut invalid = config.clone();
+            invalid.runtime.max_parse_tokens = Some(n);
+            refused(&invalid, "runtime.max_parse_tokens");
         }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn hardening_duration_millis_conversion_prevents_truncation() {
-        // HARDENING: Duration.as_millis() as u64 casting can truncate - must use try_from
-        use std::time::Duration;
-
-        let test_durations = vec![
-            Duration::from_millis(0),
-            Duration::from_millis(1000),
-            Duration::from_millis(u64::MAX - 1),
-            Duration::from_millis(u64::MAX),
-            Duration::from_secs(u64::MAX), // This will overflow as_millis()
-        ];
-
-        for duration in test_durations {
-            // UNSAFE: The pattern we found in the code (line 2250)
-            let unsafe_cast = duration.as_millis() as u64;
-
-            // SAFE: The hardened pattern we should use instead
-            let safe_conversion = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-
-            // Safe conversion should never be less than unsafe (unless overflow)
-            assert!(safe_conversion >= unsafe_cast || safe_conversion == u64::MAX);
-
-            // Verify we handle extreme durations safely
-            if duration.as_millis() > u64::MAX as u128 {
-                assert_eq!(
-                    safe_conversion,
-                    u64::MAX,
-                    "Should saturate to u64::MAX for overflow"
-                );
-            }
+        let last = Duration::from_millis(u64::MAX);
+        for (duration, millis) in [
+            (Duration::ZERO, 0),
+            (Duration::from_micros(999), 0),
+            (Duration::from_secs(1), 1000),
+            (last - Duration::from_millis(1), u64::MAX - 1),
+            (last, u64::MAX),
+            (last + Duration::from_millis(1), u64::MAX),
+            (Duration::from_secs(u64::MAX), u64::MAX),
+        ] {
+            let report = EngineDispatcher::build_dispatch_report(DispatchReportInputs {
+                runtime: "franken_engine",
+                runtime_path: Path::new("/bin/franken-engine"),
+                target: Path::new("app.js"),
+                working_dir: Path::new("."),
+                used_fallback_runtime: false,
+                started_at: Utc::now(),
+                duration,
+                output: captured_output(0, b"", b""),
+                telemetry: None,
+                host_effect_ledger: None,
+                #[cfg(feature = "engine")]
+                runtime_evidence_identity_capture: None,
+                #[cfg(feature = "engine")]
+                runtime_evidence_identity_capture_path: None,
+                engine_decision: None,
+                invocation_settings: None,
+                native_replay: None,
+            });
+            assert_eq!(report.duration_ms, millis, "{duration:?}");
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(json["duration_ms"], millis);
         }
     }
 
     #[test]
     fn hardening_command_exists_check_timing_safe() {
         // HARDENING: Command existence checks must not leak timing information
-        use std::collections::HashSet;
-
         let long_command = "x".repeat(1000);
         let test_commands = vec![
             "node",
@@ -31176,7 +31030,7 @@ exec "$2" pinned-worker-image"#,
     fn performance_telemetry_emitted_for_external_execution() {
         // Test that external engine execution emits structured performance telemetry
         use tracing::subscriber::with_default;
-        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+        use tracing_subscriber::layer::SubscriberExt;
 
         // Set up tracing capture
         let test_writer = SharedLogBuffer::default();
@@ -31242,7 +31096,7 @@ exec "$2" pinned-worker-image"#,
     fn performance_telemetry_emitted_for_native_execution() {
         // Test that native engine execution emits structured performance telemetry
         use tracing::subscriber::with_default;
-        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+        use tracing_subscriber::layer::SubscriberExt;
 
         // Set up tracing capture
         let test_writer = SharedLogBuffer::default();
@@ -31274,10 +31128,12 @@ exec "$2" pinned-worker-image"#,
             let handle = bridge.start().expect("start telemetry bridge");
 
             // Execute the native path
-            let result = EngineDispatcher::run_engine_native(&test_file, &config, "strict", handle);
-
-            // Note: This may fail due to missing engine setup, but telemetry should still be emitted
-            // We're testing the telemetry emission, not the full execution success
+            let (output, _, _, _, _, _) =
+                EngineDispatcher::run_engine_native(&test_file, &config, "strict", handle)
+                    .expect("run console fixture with the embedded engine");
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"test\n");
+            assert!(output.stderr.is_empty());
         });
 
         // Check captured logs for performance telemetry

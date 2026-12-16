@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn test_entry_validate_rejects_padded_decision_id() {
-        let mut entry = make_entry(
+        let entry = make_entry(
             DecisionType::HealthGateEval,
             DecisionOutcome::Pass,
             " d1 ",

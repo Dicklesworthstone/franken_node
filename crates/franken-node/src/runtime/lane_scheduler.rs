@@ -3710,7 +3710,7 @@ mod tests {
     /// Test: Telemetry and audit log manipulation attacks
     #[test]
     fn test_telemetry_audit_log_manipulation_attacks() {
-        let mut scheduler = make_scheduler();
+        let scheduler = make_scheduler();
 
         // Test: Timestamp manipulation in telemetry
         let timestamp_attacks = vec![

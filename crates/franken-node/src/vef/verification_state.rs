@@ -1133,7 +1133,10 @@ mod tests {
                     };
 
                     let transition_result = mgr.request_transition(&transition_request);
-                    // Should handle Unicode gracefully
+                    assert!(matches!(
+                        transition_result,
+                        Err(VefStateError::NoProof { entity_id }) if entity_id == *malicious_entity_id
+                    ));
                 }
                 Err(_) => {
                     // Unicode rejection in entity IDs is also acceptable for security

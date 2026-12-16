@@ -3020,7 +3020,7 @@ mod tests {
             "a".repeat(65535),
         ];
 
-        for (i, zone_id) in test_zone_ids.iter().enumerate() {
+        for zone_id in &test_zone_ids {
             let policy = ZonePolicy::new(zone_id.as_str(), 80, 5, IsolationLevel::Strict);
             let register_result = engine.register_zone(policy);
 

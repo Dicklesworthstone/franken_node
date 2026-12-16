@@ -995,6 +995,11 @@ impl Default for FrankensqliteAdapter {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+fn writer() -> CallerContext {
+    CallerContext::system("legacy::adapter", "legacy-write")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1206,7 +1211,12 @@ mod tests {
     fn test_write_read_control_state() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "fence_1", b"token_abc")
+            .write(
+                &writer(),
+                PersistenceClass::ControlState,
+                "fence_1",
+                b"token_abc",
+            )
             .expect("should succeed");
         let result = FrankensqliteLegacySystemReadExt::read_legacy(
             &mut adapter,
@@ -1222,7 +1232,12 @@ mod tests {
     fn test_write_read_audit_log() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "entry_1", b"audit_data")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "entry_1",
+                b"audit_data",
+            )
             .expect("should succeed");
         let result = FrankensqliteLegacySystemReadExt::read_legacy(
             &mut adapter,
@@ -1236,7 +1251,7 @@ mod tests {
     fn test_write_read_snapshot() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::Snapshot, "snap_1", b"state")
+            .write(&writer(), PersistenceClass::Snapshot, "snap_1", b"state")
             .expect("should succeed");
         let result = FrankensqliteLegacySystemReadExt::read_legacy(
             &mut adapter,
@@ -1251,7 +1266,7 @@ mod tests {
     fn test_write_read_cache() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::Cache, "cached_1", b"val")
+            .write(&writer(), PersistenceClass::Cache, "cached_1", b"val")
             .expect("should succeed");
         let result = FrankensqliteLegacySystemReadExt::read_legacy(
             &mut adapter,
@@ -1279,10 +1294,10 @@ mod tests {
     fn test_write_overwrites() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "k", b"v1")
+            .write(&writer(), PersistenceClass::ControlState, "k", b"v1")
             .expect("should succeed");
         adapter
-            .write_legacy(PersistenceClass::ControlState, "k", b"v2")
+            .write(&writer(), PersistenceClass::ControlState, "k", b"v2")
             .expect("should succeed");
         let result = FrankensqliteLegacySystemReadExt::read_legacy(
             &mut adapter,
@@ -1296,11 +1311,21 @@ mod tests {
     fn test_audit_log_rejects_duplicate_keys() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "entry_1", b"audit_data")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "entry_1",
+                b"audit_data",
+            )
             .expect("initial audit log write should succeed");
 
         let err = adapter
-            .write_legacy(PersistenceClass::AuditLog, "entry_1", b"tampered")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "entry_1",
+                b"tampered",
+            )
             .expect_err("duplicate audit keys must fail closed");
 
         assert!(matches!(err, AdapterError::WriteFailure { .. }));
@@ -1331,10 +1356,20 @@ mod tests {
         let oversized_value = vec![0x42; MAX_STORE_VALUE_BYTES + 1];
 
         let key_err = adapter
-            .write_legacy(PersistenceClass::ControlState, &oversized_key, b"value")
+            .write(
+                &writer(),
+                PersistenceClass::ControlState,
+                &oversized_key,
+                b"value",
+            )
             .expect_err("oversized key must fail closed");
         let value_err = adapter
-            .write_legacy(PersistenceClass::Snapshot, "valid-key", &oversized_value)
+            .write(
+                &writer(),
+                PersistenceClass::Snapshot,
+                "valid-key",
+                &oversized_value,
+            )
             .expect_err("oversized value must fail closed");
 
         assert!(matches!(key_err, AdapterError::WriteFailure { .. }));
@@ -1368,14 +1403,19 @@ mod tests {
         }
 
         let err = adapter
-            .write_legacy(PersistenceClass::Cache, "new-cache-entry", b"blocked")
+            .write(
+                &writer(),
+                PersistenceClass::Cache,
+                "new-cache-entry",
+                b"blocked",
+            )
             .expect_err("new key at store capacity must fail closed");
         assert!(matches!(err, AdapterError::WriteFailure { .. }));
         assert_eq!(adapter.store.len(), MAX_STORE_ENTRIES);
         assert_eq!(adapter.summary().write_failures, 1);
 
         adapter
-            .write_legacy(PersistenceClass::Cache, "cache-0", b"updated")
+            .write(&writer(), PersistenceClass::Cache, "cache-0", b"updated")
             .expect("overwrite at store capacity should not grow the store");
         assert_eq!(adapter.store.len(), MAX_STORE_ENTRIES);
         let updated = FrankensqliteLegacySystemReadExt::read_legacy(
@@ -1392,10 +1432,10 @@ mod tests {
     fn test_replay_deterministic() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "e1", b"data1")
+            .write(&writer(), PersistenceClass::AuditLog, "e1", b"data1")
             .expect("should succeed");
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "e2", b"data2")
+            .write(&writer(), PersistenceClass::AuditLog, "e2", b"data2")
             .expect("should succeed");
         let results = adapter.replay();
         assert_eq!(results.len(), 2);
@@ -1406,7 +1446,7 @@ mod tests {
     fn test_replay_emits_start_event() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "e1", b"data")
+            .write(&writer(), PersistenceClass::AuditLog, "e1", b"data")
             .expect("should succeed");
         let _ = adapter.take_events(); // clear init + write events
         adapter.replay();
@@ -1424,13 +1464,13 @@ mod tests {
     fn test_crash_recovery_preserves_tier1() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "f1", b"fence")
+            .write(&writer(), PersistenceClass::ControlState, "f1", b"fence")
             .expect("should succeed");
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "a1", b"audit")
+            .write(&writer(), PersistenceClass::AuditLog, "a1", b"audit")
             .expect("should succeed");
         adapter
-            .write_legacy(PersistenceClass::Cache, "c1", b"cache")
+            .write(&writer(), PersistenceClass::Cache, "c1", b"cache")
             .expect("should succeed");
         let recovered = adapter.crash_recovery();
         assert!(recovered >= 2); // at least the two Tier 1 entries
@@ -1483,7 +1523,7 @@ mod tests {
         let mut adapter = FrankensqliteAdapter::default();
         for class in PersistenceClass::all() {
             adapter
-                .write_legacy(*class, "test_key", b"test")
+                .write(&writer(), *class, "test_key", b"test")
                 .expect("should succeed");
         }
         assert!(adapter.gate_pass());
@@ -1495,10 +1535,10 @@ mod tests {
     fn test_summary_counts() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "k1", b"v")
+            .write(&writer(), PersistenceClass::ControlState, "k1", b"v")
             .expect("should succeed");
         adapter
-            .write_legacy(PersistenceClass::Cache, "k2", b"v")
+            .write(&writer(), PersistenceClass::Cache, "k2", b"v")
             .expect("should succeed");
         FrankensqliteLegacySystemReadExt::read_legacy(
             &mut adapter,
@@ -1515,10 +1555,10 @@ mod tests {
     fn test_summary_writes_by_tier() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "k", b"v")
+            .write(&writer(), PersistenceClass::ControlState, "k", b"v")
             .expect("should succeed");
         adapter
-            .write_legacy(PersistenceClass::Cache, "k", b"v")
+            .write(&writer(), PersistenceClass::Cache, "k", b"v")
             .expect("should succeed");
         let summary = adapter.summary();
         assert!(summary.writes_by_tier.contains_key("tier1_wal_crash_safe"));
@@ -1543,7 +1583,7 @@ mod tests {
         let mut adapter = FrankensqliteAdapter::default();
         let _ = adapter.take_events();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "k", b"v")
+            .write(&writer(), PersistenceClass::ControlState, "k", b"v")
             .expect("should succeed");
         assert!(
             adapter
@@ -1568,7 +1608,7 @@ mod tests {
         let mut adapter = FrankensqliteAdapter::default();
         for class in PersistenceClass::all() {
             adapter
-                .write_legacy(*class, "test", b"val")
+                .write(&writer(), *class, "test", b"val")
                 .expect("should succeed");
         }
         let report = adapter.to_report();
@@ -1587,7 +1627,7 @@ mod tests {
             (PersistenceClass::Cache, "cache"),
         ] {
             adapter
-                .write_legacy(class, key, b"value")
+                .write(&writer(), class, key, b"value")
                 .expect("conformance write should succeed");
         }
 
@@ -1608,7 +1648,8 @@ mod tests {
 
         for idx in 0..=MAX_AUDIT_LOG_ENTRIES {
             adapter
-                .write_legacy(
+                .write(
+                    &writer(),
                     PersistenceClass::AuditLog,
                     &format!("overflow-audit-{idx:04}"),
                     b"overflow",
@@ -1639,7 +1680,12 @@ mod tests {
         }
 
         adapter
-            .write_legacy(PersistenceClass::ControlState, "control-only", b"value")
+            .write(
+                &writer(),
+                PersistenceClass::ControlState,
+                "control-only",
+                b"value",
+            )
             .expect("control state write should succeed");
 
         let partial_report = adapter.to_report();
@@ -1709,7 +1755,7 @@ mod tests {
             let key = format!("matrix-{index}");
             let value = format!("value-{index}");
             let write = adapter
-                .write_legacy(*class, &key, value.as_bytes())
+                .write(&writer(), *class, &key, value.as_bytes())
                 .expect("matrix write should succeed");
             assert_eq!(write.persistence_class, *class);
             assert_eq!(write.tier, *expected_tier);
@@ -1762,7 +1808,8 @@ mod tests {
         let mut adapter = FrankensqliteAdapter::default();
         for i in 0..10 {
             adapter
-                .write_legacy(
+                .write(
+                    &writer(),
                     PersistenceClass::ControlState,
                     "shared_key",
                     format!("value_{i}").as_bytes(),
@@ -1783,7 +1830,7 @@ mod tests {
         let mut adapter = FrankensqliteAdapter::default();
         for class in PersistenceClass::all() {
             adapter
-                .write_legacy(*class, "same_key", b"class_data")
+                .write(&writer(), *class, "same_key", b"class_data")
                 .expect("should succeed");
         }
         for class in PersistenceClass::all() {
@@ -1846,8 +1893,10 @@ mod tests {
         let mut a1 = FrankensqliteAdapter::default();
         let mut a2 = FrankensqliteAdapter::default();
         for class in PersistenceClass::all() {
-            a1.write_legacy(*class, "k", b"v").expect("should succeed");
-            a2.write_legacy(*class, "k", b"v").expect("should succeed");
+            a1.write(&writer(), *class, "k", b"v")
+                .expect("should succeed");
+            a2.write(&writer(), *class, "k", b"v")
+                .expect("should succeed");
         }
         let r1 = FrankensqliteLegacySystemReadExt::read_legacy(
             &mut a1,
@@ -1868,7 +1917,7 @@ mod tests {
     fn test_summary_serde_roundtrip() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "k", b"v")
+            .write(&writer(), PersistenceClass::ControlState, "k", b"v")
             .expect("should succeed");
         let summary = adapter.summary();
         let json = serde_json::to_string(&summary).expect("should succeed");
@@ -1880,7 +1929,12 @@ mod tests {
     fn duplicate_audit_write_does_not_consume_success_counters_or_tier_counts() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "audit-1", b"original")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "audit-1",
+                b"original",
+            )
             .expect("initial audit write should succeed");
         let writes_before = adapter.summary().total_writes;
         let tier1_before = adapter
@@ -1891,7 +1945,12 @@ mod tests {
         let audit_len_before = adapter.audit_log.len();
 
         let err = adapter
-            .write_legacy(PersistenceClass::AuditLog, "audit-1", b"tampered")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "audit-1",
+                b"tampered",
+            )
             .expect_err("duplicate audit write must fail closed");
 
         assert!(matches!(err, AdapterError::WriteFailure { .. }));
@@ -1917,15 +1976,25 @@ mod tests {
     fn duplicate_audit_failure_keeps_gate_closed_after_prior_success() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::ControlState, "control", b"ok")
+            .write(&writer(), PersistenceClass::ControlState, "control", b"ok")
             .expect("control write should succeed");
         assert!(adapter.gate_pass());
 
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "audit-1", b"original")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "audit-1",
+                b"original",
+            )
             .expect("initial audit write should succeed");
         let err = adapter
-            .write_legacy(PersistenceClass::AuditLog, "audit-1", b"duplicate")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "audit-1",
+                b"duplicate",
+            )
             .expect_err("duplicate audit write must fail closed");
 
         assert!(matches!(err, AdapterError::WriteFailure { .. }));
@@ -1937,7 +2006,12 @@ mod tests {
     fn replay_mismatch_when_stored_audit_value_is_tampered() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "audit-1", b"expected")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "audit-1",
+                b"expected",
+            )
             .expect("audit write should succeed");
         adapter.store.insert(
             (PersistenceClass::AuditLog, "audit-1".to_string()),
@@ -1961,7 +2035,12 @@ mod tests {
     fn replay_mismatch_when_audit_entry_missing_from_store() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "audit-1", b"expected")
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "audit-1",
+                b"expected",
+            )
             .expect("audit write should succeed");
         adapter
             .store
@@ -1980,7 +2059,8 @@ mod tests {
 
         for idx in 0..=(MAX_AUDIT_LOG_ENTRIES + 2) {
             adapter
-                .write_legacy(
+                .write(
+                    &writer(),
                     PersistenceClass::AuditLog,
                     &format!("audit-{idx:04}"),
                     format!("value-{idx:04}").as_bytes(),
@@ -2005,7 +2085,8 @@ mod tests {
 
         for idx in 0..=MAX_AUDIT_LOG_ENTRIES {
             adapter
-                .write_legacy(
+                .write(
+                    &writer(),
                     PersistenceClass::AuditLog,
                     &format!("audit-{idx:04}"),
                     format!("value-{idx:04}").as_bytes(),
@@ -2114,10 +2195,10 @@ mod tests {
     fn crash_recovery_excludes_non_tier1_entries() {
         let mut adapter = FrankensqliteAdapter::default();
         adapter
-            .write_legacy(PersistenceClass::Snapshot, "snapshot", b"tier2")
+            .write(&writer(), PersistenceClass::Snapshot, "snapshot", b"tier2")
             .expect("snapshot write should succeed");
         adapter
-            .write_legacy(PersistenceClass::Cache, "cache", b"tier3")
+            .write(&writer(), PersistenceClass::Cache, "cache", b"tier3")
             .expect("cache write should succeed");
 
         let recovered = adapter.crash_recovery();
@@ -2151,7 +2232,8 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         ];
 
         for (i, malicious_key) in sql_injection_keys.iter().enumerate() {
-            let write_result = adapter.write_legacy(
+            let write_result = adapter.write(
+                &writer(),
                 PersistenceClass::ControlState,
                 malicious_key,
                 format!("test_value_{i}").as_bytes(),
@@ -2201,7 +2283,8 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         ];
 
         for (unicode_key, unicode_value) in unicode_attacks {
-            let write_result = adapter.write_legacy(
+            let write_result = adapter.write(
+                &writer(),
                 PersistenceClass::AuditLog,
                 unicode_key,
                 unicode_value.as_bytes(),
@@ -2239,7 +2322,8 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         let massive_key = "k".repeat(10_000_000); // 10MB key
         let massive_value = vec![0x42; 50_000_000]; // 50MB value
 
-        let write_result = adapter.write_legacy(
+        let write_result = adapter.write(
+            &writer(),
             PersistenceClass::Cache, // Use ephemeral tier to avoid persistence overhead
             &massive_key,
             &massive_value,
@@ -2282,8 +2366,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
             let key = format!("overflow_key_{i}");
             let value = format!("overflow_value_{i}");
 
-            let write_result =
-                adapter.write_legacy(PersistenceClass::ControlState, &key, value.as_bytes());
+            let write_result = adapter.write(
+                &writer(),
+                PersistenceClass::ControlState,
+                &key,
+                value.as_bytes(),
+            );
 
             // Should handle overflow gracefully with saturating arithmetic
             assert!(
@@ -2327,8 +2415,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         // Write all collision candidates rapidly
         for (i, key) in collision_candidates.iter().enumerate() {
             for class in PersistenceClass::all() {
-                let result =
-                    adapter.write_legacy(*class, key, format!("value_{class}_{i}").as_bytes());
+                let result = adapter.write(
+                    &writer(),
+                    *class,
+                    key,
+                    format!("value_{class}_{i}").as_bytes(),
+                );
 
                 assert!(result.is_ok(), "collision attack should not break storage");
             }
@@ -2367,7 +2459,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         for (i, payload) in json_injection_payloads.iter().enumerate() {
             let key = format!("json_injection_{i}");
 
-            let write_result = adapter.write_legacy(PersistenceClass::Snapshot, &key, payload);
+            let write_result = adapter.write(&writer(), PersistenceClass::Snapshot, &key, payload);
 
             assert!(write_result.is_ok(), "JSON payload should be stored safely");
 
@@ -2405,7 +2497,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
         for (key, value) in &timing_test_entries {
             adapter
-                .write_legacy(PersistenceClass::AuditLog, key, value)
+                .write(&writer(), PersistenceClass::AuditLog, key, value)
                 .expect("audit write should succeed");
         }
 
@@ -2444,7 +2536,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
         for (key, value) in control_char_tests {
             adapter
-                .write_legacy(PersistenceClass::ControlState, key, value)
+                .write(&writer(), PersistenceClass::ControlState, key, value)
                 .expect("control character write should succeed");
         }
 
@@ -2509,7 +2601,8 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
         for i in 0..iterations {
             adapter
-                .write_legacy(
+                .write(
+                    &writer(),
                     PersistenceClass::Cache,
                     &format!("overflow_event_{i}"),
                     b"test",
@@ -2558,7 +2651,8 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         // Write in one order
         for (i, key) in ordering_attack_keys.iter().enumerate() {
             adapter
-                .write_legacy(
+                .write(
+                    &writer(),
                     PersistenceClass::ControlState,
                     key,
                     &format!("value_{i}").as_bytes(),
@@ -2596,7 +2690,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
             // Write data to each class
             adapter
-                .write_legacy(*class, "test_key", b"test_value")
+                .write(&writer(), *class, "test_key", b"test_value")
                 .expect("tier mapping write should succeed");
 
             // Verify read result has correct tier
@@ -2650,7 +2744,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         // Test operations at overflow boundary
         for i in 0..10 {
             let key = format!("overflow_test_{i}");
-            let _ = adapter.write_legacy(PersistenceClass::ControlState, &key, b"test");
+            let _ = adapter.write(&writer(), PersistenceClass::ControlState, &key, b"test");
             let _ = FrankensqliteLegacySystemReadExt::read_legacy(
                 &mut adapter,
                 PersistenceClass::ControlState,
@@ -2660,7 +2754,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
         // Create write failure to test failure counter saturation
         for _ in 0..5 {
-            let _ = adapter.write_legacy(PersistenceClass::AuditLog, "duplicate", b"test");
+            let _ = adapter.write(&writer(), PersistenceClass::AuditLog, "duplicate", b"test");
         }
 
         // Test replay counter overflow
@@ -2676,7 +2770,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         assert_eq!(adapter.replay_mismatches, usize::MAX);
 
         // Adapter should remain functional after overflow
-        let result = adapter.write_legacy(PersistenceClass::Cache, "post_overflow", b"still_works");
+        let result = adapter.write(
+            &writer(),
+            PersistenceClass::Cache,
+            "post_overflow",
+            b"still_works",
+        );
         assert!(result.is_ok());
     }
 
@@ -2699,7 +2798,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
         for (key, value) in &timing_test_entries {
             adapter
-                .write_legacy(PersistenceClass::AuditLog, key, value)
+                .write(&writer(), PersistenceClass::AuditLog, key, value)
                 .expect("audit write should succeed");
         }
 
@@ -2747,7 +2846,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         // Write operations and verify latency measurement handles overflow gracefully
         for i in 0..100 {
             let key = format!("latency_test_{i}");
-            let result = adapter.write_legacy(PersistenceClass::ControlState, &key, b"timing_test");
+            let result = adapter.write(
+                &writer(),
+                PersistenceClass::ControlState,
+                &key,
+                b"timing_test",
+            );
 
             assert!(result.is_ok());
             let latency = result.unwrap().latency_us;
@@ -2791,7 +2895,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
                 "k".repeat(length)
             };
 
-            let result = adapter.write_legacy(PersistenceClass::Cache, &key, b"boundary_test");
+            let result = adapter.write(&writer(), PersistenceClass::Cache, &key, b"boundary_test");
 
             if result.is_ok() {
                 // If write succeeds, verify read works with same key
@@ -2814,7 +2918,8 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         }
 
         // Verify adapter remains functional after boundary testing
-        let normal_result = adapter.write_legacy(PersistenceClass::ControlState, "normal", b"test");
+        let normal_result =
+            adapter.write(&writer(), PersistenceClass::ControlState, "normal", b"test");
         assert!(normal_result.is_ok());
     }
 
@@ -2834,7 +2939,8 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
             let key = format!("timestamp_test_{i}");
 
             // Write with boundary timestamp
-            let result = adapter.write_legacy(
+            let result = adapter.write(
+                &writer(),
                 PersistenceClass::ControlState,
                 &key,
                 format!("timestamp_{timestamp}").as_bytes(),
@@ -2861,7 +2967,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
         // Test edge case: timestamps in edge order
         for class in PersistenceClass::all() {
-            let result = adapter.write_legacy(*class, "edge_ordering", b"test");
+            let result = adapter.write(&writer(), *class, "edge_ordering", b"test");
             assert!(result.is_ok());
         }
 
@@ -2889,30 +2995,47 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
 
         // Generate events with collision-prone details
         for (i, detail_pattern) in collision_prone_details.iter().enumerate() {
-            let key = format!("collision_key_{i}");
+            let key = format!("collision_key_{i}_{detail_pattern}");
 
             // Create different event types to test detail handling
             match i % 3 {
                 0 => {
-                    let _ = adapter.write_legacy(PersistenceClass::ControlState, &key, b"test");
+                    adapter
+                        .write(&writer(), PersistenceClass::ControlState, &key, b"test")
+                        .expect("distinct control key");
                 }
                 1 => {
-                    let _ = adapter.write_legacy(PersistenceClass::AuditLog, &key, b"audit");
+                    adapter
+                        .write(&writer(), PersistenceClass::AuditLog, &key, b"audit")
+                        .expect("distinct audit key");
                 }
                 _ => {
-                    let _ = FrankensqliteLegacySystemReadExt::read_legacy(
+                    let read = FrankensqliteLegacySystemReadExt::read_legacy(
                         &mut adapter,
                         PersistenceClass::ControlState,
                         &key,
                     );
+                    assert!(!read.found);
+                    continue;
                 }
             }
+            let event = adapter.events().last().expect("write event");
+            assert!(event.detail.starts_with(&format!("key={key}, tier=")));
         }
 
         // Force error events to test error detail collision resistance
         for i in 0..5 {
-            let _ =
-                adapter.write_legacy(PersistenceClass::AuditLog, "duplicate_error", b"error_test");
+            let result = adapter.write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "duplicate_error",
+                b"error_test",
+            );
+            if i == 0 {
+                result.expect("fresh audit key");
+            } else {
+                assert!(matches!(result, Err(AdapterError::WriteFailure { .. })));
+            }
         }
 
         // Verify event details remain distinct despite potential collisions
@@ -2954,7 +3077,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         adapter.replay_mismatches = usize::MAX;
 
         // Operations should use saturating_add to prevent wraparound
-        let _ = adapter.write_legacy(PersistenceClass::ControlState, "overflow_test", b"data");
+        let _ = adapter.write(
+            &writer(),
+            PersistenceClass::ControlState,
+            "overflow_test",
+            b"data",
+        );
         assert_eq!(
             adapter.write_count,
             usize::MAX,
@@ -2973,8 +3101,13 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         );
 
         // Force write failure to test failure counter saturation
-        let _ = adapter.write_legacy(PersistenceClass::AuditLog, "duplicate", b"test");
-        let _ = adapter.write_legacy(PersistenceClass::AuditLog, "duplicate", b"tampered");
+        let _ = adapter.write(&writer(), PersistenceClass::AuditLog, "duplicate", b"test");
+        let _ = adapter.write(
+            &writer(),
+            PersistenceClass::AuditLog,
+            "duplicate",
+            b"tampered",
+        );
         assert_eq!(
             adapter.write_failures,
             usize::MAX,
@@ -2999,7 +3132,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         let tampered_data = b"malicious_audit_tamper";
 
         adapter
-            .write_legacy(PersistenceClass::AuditLog, "audit_entry", original_data)
+            .write(
+                &writer(),
+                PersistenceClass::AuditLog,
+                "audit_entry",
+                original_data,
+            )
             .expect("original write should succeed");
 
         // Tamper with stored value to create hash mismatch
@@ -3028,7 +3166,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
             let key = format!("timing_test_{size}");
             let data = vec![0x42; size];
             adapter
-                .write_legacy(PersistenceClass::AuditLog, &key, &data)
+                .write(&writer(), PersistenceClass::AuditLog, &key, &data)
                 .unwrap();
         }
 
@@ -3121,7 +3259,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         ];
 
         for (key, data) in test_data {
-            let write_result = adapter.write_legacy(PersistenceClass::Cache, key, &data);
+            let write_result = adapter.write(&writer(), PersistenceClass::Cache, key, &data);
 
             match write_result {
                 Ok(result) => {
@@ -3158,8 +3296,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
             let small_test_key = format!("boundary_len_{length}");
             let small_test_data = vec![0u8; std::cmp::min(length, 10000)];
 
-            let result =
-                adapter.write_legacy(PersistenceClass::Cache, &small_test_key, &small_test_data);
+            let result = adapter.write(
+                &writer(),
+                PersistenceClass::Cache,
+                &small_test_key,
+                &small_test_data,
+            );
             if result.is_ok() {
                 let read_result = FrankensqliteLegacySystemReadExt::read_legacy(
                     &mut adapter,
@@ -3175,8 +3317,12 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         }
 
         // Verify adapter remains functional after boundary testing
-        let normal_result =
-            adapter.write_legacy(PersistenceClass::ControlState, "post_boundary", b"normal");
+        let normal_result = adapter.write(
+            &writer(),
+            PersistenceClass::ControlState,
+            "post_boundary",
+            b"normal",
+        );
         assert!(normal_result.is_ok(), "adapter should remain functional");
     }
 
@@ -3203,7 +3349,7 @@ mod frankensqlite_adapter_extreme_adversarial_negative_tests {
         for (key, value) in &collision_test_cases {
             // Test across different persistence classes to verify separation
             for class in PersistenceClass::all() {
-                let result = adapter.write_legacy(*class, key, value.as_bytes());
+                let result = adapter.write(&writer(), *class, key, value.as_bytes());
                 assert!(
                     result.is_ok(),
                     "collision test case should be handled safely"

@@ -7853,6 +7853,8 @@ mod tests {
         // 2. Attempt operations that could corrupt state
 
         // Try to add incidents beyond capacity
+        let available_slots =
+            (MAX_INCIDENTS - initial_incident_count).min(MAX_ZONE_STATUS - initial_zone_count);
         for i in initial_incident_count..MAX_INCIDENTS + 10 {
             let test_scope = QuarantineScope {
                 zone_id: format!("zone-corruption-{}", i),
@@ -7861,11 +7863,16 @@ mod tests {
                 reason: format!("corruption test {}", i),
             };
 
-            let _ = mgr.quarantine(
+            let result = mgr.quarantine(
                 &format!("ext-{}", i),
                 &test_scope,
                 &admin_identity(),
                 &test_trace(),
+            );
+            assert_eq!(
+                result.is_ok(),
+                i - initial_incident_count < available_slots,
+                "unexpected quarantine result for zone {i}: {result:?}"
             );
         }
 
@@ -7926,6 +7933,15 @@ mod tests {
         }
 
         // 5. Verify overall state consistency after all attacks
+        assert_eq!(
+            mgr.incident_count(),
+            initial_incident_count + available_slots
+        );
+        assert_eq!(mgr.zones().len(), initial_zone_count + available_slots);
+        assert_eq!(
+            mgr.events().len(),
+            (initial_event_count + available_slots).min(MAX_FLEET_EVENTS)
+        );
         assert!(
             mgr.zones().len() <= MAX_ZONE_STATUS,
             "Zone count should be bounded"

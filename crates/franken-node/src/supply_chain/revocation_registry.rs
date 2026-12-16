@@ -430,8 +430,8 @@ impl RevocationRegistry {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_LOG_ENTRIES, MAX_REVOKED_PER_ZONE, RevocationAudit, RevocationError, RevocationHead,
-        RevocationRegistry, push_bounded,
+        MAX_LOG_ENTRIES, MAX_REVOKED_PER_ZONE, RevocationError, RevocationHead, RevocationRegistry,
+        push_bounded,
     };
 
     fn head(zone: &str, seq: u64, artifact: &str) -> RevocationHead {
@@ -1521,6 +1521,7 @@ mod revocation_registry_comprehensive_negative_tests {
         // Verify audit trail consistency under concurrent operations
         let successful_operations = results.values().filter(|r| r.is_ok()).count();
         let failed_operations = results.values().filter(|r| r.is_err()).count();
+        assert_eq!(failed_operations, 0, "each zone advances in sequence");
 
         // Each successful operation should have generated an audit entry
         assert!(reg.audits.len() >= successful_operations.min(MAX_AUDIT_ENTRIES));
@@ -1973,6 +1974,8 @@ mod revocation_registry_comprehensive_negative_tests {
         }
 
         // Verify state remains consistent after errors
+        assert_eq!(error_count, 4);
+        assert_eq!(reg.canonical_log().len(), initial_log_len);
         assert_eq!(
             reg.current_head("consistent-zone-a").unwrap(),
             initial_zone_a_head,
@@ -2002,10 +2005,8 @@ mod revocation_registry_comprehensive_negative_tests {
                 .unwrap_or(true)
         );
 
-        // Some operations may have succeeded (e.g., auto-zone creation with valid data)
-        // but overall state should remain coherent
-        assert!(reg.total_revocations() >= initial_revocations);
-        assert!(reg.zone_count() >= 2); // At least the two original zones
+        assert_eq!(reg.total_revocations(), initial_revocations);
+        assert_eq!(reg.zone_count(), 2);
 
         // Audit trail should reflect error attempts (rejections are audited)
         assert!(reg.audits.len() >= initial_audit_len);

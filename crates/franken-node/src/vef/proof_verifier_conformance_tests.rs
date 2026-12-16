@@ -12,7 +12,6 @@ use super::proof_verifier::*;
 // `push_bounded` is `pub(crate)` at the crate root (crate::push_bounded); the glob
 // `use super::proof_verifier::*` does not re-export it, so import it directly.
 use crate::push_bounded;
-use std::collections::BTreeMap;
 
 const NOW: u64 = 1_701_000_000_000; // Base timestamp for tests
 const VERY_OLD_TIME: u64 = 1_000_000_000_000; // Very old timestamp
@@ -130,6 +129,19 @@ fn test_freshness_boundary_conditions() {
         .find(|e| e.reason.contains("future"))
         .unwrap();
     assert!(!freshness_evidence.satisfied);
+
+    for (timestamp, reason) in [(VERY_OLD_TIME, "age"), (FUTURE_TIME, "future")] {
+        proof.generated_at_millis = timestamp;
+        let (decision, evidence) = verifier
+            .validate_proof(&proof, &predicate, NOW, "test")
+            .expect("valid proof structure");
+        assert!(matches!(decision, TrustDecision::Deny(_)));
+        assert!(
+            evidence
+                .iter()
+                .any(|e| !e.satisfied && e.reason.contains(reason))
+        );
+    }
 }
 
 /// Test integer overflow scenarios in time calculations

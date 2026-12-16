@@ -1093,7 +1093,6 @@ fn push_bounded<T>(vec: &mut Vec<T>, item: T, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock_utils::try_lock;
 
     fn make_tracker() -> ObligationTracker {
         ObligationTracker::with_leak_timeout(5)
@@ -2166,6 +2165,11 @@ pub mod conformance {
             .try_reserve(flow.clone(), vec![], 1003, "budget-3")
             .unwrap();
         assert_eq!(tracker.count_in_state(ObligationState::Reserved), 2);
+        for (id, trace) in [(&id2, "budget-2"), (&id3, "budget-3")] {
+            let obligation = tracker.get_obligation(id).expect("reservation retained");
+            assert_eq!(obligation.state, ObligationState::Reserved);
+            assert_eq!(obligation.trace_id, trace);
+        }
     }
 
     /// Conformance: INV-OBL-DROP-SAFE automatic rollback
@@ -2821,8 +2825,13 @@ pub mod conformance {
         // Scan at timestamp that would cause overflow in duration calculation
         let scan_result = overflow_tracker.run_leak_scan(1000, "past-timestamp");
 
-        // Should handle past timestamps gracefully (no underflow panics)
-        assert!(scan_result.scanned >= 0);
+        // A scan before the reservation cannot expire it.
+        assert_eq!(scan_result.scanned, 1);
+        assert_eq!(scan_result.leaked, 0);
+        assert_eq!(
+            overflow_tracker.get_obligation(&id).unwrap().state,
+            ObligationState::Reserved
+        );
     }
 
     /// Negative test: Capacity bypass attempts and budget manipulation
@@ -2956,6 +2965,7 @@ pub mod conformance {
             long_trace.as_str(),
         ];
 
+        let mut reserved_count = 0;
         for (i, malicious_trace) in malicious_trace_ids.iter().enumerate() {
             let id = match tracker.reserve(
                 ObligationFlow::Publish,
@@ -2966,6 +2976,7 @@ pub mod conformance {
                 Ok(id) => id,
                 Err(_) => continue, // Trace ID rejection is acceptable
             };
+            reserved_count += 1;
 
             // Generate audit records with potentially malicious data
             let action_result = if i % 2 == 0 {
@@ -3000,9 +3011,10 @@ pub mod conformance {
         let malicious_scan_trace = format!("scan\u{202e}evil\u{0000}{}", "x".repeat(5000));
         let scan_result = tracker.run_leak_scan(5000, &malicious_scan_trace);
 
-        // Scan should complete without corruption
-        assert!(scan_result.scanned >= 0);
-        assert!(scan_result.leaked >= 0);
+        // No accepted reservation has reached the default timeout yet.
+        assert_eq!(scan_result.scanned, reserved_count);
+        assert_eq!(scan_result.leaked, 0);
+        assert!(scan_result.leaked_ids.is_empty());
 
         // Verify tracker remains functional after audit corruption attempts
         let final_id = tracker.reserve(ObligationFlow::Fencing, vec![255], 6000, "final-test");
@@ -3077,8 +3089,12 @@ pub mod conformance {
         assert_eq!(committed_count + rolled_back_count, flood_obligations.len());
         assert_eq!(tracker.count_in_state(ObligationState::Reserved), 0);
 
-        // Test memory efficiency after flooding
+        // A post-flood scan should account for all terminal obligations.
+        let scan = tracker.run_leak_scan(u64::MAX, "post-flood");
+        assert_eq!(scan.scanned, flood_obligations.len());
+        assert_eq!(scan.leaked, 0);
         let oracle_report = tracker.generate_leak_oracle_report();
-        assert!(oracle_report.total_scans >= 0); // Should remain functional
+        assert_eq!(oracle_report.total_scans, 1);
+        assert_eq!(oracle_report.total_leaks, 0);
     }
 }

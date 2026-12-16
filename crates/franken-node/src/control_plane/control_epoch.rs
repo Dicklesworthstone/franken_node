@@ -1707,22 +1707,15 @@ mod tests {
             "Boundary conversion should be accurate"
         );
 
-        // Demonstrate unsafe vs safe casting with simulated overflow
-        let large_size: usize = (u32::MAX as usize).saturating_add(1);
-
-        // Unsafe casting (what NOT to do in production)
-        let unsafe_cast = large_size as u64;
-        // On 64-bit systems, this would work, but on 32-bit it could truncate
-
-        // Safe casting (what SHOULD be done)
-        let safe_cast = u64::try_from(large_size);
-        assert!(
-            safe_cast.is_ok(),
-            "u64 should handle large usize values safely"
-        );
-
-        // Production code should use: u32::try_from(field.len()).unwrap_or(u32::MAX) as u64 ✓
-        // NOT: field.len() as u64 ✗ (potential truncation) or u64::try_from().unwrap_or(u64::MAX) ✗ (DoS risk)
+        // Adding one saturates on 32-bit targets and reaches 2^32 on wider targets.
+        let large_size = boundary_len.saturating_add(1);
+        let expected = if usize::BITS > u32::BITS {
+            1_u64 << 32
+        } else {
+            safe_boundary_cast
+        };
+        assert_eq!(large_size as u64, expected);
+        assert_eq!(u64::try_from(large_size), Ok(expected));
     }
 
     #[test]

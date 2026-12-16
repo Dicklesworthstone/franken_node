@@ -1645,7 +1645,7 @@ mod correctness_envelope_comprehensive_negative_tests {
                 old_value: serde_json::json!((0..50000).collect::<Vec<i32>>()),
                 new_value: serde_json::json!(
                     (0..50000)
-                        .map(|i| format!("item_{}", "x".repeat(100)))
+                        .map(|_| format!("item_{}", "x".repeat(100)))
                         .collect::<Vec<_>>()
                 ),
             },
@@ -1697,7 +1697,7 @@ mod correctness_envelope_comprehensive_negative_tests {
         ];
 
         for section_str in edge_case_sections {
-            let section = SectionId::new(section_str.clone());
+            let section = SectionId::new(section_str);
             assert_eq!(section.as_str(), section_str);
             assert_eq!(format!("{}", section), section_str);
 
@@ -1800,7 +1800,7 @@ mod correctness_envelope_comprehensive_negative_tests {
 #[cfg(test)]
 mod correctness_envelope_additional_negative_path_tests {
     use super::*;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::thread;
 

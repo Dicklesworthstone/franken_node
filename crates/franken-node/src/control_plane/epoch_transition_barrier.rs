@@ -1175,7 +1175,7 @@ mod tests {
     use super::{
         AbortReason, BarrierCommitOutcome, BarrierConfig, BarrierError, BarrierPhase,
         DEFAULT_BARRIER_TIMEOUT_MS, DEFAULT_DRAIN_TIMEOUT_MS, DrainAck, EpochTransitionBarrier,
-        MAX_TRANSCRIPT_ENTRIES, SCHEMA_VERSION, error_codes, event_codes, push_bounded,
+        SCHEMA_VERSION, error_codes, event_codes, push_bounded,
     };
     use crate::control_plane::control_epoch::ControlEpoch;
     use crate::security::constant_time;
@@ -2319,11 +2319,10 @@ mod tests {
 #[cfg(test)]
 mod epoch_transition_barrier_comprehensive_negative_tests {
     use super::{
-        AbortReason, BarrierCommitOutcome, BarrierConfig, BarrierError, BarrierPhase, DrainAck,
-        EpochTransitionBarrier, MAX_BARRIER_HISTORY, MAX_TRANSCRIPT_ENTRIES, SCHEMA_VERSION,
-        error_codes, event_codes, push_bounded,
+        AbortReason, BarrierConfig, BarrierPhase, DrainAck, EpochTransitionBarrier,
+        MAX_BARRIER_HISTORY, MAX_TRANSCRIPT_ENTRIES, SCHEMA_VERSION, error_codes, event_codes,
+        push_bounded,
     };
-    use std::collections::HashMap;
 
     /// Negative test: Unicode injection and encoding attacks in barrier identifiers
     #[test]

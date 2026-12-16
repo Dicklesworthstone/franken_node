@@ -1,7 +1,7 @@
 //! Manual performance test for canonical encoding optimization
 
 use super::to_canonical_json;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Generate complex nested JSON for performance testing
 fn generate_complex_trust_card() -> Value {

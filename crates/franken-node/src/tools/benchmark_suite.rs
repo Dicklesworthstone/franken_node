@@ -3381,7 +3381,6 @@ pub fn execute_triad_benchmark_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
     use std::collections::BTreeMap;
 
     fn fixture_samples(value: f64) -> Vec<RawMeasurement> {
@@ -5104,6 +5103,7 @@ mod tests {
         let original_len = large_vec.len();
         push_bounded(&mut large_vec, 99999, 3);
         assert_eq!(large_vec.len(), 3);
+        assert_eq!(large_vec[0] as usize, original_len - 2);
         assert_eq!(*large_vec.last().unwrap(), 99999);
 
         // Test capacity larger than current size

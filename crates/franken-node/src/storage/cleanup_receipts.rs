@@ -647,7 +647,7 @@ impl std::fmt::Display for CleanupMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::cleanup_executor::{CleanupOperation, CleanupSummary};
+    use crate::ops::cleanup_executor::CleanupSummary;
     use tempfile::TempDir;
 
     fn create_test_receipt(receipt_id: &str, actor: &str, mode: CleanupMode) -> CleanupReceipt {

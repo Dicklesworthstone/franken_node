@@ -734,7 +734,6 @@ impl TrustFabricFleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
 
     fn default_config() -> TrustFabricConfig {
         TrustFabricConfig::default()

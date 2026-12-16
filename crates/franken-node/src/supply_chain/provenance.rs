@@ -2476,7 +2476,6 @@ mod tests {
     #[test]
     fn negative_canonical_json_handles_problematic_value_types() {
         // Test that problematic serde_json::Value types are handled
-        use crate::security::constant_time;
         use serde_json::{Map, Value};
 
         // Create deeply nested JSON structure

@@ -835,7 +835,6 @@ impl RollbackResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
 
     fn make_snapshot(version: &str) -> StateSnapshot {
         let mut config = BTreeMap::new();

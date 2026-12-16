@@ -439,7 +439,6 @@ impl ComplianceEvidenceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
 
     fn ts(n: u32) -> String {
         format!("2026-01-{n:02}T00:00:00Z")

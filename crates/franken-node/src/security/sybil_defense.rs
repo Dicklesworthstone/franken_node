@@ -850,7 +850,6 @@ fn _assert_send_sync() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock_utils::try_lock;
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -2314,8 +2313,6 @@ mod sybil_defense_negative_path_tests {
                 timestamp_ms: 1_700_000_000 + (i as u64),
             });
         }
-
-        let start_memory = std::mem::size_of_val(&massive_signals);
 
         // Process massive batch - should not crash or exhaust memory
         let result = pipeline.process_signals(&massive_signals, 1_700_000_000);
