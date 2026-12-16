@@ -2,7 +2,12 @@
   "bead_id": "bd-3k9t",
   "section": "bootstrap",
   "title": "Foundation e2e scripts with structured log bundles",
-  "generated_at_utc": "2026-02-22T02:28:00Z",
+  "generated_at_utc": "2026-12-16T05:58:40Z",
+  "live_binary": {
+    "franken_node_commit": "d6929765dbe7ecbdc64a37bb12f137b056dc05d3",
+    "franken_engine_commit": "59d07c113ff09cf2e6b994140c65f8566bed027c",
+    "sha256": "d71ae43cc48375408791fc2a106fc87d4b053b880590ac967b56a352658de086"
+  },
   "status": "implemented_with_baseline_quality_debt",
   "implementation": {
     "harness_script": "tests/e2e/foundation_bootstrap_suite.sh",
@@ -15,11 +20,11 @@
     "bundle_path": "artifacts/section_bootstrap/bd-3k9t/foundation_e2e_bundle.json",
     "log_path": "artifacts/section_bootstrap/bd-3k9t/foundation_e2e_log.jsonl",
     "verdict": "PASS",
-    "stage_count": 6,
-    "pass_count": 6,
+    "stage_count": 7,
+    "pass_count": 7,
     "fail_count": 0,
     "coverage": {
-      "clean": 4,
+      "clean": 5,
       "degraded": 1,
       "drifted": 1
     },
@@ -28,7 +33,7 @@
       "config": true,
       "init": true,
       "doctor": true,
-      "transplant_integrity": true
+      "source_integrity": true
     }
   },
   "verifier_results": {
@@ -39,7 +44,7 @@
       "checks_total": 16
     },
     "self_test": {
-      "command": "python3 scripts/check_foundation_e2e_bundle.py --self-test",
+      "command": "python3 -O scripts/check_foundation_e2e_bundle.py --self-test",
       "status": "pass",
       "exit_code": 0,
       "artifact": "artifacts/section_bootstrap/bd-3k9t/check_self_test.txt"
@@ -52,6 +57,7 @@
     }
   },
   "rch_quality": {
+    "recorded_at_utc": "2026-02-22T02:28:00Z",
     "commands": [
       {
         "name": "cargo fmt --check",
@@ -79,7 +85,8 @@
     ]
   },
   "notes": [
-    "Foundation harness + verifier stack is green for bd-3k9t scope.",
-    "Workspace-wide cargo fmt/check/clippy failures are baseline debt outside bd-3k9t scope."
+    "The source tests use local Git inputs. Run help, init profile resolution and doctor exercised the installed binary.",
+    "With a missing executable, three stages failed and the verifier rejected the bundle.",
+    "The RCH section preserves the original February compiler results. No release qualification follows from the harness."
   ]
 }

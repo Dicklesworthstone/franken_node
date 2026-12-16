@@ -1,1 +1,1 @@
-self_test passed: 9 checks
+self_test passed: 16 checks and missing-command rejection

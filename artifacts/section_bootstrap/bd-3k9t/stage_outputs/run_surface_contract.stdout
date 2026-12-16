@@ -1,0 +1,53 @@
+Run app under policy-governed runtime controls
+
+Usage: franken-node run [OPTIONS] [APP_PATH] [-- <APP_ARGS>...]
+
+Arguments:
+  [APP_PATH]     Path to the application entry point. Required by the handler (not clap) so `--json` failures emit `franken-node/run-error-cli/v1` instead of a human clap error [default: ""]
+  [APP_ARGS]...  Arguments for the program itself, after `--` (`franken-node run app.js -- a b`). They become `process.argv[2..]` where the policy lets the program read `process.argv` (bd-my9hk)
+
+Options:
+      --package-bin <NAME>
+          Run the named package.json bin from a local package directory
+      --policy <POLICY>
+          Override the configured runtime profile. When omitted, use FRANKEN_NODE_PROFILE, the config file's profile, or balanced by default
+      --json
+          Emit a machine-readable trust pre-flight report. Early failures emit `franken-node/run-error-cli/v1` then exit 1. A blocked preflight prints the preflight JSON then exits 1 without a second human Error line
+      --console-only
+          Emit only the guest program's console output (stdout/stderr) and its exit code, suppressing the appended run-receipt summary and host-effect-ledger lines. For output-sensitive consumers such as the lockstep harness, where appended runtime metadata would register as behavioral divergence against reference runtimes (bd-zi9hj). Policy gates, receipts, and quarantine behavior are unchanged
+      --structured-logs-jsonl
+          Emit structured diagnostic log events as JSONL to stderr
+      --trace-id <TRACE_ID>
+          Stable trace ID for correlating run events [default: run-execution]
+      --config <CONFIG>
+          Config file override
+      --runtime <RUNTIME>
+          Runtime selection. Profile-governed run accepts auto or franken-engine; node and bun fail closed because they cannot enforce engine capabilities
+      --engine-bin <ENGINE_BIN>
+          Explicit franken_engine binary path or command name
+      --compat-preflight
+          Run the canonical first-tranche compat-op oracle before execution
+      --capture-replay
+          Retain the bounded module source graph, supplied arguments, process-metadata grant, and raw host-I/O results for offline native re-execution with `incident replay --execute`. Freezes supported module routes before execution unless runtime.frozen_modules is explicitly false for an entry-only capture. Captured data may contain application secrets. Supports completed native runs, certified uncaught-exception prefixes, and finalized capability-denial/instruction-budget stops; the original run's exit status is retained. Set runtime.capture_replay = true in configuration to enable capture for ordinary runs and deployments without repeating this flag
+      --frozen-modules
+          Freeze supported statically bounded import/require routes and source bytes before native execution. Supports require, import, reexport and import() for the engine's native builtin providers, including crypto, zlib, buffer, events, path, util, assert, module, timers and streams. Importing a provider does not grant additional operation capabilities. Immutable lexically scoped const request strings and finite string choices are supported. Unbounded loads, unsupported builtins and uncaptured routes are refused. With --capture-replay, the authenticated source graph is retained for closed-world offline replay
+      --script
+          Run JavaScript as a standalone ECMAScript Script in the native engine. Top-level var and function declarations use the global environment. This implies frozen modules and omits the CommonJS wrapper
+      --frozen-module-symlinks[=<FROZEN_MODULE_SYMLINKS>]
+          Allow project-contained relative symlinks, including npm/Bun workspace links, when frozen modules are enabled by flag or configuration. Absolute links, paths outside the project and link cycles remain refused. Pass --frozen-module-symlinks=false to override an enabled configuration [possible values: true, false]
+      --frozen-module-graph-hash <SHA256>
+          Require the captured frozen module graph to match an independently retained sha256:<64 lowercase hex digits> commitment before evaluation. Requires frozen modules enabled by flag or config; grants no authority
+      --registry-artifact <MANIFEST>
+          Authenticate a frozen source graph against a published local registry artifact manifest. The artifact must contain a source capsule produced by verify source-graph --write-source-capsule. Requires --publisher-public-key and frozen modules. Grants no capabilities, resources or lifecycle status
+      --publisher-public-key <KEY>
+          Independently retained Ed25519 publisher public key outside the guest project. Used only with --registry-artifact; the artifact's embedded key is never a trust anchor. Accepts the standard verification key formats
+  -C, --conditions <MODULE_CONDITIONS>
+          Add a package exports/imports condition (repeatable). Normal node and import/require conditions remain active. When supplied, these values replace runtime.module_conditions from configuration or the environment. Applies to ordinary and frozen native module loading
+      --grant-output <FILE>
+          Allow a single project-relative output file on Unix (repeatable). Its parent must exist. Either output option replaces BOTH configured write lists for this native invocation. Lockstep requires --compare-filesystem
+      --grant-output-root <DIR>
+          Allow writes within an existing project-relative output directory (repeatable). Combine with --grant-output to select files as well. Applies to the native runtime only, including its loaded dependencies
+  -h, --help
+          Print help
+  -V, --version
+          Print version

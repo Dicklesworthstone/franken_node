@@ -39,6 +39,43 @@ class BootstrapFoundationGateTests(unittest.TestCase):
         self.assertEqual(report["summary"]["failing_checks"], 0)
         self.assertEqual(report["summary"]["failing_dimensions"], [])
 
+    def test_source_bootstrap_cannot_be_covered_by_the_retired_snapshot_summary(self):
+        for field, value in (
+            ("stage_count", 6), ("pass_count", 6), ("fail_count", 1),
+            ("coverage", {"clean": 4, "degraded": 1, "drifted": 1}),
+            ("required_journeys", {"run": True, "config": True, "init": True,
+                                   "doctor": True, "transplant_integrity": True}),
+        ):
+            with self.subTest(field=field):
+                payloads = self.mod._sample_payloads_green()
+                payloads["k9_summary"][field] = value
+                report = self.mod.evaluate_payloads(payloads)
+                self.assertEqual(report["verdict"], "FAIL")
+                self.assertIn("e2e", report["summary"]["failing_dimensions"])
+
+    def test_saved_foundation_report_matches_actual_run_evidence(self):
+        current = self.mod.load_inputs_from_files()
+        self.assertNotIn("k9_report", current["parse_errors"])
+        self.assertEqual(current["k9_report"]["verdict"], "PASS")
+
+    def test_pass_counts_require_individual_checks(self):
+        for fault in ("missing", "empty", "wrong_type", "failed", "duplicate"):
+            with self.subTest(fault=fault):
+                payloads = self.mod.load_inputs_from_files()
+                contract = payloads["n9r_contract"]
+                if fault == "missing":
+                    del contract["checks"]
+                elif fault == "empty":
+                    contract.update(checks_passed=0, checks_total=0, checks=[])
+                elif fault == "wrong_type":
+                    contract["checks_passed"] = str(contract["checks_total"])
+                elif fault == "failed":
+                    contract["checks"][0]["passed"] = False
+                else:
+                    contract["checks"][0] = contract["checks"][-1]
+                report = self.mod.evaluate_payloads(payloads)
+                self.assertIn("unit_evidence", report["summary"]["failing_dimensions"])
+
     def test_partial_payload_fails_closed(self):
         report = self.mod.evaluate_payloads(self.mod._sample_payloads_partial(), trace_id="trace-test-partial")
         self.assertEqual(report["verdict"], "FAIL")

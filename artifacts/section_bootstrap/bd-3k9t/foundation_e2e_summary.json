@@ -1,29 +1,30 @@
 {
   "bead_id": "bd-3k9t",
   "coverage": {
-    "clean": 4,
+    "clean": 5,
     "degraded": 1,
     "drifted": 1
   },
   "fail_count": 0,
   "missing_stage_ids": [],
-  "pass_count": 6,
+  "pass_count": 7,
   "required_journeys": {
     "config": true,
     "doctor": true,
     "init": true,
     "run": true,
-    "transplant_integrity": true
+    "source_integrity": true
   },
   "schema_version": "bootstrap-foundation-e2e-v1",
-  "stage_count": 6,
+  "stage_count": 7,
   "stage_order": [
     "run_surface_contract",
     "config_profile_resolution",
     "init_profile_bootstrap",
     "doctor_command_diagnostics",
-    "transplant_verify_missing_snapshot",
-    "transplant_drift_probe_missing_snapshot"
+    "source_verify_clean",
+    "source_verify_missing_sibling",
+    "source_lockfile_drift"
   ],
   "suite": "foundation_bootstrap_suite",
   "trace_id": "trace-bd-3k9t-foundation-e2e",

@@ -9,17 +9,30 @@
     "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json",
     "artifacts/section_bootstrap/bd-32e/init_snapshots.json",
     "artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json",
-    "transplant/TRANSPLANT_LOCKFILE.sha256",
-    "transplant/transplant_manifest.txt"
+    "config/franken_node.profile_examples.toml",
+    "scripts/bootstrap_source.sh",
+    "scripts/lockfile_drift_guard.py",
+    "tests/test_source_bootstrap.py",
+    "tests/test_transplant_lockfile_scripts.py"
   ],
+  "replay_sha256": {
+    "artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json": "4de8001af48343a82a58cea22ef8bdc3b15aeb9b11f9b150ee70828b0ac846ec",
+    "artifacts/section_bootstrap/bd-32e/init_snapshots.json": "7b75fcbb697648e695223df59e272792c1598a56aa7d85758d7e760d82428a87",
+    "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json": "f7525556d177f0645361db180df7733813efb79d20e40cd00e7160f1623ed751",
+    "config/franken_node.profile_examples.toml": "a5659bbed9c95bef9be806ac61a4ec4e858ee28faffce4222f9ffae5150fe482",
+    "scripts/bootstrap_source.sh": "1f662866c34dd85e72e7979aee0b6a7b5f664f0cfaf0080e20944763ada8d504",
+    "scripts/lockfile_drift_guard.py": "e32147ab8625bc432b067671409c6a5b6d6929ce912bb257f0c85fb8f01af225",
+    "tests/test_source_bootstrap.py": "22bcc5715e0e0a0d74ab30a2452020ec8b4a984b511d7481630a7afebca475ef",
+    "tests/test_transplant_lockfile_scripts.py": "9dfbd5869d23a3227ae15f9470fdf8bac55666895daa2f0f54046ebc72ca6576"
+  },
   "schema_version": "bootstrap-e2e-bundle-v1",
   "stage_results": [
     {
       "actual_exit": 0,
       "category": "clean",
-      "command": "python3 -c \"from pathlib import Path; s=Path('crates/franken-node/src/cli.rs').read_text(encoding='utf-8'); raise SystemExit(0 if 'Run(RunArgs)' in s else 1)\"",
+      "command": "grep -Fq \"Run(RunArgs)\" crates/franken-node/src/cli.rs && \"${FRANKEN_NODE_BIN:-target/debug/franken-node}\" run --help",
       "expected_exit": 0,
-      "expected_pattern": null,
+      "expected_pattern": "^Usage: franken-node run ",
       "pattern_matched": true,
       "stage_id": "run_surface_contract",
       "status": "pass",
@@ -63,56 +76,69 @@
       "stdout_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/doctor_command_diagnostics.stdout"
     },
     {
-      "actual_exit": 2,
-      "category": "degraded",
-      "command": "transplant/verify_lockfile.sh --json",
-      "expected_exit": 2,
-      "expected_pattern": "Snapshot directory not found",
+      "actual_exit": 0,
+      "category": "clean",
+      "command": "python3 -m unittest -v tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_passes_on_clean_snapshot",
+      "expected_exit": 0,
+      "expected_pattern": "^OK$",
       "pattern_matched": true,
-      "stage_id": "transplant_verify_missing_snapshot",
+      "stage_id": "source_verify_clean",
       "status": "pass",
-      "stderr_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/transplant_verify_missing_snapshot.stderr",
-      "stdout_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/transplant_verify_missing_snapshot.stdout"
+      "stderr_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/source_verify_clean.stderr",
+      "stdout_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/source_verify_clean.stdout"
     },
     {
-      "actual_exit": 2,
-      "category": "drifted",
-      "command": "transplant/drift_detect.sh --json",
-      "expected_exit": 2,
-      "expected_pattern": "Not found:",
+      "actual_exit": 0,
+      "category": "degraded",
+      "command": "python3 -m unittest -v tests.test_source_bootstrap.SourceBootstrapTests.test_missing_verify_only_dependency_does_not_start_a_checkout",
+      "expected_exit": 0,
+      "expected_pattern": "^OK$",
       "pattern_matched": true,
-      "stage_id": "transplant_drift_probe_missing_snapshot",
+      "stage_id": "source_verify_missing_sibling",
       "status": "pass",
-      "stderr_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/transplant_drift_probe_missing_snapshot.stderr",
-      "stdout_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/transplant_drift_probe_missing_snapshot.stdout"
+      "stderr_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/source_verify_missing_sibling.stderr",
+      "stdout_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/source_verify_missing_sibling.stdout"
+    },
+    {
+      "actual_exit": 0,
+      "category": "drifted",
+      "command": "python3 -m unittest -v tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_reports_mismatch_missing_and_extra",
+      "expected_exit": 0,
+      "expected_pattern": "^OK$",
+      "pattern_matched": true,
+      "stage_id": "source_lockfile_drift",
+      "status": "pass",
+      "stderr_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/source_lockfile_drift.stderr",
+      "stdout_path": "artifacts/section_bootstrap/bd-3k9t/stage_outputs/source_lockfile_drift.stdout"
     }
   ],
   "summary": {
     "bead_id": "bd-3k9t",
     "coverage": {
-      "clean": 4,
+      "clean": 5,
       "degraded": 1,
       "drifted": 1
     },
     "fail_count": 0,
     "missing_stage_ids": [],
-    "pass_count": 6,
+    "pass_count": 7,
     "required_journeys": {
       "config": true,
       "doctor": true,
       "init": true,
       "run": true,
-      "transplant_integrity": true
+      "source_integrity": true
     },
     "schema_version": "bootstrap-foundation-e2e-v1",
-    "stage_count": 6,
+    "stage_count": 7,
     "stage_order": [
       "run_surface_contract",
       "config_profile_resolution",
       "init_profile_bootstrap",
       "doctor_command_diagnostics",
-      "transplant_verify_missing_snapshot",
-      "transplant_drift_probe_missing_snapshot"
+      "source_verify_clean",
+      "source_verify_missing_sibling",
+      "source_lockfile_drift"
     ],
     "suite": "foundation_bootstrap_suite",
     "trace_id": "trace-bd-3k9t-foundation-e2e",

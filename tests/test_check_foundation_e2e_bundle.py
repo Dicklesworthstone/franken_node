@@ -30,7 +30,7 @@ class FoundationBundleCheckerTests(unittest.TestCase):
     def test_run_checks_shape(self):
         report = self.checker.run_checks()
         self.assertEqual(report["bead"], "bd-3k9t")
-        self.assertIn(report["verdict"], {"PASS", "FAIL"})
+        self.assertEqual(report["verdict"], "PASS", report["checks"])
         self.assertIn("summary", report)
         self.assertIsInstance(report["checks"], list)
         self.assertGreater(len(report["checks"]), 6)
@@ -43,70 +43,60 @@ class FoundationBundleCheckerTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIsNone(payload)
 
+    def evidence(self):
+        summary = json.loads(self.checker.SUMMARY_JSON.read_bytes())
+        bundle = json.loads(self.checker.BUNDLE_JSON.read_bytes())
+        logs = [json.loads(line) for line in self.checker.LOG_JSONL.read_bytes().splitlines()]
+        return summary, bundle, logs
+
+    def rejected(self, *inputs):
+        return {c["id"] for c in self.checker._evaluate(*inputs) if not c["pass"]}
+
     def test_evaluate_detects_missing_stage(self):
-        summary = {
-            "bead_id": "bd-3k9t",
-            "verdict": "PASS",
-            "coverage": {"clean": 1, "degraded": 1, "drifted": 1},
-        }
-        bundle = {
-            "stage_results": [
-                {
-                    "stage_id": "run_surface_contract",
-                    "stdout_path": "tests/e2e/foundation_bootstrap_suite.sh",
-                    "stderr_path": "tests/e2e/foundation_bootstrap_suite.sh",
-                }
-            ],
-            "replay_inputs": [
-                "transplant/TRANSPLANT_LOCKFILE.sha256",
-                "transplant/transplant_manifest.txt",
-                "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json",
-                "artifacts/section_bootstrap/bd-32e/init_snapshots.json",
-                "artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json",
-            ],
-        }
-        logs = [
-            {"event_code": "FB-E2E-001", "trace_id": "t"},
-            {"event_code": "FB-E2E-010", "trace_id": "t"},
-            {"event_code": "FB-E2E-020", "trace_id": "t"},
-            {"event_code": "FB-E2E-099", "trace_id": "t"},
-        ]
-        checks = self.checker._evaluate(summary, bundle, logs)
-        required = next(c for c in checks if c["id"] == "FBE2E-REQUIRED-STAGES")
-        self.assertFalse(required["pass"])
+        for fault in ("missing", "duplicate", "reordered"):
+            with self.subTest(fault=fault):
+                summary, bundle, logs = self.evidence()
+                stages = bundle["stage_results"]
+                if fault == "missing":
+                    stages.pop()
+                elif fault == "duplicate":
+                    stages[-1] = stages[-2]
+                else:
+                    stages.reverse()
+                self.assertIn("FBE2E-REQUIRED-STAGES", self.rejected(summary, bundle, logs))
 
     def test_evaluate_detects_bad_coverage(self):
-        summary = {
-            "bead_id": "bd-3k9t",
-            "verdict": "PASS",
-            "coverage": {"clean": 2, "degraded": 0, "drifted": 1},
-        }
-        bundle = {
-            "stage_results": [
-                {
-                    "stage_id": sid,
-                    "stdout_path": "tests/e2e/foundation_bootstrap_suite.sh",
-                    "stderr_path": "tests/e2e/foundation_bootstrap_suite.sh",
-                }
-                for sid in self.checker.REQUIRED_STAGE_IDS
-            ],
-            "replay_inputs": [
-                "transplant/TRANSPLANT_LOCKFILE.sha256",
-                "transplant/transplant_manifest.txt",
-                "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json",
-                "artifacts/section_bootstrap/bd-32e/init_snapshots.json",
-                "artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json",
-            ],
-        }
-        logs = [
-            {"event_code": "FB-E2E-001", "trace_id": "t"},
-            {"event_code": "FB-E2E-010", "trace_id": "t"},
-            {"event_code": "FB-E2E-020", "trace_id": "t"},
-            {"event_code": "FB-E2E-099", "trace_id": "t"},
-        ]
-        checks = self.checker._evaluate(summary, bundle, logs)
-        coverage = next(c for c in checks if c["id"] == "FBE2E-COVERAGE")
-        self.assertFalse(coverage["pass"])
+        for value in (0, 2, True, "1", None):
+            with self.subTest(value=value):
+                summary, bundle, logs = self.evidence()
+                summary["coverage"]["degraded"] = value
+                self.assertIn("FBE2E-COVERAGE", self.rejected(summary, bundle, logs))
+
+    def test_pass_summary_does_not_hide_unexecuted_source_probes(self):
+        for key, value in (
+            ("command", "true"), ("expected_exit", 127), ("actual_exit", 127),
+            ("actual_exit", False), ("status", "skipped"), ("pattern_matched", False),
+            ("expected_pattern", ""), ("category", "clean"),
+        ):
+            with self.subTest(field=key, value=value):
+                summary, bundle, logs = self.evidence()
+                bundle["stage_results"][-1][key] = value
+                self.assertIn("FBE2E-REQUIRED-STAGES", self.rejected(summary, bundle, logs))
+
+    def test_replay_requires_exact_files_and_correlated_events(self):
+        summary, bundle, logs = self.evidence()
+        bundle["replay_inputs"][-1] = bundle["replay_inputs"][0]
+        bundle["stage_results"][-1]["stderr_path"] = "tests/e2e/foundation_bootstrap_suite.sh"
+        logs[1]["trace_id"] = "different"
+        logs[-2]["status"] = "fail"
+        self.assertEqual(self.rejected(summary, bundle, logs), {
+            "FBE2E-REPLAY-INPUTS", "FBE2E-STAGE-ARTIFACTS", "FBE2E-TRACE-ID", "FBE2E-EVENT-CODES",
+        })
+
+    def test_existing_replay_input_with_a_different_digest_is_refused(self):
+        summary, bundle, logs = self.evidence()
+        bundle["replay_sha256"]["config/franken_node.profile_examples.toml"] = "0" * 64
+        self.assertEqual(self.rejected(summary, bundle, logs), {"FBE2E-REPLAY-INPUTS"})
 
     def test_log_jsonl_loader(self):
         with tempfile.TemporaryDirectory() as tmpdir:

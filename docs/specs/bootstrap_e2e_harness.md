@@ -4,14 +4,18 @@
 
 `tests/e2e/foundation_bootstrap_suite.sh` provides a deterministic foundation-level E2E harness for bootstrap workflows and structured evidence generation.
 
-The harness aggregates:
+The first four stages check the registered run command and live help,
+configuration profiles, initialization and doctor diagnostics. The next three
+use Git repositories created locally by `SourceBootstrapFixture`.
 
-1. `tests/e2e/config_profile_resolution.sh`
-2. `tests/e2e/init_profile_bootstrap.sh`
-3. `tests/e2e/doctor_command_diagnostics.sh`
-4. Transplant integrity probes:
-   - `transplant/verify_lockfile.sh --json`
-   - `transplant/drift_detect.sh --json`
+| Stage | Expected result |
+|---|---|
+| `source_verify_clean` | Offline verification produces the same receipt and unchanged file digests. |
+| `source_verify_missing_sibling` | Verification exits 1 before it can create a checkout or receipt. |
+| `source_lockfile_drift` | The command succeeds and the guard exits 20, identifying modified, missing and new files. |
+
+Each source stage runs one named integration test. The test process must exit
+zero and report one successful case. A skipped case fails verification.
 
 It emits machine-readable stage results, replay inputs, and structured JSONL logs under:
 
@@ -41,20 +45,25 @@ Each event includes `trace_id`, `stage`, `category`, `status`, and command detai
 
 ## Replay Inputs
 
-The bundle references canonical replay inputs needed for post-failure triage:
+The verifier checks the SHA-256 digest of every replay file in the bundle.
+The profile snapshot captures public fields from the actual
+`init --no-state --json` response and the order of its merge decisions.
 
 - `artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json`
 - `artifacts/section_bootstrap/bd-32e/init_snapshots.json`
 - `artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json`
-- `transplant/TRANSPLANT_LOCKFILE.sha256`
-- `transplant/transplant_manifest.txt`
+- `config/franken_node.profile_examples.toml`
+- `scripts/bootstrap_source.sh`
+- `scripts/lockfile_drift_guard.py`
+- `tests/test_source_bootstrap.py`
+- `tests/test_transplant_lockfile_scripts.py`
 
 ## CI Integration Note
 
 Add this gate to bootstrap pipelines:
 
 ```bash
-tests/e2e/foundation_bootstrap_suite.sh
+FRANKEN_NODE_BIN="$PWD/target/release-perf/franken-node" tests/e2e/foundation_bootstrap_suite.sh
 python3 scripts/check_foundation_e2e_bundle.py --json
 ```
 

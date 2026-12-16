@@ -359,7 +359,10 @@ class SourceBootstrapTests(SourceBootstrapFixture):
         self.assertFalse((self.parent / "franken_engine").exists())
 
     def test_missing_verify_only_dependency_does_not_start_a_checkout(self):
-        self.assert_failure(self.run_bootstrap("--verify-only"), "missing sibling")
+        result = self.run_bootstrap("--verify-only")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("missing sibling in verify-only mode: franken_engine", result.stderr)
+        self.assertFalse(self.receipt.exists())
         self.assertEqual(set(self.parent.iterdir()), {self.workspace})
 
     def test_malformed_lock_is_rejected_before_network_or_directory_creation(self):

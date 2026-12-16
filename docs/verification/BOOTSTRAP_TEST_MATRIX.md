@@ -7,7 +7,7 @@
 ## Purpose
 
 Defines the complete test matrix for bootstrap capabilities (CLI, configuration,
-transplant integrity, operator diagnostics) with deterministic fixture contracts.
+source integrity, operator diagnostics) with deterministic fixture contracts.
 Each test family maps to an owning bead and is consumed by the bootstrap verification gate.
 
 ## Test Families
@@ -41,21 +41,21 @@ Each test family maps to an owning bead and is consumed by the bootstrap verific
 | TF-CONFIG-007 | Config with extra unknown keys | Edge | `config/extra_keys.toml` | warning on stderr, valid keys parsed | — |
 | TF-CONFIG-008 | Config with type mismatch | Adversarial | `config/type_mismatch.toml` | type error with field path | — |
 
-### TF-TRANSPLANT: Transplant Integrity
+### TF-SOURCE — Source checkout and lockfile integrity
 
-**Owning beads:** bd-1qz (restore), bd-7rt (lockfile), bd-29q (drift/resync)
+Beads `bd-3k9t` and `bd-reality-20260923-26n9r.105` cover the source checks. The JSON matrix names each executable test. They use local Git repositories with a selected commit and a newer tip.
 
-| ID | Scenario | Path type | Input fixture | Expected output | Seed |
-|---|---|---|---|---|---|
-| TF-TRANSPLANT-001 | Lockfile verification PASS | Happy | `transplant/golden_snapshot/` | PASS verdict, 0 mismatches | — |
-| TF-TRANSPLANT-002 | Lockfile verification MISMATCH | Error | `transplant/tampered_snapshot/` | FAIL:MISMATCH, identifies changed file | — |
-| TF-TRANSPLANT-003 | Lockfile verification MISSING | Error | `transplant/incomplete_snapshot/` | FAIL:MISSING, lists absent files | — |
-| TF-TRANSPLANT-004 | Lockfile verification EXTRA | Edge | `transplant/extra_files_snapshot/` | FAIL:EXTRA or warning, lists extras | — |
-| TF-TRANSPLANT-005 | Drift detection clean | Happy | `transplant/synced_pair/` | 0 drift categories | — |
-| TF-TRANSPLANT-006 | Drift detection content change | Error | `transplant/drifted_pair/` | CONTENT_DRIFT detected | — |
-| TF-TRANSPLANT-007 | Re-sync dry run | Edge | `transplant/drifted_pair/` | plan output, no files changed | — |
-| TF-TRANSPLANT-008 | Lockfile determinism | Happy | `transplant/golden_snapshot/` | regenerated lockfile byte-identical | — |
-| TF-TRANSPLANT-009 | Empty snapshot directory | Adversarial | `transplant/empty_dir/` | graceful error, not crash | — |
+| ID | Scenario | Expected output |
+|---|---|---|
+| TF-SOURCE-001 | Materialize all required siblings | Each checkout uses the selected revision |
+| TF-SOURCE-002 | Existing checkout at a different revision | Refusal leaves repositories intact |
+| TF-SOURCE-003 | Missing Cargo manifest | Refusal without a receipt |
+| TF-SOURCE-004 | Missing or duplicate lock entries | Refusal before checkout |
+| TF-SOURCE-005 | Verify unchanged inputs | Identical receipts and no drift |
+| TF-SOURCE-006 | Modify a lock and move the receipt | Guard exits 20 with modified, deleted and created entries |
+| TF-SOURCE-007 | Verify offline with unreachable remotes | Unchanged inputs and identical receipt |
+| TF-SOURCE-008 | Repeat checkout and verification | Byte-identical v1 identity over the original lock bytes |
+| TF-SOURCE-009 | Verify without the engine checkout | Exit 1 without a receipt or a new checkout |
 
 ### TF-DIAG: Operator Diagnostics
 
@@ -92,14 +92,6 @@ tests/fixtures/bootstrap/
     extra_keys.toml
     type_mismatch.toml
     precedence_stack/
-  transplant/
-    golden_snapshot/
-    tampered_snapshot/
-    incomplete_snapshot/
-    extra_files_snapshot/
-    synced_pair/
-    drifted_pair/
-    empty_dir/
   diag/
     (uses live workspace state, no fixtures needed)
 ```
@@ -107,20 +99,18 @@ tests/fixtures/bootstrap/
 ### Replay instructions
 
 ```bash
-# Run entire bootstrap test matrix
-python3 scripts/run_bootstrap_test_matrix.py
+# Check matrix structure and exercise the source test family.
+python3 scripts/validate_bootstrap_test_matrix.py --json
+python3 -m unittest tests.test_source_bootstrap.SourceBootstrapTests tests.test_transplant_lockfile_scripts.SourceLockfileTests
 
-# Run single test family
-python3 scripts/run_bootstrap_test_matrix.py --family TF-CLI
-
-# Run single test
-python3 scripts/run_bootstrap_test_matrix.py --test TF-CLI-001
+# Exercise the product harness with an existing build.
+FRANKEN_NODE_BIN="$PWD/target/release-perf/franken-node" tests/e2e/foundation_bootstrap_suite.sh
+python3 scripts/check_foundation_e2e_bundle.py --json
 ```
 
 ## Gate Consumption
 
-The bootstrap verification gate (bd-3ohj) consumes this matrix by:
-1. Running all test families in deterministic order.
-2. Collecting pass/fail/skip counts per family.
-3. Emitting a machine-readable evidence artifact at:
-   `artifacts/bootstrap/bootstrap/gate_verdict/bd-3ohj_bootstrap_gate.json`
+The bootstrap verification gate (bd-3ohj) checks the required test family IDs,
+the fixture contract, the stage order and the saved evidence. Run the tests
+before the gate. The `--write` flag publishes its report to
+`artifacts/bootstrap/bootstrap/gate_verdict/bd-3ohj_bootstrap_gate.json`.

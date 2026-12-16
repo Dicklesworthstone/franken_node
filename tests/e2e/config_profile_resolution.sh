@@ -31,9 +31,11 @@ log_event() {
 
 log_event "CFG-E2E-001" "info" "Starting bd-n9r config precedence verification"
 
-python3 - <<'PY' "${ROOT_DIR}" "${CHECKS_JSON}" "${SNAPSHOT_JSON}"
+if python3 - <<'PY' "${ROOT_DIR}" "${CHECKS_JSON}" "${SNAPSHOT_JSON}"
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -67,7 +69,7 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 for required in (config_rs, cli_rs, main_rs, init_rs, doctor_rs, example_toml, contract_md):
-    add(f"exists_{required.name}", required.exists(), str(required))
+    add(f"exists_{required.name}", required.is_file(), required.relative_to(root).as_posix())
 
 config_src = read_text(config_rs) if config_rs.exists() else ""
 cli_src = read_text(cli_rs) if cli_rs.exists() else ""
@@ -117,108 +119,90 @@ add("example_profiles_strict", "strict" in data.get("profiles", {}), "profiles.s
 add("example_profiles_balanced", "balanced" in data.get("profiles", {}), "profiles.balanced")
 add("example_profiles_legacy", "legacy-risky" in data.get("profiles", {}), "profiles.legacy-risky")
 
-# Deterministic precedence simulation artifact for CI inspection.
-def defaults(profile: str) -> dict:
-    strict = {
-        "profile": "strict",
-        "compatibility": {"mode": "strict", "emit_divergence_receipts": True},
-        "migration": {"autofix": False, "require_lockstep_validation": True},
-        "trust": {
-            "risky_requires_fresh_revocation": True,
-            "dangerous_requires_fresh_revocation": True,
-            "quarantine_on_high_risk": True,
-        },
-        "replay": {"persist_high_severity": True, "bundle_version": "v1"},
-        "registry": {"require_signatures": True, "require_provenance": True, "minimum_assurance_level": 4},
-        "fleet": {"convergence_timeout_seconds": 60},
-        "observability": {"namespace": "franken_node", "emit_structured_audit_events": True},
-    }
-    balanced = {
-        "profile": "balanced",
-        "compatibility": {"mode": "balanced", "emit_divergence_receipts": True},
-        "migration": {"autofix": True, "require_lockstep_validation": True},
-        "trust": {
-            "risky_requires_fresh_revocation": True,
-            "dangerous_requires_fresh_revocation": True,
-            "quarantine_on_high_risk": True,
-        },
-        "replay": {"persist_high_severity": True, "bundle_version": "v1"},
-        "registry": {"require_signatures": True, "require_provenance": True, "minimum_assurance_level": 3},
-        "fleet": {"convergence_timeout_seconds": 120},
-        "observability": {"namespace": "franken_node", "emit_structured_audit_events": True},
-    }
-    legacy = {
-        "profile": "legacy-risky",
-        "compatibility": {"mode": "legacy-risky", "emit_divergence_receipts": False},
-        "migration": {"autofix": True, "require_lockstep_validation": False},
-        "trust": {
-            "risky_requires_fresh_revocation": False,
-            "dangerous_requires_fresh_revocation": True,
-            "quarantine_on_high_risk": False,
-        },
-        "replay": {"persist_high_severity": True, "bundle_version": "v1"},
-        "registry": {"require_signatures": False, "require_provenance": False, "minimum_assurance_level": 1},
-        "fleet": {"convergence_timeout_seconds": 300},
-        "observability": {"namespace": "franken_node", "emit_structured_audit_events": False},
-    }
-    return {"strict": strict, "balanced": balanced, "legacy-risky": legacy}[profile]
-
-
-def deep_apply(dst: dict, src: dict) -> None:
-    for key, value in src.items():
-        if isinstance(value, dict) and isinstance(dst.get(key), dict):
-            deep_apply(dst[key], value)
-        else:
-            dst[key] = value
-
-
-base_profile = data.get("profile", "balanced")
+binary = Path(os.environ.get("FRANKEN_NODE_BIN") or root / "target/debug/franken-node").absolute()
+base_profile = data["profile"]
 env_profile = "strict"
 cli_profile = "legacy-risky"
-selected_profile = cli_profile
+env = {k: v for k, v in os.environ.items() if not k.startswith("FRANKEN_NODE_")}
+env.update({
+    "FRANKEN_NODE_PROFILE": env_profile,
+    "FRANKEN_NODE_MIGRATION_AUTOFIX": "false",
+    "FRANKEN_NODE_REGISTRY_MINIMUM_ASSURANCE_LEVEL": "4",
+})
+result = subprocess.run(
+    [str(binary), "init", "--no-state", "--config", str(example_toml.relative_to(root)),
+     "--profile", cli_profile, "--json"],
+    cwd=root, env=env, capture_output=True, timeout=30, check=True,
+)
+report = json.loads(result.stdout)
+add("live_init_report", report["schema_version"] == "franken-node/init-cli/v1"
+    and report["command"] == "init" and report["wrote_to_stdout"] is True
+    and report["file_actions"] == [], "init --no-state --json")
+selected_profile = report["selected_profile"]
+config = tomllib.loads(report["stdout_config_toml"])
+decisions = report["merge_decisions"]
+provenance = [row for row in decisions if row["field"] == "profile"]
+add("live_profile_precedence", config["profile"] == selected_profile == cli_profile
+    and provenance == [
+        {"stage": "default", "field": "profile", "value": "balanced"},
+        {"stage": "file", "field": "profile", "value": base_profile},
+        {"stage": "env", "field": "profile", "value": env_profile},
+        {"stage": "cli", "field": "profile", "value": cli_profile},
+    ], "default, file, environment, CLI")
 
-resolved = defaults(selected_profile)
-profile_block = data.get("profiles", {}).get(selected_profile, {})
-base_overrides = {k: v for k, v in data.items() if k not in ("profile", "profiles")}
-
-if isinstance(profile_block, dict):
-    deep_apply(resolved, profile_block)
-deep_apply(resolved, base_overrides)
+# Persist only the public fields exercised by this fixture. The rest of the
+# init response includes generated bootstrap material and a wall-clock time.
+fields = {
+    "compatibility": ("mode", "emit_divergence_receipts", "default_receipt_ttl_secs"),
+    "migration": ("autofix", "require_lockstep_validation"),
+    "trust": ("risky_requires_fresh_revocation", "dangerous_requires_fresh_revocation", "quarantine_on_high_risk"),
+    "replay": ("persist_high_severity", "bundle_version", "max_replay_capsule_freshness_secs"),
+    "registry": ("require_signatures", "require_provenance", "minimum_assurance_level", "builder_identity"),
+    "fleet": ("state_dir", "convergence_timeout_seconds"),
+    "observability": ("namespace", "emit_structured_audit_events"),
+    "remote": ("idempotency_ttl_secs",),
+    "security": ("max_degraded_duration_secs",),
+}
+resolved = {"profile": config["profile"]}
+for section, names in fields.items():
+    resolved[section] = {name: config[section][name] for name in names}
 
 env_overrides = {
     "migration": {"autofix": False},
     "registry": {"minimum_assurance_level": 4},
 }
-deep_apply(resolved, env_overrides)
-
-provenance = [
-    {"stage": "default", "field": "profile", "value": "balanced"},
-    {"stage": "file", "field": "profile", "value": base_profile},
-    {"stage": "env", "field": "profile", "value": env_profile},
-    {"stage": "cli", "field": "profile", "value": cli_profile},
-]
+for section, names in fields.items():
+    for name in names:
+        expected = env_overrides.get(section, {}).get(name,
+            data["profiles"][cli_profile].get(section, {}).get(name, data[section][name]))
+        value = resolved[section][name]
+        add(f"live_value_{section}_{name}", type(value) is type(expected) and value == expected,
+            f"{section}.{name}")
+assurance = [row for row in decisions if row["field"] == "registry.minimum_assurance_level"]
+add("live_override_order", [(row["stage"], row["value"]) for row in assurance]
+    == [("file", "3"), ("profile", "1"), ("env", "4")], "registry.minimum_assurance_level")
 
 snapshot = {
     "bead_id": "bd-n9r",
     "schema_version": "config-resolution-snapshot-v1",
     "selected_profile": selected_profile,
     "source_precedence": "CLI > env > profile-block > file-base > defaults",
-    "simulated_inputs": {
+    "inputs": {
         "file_profile": base_profile,
         "env_profile": env_profile,
         "cli_profile": cli_profile,
         "env_overrides": env_overrides,
     },
     "provenance": provenance,
+    "assurance_decisions": assurance,
     "resolved_config": resolved,
 }
 
-snapshot_text = json.dumps(snapshot, indent=2, sort_keys=True)
-snapshot_json.write_text(snapshot_text + "\n", encoding="utf-8")
-
-checksum = hashlib.sha256(snapshot_text.encode("utf-8")).hexdigest()
-add("snapshot_written", snapshot_json.exists(), str(snapshot_json))
-add("snapshot_sha256", len(checksum) == 64, checksum)
+snapshot_bytes = (json.dumps(snapshot, indent=2, sort_keys=True) + "\n").encode("utf-8")
+snapshot_json.write_bytes(snapshot_bytes)
+checksum = hashlib.sha256(snapshot_bytes).hexdigest()
+add("snapshot_written", snapshot_json.is_file(), snapshot_json.name)
+add("snapshot_sha256", hashlib.sha256(snapshot_json.read_bytes()).hexdigest() == checksum, checksum)
 
 passed = sum(1 for c in checks if c["passed"])
 total = len(checks)
@@ -237,8 +221,7 @@ checks_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 if verdict != "PASS":
     raise SystemExit(1)
 PY
-
-if [ $? -eq 0 ]; then
+then
   log_event "CFG-E2E-099" "pass" "Config precedence verification passed"
 else
   log_event "CFG-E2E-099" "fail" "Config precedence verification failed"
@@ -248,9 +231,7 @@ fi
 {
   echo "# bd-n9r Config Resolution Contract Checks"
   echo
-  echo '- Log: `artifacts/section_bootstrap/bd-n9r/config_resolution_log.jsonl`'
-  echo '- Checks JSON: `artifacts/section_bootstrap/bd-n9r/contract_checks.json`'
-  echo '- Snapshot JSON: `artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json`'
+  echo '[Log](config_resolution_log.jsonl) · [Checks](contract_checks.json) · [Snapshot](resolved_config_snapshot.json)'
   echo
   echo "| Check | Pass | Detail |"
   echo "|---|---|---|"

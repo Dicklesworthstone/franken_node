@@ -49,7 +49,7 @@
       "id": "FBE2E-LOG-JSONL",
       "check": "jsonl log parses",
       "pass": true,
-      "detail": "rows=14"
+      "detail": "rows=16"
     },
     {
       "id": "FBE2E-BEAD-ID",
@@ -59,51 +59,51 @@
     },
     {
       "id": "FBE2E-VERDICT",
-      "check": "summary verdict is PASS",
+      "check": "bundle and summary agree on every successful stage",
       "pass": true,
       "detail": "PASS"
     },
     {
       "id": "FBE2E-STAGE-COUNT",
-      "check": "bundle has >= 6 stage results",
+      "check": "summary and bundle contain the complete stage count",
       "pass": true,
-      "detail": "count=6"
+      "detail": "count=7"
     },
     {
       "id": "FBE2E-REQUIRED-STAGES",
-      "check": "required stage ids present",
+      "check": "every stage ran its required command once in order and passed",
       "pass": true,
-      "detail": "ok"
+      "detail": "missing=[], order=['run_surface_contract', 'config_profile_resolution', 'init_profile_bootstrap', 'doctor_command_diagnostics', 'source_verify_clean', 'source_verify_missing_sibling', 'source_lockfile_drift']"
     },
     {
       "id": "FBE2E-COVERAGE",
-      "check": "clean/degraded/drifted coverage each >= 1",
+      "check": "coverage matches the observed clean, degraded and drifted journeys",
       "pass": true,
-      "detail": "clean=4,degraded=1,drifted=1"
+      "detail": "{'clean': 5, 'degraded': 1, 'drifted': 1}"
     },
     {
       "id": "FBE2E-EVENT-CODES",
-      "check": "required stable event codes present",
+      "check": "suite and stage starts and completions agree with the bundle",
       "pass": true,
-      "detail": "ok"
+      "detail": "events=16"
     },
     {
       "id": "FBE2E-TRACE-ID",
       "check": "structured logs use a single trace correlation id",
       "pass": true,
-      "detail": "trace_ids=['trace-bd-3k9t-foundation-e2e']"
+      "detail": "trace_id=trace-bd-3k9t-foundation-e2e"
     },
     {
       "id": "FBE2E-STAGE-ARTIFACTS",
-      "check": "all stage stdout/stderr artifacts exist",
+      "check": "stage log and captured outputs support all reported outcomes",
       "pass": true,
-      "detail": "ok"
+      "detail": "rows_match=True, invalid_outputs=[]"
     },
     {
       "id": "FBE2E-REPLAY-INPUTS",
-      "check": "bundle replay inputs exist",
+      "check": "all required replay files match their recorded SHA-256 digests",
       "pass": true,
-      "detail": "ok"
+      "detail": "inputs_match=True, missing_or_changed=[]"
     }
   ]
 }

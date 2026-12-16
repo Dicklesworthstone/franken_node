@@ -11,6 +11,10 @@ BUNDLE_JSON="${OUT_DIR}/foundation_e2e_bundle.json"
 SUMMARY_MD="${OUT_DIR}/foundation_e2e_summary.md"
 TRACE_ID="${TRACE_ID:-trace-bd-3k9t-foundation-e2e}"
 
+# Each child owns a separate replay input under section_bootstrap. A shared
+# standalone gate override would redirect all three away from those inputs.
+unset FRANKEN_NODE_GATE_OUT_DIR
+
 mkdir -p "${OUT_DIR}" "${STAGES_DIR}"
 : > "${LOG_JSONL}"
 : > "${STAGE_RESULTS_JSONL}"
@@ -106,7 +110,7 @@ run_stage() {
   log_event "FB-E2E-010" "${stage_id}" "${category}" "start" "stage start" "${command}" ""
 
   set +e
-  bash -lc "cd '${ROOT_DIR}' && ${command}" >"${stdout_path}" 2>"${stderr_path}"
+  (cd "${ROOT_DIR}" && bash -c "${command}") >"${stdout_path}" 2>"${stderr_path}"
   local actual_exit=$?
   set -e
 
@@ -146,8 +150,8 @@ run_stage \
   "run_surface_contract" \
   "clean" \
   "0" \
-  "" \
-  "python3 -c \"from pathlib import Path; s=Path('crates/franken-node/src/cli.rs').read_text(encoding='utf-8'); raise SystemExit(0 if 'Run(RunArgs)' in s else 1)\""
+  "^Usage: franken-node run " \
+  'grep -Fq "Run(RunArgs)" crates/franken-node/src/cli.rs && "${FRANKEN_NODE_BIN:-target/debug/franken-node}" run --help'
 
 run_stage \
   "config_profile_resolution" \
@@ -171,20 +175,28 @@ run_stage \
   "tests/e2e/doctor_command_diagnostics.sh"
 
 run_stage \
-  "transplant_verify_missing_snapshot" \
-  "degraded" \
-  "2" \
-  "Snapshot directory not found" \
-  "transplant/verify_lockfile.sh --json"
+  "source_verify_clean" \
+  "clean" \
+  "0" \
+  "^OK$" \
+  "python3 -m unittest -v tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_passes_on_clean_snapshot"
 
 run_stage \
-  "transplant_drift_probe_missing_snapshot" \
-  "drifted" \
-  "2" \
-  "Not found:" \
-  "transplant/drift_detect.sh --json"
+  "source_verify_missing_sibling" \
+  "degraded" \
+  "0" \
+  "^OK$" \
+  "python3 -m unittest -v tests.test_source_bootstrap.SourceBootstrapTests.test_missing_verify_only_dependency_does_not_start_a_checkout"
 
-python3 - <<'PY' "${ROOT_DIR}" "${STAGE_RESULTS_JSONL}" "${SUMMARY_JSON}" "${BUNDLE_JSON}" "${SUMMARY_MD}" "${TRACE_ID}"
+run_stage \
+  "source_lockfile_drift" \
+  "drifted" \
+  "0" \
+  "^OK$" \
+  "python3 -m unittest -v tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_reports_mismatch_missing_and_extra"
+
+if python3 - <<'PY' "${ROOT_DIR}" "${STAGE_RESULTS_JSONL}" "${SUMMARY_JSON}" "${BUNDLE_JSON}" "${SUMMARY_MD}" "${TRACE_ID}"
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -207,8 +219,9 @@ required_stage_ids = [
     "config_profile_resolution",
     "init_profile_bootstrap",
     "doctor_command_diagnostics",
-    "transplant_verify_missing_snapshot",
-    "transplant_drift_probe_missing_snapshot",
+    "source_verify_clean",
+    "source_verify_missing_sibling",
+    "source_lockfile_drift",
 ]
 missing_stage_ids = [sid for sid in required_stage_ids if sid not in stage_order]
 
@@ -223,7 +236,7 @@ coverage = {
 verdict = "PASS"
 if fail_count > 0:
     verdict = "FAIL"
-if missing_stage_ids:
+if stage_order != required_stage_ids:
     verdict = "FAIL"
 if not all(coverage[k] >= 1 for k in ("clean", "degraded", "drifted")):
     verdict = "FAIL"
@@ -232,9 +245,18 @@ replay_inputs = [
     "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json",
     "artifacts/section_bootstrap/bd-32e/init_snapshots.json",
     "artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json",
-    "transplant/TRANSPLANT_LOCKFILE.sha256",
-    "transplant/transplant_manifest.txt",
+    "config/franken_node.profile_examples.toml",
+    "scripts/bootstrap_source.sh",
+    "scripts/lockfile_drift_guard.py",
+    "tests/test_source_bootstrap.py",
+    "tests/test_transplant_lockfile_scripts.py",
 ]
+replay_sha256 = {
+    rel: hashlib.sha256((root / rel).read_bytes()).hexdigest()
+    for rel in replay_inputs if (root / rel).is_file()
+}
+if len(replay_sha256) != len(replay_inputs):
+    verdict = "FAIL"
 
 summary = {
     "bead_id": "bd-3k9t",
@@ -253,7 +275,7 @@ summary = {
         "config": "config_profile_resolution" in stage_order,
         "init": "init_profile_bootstrap" in stage_order,
         "doctor": "doctor_command_diagnostics" in stage_order,
-        "transplant_integrity": "transplant_verify_missing_snapshot" in stage_order,
+        "source_integrity": all(sid in stage_order for sid in required_stage_ids[4:]),
     },
 }
 
@@ -264,6 +286,7 @@ bundle = {
     "summary": summary,
     "stage_results": stage_results,
     "replay_inputs": replay_inputs,
+    "replay_sha256": replay_sha256,
     "artifacts": {
         "stage_results_jsonl": str(stage_results_path.relative_to(root)),
         "summary_json": str(summary_path.relative_to(root)),
@@ -277,9 +300,8 @@ bundle_path.write_text(json.dumps(bundle, indent=2, sort_keys=True) + "\n", enco
 lines = [
     "# bd-3k9t Foundation E2E Summary",
     "",
-    f"- Verdict: **{verdict}**",
-    f"- Stage pass/fail: **{pass_count}/{len(stage_results)}**",
-    f"- Coverage: clean={coverage['clean']}, degraded={coverage['degraded']}, drifted={coverage['drifted']}",
+    f"**{verdict}** on {pass_count} of {len(stage_results)} stages.",
+    f"Coverage includes {coverage['clean']} clean, {coverage['degraded']} degraded and {coverage['drifted']} drifted.",
     "",
     "| Stage | Category | Status | Expected Exit | Actual Exit |",
     "|---|---|---|---:|---:|",
@@ -291,9 +313,7 @@ for row in stage_results:
 lines.extend(
     [
         "",
-        "- Log: `artifacts/section_bootstrap/bd-3k9t/foundation_e2e_log.jsonl`",
-        "- Summary JSON: `artifacts/section_bootstrap/bd-3k9t/foundation_e2e_summary.json`",
-        "- Bundle JSON: `artifacts/section_bootstrap/bd-3k9t/foundation_e2e_bundle.json`",
+        "[Log](foundation_e2e_log.jsonl) · [Summary](foundation_e2e_summary.json) · [Bundle](foundation_e2e_bundle.json)",
     ]
 )
 summary_md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -301,8 +321,7 @@ summary_md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 if verdict != "PASS":
     raise SystemExit(1)
 PY
-
-if [ $? -eq 0 ]; then
+then
   log_event "FB-E2E-099" "suite" "suite" "pass" "Foundation bootstrap E2E suite passed" "tests/e2e/foundation_bootstrap_suite.sh" "0"
 else
   log_event "FB-E2E-099" "suite" "suite" "fail" "Foundation bootstrap E2E suite failed" "tests/e2e/foundation_bootstrap_suite.sh" "1"

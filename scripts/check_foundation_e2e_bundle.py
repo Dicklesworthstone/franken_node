@@ -3,37 +3,46 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
-from typing import Any
 
 
 HARNESS = ROOT / "tests" / "e2e" / "foundation_bootstrap_suite.sh"
 SUMMARY_JSON = ROOT / "artifacts" / "section_bootstrap" / "bd-3k9t" / "foundation_e2e_summary.json"
 BUNDLE_JSON = ROOT / "artifacts" / "section_bootstrap" / "bd-3k9t" / "foundation_e2e_bundle.json"
 LOG_JSONL = ROOT / "artifacts" / "section_bootstrap" / "bd-3k9t" / "foundation_e2e_log.jsonl"
+STAGES_JSONL = LOG_JSONL.with_name("stage_results.jsonl")
 
-REQUIRED_STAGE_IDS = [
-    "run_surface_contract",
-    "config_profile_resolution",
-    "init_profile_bootstrap",
-    "doctor_command_diagnostics",
-    "transplant_verify_missing_snapshot",
-    "transplant_drift_probe_missing_snapshot",
-]
-
-REQUIRED_EVENT_CODES = {
-    "FB-E2E-001",
-    "FB-E2E-010",
-    "FB-E2E-020",
-    "FB-E2E-099",
+SOURCE_CASES = {
+    "source_verify_clean": "tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_passes_on_clean_snapshot",
+    "source_verify_missing_sibling": "tests.test_source_bootstrap.SourceBootstrapTests.test_missing_verify_only_dependency_does_not_start_a_checkout",
+    "source_lockfile_drift": "tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_reports_mismatch_missing_and_extra",
 }
-
+STAGE_COMMANDS = {
+    "run_surface_contract": 'grep -Fq "Run(RunArgs)" crates/franken-node/src/cli.rs && "${FRANKEN_NODE_BIN:-target/debug/franken-node}" run --help',
+    "config_profile_resolution": "tests/e2e/config_profile_resolution.sh",
+    "init_profile_bootstrap": "tests/e2e/init_profile_bootstrap.sh",
+    "doctor_command_diagnostics": "tests/e2e/doctor_command_diagnostics.sh",
+    **{stage: f"python3 -m unittest -v {case}" for stage, case in SOURCE_CASES.items()},
+}
+REQUIRED_STAGE_IDS = list(STAGE_COMMANDS)
+REPLAY_INPUTS = [
+    "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json",
+    "artifacts/section_bootstrap/bd-32e/init_snapshots.json",
+    "artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json",
+    "config/franken_node.profile_examples.toml",
+    "scripts/bootstrap_source.sh",
+    "scripts/lockfile_drift_guard.py",
+    "tests/test_source_bootstrap.py",
+    "tests/test_transplant_lockfile_scripts.py",
+]
 
 def check_file(path: Path, check_id: str, label: str) -> dict[str, Any]:
     ok = path.is_file()
@@ -50,24 +59,58 @@ def _load_json(path: Path) -> tuple[bool, Any]:
     if not path.is_file():
         return False, None
     try:
-        return True, json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return isinstance(value, dict), value
+    except (OSError, ValueError):
         return False, None
 
 
 def _load_jsonl(path: Path) -> tuple[bool, list[dict[str, Any]]]:
     if not path.is_file():
         return False, []
-    rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            return False, []
+    try:
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return False, []
+    if not rows or not all(isinstance(row, dict) for row in rows):
+        return False, []
     return True, rows
+
+
+def _stage_passed(stage: str, row: dict[str, Any]) -> bool:
+    category = {"source_verify_missing_sibling": "degraded", "source_lockfile_drift": "drifted"}.get(stage, "clean")
+    pattern = "^OK$" if stage in SOURCE_CASES else "^Usage: franken-node run " if stage == "run_surface_contract" else None
+    return (
+        row.get("stage_id") == stage
+        and row.get("category") == category
+        and row.get("command") == STAGE_COMMANDS[stage]
+        and row.get("expected_pattern") == pattern
+        and all(type(row.get(key)) is int and row[key] == 0 for key in ("expected_exit", "actual_exit"))
+        and row.get("pattern_matched") is True
+        and row.get("status") == "pass"
+    )
+
+
+def _stage_output_matches(stage: str, row: dict[str, Any]) -> bool:
+    output = LOG_JSONL.parent / "stage_outputs"
+    for kind in ("stdout", "stderr"):
+        path = output / f"{stage}.{kind}"
+        if row.get(f"{kind}_path") != path.relative_to(ROOT).as_posix() or not path.is_file():
+            return False
+    try:
+        if stage in SOURCE_CASES:
+            lines = (output / f"{stage}.stderr").read_text(encoding="utf-8").splitlines()
+            return (
+                any(f"({SOURCE_CASES[stage]}) ... ok" in line for line in lines)
+                and any(line.startswith("Ran 1 test in ") for line in lines)
+                and lines[-1:] == ["OK"]
+            )
+        if stage == "run_surface_contract":
+            lines = (output / f"{stage}.stdout").read_text(encoding="utf-8").splitlines()
+            return any(line.startswith("Usage: franken-node run ") for line in lines)
+    except (OSError, UnicodeError):
+        return False
+    return True
 
 
 def _evaluate(summary: dict[str, Any], bundle: dict[str, Any], logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -90,110 +133,124 @@ def _evaluate(summary: dict[str, Any], bundle: dict[str, Any], logs: list[dict[s
     checks.append(
         {
             "id": "FBE2E-VERDICT",
-            "check": "summary verdict is PASS",
-            "pass": summary.get("verdict") == "PASS",
+            "check": "bundle and summary agree on every successful stage",
+            "pass": (
+                summary.get("verdict") == "PASS"
+                and summary.get("stage_order") == REQUIRED_STAGE_IDS
+                and summary.get("missing_stage_ids") == []
+                and summary.get("pass_count") == len(REQUIRED_STAGE_IDS)
+                and type(summary.get("fail_count")) is int and summary["fail_count"] == 0
+                and bundle.get("bead_id") == "bd-3k9t"
+                and bundle.get("summary") == summary
+            ),
             "detail": str(summary.get("verdict")),
         }
     )
     checks.append(
         {
             "id": "FBE2E-STAGE-COUNT",
-            "check": "bundle has >= 6 stage results",
-            "pass": len(stage_results) >= 6,
+            "check": "summary and bundle contain the complete stage count",
+            "pass": summary.get("stage_count") == len(stage_results) == len(REQUIRED_STAGE_IDS),
             "detail": f"count={len(stage_results)}",
         }
     )
     checks.append(
         {
             "id": "FBE2E-REQUIRED-STAGES",
-            "check": "required stage ids present",
-            "pass": len(missing_stage_ids) == 0,
-            "detail": "ok" if not missing_stage_ids else ",".join(missing_stage_ids),
+            "check": "every stage ran its required command once in order and passed",
+            "pass": (
+                stage_ids == REQUIRED_STAGE_IDS
+                and len(stage_results) == len(REQUIRED_STAGE_IDS)
+                and all(_stage_passed(stage, row) for stage, row in zip(REQUIRED_STAGE_IDS, stage_results))
+            ),
+            "detail": f"missing={missing_stage_ids}, order={stage_ids}",
         }
     )
 
     coverage = summary.get("coverage", {})
-    clean = int(coverage.get("clean", 0)) if isinstance(coverage, dict) else 0
-    degraded = int(coverage.get("degraded", 0)) if isinstance(coverage, dict) else 0
-    drifted = int(coverage.get("drifted", 0)) if isinstance(coverage, dict) else 0
+    expected_coverage = {"clean": 5, "degraded": 1, "drifted": 1}
+    journeys = summary.get("required_journeys", {})
     checks.append(
         {
             "id": "FBE2E-COVERAGE",
-            "check": "clean/degraded/drifted coverage each >= 1",
-            "pass": clean >= 1 and degraded >= 1 and drifted >= 1,
-            "detail": f"clean={clean},degraded={degraded},drifted={drifted}",
+            "check": "coverage matches the observed clean, degraded and drifted journeys",
+            "pass": (
+                coverage == expected_coverage
+                and all(type(value) is int for value in coverage.values())
+                and all(sum(isinstance(row, dict) and row.get("category") == key for row in stage_results) == count
+                        for key, count in expected_coverage.items())
+                and isinstance(journeys, dict)
+                and all(journeys.get(key) is True for key in ("run", "config", "init", "doctor", "source_integrity"))
+            ),
+            "detail": str(coverage),
         }
     )
 
-    event_codes = {row.get("event_code") for row in logs if isinstance(row, dict)}
-    missing_event_codes = sorted(REQUIRED_EVENT_CODES - event_codes)
+    observed = [(row.get("event_code"), row.get("stage"), row.get("status"), row.get("exit_code"))
+                for row in logs if isinstance(row, dict)]
+    expected = [("FB-E2E-001", "suite", "start", None)]
+    for stage in REQUIRED_STAGE_IDS:
+        expected.extend([("FB-E2E-010", stage, "start", None), ("FB-E2E-020", stage, "pass", 0)])
+    expected.append(("FB-E2E-099", "suite", "pass", 0))
     checks.append(
         {
             "id": "FBE2E-EVENT-CODES",
-            "check": "required stable event codes present",
-            "pass": not missing_event_codes,
-            "detail": "ok" if not missing_event_codes else ",".join(missing_event_codes),
+            "check": "suite and stage starts and completions agree with the bundle",
+            "pass": (
+                observed == expected and len(logs) == len(expected)
+                and all(row.get("command") == STAGE_COMMANDS[stage]
+                        for row, (_, stage, _, _) in zip(logs, expected) if stage != "suite")
+            ),
+            "detail": f"events={len(logs)}",
         }
     )
 
-    trace_ids = {row.get("trace_id") for row in logs if isinstance(row, dict)}
+    trace = summary.get("trace_id")
     checks.append(
         {
             "id": "FBE2E-TRACE-ID",
             "check": "structured logs use a single trace correlation id",
-            "pass": len(trace_ids) == 1,
-            "detail": f"trace_ids={sorted([str(t) for t in trace_ids])}",
+            "pass": (
+                isinstance(trace, str) and bool(trace.strip()) and bundle.get("trace_id") == trace
+                and bool(logs) and all(isinstance(row, dict) and row.get("trace_id") == trace for row in logs)
+            ),
+            "detail": f"trace_id={trace}",
         }
     )
 
-    stage_paths_ok = True
-    missing_paths = []
-    for row in stage_results:
-        if not isinstance(row, dict):
-            stage_paths_ok = False
-            missing_paths.append("<non-object-stage-row>")
-            continue
-        stdout_rel = row.get("stdout_path")
-        stderr_rel = row.get("stderr_path")
-        if not isinstance(stdout_rel, str) or not isinstance(stderr_rel, str):
-            stage_paths_ok = False
-            missing_paths.append(f"{row.get('stage_id')}:missing-path-fields")
-            continue
-        stdout_path = ROOT / stdout_rel
-        stderr_path = ROOT / stderr_rel
-        if not stdout_path.is_file():
-            stage_paths_ok = False
-            missing_paths.append(str(stdout_rel))
-        if not stderr_path.is_file():
-            stage_paths_ok = False
-            missing_paths.append(str(stderr_rel))
+    rows_ok, recorded = _load_jsonl(STAGES_JSONL)
+    invalid_outputs = [
+        stage for stage, row in zip(REQUIRED_STAGE_IDS, stage_results)
+        if not isinstance(row, dict) or not _stage_output_matches(stage, row)
+    ]
     checks.append(
         {
             "id": "FBE2E-STAGE-ARTIFACTS",
-            "check": "all stage stdout/stderr artifacts exist",
-            "pass": stage_paths_ok,
-            "detail": "ok" if stage_paths_ok else ";".join(missing_paths[:8]),
+            "check": "stage log and captured outputs support all reported outcomes",
+            "pass": rows_ok and recorded == stage_results and not invalid_outputs,
+            "detail": f"rows_match={recorded == stage_results}, invalid_outputs={invalid_outputs}",
         }
     )
 
     replay_inputs = bundle.get("replay_inputs")
-    replay_ok = isinstance(replay_inputs, list) and len(replay_inputs) >= 5
-    missing_replay = []
-    if replay_ok:
-        for rel in replay_inputs:
-            if not isinstance(rel, str):
-                replay_ok = False
-                missing_replay.append("<non-string-replay-input>")
-                continue
-            if not (ROOT / rel).exists():
-                replay_ok = False
-                missing_replay.append(rel)
+    recorded_hashes = bundle.get("replay_sha256")
+    if not isinstance(recorded_hashes, dict):
+        recorded_hashes = {}
+    invalid_inputs = []
+    for rel in REPLAY_INPUTS:
+        try:
+            digest = hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
+        except OSError:
+            invalid_inputs.append(rel)
+            continue
+        if recorded_hashes.get(rel) != digest:
+            invalid_inputs.append(rel)
     checks.append(
         {
             "id": "FBE2E-REPLAY-INPUTS",
-            "check": "bundle replay inputs exist",
-            "pass": replay_ok,
-            "detail": "ok" if replay_ok else ";".join(missing_replay[:8]),
+            "check": "all required replay files match their recorded SHA-256 digests",
+            "pass": replay_inputs == REPLAY_INPUTS and set(recorded_hashes) == set(REPLAY_INPUTS) and not invalid_inputs,
+            "detail": f"inputs_match={replay_inputs == REPLAY_INPUTS}, missing_or_changed={invalid_inputs}",
         }
     )
 
@@ -256,33 +313,19 @@ def run_checks() -> dict[str, Any]:
 
 
 def self_test() -> None:
-    summary = {
-        "bead_id": "bd-3k9t",
-        "verdict": "PASS",
-        "coverage": {"clean": 4, "degraded": 1, "drifted": 1},
-    }
-    bundle = {
-        "stage_results": [
-            {"stage_id": sid, "stdout_path": "tests/e2e/foundation_bootstrap_suite.sh", "stderr_path": "tests/e2e/foundation_bootstrap_suite.sh"}
-            for sid in REQUIRED_STAGE_IDS
-        ],
-        "replay_inputs": [
-            "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json",
-            "artifacts/section_bootstrap/bd-32e/init_snapshots.json",
-            "artifacts/section_bootstrap/bd-1pk/doctor_checks_matrix.json",
-            "transplant/TRANSPLANT_LOCKFILE.sha256",
-            "transplant/transplant_manifest.txt",
-        ],
-    }
-    logs = [
-        {"event_code": "FB-E2E-001", "trace_id": "trace-self-test"},
-        {"event_code": "FB-E2E-010", "trace_id": "trace-self-test"},
-        {"event_code": "FB-E2E-020", "trace_id": "trace-self-test"},
-        {"event_code": "FB-E2E-099", "trace_id": "trace-self-test"},
-    ]
-    checks = _evaluate(summary, bundle, logs)
-    assert all(c["pass"] for c in checks), "self-test evaluate should pass"
-    print(f"self_test passed: {len(checks)} checks")
+    report = run_checks()
+    failed = [check["id"] for check in report["checks"] if not check["pass"]]
+    if failed:
+        raise RuntimeError(f"invalid foundation evidence: {failed}")
+    _, summary = _load_json(SUMMARY_JSON)
+    _, bundle = _load_json(BUNDLE_JSON)
+    _, logs = _load_jsonl(LOG_JSONL)
+    # Keep the successful summary intact. An unexecuted stage must still fail.
+    bundle["stage_results"][-1]["actual_exit"] = 127
+    rejected = {check["id"] for check in _evaluate(summary, bundle, logs) if not check["pass"]}
+    if not {"FBE2E-REQUIRED-STAGES", "FBE2E-STAGE-ARTIFACTS"} <= rejected:
+        raise RuntimeError("foundation verifier accepted a missing command")
+    print(f"self_test passed: {len(report['checks'])} checks and missing-command rejection")
 
 
 def main() -> int:

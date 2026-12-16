@@ -33,19 +33,19 @@
       ]
     },
     {
-      "id": "TF-TRANSPLANT",
-      "name": "Transplant Integrity",
-      "owning_beads": ["bd-1qz", "bd-7rt", "bd-29q"],
+      "id": "TF-SOURCE",
+      "name": "Source checkout and lockfile integrity",
+      "owning_beads": ["bd-3k9t", "bd-reality-20260923-26n9r.105"],
       "tests": [
-        {"id": "TF-TRANSPLANT-001", "scenario": "lockfile verify pass", "path_type": "happy", "fixture": "transplant/golden_snapshot/"},
-        {"id": "TF-TRANSPLANT-002", "scenario": "lockfile mismatch", "path_type": "error", "fixture": "transplant/tampered_snapshot/"},
-        {"id": "TF-TRANSPLANT-003", "scenario": "lockfile missing files", "path_type": "error", "fixture": "transplant/incomplete_snapshot/"},
-        {"id": "TF-TRANSPLANT-004", "scenario": "lockfile extra files", "path_type": "edge", "fixture": "transplant/extra_files_snapshot/"},
-        {"id": "TF-TRANSPLANT-005", "scenario": "drift detect clean", "path_type": "happy", "fixture": "transplant/synced_pair/"},
-        {"id": "TF-TRANSPLANT-006", "scenario": "drift detect content change", "path_type": "error", "fixture": "transplant/drifted_pair/"},
-        {"id": "TF-TRANSPLANT-007", "scenario": "resync dry run", "path_type": "edge", "fixture": "transplant/drifted_pair/"},
-        {"id": "TF-TRANSPLANT-008", "scenario": "lockfile determinism", "path_type": "happy", "fixture": "transplant/golden_snapshot/"},
-        {"id": "TF-TRANSPLANT-009", "scenario": "empty snapshot dir", "path_type": "adversarial", "fixture": "transplant/empty_dir/"}
+        {"id": "TF-SOURCE-001", "scenario": "verify pinned sibling commits", "path_type": "happy", "fixture": "tests/test_source_bootstrap.py", "test": "test_materializes_every_required_sibling_at_pins_not_later_main"},
+        {"id": "TF-SOURCE-002", "scenario": "existing checkout has the wrong revision", "path_type": "error", "fixture": "tests/test_source_bootstrap.py", "test": "test_existing_wrong_revision_is_refused_without_mutating_any_repository"},
+        {"id": "TF-SOURCE-003", "scenario": "required manifest absent", "path_type": "error", "fixture": "tests/test_transplant_lockfile_scripts.py", "test": "test_generate_fails_when_manifest_lists_missing_file"},
+        {"id": "TF-SOURCE-004", "scenario": "incomplete or duplicate lock entries", "path_type": "edge", "fixture": "tests/test_transplant_lockfile_scripts.py", "test": "test_verify_rejects_incomplete_or_duplicate_inventory"},
+        {"id": "TF-SOURCE-005", "scenario": "drift guard accepts identical inputs", "path_type": "happy", "fixture": "tests/test_transplant_lockfile_scripts.py", "test": "test_verify_passes_on_clean_snapshot"},
+        {"id": "TF-SOURCE-006", "scenario": "modified, missing and created inputs", "path_type": "error", "fixture": "tests/test_transplant_lockfile_scripts.py", "test": "test_verify_reports_mismatch_missing_and_extra"},
+        {"id": "TF-SOURCE-007", "scenario": "offline verification leaves inputs unchanged", "path_type": "edge", "fixture": "tests/test_source_bootstrap.py", "test": "test_verify_only_is_offline_and_does_not_change_existing_checkouts"},
+        {"id": "TF-SOURCE-008", "scenario": "deterministic source receipt", "path_type": "happy", "fixture": "tests/test_transplant_lockfile_scripts.py", "test": "test_generate_is_deterministic_for_equivalent_inputs"},
+        {"id": "TF-SOURCE-009", "scenario": "offline verification with absent sibling", "path_type": "adversarial", "fixture": "tests/test_source_bootstrap.py", "test": "test_missing_verify_only_dependency_does_not_start_a_checkout"}
       ]
     },
     {

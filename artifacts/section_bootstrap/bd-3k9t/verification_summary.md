@@ -1,26 +1,18 @@
 # bd-3k9t Verification Summary
 
-## Scope Completed
-- Added section-level bootstrap harness:
-  - `tests/e2e/foundation_bootstrap_suite.sh`
-- Added deterministic bundle verifier:
-  - `scripts/check_foundation_e2e_bundle.py`
-  - `tests/test_check_foundation_e2e_bundle.py`
-- Added harness contract + CI integration note:
-  - `docs/specs/bootstrap_e2e_harness.md`
+## Foundation run on 16 December 2026
 
-## Foundation Harness Result
-- `foundation_e2e_summary.json` verdict: `PASS`
-- Stages passed: `6 / 6`
-- Coverage classes: clean=`4`, degraded=`1`, drifted=`1`
-- Journeys covered: `run`, `config`, `init`, `doctor`, `transplant_integrity`
+The old harness passed four stages and failed two with exit 127 because the
+vendored snapshot tools were retired. The new harness passed five clean,
+one degraded and one drifted stage. The installed `d6929765d` binary handled
+run help, profile resolution and doctor. The three source checks used real
+local Git inputs. The replay bundle records eight file digests.
 
-## Verifier Result
-- `check_foundation_e2e_bundle.py --json`: `PASS (16/16)`
-- `check_foundation_e2e_bundle.py --self-test`: `PASS`
-- `python3 -m unittest tests/test_check_foundation_e2e_bundle.py`: `PASS (6 tests)`
+The verifier passed 16 checks, its optimized Python self-test and nine
+unit tests. With the executable absent, three of seven stages failed.
+The verifier rejected that run on five checks.
 
-## Offloaded Cargo Results (`rch`)
+## Original offloaded Cargo results from February 2026
 - `cargo fmt --check`: exit `1`
 - `cargo check --all-targets`: exit `101`
 - `cargo clippy --all-targets -- -D warnings`: exit `101`

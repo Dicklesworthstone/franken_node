@@ -1,8 +1,7 @@
 # bd-3k9t Foundation E2E Summary
 
-- Verdict: **PASS**
-- Stage pass/fail: **6/6**
-- Coverage: clean=4, degraded=1, drifted=1
+**PASS** on 7 of 7 stages.
+Coverage includes 5 clean, 1 degraded and 1 drifted.
 
 | Stage | Category | Status | Expected Exit | Actual Exit |
 |---|---|---|---:|---:|
@@ -10,9 +9,8 @@
 | config_profile_resolution | clean | pass | 0 | 0 |
 | init_profile_bootstrap | clean | pass | 0 | 0 |
 | doctor_command_diagnostics | clean | pass | 0 | 0 |
-| transplant_verify_missing_snapshot | degraded | pass | 2 | 2 |
-| transplant_drift_probe_missing_snapshot | drifted | pass | 2 | 2 |
+| source_verify_clean | clean | pass | 0 | 0 |
+| source_verify_missing_sibling | degraded | pass | 0 | 0 |
+| source_lockfile_drift | drifted | pass | 0 | 0 |
 
-- Log: `artifacts/section_bootstrap/bd-3k9t/foundation_e2e_log.jsonl`
-- Summary JSON: `artifacts/section_bootstrap/bd-3k9t/foundation_e2e_summary.json`
-- Bundle JSON: `artifacts/section_bootstrap/bd-3k9t/foundation_e2e_bundle.json`
+[Log](foundation_e2e_log.jsonl) · [Summary](foundation_e2e_summary.json) · [Bundle](foundation_e2e_bundle.json)

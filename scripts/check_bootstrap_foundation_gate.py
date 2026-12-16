@@ -25,6 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
+from scripts import check_foundation_e2e_bundle
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,7 @@ CANONICAL_GATE_PATH = (
     ROOT / "artifacts" / "bootstrap" / "bootstrap" / "gate_verdict" / "bd-3ohj_bootstrap_gate.json"
 )
 
-REQUIRED_FAMILIES = {"TF-CLI", "TF-CONFIG", "TF-TRANSPLANT", "TF-DIAG"}
+REQUIRED_FAMILIES = {"TF-CLI", "TF-CONFIG", "TF-SOURCE", "TF-DIAG"}
 REQUIRED_FBE2E_EVENT_CODES = {"FB-E2E-001", "FB-E2E-010", "FB-E2E-020", "FB-E2E-099"}
 REQUIRED_BASELINE_EVENT_CODES = {
     "RCH-BASELINE-001",
@@ -59,14 +60,7 @@ REQUIRED_BASELINE_STATUS_CODES = {
     "BD2A3-CHECK-FAIL",
     "BD2A3-CLIPPY-FAIL",
 }
-EXPECTED_STAGE_ORDER = [
-    "run_surface_contract",
-    "config_profile_resolution",
-    "init_profile_bootstrap",
-    "doctor_command_diagnostics",
-    "transplant_verify_missing_snapshot",
-    "transplant_drift_probe_missing_snapshot",
-]
+EXPECTED_STAGE_ORDER = check_foundation_e2e_bundle.REQUIRED_STAGE_IDS
 ACCEPTED_PASS_STATUSES = {
     "pass",
     "implemented_with_baseline_quality_debt",
@@ -254,6 +248,10 @@ def load_inputs_from_files() -> dict[str, Any]:
     if not ok:
         payloads["parse_errors"]["a2_log"] = error
 
+    # A saved PASS must agree with the bundle and stage outputs on disk.
+    if payloads.get("k9_report") != check_foundation_e2e_bundle.run_checks():
+        payloads["parse_errors"]["k9_report"] = "foundation report disagrees with current evidence"
+
     return payloads
 
 
@@ -347,24 +345,28 @@ def evaluate_payloads(payloads: dict[str, Any], trace_id: str = TRACE_ID_DEFAULT
         )
     )
 
-    n9r_contract = payloads.get("n9r_contract")
-    pk1_contract = payloads.get("pk1_contract")
-    e32_contract = payloads.get("e32_contract")
+    def completed_contract(contract: Any) -> bool:
+        if not isinstance(contract, dict) or contract.get("verdict") != "PASS":
+            return False
+        rows = contract.get("checks")
+        return (
+            isinstance(rows, list) and bool(rows)
+            and type(contract.get("checks_passed")) is int
+            and type(contract.get("checks_total")) is int
+            and contract["checks_passed"] == contract["checks_total"] == len(rows)
+            and all(isinstance(row, dict) and row.get("passed") is True
+                    and isinstance(row.get("check"), str) and row["check"].strip() for row in rows)
+            and len({row["check"] for row in rows}) == len(rows)
+        )
+
     k9_report = payloads.get("k9_report")
     contract_ok = (
-        isinstance(n9r_contract, dict)
-        and n9r_contract.get("verdict") == "PASS"
-        and n9r_contract.get("checks_passed") == n9r_contract.get("checks_total")
-        and isinstance(pk1_contract, dict)
-        and pk1_contract.get("verdict") == "PASS"
-        and pk1_contract.get("checks_passed") == pk1_contract.get("checks_total")
-        and isinstance(e32_contract, dict)
-        and e32_contract.get("verdict") == "PASS"
-        and e32_contract.get("checks_passed") == e32_contract.get("checks_total")
+        all(completed_contract(payloads.get(key)) for key in ("n9r_contract", "pk1_contract", "e32_contract"))
         and isinstance(k9_report, dict)
         and k9_report.get("verdict") == "PASS"
         and isinstance(k9_report.get("summary"), dict)
-        and int(k9_report["summary"].get("failing_checks", -1)) == 0
+        and type(k9_report["summary"].get("failing_checks")) is int
+        and k9_report["summary"]["failing_checks"] == 0
     )
     checks.append(
         _make_check(
@@ -383,15 +385,14 @@ def evaluate_payloads(payloads: dict[str, Any], trace_id: str = TRACE_ID_DEFAULT
         journeys = k9_summary.get("required_journeys", {})
         e2e_ok = (
             k9_summary.get("verdict") == "PASS"
-            and int(k9_summary.get("stage_count", 0)) >= 6
+            and k9_summary.get("stage_count") == k9_summary.get("pass_count") == len(EXPECTED_STAGE_ORDER)
+            and type(k9_summary.get("fail_count")) is int and k9_summary["fail_count"] == 0
             and isinstance(k9_summary.get("missing_stage_ids"), list)
             and len(k9_summary.get("missing_stage_ids")) == 0
-            and isinstance(coverage, dict)
-            and int(coverage.get("clean", 0)) >= 1
-            and int(coverage.get("degraded", 0)) >= 1
-            and int(coverage.get("drifted", 0)) >= 1
+            and coverage == {"clean": 5, "degraded": 1, "drifted": 1}
+            and all(type(value) is int for value in coverage.values())
             and isinstance(journeys, dict)
-            and all(bool(journeys.get(key, False)) for key in ("run", "config", "init", "doctor", "transplant_integrity"))
+            and all(journeys.get(key) is True for key in ("run", "config", "init", "doctor", "source_integrity"))
         )
     checks.append(
         _make_check(
@@ -585,15 +586,19 @@ def evaluate_payloads(payloads: dict[str, Any], trace_id: str = TRACE_ID_DEFAULT
 
 
 def _sample_payloads_green() -> dict[str, Any]:
+    def contract(check: str) -> dict[str, Any]:
+        return {"verdict": "PASS", "checks_passed": 1, "checks_total": 1,
+                "checks": [{"check": check, "passed": True}]}
+
     return {
         "parse_errors": {},
         "source_paths": {},
         "n9r_evidence": {"bead_id": "bd-n9r", "status": "pass"},
-        "n9r_contract": {"verdict": "PASS", "checks_passed": 23, "checks_total": 23},
+        "n9r_contract": contract("live_profile_precedence"),
         "pk1_evidence": {"bead_id": "bd-1pk", "status": "implemented_with_baseline_quality_debt"},
-        "pk1_contract": {"verdict": "PASS", "checks_passed": 34, "checks_total": 34},
+        "pk1_contract": contract("doctor"),
         "e32_evidence": {"bead_id": "bd-32e", "status": "implemented_with_baseline_quality_debt"},
-        "e32_contract": {"verdict": "PASS", "checks_passed": 18, "checks_total": 18},
+        "e32_contract": contract("init"),
         "a2_evidence": {
             "bead_id": "bd-2a3",
             "overall_status": "pass_for_bd_2a3_scope_with_workspace_quality_failures_documented",
@@ -617,20 +622,22 @@ def _sample_payloads_green() -> dict[str, Any]:
         "k9_report": {"verdict": "PASS", "summary": {"failing_checks": 0}},
         "k9_summary": {
             "verdict": "PASS",
-            "stage_count": 6,
+            "stage_count": 7,
+            "pass_count": 7,
+            "fail_count": 0,
             "missing_stage_ids": [],
-            "coverage": {"clean": 4, "degraded": 1, "drifted": 1},
+            "coverage": {"clean": 5, "degraded": 1, "drifted": 1},
             "required_journeys": {
                 "run": True,
                 "config": True,
                 "init": True,
                 "doctor": True,
-                "transplant_integrity": True,
+                "source_integrity": True,
             },
             "stage_order": list(EXPECTED_STAGE_ORDER),
         },
         "matrix_json": {
-            "test_families": [{"id": "TF-CLI"}, {"id": "TF-CONFIG"}, {"id": "TF-TRANSPLANT"}, {"id": "TF-DIAG"}],
+            "test_families": [{"id": "TF-CLI"}, {"id": "TF-CONFIG"}, {"id": "TF-SOURCE"}, {"id": "TF-DIAG"}],
             "fixture_contract": {
                 "deterministic": True,
                 "no_system_clock": True,

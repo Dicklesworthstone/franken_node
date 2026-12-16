@@ -1,5 +1,35 @@
 {
+  "assurance_decisions": [
+    {
+      "field": "registry.minimum_assurance_level",
+      "stage": "file",
+      "value": "3"
+    },
+    {
+      "field": "registry.minimum_assurance_level",
+      "stage": "profile",
+      "value": "1"
+    },
+    {
+      "field": "registry.minimum_assurance_level",
+      "stage": "env",
+      "value": "4"
+    }
+  ],
   "bead_id": "bd-n9r",
+  "inputs": {
+    "cli_profile": "legacy-risky",
+    "env_overrides": {
+      "migration": {
+        "autofix": false
+      },
+      "registry": {
+        "minimum_assurance_level": 4
+      }
+    },
+    "env_profile": "strict",
+    "file_profile": "balanced"
+  },
   "provenance": [
     {
       "field": "profile",
@@ -25,11 +55,12 @@
   "resolved_config": {
     "compatibility": {
       "default_receipt_ttl_secs": 3600,
-      "emit_divergence_receipts": true,
-      "mode": "balanced"
+      "emit_divergence_receipts": false,
+      "mode": "legacy-risky"
     },
     "fleet": {
-      "convergence_timeout_seconds": 120
+      "convergence_timeout_seconds": 120,
+      "state_dir": ".franken-node/state/fleet"
     },
     "migration": {
       "autofix": false,
@@ -41,9 +72,10 @@
     },
     "profile": "legacy-risky",
     "registry": {
+      "builder_identity": "builder.local",
       "minimum_assurance_level": 4,
-      "require_provenance": true,
-      "require_signatures": true
+      "require_provenance": false,
+      "require_signatures": false
     },
     "remote": {
       "idempotency_ttl_secs": 604800
@@ -64,18 +96,5 @@
   },
   "schema_version": "config-resolution-snapshot-v1",
   "selected_profile": "legacy-risky",
-  "simulated_inputs": {
-    "cli_profile": "legacy-risky",
-    "env_overrides": {
-      "migration": {
-        "autofix": false
-      },
-      "registry": {
-        "minimum_assurance_level": 4
-      }
-    },
-    "env_profile": "strict",
-    "file_profile": "balanced"
-  },
   "source_precedence": "CLI > env > profile-block > file-base > defaults"
 }

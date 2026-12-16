@@ -1,34 +1,44 @@
 {
   "bead_id": "bd-n9r",
   "gate_script": "config_profile_resolution.sh",
-  "checks_passed": 23,
-  "checks_total": 23,
+  "checks_passed": 50,
+  "checks_total": 50,
   "verdict": "PASS",
   "checks": [
     {
       "check": "exists_config.rs",
       "passed": true,
-      "detail": "/data/projects/franken_node/crates/franken-node/src/config.rs"
+      "detail": "crates/franken-node/src/config.rs"
     },
     {
       "check": "exists_cli.rs",
       "passed": true,
-      "detail": "/data/projects/franken_node/crates/franken-node/src/cli.rs"
+      "detail": "crates/franken-node/src/cli.rs"
     },
     {
       "check": "exists_main.rs",
       "passed": true,
-      "detail": "/data/projects/franken_node/crates/franken-node/src/main.rs"
+      "detail": "crates/franken-node/src/main.rs"
+    },
+    {
+      "check": "exists_init.rs",
+      "passed": true,
+      "detail": "crates/franken-node/src/cli_handlers/init.rs"
+    },
+    {
+      "check": "exists_doctor.rs",
+      "passed": true,
+      "detail": "crates/franken-node/src/cli_handlers/doctor.rs"
     },
     {
       "check": "exists_franken_node.profile_examples.toml",
       "passed": true,
-      "detail": "/data/projects/franken_node/config/franken_node.profile_examples.toml"
+      "detail": "config/franken_node.profile_examples.toml"
     },
     {
       "check": "exists_bootstrap_config_contract.md",
       "passed": true,
-      "detail": "/data/projects/franken_node/docs/specs/bootstrap_config_contract.md"
+      "detail": "docs/specs/bootstrap_config_contract.md"
     },
     {
       "check": "resolver_entrypoint",
@@ -63,7 +73,12 @@
     {
       "check": "main_init_uses_resolver",
       "passed": true,
-      "detail": "count=3"
+      "detail": "init resolves configuration before bootstrap"
+    },
+    {
+      "check": "main_doctor_uses_resolver",
+      "passed": true,
+      "detail": "doctor resolves the environment for diagnostics"
     },
     {
       "check": "main_doctor_outputs_decisions",
@@ -78,12 +93,12 @@
     {
       "check": "cli_doctor_config_option",
       "passed": true,
-      "detail": "count=3"
+      "detail": "count=5"
     },
     {
       "check": "cli_profile_options",
       "passed": true,
-      "detail": "count=2"
+      "detail": "count=3"
     },
     {
       "check": "example_profile_present",
@@ -111,14 +126,134 @@
       "detail": "profiles.legacy-risky"
     },
     {
+      "check": "live_init_report",
+      "passed": true,
+      "detail": "init --no-state --json"
+    },
+    {
+      "check": "live_profile_precedence",
+      "passed": true,
+      "detail": "default, file, environment, CLI"
+    },
+    {
+      "check": "live_value_compatibility_mode",
+      "passed": true,
+      "detail": "compatibility.mode"
+    },
+    {
+      "check": "live_value_compatibility_emit_divergence_receipts",
+      "passed": true,
+      "detail": "compatibility.emit_divergence_receipts"
+    },
+    {
+      "check": "live_value_compatibility_default_receipt_ttl_secs",
+      "passed": true,
+      "detail": "compatibility.default_receipt_ttl_secs"
+    },
+    {
+      "check": "live_value_migration_autofix",
+      "passed": true,
+      "detail": "migration.autofix"
+    },
+    {
+      "check": "live_value_migration_require_lockstep_validation",
+      "passed": true,
+      "detail": "migration.require_lockstep_validation"
+    },
+    {
+      "check": "live_value_trust_risky_requires_fresh_revocation",
+      "passed": true,
+      "detail": "trust.risky_requires_fresh_revocation"
+    },
+    {
+      "check": "live_value_trust_dangerous_requires_fresh_revocation",
+      "passed": true,
+      "detail": "trust.dangerous_requires_fresh_revocation"
+    },
+    {
+      "check": "live_value_trust_quarantine_on_high_risk",
+      "passed": true,
+      "detail": "trust.quarantine_on_high_risk"
+    },
+    {
+      "check": "live_value_replay_persist_high_severity",
+      "passed": true,
+      "detail": "replay.persist_high_severity"
+    },
+    {
+      "check": "live_value_replay_bundle_version",
+      "passed": true,
+      "detail": "replay.bundle_version"
+    },
+    {
+      "check": "live_value_replay_max_replay_capsule_freshness_secs",
+      "passed": true,
+      "detail": "replay.max_replay_capsule_freshness_secs"
+    },
+    {
+      "check": "live_value_registry_require_signatures",
+      "passed": true,
+      "detail": "registry.require_signatures"
+    },
+    {
+      "check": "live_value_registry_require_provenance",
+      "passed": true,
+      "detail": "registry.require_provenance"
+    },
+    {
+      "check": "live_value_registry_minimum_assurance_level",
+      "passed": true,
+      "detail": "registry.minimum_assurance_level"
+    },
+    {
+      "check": "live_value_registry_builder_identity",
+      "passed": true,
+      "detail": "registry.builder_identity"
+    },
+    {
+      "check": "live_value_fleet_state_dir",
+      "passed": true,
+      "detail": "fleet.state_dir"
+    },
+    {
+      "check": "live_value_fleet_convergence_timeout_seconds",
+      "passed": true,
+      "detail": "fleet.convergence_timeout_seconds"
+    },
+    {
+      "check": "live_value_observability_namespace",
+      "passed": true,
+      "detail": "observability.namespace"
+    },
+    {
+      "check": "live_value_observability_emit_structured_audit_events",
+      "passed": true,
+      "detail": "observability.emit_structured_audit_events"
+    },
+    {
+      "check": "live_value_remote_idempotency_ttl_secs",
+      "passed": true,
+      "detail": "remote.idempotency_ttl_secs"
+    },
+    {
+      "check": "live_value_security_max_degraded_duration_secs",
+      "passed": true,
+      "detail": "security.max_degraded_duration_secs"
+    },
+    {
+      "check": "live_override_order",
+      "passed": true,
+      "detail": "registry.minimum_assurance_level"
+    },
+    {
       "check": "snapshot_written",
       "passed": true,
-      "detail": "/data/projects/franken_node/artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json"
+      "detail": "resolved_config_snapshot.json"
     },
     {
       "check": "snapshot_sha256",
       "passed": true,
-      "detail": "d7619cc96bdd851c97738f80d2ef7fd16d126d048cd841d1f28d20937e09daba"
+      "detail": "f7525556d177f0645361db180df7733813efb79d20e40cd00e7160f1623ed751"
     }
   ]
 }

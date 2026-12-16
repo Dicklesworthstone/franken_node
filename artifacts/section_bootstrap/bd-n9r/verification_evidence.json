@@ -4,10 +4,22 @@
   "timestamp_utc": "2026-02-22T01:27:17Z",
   "git_head": "f1d41ad9b488c06ff83cc4b4c259a9bbb48335e9",
   "schema_version": "bootstrap-config-v1.0",
+  "live_profile_probe": {
+    "timestamp_utc": "2026-12-16T05:58:30Z",
+    "franken_node_commit": "d6929765dbe7ecbdc64a37bb12f137b056dc05d3",
+    "franken_engine_commit": "59d07c113ff09cf2e6b994140c65f8566bed027c",
+    "binary_sha256": "d71ae43cc48375408791fc2a106fc87d4b053b880590ac967b56a352658de086",
+    "command": "FRANKEN_NODE_BIN=target/release-perf/franken-node tests/e2e/config_profile_resolution.sh",
+    "snapshot_sha256": "f7525556d177f0645361db180df7733813efb79d20e40cd00e7160f1623ed751",
+    "contract_checks_passed": 50,
+    "pytest_cases_passed": 6
+  },
   "implementation_paths": [
     "crates/franken-node/src/config.rs",
     "crates/franken-node/src/cli.rs",
     "crates/franken-node/src/main.rs",
+    "crates/franken-node/src/cli_handlers/init.rs",
+    "crates/franken-node/src/cli_handlers/doctor.rs",
     "config/franken_node.profile_examples.toml",
     "docs/specs/bootstrap_config_contract.md",
     "tests/e2e/config_profile_resolution.sh",
@@ -22,7 +34,7 @@
       "detail": "Profile selection and merge precedence produce deterministic resolved config snapshots.",
       "evidence": [
         "Config::resolve with explicit precedence: CLI > env > profile-block > file-base > defaults",
-        "artifacts/section_bootstrap/bd-n9r/contract_checks.json verdict PASS (23/23)",
+        "artifacts/section_bootstrap/bd-n9r/contract_checks.json verdict PASS (50/50)",
         "artifacts/section_bootstrap/bd-n9r/resolved_config_snapshot.json"
       ]
     },
@@ -40,8 +52,8 @@
       "status": "pass",
       "detail": "init/doctor consume centralized config resolution without duplicated parsing logic.",
       "evidence": [
-        "main.rs init branch calls Config::resolve",
-        "main.rs doctor branch calls Config::resolve and emits merge decisions in verbose mode"
+        "cli_handlers/init.rs calls Config::resolve_with_bootstrap",
+        "cli_handlers/doctor.rs calls Config::resolve_without_validation_with_env and emits merge decisions in verbose mode"
       ]
     }
   ],

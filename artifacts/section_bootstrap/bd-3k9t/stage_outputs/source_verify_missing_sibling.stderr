@@ -1,0 +1,6 @@
+test_missing_verify_only_dependency_does_not_start_a_checkout (tests.test_source_bootstrap.SourceBootstrapTests.test_missing_verify_only_dependency_does_not_start_a_checkout) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.319s
+
+OK
