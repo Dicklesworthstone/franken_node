@@ -1,15 +1,31 @@
 #!/usr/bin/env python3
 """Unit tests for check_control_surface_burndown.py (bd-2h2s)."""
 
+import csv
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import check_control_surface_burndown as csb
+
+
+@contextmanager
+def inventory(rows):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "inventory.csv"
+        with path.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=csb.REQUIRED_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        with patch.object(csb, "BURNDOWN_CSV", path):
+            yield
 
 
 class TestConstants(unittest.TestCase):
@@ -118,8 +134,18 @@ class TestCheckCsvStatusDistribution(unittest.TestCase):
         self.assertGreater(result["details"]["not_started"], 0)
 
     def test_has_excepted_count(self):
-        result = csb.check_csv_status_distribution()
-        self.assertGreater(result["details"]["excepted"], 0)
+        rows = csb._parse_csv(csb.BURNDOWN_CSV)
+        rows[0].update(migration_status="excepted", exception_reason="scheduled review",
+                       exception_expiry=(csb._today() + timedelta(days=1)).isoformat())
+        with inventory(rows):
+            self.assertEqual(csb.self_test()["verdict"], "PASS")
+            self.assertEqual(csb.check_csv_status_distribution()["details"]["excepted"], 1)
+
+    def test_withdrawal_preserves_inventory_and_outstanding_work(self):
+        self.assertEqual(csb.check_csv_status_distribution()["details"], {
+            "total_surfaces": 16, "completed": 4, "in_progress": 5, "not_started": 7,
+            "excepted": 0,
+        })
 
     def test_event_code(self):
         result = csb.check_csv_status_distribution()
@@ -135,6 +161,66 @@ class TestCheckNoExpiredExceptions(unittest.TestCase):
     def test_no_expired(self):
         result = csb.check_no_expired_exceptions()
         self.assertEqual(result["details"]["expired_exceptions"], [])
+
+    def test_inclusive_utc_expiry_requires_a_real_calendar_date(self):
+        today = csb._today()
+        dates = [today - timedelta(days=1), today, today + timedelta(days=1)]
+        invalid = ["", "never", "9999-99-99", "99991231", "9999-02-29", "9999-W01-1"]
+        rows = [
+            {"migration_status": "excepted", "exception_expiry": expiry}
+            for expiry in [d.isoformat() for d in dates] + invalid
+        ]
+        with inventory(rows), patch.object(csb, "_today", return_value=today):
+            result = csb.check_no_expired_exceptions()
+            self.assertEqual(result["status"], "FAIL")
+            self.assertEqual(result["event"], "MIG-004")
+            self.assertEqual([r["row"] for r in result["details"]["expired_exceptions"]], [2])
+            self.assertEqual([r["exception_expiry"] for r in result["details"]["invalid_expiries"]],
+                             invalid)
+
+
+class TestWithdrawnExceptions(unittest.TestCase):
+    def test_dropping_duplicating_or_renewing_a_row_fails(self):
+        rows = csb._parse_csv(csb.BURNDOWN_CSV)
+        for name in ("emergency_repair", "run_cycle", "validate_legacy_v0", "validate_contract"):
+            row = next(r for r in rows if r["function_name"] == name)
+            other = [r for r in rows if r is not row]
+            renewed = dict(row, migration_status="excepted", exception_reason="renewed",
+                           exception_expiry="9999-12-31")
+            for change, changed in (("drop", other), ("duplicate", rows + [row]),
+                                    ("renew", other + [renewed])):
+                with self.subTest(name=name, change=change), inventory(changed):
+                    self.assertEqual(csb.check_no_expired_exceptions()["status"], "PASS")
+                    result = csb.check_withdrawn_exceptions()
+                    self.assertEqual(result["status"], "FAIL")
+                    self.assertIn(name, str(result["details"]))
+
+    def test_production_symbols_and_reexports_cannot_reintroduce_the_bypasses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for module in csb.WITHDRAWN_EXCEPTIONS:
+                path = root / module
+                path.parent.mkdir(parents=True, exist_ok=True)
+                for file in (path, path.parent / "mod.rs"):
+                    file.write_text((csb.RUST_SRC / file.relative_to(root)).read_text())
+            with patch.object(csb, "RUST_SRC", root):
+                for module, (withdrawn, active) in csb.WITHDRAWN_EXCEPTIONS.items():
+                    path = root / module
+                    parent = path.parent / "mod.rs"
+                    source = path.read_text()
+                    exports = parent.read_text()
+                    with self.subTest(module=module):
+                        path.write_text(source + f"\n// {withdrawn}\n#[cfg(test)] mod probes {{ fn {withdrawn}() {{}} }}")
+                        self.assertEqual(csb.check_withdrawn_exceptions()["status"], "PASS")
+                        path.write_text(source + f'\n#[cfg(feature = "recovery")] pub fn r#{withdrawn}() {{}}')
+                        self.assertEqual(csb.check_withdrawn_exceptions()["status"], "FAIL")
+                        path.write_text(f"// pub fn {active}() {{}}")
+                        self.assertEqual(csb.check_withdrawn_exceptions()["status"], "FAIL")
+                        path.write_text(source)
+                        parent.write_text(exports + f"\npub use {path.stem}::{active} as {withdrawn};")
+                        self.assertEqual(csb.check_withdrawn_exceptions()["status"], "FAIL")
+                        parent.write_text(exports)
+                self.assertEqual(csb.check_withdrawn_exceptions()["status"], "PASS")
 
 
 class TestCheckExceptionHasReason(unittest.TestCase):
@@ -176,7 +262,8 @@ class TestSelfTest(unittest.TestCase):
 
     def test_all_checks_present(self):
         result = csb.self_test()
-        self.assertGreaterEqual(result["summary"]["total_checks"], 13)
+        self.assertGreaterEqual(result["summary"]["total_checks"], 14)
+        self.assertIn("MIG-WITHDRAWN", [check["id"] for check in result["checks"]])
 
     def test_no_failures(self):
         result = csb.self_test()

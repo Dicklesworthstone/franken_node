@@ -47,8 +47,14 @@ exception with owner and expiry.
 
 ## Exception Surfaces
 
-The following surfaces are granted time-boxed exceptions from the asupersync migration.
-Each exception has a documented justification, designated owner, and hard expiry date.
+Both exceptions expired. Neither proposed function exists in its production
+module. The inventory keeps both proposals as `not_started` with no active
+waiver. Repairs still go through `run_cycle` and connector declarations
+through `validate_contract`. Their migration criteria remain open under
+`bd-3014`. The gate checks for the two named bypasses in those modules and
+their exports. Completing the migrations still requires behavioral evidence.
+
+The original requests are recorded here for review.
 
 | # | Module | Function | Justification | Owner | Expiry |
 |---|--------|----------|---------------|-------|--------|
@@ -71,7 +77,7 @@ Each exception has a documented justification, designated owner, and hard expiry
 
 ### Milestone 4: Full Closure (2026-06-30)
 - All non-excepted surfaces migrated
-- Exception E1 reviewed for renewal or closure
+- Review E1 and E2 against their expiry dates and the shipped entry points
 - Burn-down CSV shows 100% completion (excluding active exceptions)
 
 ## Tracking
@@ -98,8 +104,8 @@ consistency between this CSV and the migration plan.
 |------|-------------|
 | MIG-001 | Surface migration completed successfully |
 | MIG-002 | Surface migration in progress |
-| MIG-003 | Exception granted for surface |
-| MIG-004 | Exception expired; surface must be migrated |
+| MIG-003 | All active exceptions have valid dates and remain within their approval period |
+| MIG-004 | An active exception has expired or lacks a valid date |
 | MIG-005 | Burn-down milestone reached |
 
 ## Native Context Ownership for Asupersync 0.5 (`bd-3fbgm`)

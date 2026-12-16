@@ -11,14 +11,16 @@ Usage:
 
 import csv
 import json
+import re
 import sys
-from pathlib import Path
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-from scripts.lib.test_logger import configure_test_logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from io import StringIO
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from scripts.lib.rust_checks import exports_module, has_root_item, production_code
+from scripts.lib.test_logger import configure_test_logging
 
 
 # --- Constants ---
@@ -43,18 +45,24 @@ ALLOWED_STATUSES = {"not_started", "in_progress", "completed", "excepted"}
 
 MIN_SURFACE_COUNT = 12
 
+RUST_SRC = ROOT / "crates" / "franken-node" / "src"
+# Historical E1 and E2 may not be renewed by editing the expiry column.
+WITHDRAWN_EXCEPTIONS = {
+    "connector/repair_controller.rs": ("emergency_repair", "run_cycle"),
+    "conformance/connector_method_validator.rs": ("validate_legacy_v0", "validate_contract"),
+}
+
 
 # --- Helpers ---
 
 def _parse_csv(csv_path):
     """Parse CSV and return list of row dicts."""
     text = csv_path.read_text()
-    reader = csv.DictReader(StringIO(text))
-    return list(reader)
+    return list(csv.DictReader(StringIO(text), restval=""))
 
 
-def _today_str():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+def _today():
+    return datetime.now(timezone.utc).date()
 
 
 # --- Check functions ---
@@ -62,10 +70,11 @@ def _today_str():
 def check_csv_exists() -> dict:
     """MIG-CSV-EXISTS: Burn-down CSV file exists."""
     exists = BURNDOWN_CSV.exists()
+    path = BURNDOWN_CSV.relative_to(ROOT) if BURNDOWN_CSV.is_relative_to(ROOT) else BURNDOWN_CSV
     return {
         "id": "MIG-CSV-EXISTS",
         "status": "PASS" if exists else "FAIL",
-        "details": {"path": str(BURNDOWN_CSV.relative_to(ROOT))},
+        "details": {"path": str(path)},
         "event": "MIG-001" if exists else "ERR_CSV_NOT_FOUND",
     }
 
@@ -195,25 +204,73 @@ def check_no_expired_exceptions() -> dict:
             "details": {"error": "CSV not found"},
         }
     rows = _parse_csv(BURNDOWN_CSV)
-    today = _today_str()
+    today = _today()
     expired = []
+    invalid = []
     for i, row in enumerate(rows):
         status = row.get("migration_status", "").strip()
+        if status != "excepted":
+            continue
         expiry = row.get("exception_expiry", "").strip()
-        if status == "excepted" and expiry:
-            if expiry < today:
-                expired.append({
-                    "row": i + 2,
-                    "module_path": row.get("module_path", ""),
-                    "function_name": row.get("function_name", ""),
-                    "exception_expiry": expiry,
-                })
-    ok = len(expired) == 0
+        detail = {
+            "row": i + 2,
+            "module_path": row.get("module_path", ""),
+            "function_name": row.get("function_name", ""),
+            "exception_expiry": expiry,
+        }
+        try:
+            end = date.fromisoformat(expiry)
+        except ValueError:
+            invalid.append(detail)
+            continue
+        if end.isoformat() != expiry:
+            invalid.append(detail)
+        elif end < today:
+            expired.append(detail)
+    ok = not expired and not invalid
     return {
         "id": "MIG-NO-EXPIRED",
         "status": "PASS" if ok else "FAIL",
-        "details": {"expired_exceptions": expired},
+        "details": {"expired_exceptions": expired, "invalid_expiries": invalid},
         "event": "MIG-003" if ok else "MIG-004",
+    }
+
+
+def check_withdrawn_exceptions() -> dict:
+    """Keep both unimplemented proposals visible, with only their normal paths exported."""
+    violations = []
+    try:
+        rows = _parse_csv(BURNDOWN_CSV)
+        for module, (withdrawn, active) in WITHDRAWN_EXCEPTIONS.items():
+            path = RUST_SRC / module
+            source = path.read_text()
+            parent = (path.parent / "mod.rs").read_text()
+            if not exports_module(parent, path.stem) or not has_root_item(
+                source, rf"^\s*pub\s+fn\s+{active}\s*\("
+            ):
+                violations.append(f"{module} missing public {active}")
+            if any(re.search(rf"\b{withdrawn}\b", production_code(s)) for s in (source, parent)):
+                violations.append(f"{module} references withdrawn {withdrawn}")
+            for name in (withdrawn, active):
+                matches = [
+                    row for row in rows
+                    if row.get("module_path") == module and row.get("function_name") == name
+                ]
+                if len(matches) != 1:
+                    violations.append(f"{module} expected one row for {name}")
+                    continue
+                row = matches[0]
+                status = row.get("migration_status", "").strip()
+                if (name == withdrawn and status != "not_started") or status == "excepted":
+                    violations.append(f"{module} prohibited status {status} for {name}")
+                if row.get("exception_expiry") or row.get("exception_reason"):
+                    violations.append(f"{module} retained exception metadata for {name}")
+    except (OSError, UnicodeError, csv.Error) as error:
+        violations.append(str(error))
+    return {
+        "id": "MIG-WITHDRAWN",
+        "status": "FAIL" if violations else "PASS",
+        "details": {"violations": violations},
     }
 
 
@@ -332,6 +389,7 @@ def self_test() -> dict:
         check_csv_status_values(),
         check_csv_status_distribution(),
         check_no_expired_exceptions(),
+        check_withdrawn_exceptions(),
         check_exception_has_reason(),
         check_exception_has_expiry(),
         check_migration_doc_sections(),
@@ -359,9 +417,8 @@ def self_test() -> dict:
 
 
 def main():
-    logger = configure_test_logging("check_control_surface_burndown")
+    configure_test_logging("check_control_surface_burndown")
     json_output = "--json" in sys.argv
-    run_self_test = "--self-test" in sys.argv
 
     result = self_test()
 
@@ -372,10 +429,7 @@ def main():
             print(f"  [{'OK' if c['status'] == 'PASS' else 'FAIL'}] {c['id']}")
         print(f"\nVerdict: {result['verdict']}")
 
-    if run_self_test:
-        sys.exit(0 if result["verdict"] == "PASS" else 1)
-    else:
-        sys.exit(0 if result["verdict"] == "PASS" else 1)
+    sys.exit(0 if result["verdict"] == "PASS" else 1)
 
 
 if __name__ == "__main__":
