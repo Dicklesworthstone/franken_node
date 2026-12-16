@@ -3,14 +3,17 @@
 //! top-level `doctor` diagnostics and policy activation).
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use frankenengine_node::cli::{
     self, DoctorCloseConditionArgs, DoctorCommand, DoctorEvidenceReadinessArgs,
     DoctorExpectedLossActionsArgs, DoctorPolicyActivationInput, DoctorProcessSpawnReadinessArgs,
     DoctorWorkspacePressureArgs, load_doctor_policy_activation_input,
 };
 use frankenengine_node::config::{self, CliOverrides, Profile};
-use frankenengine_node::ops::workspace_pressure_policy::WorkspacePressureInputs;
+use frankenengine_node::ops::workspace_pressure_policy::{
+    WorkspacePressureInputs, agent_mail_archive_dirs, get_workspace_disk_space,
+    reservation_pressure_count, try_get_workspace_file_reservations,
+};
 use frankenengine_node::policy::{
     bayesian_diagnostics::{BayesianDiagnostics, CandidateRef, Observation},
     decision_engine::{DecisionEngine, DecisionOutcome, DecisionReason},
@@ -31,7 +34,7 @@ use frankenengine_node::{
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
@@ -343,8 +346,7 @@ pub(crate) fn handle_doctor_workspace_pressure(
             coordination_report.reason
         );
     }
-    let inputs =
-        collect_workspace_pressure_inputs_with_coordination(coordination_report.is_healthy())?;
+    let inputs = collect_workspace_pressure_inputs_with_coordination(&coordination_report)?;
 
     // Determine thresholds based on CLI flags
     let doctor = if args.conservative {
@@ -422,8 +424,7 @@ pub(crate) fn handle_doctor_expected_loss_actions(
                 coordination_report.reason
             );
         }
-        let inputs =
-            collect_workspace_pressure_inputs_with_coordination(coordination_report.is_healthy())?;
+        let inputs = collect_workspace_pressure_inputs_with_coordination(&coordination_report)?;
         let doctor = if args.conservative {
             WorkspacePressureDoctor::with_thresholds(PolicyThresholds::conservative())
         } else if args.permissive {
@@ -547,17 +548,12 @@ pub(crate) fn collect_workspace_pressure_inputs() -> Result<WorkspacePressureInp
     // degraded>`. A plain-text stderr warning here would corrupt the pure-JSONL
     // stderr stream emitted under `doctor --structured-logs-jsonl` (the SIEM
     // ingestion contract asserted by doctor_json_schema_conformance).
-    let coordination_report = collect_coordination_health();
-    collect_workspace_pressure_inputs_with_coordination(coordination_report.is_healthy())
+    collect_workspace_pressure_inputs_with_coordination(&collect_coordination_health())
 }
 
 pub(crate) fn collect_workspace_pressure_inputs_with_coordination(
-    coordination_healthy: bool,
+    coordination: &CoordinationHealthReport,
 ) -> Result<WorkspacePressureInputs> {
-    use frankenengine_node::ops::workspace_pressure_policy::{
-        get_workspace_disk_space, get_workspace_file_reservations,
-    };
-
     Ok(WorkspacePressureInputs {
         free_disk_bytes: get_workspace_disk_space()
             .map_err(|err| anyhow::anyhow!("failed collecting workspace disk space: {err}"))?,
@@ -565,10 +561,8 @@ pub(crate) fn collect_workspace_pressure_inputs_with_coordination(
         active_build_count: get_active_build_count()?,
         rch_available_slots: get_rch_available_slots(),
         memory_pressure: get_memory_pressure()?,
-        active_reservations: get_workspace_file_reservations().map_err(|err| {
-            anyhow::anyhow!("failed collecting workspace file reservations: {err}")
-        })?,
-        coordination_healthy,
+        active_reservations: reservation_pressure_count(coordination.active_reservations),
+        coordination_healthy: coordination.is_healthy(),
     })
 }
 
@@ -605,36 +599,154 @@ pub(crate) fn get_target_directory_size() -> Result<u64> {
 pub(crate) fn get_active_build_count() -> Result<u32> {
     use std::process::Command;
 
-    let output = Command::new("pgrep").args(["-f", "cargo|rustc"]).output();
-
-    match output {
-        Ok(result) => {
-            let count = String::from_utf8_lossy(&result.stdout).lines().count();
-            Ok(count as u32)
+    // Shells, RCH clients and wrappers often repeat the entire Cargo command.
+    // Matching argv counts each of those as another local build.
+    match Command::new("pgrep")
+        .args(["-x", ops::doctor::BUILD_PROCESS_PATTERN])
+        .output()
+    {
+        Ok(result) if result.status.success() => {
+            let pids = std::str::from_utf8(&result.stdout).context("invalid pgrep output")?;
+            u32::try_from(pids.lines().count()).context("active build count overflow")
         }
-        Err(_) => Ok(0), // pgrep not available
+        Ok(result) if result.status.code() == Some(1) => Ok(0),
+        Ok(result) => anyhow::bail!("build process census failed: {}", result.status),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err).context("failed to query build processes"),
     }
 }
 
 pub(crate) fn get_rch_available_slots() -> Option<u32> {
-    use std::process::Command;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
 
-    let output = Command::new("rch").args(["status", "--json"]).output();
-
-    match output {
-        Ok(result) if result.status.success() => {
-            let json_str = String::from_utf8_lossy(&result.stdout);
-            if let Ok(status) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                status
-                    .get("available_slots")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let mut child = Command::new("rch")
+        .args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let read = child.stdout.take().and_then(|stdout| {
+        stdout
+            .take(MAX_GENERAL_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()
+    });
+    if !child.wait().ok()?.success() || u64::try_from(read?).ok()? > MAX_GENERAL_FILE_BYTES {
+        return None;
     }
+    rch_pool_slots(&bytes, u64::try_from(Utc::now().timestamp_millis()).ok()?)
+}
+
+/// RCH pool capacity is advisory. Only the worker can admit a particular build.
+/// Decode just the current gate and sample, skipping worker and build history.
+fn rch_pool_slots(bytes: &[u8], now_ms: u64) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct Status {
+        api_version: String,
+        command: String,
+        success: bool,
+        data: Data,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        schema_version: String,
+        posture: String,
+        daemon: Snapshot,
+    }
+    #[derive(Deserialize)]
+    struct Snapshot {
+        daemon: Capacity,
+        admission: Admission,
+        readiness: Readiness,
+    }
+    #[derive(Deserialize)]
+    struct Capacity {
+        workers_healthy: u32,
+        workers_total: u32,
+        slots_available: u32,
+        slots_total: u32,
+    }
+    #[derive(Deserialize)]
+    struct Admission {
+        success: bool,
+        status: String,
+        daemon_incarnation: String,
+        maintenance_generation: u64,
+        admission_closed: bool,
+        maintenance_closed: bool,
+        ownership_failed: bool,
+        shutdown_committed: bool,
+        // An open gate has an explicit null owner.
+        #[serde(rename = "maintenance_owner")]
+        _owner: (),
+    }
+    #[derive(Deserialize)]
+    struct Readiness {
+        schema_version: u32,
+        observed_unix_ms: u64,
+        daemon_incarnation: String,
+        maintenance_generation: u64,
+        status: String,
+        workers_available: bool,
+        reason: Option<String>,
+        available_workers: u32,
+        total_available_slots: u32,
+    }
+
+    let status: Status = serde_json::from_slice(bytes).ok()?;
+    let Snapshot {
+        daemon,
+        admission,
+        readiness,
+    } = status.data.daemon;
+    if !status.success
+        || status.api_version != "1.0"
+        || status.command != "status"
+        || status.data.schema_version != "1.3.0"
+        || !admission.success
+        || admission.status != "open"
+        || admission.admission_closed
+        || admission.maintenance_closed
+        || admission.ownership_failed
+        || admission.shutdown_committed
+        || admission.daemon_incarnation.is_empty()
+    {
+        return None;
+    }
+    // Match RCH PoolReadiness::is_current, including its 30 s skew bound.
+    if readiness.schema_version != 1
+        || readiness.observed_unix_ms == 0
+        || readiness.observed_unix_ms.abs_diff(now_ms) > 30_000
+        || readiness.daemon_incarnation != admission.daemon_incarnation
+        || readiness.maintenance_generation != admission.maintenance_generation
+        || readiness.total_available_slots != daemon.slots_available
+        || readiness.available_workers > daemon.slots_available
+        || readiness.available_workers > daemon.workers_total
+        || daemon.slots_available > daemon.slots_total
+        || daemon.workers_healthy > daemon.workers_total
+        || daemon.workers_healthy == 0
+        || daemon.slots_total == 0
+    {
+        return None;
+    }
+    let posture = status.data.posture.as_str();
+    let coherent = if daemon.slots_available == 0 {
+        posture == "local_only"
+            && readiness.status == "not_ready"
+            && !readiness.workers_available
+            && readiness.reason.as_deref() == Some("no_workers_available")
+    } else {
+        (posture == "degraded"
+            || (posture == "remote_ready" && daemon.workers_healthy == daemon.workers_total))
+            && readiness.status == "ready"
+            && readiness.workers_available
+            && readiness.available_workers > 0
+            && readiness.reason.is_none()
+    };
+    coherent.then_some(daemon.slots_available)
 }
 
 pub(crate) fn get_memory_pressure() -> Result<f32> {
@@ -685,6 +797,7 @@ impl CoordinationHealth {
 #[derive(Debug, Clone)]
 pub(crate) struct CoordinationHealthReport {
     pub(crate) status: CoordinationHealth,
+    active_reservations: Option<u32>,
     pub(crate) reason: String,
     pub(crate) agent_mail_coordination:
         frankenengine_node::ops::doctor::AgentMailCoordinationSummary,
@@ -698,7 +811,7 @@ impl CoordinationHealthReport {
 
 pub(crate) fn collect_coordination_health() -> CoordinationHealthReport {
     let mail_health = probe_agent_mail_health();
-    let active_reservations = coordination_active_reservation_count();
+    let active_reservations = try_get_workspace_file_reservations();
     let latest_message_age_secs = latest_agent_mail_message_age_secs();
 
     assess_coordination_health(mail_health, active_reservations, latest_message_age_secs)
@@ -713,6 +826,7 @@ pub(crate) fn assess_coordination_health(
         mut status,
         reason,
         agent_mail_coordination,
+        ..
     } = mail_health;
     let mut reasons = vec![reason];
 
@@ -746,6 +860,7 @@ pub(crate) fn assess_coordination_health(
 
     CoordinationHealthReport {
         status,
+        active_reservations,
         reason: reasons.join("; "),
         agent_mail_coordination,
     }
@@ -792,6 +907,7 @@ pub(crate) fn probe_agent_mail_health() -> CoordinationHealthReport {
                 Ok(payload) => coordination_health_from_agent_mail_payload(&payload),
                 Err(err) => CoordinationHealthReport {
                     status: CoordinationHealth::Degraded,
+                    active_reservations: None,
                     reason: format!("agent_mail_health_unparseable={err}"),
                     agent_mail_coordination:
                         frankenengine_node::ops::doctor::AgentMailCoordinationSummary::degraded(
@@ -811,6 +927,7 @@ pub(crate) fn probe_agent_mail_health() -> CoordinationHealthReport {
             );
             CoordinationHealthReport {
                 status: CoordinationHealth::Unhealthy,
+                active_reservations: None,
                 reason: reason.clone(),
                 agent_mail_coordination:
                     frankenengine_node::ops::doctor::AgentMailCoordinationSummary::unavailable(
@@ -822,6 +939,7 @@ pub(crate) fn probe_agent_mail_health() -> CoordinationHealthReport {
             let reason = format!("agent_mail_health_probe_unavailable={err}");
             CoordinationHealthReport {
                 status: CoordinationHealth::Unhealthy,
+                active_reservations: None,
                 reason: reason.clone(),
                 agent_mail_coordination:
                     frankenengine_node::ops::doctor::AgentMailCoordinationSummary::unavailable(
@@ -878,6 +996,7 @@ pub(crate) fn coordination_health_from_agent_mail_payload(
 
     CoordinationHealthReport {
         status,
+        active_reservations: None,
         reason: reasons.join("; "),
         agent_mail_coordination,
     }
@@ -915,91 +1034,6 @@ pub(crate) fn agent_mail_status_value_health(value: &str) -> CoordinationHealth 
         }
         _ => CoordinationHealth::Degraded,
     }
-}
-
-pub(crate) fn coordination_active_reservation_count() -> Option<u32> {
-    active_reservation_count_from_agent_mail_http()
-        .or_else(active_reservation_count_from_agent_mail_archive)
-}
-
-pub(crate) fn active_reservation_count_from_agent_mail_http() -> Option<u32> {
-    let url = std::env::var("FRANKEN_NODE_AGENT_MAIL_RESERVATIONS_URL")
-        .or_else(|_| std::env::var("AGENT_MAIL_RESERVATIONS_URL"))
-        .unwrap_or_else(|_| {
-            "http://127.0.0.1:8765/mail/api/file-reservations/active/count".to_string()
-        });
-
-    let output = std::process::Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--max-time",
-            "2",
-            &url,
-        ])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let response = String::from_utf8_lossy(&output.stdout);
-    response.trim().parse::<u32>().ok()
-}
-
-pub(crate) fn active_reservation_count_from_agent_mail_archive() -> Option<u32> {
-    for dir in agent_mail_archive_dirs("file_reservations") {
-        if let Some(count) = count_active_reservations_in_dir(&dir) {
-            return Some(count);
-        }
-    }
-    None
-}
-
-pub(crate) fn count_active_reservations_in_dir(dir: &Path) -> Option<u32> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let now = Utc::now();
-    let mut count = 0_u32;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-
-        let Ok(contents) = bounded_read_to_string(&path, MAX_GENERAL_FILE_BYTES) else {
-            continue;
-        };
-        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&contents) else {
-            continue;
-        };
-
-        if payload
-            .get("released_ts")
-            .is_some_and(|value| !value.is_null())
-        {
-            continue;
-        }
-
-        let Some(expires_ts) = payload
-            .get("expires_ts")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-
-        let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_ts) else {
-            continue;
-        };
-
-        if expires_at.with_timezone(&Utc) > now {
-            count = count.saturating_add(1);
-        }
-    }
-
-    Some(count)
 }
 
 pub(crate) fn latest_agent_mail_message_age_secs() -> Option<u64> {
@@ -1047,62 +1081,6 @@ pub(crate) fn latest_file_age_secs(dir: &Path) -> Option<u64> {
             .unwrap_or(Duration::from_secs(u32::MAX as u64)) // Very large age = very stale
             .as_secs(),
     )
-}
-
-pub(crate) fn agent_mail_archive_dirs(child: &str) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-
-    if let Ok(root) = std::env::var("FRANKEN_NODE_AGENT_MAIL_PROJECT_ARCHIVE") {
-        dirs.push(PathBuf::from(root).join(child));
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join(child));
-
-        if let Some(home) = std::env::var_os("HOME") {
-            dirs.push(
-                PathBuf::from(home)
-                    .join(".mcp_agent_mail_git_mailbox_repo")
-                    .join("projects")
-                    .join(agent_mail_project_slug(&cwd))
-                    .join(child),
-            );
-        }
-    }
-
-    dirs
-}
-
-pub(crate) fn agent_mail_project_slug(path: &Path) -> String {
-    let mut parts = Vec::new();
-
-    for component in path.components() {
-        let Component::Normal(value) = component else {
-            continue;
-        };
-        let Some(value) = value.to_str() else {
-            continue;
-        };
-
-        let mut part = String::new();
-        let mut last_was_separator = false;
-        for ch in value.chars() {
-            if ch.is_ascii_alphanumeric() {
-                part.push(ch.to_ascii_lowercase());
-                last_was_separator = false;
-            } else if !last_was_separator {
-                part.push('-');
-                last_was_separator = true;
-            }
-        }
-
-        let part = part.trim_matches('-');
-        if !part.is_empty() {
-            parts.push(part.to_string());
-        }
-    }
-
-    parts.join("-")
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -3420,6 +3398,129 @@ pub(crate) fn dispatch_doctor_command(args: cli::DoctorArgs) -> Result<()> {
 #[cfg(test)]
 mod doctor_tests {
     use super::*;
+
+    // Projection of the 1.3.0 status response from the live RCH daemon.
+    fn rch_sample() -> serde_json::Value {
+        serde_json::json!({
+            "api_version": "1.0", "command": "status", "success": true,
+            "data": {
+                "schema_version": "1.3.0", "posture": "degraded",
+                "daemon": {
+                    "daemon": {
+                        "workers_healthy": 11, "workers_total": 12,
+                        "slots_available": 36, "slots_total": 41
+                    },
+                    "readiness": {
+                        "schema_version": 1, "observed_unix_ms": 100_000,
+                        "daemon_incarnation": "daemon-a", "maintenance_generation": 0,
+                        "status": "ready", "workers_available": true,
+                        "available_workers": 10, "total_available_slots": 36
+                    },
+                    "admission": {
+                        "success": true, "status": "open", "daemon_incarnation": "daemon-a",
+                        "maintenance_generation": 0, "admission_closed": false,
+                        "maintenance_closed": false, "ownership_failed": false,
+                        "shutdown_committed": false, "maintenance_owner": null
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn rch_capacity_tracks_open_pool_and_distinguishes_saturation() {
+        let mut sample = rch_sample();
+        let encoded = serde_json::to_vec(&sample).unwrap();
+        for now in [70_000, 100_000, 130_000] {
+            assert_eq!(rch_pool_slots(&encoded, now), Some(36));
+        }
+        for now in [69_999, 130_001, u64::MAX] {
+            assert_eq!(rch_pool_slots(&encoded, now), None);
+        }
+        let read = |value: &serde_json::Value| {
+            rch_pool_slots(&serde_json::to_vec(value).unwrap(), 100_000)
+        };
+        sample["data"]["posture"] = "remote_ready".into();
+        assert_eq!(read(&sample), None);
+        sample["data"]["daemon"]["daemon"]["workers_healthy"] = 12.into();
+        assert_eq!(read(&sample), Some(36));
+
+        sample["data"]["posture"] = "local_only".into();
+        assert_eq!(read(&sample), None);
+        let snapshot = &mut sample["data"]["daemon"];
+        snapshot["daemon"]["slots_available"] = 0.into();
+        snapshot["readiness"]["total_available_slots"] = 0.into();
+        snapshot["readiness"]["available_workers"] = 0.into();
+        snapshot["readiness"]["workers_available"] = false.into();
+        snapshot["readiness"]["status"] = "not_ready".into();
+        snapshot["readiness"]["reason"] = "no_workers_available".into();
+        assert_eq!(read(&sample), Some(0));
+        sample["data"]["daemon"]["daemon"]["workers_healthy"] = 0.into();
+        assert_eq!(read(&sample), None);
+    }
+
+    #[test]
+    fn rch_capacity_refuses_closed_stale_mismatched_and_malformed_evidence() {
+        use serde_json::json;
+
+        assert_eq!(rch_pool_slots(br#"{"available_slots":99}"#, 100_000), None);
+        assert_eq!(rch_pool_slots(b"{", 100_000), None);
+        let original = rch_sample();
+        for (path, replacement) in [
+            ("/command", json!("workers")),
+            ("/success", json!(false)),
+            ("/api_version", json!("2.0")),
+            ("/data/schema_version", json!("unknown")),
+            ("/data/posture", json!("readiness_unknown")),
+            ("/data/daemon/admission/success", json!(false)),
+            ("/data/daemon/admission/status", json!("closed")),
+            ("/data/daemon/admission/admission_closed", json!(true)),
+            ("/data/daemon/admission/maintenance_closed", json!(true)),
+            ("/data/daemon/admission/maintenance_owner", json!({})),
+            ("/data/daemon/admission/ownership_failed", json!(true)),
+            ("/data/daemon/admission/shutdown_committed", json!(true)),
+            ("/data/daemon/admission/maintenance_generation", json!(1)),
+            ("/data/daemon/admission/daemon_incarnation", json!("new")),
+            ("/data/daemon/readiness/schema_version", json!(2)),
+            ("/data/daemon/readiness/workers_available", json!(false)),
+            ("/data/daemon/readiness/available_workers", json!(0)),
+            ("/data/daemon/readiness/available_workers", json!(13)),
+            ("/data/daemon/readiness/total_available_slots", json!(35)),
+            ("/data/daemon/readiness/status", json!("not_ready")),
+            (
+                "/data/daemon/daemon/slots_available",
+                json!(4_294_967_332u64),
+            ),
+            ("/data/daemon/daemon/slots_total", json!(35)),
+            ("/data/daemon/daemon/workers_healthy", json!(13)),
+        ] {
+            let mut sample = original.clone();
+            *sample.pointer_mut(path).expect("sample field") = replacement;
+            let bytes = serde_json::to_vec(&sample).unwrap();
+            assert_eq!(rch_pool_slots(&bytes, 100_000), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn reservation_pressure_reuses_the_health_observation_even_when_degraded() {
+        let mail = coordination_health_from_agent_mail_payload(&serde_json::json!({
+            "status": "healthy", "durability_state": "healthy"
+        }));
+        for (observed, expected, healthy) in [
+            (Some(0), 0, true),
+            (Some(100), 100, true),
+            (Some(101), 101, false),
+            (None, 5, false),
+        ] {
+            let health = assess_coordination_health(mail.clone(), observed, Some(0));
+            assert_eq!(health.is_healthy(), healthy, "{}", health.reason);
+            assert_eq!(health.active_reservations, observed);
+            assert_eq!(
+                reservation_pressure_count(health.active_reservations),
+                expected
+            );
+        }
+    }
 
     fn resolved_fixture(profile: Profile) -> config::ResolvedConfig {
         let mut cfg = config::Config::for_profile(profile);

@@ -3681,14 +3681,22 @@ pub fn get_workspace_disk_space() -> Result<u64, Box<dyn std::error::Error>> {
 /// Queries the Agent Mail system for the current count of active file reservations.
 /// This replaces the hardcoded placeholder value in main.rs with real coordination data.
 pub fn get_active_file_reservations() -> Result<u32, Box<dyn std::error::Error>> {
-    if let Some(count) = try_get_workspace_file_reservations() {
-        return Ok(count);
+    Ok(reservation_pressure_count(
+        try_get_workspace_file_reservations(),
+    ))
+}
+
+/// Apply the pressure fallback to the same observation used to assess coordination health.
+#[must_use]
+pub fn reservation_pressure_count(observed: Option<u32>) -> u32 {
+    if let Some(count) = observed {
+        return count;
     }
 
     // Not eprintln!: doctor --structured-logs-jsonl stderr must stay pure
     // JSONL; the report already says coordination=degraded.
     tracing::warn!("Agent Mail reservation count unavailable; using conservative estimate");
-    Ok(5)
+    5
 }
 
 /// Return the live Agent Mail reservation count without inventing a fallback.
@@ -3741,16 +3749,14 @@ pub fn count_active_reservations_in_dir(dir: &Path) -> Option<u32> {
     let now = Utc::now();
     let mut count = 0_u32;
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry.ok()?.path();
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
 
-        let Ok(contents) = bounded_read_to_string(&path, MAX_AGENT_MAIL_RESERVATION_FILE_BYTES)
-        else {
-            continue;
-        };
+        // An unreadable or oversized lease makes the census incomplete.
+        let contents = bounded_read_to_string(&path, MAX_AGENT_MAIL_RESERVATION_FILE_BYTES).ok()?;
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(&contents) else {
             continue;
         };
@@ -3781,7 +3787,9 @@ pub fn count_active_reservations_in_dir(dir: &Path) -> Option<u32> {
     Some(count)
 }
 
-fn agent_mail_archive_dirs(child: &str) -> Vec<PathBuf> {
+/// Candidate Agent Mail project directories in override, workspace and home order.
+#[must_use]
+pub fn agent_mail_archive_dirs(child: &str) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     if let Ok(root) = std::env::var("FRANKEN_NODE_AGENT_MAIL_PROJECT_ARCHIVE") {
@@ -3906,6 +3914,24 @@ mod tests {
         std::fs::write(reservations_dir.join("ignored.txt"), b"{}").expect("write ignored");
 
         assert_eq!(count_active_reservations_in_dir(&reservations_dir), Some(1));
+    }
+
+    #[test]
+    fn active_reservation_archive_counter_fails_closed_on_oversized_lease() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let future = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        write_reservation_fixture(dir.path(), "other", &future, None);
+        let mut lease = format!(r#"{{"expires_ts":"{future}"}}"#).into_bytes();
+        let limit = usize::try_from(MAX_AGENT_MAIL_RESERVATION_FILE_BYTES).unwrap();
+        lease.resize(limit, b' ');
+        let path = dir.path().join("lease.json");
+        std::fs::write(&path, &lease).unwrap();
+        assert_eq!(count_active_reservations_in_dir(dir.path()), Some(2));
+        lease.push(b' ');
+        std::fs::write(&path, &lease).unwrap();
+        let observed = count_active_reservations_in_dir(dir.path());
+        assert_eq!(observed, None);
+        assert_eq!(reservation_pressure_count(observed), 5);
     }
 
     #[test]

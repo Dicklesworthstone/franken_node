@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -60,6 +61,10 @@ def test_expected_contract_checks_are_present(gate_dir) -> None:
         "policy_warn_statuses",
         "policy_block_statuses",
         "policy_invalid_statuses",
+        "healthy_configured_project",
+        "degraded_configured_project",
+        "failure_configured_project",
+        "invalid_configured_project",
     ):
         assert check_name in checks
         assert checks[check_name]["passed"], f"failed check: {check_name}"
@@ -68,8 +73,6 @@ def test_expected_contract_checks_are_present(gate_dir) -> None:
 def test_sample_reports_match_expected_overall_states(gate_dir) -> None:
     matrix = load_json(gate_dir / "doctor_checks_matrix.json")
     healthy = load_json(gate_dir / "doctor_report_healthy.json")
-    degraded = load_json(gate_dir / "doctor_report_degraded.json")
-    failure = load_json(gate_dir / "doctor_report_failure.json")
 
     assert matrix["schema_version"] == "doctor-check-matrix-v1"
     assert [row["code"] for row in matrix["checks"]] == [
@@ -84,10 +87,51 @@ def test_sample_reports_match_expected_overall_states(gate_dir) -> None:
     assert healthy["status_counts"]["fail"] == 0
     assert healthy["status_counts"]["warn"] == 0
 
+
+def test_policy_warning_and_block_are_distinct_from_environment_failure(gate_dir) -> None:
+    degraded = load_json(gate_dir / "doctor_report_degraded.json")
+    failure = load_json(gate_dir / "doctor_report_failure.json")
     assert degraded["overall_status"] == "warn"
     assert degraded["status_counts"]["warn"] > 0
     assert degraded["status_counts"]["fail"] == 0
+    assert any(row["code"] == "DR-POLICY-009" and row["status"] == "warn"
+               for row in degraded["checks"])
 
     assert failure["overall_status"] == "fail"
-    assert failure["status_counts"]["fail"] >= 1
-    assert any(check["code"] == "DR-ENV-007" and check["status"] == "fail" for check in failure["checks"])
+    assert failure["status_counts"]["fail"] == 2
+    assert [row["code"] for row in failure["checks"] if row["status"] == "fail"] == [
+        "DR-POLICY-009", "DR-POLICY-010"
+    ]
+
+
+def test_cwd_io_error_fails_the_real_cli_even_with_passing_policy(gate_dir) -> None:
+    # Linux syscall fault injection keeps the project and parent cwd intact.
+    tracer = shutil.which("strace")
+    assert tracer, "the getcwd failure drill requires strace with syscall injection"
+    binary = ROOT / os.environ.get("FRANKEN_NODE_BIN", "target/debug/franken-node")
+    trace = gate_dir / "cwd-error.trace"
+    result = subprocess.run(
+        [
+            tracer, "-qq", "-e", "trace=getcwd", "--inject=getcwd:error=EIO",
+            "-o", str(trace), str(binary), "doctor", "--json",
+            "--config", str(ROOT / "config/franken_node.profile_examples.toml"),
+            "--profile", "balanced", "--trace-id", "doctor-cwd-error",
+            "--policy-activation-input",
+            str(ROOT / "fixtures/policy_activation/doctor_policy_activation_pass.json"),
+        ],
+        cwd=gate_dir / "doctor-project", capture_output=True, text=True, timeout=60,
+        env=dict(os.environ, FRANKEN_NODE_BENCHMARK_SUMMARY_PATH=str(
+            ROOT / "artifacts/category_shift/latest_benchmark_summary.json"
+        )),
+    )
+    assert result.returncode == 1, result.stderr
+    assert any(line.startswith("getcwd(") and "EIO" in line and "INJECTED" in line
+               for line in trace.read_text(encoding="utf-8").splitlines())
+    failure = json.loads(result.stdout)
+    assert failure["trace_id"] == "doctor-cwd-error"
+    assert failure["overall_status"] == "fail"
+    assert failure["status_counts"]["fail"] == 1
+    assert [row["code"] for row in failure["checks"] if row["status"] == "fail"] == [
+        "DR-ENV-007"
+    ]
+    assert failure["policy_activation"]["decision_outcome"]["reason"] == "TopCandidateAccepted"

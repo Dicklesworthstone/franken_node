@@ -2,7 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT_DIR="${FRANKEN_NODE_GATE_OUT_DIR:-${ROOT_DIR}/artifacts/section_bootstrap/bd-1pk}"
+OUT_DIR="$(realpath -m "${FRANKEN_NODE_GATE_OUT_DIR:-${ROOT_DIR}/artifacts/section_bootstrap/bd-1pk}")"
+PROJECT="${OUT_DIR}/doctor-project"
+CONFIG="${ROOT_DIR}/config/franken_node.profile_examples.toml"
 LOG_JSONL="${OUT_DIR}/doctor_diagnostics_log.jsonl"
 CHECKS_JSON="${OUT_DIR}/doctor_contract_checks.json"
 MATRIX_JSON="${OUT_DIR}/doctor_checks_matrix.json"
@@ -18,7 +20,7 @@ WARN_FIXTURE="${ROOT_DIR}/fixtures/policy_activation/doctor_policy_activation_wa
 BLOCK_FIXTURE="${ROOT_DIR}/fixtures/policy_activation/doctor_policy_activation_block.json"
 INVALID_FIXTURE="${ROOT_DIR}/fixtures/policy_activation/doctor_policy_activation_invalid.json"
 
-mkdir -p "${OUT_DIR}"
+mkdir -p "${PROJECT}/.franken-node/state/fleet"
 : > "${LOG_JSONL}"
 
 if ! command -v jq >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
@@ -46,6 +48,10 @@ if [[ ! -x "$binary" && -z "${FRANKEN_NODE_BIN:-}" ]]; then
   rch exec --require-remote -- cargo build --locked -p frankenengine-node --bin franken-node
 fi
 [[ -x "$binary" ]] || { echo "Missing doctor executable: $binary" >&2; exit 1; }
+binary="$(realpath "$binary")"
+# Exercise the same configured project for every scenario, independent of the
+# developer's config, fleet state and target tree. Keep live pressure probes.
+export FRANKEN_NODE_BENCHMARK_SUMMARY_PATH="${ROOT_DIR}/artifacts/category_shift/latest_benchmark_summary.json"
 
 execute_scenario() {
   local code="$1"
@@ -56,7 +62,8 @@ execute_scenario() {
   local expected="$6" actual=0
 
   log_event "${code}" "info" "Running ${label}: fixture=$(realpath --relative-to="${ROOT_DIR}" "${fixture}")"
-  "$binary" doctor --json --trace-id "$trace" --policy-activation-input "$fixture" > "$output" || actual=$?
+  (cd "${PROJECT}" && "$binary" doctor --json --config "${CONFIG}" --profile balanced \
+      --trace-id "$trace" --policy-activation-input "$fixture") > "$output" || actual=$?
   if [[ "$actual" != "$expected" ]] || ! jq -e --arg trace "$trace" --argjson rc "$expected" '
       .trace_id == $trace and
       (if $rc == 1 then .overall_status == "fail"
@@ -241,6 +248,14 @@ for label, report in (("healthy", healthy), ("degraded", degraded), ("failure", 
     add(f"{label}_report_written", bool(report.get("checks")))
     codes = [row["code"] for row in report["checks"] if row["code"] in expected_codes]
     add(f"{label}_ordered_checks", codes == expected_codes, str(codes))
+    add(
+        f"{label}_configured_project",
+        report.get("source_path") == str(root / "config/franken_node.profile_examples.toml")
+        and report.get("selected_profile") == "balanced"
+        and all((find_check(report, code) or {}).get("status") == "pass"
+                for code in ("DR-CONFIG-002", "DR-ENV-007", "DR-STORAGE-012", "DR-BENCH-015")),
+        "explicit config, accessible cwd, fleet state and benchmark summary",
+    )
 
 healthy_statuses = policy_status_map(healthy)
 degraded_statuses = policy_status_map(degraded)

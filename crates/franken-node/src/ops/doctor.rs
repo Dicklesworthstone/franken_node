@@ -24,6 +24,10 @@ const MAX_RECOMMENDED_ACTIONS: usize = 10;
 /// Schema version for doctor output format.
 pub const DOCTOR_OUTPUT_SCHEMA_VERSION: &str = "franken-node/doctor/workspace-pressure/v1";
 
+/// Exact process names for both the live build census and the operator's recheck.
+pub const BUILD_PROCESS_PATTERN: &str =
+    "cargo(-rch-real|-clippy|-nextest)?|rustc|clippy-driver|rustdoc";
+
 /// Doctor output status levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1529,7 +1533,7 @@ impl WorkspacePressureDoctor {
                     "{} active builds detected, may cause resource contention",
                     inputs.active_build_count
                 ),
-                command: Some("pgrep -f 'cargo|rustc' | wc -l".to_string()),
+                command: Some(format!("pgrep -x '{BUILD_PROCESS_PATTERN}' | wc -l")),
                 impact: "Improve build performance and reduce system load".to_string(),
             };
             push_bounded(recommendations, action, MAX_RECOMMENDED_ACTIONS);
@@ -2531,6 +2535,33 @@ mod tests {
     }
 
     #[test]
+    fn build_process_names_exclude_command_wrappers() {
+        let exact = regex::Regex::new(&format!("^({BUILD_PROCESS_PATTERN})$")).unwrap();
+        for name in [
+            "cargo",
+            "cargo-rch-real",
+            "cargo-clippy",
+            "cargo-nextest",
+            "rustc",
+            "clippy-driver",
+            "rustdoc",
+        ] {
+            assert!(exact.is_match(name), "{name}");
+        }
+        for name in [
+            "sh",
+            "zsh",
+            "rch-wkr",
+            "rch",
+            "rabsd",
+            "cargo-fmt",
+            "rustc-wrapper",
+        ] {
+            assert!(!exact.is_match(name), "{name}");
+        }
+    }
+
+    #[test]
     fn test_doctor_output_healthy_scenario() {
         let inputs = WorkspacePressureInputs {
             free_disk_bytes: 10_000_000_000, // 10GB
@@ -2568,6 +2599,13 @@ mod tests {
 
         assert_eq!(output.status, DoctorStatus::Critical);
         assert!(output.summary.contains("Critical"));
+        let census = output
+            .recommended_actions
+            .iter()
+            .find(|action| action.action == "Reduce concurrent builds")
+            .expect("process census recommendation");
+        let expected = format!("pgrep -x '{BUILD_PROCESS_PATTERN}' | wc -l");
+        assert_eq!(census.command.as_deref(), Some(expected.as_str()));
         assert!(!output.recommended_actions.is_empty());
         assert!(
             output

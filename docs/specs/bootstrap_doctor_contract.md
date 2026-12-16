@@ -8,6 +8,7 @@ Define deterministic diagnostics output for `franken-node doctor` so operators a
 
 - `franken-node doctor [--config <path>] [--profile <profile>] [--policy-activation-input <path>] [--json] [--structured-logs-jsonl] [--trace-id <id>] [--verbose]`
 - `franken-node doctor [--trace-id <id>] evidence-readiness --input <path> [--json]`
+- `franken-node doctor workspace-pressure --json` reports live resource observations and the admission decision for each work class.
 - `--json` emits machine-readable report.
 - `--structured-logs-jsonl` emits one structured diagnostic log event per line to stderr without changing stdout.
 - default output is human-readable text.
@@ -46,11 +47,26 @@ Runtime metadata (`generated_at_utc`, per-check `duration_ms`) may vary, but doe
 | `DR-ENGINE-014` | `DOC-014` | `engine.binary` | configured engine binary path is a regular executable file | Warn when missing or non-executable; Fail when not a regular file or metadata cannot be read | install `franken_engine`, update `engine.binary_path`, or fix permissions |
 | `DR-BENCH-015` | `DOC-015` | `benchmark.validation` | benchmark threshold artifact exists and thresholds pass | Warn when validation cannot run; Fail when thresholds fail | run category shift validation and fix benchmark regressions |
 
+| `DR-WORKSPACE-001` | `DOC-WSP-001` | `workspace.pressure` | healthy live workspace | Warn on pressure or an unavailable probe | inspect `doctor workspace-pressure --json` |
 | `DR-TRUST-021` | `DOC-021` | `trust.revocation_freshness` | the working directory's trust registry holds a signed revocation frontier within the profile tier's max age (strict 300s, balanced 3600s; legacy-risky has no floor) | Fail under strict when the frontier is stale, missing or unauthenticated and the project declares dependencies (strict runs refuse them); Warn otherwise | `franken-node trust sync --force` |
 
 `DR-POLICY-009..011` are emitted only when `--policy-activation-input` is supplied.
 `DR-STORAGE-012`, `DR-SECURITY-013`, and `DR-ENGINE-014` are emitted only when their corresponding config paths are set.
 `DR-TRUST-021` is emitted only when the working directory holds an initialized trust registry.
+
+### Interpreting workspace pressure
+
+The local build count uses executable names so a shell and its RCH command do
+not multiply the number of builds. A single Agent Mail reservation observation
+feeds both coordination health and pressure. An unknown count degrades
+coordination and supplies the conservative estimate of five.
+
+`resources.rch_status.available_slots` comes from the RCH 1.3.0 status
+response. A current readiness sample must agree with the open admission gate,
+daemon identity, maintenance generation and capacity totals. A healthy pool
+with no available workers reports zero. Missing, stale or contradictory
+evidence reports unavailable. Each worker still checks the requested build's
+CPU and disk requirements before it starts.
 
 ## Evidence-Readiness Subcommand
 
@@ -138,6 +154,12 @@ When `--structured-logs-jsonl` is present, stderr contains newline-delimited JSO
 - `duration_ms`
 
 ## CI Artifacts
+
+The policy scenarios run in a configured project under the gate output
+directory. A healthy report requires zero warnings, including workspace
+pressure. The policy block must fail both guardrail and decision checks.
+The Linux pytest drill uses `strace --inject=getcwd:error=EIO` on the CLI
+with a passing policy and requires `DR-ENV-007` as the sole failure.
 
 `bd-1pk` verification emits:
 
