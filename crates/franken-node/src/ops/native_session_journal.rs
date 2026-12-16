@@ -80,6 +80,8 @@ pub(crate) struct NativeSessionEffectJournalWriter {
     next_record_index: u64,
     next_sequence: u64,
     pending_sequence: Option<u64>,
+    return_needs_sync: bool,
+    last_sync: std::time::Duration,
     event_count: usize,
     byte_count: usize,
     failed: Option<String>,
@@ -388,6 +390,8 @@ impl StagedNativeSessionEffectJournal {
             next_record_index: 1,
             next_sequence: 0,
             pending_sequence: None,
+            return_needs_sync: false,
+            last_sync: std::time::Duration::ZERO,
             event_count: 0,
             byte_count: self.header_bytes,
             failed: None,
@@ -426,6 +430,8 @@ impl NativeSessionEffectJournalWriter {
             next_record_index: 0,
             next_sequence: 0,
             pending_sequence: None,
+            return_needs_sync: false,
+            last_sync: std::time::Duration::ZERO,
             event_count: 0,
             byte_count: 0,
             failed: None,
@@ -440,6 +446,7 @@ impl NativeSessionEffectJournalWriter {
             },
         )?;
         writer.append_record(header)?;
+        writer.synchronize()?;
         // The header, newly published file, and any newly created directory
         // must all survive before this writer can authorize any provider call.
         #[cfg(unix)]
@@ -506,9 +513,6 @@ impl NativeSessionEffectJournalWriter {
                 self.path.display()
             )
         })?;
-        self.file
-            .sync_all()
-            .context("synchronize native-session journal record before acknowledgement")?;
         self.byte_count = new_bytes;
         self.previous_record_sha256 = record.hash;
         self.next_record_index = self
@@ -516,6 +520,33 @@ impl NativeSessionEffectJournalWriter {
             .checked_add(1)
             .context("native-session journal record index overflowed")?;
         Ok(())
+    }
+
+    fn synchronize(&mut self) -> Result<()> {
+        let started = std::time::Instant::now();
+        self.file
+            .sync_all()
+            .context("synchronize native-session journal record before acknowledgement")?;
+        self.last_sync = started.elapsed();
+        self.return_needs_sync = false;
+        Ok(())
+    }
+
+    /// Only a signed, already appended provider return can share a barrier.
+    /// Admissions never wait for another record before synchronization.
+    pub(crate) fn pending_return_sync_cost(&self) -> Option<std::time::Duration> {
+        self.return_needs_sync.then_some(self.last_sync)
+    }
+
+    /// End the current observation, including on partial or rejected input.
+    /// A later invalid admission may have poisoned this writer. Still sync
+    /// the authenticated prefix, without clearing the poison.
+    pub(crate) fn sync_return(&mut self) -> Result<()> {
+        if !self.return_needs_sync {
+            return Ok(());
+        }
+        let result = self.synchronize();
+        self.poison(result)
     }
 
     /// Success is the only point at which a supervisor may acknowledge this
@@ -568,6 +599,9 @@ impl NativeSessionEffectJournalWriter {
             bail!("native-session journal cannot reserve admission and return within its byte cap");
         }
         self.append_record(admission)?;
+        // This covers the preceding return (if present) and this exact
+        // admission. Neither an append nor a failed sync can release I/O.
+        self.synchronize()?;
         self.event_count += 1;
         self.pending_sequence = Some(sequence);
         self.next_sequence = sequence
@@ -576,13 +610,21 @@ impl NativeSessionEffectJournalWriter {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn complete(&mut self, sequence: u64) -> Result<()> {
+        self.append_return(sequence)?;
+        self.sync_return()
+    }
+
+    /// Sign and write the observed return now. The reader must call
+    /// `sync_return` before blocking for more input or leaving the batch.
+    pub(crate) fn append_return(&mut self, sequence: u64) -> Result<()> {
         self.ensure_healthy()?;
-        let result = self.complete_inner(sequence);
+        let result = self.append_return_inner(sequence);
         self.poison(result)
     }
 
-    fn complete_inner(&mut self, sequence: u64) -> Result<()> {
+    fn append_return_inner(&mut self, sequence: u64) -> Result<()> {
         if self.pending_sequence != Some(sequence) {
             bail!("native-session journal return does not match its outstanding admission");
         }
@@ -592,6 +634,7 @@ impl NativeSessionEffectJournalWriter {
             JournalEvent::ProviderReturned { sequence },
         )?;
         self.append_record(record)?;
+        self.return_needs_sync = true;
         self.event_count += 1;
         self.pending_sequence = None;
         Ok(())
@@ -828,6 +871,67 @@ mod tests {
                 .contains("poisoned")
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_return_and_shared_sync_failures_both_poison_the_writer() {
+        for following_admission in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut journal = writer(temp.path());
+            let path = journal.path().to_path_buf();
+            let key = journal.signing_key.verifying_key();
+            journal.admit(0, "fs_read", &request_hash()).unwrap();
+            journal.append_return(0).unwrap();
+            let prefix = std::fs::read(&path).unwrap();
+            let records = authenticate_lines(&prefix, &key);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[2]["event"]["kind"], "provider_returned");
+            assert!(journal.pending_return_sync_cost().is_some());
+
+            // Both the unpaired return and the next admission must hit
+            // the real sync barrier. A failed barrier cannot be retried
+            // into a successful admission, even after restoring the file.
+            journal.file = OpenOptions::new().write(true).open("/dev/null").unwrap();
+            let result = if following_admission {
+                journal.admit(1, "fs_write", &request_hash())
+            } else {
+                journal.sync_return()
+            };
+            assert!(format!("{:#}", result.unwrap_err()).contains("synchronize"));
+            journal.file = OpenOptions::new().append(true).open(&path).unwrap();
+            journal.sync_return().unwrap();
+            assert!(
+                journal
+                    .admit(1, "fs_write", &request_hash())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), prefix);
+        }
+    }
+
+    #[test]
+    fn failed_following_admission_still_drains_the_valid_return() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut journal = writer(temp.path());
+        journal.admit(0, "fs_read", &request_hash()).unwrap();
+        journal.append_return(0).unwrap();
+        assert!(journal.admit(2, "fs_write", &request_hash()).is_err());
+        assert!(journal.pending_return_sync_cost().is_some());
+        journal.sync_return().unwrap();
+        assert!(journal.pending_return_sync_cost().is_none());
+        assert!(journal.admit(1, "fs_write", &request_hash()).is_err());
+        let records = authenticate_lines(
+            &std::fs::read(journal.path()).unwrap(),
+            &journal.signing_key.verifying_key(),
+        );
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records[2]["event"],
+            serde_json::json!({"kind":"provider_returned", "sequence":0})
+        );
     }
 
     #[cfg(unix)]
