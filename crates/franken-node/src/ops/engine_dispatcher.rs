@@ -16108,7 +16108,7 @@ impl EngineDispatcher {
     /// These operate on different phases and dimensions - no conflicts possible.
     #[cfg(feature = "engine")]
     fn map_config_to_orchestrator_config(config: &Config) -> OrchestratorConfig {
-        use frankenengine_engine::deterministic_replay::WitnessMode;
+        use frankenengine_engine::deterministic_replay::FullWitnessMode;
         use frankenengine_engine::execution_orchestrator::{LossMatrixPreset, OrchestratorConfig};
         use frankenengine_engine::parser::ParserOptions;
 
@@ -16167,9 +16167,9 @@ impl EngineDispatcher {
             // Preserve the operator's configured register ceilings. The engine
             // also offers automatic widening, which is not a product override.
             auto_size_register_window: false,
-            // Recorded native runs and independent replay fold every property
-            // resolution into the same canonical ordered witness.
-            witness_mode: WitnessMode::CanonicalPropertyResolution,
+            // Retain every property resolution and its order. Native replay
+            // records this version and restores it independently of this default.
+            witness_mode: FullWitnessMode::ComposableV1.into(),
             trace_id_prefix: config.observability.namespace.clone(), // Use observability namespace
             policy_id: Self::generate_opaque_policy_id(config.profile, None), // Opaque policy ID to prevent information disclosure
         }

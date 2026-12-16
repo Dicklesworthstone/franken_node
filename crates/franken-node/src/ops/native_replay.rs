@@ -3478,7 +3478,7 @@ mod engine {
     };
     use frankenengine_engine::capability::RuntimeCapability;
     use frankenengine_engine::deterministic_replay::{
-        NondeterminismTrace, ReplayMode, WitnessMode,
+        FullWitnessMode, NondeterminismTrace, ReplayMode,
     };
     use frankenengine_engine::evidence_ledger::RuntimeEvidenceAuthority;
     use frankenengine_engine::execution_orchestrator::{
@@ -4156,6 +4156,10 @@ mod engine {
         *policy == frankenengine_engine::containment_executor::SandboxPolicy::default()
     }
 
+    fn is_canonical_witness(mode: &FullWitnessMode) -> bool {
+        *mode == FullWitnessMode::Canonical
+    }
+
     /// Every serializable setting of the actual execution orchestrator.
     /// A shared work pool is not serializable authority and is refused.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4175,17 +4179,22 @@ mod engine {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         module_conditions: Vec<String>,
         auto_size_register_window: bool,
+        // Existing capture digests commit to an absent field. Never infer
+        // their algorithm from the current product or interpreter default.
+        #[serde(default, skip_serializing_if = "is_canonical_witness")]
+        witness_mode: FullWitnessMode,
         trace_id_prefix: String,
         policy_id: String,
     }
 
     impl CapturedOrchestratorSettings {
         fn capture(config: &OrchestratorConfig) -> Result<Self, String> {
-            // The native capture format commits to the canonical transcript.
-            // A diagnostic or boundary-only trace cannot be replayed as one.
-            if config.witness_mode != WitnessMode::CanonicalPropertyResolution {
-                return Err("native replay requires canonical property witnesses".to_string());
-            }
+            // Only algorithms that cover every ordered, full event payload
+            // can be encoded here. Deserialization enforces the same subset.
+            let witness_mode = FullWitnessMode::try_from(config.witness_mode).map_err(|_| {
+                "native replay requires canonical property witnesses or full composable-v1"
+                    .to_string()
+            })?;
             if config.work_pool.is_some() {
                 return Err(
                     "native replay capture does not support a shared execution work pool"
@@ -4213,6 +4222,7 @@ mod engine {
                     .into_iter()
                     .collect(),
                 auto_size_register_window: config.auto_size_register_window,
+                witness_mode,
                 trace_id_prefix: config.trace_id_prefix.clone(),
                 policy_id: config.policy_id.clone(),
             })
@@ -4233,7 +4243,7 @@ mod engine {
                 parser_options: self.parser_options.clone(),
                 module_conditions: self.module_conditions.clone(),
                 auto_size_register_window: self.auto_size_register_window,
-                witness_mode: WitnessMode::CanonicalPropertyResolution,
+                witness_mode: self.witness_mode.into(),
                 trace_id_prefix: self.trace_id_prefix.clone(),
                 policy_id: self.policy_id.clone(),
             }
@@ -7856,6 +7866,7 @@ mod engine {
             config.commonjs_entry = commonjs_entry;
             config.module_parser_options = payload.orchestrator.parser_options.clone();
             config.module_conditions = payload.orchestrator.module_conditions.clone();
+            config.witness_mode = payload.orchestrator.witness_mode.into();
             config.process_argv = payload.process_argv.clone();
             config.process_shape_read_allowed =
                 payload.ambient_authority == AmbientAuthorityGrant::TrustedProcessShape;
@@ -7976,7 +7987,14 @@ mod engine {
                 }
             }
 
-            let produced_events = &core.nondeterminism_trace_ref().events;
+            let produced_trace = core.nondeterminism_trace_ref();
+            if produced_trace.deterministic_witness != self.expected_trace.deterministic_witness {
+                return Err(
+                    "offline state reconstruction diverged from captured deterministic witness"
+                        .to_string(),
+                );
+            }
+            let produced_events = &produced_trace.events;
             let expected_events = &self.expected_trace.events;
             let trace_matches = produced_events.len() == expected_events.len()
                 && produced_events
@@ -8411,6 +8429,7 @@ mod engine {
         use std::collections::BTreeMap;
         use std::path::Path;
 
+        use frankenengine_engine::deterministic_replay::WitnessMode;
         use frankenengine_extension_host::host_io::{HostIoResponse, SandboxedHostIo};
         #[cfg(unix)]
         use frankenengine_extension_host::process_spawn::{NativeProcessSpawn, ProcessSpawnPolicy};
@@ -10782,9 +10801,12 @@ mod engine {
         }
 
         #[test]
-        fn captured_orchestrator_requires_canonical_resolution_witnesses() {
+        fn captured_orchestrator_defaults_to_canonical_and_rejects_reduced_witnesses() {
             let config = OrchestratorConfig::default();
             let captured = CapturedOrchestratorSettings::capture(&config).unwrap();
+            let wire = serde_json::to_value(&captured).unwrap();
+            assert!(wire.get("witness_mode").is_none());
+            let captured: CapturedOrchestratorSettings = serde_json::from_value(wire).unwrap();
             assert_eq!(
                 captured.restore().witness_mode,
                 WitnessMode::CanonicalPropertyResolution
@@ -10800,6 +10822,141 @@ mod engine {
                 let error = CapturedOrchestratorSettings::capture(&diagnostic).unwrap_err();
                 assert!(error.contains("canonical property witnesses"));
             }
+        }
+
+        #[test]
+        fn native_replay_binds_full_witness_version_before_execution() {
+            use crate::config::{Config, Profile};
+            use crate::ops::engine_dispatcher::EngineDispatcher;
+
+            on_native_stack(|| {
+                let root = tempfile::tempdir().unwrap();
+                for profile in [Profile::Balanced, Profile::Strict, Profile::LegacyRisky] {
+                    let config = EngineDispatcher::map_config_to_orchestrator_config_for_tests(
+                        &Config::for_profile(profile),
+                    );
+                    assert_eq!(config.witness_mode, WitnessMode::ComposableV1);
+                    let capture = record_with_inputs(
+                        root.path(),
+                        "40 + 2;",
+                        AmbientAuthorityGrant::DenyAll,
+                        &[],
+                        &config,
+                    );
+                    let payload = decode_capture(&capture).unwrap();
+                    assert_eq!(
+                        payload.orchestrator.witness_mode,
+                        FullWitnessMode::ComposableV1
+                    );
+                    let CapturedAttempt::Completed(result) = payload.expected else {
+                        panic!("arithmetic did not complete");
+                    };
+                    assert_eq!(
+                        result
+                            .nondeterminism_trace
+                            .deterministic_witness
+                            .event_count,
+                        0
+                    );
+                    assert!(reexecute(&capture).unwrap().matched);
+                    let field = r#""witness_mode":"composable-v1""#;
+                    assert_eq!(capture.payload_json.matches(field).count(), 1);
+                    for replacement in [
+                        r#""witness_mode":"boundary-only""#,
+                        r#""witness_mode":"compact-diagnostic-tuple""#,
+                        r#""witness_mode":"composable-v2""#,
+                        r#""witness_mode":null"#,
+                        r#""witness_mode":"canonical""#,
+                        r#""witness_mode":"composable-v1","witness_mode":"composable-v1""#,
+                    ] {
+                        let mut changed = capture.clone();
+                        changed.payload_json = capture.payload_json.replace(field, replacement);
+                        assert!(changed.validate().is_err(), "{replacement}");
+                        changed.payload_sha256 = hex::encode(Sha256::digest(&changed.payload_json));
+                        assert!(decode_capture(&changed).is_err(), "{replacement}");
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn full_property_witnesses_survive_reexecution_and_offline_inspection_in_both_lanes() {
+            on_native_stack(|| {
+                let root = tempfile::tempdir().unwrap();
+                let input = root.path().join("input.txt");
+                let source = r#"
+                    const text = require('fs').readFileSync('input.txt', 'utf8');
+                    const row = { n: 21 };
+                    const rows = [row, row];
+                    console.log(rows[0].n + rows[1].n, text);
+                "#;
+                for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+                    let mut canonical: Option<Box<CapturedExecution>> = None;
+                    for mode in [FullWitnessMode::Canonical, FullWitnessMode::ComposableV1] {
+                        std::fs::write(&input, "recorded").unwrap();
+                        let config = OrchestratorConfig {
+                            force_lane: Some(lane),
+                            witness_mode: mode.into(),
+                            ..OrchestratorConfig::default()
+                        };
+                        let capture = record_with_inputs(
+                            root.path(),
+                            source,
+                            AmbientAuthorityGrant::DenyAll,
+                            &[],
+                            &config,
+                        );
+                        std::fs::write(&input, "changed").unwrap();
+                        let mut payload = decode_capture(&capture).unwrap();
+                        assert_eq!(payload.orchestrator.witness_mode, mode);
+                        assert_eq!(
+                            payload.orchestrator.restore().witness_mode,
+                            config.witness_mode
+                        );
+                        assert_eq!(payload.host_effect_transcript.len(), 1);
+                        let CapturedAttempt::Completed(expected) = &payload.expected else {
+                            panic!("property reads did not complete");
+                        };
+                        assert_eq!(expected.lane, lane);
+                        assert_eq!(expected.console_output[0].message, "42 recorded");
+                        let trace = &expected.nondeterminism_trace;
+                        assert!(trace.deterministic_witness.event_count >= 4);
+                        let outcome = reexecute(&capture).unwrap();
+                        assert!(outcome.matched, "{outcome:?}");
+                        assert_eq!(outcome.nondeterminism_trace_match, Some(true));
+                        let mut inspection = PreparedTimeTravelCore::prepare(&payload, expected)
+                            .expect("reconstruct with the recorded algorithm");
+                        inspection.snapshot_at(0).expect("matching full witness");
+                        inspection.expected_trace.deterministic_witness.digest ^= 1;
+                        assert!(
+                            inspection
+                                .snapshot_at(0)
+                                .unwrap_err()
+                                .contains("deterministic witness")
+                        );
+                        if let Some(first) = canonical.as_deref() {
+                            assert_eq!(expected.instructions_executed, first.instructions_executed);
+                            assert_eq!(expected.console_output, first.console_output);
+                            assert_eq!(trace.events, first.nondeterminism_trace.events);
+                            let prior = first.nondeterminism_trace.deterministic_witness;
+                            assert_eq!(trace.deterministic_witness.event_count, prior.event_count);
+                            assert_ne!(trace.deterministic_witness.digest, prior.digest);
+                        } else {
+                            assert!(!capture.payload_json.contains("\"witness_mode\""));
+                            canonical = Some(expected.clone());
+                        }
+                        payload.orchestrator.witness_mode = match mode {
+                            FullWitnessMode::Canonical => FullWitnessMode::ComposableV1,
+                            FullWitnessMode::ComposableV1 => FullWitnessMode::Canonical,
+                        };
+                        let changed = encode_capture(&payload).unwrap();
+                        let mismatch = reexecute(&changed).unwrap();
+                        assert!(!mismatch.matched);
+                        assert_eq!(mismatch.nondeterminism_trace_match, Some(false));
+                        assert!(mismatch.console_match);
+                    }
+                }
+            });
         }
 
         #[test]
@@ -11171,7 +11328,13 @@ mod engine {
         }
 
         fn record(root: &Path, source: &str) -> NativeReplayCapture {
-            record_with_inputs(root, source, AmbientAuthorityGrant::DenyAll, &[])
+            record_with_inputs(
+                root,
+                source,
+                AmbientAuthorityGrant::DenyAll,
+                &[],
+                &OrchestratorConfig::default(),
+            )
         }
 
         const STOP_PREFIX: &str = "const fs = require('fs'); const value = fs.readFileSync('input.txt', 'utf8'); fs.writeFileSync('output.txt', value); console.log('before-engine-stop');";
@@ -12361,11 +12524,8 @@ mod engine {
             source: &str,
             ambient_authority: AmbientAuthorityGrant,
             process_argv: &[String],
+            config: &OrchestratorConfig,
         ) -> NativeReplayCapture {
-            let config = OrchestratorConfig {
-                commonjs_entry: false,
-                ..OrchestratorConfig::default()
-            };
             let runtime = RuntimeConfig::default();
             let path = root.join("app.cjs");
             std::fs::write(&path, source).expect("write original entry");
@@ -12406,7 +12566,7 @@ mod engine {
             match orchestrator.execute(&package) {
                 Ok(result) => NativeReplayCapture::from_execution(
                     &package,
-                    &config,
+                    config,
                     &runtime,
                     ambient_authority,
                     process_argv,
@@ -12416,7 +12576,7 @@ mod engine {
                 ),
                 Err(error) => NativeReplayCapture::from_failed_execution(
                     &package,
-                    &config,
+                    config,
                     &runtime,
                     ambient_authority,
                     process_argv,
@@ -13192,6 +13352,7 @@ mod engine {
                         &source,
                         AmbientAuthorityGrant::TrustedProcessShape,
                         &argv,
+                        &OrchestratorConfig::default(),
                     );
                     let payload: NativeReplayPayload =
                         serde_json::from_str(&capture.payload_json).expect("captured shape inputs");
@@ -13246,6 +13407,7 @@ mod engine {
                         "app.cjs".to_string(),
                         "original".to_string(),
                     ],
+                    &OrchestratorConfig::default(),
                 );
                 let original: NativeReplayPayload =
                     serde_json::from_str(&capture.payload_json).expect("original capture");
