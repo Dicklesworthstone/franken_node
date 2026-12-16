@@ -16747,8 +16747,10 @@ impl EngineDispatcher {
                 // effect; an allowed request is flushed to the parent before
                 // the sandboxed provider can touch the filesystem or network.
                 let provider = WriteAheadHostIo::new(provider, effect_wal.clone());
+                // This worker runs one session. Transfer its completed transcript
+                // to the engine instead of retaining a second copy of every read.
                 let recorder: Arc<dyn HostIoRecorder> =
-                    Arc::new(InMemoryHostIoTranscript::recording());
+                    Arc::new(InMemoryHostIoTranscript::recording_per_execution());
                 // bd-656a2: wrap the engine's network MECHANISM with the product-
                 // layer SSRF POLICY gate before installing it. Guest network egress
                 // (the JS `http.get`/`http.request`/`fetch` -> NetworkRequest

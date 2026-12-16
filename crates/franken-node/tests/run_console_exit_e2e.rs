@@ -3283,6 +3283,174 @@ fn authenticated_failed_run_record(
     Some(record)
 }
 
+fn assert_distinct_read_receipts(dispatch: &Value, inputs: &[(&str, Vec<u8>); 2]) {
+    use frankenengine_verifier_sdk::VerifierSdk;
+    use frankenengine_verifier_sdk::bundle::{EffectKind, EffectReceiptChainEntry};
+    use sha2::{Digest, Sha256};
+
+    // Independent wire preimage, including the little-endian byte count.
+    let cas = |bytes: &[u8]| {
+        let mut digest = Sha256::new();
+        digest.update(b"storage_cas_content_hash_v1:");
+        digest.update(u64::try_from(bytes.len()).unwrap().to_le_bytes());
+        digest.update(bytes);
+        format!("sha256:{}", hex::encode(digest.finalize()))
+    };
+    let ledger = &dispatch["host_effect_ledger"];
+    assert_eq!(ledger["effect_count"], 2);
+    assert_eq!(ledger["allowed_count"], 2);
+    let mut entries: Vec<EffectReceiptChainEntry> =
+        serde_json::from_value(ledger["entries"].clone()).unwrap();
+    let sdk = VerifierSdk::new("verifier://native-read-transcript");
+    let verified = sdk.verify_effect_chain_entries(&entries).unwrap();
+    assert_eq!(verified.effect_count, inputs.len());
+    assert_eq!(ledger["chain_head_hash"], verified.head_chain_hash);
+    for (index, (entry, (name, bytes))) in entries.iter().zip(inputs).enumerate() {
+        let receipt = &entry.receipt;
+        let expected = cas(bytes);
+        assert_eq!(receipt.seq, u64::try_from(index).unwrap());
+        assert_eq!(receipt.effect_kind, EffectKind::FsRead);
+        assert_eq!(receipt.args_hash, cas(name.as_bytes()));
+        assert_eq!(receipt.pre_state_hash, expected);
+        assert_eq!(receipt.result_hash.as_ref(), Some(&expected));
+        assert_eq!(receipt.post_state_hash.as_ref(), Some(&expected));
+    }
+    entries.swap(0, 1);
+    assert!(sdk.verify_effect_chain_entries(&entries).is_err());
+    entries.swap(0, 1);
+    entries[0].receipt.result_hash = entries[1].receipt.result_hash.clone();
+    assert!(sdk.verify_effect_chain_entries(&entries).is_err());
+}
+
+/// Exercise both consumers of the single-execution recorder. The final,
+/// partial chunk alone distinguishes the two results. Replay must still see
+/// those original bytes when the live files have become identical.
+#[test]
+fn native_read_transcript_survives_transfer_and_authenticated_replay() {
+    use std::fs;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let invoke = |args: &[&str], success: bool| {
+        let output = Command::new(franken_node_bin())
+            .args(args)
+            .env("XDG_STATE_HOME", state.path())
+            .env_remove("FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE")
+            .current_dir(root)
+            .output()
+            .expect("run product CLI");
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{args:?} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?} must emit JSON: {error}"))
+    };
+    invoke(
+        &["init", "--profile", "balanced", "--out-dir", ".", "--json"],
+        true,
+    );
+    fs::write(
+        root.join("read-twice.js"),
+        r#"const fs = require("fs");
+const before = fs.readFileSync("input.dat", "utf8");
+const after = fs.readFileSync("other.dat", "utf8");
+console.log(before.length, after.length, before === after);
+"#,
+    )
+    .unwrap();
+    let inputs = [("input.dat", b'a'), ("other.dat", b'b')].map(|(name, tail)| {
+        let mut bytes = vec![b'x'; 65_536];
+        bytes.push(tail);
+        fs::write(root.join(name), &bytes).unwrap();
+        (name, bytes)
+    });
+    let run = |capture: bool| {
+        let mut args = vec!["run", "read-twice.js", "--json"];
+        args.extend(["--policy", "balanced", "--runtime", "franken-engine"]);
+        if capture {
+            args.extend(["--capture-replay", "--frozen-modules"]);
+        }
+        let report = invoke(&args, true);
+        assert_eq!(report["success"], true);
+        let dispatch = &report["dispatch"];
+        assert_eq!(dispatch["runtime"], "franken_engine");
+        assert_eq!(dispatch["used_fallback_runtime"], false);
+        assert_eq!(dispatch["exit_code"], 0);
+        assert_eq!(dispatch["captured_output"]["stdout"], "65537 65537 false\n");
+        assert_eq!(dispatch["native_replay"].is_object(), capture);
+        assert_distinct_read_receipts(dispatch, &inputs);
+        let metrics = &dispatch["telemetry"];
+        assert_eq!(metrics["drain_completed"], true);
+        assert_eq!(metrics["accepted_total"], 1);
+        assert_eq!(metrics["persisted_total"], 1);
+        assert_eq!(metrics["dropped_total"], 0);
+        assert_eq!(metrics["shed_total"], 0);
+        let events = metrics["telemetry_events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["payload"],
+            serde_json::json!({"name":"native_worker_shutdown","reason":"engine_exit","exit_code":0})
+        );
+        report
+    };
+    run(false);
+    let recorded = run(true);
+    let receipt_id = recorded["receipt"]["receipt_id"].as_str().unwrap();
+    let incident = invoke(
+        &["incident", "capture", "--from-run", receipt_id, "--json"],
+        true,
+    );
+    let id = incident["incident_id"].as_str().unwrap();
+    let bundle = invoke(
+        &["incident", "bundle", "--id", id, "--verify", "--json"],
+        true,
+    );
+    assert_eq!(bundle["source_authenticated"], true);
+    assert_eq!(bundle["run_origin_authenticated"], true);
+    let bundle_path = bundle["bundle_path"].as_str().unwrap();
+    let key = state
+        .path()
+        .join("franken-node/runtime-evidence/keys/product-root.key");
+    let seed: [u8; 32] = fs::read(key)
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected a 32-byte fixture seed"));
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    fs::write(root.join("runtime.pub"), hex::encode(public.as_bytes())).unwrap();
+    fs::write(root.join("input.dat"), &inputs[1].1).unwrap();
+    let receipt_key = ".franken-node/keys/receipt-signing.pub";
+    let replay = |runtime_key, success| {
+        let mut args = vec!["incident", "replay", "--bundle", bundle_path, "--execute"];
+        args.extend(["--trusted-public-key", receipt_key]);
+        args.extend(["--trusted-run-public-key", receipt_key]);
+        args.extend(["--trusted-runtime-public-key", runtime_key]);
+        args.extend(["--require-policy-equivalence", "--json"]);
+        invoke(&args, success)
+    };
+    let rejected = replay(receipt_key, false);
+    let error = rejected["error"].as_str().unwrap();
+    assert!(error.contains("runtime product root"), "{error}");
+    let accepted = replay("runtime.pub", true);
+    assert_eq!(accepted["run_origin_verified"], true);
+    assert_eq!(accepted["runtime_origin_verified"], true);
+    assert_eq!(accepted["replay_result"]["matched"], true);
+    let execution = &accepted["execution_result"];
+    for field in [
+        "matched",
+        "decisions_match",
+        "console_match",
+        "host_effects_match",
+    ] {
+        assert_eq!(execution[field], true, "{field}");
+    }
+    assert_eq!(execution["divergences"], serde_json::json!([]));
+}
+
 #[test]
 fn clean_compute_run_surfaces_real_exit_zero_and_signed_receipt() {
     let (_dir, outcome) = run_app(COMPUTE_APP, &["--json"]);
