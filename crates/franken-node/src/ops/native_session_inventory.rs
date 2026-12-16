@@ -519,7 +519,9 @@ impl NativeSessionAdmissionReceipt {
             },
             MAX_ADMISSION_RECEIPT_BYTES,
         )?;
-        let mut preimage = b"franken-node/native-session-admission-signature/v1\0".to_vec();
+        let domain = b"franken-node/native-session-admission-signature/v1\0";
+        let mut preimage = Vec::with_capacity(domain.len() + 8 + bytes.len());
+        preimage.extend_from_slice(domain);
         preimage.extend_from_slice(&u64::try_from(bytes.len())?.to_be_bytes());
         preimage.extend_from_slice(bytes.as_bytes());
         Ok(preimage)
@@ -578,10 +580,10 @@ impl NativeSessionAdmissionReceipt {
                 "native-session admission receipt is not bound to this admission and trusted root"
             );
         }
-        let bytes = hex::decode(&self.signature_hex)
+        let mut bytes = [0; 64];
+        hex::decode_to_slice(&self.signature_hex, &mut bytes)
             .context("native-session admission receipt signature is not hexadecimal")?;
-        let signature = ed25519_dalek::Signature::from_slice(&bytes)
-            .context("native-session admission receipt signature has invalid length")?;
+        let signature = ed25519_dalek::Signature::from_bytes(&bytes);
         trusted_root
             .verify_strict(&self.preimage()?, &signature)
             .context("native-session admission receipt signature verification failed")
@@ -616,7 +618,9 @@ impl NativeSessionOutcomeReceipt {
 
     fn preimage(&self) -> Result<Vec<u8>> {
         let payload = self.payload_json()?;
-        let mut preimage = b"franken-node/native-session-outcome-signature/v1\0".to_vec();
+        let domain = b"franken-node/native-session-outcome-signature/v1\0";
+        let mut preimage = Vec::with_capacity(domain.len() + 8 + payload.len());
+        preimage.extend_from_slice(domain);
         preimage.extend_from_slice(&u64::try_from(payload.len())?.to_be_bytes());
         preimage.extend_from_slice(payload.as_bytes());
         Ok(preimage)
@@ -680,10 +684,10 @@ impl NativeSessionOutcomeReceipt {
         {
             bail!("native-session outcome receipt is not bound to this admission and trusted root");
         }
-        let bytes = hex::decode(&self.signature_hex)
+        let mut bytes = [0; 64];
+        hex::decode_to_slice(&self.signature_hex, &mut bytes)
             .context("native-session outcome receipt signature is not hexadecimal")?;
-        let signature = ed25519_dalek::Signature::from_slice(&bytes)
-            .context("native-session outcome receipt signature has invalid length")?;
+        let signature = ed25519_dalek::Signature::from_bytes(&bytes);
         trusted_root
             .verify_strict(&self.preimage()?, &signature)
             .context("native-session outcome receipt signature verification failed")?;
@@ -1411,17 +1415,27 @@ struct PrivateDirectoryEntryNames {
 fn collect_private_directory_entry_names(
     dir_fd: std::os::fd::BorrowedFd<'_>,
     plural_kind: &str,
+    directory_bytes: usize,
 ) -> Result<PrivateDirectoryEntryNames> {
-    let mut names_buf = Vec::new();
-    let mut spans = Vec::new();
+    // Size is only a bounded allocation hint. A sparse directory, a
+    // filesystem reporting zero, or a changing population must never set
+    // a scan limit. Keep reading to EOF and inspect every returned name.
+    let hint = directory_bytes.min(65_536);
+    let mut names_buf = Vec::with_capacity(hint);
+    let mut spans = Vec::with_capacity(hint.div_ceil(64));
+    let mut push = |name: &std::ffi::CStr| {
+        if matches!(name.to_bytes(), b"." | b"..") {
+            return;
+        }
+        let start = names_buf.len();
+        names_buf.extend_from_slice(name.to_bytes_with_nul());
+        spans.push((start, names_buf.len()));
+    };
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::RawDir;
 
-        // A 64 KiB read buffer fetches large retained evidence directories in a
-        // couple of `getdents64` syscalls instead of dozens of tiny incremental
-        // buffer growths in `Dir::read_from`.
-        let mut raw_buf = Vec::<u8>::with_capacity(65_536);
+        let mut raw_buf = Vec::<u8>::with_capacity(hint.max(4096));
         loop {
             let mut need_grow = false;
             let mut iter = RawDir::new(dir_fd, raw_buf.spare_capacity_mut());
@@ -1436,16 +1450,7 @@ fn collect_private_directory_entry_names(
                             format!("enumerate retained native-session {plural_kind}")
                         });
                     }
-                    Ok(entry) => {
-                        let bytes = entry.file_name().to_bytes();
-                        if matches!(bytes, b"." | b"..") {
-                            continue;
-                        }
-                        let start = names_buf.len();
-                        names_buf.extend_from_slice(bytes);
-                        names_buf.push(0);
-                        spans.push((start, names_buf.len()));
-                    }
+                    Ok(entry) => push(entry.file_name()),
                 }
             }
             if !need_grow {
@@ -1464,14 +1469,7 @@ fn collect_private_directory_entry_names(
         for entry in dir_iter {
             let entry = entry
                 .with_context(|| format!("enumerate retained native-session {plural_kind}"))?;
-            let bytes = entry.file_name().to_bytes();
-            if matches!(bytes, b"." | b"..") {
-                continue;
-            }
-            let start = names_buf.len();
-            names_buf.extend_from_slice(bytes);
-            names_buf.push(0);
-            spans.push((start, names_buf.len()));
+            push(entry.file_name());
         }
     }
     Ok(PrivateDirectoryEntryNames {
@@ -1515,7 +1513,11 @@ fn check_private_directory_capacity(
         let PrivateDirectoryEntryNames {
             buf: names_buf,
             spans,
-        } = collect_private_directory_entry_names(dir_fd.as_fd(), plural_kind)?;
+        } = collect_private_directory_entry_names(
+            dir_fd.as_fd(),
+            plural_kind,
+            usize::try_from(dir_stat.st_size).unwrap_or(0),
+        )?;
         let workers = if spans.len() >= PARALLEL_CAPACITY_STAT_THRESHOLD {
             std::thread::available_parallelism()
                 .map(usize::from)
@@ -2419,44 +2421,28 @@ fn retain_pre_spawn_artifacts_with_root(
     let receipt_path = admission_receipt_path(protected_root, &admission.session_nonce);
     let record_path = admission_record_path(protected_root, &admission.session_nonce);
 
-    // Overlap in-memory admission-receipt Ed25519 signing with the read-only
-    // `session-admission-records/` directory validation & capacity accounting.
-    // Both complete BEFORE Phase 1 creates any temp files so a failure still
-    // fails fast cleanly and preserves the exact coalesced jbd2 commit barrier.
-    let (receipt_prep, record_prep) = std::thread::scope(|scope| {
-        let receipt_handle = scope.spawn(|| -> Result<String> {
-            let receipt = NativeSessionAdmissionReceipt::issue_with_verifying_key(
-                encoded,
-                root,
-                verifying_key,
-            )?;
-            bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)
-        });
-
-        let record_result = (|| -> Result<bool> {
-            ensure_runtime_evidence_directory(&record_dir, true)?;
-            let record_exists = validate_private_path_if_present(&record_path)?;
-            check_admission_record_capacity(
-                &record_dir,
-                usize::from(!record_exists),
-                if record_exists {
-                    0
-                } else {
-                    admission_json.len()
-                },
-                MAX_STORED_SESSIONS,
-                MAX_RETAINED_ADMISSION_BYTES,
-            )?;
-            Ok(record_exists)
-        })();
-
-        let receipt_result = receipt_handle
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("admission receipt signing thread panicked")));
-        (receipt_result, record_result)
-    });
-    let receipt_bytes = receipt_prep?;
-    let record_exists = record_prep?;
+    // Sign and self-verify on the caller before any file is staged. This
+    // avoids a short-lived thread solely for one bounded Ed25519 operation.
+    // Retain the panic boundary and check the complete inventory under lock.
+    let receipt_bytes = std::panic::catch_unwind(|| -> Result<String> {
+        let receipt =
+            NativeSessionAdmissionReceipt::issue_with_verifying_key(encoded, root, verifying_key)?;
+        bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)
+    })
+    .map_err(|_| anyhow::anyhow!("admission receipt signing panicked"))??;
+    ensure_runtime_evidence_directory(&record_dir, true)?;
+    let record_exists = validate_private_path_if_present(&record_path)?;
+    check_admission_record_capacity(
+        &record_dir,
+        usize::from(!record_exists),
+        if record_exists {
+            0
+        } else {
+            admission_json.len()
+        },
+        MAX_STORED_SESSIONS,
+        MAX_RETAINED_ADMISSION_BYTES,
+    )?;
 
     // Phase 1: Stage and `fsync` all pre-spawn temp files concurrently so ext4
     // jbd2 coalesces up to 5 file `fsync`s into one journal commit. No final
@@ -10631,6 +10617,20 @@ mod tests {
         assert!(receipt.verify(&admission, &foreign).is_err());
         assert!(terminal.verify(&admission, &foreign).is_err());
 
+        for invalid in [
+            "00".repeat(63),
+            "00".repeat(65),
+            "gg".repeat(64),
+            "00".repeat(64),
+        ] {
+            let mut changed = receipt.clone();
+            changed.signature_hex.clone_from(&invalid);
+            assert!(changed.verify(&admission, &trusted).is_err());
+            let mut changed = terminal.clone();
+            changed.signature_hex = invalid;
+            assert!(changed.verify(&admission, &trusted).is_err());
+        }
+
         // A later read must recompute from the presented admission, even
         // when nonce, product root and both signed payloads are unchanged.
         admission.dependency_ids[0].push('x');
@@ -10658,6 +10658,64 @@ mod tests {
         assert!(NativeSessionOutcomeReceipt::issue(&admission, &outcome, &key).is_err());
         assert!(receipt.verify(&admission, &trusted).is_err());
         assert!(terminal.verify(&admission, &trusted).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_spawn_publication_rejects_bad_signer_and_full_inventory_before_staging() {
+        use super::super::native_session_journal::native_session_effect_journal_path;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let (admission, capture) = unpublished_fixture(&root, 127);
+        let encoded = EncodedAdmission::new(&admission).unwrap();
+        let body = serde_json::to_vec(&capture).unwrap();
+        let trusted =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap();
+        let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[18; 32]);
+        let nonce = &admission.session_nonce;
+        let try_sign = |key| {
+            retain_pre_spawn_artifacts_with_root(
+                &root,
+                &encoded,
+                key,
+                &trusted.verifying_key(),
+                Some(&body),
+                true,
+            )
+            .err()
+            .expect("preflight must refuse this admission")
+        };
+        let check_absent = || {
+            assert!(!admission.identity_capture_path.exists());
+            assert!(!root.join(ADMISSION_RECEIPT_DIRECTORY).exists());
+            assert!(!admission_record_path(&root, nonce).exists());
+            assert!(!supervisor_lease::path(&root, nonce).exists());
+            assert!(!native_session_effect_journal_path(&root, nonce).exists());
+        };
+        let error = try_sign(&wrong_key);
+        assert!(error.to_string().contains("signature verification failed"));
+        check_absent();
+
+        let directory = root.join(ADMISSION_RECORD_DIRECTORY);
+        ensure_runtime_evidence_directory(&directory, true).unwrap();
+        let full = tempfile::NamedTempFile::new_in(&directory).unwrap();
+        full.as_file()
+            .set_len(MAX_RETAINED_ADMISSION_BYTES as u64)
+            .unwrap();
+        let error = try_sign(&trusted);
+        assert!(
+            error
+                .to_string()
+                .contains("admission record capacity exceeded")
+        );
+        check_absent();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        // A bad signer remains the first error if both preflight checks fail.
+        let error = try_sign(&wrong_key);
+        assert!(error.to_string().contains("signature verification failed"));
+        check_absent();
     }
 
     #[cfg(unix)]
@@ -12172,6 +12230,55 @@ mod tests {
         let sym_path = dir.join("sym.bin");
         symlink(&file_a, &sym_path).unwrap();
         assert!(check_source_capsule_capacity(&dir, 0, 0, 10, 1024).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_capacity_hints_preserve_all_names_across_read_buffers() {
+        use std::ffi::{CStr, OsStr};
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut expected = BTreeSet::new();
+        for i in 0..96 {
+            let mut name = format!("entry-{i}-").into_bytes();
+            name.extend(std::iter::repeat_n(b'a', 48 + i));
+            name.push(0xff);
+            let path = dir.path().join(OsStr::from_bytes(&name));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(b"record")
+                .unwrap();
+            expected.insert(name);
+        }
+        for hint in [0, 1, 4096, 65_536, usize::MAX] {
+            let file = std::fs::File::open(dir.path()).unwrap();
+            let entries =
+                collect_private_directory_entry_names(file.as_fd(), "admissions", hint).unwrap();
+            assert_eq!(entries.spans.len(), expected.len());
+            let actual: BTreeSet<_> = entries
+                .spans
+                .iter()
+                .map(|&(start, end)| {
+                    CStr::from_bytes_with_nul(&entries.buf[start..end])
+                        .unwrap()
+                        .to_bytes()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(actual, expected, "directory size hint {hint}");
+        }
+        let count = expected.len();
+        assert!(check_admission_record_capacity(dir.path(), 0, 0, count, 6 * count).is_ok());
+        assert!(check_admission_record_capacity(dir.path(), 0, 1, count, 6 * count).is_err());
     }
 
     #[cfg(unix)]
