@@ -2142,6 +2142,77 @@ mod run_trust_gate_tests {
     }
 
     #[test]
+    fn sealing_moves_the_complete_receipt_and_preserves_canonical_signatures() {
+        use ed25519_dalek::Signer as _;
+
+        let tmp = TempDir::new().unwrap();
+        write_demo_project(tmp.path(), &[]);
+        let preflight = evaluate_preflight(tmp.path(), Profile::Balanced);
+        let receipt = receipt_for_rotation(tmp.path(), &preflight, 3, 7);
+        let mut snapshot = serde_json::to_value(&receipt).unwrap();
+        snapshot["future"] = serde_json::json!({
+            "record_signature": "retain this nested field",
+            "z": -0.0,
+            "a": "λ\n\\\"".repeat(4096),
+        });
+        let allocation = snapshot["future"]["a"].as_str().unwrap().as_ptr();
+        let record: RunHostEffectLedgerRecord<serde_json::Value, serde_json::Value> =
+            RunHostEffectLedgerRecord {
+                schema_version: RUN_LEDGER_RECORD_SCHEMA.to_string(),
+                receipt_id: receipt.core.receipt_id.clone(),
+                receipt_hash: receipt.receipt_hash.clone(),
+                receipt_path: format!("day/{}.json", receipt.core.receipt_id),
+                app_path: receipt.core.app_path.clone(),
+                policy_mode: receipt.core.policy_mode.clone(),
+                trace_id: "trace-seal".into(),
+                ssrf_violations: receipt.core.ssrf_violations.clone(),
+                sentinel_enforced: receipt.core.sentinel_enforcement.is_some(),
+                runtime_evidence_identity_capture_path: None,
+                host_effect_ledger: serde_json::json!({"entries": [], "record_signature": "inner"}),
+                native_replay: None,
+                receipt_snapshot: Some(snapshot),
+                record_signature: None,
+            };
+        let key = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        let mut canonical = serde_json::to_value(&record).unwrap();
+        canonical.sort_all_objects();
+        let mut preimage = b"franken-node/run-host-effect-ledger-record-signature/v1\0".to_vec();
+        preimage.extend(serde_json::to_vec(&canonical).unwrap());
+        let mut expected = record.clone();
+        expected.record_signature = Some(hex::encode(key.sign(&preimage).to_bytes()));
+
+        let mut signed = record.seal(&key).unwrap();
+        let persisted = serde_json::to_vec_pretty(&signed).unwrap();
+        assert_eq!(persisted, serde_json::to_vec_pretty(&expected).unwrap());
+        let snapshot = signed.receipt_snapshot.as_mut().unwrap();
+        assert_eq!(
+            snapshot["future"]["a"].as_str().unwrap().as_ptr(),
+            allocation
+        );
+        tools::replay_bundle::parse_verified_run_ledger_record(
+            &persisted,
+            &canonical["receipt_snapshot"],
+            &key.verifying_key(),
+        )
+        .unwrap();
+        snapshot["future"]["record_signature"] = "stripped".into();
+        let tampered = serde_json::to_value(&signed).unwrap();
+        assert!(matches!(
+            tools::replay_bundle::verify_run_ledger_record_receipt(
+                &tampered,
+                &tampered["receipt_snapshot"],
+                &key.verifying_key(),
+            ),
+            Err(tools::replay_bundle::ReplayBundleError::RunLedgerRecordSignatureInvalid)
+        ));
+        signed.record_signature = None;
+        signed.receipt_id.push('x');
+        assert!(signed.clone().seal(&key).is_err());
+        signed.receipt_snapshot = None;
+        assert!(signed.seal(&key).is_err());
+    }
+
+    #[test]
     fn persist_run_execution_receipt_archives_old_receipts_when_limit_is_exceeded() {
         let tmp = TempDir::new().expect("tempdir");
         write_demo_project(tmp.path(), &[("@acme/auth-guard", "^1.4.2")]);

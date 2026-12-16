@@ -1079,6 +1079,32 @@ pub(crate) struct RunHostEffectLedgerRecord<
     pub(crate) record_signature: Option<String>,
 }
 
+impl<Ledger: Serialize, Replay: Serialize> RunHostEffectLedgerRecord<Ledger, Replay> {
+    pub(crate) fn seal(mut self, key: &ed25519_dalek::SigningKey) -> Result<Self> {
+        // The snapshot is already the complete JSON tree. Move it through
+        // the signing view without serializing every nested field into a
+        // second tree. Keep the typed outer order for the persisted record.
+        let snapshot = self
+            .receipt_snapshot
+            .take()
+            .context("run record has no receipt snapshot to sign")?;
+        let mut unsigned = serde_json::to_value(&self)?;
+        unsigned
+            .as_object_mut()
+            .context("unsigned run record is not an object")?
+            .insert("receipt_snapshot".into(), snapshot);
+        let signature = tools::replay_bundle::sign_run_ledger_record(&unsigned, key)?;
+        self.receipt_snapshot = Some(
+            unsigned
+                .get_mut("receipt_snapshot")
+                .context("signed run record lost its receipt snapshot")?
+                .take(),
+        );
+        self.record_signature = Some(signature);
+        Ok(self)
+    }
+}
+
 pub(crate) struct AuthenticatedRunLedgerRecord {
     pub(crate) record: RunHostEffectLedgerRecord,
     pub(crate) record_path: PathBuf,
@@ -1132,7 +1158,7 @@ pub(crate) fn persist_run_host_effect_ledger_with_signing(
     let capture_path = dispatch.runtime_evidence_identity_capture_path.clone();
     #[cfg(not(feature = "engine"))]
     let capture_path: Option<String> = None;
-    let mut record = RunHostEffectLedgerRecord {
+    let record = RunHostEffectLedgerRecord {
         schema_version: RUN_LEDGER_RECORD_SCHEMA.to_string(),
         receipt_id: receipt.core.receipt_id.clone(),
         receipt_hash: receipt.receipt_hash.clone(),
@@ -1150,10 +1176,7 @@ pub(crate) fn persist_run_host_effect_ledger_with_signing(
     };
     let signing =
         signing.ok_or_else(|| missing_replay_bundle_signing_key_error("run-record signing"))?;
-    record.record_signature = Some(tools::replay_bundle::sign_run_ledger_record(
-        &serde_json::to_value(&record)?,
-        &signing.signing_key,
-    )?);
+    let record = record.seal(&signing.signing_key)?;
     let ended_at = DateTime::parse_from_rfc3339(&receipt.core.end_time_utc)
         .context("run receipt end_time_utc was not valid RFC3339")?;
     let path = project_root

@@ -3859,13 +3859,13 @@ mod engine {
             }
             // Serialize borrowed inputs through a bounded writer before cloning
             // anything guest-controlled into retained preparation evidence.
-            let mut writer = BoundedCaptureWriter(Vec::new());
-            if serde_json::to_writer(&mut writer, &observation).is_err() {
+            let mut bytes = Vec::new();
+            if write_capture(&observation, |chunk| bytes.extend_from_slice(chunk)).is_err() {
                 state.error =
                     Some("process preparation exceeds the capture byte budget".to_string());
                 return;
             }
-            let entry: CapturedProcessPreparation = match serde_json::from_slice(&writer.0) {
+            let entry: CapturedProcessPreparation = match serde_json::from_slice(&bytes) {
                 Ok(entry) => entry,
                 Err(_) => {
                     state.error =
@@ -3886,13 +3886,12 @@ mod engine {
                 return;
             }
             if state.entries.len() == MAX_PROCESS_PREPARATION_ENTRIES
-                || writer.0.len()
-                    > MAX_PROCESS_PREPARATION_BYTES.saturating_sub(state.encoded_bytes)
+                || bytes.len() > MAX_PROCESS_PREPARATION_BYTES.saturating_sub(state.encoded_bytes)
             {
                 state.error = Some("process preparation exceeds the capture budget".to_string());
                 return;
             }
-            state.encoded_bytes += writer.0.len();
+            state.encoded_bytes += bytes.len();
             state.entries.push(entry);
         }
 
@@ -4018,28 +4017,21 @@ mod engine {
                 }) {
                     return Err("native replay process preparation repeats a request".to_string());
                 }
-                let mut writer = BoundedCaptureWriter(Vec::new());
-                serde_json::to_writer(&mut writer, entry).map_err(|_| {
+                let entry_bytes = write_capture(entry, |_| {}).map_err(|_| {
                     "native replay process preparation exceeds its byte budget".to_string()
                 })?;
-                encoded_bytes = encoded_bytes.saturating_add(writer.0.len());
+                encoded_bytes = encoded_bytes.saturating_add(entry_bytes);
                 if encoded_bytes > MAX_PROCESS_PREPARATION_BYTES {
                     return Err(
                         "native replay process preparation exceeds its byte budget".to_string()
                     );
                 }
             }
-            let recorded_host_io: Vec<_> = self
-                .journal
-                .iter()
-                .filter_map(|entry| match entry {
-                    HostEffectJournalEntry::HostIo { request, outcome } => {
-                        Some((request.clone(), outcome.clone()))
-                    }
-                    HostEffectJournalEntry::ProcessSpawn { .. } => None,
-                })
-                .collect();
-            if recorded_host_io != host_io {
+            let recorded_host_io = self.journal.iter().filter_map(|entry| match entry {
+                HostEffectJournalEntry::HostIo { request, outcome } => Some((request, outcome)),
+                HostEffectJournalEntry::ProcessSpawn { .. } => None,
+            });
+            if !recorded_host_io.eq(host_io.iter().map(|(request, outcome)| (request, outcome))) {
                 return Err(
                     "native replay global journal disagrees with its host-I/O transcript"
                         .to_string(),
@@ -4413,7 +4405,12 @@ mod engine {
     }
 
     impl CapturedEngineFailure {
-        fn validate(&self, payload: &NativeReplayPayload) -> Result<(), String> {
+        fn validate(
+            &self,
+            runtime: &RuntimeConfig,
+            capabilities: &[String],
+            modules_captured: bool,
+        ) -> Result<(), String> {
             if self.trace_id.trim().is_empty()
                 || self.diagnostic.is_empty()
                 || self.diagnostic.len() > 4096
@@ -4433,11 +4430,9 @@ mod engine {
                     let denied = RuntimeCapability::from_tag_str(capability);
                     // Replay strips ModuleLoad. That artificial restriction
                     // cannot stand in for an original denial of a granted cap.
-                    if payload.module_sources.is_none()
+                    if !modules_captured
                         && denied == Some(RuntimeCapability::ModuleLoad)
-                        && payload
-                            .package
-                            .capabilities
+                        && capabilities
                             .iter()
                             .any(|capability| RuntimeCapability::from_tag_str(capability) == denied)
                     {
@@ -4445,8 +4440,8 @@ mod engine {
                     }
                 }
                 EngineFailureReason::InstructionBudgetExhausted { budget } => {
-                    if *budget != payload.runtime.execution.deterministic_budget
-                        && *budget != payload.runtime.execution.throughput_budget
+                    if *budget != runtime.execution.deterministic_budget
+                        && *budget != runtime.execution.throughput_budget
                     {
                         return Err("captured instruction limit does not belong to either captured execution profile".to_string());
                     }
@@ -4458,8 +4453,8 @@ mod engine {
                     max_heap_objects,
                 } => {
                     let profiles = [
-                        InterpreterConfig::deterministic_from_config(&payload.runtime.execution),
-                        InterpreterConfig::throughput_from_config(&payload.runtime.execution),
+                        InterpreterConfig::deterministic_from_config(&runtime.execution),
+                        InterpreterConfig::throughput_from_config(&runtime.execution),
                     ]
                     .map(|profile| (profile.max_total_memory_bytes, profile.max_heap_objects));
                     validate_memory_budget(
@@ -4479,8 +4474,8 @@ mod engine {
                     max_bytes,
                 } => {
                     let profiles = [
-                        InterpreterConfig::deterministic_from_config(&payload.runtime.execution),
-                        InterpreterConfig::throughput_from_config(&payload.runtime.execution),
+                        InterpreterConfig::deterministic_from_config(&runtime.execution),
+                        InterpreterConfig::throughput_from_config(&runtime.execution),
                     ];
                     if !profiles.iter().any(|profile| {
                         *max_entries == profile.max_console_entries
@@ -4525,10 +4520,16 @@ mod engine {
         .map_err(|error| format!("serialize native replay decisions: {error}"))
     }
 
+    // Recording borrows the live package, effect bytes and frozen sources.
+    // Offline decoding owns them. Both use the same schema and validation.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct NativeReplayPayload {
-        package: ExtensionPackage,
+    struct NativeReplayPayload<
+        Package = ExtensionPackage,
+        Transcript = Vec<(HostIoRequest, HostIoOutcome)>,
+        Modules = CapturedModuleSources,
+    > {
+        package: Package,
         orchestrator: CapturedOrchestratorSettings,
         runtime: RuntimeConfig,
         ambient_authority: AmbientAuthorityGrant,
@@ -4536,11 +4537,11 @@ mod engine {
         process_argv: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clock_epoch_ms: Option<i64>,
-        host_effect_transcript: Vec<(HostIoRequest, HostIoOutcome)>,
+        host_effect_transcript: Transcript,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         process: Option<CapturedProcessReplay>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        module_sources: Option<CapturedModuleSources>,
+        #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+        module_sources: Option<Modules>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capability_ceiling: Option<EffectiveCapabilityCeiling>,
         expected: CapturedAttempt,
@@ -4798,8 +4799,15 @@ mod engine {
         Ok(())
     }
 
-    impl NativeReplayPayload {
+    impl<Package, Transcript, Modules> NativeReplayPayload<Package, Transcript, Modules>
+    where
+        Package: std::borrow::Borrow<ExtensionPackage>,
+        Transcript: AsRef<[(HostIoRequest, HostIoOutcome)]>,
+        Modules: std::borrow::Borrow<CapturedModuleSources>,
+    {
         fn validate(&self) -> Result<(), String> {
+            let package = self.package.borrow();
+            let transcript = self.host_effect_transcript.as_ref();
             crate::config::validate_module_condition_names(&self.orchestrator.module_conditions)
                 .map_err(|error| format!("invalid captured package conditions: {error}"))?;
             self.runtime
@@ -4829,38 +4837,35 @@ mod engine {
                     }
                 }
             }
-            if self.package.extension_id.trim().is_empty() {
+            if package.extension_id.trim().is_empty() {
                 return Err("native replay extension identity must not be empty".to_string());
             }
             // A frozen file can be a valid empty program. The restore below
             // verifies its bytes, graph pin, entry path and declared format.
-            if self.package.source.trim().is_empty() && self.module_sources.is_none() {
+            if package.source.trim().is_empty() && self.module_sources.is_none() {
                 return Err(
                     "native replay source must not be empty without a frozen module".to_string(),
                 );
             }
-            for capability in &self.package.capabilities {
+            for capability in &package.capabilities {
                 match RuntimeCapability::from_tag_str(capability) {
                     Some(_) => {}
                     None => return Err(format!("unrecognized captured capability {capability}")),
                 }
             }
             if let Some(sources) = &self.module_sources {
-                sources.restore(&self.package, &self.orchestrator)?;
+                sources.borrow().restore(package, &self.orchestrator)?;
             }
-            validate_environment_transcript(
-                &self.host_effect_transcript,
-                &self.package.capabilities,
-            )?;
+            validate_environment_transcript(transcript, &package.capabilities)?;
             if let Some(ceiling) = &self.capability_ceiling {
                 validate_scoped_transcript(
                     ceiling,
-                    &self.host_effect_transcript,
-                    &self.package.capabilities,
+                    transcript,
+                    &package.capabilities,
                     self.process.is_none(),
                 )?;
             }
-            let has_process_authority = self.package.capabilities.iter().any(|capability| {
+            let has_process_authority = package.capabilities.iter().any(|capability| {
                 RuntimeCapability::from_tag_str(capability) == Some(RuntimeCapability::ProcessSpawn)
             });
             if has_process_authority != self.process.is_some() {
@@ -4873,13 +4878,9 @@ mod engine {
                 );
             }
             if let Some(process) = &self.process {
-                process.validate(&self.host_effect_transcript)?;
+                process.validate(transcript)?;
                 if let Some(ceiling) = &self.capability_ceiling {
-                    validate_scoped_process_transcript(
-                        ceiling,
-                        process,
-                        &self.package.capabilities,
-                    )?;
+                    validate_scoped_process_transcript(ceiling, process, &package.capabilities)?;
                 }
             }
             match &self.expected {
@@ -4935,7 +4936,11 @@ mod engine {
                     // Only the authenticated recorder boundary, not its length,
                     // establishes that this is a real failed guest attempt.
                 }
-                CapturedAttempt::EngineFailure(expected) => expected.validate(self)?,
+                CapturedAttempt::EngineFailure(expected) => expected.validate(
+                    &self.runtime,
+                    &package.capabilities,
+                    self.module_sources.is_some(),
+                )?,
             }
             Ok(())
         }
@@ -5413,16 +5418,20 @@ mod engine {
         }
     }
 
-    struct BoundedCaptureWriter(Vec<u8>);
+    struct BoundedCaptureWriter<F> {
+        written: usize,
+        consume: F,
+    }
 
-    impl Write for BoundedCaptureWriter {
+    impl<F: FnMut(&[u8])> Write for BoundedCaptureWriter<F> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES.saturating_sub(self.0.len()) {
+            if bytes.len() > MAX_NATIVE_REPLAY_PAYLOAD_BYTES.saturating_sub(self.written) {
                 return Err(std::io::Error::other(format!(
                     "native replay payload exceeds {MAX_NATIVE_REPLAY_PAYLOAD_BYTES} bytes"
                 )));
             }
-            self.0.extend_from_slice(bytes);
+            (self.consume)(bytes);
+            self.written += bytes.len();
             Ok(bytes.len())
         }
 
@@ -5431,12 +5440,26 @@ mod engine {
         }
     }
 
-    fn encode_capture(payload: &NativeReplayPayload) -> Result<NativeReplayCapture, String> {
-        let mut writer = BoundedCaptureWriter(Vec::new());
-        serde_json::to_writer(&mut writer, payload)
+    fn write_capture(
+        value: &impl Serialize,
+        consume: impl FnMut(&[u8]),
+    ) -> serde_json::Result<usize> {
+        let mut writer = BoundedCaptureWriter {
+            written: 0,
+            consume,
+        };
+        serde_json::to_writer(&mut writer, value)?;
+        Ok(writer.written)
+    }
+
+    fn encode_capture(
+        payload: &NativeReplayPayload<impl Serialize, impl Serialize, impl Serialize>,
+    ) -> Result<NativeReplayCapture, String> {
+        let mut bytes = Vec::new();
+        write_capture(payload, |chunk| bytes.extend_from_slice(chunk))
             .map_err(|error| format!("serialize native replay capture: {error}"))?;
-        let payload_sha256 = hex::encode(Sha256::digest(&writer.0));
-        let payload_json = String::from_utf8(writer.0)
+        let payload_sha256 = hex::encode(Sha256::digest(&bytes));
+        let payload_json = String::from_utf8(bytes)
             .map_err(|error| format!("native replay capture was not UTF-8: {error}"))?;
         Ok(NativeReplayCapture {
             schema_version: if payload.capability_ceiling.is_some() {
@@ -5456,9 +5479,17 @@ mod engine {
             .map_err(|error| format!("invalid native replay payload: {error}"))?;
         // Reject schema downgrades, absent v4 authority, duplicate keys, ignored
         // fields, and omitted settings before captured code can reach execution.
-        let canonical = encode_capture(&payload)?;
-        if canonical.schema_version != capture.schema_version
-            || canonical.payload_json != capture.payload_json
+        // The envelope digest already covers the input. Compare the typed
+        // encoding byte for byte without buffering and hashing it again.
+        // Finish counting after a mismatch to preserve the byte-limit error.
+        let mut remaining = Some(capture.payload_json.as_bytes());
+        write_capture(&payload, |chunk| {
+            remaining = remaining.and_then(|bytes| bytes.strip_prefix(chunk));
+        })
+        .map_err(|error| format!("serialize native replay capture: {error}"))?;
+        if payload.capability_ceiling.is_some()
+            != (capture.schema_version == NATIVE_REPLAY_SCOPED_CAPTURE_SCHEMA)
+            || !matches!(remaining, Some([]))
         {
             return Err("native replay payload is not the complete canonical capture".to_string());
         }
@@ -5741,19 +5772,19 @@ mod engine {
                 ProcessSpawnProvider::exception_provenance,
             );
             let payload = NativeReplayPayload {
-                package: package.clone(),
+                package,
                 orchestrator: CapturedOrchestratorSettings::capture(orchestrator_config)?,
                 runtime: runtime_config.clone(),
                 ambient_authority,
                 host_io_exception_provenance,
                 process_argv: process_argv.to_vec(),
                 clock_epoch_ms,
-                host_effect_transcript: result.host_effect_transcript.clone(),
+                host_effect_transcript: result.host_effect_transcript.as_slice(),
                 process: CapturedProcessReplay::capture(
                     process_preparation,
                     &result.host_effect_journal,
                 )?,
-                module_sources: module_sources.cloned(),
+                module_sources,
                 capability_ceiling: None,
                 expected: CapturedAttempt::Completed(Box::new(CapturedExecution {
                     trace_id: result.trace_id.clone(),
@@ -5889,16 +5920,16 @@ mod engine {
                 ProcessSpawnProvider::exception_provenance,
             );
             let payload = NativeReplayPayload {
-                package: package.clone(),
+                package,
                 orchestrator: CapturedOrchestratorSettings::capture(orchestrator_config)?,
                 runtime: runtime_config.clone(),
                 ambient_authority,
                 host_io_exception_provenance,
                 process_argv: process_argv.to_vec(),
                 clock_epoch_ms,
-                host_effect_transcript,
+                host_effect_transcript: host_effect_transcript.as_slice(),
                 process: CapturedProcessReplay::capture(process_preparation, &journal)?,
-                module_sources: module_sources.cloned(),
+                module_sources,
                 capability_ceiling: None,
                 expected,
             };
@@ -12673,6 +12704,21 @@ mod engine {
                         "the exact bounded I/O source preserves the original provider's floor"
                     );
                     let process = payload.process.as_ref().expect("ordered process capture");
+                    let transcript = &payload.host_effect_transcript;
+                    let (first, rest) = transcript.split_first().expect("captured file write");
+                    process.validate(transcript).unwrap();
+                    let mut extra = transcript.clone();
+                    extra.push(first.clone());
+                    let mut changed = transcript.clone();
+                    changed[0].1 = Err(HostIoError::Denied {
+                        reason: "changed".into(),
+                    });
+                    for different in [rest, extra.as_slice(), changed.as_slice()] {
+                        assert_eq!(
+                            process.validate(different).unwrap_err(),
+                            "native replay global journal disagrees with its host-I/O transcript"
+                        );
+                    }
                     assert!(
                         process.journal.iter().any(|entry| matches!(
                             entry,
@@ -13221,6 +13267,94 @@ mod engine {
                         .contains("process arguments exceed")
                 );
                 assert!(encode_capture(&oversized).is_err());
+            });
+        }
+
+        #[test]
+        fn capture_writer_charges_exact_escaped_bytes_and_rejects_the_first_excess_byte() {
+            let mut value = String::from("\n\"λ");
+            let overhead = serde_json::to_vec(&value).unwrap().len();
+            value.push_str(&"x".repeat(MAX_NATIVE_REPLAY_PAYLOAD_BYTES - overhead));
+            let mut digest = Sha256::new();
+            let count = write_capture(&value, |bytes| digest.update(bytes)).unwrap();
+            assert_eq!(count, MAX_NATIVE_REPLAY_PAYLOAD_BYTES);
+            assert_eq!(
+                digest.finalize(),
+                Sha256::digest(serde_json::to_vec(&value).unwrap())
+            );
+            value.push('x');
+            let mut consumed = 0;
+            let error = write_capture(&value, |bytes| consumed += bytes.len()).unwrap_err();
+            assert!(error.to_string().contains("native replay payload exceeds"));
+            assert!(consumed <= MAX_NATIVE_REPLAY_PAYLOAD_BYTES);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn borrowed_captures_match_owned_bytes_and_reject_rehashed_noncanonical_inputs() {
+            on_native_stack(|| {
+                let root = tempfile::tempdir().unwrap();
+                let original = "λ\n\\\"".repeat(4096);
+                std::fs::write(root.path().join("input.txt"), &original).unwrap();
+                let read = "const value=require('fs').readFileSync('input.txt','utf8');";
+                let completed = record_frozen_counterfactual(
+                    root.path(),
+                    &format!("{read} console.log(value.length);"),
+                );
+                let exception = record_frozen_exception(
+                    root.path(),
+                    &format!("{read} throw 'guest exception';"),
+                );
+                std::fs::write(root.path().join("input.txt"), "changed").unwrap();
+                for capture in [completed, exception] {
+                    let decoded = decode_capture(&capture).unwrap();
+                    assert!(decoded.module_sources.is_some());
+                    assert!(!decoded.host_effect_transcript.is_empty());
+                    let wire = serde_json::to_string(&decoded).unwrap();
+                    assert_eq!(capture.payload_json, wire);
+                    assert_eq!(capture.payload_sha256, hex::encode(Sha256::digest(&wire)));
+                    assert!(reexecute(&capture).unwrap().matched);
+                    let field = format!(
+                        "\"package\":{}",
+                        serde_json::to_string(&decoded.package).unwrap()
+                    );
+                    let tail = wire
+                        .strip_prefix(&format!("{{{field},"))
+                        .unwrap()
+                        .strip_suffix('}')
+                        .unwrap();
+                    let rehashed = |payload_json: String| NativeReplayCapture {
+                        schema_version: capture.schema_version.clone(),
+                        payload_sha256: hex::encode(Sha256::digest(&payload_json)),
+                        payload_json,
+                    };
+                    for altered in [
+                        format!(" {wire}"),
+                        format!("{wire}\n"),
+                        format!("{{{tail},{field}}}"),
+                        wire.replacen("\"package\":", "\"package\" : ", 1),
+                        wire.replacen("\"package\"", "\"p\\u0061ckage\"", 1),
+                    ] {
+                        assert_ne!(wire, altered);
+                        let variant = rehashed(altered);
+                        variant.validate().unwrap();
+                        assert_eq!(
+                            decode_capture(&variant).unwrap_err(),
+                            "native replay payload is not the complete canonical capture"
+                        );
+                    }
+                    for (invalid, detail) in [
+                        (format!("{{{tail}}}"), "missing field"),
+                        (format!("{{{field},{field},{tail}}}"), "duplicate field"),
+                        (format!("{{{field},{tail},\"extra\":0}}"), "unknown field"),
+                    ] {
+                        let error = decode_capture(&rehashed(invalid)).unwrap_err();
+                        assert!(error.contains(detail), "{error}");
+                    }
+                    let mut stale = capture;
+                    stale.payload_json.push(' ');
+                    assert!(decode_capture(&stale).unwrap_err().contains("SHA-256"));
+                }
             });
         }
 
