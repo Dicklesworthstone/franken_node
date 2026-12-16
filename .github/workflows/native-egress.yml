@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Dicklesworthstone/franken_engine
-          ref: 2b8f9e1dd9f89d8cba8721243405c020555679ad
+          ref: 1d1bd8718f920fdb696d50102512de48db698959
           path: franken_engine
           persist-credentials: false
       - name: Install Rust and identify both source revisions
