@@ -247,7 +247,7 @@ pub struct TelemetryBridgeSnapshot {
     pub recent_events: Vec<TelemetryBridgeEvent>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PersistEnvelope {
     connection_id: u64,
     bridge_seq: u64,
@@ -400,6 +400,14 @@ fn parse_runtime_telemetry_event(
     })
 }
 
+/// The embedded worker submits exactly one event, on its first stop.
+/// Join owns both ends so it can close the producer before draining.
+struct NativeTelemetryQueue {
+    sender: SyncSender<PersistEnvelope>,
+    receiver: Receiver<PersistEnvelope>,
+    adapter: Arc<Mutex<dyn AdapterWriteBackend + Send>>,
+}
+
 /// Owned runtime handle returned by `TelemetryBridge::start()`.
 ///
 /// This handle gives `EngineDispatcher` explicit lifecycle control:
@@ -407,7 +415,7 @@ fn parse_runtime_telemetry_event(
 pub struct TelemetryRuntimeHandle {
     socket_path: PathBuf,
     // Only the authenticated embedded worker owns this queue producer.
-    native_sender: Option<SyncSender<PersistEnvelope>>,
+    native_queue: Option<NativeTelemetryQueue>,
     state: Arc<Mutex<TelemetryBridgeState>>,
     lifecycle: Arc<AtomicU8>,
     stop_flag: Arc<AtomicBool>,
@@ -456,7 +464,7 @@ impl TelemetryRuntimeHandle {
             ShutdownReason::Requested => reason_codes::SHUTDOWN_REQUESTED,
         };
         let first_stop = !self.stop_flag.swap(true, Ordering::AcqRel);
-        if first_stop && let Some(sender) = &self.native_sender {
+        if first_stop && let Some(queue) = &self.native_queue {
             let exit_code = match reason {
                 ShutdownReason::EngineExit { exit_code } => exit_code,
                 ShutdownReason::Requested => None,
@@ -478,7 +486,7 @@ impl TelemetryRuntimeHandle {
                 metrics.next_bridge_seq()
             }) {
                 TelemetryBridge::enqueue_with_timeout(
-                    sender,
+                    &queue.sender,
                     PersistEnvelope {
                         connection_id: 0,
                         bridge_seq,
@@ -526,9 +534,6 @@ impl TelemetryRuntimeHandle {
         deadline: Duration,
     ) -> Result<TelemetryRuntimeReport, TelemetryJoinError> {
         let drain_start = Instant::now();
-        // Socket senders close when their owners join. The embedded producer
-        // is owned here, so close it before waiting for the persistence drain.
-        drop(self.native_sender.take());
         let mut join_error = None;
 
         // Join listener thread (should exit quickly after stop flag is set)
@@ -556,7 +561,36 @@ impl TelemetryRuntimeHandle {
             self.mark_join_failed(&mut join_error, &err.0);
         }
 
-        // Join persistence thread (drains remaining queue items)
+        // The native producer cannot send until stop. Running the same
+        // persistence loop here avoids creating a thread just to park it
+        // until shutdown. Closing the sole sender makes the drain finite.
+        if let Some(queue) = self.native_queue.take() {
+            drop(queue.sender);
+            let expired = drain_start.elapsed() >= deadline;
+            if expired {
+                self.mark_drain_timeout(deadline);
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                TelemetryBridge::run_persistence_loop(
+                    queue.receiver,
+                    queue.adapter,
+                    Arc::clone(&self.state),
+                    Arc::clone(&self.persistence_abort),
+                );
+            }));
+            if !expired && drain_start.elapsed() >= deadline {
+                self.mark_drain_timeout(deadline);
+            }
+            if result.is_err() {
+                self.mark_join_failed(
+                    &mut join_error,
+                    "telemetry persistence worker panicked while joining runtime",
+                );
+            }
+        }
+
+        // External connections produce events throughout execution and
+        // retain their concurrent persistence owner.
         let persistence_done = self.persistence_done.take();
         if let Some(handle) = self.persistence_handle.take() {
             // Wait up to deadline for persistence to finish
@@ -588,17 +622,7 @@ impl TelemetryRuntimeHandle {
             };
 
             if timed_out {
-                self.transition_state(BridgeLifecycleState::Failed);
-                self.persistence_abort.store(true, Ordering::Release);
-                TelemetryBridge::with_state(&self.state, |metrics| {
-                    metrics.record_event(
-                        event_codes::DRAIN_TIMEOUT,
-                        None,
-                        None,
-                        Some(reason_codes::DRAIN_TIMEOUT),
-                        format!("drain did not complete within {}ms", deadline.as_millis()),
-                    );
-                });
+                self.mark_drain_timeout(deadline);
             }
 
             if handle.join().is_err() {
@@ -741,6 +765,20 @@ impl TelemetryRuntimeHandle {
         } else {
             Ok(())
         }
+    }
+
+    fn mark_drain_timeout(&self, deadline: Duration) {
+        self.transition_state(BridgeLifecycleState::Failed);
+        self.persistence_abort.store(true, Ordering::Release);
+        TelemetryBridge::with_state(&self.state, |metrics| {
+            metrics.record_event(
+                event_codes::DRAIN_TIMEOUT,
+                None,
+                None,
+                Some(reason_codes::DRAIN_TIMEOUT),
+                format!("drain did not complete within {}ms", deadline.as_millis()),
+            );
+        });
     }
 
     fn mark_join_failed(&self, slot: &mut Option<TelemetryJoinError>, message: &str) {
@@ -886,22 +924,21 @@ impl TelemetryBridge {
             None
         };
 
-        // Only spawn the persistence owner after listener setup succeeds so a
-        // failed start path cannot briefly detach a worker without a handle.
-        let persistence_state = Arc::clone(&state);
-        let persistence_abort_for_worker = Arc::clone(&persistence_abort);
-        let (persistence_done_tx, persistence_done_rx) = mpsc::sync_channel::<()>(1);
-        let persistence_handle = thread::spawn(move || {
-            let _done_signal = persistence_done_tx;
-            Self::run_persistence_loop(
-                receiver,
-                adapter,
-                persistence_state,
-                persistence_abort_for_worker,
-            );
-        });
+        let mut runtime = TelemetryRuntimeHandle {
+            socket_path: PathBuf::from(&self.socket_path),
+            native_queue: None,
+            state,
+            lifecycle,
+            stop_flag,
+            persistence_abort,
+            connection_handles,
+            connection_worker_panicked,
+            listener_handle: None,
+            persistence_handle: None,
+            persistence_done: None,
+        };
 
-        Self::with_state(&state, |metrics| {
+        Self::with_state(&runtime.state, |metrics| {
             metrics.record_event(
                 event_codes::LISTENER_STARTED,
                 None,
@@ -915,15 +952,33 @@ impl TelemetryBridge {
             );
         });
 
-        lifecycle.store(BridgeLifecycleState::Running as u8, Ordering::Release);
+        runtime
+            .lifecycle
+            .store(BridgeLifecycleState::Running as u8, Ordering::Release);
 
-        let (listener_handle, native_sender) = if let Some(listener) = listener {
-            let listener_state = Arc::clone(&state);
-            let listener_stop = Arc::clone(&stop_flag);
-            let listener_lifecycle = Arc::clone(&lifecycle);
-            let listener_connection_handles = Arc::clone(&connection_handles);
-            let listener_connection_panicked = Arc::clone(&connection_worker_panicked);
-            let handle = thread::spawn(move || {
+        if let Some(listener) = listener {
+            // Only start persistence after binding succeeds and before any
+            // socket producer can enqueue a frame.
+            let persistence_state = Arc::clone(&runtime.state);
+            let persistence_abort_for_worker = Arc::clone(&runtime.persistence_abort);
+            let (persistence_done_tx, persistence_done_rx) = mpsc::sync_channel::<()>(1);
+            runtime.persistence_done = Some(persistence_done_rx);
+            runtime.persistence_handle = Some(thread::spawn(move || {
+                let _done_signal = persistence_done_tx;
+                Self::run_persistence_loop(
+                    receiver,
+                    adapter,
+                    persistence_state,
+                    persistence_abort_for_worker,
+                );
+            }));
+
+            let listener_state = Arc::clone(&runtime.state);
+            let listener_stop = Arc::clone(&runtime.stop_flag);
+            let listener_lifecycle = Arc::clone(&runtime.lifecycle);
+            let listener_connection_handles = Arc::clone(&runtime.connection_handles);
+            let listener_connection_panicked = Arc::clone(&runtime.connection_worker_panicked);
+            runtime.listener_handle = Some(thread::spawn(move || {
                 Self::run_accept_loop(
                     listener,
                     sender,
@@ -933,25 +988,15 @@ impl TelemetryBridge {
                     listener_connection_handles,
                     listener_connection_panicked,
                 );
-            });
-            (Some(handle), None)
+            }));
         } else {
-            (None, Some(sender))
-        };
-
-        Ok(TelemetryRuntimeHandle {
-            socket_path: PathBuf::from(&self.socket_path),
-            native_sender,
-            state,
-            lifecycle,
-            stop_flag,
-            persistence_abort,
-            connection_handles,
-            connection_worker_panicked,
-            listener_handle,
-            persistence_handle: Some(persistence_handle),
-            persistence_done: Some(persistence_done_rx),
-        })
+            runtime.native_queue = Some(NativeTelemetryQueue {
+                sender,
+                receiver,
+                adapter,
+            });
+        }
+        Ok(runtime)
     }
 
     /// Accept loop with non-blocking listener, stop-flag check, and
@@ -1300,71 +1345,62 @@ impl TelemetryBridge {
 
     fn enqueue_with_timeout(
         sender: &SyncSender<PersistEnvelope>,
-        envelope: PersistEnvelope,
+        mut envelope: PersistEnvelope,
         state: &Arc<Mutex<TelemetryBridgeState>>,
         timeout: Duration,
     ) -> bool {
-        enum EnqueueOutcome {
-            Accepted,
-            Retry,
-            Rejected,
-        }
-
         let deadline = Instant::now() + timeout;
+        let connection_id = envelope.connection_id;
+        let bridge_seq = envelope.bridge_seq;
         loop {
-            let outcome = {
+            {
                 let mut metrics = match state.lock() {
                     Ok(metrics) => metrics,
                     Err(_) => return false,
                 };
 
-                match sender.try_send(envelope.clone()) {
+                match sender.try_send(envelope) {
                     Ok(()) => {
                         metrics.accepted_total = metrics.accepted_total.saturating_add(1);
                         metrics.queue_depth = metrics.queue_depth.saturating_add(1);
                         metrics.record_event(
                             event_codes::ADMISSION_ACCEPTED,
-                            Some(envelope.connection_id),
-                            Some(envelope.bridge_seq),
+                            Some(connection_id),
+                            Some(bridge_seq),
                             Some(reason_codes::ALLOWED),
                             "accepted telemetry envelope into bounded queue",
                         );
-                        EnqueueOutcome::Accepted
+                        return true;
                     }
-                    Err(TrySendError::Full(_)) if Instant::now() < deadline => {
+                    Err(TrySendError::Full(pending)) if Instant::now() < deadline => {
                         metrics.retry_total = metrics.retry_total.saturating_add(1);
-                        EnqueueOutcome::Retry
+                        envelope = pending;
                     }
                     Err(TrySendError::Full(_)) => {
                         metrics.shed_total = metrics.shed_total.saturating_add(1);
                         metrics.record_event(
                             event_codes::ADMISSION_SHED,
-                            Some(envelope.connection_id),
-                            Some(envelope.bridge_seq),
+                            Some(connection_id),
+                            Some(bridge_seq),
                             Some(reason_codes::QUEUE_FULL_SHED),
                             "queue remained full until enqueue timeout expired",
                         );
-                        EnqueueOutcome::Rejected
+                        return false;
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         metrics.dropped_total = metrics.dropped_total.saturating_add(1);
                         metrics.record_event(
                             event_codes::PERSIST_FAILURE,
-                            Some(envelope.connection_id),
-                            Some(envelope.bridge_seq),
+                            Some(connection_id),
+                            Some(bridge_seq),
                             Some(reason_codes::QUEUE_DISCONNECTED),
                             "persistence queue disconnected before admission",
                         );
-                        EnqueueOutcome::Rejected
+                        return false;
                     }
                 }
-            };
-
-            match outcome {
-                EnqueueOutcome::Accepted => return true,
-                EnqueueOutcome::Retry => thread::sleep(timeouts::TELEMETRY_ENQUEUE_RETRY_DELAY),
-                EnqueueOutcome::Rejected => return false,
             }
+            thread::sleep(timeouts::TELEMETRY_ENQUEUE_RETRY_DELAY);
         }
     }
 
@@ -1586,7 +1622,7 @@ fn assert_timed_out_connection_join_does_not_detach_worker_impl() {
     });
 
     let handle = TelemetryRuntimeHandle {
-        native_sender: None,
+        native_queue: None,
         socket_path: PathBuf::from("/tmp/telemetry-timeout-connection-registry.sock"),
         state: Arc::clone(&state),
         lifecycle,
@@ -1936,6 +1972,49 @@ mod tests {
     }
 
     #[test]
+    fn enqueue_retry_transfers_the_original_payload_after_backpressure() {
+        let state = test_state(1);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender
+            .try_send(PersistEnvelope {
+                connection_id: 1,
+                bridge_seq: 8,
+                payload: b"first".to_vec(),
+            })
+            .unwrap();
+        let payload = vec![0x7d; MAX_EVENT_BYTES];
+        let original = payload.as_ptr();
+        let metrics = Arc::clone(&state);
+        let pending = thread::spawn(move || {
+            TelemetryBridge::enqueue_with_timeout(
+                &sender,
+                PersistEnvelope {
+                    connection_id: 2,
+                    bridge_seq: 9,
+                    payload,
+                },
+                &metrics,
+                Duration::from_secs(5),
+            )
+        });
+        // Release capacity only after observing an actual rejected attempt.
+        while !pending.is_finished() && state.lock().unwrap().retry_total == 0 {
+            thread::yield_now();
+        }
+        assert_eq!(receiver.recv().unwrap().payload, b"first");
+        assert!(pending.join().unwrap());
+        let delivered = receiver.recv().unwrap();
+        assert_eq!((delivered.connection_id, delivered.bridge_seq), (2, 9));
+        assert_eq!(delivered.payload.as_ptr(), original);
+        assert_eq!(delivered.payload.len(), MAX_EVENT_BYTES);
+        assert!(delivered.payload.iter().all(|&b| b == 0x7d));
+        let state = state.lock().unwrap();
+        assert!(state.retry_total > 0);
+        assert_eq!((state.accepted_total, state.queue_depth), (1, 1));
+        assert_eq!((state.shed_total, state.dropped_total), (0, 0));
+    }
+
+    #[test]
     fn persistence_loop_updates_single_owner_counters() {
         let state = test_state(2);
         let (sender, receiver) = mpsc::sync_channel(2);
@@ -2211,12 +2290,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nonexistent").join("bridge.sock");
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
+        let retained = Arc::clone(&adapter);
         let handle = TelemetryBridge::new(path.to_str().unwrap(), adapter)
             .start_native()
             .unwrap();
+        assert!(handle.listener_handle.is_none());
+        assert!(handle.persistence_handle.is_none());
         handle.stop(ShutdownReason::EngineExit {
             exit_code: Some(17),
         });
+        assert_eq!(handle.snapshot().queue_depth, 1);
         let report = handle.stop_and_join(ShutdownReason::Requested).unwrap();
         assert!(report.drain_completed);
         assert_eq!((report.accepted_total, report.persisted_total), (1, 1));
@@ -2231,7 +2314,45 @@ mod tests {
             report.telemetry_events[0].payload["reason"],
             reason_codes::ENGINE_EXIT
         );
+        let key = "telemetry_00000000000000000001";
+        let caller = CallerContext::service("observability::telemetry_bridge_test", key);
+        let stored = retained
+            .lock()
+            .unwrap()
+            .read(&caller, PersistenceClass::AuditLog, key)
+            .unwrap();
+        let event: RuntimeTelemetryEvent = serde_json::from_slice(&stored.value.unwrap()).unwrap();
+        assert_eq!(event, report.telemetry_events[0]);
         assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn embedded_worker_expired_drain_accounts_for_the_unwritten_shutdown() {
+        let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
+        let retained = Arc::clone(&adapter);
+        let handle = TelemetryBridge::new("unused.sock", adapter)
+            .start_native()
+            .unwrap();
+        handle.stop(ShutdownReason::Requested);
+        let report = handle.join(Duration::ZERO).unwrap();
+        assert!(!report.drain_completed);
+        assert_eq!(report.final_state, BridgeLifecycleState::Failed);
+        assert_eq!((report.accepted_total, report.persisted_total), (1, 0));
+        assert_eq!((report.dropped_total, report.shed_total), (1, 0));
+        assert!(
+            report
+                .recent_events
+                .iter()
+                .any(|e| e.code == event_codes::DRAIN_TIMEOUT)
+        );
+        let key = "telemetry_00000000000000000001";
+        let caller = CallerContext::service("observability::telemetry_bridge_test", key);
+        let stored = retained
+            .lock()
+            .unwrap()
+            .read(&caller, PersistenceClass::AuditLog, key)
+            .unwrap();
+        assert!(!stored.found);
     }
 
     #[test]
@@ -2388,7 +2509,7 @@ mod tests {
         });
 
         let handle = TelemetryRuntimeHandle {
-            native_sender: None,
+            native_queue: None,
             socket_path: PathBuf::from("/tmp/telemetry-timeout-test.sock"),
             state: Arc::clone(&state),
             lifecycle,
@@ -2434,7 +2555,7 @@ mod tests {
         });
 
         let handle = TelemetryRuntimeHandle {
-            native_sender: None,
+            native_queue: None,
             socket_path: PathBuf::from("/tmp/telemetry-zero-deadline-finished.sock"),
             state: Arc::clone(&state),
             lifecycle,
@@ -2499,7 +2620,7 @@ mod tests {
 
         let connection_handles = Arc::new(Mutex::new(vec![connection_worker]));
         let handle = TelemetryRuntimeHandle {
-            native_sender: None,
+            native_queue: None,
             socket_path: PathBuf::from("/tmp/telemetry-listener-panic-test.sock"),
             state: Arc::clone(&state),
             lifecycle,
@@ -2545,7 +2666,7 @@ mod tests {
         }
 
         let handle = TelemetryRuntimeHandle {
-            native_sender: None,
+            native_queue: None,
             socket_path: PathBuf::from("/tmp/telemetry-persistence-panic-test.sock"),
             state: Arc::clone(&state),
             lifecycle: Arc::clone(&lifecycle),
@@ -2664,7 +2785,7 @@ mod tests {
         .join();
 
         let handle = TelemetryRuntimeHandle {
-            native_sender: None,
+            native_queue: None,
             socket_path: PathBuf::from("/tmp/telemetry-poisoned-connection-registry.sock"),
             state: Arc::clone(&state),
             lifecycle,
