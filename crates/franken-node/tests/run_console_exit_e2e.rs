@@ -4806,6 +4806,62 @@ console.log(raw.length, text.length, raw.toString('utf8') === text,
 }
 
 #[test]
+fn native_read_transcript_survives_buffer_mutation_and_lossy_text_decoding() {
+    let workspace = profile_selection_workspace(Some("balanced"));
+    let root = workspace.path();
+    let inputs = [
+        ("input.dat", vec![0, 0xff, 0x80, 1]),
+        ("other.dat", vec![0xc3, b'(', 0xff]),
+    ];
+    for (name, bytes) in &inputs {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    std::fs::write(
+        root.join("read-twice.js"),
+        r#"const fs = require("fs");
+const bytes = fs.readFileSync("input.dat");
+const first = bytes[0];
+bytes[0] = 77;
+const text = fs.readFileSync("other.dat", "utf8");
+console.log(first, bytes[0], bytes.length, text.length, text.charCodeAt(0), text.charCodeAt(1), text.charCodeAt(2));
+"#,
+    )
+    .unwrap();
+    for capture in [false, true] {
+        let mut args = vec![
+            "run",
+            "read-twice.js",
+            "--runtime",
+            "franken-engine",
+            "--json",
+        ];
+        if capture {
+            args.extend(["--capture-replay", "--frozen-modules"]);
+        }
+        let (run, report) = run_workspace_json(root, &args);
+        assert_eq!(run.exit_code, Some(0), "{report}");
+        let dispatch = &report["dispatch"];
+        assert_eq!(dispatch["used_fallback_runtime"], false);
+        assert_eq!(
+            dispatch["captured_output"]["stdout"],
+            "0 77 4 3 65533 40 65533\n"
+        );
+        assert_distinct_read_receipts(dispatch, &inputs);
+        assert_eq!(dispatch["native_replay"].is_object(), capture);
+        if capture {
+            let recording: NativeReplayCapture =
+                serde_json::from_value(dispatch["native_replay"].clone()).unwrap();
+            for (name, bytes) in &inputs {
+                assert_eq!(&std::fs::read(root.join(name)).unwrap(), bytes);
+                std::fs::write(root.join(name), b"changed").unwrap();
+            }
+            let replay = reexecute(&recording).unwrap();
+            assert!(replay.matched && replay.host_effects_match && replay.console_match);
+        }
+    }
+}
+
+#[test]
 fn native_bounded_fs_imports_record_and_replay_only_authorized_reads() {
     let workspace = profile_selection_workspace(Some("balanced"));
     let data = workspace.path().join("input.txt");
