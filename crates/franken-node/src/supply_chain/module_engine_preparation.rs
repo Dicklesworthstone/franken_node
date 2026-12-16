@@ -1932,6 +1932,7 @@ export {answer};
                 .resolve_chain(&resolver.entry_request(), &context(), &granted())
                 .unwrap();
             assert_eq!(chain.len(), 4);
+            let source_hash = |text: &str| format!("sha256:{}", hex::encode(Sha256::digest(text)));
             for module in resolver.registry.modules() {
                 let path = module.origin().path.as_str();
                 let (captured, delivered) = match path {
@@ -1950,11 +1951,13 @@ export {answer};
                 let ingestion = &preparer.prepared.modules[path].summary.source_ingestion;
                 assert_eq!(
                     ingestion.original_source_hash,
-                    format!("sha256:{:x}", Sha256::digest(captured.as_bytes()))
+                    source_hash(captured),
+                    "{path}"
                 );
                 assert_eq!(
                     ingestion.normalized_source_hash,
-                    format!("sha256:{:x}", Sha256::digest(delivered.as_bytes()))
+                    source_hash(delivered),
+                    "{path}"
                 );
             }
             let sources: BTreeSet<_> = chain

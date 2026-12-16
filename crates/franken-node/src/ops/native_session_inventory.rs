@@ -2332,38 +2332,23 @@ fn retain_admission_record_with_root(
 /// is not evidence of durability: an earlier failed staging attempt may have
 /// created a directory without ever synchronizing its name in `protected_root`.
 /// A successful retry must establish its own parent barrier, even when it has
-/// no newly created directories. Keep that barrier after all parallel child
-/// flushes and propagate every error before admission can commit.
+/// no newly created directories. Keep that barrier after all child flushes
+/// and propagate any error before admission can commit.
 #[cfg(unix)]
-fn sync_native_session_evidence_directories(
+fn sync_native_session_evidence_directories<'a>(
     protected_root: &Path,
-    directories: &[&Path],
+    directories: impl IntoIterator<Item = &'a Path>,
 ) -> std::io::Result<()> {
-    match directories {
-        [] => {}
-        [only] => std::fs::File::open(only)?.sync_all()?,
-        [first, rest @ ..] => {
-            let results = std::thread::scope(|scope| {
-                let handles: Vec<_> = rest
-                    .iter()
-                    .copied()
-                    .map(|dir| scope.spawn(move || std::fs::File::open(dir)?.sync_all()))
-                    .collect();
-                let first_result = std::fs::File::open(first).and_then(|dir| dir.sync_all());
-                let mut all = Vec::with_capacity(handles.len() + 1);
-                all.push(first_result);
-                for handle in handles {
-                    all.push(handle.join().unwrap_or_else(|_| {
-                        Err(std::io::Error::other("evidence directory sync panicked"))
-                    }));
-                }
-                all
-            });
-            for result in results {
-                result?;
-            }
-        }
+    // The renames have all completed. On a journaled filesystem the first
+    // flush can also commit its siblings' renames, so avoid starting threads
+    // just to wait for the same commit. Still flush each child independently,
+    // even after one fails, and return the first error in publication order.
+    let mut children = Ok(());
+    for path in directories {
+        let flushed = std::fs::File::open(path).and_then(|dir| dir.sync_all());
+        children = children.and(flushed);
     }
+    children?;
     std::fs::File::open(protected_root)?.sync_all()
 }
 
@@ -2371,11 +2356,10 @@ fn sync_native_session_evidence_directories(
 /// the freshly minted identity capture and pre-staged effect-journal header,
 /// plus the unpublished supervisor ownership lease) in parallel before
 /// publishing `identity-capture` -> `session-admission` -> `session-admission-record`
-/// in strict causal order and coalescing their directory `fsync`s. The staged
-/// supervisor lease remains unpublished until uniqueness/capacity checks pass
-/// inside the `native-sessions.db` transaction, and the staged effect journal
-/// remains unpublished until `native-sessions.db` commits with `admitted == true`,
-/// so refused admissions leave neither artifact behind.
+/// in strict causal order. Flush those directories and their parent before
+/// inserting the inventory row. The transaction publishes the lease after
+/// uniqueness and capacity checks, and the journal only for admitted sessions,
+/// before committing the row.
 #[allow(clippy::too_many_arguments)]
 fn retain_pre_spawn_artifacts_with_root(
     protected_root: &Path,
@@ -2605,21 +2589,18 @@ fn retain_pre_spawn_artifacts_with_root(
         }
     }
 
-    // Phase 3: Coalesce all published directory `fsync`s concurrently before DB
-    // insertion.
+    // Phase 3: Flush every publication and then its parent before DB insertion.
     #[cfg(unix)]
     {
-        let mut dirs_to_sync: Vec<&Path> = Vec::with_capacity(3);
-        if published_capture {
-            dirs_to_sync.push(capture_dir.as_path());
-        }
-        if published_receipt {
-            dirs_to_sync.push(receipt_dir.as_path());
-        }
-        if published_record {
-            dirs_to_sync.push(record_dir.as_path());
-        }
-        sync_native_session_evidence_directories(protected_root, &dirs_to_sync)?;
+        let directories = [
+            published_capture.then_some(capture_dir.as_path()),
+            published_receipt.then_some(receipt_dir.as_path()),
+            published_record.then_some(record_dir.as_path()),
+        ];
+        sync_native_session_evidence_directories(
+            protected_root,
+            directories.into_iter().flatten(),
+        )?;
     }
     #[cfg(not(unix))]
     let _ = (
@@ -3801,12 +3782,10 @@ impl NativeSessionInventoryGuard {
         Ok(guard)
     }
 
-    /// Admit a native session and publish its durable effect journal in one
-    /// coalesced pre-spawn barrier: stages and `fsync`s `identity-captures`,
-    /// `session-admissions`, `session-admission-records`, and the unpublished
-    /// `session-effect-journals` header in parallel, promotes in strict causal
-    /// order, commits `native-sessions.db`, and publishes the journal only once
-    /// admission commits.
+    /// Stage the capture, signed admission, record, lease and journal in
+    /// parallel. Establish each publication barrier, including the journal
+    /// for admitted sessions, before committing `native-sessions.db`. Only a
+    /// committed admission can proceed to worker spawn.
     pub(crate) fn admit_and_prepare_journal_with_capture(
         protected_root: &Path,
         admission: NativeSessionAdmission,
@@ -10457,31 +10436,52 @@ mod evidence_publication_sync_tests {
             .map(std::path::PathBuf::as_path)
             .collect();
         let unavailable_parent = temp.path().join("unavailable-parent");
-        for count in [0, 1, paths.len()] {
-            sync_native_session_evidence_directories(temp.path(), &paths[..count]).unwrap();
+        for count in 0..=paths.len() {
+            let children = paths[..count].iter().copied();
+            sync_native_session_evidence_directories(temp.path(), children.clone()).unwrap();
             // Use a real filesystem open failure at the parent barrier. Every
             // child can still be synchronized; accepting this result would
             // allow admission without proving its parent namespace durable.
-            let error =
-                sync_native_session_evidence_directories(&unavailable_parent, &paths[..count])
-                    .unwrap_err();
+            let error = sync_native_session_evidence_directories(&unavailable_parent, children)
+                .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         }
     }
 
     #[test]
-    fn publication_propagates_a_failed_parallel_child_barrier() {
+    fn publication_propagates_a_failed_child_barrier_in_every_position() {
         let temp = tempfile::tempdir().unwrap();
         let published = temp.path().join("published");
         let unavailable = temp.path().join("unavailable");
         std::fs::create_dir(&published).unwrap();
-        for directories in [
-            [published.as_path(), unavailable.as_path()],
-            [unavailable.as_path(), published.as_path()],
+        for count in 1..=3 {
+            for failed in 0..count {
+                let mut directories = [published.as_path(); 3];
+                directories[failed] = unavailable.as_path();
+                let error = sync_native_session_evidence_directories(
+                    temp.path(),
+                    directories[..count].iter().copied(),
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+        }
+    }
+
+    #[test]
+    fn publication_reports_the_first_child_failure_before_a_failed_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::File::create_new(&file).unwrap();
+        let blocked = file.join("child");
+        let missing = temp.path().join("missing");
+        for (first, second, expected) in [
+            (&blocked, &missing, std::io::ErrorKind::NotADirectory),
+            (&missing, &blocked, std::io::ErrorKind::NotFound),
         ] {
-            let error =
-                sync_native_session_evidence_directories(temp.path(), &directories).unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            let children = [first.as_path(), second.as_path()];
+            let error = sync_native_session_evidence_directories(second, children).unwrap_err();
+            assert_eq!(error.kind(), expected);
         }
     }
 }
@@ -10495,6 +10495,19 @@ mod tests {
     };
 
     fn fixture(root: &Path, marker: u8) -> NativeSessionAdmission {
+        let (admission, capture) = unpublished_fixture(root, marker);
+        create_new_runtime_evidence_private_file(
+            &admission.identity_capture_path,
+            &serde_json::to_vec(&capture).unwrap(),
+        )
+        .unwrap();
+        admission
+    }
+
+    fn unpublished_fixture(
+        root: &Path,
+        marker: u8,
+    ) -> (NativeSessionAdmission, RuntimeEvidenceIdentityCapture) {
         // The fixture's parent represents the private product directory, not
         // a user's general state-home directory. Model its provisioned mode.
         ensure_runtime_evidence_directory(root.parent().unwrap(), true).unwrap();
@@ -10531,14 +10544,9 @@ mod tests {
                 .verification_key
                 .to_hex()
         ));
-        create_new_runtime_evidence_private_file(
-            &capture_path,
-            &serde_json::to_vec(&capture).unwrap(),
-        )
-        .unwrap();
-        NativeSessionAdmission {
+        let admission = NativeSessionAdmission {
             session_nonce: nonce,
-            product_root_key_id: capture.product_root_key_id,
+            product_root_key_id: capture.product_root_key_id.clone(),
             identity_capture_path: capture_path,
             security_epoch: 3,
             admitted_at: Utc::now(),
@@ -10551,6 +10559,62 @@ mod tests {
             process_spawn_authority_granted: Some(false),
             control_scopes: Some(Vec::new()),
             source_capsule: None,
+        };
+        (admission, capture)
+    }
+
+    #[test]
+    fn pre_spawn_publication_reopens_authenticated_evidence_and_pending_inventory() {
+        for existing_capture in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("evidence");
+            let (admission, capture) = unpublished_fixture(&root, 119);
+            let bytes = serde_json::to_vec(&capture).unwrap();
+            if existing_capture {
+                create_new_runtime_evidence_private_file(&admission.identity_capture_path, &bytes)
+                    .unwrap();
+            }
+            let key = load_runtime_evidence_product_root(
+                &root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+            )
+            .unwrap();
+            let verifying_key = key.verifying_key();
+            let (mut guard, journal) =
+                NativeSessionInventoryGuard::admit_and_prepare_journal_with_capture(
+                    &root,
+                    admission.clone(),
+                    NativeSessionAdmissionTicket::bare(0),
+                    (key, verifying_key),
+                    &capture,
+                    &bytes,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                std::fs::read(&admission.identity_capture_path).unwrap(),
+                bytes
+            );
+            let nonce = &admission.session_nonce;
+            let (retained, receipt) = read_retained_admission_record(&root, nonce, &verifying_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained, admission);
+            assert_eq!(
+                receipt.admission_sha256,
+                admission_digest(&admission).unwrap()
+            );
+            let path = super::super::native_session_journal::native_session_effect_journal_path(
+                &root, nonce,
+            );
+            assert!(!std::fs::read(path).unwrap().is_empty());
+            drop(journal);
+            // Reopen without recording a terminal outcome, as after interrupted startup.
+            guard.finished = true;
+            drop(guard);
+            let report = read_inventory_at(&root, None).unwrap();
+            assert_eq!(report.pending_sessions, 1);
+            assert_eq!(report.records[0].admission, admission);
+            assert!(report.records[0].outcome.is_none());
         }
     }
 
