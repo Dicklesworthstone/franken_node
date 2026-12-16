@@ -23,8 +23,8 @@ DRIFT_GUARD = SCRIPT.with_name("lockfile_drift_guard.py")
 
 
 class SourceLockfileTests(SourceBootstrapFixture):
-    def guard(self, inputs: list[Path], command: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+    def guard(self, inputs: list[Path], command: list[str], expected_exit: int) -> dict:
+        result = subprocess.run(
             [sys.executable, str(DRIFT_GUARD), "--root", str(self.root), "--json",
              *(arg for path in inputs for arg in ("--lockfile", str(path))),
              "--", *command],
@@ -33,6 +33,14 @@ class SourceLockfileTests(SourceBootstrapFixture):
             text=True,
             timeout=30,
         )
+        self.assertEqual(result.returncode, expected_exit, result.stderr)
+        try:
+            report = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            self.fail(f"invalid drift report ({error}): {result.stdout[:512]!r}")
+        self.assertEqual(report["command_exit_code"], 0)
+        self.assertEqual(report["guard_exit_code"], expected_exit)
+        return report
 
     def test_generate_is_deterministic_for_equivalent_inputs(self) -> None:
         # A non-default manifest order and a final line without a newline
@@ -61,12 +69,10 @@ class SourceLockfileTests(SourceBootstrapFixture):
         verified = self.root / "after.tsv"
         inputs = [self.lock, self.receipt]
         expected = [hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs]
-        result = self.guard(inputs, [
+        payload = self.guard(inputs, [
             "bash", str(SCRIPT), "--workspace", str(self.workspace), "--verify-only",
             "--engine-ref", self.pins["franken_engine"], "--receipt", str(verified),
-        ])
-        self.assert_success(result)
-        payload = json.loads(result.stdout)
+        ], expected_exit=0)
         self.assertEqual(payload["verdict"], "PASS")
         self.assertEqual(payload["changed_paths"], [])
         self.assertEqual(verified.read_bytes(), self.receipt.read_bytes())
@@ -83,18 +89,14 @@ class SourceLockfileTests(SourceBootstrapFixture):
         moved = self.root / "moved.tsv"
         # A successful command can change several files and keep their sizes.
         # Move the receipt within the fixture so the original bytes survive.
-        result = self.guard([self.lock, self.receipt, moved], [
+        payload = self.guard([self.lock, self.receipt, moved], [
             sys.executable, "-c",
             "from pathlib import Path\n"
             "p = Path('build/franken_node/packaging/source-siblings.tsv')\n"
             "p.write_bytes(b'!' + p.read_bytes()[1:])\n"
             "Path('inputs.tsv').rename('moved.tsv')",
-        ])
-        self.assertEqual(result.returncode, 20, result.stderr)
-        payload = json.loads(result.stdout)
+        ], expected_exit=20)
         self.assertEqual(payload["verdict"], "FAIL")
-        self.assertEqual(payload["command_exit_code"], 0)
-        self.assertEqual(payload["guard_exit_code"], 20)
         self.assertEqual(payload["changed_paths"], [
             self.lock.relative_to(self.root).as_posix(), "inputs.tsv", "moved.tsv",
         ])
@@ -109,6 +111,19 @@ class SourceLockfileTests(SourceBootstrapFixture):
         self.assertIsNone(extra["before_sha256"])
         self.assertEqual(extra["after_sha256"], hashlib.sha256(before).hexdigest())
         self.assertEqual(moved.read_bytes(), before)
+
+    def test_generate_rejects_caller_supplied_timestamps(self) -> None:
+        # A caller cannot change the identity of the same inputs by choosing
+        # a build time. Even a well-formed timestamp is outside this format.
+        self.assert_success(self.run_bootstrap())
+        original = self.receipt.read_bytes()
+        for timestamp in ("not-a-timestamp", "2026-03-01T04:05:06Z"):
+            with self.subTest(timestamp=timestamp):
+                output = self.root / "dated.tsv"
+                result = self.run_bootstrap("--generated-utc", timestamp, receipt=output)
+                self.assert_failure(result, "unknown option: --generated-utc")
+                self.assertFalse(output.exists())
+                self.assertEqual(self.receipt.read_bytes(), original)
 
     def test_generate_rejects_unresolved_engine_identity(self) -> None:
         # Receipts pin exact commits and carry no mutable generation time.
@@ -153,6 +168,36 @@ class SourceLockfileTests(SourceBootstrapFixture):
                 self.assert_failure(self.run_bootstrap("--verify-only", receipt=after), message)
                 self.assertFalse(after.exists())
                 self.assertEqual(self.receipt.read_bytes(), original)
+
+    def test_verify_refuses_receipt_header_drift_with_unchanged_entries(self) -> None:
+        self.assert_success(self.run_bootstrap())
+        original = self.receipt.read_bytes()
+        schema, digest, body = original.split(b"\n", 2)
+        self.assertEqual(len(body.splitlines()), 1 + len(self.pins))
+        # The receipt binds the lock digest rather than a declared row
+        # count. Catch a changed digest and an injected false count even
+        # when every pin and the command exit status are still correct.
+        for name, header in (
+            ("digest", b"# source-siblings-sha256\t" + b"0" * 64),
+            ("count", digest + b"\n# entries: 999"),
+        ):
+            with self.subTest(header=name):
+                copy = self.root / f"{name}.tsv"
+                copy.write_bytes(original)
+                changed = b"\n".join((schema, header, body))
+                report = self.guard([copy], [
+                    sys.executable, "-c",
+                    "from pathlib import Path\nimport sys\n"
+                    "Path(sys.argv[1]).write_bytes(bytes.fromhex(sys.argv[2]))",
+                    copy.name, changed.hex(),
+                ], expected_exit=20)
+                self.assertEqual(report["verdict"], "FAIL")
+                self.assertEqual(report["changed_paths"], [copy.name])
+                (entry,) = report["lockfiles"]
+                self.assertEqual(entry["status"], "modified")
+                self.assertEqual(entry["before_sha256"], hashlib.sha256(original).hexdigest())
+                self.assertEqual(entry["after_sha256"], hashlib.sha256(changed).hexdigest())
+                self.assertEqual(copy.read_bytes(), changed)
 
     def test_verify_rejects_incomplete_or_duplicate_inventory(self) -> None:
         self.assert_success(self.run_bootstrap())

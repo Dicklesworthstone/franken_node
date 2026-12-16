@@ -8,6 +8,66 @@
   },
   "entries": [
     {
+      "match": "tests/test_check_substrate_gate.py::TestManifestSchemaInvalid::test_manifest_empty_substrates_no_substrate_checks",
+      "action": "rename",
+      "to": "tests/test_check_substrate_gate.py::TestManifestSchemaInvalid::test_manifest_empty_substrates_fails_even_on_empty_diff",
+      "reason": "The empty inventory must fail the manifest check even though no substrate checks can run."
+    },
+    {
+      "match": "tests/test_check_threshold_sig.py::TestThresholdSigSecurityTestSurface::test_covers_cached_verifier_and_identifier_edges",
+      "action": "rename",
+      "to": "tests/test_check_threshold_sig.py::TestThresholdSigSecurityTestSurface::test_covers_preparsed_verifier_and_identifier_edges",
+      "reason": "The verifier now accepts preparsed keys. The equivalence and two identifier rejection checks follow that API."
+    },
+    {
+      "match": "tests/test_check_verifier_sdk_capsule.py::TestCapsuleContract::test_structural_only_contract_fails_closed_when_required_check_missing",
+      "action": "rename",
+      "to": "tests/test_check_verifier_sdk_capsule.py::TestCapsuleContract::test_signature_contract_refuses_absent_duplicate_or_untyped_evidence",
+      "reason": "The SDK now verifies Ed25519 signatures. Missing evidence still invalidates its posture, as do duplicate and untyped results."
+    },
+    {
+      "match": "tests/test_transplant_lockfile_scripts.py::TransplantLockfileScriptsTests::test_generate_is_deterministic_for_equivalent_inputs",
+      "action": "rename",
+      "to": "tests/test_transplant_lockfile_scripts.py::SourceLockfileTests::test_generate_is_deterministic_for_equivalent_inputs",
+      "reason": "Compare the exact bytes from bootstrap and verification with independently resolved Git inputs after the vendored snapshot was retired."
+    },
+    {
+      "match": "tests/test_transplant_lockfile_scripts.py::TransplantLockfileScriptsTests::test_verify_passes_on_clean_snapshot",
+      "action": "rename",
+      "to": "tests/test_transplant_lockfile_scripts.py::SourceLockfileTests::test_verify_passes_on_clean_snapshot",
+      "reason": "Verify real clean checkouts and check every before and after digest with the production drift guard."
+    },
+    {
+      "match": "tests/test_transplant_lockfile_scripts.py::TransplantLockfileScriptsTests::test_verify_reports_mismatch_missing_and_extra",
+      "action": "rename",
+      "to": "tests/test_transplant_lockfile_scripts.py::SourceLockfileTests::test_verify_reports_mismatch_missing_and_extra",
+      "reason": "A single command modifies, moves and creates inputs. The drift report must classify each path and digest."
+    },
+    {
+      "match": "tests/test_transplant_lockfile_scripts.py::TransplantLockfileScriptsTests::test_generate_rejects_invalid_generated_utc",
+      "action": "rename",
+      "to": "tests/test_transplant_lockfile_scripts.py::SourceLockfileTests::test_generate_rejects_caller_supplied_timestamps",
+      "reason": "The new format has no timestamp field. Supplying the old malformed timestamp or a valid timestamp must fail before publication."
+    },
+    {
+      "match": "tests/test_transplant_lockfile_scripts.py::TransplantLockfileScriptsTests::test_generate_fails_when_manifest_lists_missing_file",
+      "action": "rename",
+      "to": "tests/test_transplant_lockfile_scripts.py::SourceLockfileTests::test_generate_fails_when_manifest_lists_missing_file",
+      "reason": "An exact sibling commit that lacks a required Cargo manifest cannot yield a receipt."
+    },
+    {
+      "match": "tests/test_transplant_lockfile_scripts.py::TransplantLockfileScriptsTests::test_verify_reports_parse_error_for_malformed_entry",
+      "action": "rename",
+      "to": "tests/test_transplant_lockfile_scripts.py::SourceLockfileTests::test_verify_reports_parse_error_for_malformed_entry",
+      "reason": "Reject a malformed row or invalid commit in the current source lock, preserving the previous receipt."
+    },
+    {
+      "match": "tests/test_transplant_lockfile_scripts.py::TransplantLockfileScriptsTests::test_verify_reports_count_mismatch_for_bad_header",
+      "action": "rename",
+      "to": "tests/test_transplant_lockfile_scripts.py::SourceLockfileTests::test_verify_refuses_receipt_header_drift_with_unchanged_entries",
+      "reason": "The digest header replaced the declared count. Injecting the old false count or changing the digest must trigger drift on unchanged entries. Separate inventory tests cover missing and duplicate rows."
+    },
+    {
       "match": "tests/test_installed_runtime.py::test_offline_release_first_run_and_receipt",
       "action": "keep",
       "reason": "Only detector in the installer and benchmark panel for publishing outside the user's PATH. Also rejects a wrong checksum."
