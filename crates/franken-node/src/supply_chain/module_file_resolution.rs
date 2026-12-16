@@ -607,6 +607,15 @@ impl Resolver {
     }
 
     fn raw_probe_with_bytes(&mut self, path: &str, read_bytes: bool) -> Result<Rc<Entry>> {
+        self.probe_physical(path, read_bytes, None)
+    }
+
+    fn probe_physical(
+        &mut self,
+        path: &str,
+        read_bytes: bool,
+        recheck: Option<(&Rc<Entry>, &mut Vec<u8>)>,
+    ) -> Result<Rc<Entry>> {
         if self.sealed {
             self.observed.insert(path.to_owned());
         }
@@ -721,7 +730,7 @@ impl Resolver {
                     if kind == FileType::Directory {
                         flags |= OFlags::DIRECTORY;
                     }
-                    let mut file = File::from(
+                    let file = File::from(
                         openat(directory, name, flags, Mode::empty())
                             .map_err(|e| io_error(path, e))?,
                     );
@@ -753,26 +762,10 @@ impl Resolver {
                         {
                             return Err(limit());
                         }
-                        let mut bytes = Vec::new();
-                        (&mut file)
-                            .take(cap as u64 + 1)
-                            .read_to_end(&mut bytes)
-                            .map_err(|e| io_error(path, e))?;
-                        let after = file.metadata().map_err(|e| io_error(path, e))?;
-                        if bytes.len() > cap
-                            || bytes.len() as u64 != before.len()
-                            || version(&before) != version(&after)
-                        {
-                            return Err(error(
-                                "ERR_MODULE_INPUT_CHANGED",
-                                "resolution input changed while reading",
-                            ));
-                        }
-                        self.captured += bytes.len();
-                        Entry::File {
-                            sha256: hex::encode(Sha256::digest(&bytes)),
-                            bytes,
-                        }
+                        let entry = read_observed_file(&file, path, &before, recheck)?;
+                        self.captured += before.len() as usize;
+                        self.entries.insert(path.into(), Rc::clone(&entry));
+                        return Ok(entry);
                     }
                 }
             }
@@ -1433,6 +1426,65 @@ fn validate_link_target(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Called after the descriptor passes the per-file and aggregate size limits.
+/// A live capsule check borrows one scratch buffer across all regular files.
+fn read_observed_file(
+    file: &File,
+    path: &str,
+    before: &Metadata,
+    recheck: Option<(&Rc<Entry>, &mut Vec<u8>)>,
+) -> Result<Rc<Entry>> {
+    let mut owned = Vec::new();
+    let (bytes, expected) = match recheck {
+        Some((entry, scratch)) => {
+            if !matches!(entry.as_ref(), Entry::File { bytes, .. } if bytes.len() as u64 == before.len())
+            {
+                return Err(error(
+                    "ERR_MODULE_INPUT_CHANGED",
+                    "recorded file size or type changed",
+                ));
+            }
+            (scratch, Some(entry))
+        }
+        None => (&mut owned, None),
+    };
+    // Leave room to observe EOF or growth, including at the exact byte cap.
+    // Concurrent growth cannot force allocation up to the whole module budget.
+    bytes.clear();
+    bytes
+        .try_reserve(before.len() as usize + 1)
+        .map_err(|_| limit())?;
+    file.take(before.len() + 1)
+        .read_to_end(bytes)
+        .map_err(|e| io_error(path, e))?;
+    let after = file.metadata().map_err(|e| io_error(path, e))?;
+    if bytes.len() as u64 != before.len() || version(before) != version(&after) {
+        return Err(error(
+            "ERR_MODULE_INPUT_CHANGED",
+            "resolution input changed while reading",
+        ));
+    }
+    let sha256 = hex::encode(Sha256::digest(bytes.as_slice()));
+    if let Some(expected) = expected {
+        return match expected.as_ref() {
+            Entry::File {
+                bytes: original,
+                sha256: digest,
+            } if digest == &sha256 && original.as_slice() == bytes.as_slice() => {
+                Ok(Rc::clone(expected))
+            }
+            _ => Err(error(
+                "ERR_MODULE_INPUT_CHANGED",
+                "live file differs from the recorded source",
+            )),
+        };
+    }
+    Ok(Rc::new(Entry::File {
+        bytes: owned,
+        sha256,
+    }))
+}
+
 fn version(m: &Metadata) -> FileVersion {
     (
         m.dev(),
@@ -1845,6 +1897,63 @@ mod tests {
         );
         root
     }
+
+    #[test]
+    fn observed_file_refuses_short_reads_and_stops_at_first_excess_byte() {
+        use std::io::Seek as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("entry.js");
+        for replacement in [b"ab".as_slice(), b"abcdefghi"] {
+            fs::write(&path, b"abc").unwrap();
+            let mut file = File::open(&path).unwrap();
+            let before = file.metadata().unwrap();
+            fs::write(&path, replacement).unwrap();
+            let result = read_observed_file(&file, "entry.js", &before, None);
+            assert!(matches!(result, Err(e) if e.code == "ERR_MODULE_INPUT_CHANGED"));
+            assert_eq!(
+                file.stream_position().unwrap(),
+                replacement.len().min(4) as u64
+            );
+        }
+    }
+
+    #[test]
+    fn live_file_recheck_reuses_storage_only_after_matching_bytes_and_hash() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "big.js", &[b'x'; 8192]);
+        put(root.path(), "tiny.js", b"abc");
+        put(root.path(), "empty.js", b"");
+        let resolver = || Resolver::new(root.path(), &[], SymlinkPolicy::Reject).unwrap();
+        let mut captured = resolver();
+        let mut live = resolver();
+        let mut scratch = Vec::new();
+        for path in ["big.js", "tiny.js", "empty.js"] {
+            let expected = captured.raw_probe(path).unwrap();
+            let observed = live
+                .probe_physical(path, true, Some((&expected, &mut scratch)))
+                .unwrap();
+            assert!(Rc::ptr_eq(&expected, &observed));
+            assert_eq!(scratch, fs::read(root.path().join(path)).unwrap());
+        }
+        assert_eq!(live.captured, 8195);
+        assert_eq!(live.probes(), captured.probes());
+
+        // Independently challenge each comparison, even if the other matches.
+        let correct = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for (bytes, sha256) in [(b"abd", correct.to_owned()), (b"abc", "0".repeat(64))] {
+            let expected = Rc::new(Entry::File {
+                bytes: bytes.to_vec(),
+                sha256,
+            });
+            let mut fresh = resolver();
+            let result = fresh.probe_physical("tiny.js", true, Some((&expected, &mut scratch)));
+            assert!(matches!(result, Err(e) if e.code == "ERR_MODULE_INPUT_CHANGED"));
+            assert_eq!(fresh.captured, 0);
+            assert!(!fresh.entries.contains_key("tiny.js"));
+        }
+    }
+
     #[test]
     fn oversized_shadow_does_not_block_outer_package_or_enter_its_capsule() {
         use source_graph::{GraphOptions, capsule, capture};

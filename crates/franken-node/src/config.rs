@@ -3389,7 +3389,7 @@ fn read_config_content(path: &Path) -> Result<String, ConfigError> {
             ),
         ));
     }
-    let mut content = String::new();
+    let mut content = String::with_capacity(crate::bounded_read_capacity(metadata.len()));
     file.take(MAX_CONFIG_FILE_BYTES + 1)
         .read_to_string(&mut content)
         .map_err(|e| ConfigError::ReadFailed(path.into(), e))?;

@@ -682,6 +682,7 @@ impl AdmittedSourceGraphWire {
         // of these inputs, exact live-disk agreement proves live `capture()`
         // would produce the identical graph.
         let mut live = Resolver::new(project, &[], canonical_options.symlink_policy).ok()?;
+        let mut scratch = Vec::new();
         for (path, expected) in &recorded.entries {
             if path.is_empty() {
                 if !expected.is_dir() {
@@ -690,21 +691,15 @@ impl AdmittedSourceGraphWire {
                 continue;
             }
             let read_bytes = !matches!(expected.as_ref(), Entry::FileMetadata { .. });
-            let observed = live.raw_probe_with_bytes(path, read_bytes).ok()?;
+            let observed = live
+                .probe_physical(path, read_bytes, Some((expected, &mut scratch)))
+                .ok()?;
             let matched = match (expected.as_ref(), observed.as_ref()) {
                 (Entry::Missing, Entry::Missing)
                 | (Entry::Directory(_), Entry::Directory(_))
                 | (Entry::FileMetadata { .. }, Entry::FileMetadata { .. }) => true,
-                (
-                    Entry::File {
-                        bytes: expected_bytes,
-                        sha256: expected_sha,
-                    },
-                    Entry::File {
-                        bytes: live_bytes,
-                        sha256: live_sha,
-                    },
-                ) => expected_sha == live_sha && expected_bytes == live_bytes,
+                // Only an exact live byte and digest match shares this allocation.
+                (Entry::File { .. }, Entry::File { .. }) => Rc::ptr_eq(expected, &observed),
                 (
                     Entry::Symlink {
                         target: expected_target,
@@ -1075,17 +1070,17 @@ mod tests {
                 .is_none()
         );
 
-        // Live disk mutation of a transitive module is detected immediately.
-        put(
-            root.path(),
-            "node_modules/bench-pkg/helper.js",
-            "module.exports = 99;",
-        );
-        assert!(
-            wire.clone()
-                .verify_live_and_reconstruct(root.path(), "app.js", &options, Some(&pin))
-                .is_none()
-        );
+        // Same-size replacement, truncation and growth must all invalidate the
+        // live reconstruction, including after scratch held a larger file.
+        for replacement in ["module.exports = 99;", "", "module.exports = 420;"] {
+            put(root.path(), "node_modules/bench-pkg/helper.js", replacement);
+            assert!(
+                wire.clone()
+                    .verify_live_and_reconstruct(root.path(), "app.js", &options, Some(&pin))
+                    .is_none(),
+                "accepted changed transitive source {replacement:?}"
+            );
+        }
 
         // Restoring the file succeeds again, while introducing a file at a
         // previously negative probe (package.json at project root) is detected.

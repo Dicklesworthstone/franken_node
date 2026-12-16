@@ -1405,17 +1405,15 @@ pub(crate) fn sentinel_subject_content_hash(project_paths: &RunProjectPaths) -> 
     // Callers pass the selected entrypoint, including for directory targets.
     // Re-resolving package `main` after execution could quarantine different
     // code if the application modified its manifest during the run.
-    let bytes = crate::bounded_read(entrypoint, MAX_SENTINEL_QUARANTINE_SUBJECT_BYTES)
-        .with_context(|| {
-            format!(
-                "failed reading run entrypoint {} for sentinel subject hashing",
-                entrypoint.display()
-            )
-        })?;
-    Ok(format!(
-        "sha256:{}",
-        hex::encode(sha2::Sha256::digest(&bytes))
-    ))
+    let digest =
+        frankenengine_node::bounded_file_sha256(entrypoint, MAX_SENTINEL_QUARANTINE_SUBJECT_BYTES)
+            .with_context(|| {
+                format!(
+                    "failed reading run entrypoint {} for sentinel subject hashing",
+                    entrypoint.display()
+                )
+            })?;
+    Ok(format!("sha256:{}", hex::encode(digest)))
 }
 
 pub(crate) fn sentinel_quarantine_record_path(

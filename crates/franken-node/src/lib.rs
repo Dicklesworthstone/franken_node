@@ -38,6 +38,14 @@ fn bounded_reader_limit(max_bytes: u64) -> u64 {
     max_bytes.saturating_add(1)
 }
 
+// Keep space for the EOF probe without letting a large or sparse file dictate
+// an unbounded allocation. This is only a hint, including for zero-size procfs
+// files. The reader still enforces the caller's limit against actual bytes.
+fn bounded_read_capacity(len: u64) -> usize {
+    const MAX_INITIAL: usize = 1024 * 1024;
+    usize::try_from(len).unwrap_or(MAX_INITIAL).min(MAX_INITIAL) + 1
+}
+
 /// Validate the opened object rather than a pathname that can change before
 /// the read. On Unix, nonblocking open also avoids waiting for a FIFO writer.
 /// These helpers accept symlinks to regular files; authority-sensitive callers
@@ -45,7 +53,7 @@ fn bounded_reader_limit(max_bytes: u64) -> u64 {
 fn open_bounded_regular_file(
     path: &std::path::Path,
     max_bytes: u64,
-) -> std::io::Result<std::fs::File> {
+) -> std::io::Result<(std::fs::File, usize)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -68,7 +76,7 @@ fn open_bounded_regular_file(
     if metadata.len() > max_bytes {
         return Err(file_too_large_error(metadata.len(), max_bytes));
     }
-    Ok(file)
+    Ok((file, bounded_read_capacity(metadata.len())))
 }
 
 /// Read a regular file with size limits to prevent DoS via parser bombs.
@@ -76,8 +84,8 @@ fn open_bounded_regular_file(
 pub fn bounded_read_to_string(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
     use std::io::Read;
 
-    let file = open_bounded_regular_file(path, max_bytes)?;
-    let mut content = String::new();
+    let (file, capacity) = open_bounded_regular_file(path, max_bytes)?;
+    let mut content = String::with_capacity(capacity);
     let mut limited = file.take(bounded_reader_limit(max_bytes));
     limited.read_to_string(&mut content)?;
     let actual_bytes = len_to_u64_saturating(content.len());
@@ -92,8 +100,8 @@ pub fn bounded_read_to_string(path: &std::path::Path, max_bytes: u64) -> std::io
 pub fn bounded_read(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
-    let file = open_bounded_regular_file(path, max_bytes)?;
-    let mut content = Vec::new();
+    let (file, capacity) = open_bounded_regular_file(path, max_bytes)?;
+    let mut content = Vec::with_capacity(capacity);
     let mut limited = file.take(bounded_reader_limit(max_bytes));
     limited.read_to_end(&mut content)?;
     let actual_bytes = len_to_u64_saturating(content.len());
@@ -101,6 +109,38 @@ pub fn bounded_read(path: &std::path::Path, max_bytes: u64) -> std::io::Result<V
         return Err(file_too_large_error(actual_bytes, max_bytes));
     }
     Ok(content)
+}
+
+/// Hash a regular file under the same byte and file-type limits as [`bounded_read`].
+/// Symlinks to regular files are accepted. No partial digest is returned on error.
+pub fn bounded_file_sha256(path: &std::path::Path, max_bytes: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, ErrorKind, Read};
+
+    let (file, capacity) = open_bounded_regular_file(path, max_bytes)?;
+    let mut reader = BufReader::with_capacity(
+        capacity.clamp(1024, 64 * 1024),
+        file.take(bounded_reader_limit(max_bytes)),
+    );
+    let mut hash = Sha256::new();
+    let mut total = 0_u64;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let len = chunk.len();
+        total += len_to_u64_saturating(len);
+        if total > max_bytes {
+            return Err(file_too_large_error(total, max_bytes));
+        }
+        hash.update(chunk);
+        reader.consume(len);
+    }
+    Ok(hash.finalize().into())
 }
 
 /// Derive one stable process-local mutex key for a file-backed lock path.
@@ -1519,6 +1559,32 @@ mod tests {
     }
 
     #[test]
+    fn bounded_file_sha256_covers_empty_exact_and_multiple_buffer_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("entry.js");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(
+            hex::encode(super::bounded_file_sha256(&path, 0).unwrap()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // Independent sha256sum vector. The last 260 bytes start at a buffer
+        // boundary and include non-UTF-8 data.
+        let mut bytes = (0..=u8::MAX).collect::<Vec<_>>().repeat(257);
+        bytes.extend_from_slice(b"tail");
+        std::fs::write(&path, &bytes).unwrap();
+        let len = bytes.len() as u64;
+        for limit in [len, u64::MAX] {
+            assert_eq!(
+                hex::encode(super::bounded_file_sha256(&path, limit).unwrap()),
+                "436d87f8d414921202e018d1c3cfac3490a45103be435a29967264c6042235b5"
+            );
+        }
+        let error = super::bounded_file_sha256(&path, len - 1).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(super::bounded_file_sha256(directory.path(), len).is_err());
+    }
+
+    #[test]
     fn bounded_reads_preserve_binary_contents_and_reject_directories() {
         let directory = tempfile::tempdir().expect("bounded-read fixtures");
         let path = directory.path().join("binary.bin");
@@ -1555,6 +1621,11 @@ mod tests {
             super::bounded_read_to_string(&link, content.len() as u64).unwrap(),
             content
         );
+        std::fs::write(&target, b"abc").unwrap();
+        assert_eq!(
+            hex::encode(super::bounded_file_sha256(&link, 3).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[cfg(unix)]
@@ -1565,6 +1636,7 @@ mod tests {
             for result in [
                 bounded_read(path, 0).map(|_| ()),
                 super::bounded_read_to_string(path, 0).map(|_| ()),
+                super::bounded_file_sha256(path, 0).map(|_| ()),
             ] {
                 let error = result.expect_err("device input is not a regular file");
                 assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -1585,6 +1657,7 @@ mod tests {
                 for result in [
                     bounded_read(&path, 1024).map(|_| ()),
                     super::bounded_read_to_string(&path, 1024).map(|_| ()),
+                    super::bounded_file_sha256(&path, 1024).map(|_| ()),
                 ] {
                     let error = result.expect_err("FIFO must refuse without a writer");
                     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -1648,6 +1721,10 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("File too large:"));
         assert!(err.to_string().contains("limit: 0 bytes"));
+        let hash_err = super::bounded_file_sha256(path, 0)
+            .expect_err("a zero metadata size must not permit hashing an over-limit stream");
+        assert_eq!(hash_err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(hash_err.to_string(), err.to_string());
     }
 
     proptest! {

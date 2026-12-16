@@ -4475,7 +4475,7 @@ fn read_run_package_manifest(
             path.display()
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(crate::bounded_read_capacity(before.len()));
     (&file)
         .take(MAX_RUN_PACKAGE_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -11023,7 +11023,9 @@ fn read_native_entry_source(path: &Path, max_source_bytes: u64) -> Result<String
             path.display()
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(crate::bounded_read_capacity(
+        before.len().min(max_source_bytes),
+    ));
     (&source_file)
         .take(max_source_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
