@@ -62,12 +62,17 @@
       "tests": [
         {"id": "migrate_rewrite_apply_emits_rollback_plan_and_updates_manifest"},
         {
+          "id": "tests/test_installed_runtime::test_checked_migration_preserves_operator_edits_and_restores_exact_files",
+          "read_on": "2026-12-16",
+          "scope": "Release-perf 845d4e09cee0b10837260448c1bee4bf7e1df2cd. Preview and apply both run two programs against Node, Bun and the native runtime. Check the journal against exact CRLF and Unicode bytes, preserve a conflicting edit in the second file, then restore both files and their modes."
+        },
+        {
           "id": "tests/test_migration_rollout/TestMigrationRollout::test_rollout_rollback_action",
           "read_on": "2026-12-15",
           "not_real": ["Checks rollout state alone. Does not compare the restored source tree."]
         }
       ],
-      "gap": "Exercise a full verified migration and compare the restored project bytes."
+      "gap": "Exercise the separate verify migration command on signed evidence and demonstrate two independent migration faults."
     },
     {
       "id": "trust",
@@ -76,8 +81,15 @@
       "door": "franken-node trust and run",
       "real_inputs": "An installed package, signed trust records and a project policy",
       "effects": "Read the decision receipt and verify the resulting permission or refusal during a later launch",
-      "tests": [{"id": "execution_trust_admission_rechecks_previously_untracked_revocations"}],
-      "gap": "Run trust_cli_e2e with test-support and prove enforcement on a fresh process."
+      "tests": [
+        {"id": "execution_trust_admission_rechecks_previously_untracked_revocations"},
+        {
+          "id": "tests/test_installed_runtime::test_signed_trust_decisions_control_later_native_runs",
+          "read_on": "2026-12-16",
+          "scope": "Run the installed package in fresh processes before quarantine, after quarantine, after release, after revocation and after a rescan. Independently check signed decision hashes, references and the presence or absence of new execution receipts."
+        }
+      ],
+      "gap": "Release-perf 845d4e09c enforced the decisions but signed placeholder hashes. Verify the corrected exports with a new binary and independent ledger reads from trust_cli_e2e."
     },
     {
       "id": "fleet",

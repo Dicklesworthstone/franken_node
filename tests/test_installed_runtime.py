@@ -1,6 +1,7 @@
 """Exercise install, execution, replay and comparison with real release executables."""
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -114,7 +115,7 @@ def test_offline_release_first_run_and_receipt(tmp_path, packaged_runtime):
 
 
 @pytest.fixture
-def native_project(tmp_path):
+def project_cli(tmp_path):
     binary = release_binary("release-perf")
     project = tmp_path / "daily report"
     home = tmp_path / "operator"
@@ -133,8 +134,125 @@ def native_project(tmp_path):
         assert (result.returncode == 0) is expected, result.stdout[:800] + result.stderr[:800]
         return json.loads(result.stdout)
 
-    invoke("init", "--profile", "balanced", "--out-dir", ".")
     return project, home, invoke
+
+
+@pytest.fixture
+def native_project(project_cli):
+    _, _, invoke = project_cli
+    invoke("init", "--profile", "balanced", "--out-dir", ".")
+    return project_cli
+
+
+def test_checked_migration_preserves_operator_edits_and_restores_exact_files(project_cli):
+    project, _, invoke = project_cli
+    binary = release_binary("release-perf")
+    node, bun = shutil.which("node"), shutil.which("bun")
+    if not node or not bun:
+        pytest.skip("checked migration requires both live reference runtimes")
+    identities = {"node": sha256(Path(node)), "bun": sha256(Path(bun)), "native": sha256(binary)}
+    assert len(set(identities.values())) == 3
+    invoke("init", "--profile", "balanced", "--out-dir", ".", "--no-state")
+    (project / "package.json").write_text(json.dumps({
+        "name": "invoice-tools", "version": "1.0.0", "engines": {"node": ">=20"}, "main": "index.js",
+    }))
+    (project / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{}}\n')
+    (project / "index.js").write_bytes(
+        b"const path=require('path');\r\nmodule.exports=s=>path.basename(s);\r\n"
+    )
+    (project / "index.js").chmod(0o750)
+    (project / "billing.test.js").write_text("console.log(require('./index')('/invoices/42'));\n")
+    (project / "input.txt").write_bytes("Montréal\n".encode())
+    location = project / "location.test.js"
+    location.write_bytes(
+        b"const fs=require('fs'); console.log(fs.readFileSync('input.txt','utf8').trim());\n"
+    )
+    location.chmod(0o640)
+    outputs = {"billing.test.js": b"42\n", location.name: "Montréal\n".encode()}
+    rewritten = {
+        "index.js": b"const path=require('node:path');\r\nmodule.exports=s=>path.basename(s);\r\n",
+        location.name: b"const fs=require('node:fs'); console.log(fs.readFileSync('input.txt','utf8').trim());\n",
+    }
+
+    def snapshot():
+        return {
+            str(p.relative_to(project)): (p.read_bytes(), p.stat().st_mode & 0o777)
+            for p in project.rglob("*")
+            if p.is_file() and p.relative_to(project).parts[0] != ".migrate-backup"
+        }
+
+    def migrate(*args, expected=True):
+        return invoke("migrate", *args, cwd=project.parent, expected=expected)
+
+    original = snapshot()
+    applied = {**original, **{name: (data, original[name][1]) for name, data in rewritten.items()}}
+    for apply in (False, True):
+        result = migrate(
+            "autopilot", project, "--execute", "--bun-bin", bun, *(["--apply"] if apply else []),
+        )
+        assert result["ok"] and result["release_certification"] is False
+        assert result["mode"] == ("apply" if apply else "preview")
+        check = result["checked_rewrite"]
+        assert check["status"] == ("APPLIED" if apply else "VALIDATED")
+        assert check["rewrite"]["rewrites_planned"] == 2
+        assert check["rewrite"]["rewrites_applied"] == (2 if apply else 0)
+        assert ("transaction" in check) is apply
+        validation = check["product_validation"]
+        assert validation["verdict"] == "PASS"
+        assert validation["distinct_reference_binaries"] is True
+        assert validation["passed"] == validation["total_tests"] == len(outputs)
+        assert validation["native_divergences"] == validation["reference_divergences"] == 0
+        assert sorted(case["test"] for case in validation["cases"]) == sorted(outputs)
+        for runtime, identity in identities.items():
+            assert validation[runtime + "_runtime"]["sha256"] == identity
+            for case in validation["cases"]:
+                assert case["outcome"] == "MATCH"
+                output = outputs[case["test"]]
+                obs = case[runtime]
+                assert obs["exit_code"] == 0 and obs["signal"] is None
+                assert obs["stdout"] == {"bytes": len(output), "sha256": hashlib.sha256(output).hexdigest()}
+                assert obs["stderr"]["bytes"] == obs["workspace_delta"]["changed_paths"] == 0
+        assert snapshot() == (applied if apply else original)
+
+    transaction = check["transaction"]
+    transaction_id = transaction["transaction_id"]
+    assert transaction_id.startswith("txn-") and Path(transaction_id).name == transaction_id
+    journal = project / ".migrate-backup/.franken-rewrite" / transaction_id
+    assert sha256(journal / "applied.json") == transaction["journal_sha256"]
+    saved = json.loads((journal / "applied.json").read_bytes())
+    assert saved["session"] == transaction_id
+    assert sorted(row["path"] for row in saved["records"]) == sorted(rewritten)
+    for row in saved["records"]:
+        name = row["path"]
+        assert row["mode"] == original[name][1]
+        for prefix, data in (("before", original[name][0]), ("after", rewritten[name])):
+            assert row[prefix + "_sha256"] == hashlib.sha256(data).hexdigest()
+            assert row[prefix + "_bytes"] == len(data)
+
+    history = migrate("rollback", project)
+    assert history["status"] == "HISTORY"
+    assert history["history"] == [{**transaction, "state": "APPLIED"}]
+    rollback = ("rollback", project, "--transaction", transaction_id)
+    ready = migrate(*rollback)
+    assert ready["status"] == "READY" and ready["transaction"] == history["history"][0]
+    assert snapshot() == applied
+
+    # A conflict in the second file must leave even the first untouched.
+    location.write_bytes(rewritten[location.name] + b"// unreleased edit\n")
+    operator_edit = snapshot()
+    refused = migrate(*rollback, "--apply", expected=False)
+    assert refused["status"] == "CONFLICT"
+    assert {row["path"]: row["preflight_state"] for row in refused["files"]} == {
+        "index.js": "rewritten", location.name: "conflict",
+    }
+    assert snapshot() == operator_edit
+    assert not (journal / "rolled-back.json").exists()
+    location.write_bytes(rewritten[location.name])
+    restored = migrate(*rollback, "--apply")
+    assert restored["status"] == "ROLLED_BACK"
+    assert restored["transaction"] == {**transaction, "state": "ROLLED_BACK"}
+    assert sha256(journal / "rolled-back.json") == transaction["journal_sha256"]
+    assert snapshot() == original
 
 
 def test_frozen_package_graph_binds_entry_dependency_and_selection(native_project):
@@ -196,6 +314,107 @@ def test_frozen_package_graph_binds_entry_dependency_and_selection(native_projec
             run(revised)
             path.write_bytes(original)
             assert review() == reviewed
+
+
+def test_signed_trust_decisions_control_later_native_runs(native_project):
+    from scripts.check_signed_receipt import verify_receipt_chain
+
+    project, _, invoke = native_project
+    package = project / "node_modules/price-book"
+    package.mkdir(parents=True)
+    (project / "package.json").write_text(json.dumps({
+        "name": "invoice-tools", "version": "1.0.0", "main": "index.js",
+        "dependencies": {"price-book": "1.0.0"},
+    }))
+    (package / "package.json").write_text(
+        '{"name":"price-book","version":"1.0.0","main":"index.js"}\n'
+    )
+    (package / "index.js").write_text("module.exports = 165;\n")
+    (project / "index.js").write_text("console.log('Invoice total',require('price-book')*3);\n")
+    extension = "npm:price-book"
+    execution_receipts = project / ".franken-node/state/execution-receipts"
+    public = bytes.fromhex((project / ".franken-node/keys/receipt-signing.pub").read_text())
+
+    def run(denied_by=None):
+        before = set(execution_receipts.rglob("*.json"))
+        report = invoke(
+            "run", "index.js", "--runtime", "franken-engine", "--frozen-modules",
+            expected=denied_by is None,
+        )
+        after = set(execution_receipts.rglob("*.json"))
+        if denied_by is None:
+            assert report["success"] is True
+            assert report["preflight"]["receipt"]["decision"] == "approved"
+            assert report["dispatch"]["used_fallback_runtime"] is False
+            assert report["dispatch"]["captured_output"]["stdout"] == "Invoice total 495\n"
+            assert report["receipt"]["runtime_used"] == "franken_engine"
+            saved = Path(report["receipt_path"])
+            assert after == before | {saved} and saved not in before
+            assert json.loads(saved.read_bytes()) == report["receipt"]
+        else:
+            assert report["verdict"]["status"] == "blocked"
+            assert report["receipt"]["action_name"] == "run_preflight_trust_gate"
+            assert report["receipt"]["decision"] == "denied"
+            assert "dispatch" not in report and after == before
+            assert [
+                (v["kind"], v["extension_id"], v["dependency_name"])
+                for v in report["verdict"]["violations"]
+            ] == [(denied_by, extension, "price-book")]
+
+    def digest(value):
+        payload = json.dumps(
+            value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        ).encode()
+        return hashlib.sha256(
+            b"decision_receipt_hash_v1:" + len(payload).to_bytes(8, "little") + payload
+        ).hexdigest()
+
+    def exported(name, action):
+        rows = json.loads((project / name).read_bytes())
+        verify_receipt_chain(rows, public)
+        [signed] = rows
+        assert signed["action_name"] == action
+        assert signed["decision"] == "approved"
+        return signed
+
+    scan = invoke("trust", "scan", ".")
+    assert scan["created_cards"] == 1 and scan["items"][0]["extension_id"] == extension
+    run()
+    quarantine = invoke(
+        "trust", "quarantine", "--artifact", extension, "--receipt-out", "quarantine.json",
+    )
+    assert quarantine["affected_cards"] == 1
+    assert quarantine["cards"][0]["active_quarantine"] is True
+    quarantine_receipt = exported("quarantine.json", "quarantine")
+    run("quarantined")
+    release = invoke(
+        "trust", "release", "--artifact", extension, "--operator-id", "operator-security",
+        "--reason", "package reviewed",
+    )
+    assert release["released_local_quarantines"] == 1 and release["remaining_quarantines"] == 0
+    assert release["cards"][0]["active_quarantine"] is False
+    run()
+    revoked = invoke("trust", "revoke", extension, "--receipt-out", "revoked.json")
+    assert revoked["revocation_status"]["status"] == "revoked"
+    assert invoke("trust", "card", extension) == revoked
+    revoked_receipt = exported("revoked.json", "revocation")
+    run("revoked")
+    assert invoke("trust", "scan", ".")["skipped_existing"] == 1
+    run("revoked")
+
+    for signed, request, result, evidence in [
+        (quarantine_receipt, {"command": "trust.quarantine", "artifact": extension},
+         quarantine, "fleet-incident:" + quarantine["fleet_incident_id"]),
+        (revoked_receipt, {"command": "trust.revoke", "extension_id": extension},
+         revoked, "trust-card:sha256:" + revoked["card_hash"]),
+    ]:
+        assert hmac.compare_digest(signed["input_hash"], digest(request)), request
+        assert hmac.compare_digest(signed["output_hash"], digest(result)), request
+        primary, ledger = signed["evidence_refs"]
+        assert primary == evidence
+        assert ledger.startswith("ledger:sha256:")
+        assert len(bytes.fromhex(ledger.removeprefix("ledger:sha256:"))) == 32
+    assert quarantine_receipt["evidence_refs"][1] != revoked_receipt["evidence_refs"][1]
 
 
 def test_authenticated_replay_uses_recorded_source_io_and_policy(native_project, tmp_path):

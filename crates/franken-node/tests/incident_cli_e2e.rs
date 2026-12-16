@@ -40,13 +40,15 @@ fn run_cli_in_workspace_with_state_home(
         binary_path.display()
     );
     let mut command = Command::new(&binary_path);
-    command.current_dir(workspace).args(args);
+    command
+        .current_dir(workspace)
+        .args(args)
+        .env_remove("FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH");
     if let Some(state_home) = state_home {
         command
             .env("XDG_STATE_HOME", state_home)
             .env("XDG_CONFIG_HOME", state_home.join("config"))
-            .env_remove("FRANKEN_NODE_PROFILE")
-            .env_remove("FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH");
+            .env_remove("FRANKEN_NODE_PROFILE");
     }
     command
         .output()
@@ -414,6 +416,10 @@ fn corrupt_bundle_integrity_hash(path: &Path) -> (String, String) {
 
 #[test]
 fn incident_bundle_accepts_explicit_evidence_path_and_writes_bundle() {
+    use ed25519_dalek::SigningKey;
+    use frankenengine_node::security::decision_receipt::{SignedReceipt, verify_receipt};
+    use sha2::{Digest, Sha256};
+
     let workspace = config_only_workspace();
     configure_replay_bundle_signing_key(workspace.path());
     let evidence_path = workspace
@@ -463,6 +469,7 @@ fn incident_bundle_accepts_explicit_evidence_path_and_writes_bundle() {
     assert_eq!(signature.signing_identity, "incident-control-plane");
     assert_eq!(signature.trust_scope, "incident_replay_bundle");
 
+    let receipt_path = "receipts/incident.json";
     let json_output = run_cli_in_workspace(
         workspace.path(),
         &[
@@ -473,6 +480,8 @@ fn incident_bundle_accepts_explicit_evidence_path_and_writes_bundle() {
             "--evidence-path",
             &evidence_arg,
             "--verify",
+            "--receipt-out",
+            receipt_path,
             "--json",
         ],
     );
@@ -487,6 +496,53 @@ fn incident_bundle_accepts_explicit_evidence_path_and_writes_bundle() {
     assert_eq!(payload["command"], "incident.bundle");
     assert_eq!(payload["source_authenticated"], false);
     assert_eq!(payload["incident_id"], "INC-E2E-001");
+    let saved = read_bundle_from_path_with_trusted_key(&output_path, Some(&trusted_key_id))
+        .expect("verify the bundle written by the receipt-producing invocation");
+    assert_eq!(payload["bundle_id"], saved.bundle_id);
+    assert_eq!(payload["integrity_hash"], saved.integrity_hash);
+    assert_eq!(payload["timeline_event_count"], saved.timeline.len());
+    let [mut signed]: [SignedReceipt; 1] = serde_json::from_slice(
+        &fs::read(workspace.path().join(receipt_path)).expect("read incident receipt"),
+    )
+    .expect("one signed receipt");
+    let public = SigningKey::from_bytes(&[0x42; 32]).verifying_key();
+    assert!(verify_receipt(&signed, &public).expect("signature and chain"));
+    let wrong = SigningKey::from_bytes(&[0x43; 32]).verifying_key();
+    assert!(!verify_receipt(&signed, &wrong).expect("untrusted key"));
+    assert_eq!(signed.receipt.action_name, "incident_bundle");
+    // Both signatures verify against the same key. The bundle format
+    // length-prefixes the public key for its ID, decision receipt v1 does not.
+    assert_eq!(signed.signer_key_id, "000568db3a601bdd");
+    assert_eq!(trusted_key_id, "8cab4af922e0f48b");
+    assert_eq!(
+        saved.signature.expect("signed bundle").key_id,
+        trusted_key_id
+    );
+    assert_eq!(
+        signed.receipt.evidence_refs,
+        [format!("replay-bundle:sha256:{}", saved.integrity_hash)]
+    );
+    let commitment = |mut value: serde_json::Value| {
+        value.sort_all_objects();
+        let bytes = serde_json::to_vec(&value).expect("canonical payload");
+        let mut hash = Sha256::new();
+        hash.update(b"decision_receipt_hash_v1:");
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+        hex::encode(hash.finalize())
+    };
+    assert_eq!(
+        signed.receipt.input_hash,
+        commitment(json!({
+            "command": "incident.bundle",
+            "incident_id": "INC-E2E-001",
+            "evidence_path": evidence_arg,
+            "verify": true,
+        }))
+    );
+    assert_eq!(signed.receipt.output_hash, commitment(payload));
+    signed.receipt.evidence_refs.clear();
+    assert!(!verify_receipt(&signed, &public).expect("removed evidence"));
     let json_stderr = String::from_utf8_lossy(&json_output.stderr);
     assert!(
         !json_stderr.contains("franken-node incident bundle:"),
@@ -500,6 +556,43 @@ fn incident_bundle_accepts_explicit_evidence_path_and_writes_bundle() {
         !json_stderr.contains("incident bundle written:"),
         "--json must not dump the human write line: {json_stderr}"
     );
+}
+
+#[test]
+fn receipt_collision_cannot_replace_the_evidence_or_previous_bundle() {
+    let workspace = config_only_workspace();
+    configure_replay_bundle_signing_key(workspace.path());
+    let evidence = workspace.path().join("evidence.json");
+    write_fixture_incident_evidence(&evidence, "INC-E2E-001");
+    let original = fs::read(&evidence).expect("read evidence");
+    let bundle = workspace.path().join("INC-E2E-001.fnbundle");
+    fs::write(&bundle, b"prior export").expect("prior export");
+    for path in ["./INC-E2E-001.fnbundle", "evidence.json"] {
+        let output = run_cli_in_workspace(
+            workspace.path(),
+            &[
+                "incident",
+                "bundle",
+                "--id",
+                "INC-E2E-001",
+                "--evidence-path",
+                "evidence.json",
+                "--receipt-summary-out",
+                path,
+                "--json",
+            ],
+        );
+        assert!(!output.status.success());
+        let failure: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one error");
+        assert_eq!(failure["command"], "incident.bundle");
+        assert!(
+            failure["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("overlaps protected path"))
+        );
+        assert_eq!(fs::read(&evidence).expect("evidence intact"), original);
+        assert_eq!(fs::read(&bundle).expect("bundle intact"), b"prior export");
+    }
 }
 
 #[test]

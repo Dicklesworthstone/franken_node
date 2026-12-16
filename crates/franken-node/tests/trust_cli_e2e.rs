@@ -74,10 +74,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn resolve_binary_path() -> PathBuf {
-    if let Some(exe) = std::env::var_os("CARGO_BIN_EXE_franken-node") {
-        return PathBuf::from(exe);
-    }
-    repo_root().join("target/debug/franken-node")
+    PathBuf::from(env!("CARGO_BIN_EXE_franken-node"))
 }
 
 fn run_cli_in_workspace(workspace: &Path, args: &[&str]) -> Output {
@@ -100,6 +97,7 @@ fn run_cli_in_workspace_with_env(workspace: &Path, args: &[&str], env: &[(&str, 
     let mut command = Command::new(&binary_path);
     command.current_dir(workspace).args(args);
     command
+        .env_remove("FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH")
         .env_remove("FRANKEN_NODE_OSV_QUERY_URL")
         .env_remove("FRANKEN_NODE_REMOTECAP_KEY")
         .env_remove("FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN")
@@ -940,6 +938,42 @@ fn write_receipt_signing_key(path: &Path) {
         fs::create_dir_all(parent).expect("create key dir");
     }
     fs::write(path, hex::encode([42_u8; 32])).expect("write receipt signing key");
+}
+
+/// Reconstruct both commitments from independent CLI observations. Do not
+/// create a second Receipt with the implementation being checked.
+fn assert_trust_export(signed: &Value, request: Value, result: Value, evidence: &[String]) {
+    use ed25519_dalek::SigningKey;
+    use frankenengine_node::security::decision_receipt::{
+        Decision, SignedReceipt, verify_receipt_with_audience,
+    };
+    use sha2::{Digest, Sha256};
+
+    fn digest(mut value: Value) -> String {
+        value.sort_all_objects();
+        let json = serde_json::to_vec(&value).expect("canonical decision");
+        let mut hash = Sha256::new();
+        hash.update(b"decision_receipt_hash_v1:");
+        hash.update((json.len() as u64).to_le_bytes());
+        hash.update(json);
+        hex::encode(hash.finalize())
+    }
+
+    let mut exported: SignedReceipt =
+        serde_json::from_value(signed.clone()).expect("signed receipt");
+    let key = SigningKey::from_bytes(&[42; 32]).verifying_key();
+    assert!(
+        verify_receipt_with_audience(&exported, &key, None, Some("franken-node")).expect("verify")
+    );
+    assert_eq!(exported.receipt.decision, Decision::Approved);
+    assert_eq!(exported.receipt.input_hash, digest(request));
+    assert_eq!(exported.receipt.output_hash, digest(result));
+    assert_eq!(exported.receipt.evidence_refs, evidence);
+    assert!(exported.receipt.rollback_command.is_empty());
+    exported.receipt.output_hash = "00".repeat(32);
+    assert!(
+        !verify_receipt_with_audience(&exported, &key, None, Some("franken-node")).expect("tamper")
+    );
 }
 
 #[test]
@@ -3579,9 +3613,150 @@ fn trust_revoke_receipt_export_succeeds_with_cli_signing_key() {
     assert_eq!(receipts[0]["action_name"], "revocation");
     assert_eq!(receipts[0]["signer_key_id"], FIXTURE_RECEIPT_KEY_ID);
 
+    // Human mode must sign the actual persisted card. With only a CLI
+    // export key there is no project ledger signer or ledger reference.
+    let reread = run_cli_in_workspace(
+        workspace.path(),
+        &["trust", "card", "npm:@acme/auth-guard", "--json"],
+    );
+    assert!(reread.status.success());
+    let card = parse_json_stdout(&reread, "revoked card");
+    assert_eq!(card["revocation_status"]["status"], "revoked");
+    let hash = card["card_hash"].as_str().expect("card hash");
+    let reference = format!("trust-card:sha256:{hash}");
+    assert_trust_export(
+        &receipts[0],
+        serde_json::json!({"command": "trust.revoke", "extension_id": "npm:@acme/auth-guard"}),
+        card,
+        &[reference],
+    );
     let summary = fs::read_to_string(&receipt_summary_out).expect("read summary export");
     assert!(summary.contains("Signed Decision Receipts"));
     assert!(summary.contains("Key ID"));
+    assert!(summary.contains(receipts[0]["receipt_id"].as_str().expect("receipt id")));
+}
+
+#[test]
+fn invalid_receipt_destinations_leave_the_signer_and_registry_unchanged() {
+    let workspace = seeded_fixture_trust_workspace();
+    let key = "keys/receipt-signing.key";
+    let path = workspace.path().join(key);
+    write_receipt_signing_key(&path);
+    let original = fs::read(&path).expect("signer");
+    let card = || {
+        let output = run_cli_in_workspace(
+            workspace.path(),
+            &["trust", "card", "npm:@acme/auth-guard", "--json"],
+        );
+        assert!(output.status.success());
+        parse_json_stdout(&output, "read trust card")
+    };
+    let before = card();
+    assert_eq!(before["revocation_status"]["status"], "active");
+    let absolute = workspace.path().join("outside.json");
+    for (out, summary) in [
+        (absolute.to_str().expect("absolute path"), "audit.md"),
+        ("reports/audit.json", "./reports/audit.json"),
+        ("keys", "audit.md"),
+        ("audit.json", "./keys/receipt-signing.key"),
+        (".franken-node/state/trust-card-registry.v1.db", "audit.md"),
+    ] {
+        let output = run_cli_in_workspace(
+            workspace.path(),
+            &[
+                "trust",
+                "revoke",
+                "npm:@acme/auth-guard",
+                "--json",
+                "--receipt-signing-key",
+                key,
+                "--receipt-out",
+                out,
+                "--receipt-summary-out",
+                summary,
+            ],
+        );
+        assert!(!output.status.success(), "accepted {out} and {summary}");
+        let refusal = parse_json_stdout(&output, "invalid receipt path");
+        assert_eq!(refusal["ok"], false);
+        assert_eq!(refusal["command"], "trust.revoke");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("path") || text.contains("destination"))
+        );
+        assert_eq!(fs::read(&path).expect("signer intact"), original);
+        assert_eq!(card(), before);
+    }
+    for unused in ["audit.json", "audit.md", "reports", "outside.json"] {
+        assert!(!workspace.path().join(unused).exists());
+    }
+}
+
+#[test]
+fn execution_revocation_exports_bind_the_normalized_target_and_result() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let workspace = seeded_fixture_trust_workspace();
+    write_receipt_signing_key(&workspace.path().join("export.key"));
+    // RFC 8032, test vector 1. The target is the publisher's key ID,
+    // independent of the file name used to provide that public key.
+    fs::write(
+        workspace.path().join("publisher.pub"),
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    )
+    .expect("publisher public key");
+    let uppercase = "BA".repeat(32);
+    // Ledger target digests use the wire order of the tagged enum, which
+    // differs from sorted JSON for the publisher key.
+    for (flag, arg, target_json) in [
+        (
+            "--artifact-sha256",
+            uppercase.as_str(),
+            format!(
+                r#"{{"kind":"artifact","sha256":"sha256:{}"}}"#,
+                "ba".repeat(32)
+            ),
+        ),
+        (
+            "--publisher-public-key",
+            "publisher.pub",
+            r#"{"kind":"publisher_key","key_id":"339eefa3a988f613"}"#.to_string(),
+        ),
+    ] {
+        let output = run_cli_in_workspace(
+            workspace.path(),
+            &[
+                "trust",
+                "revoke",
+                flag,
+                arg,
+                "--receipt-signing-key",
+                "export.key",
+                "--receipt-out",
+                "decision.json",
+                "--json",
+            ],
+        );
+        assert!(output.status.success(), "{flag}: {output:?}");
+        let report = parse_json_stdout(&output, "execution authority revocation");
+        let target: Value = serde_json::from_str(&target_json).expect("execution target");
+        assert_eq!(report["revoked"], true);
+        assert_eq!(report["revocation"]["target"], target);
+        let [signed]: [Value; 1] = serde_json::from_slice(
+            &fs::read(workspace.path().join("decision.json")).expect("decision"),
+        )
+        .expect("exactly one receipt");
+        assert_eq!(signed["action_name"], "revocation");
+        let hash = hex::encode(Sha256::digest(target_json.as_bytes()));
+        assert_trust_export(
+            &signed,
+            json!({"command":"trust.revoke","target":target}),
+            report,
+            &[format!("execution-target:sha256:{hash}")],
+        );
+    }
 }
 
 #[test]
@@ -3649,6 +3824,11 @@ fn trust_quarantine_receipt_export_fails_before_mutation_when_key_missing() {
 
 #[test]
 fn trust_quarantine_receipt_export_uses_env_signing_key() {
+    use frankenengine_node::observability::evidence_ledger::{
+        DecisionKind, EvidenceEntry, evidence_entry_hash_hex, verify_evidence_entry,
+    };
+    use frankenengine_node::observability::evidence_ledger_durable::DurableEvidenceLedger;
+
     let workspace = seeded_fixture_trust_workspace();
     let key_path = workspace.path().join("keys/receipt-signing.key");
     write_receipt_signing_key(&key_path);
@@ -3666,6 +3846,7 @@ fn trust_quarantine_receipt_export_uses_env_signing_key() {
             "sha256:deadbeef",
             "--receipt-out",
             receipt_out_rel,
+            "--json",
         ],
         &[(
             "FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH",
@@ -3684,8 +3865,31 @@ fn trust_quarantine_receipt_export_uses_env_signing_key() {
     let exported = fs::read_to_string(&receipt_out).expect("read receipt export");
     let payload: Value = serde_json::from_str(&exported).expect("receipt export json");
     let receipts = payload.as_array().expect("receipt export array");
+    assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0]["action_name"], "quarantine");
     assert_eq!(receipts[0]["signer_key_id"], FIXTURE_RECEIPT_KEY_ID);
+    let report = parse_json_stdout(&output, "quarantine");
+    assert_eq!(report["artifact"], "sha256:deadbeef");
+    let incident = report["fleet_incident_id"].as_str().expect("incident id");
+    let ledger = DurableEvidenceLedger::open_default(workspace.path()).expect("ledger");
+    let entries = ledger.entries_json().expect("durable entries");
+    assert_eq!(entries.len(), 1);
+    let entry: EvidenceEntry = serde_json::from_str(&entries[0]).expect("entry");
+    let key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key();
+    verify_evidence_entry(&entry, &key).expect("independent ledger signature");
+    assert_eq!(entry.decision_kind, DecisionKind::Quarantine);
+    assert_eq!(entry.decision_id, format!("trust-quarantine:{incident}"));
+    assert_eq!(entry.payload["artifact"], report["artifact"]);
+    let evidence = [
+        format!("fleet-incident:{incident}"),
+        format!("ledger:sha256:{}", evidence_entry_hash_hex(&entry)),
+    ];
+    assert_trust_export(
+        &receipts[0],
+        serde_json::json!({"command":"trust.quarantine","artifact":"sha256:deadbeef"}),
+        report,
+        &evidence,
+    );
 }
 
 #[test]

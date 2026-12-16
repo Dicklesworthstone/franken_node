@@ -1195,7 +1195,9 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
     }
     let output_path = incident_bundle_output_path(&args.id);
     if let Some(ctx) = &receipt_export_ctx
-        && let Err(err) = ctx.protect(&evidence_path).and_then(|()| ctx.protect(&output_path))
+        && let Err(err) = ctx
+            .protect(&evidence_path)
+            .and_then(|()| ctx.protect(&output_path))
     {
         return incident_fail("incident.bundle", args.json, err);
     }

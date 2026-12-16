@@ -7,15 +7,114 @@ from pathlib import Path
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import os
 import sys
 
-from nacl.signing import SigningKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
 CHECKS: list[dict[str, str]] = []
+
+# Pinned public half of the historical bd-21z fixture signer. Never use
+# this key or its older payload schema to authenticate a product export.
+FIXTURE_PUBLIC_KEY = bytes.fromhex(
+    "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
+)
+RECEIPT_FIELDS = {
+    "receipt_id", "action_name", "actor_identity", "timestamp",
+    "input_hash", "output_hash", "decision", "rationale", "evidence_refs",
+    "policy_rule_chain", "confidence", "rollback_command", "previous_receipt_hash",
+}
+SIGNATURE_FIELDS = {"signature", "chain_hash", "signer_key_id"}
+CURRENT_FIELDS = {"signature_version", "crypto_suite", "audience", "nonce"}
+
+
+def verify_receipt_chain(chain: list, public_key: bytes, *, historical_fixture=False) -> None:
+    """Verify exported bytes against an independently supplied public key."""
+    if not isinstance(chain, list) or not chain:
+        raise ValueError("empty or malformed receipt chain")
+    if historical_fixture and not hmac.compare_digest(public_key, FIXTURE_PUBLIC_KEY):
+        raise ValueError("wrong fixture authority")
+    key = Ed25519PublicKey.from_public_bytes(public_key)
+    key_id = hashlib.sha256(b"artifact_signing_keyid_v1:" + public_key).digest()[:8].hex()
+    fields = RECEIPT_FIELDS if historical_fixture else RECEIPT_FIELDS | CURRENT_FIELDS
+    expected_fields = fields | SIGNATURE_FIELDS
+    previous = None
+    for index, row in enumerate(chain):
+        if not isinstance(row, dict) or row.keys() != expected_fields:
+            raise ValueError(f"receipt {index} has an unexpected schema")
+        if row["previous_receipt_hash"] != previous:
+            raise ValueError(f"receipt {index} has an invalid predecessor")
+        if not hmac.compare_digest(row["signer_key_id"], key_id):
+            raise ValueError(f"receipt {index} has the wrong signer")
+        if not historical_fixture and (
+            row["signature_version"] != "ed25519-v1"
+            or row["crypto_suite"] != "ed25519-v1"
+            or row["audience"] != "franken-node"
+            or not row["nonce"]
+        ):
+            raise ValueError(f"receipt {index} has invalid signature metadata")
+
+        payload = json.dumps(
+            {name: row[name] for name in fields}, sort_keys=True,
+            separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        ).encode()
+        link = (previous or "GENESIS").encode()
+        digest = hashlib.sha256(b"decision_receipt_chain_v1:")
+        for data in (link, payload):
+            digest.update(len(data).to_bytes(8, "little"))
+            digest.update(data)
+        if not hmac.compare_digest(row["chain_hash"], digest.hexdigest()):
+            raise ValueError(f"receipt {index} has a chain hash mismatch")
+        key.verify(base64.b64decode(row["signature"], validate=True), payload)
+        previous = row["chain_hash"]
+
+
+def cli_export_wired(src: Path) -> bool:
+    """Check the dispatch and export sites. Signature checks run separately."""
+    handlers = src / "cli_handlers"
+    try:
+        cli = (src / "cli.rs").read_text()
+        main = (src / "main.rs").read_text()
+        modules = (handlers / "mod.rs").read_text()
+        shared, trust, incident = (
+            (handlers / name).read_text().partition("#[cfg(test)]\nmod ")[0]
+            for name in ("shared.rs", "trust.rs", "incident.rs")
+        )
+    except OSError:
+        return False
+    for name in ("TrustRevokeArgs", "TrustQuarantineArgs", "IncidentBundleArgs"):
+        args = cli.partition(f"pub struct {name} {{")[2].partition("\n}")[0]
+        if not all(f"pub {field}:" in args for field in (
+            "receipt_out", "receipt_summary_out", "receipt_signing_key",
+        )):
+            return False
+    return (
+        "mod cli_handlers;" in main
+        and "Command::Trust(sub) => dispatch_trust_command(sub)" in main
+        and "Command::Incident(sub) => dispatch_incident_command(sub)" in main
+        and all(f"mod {name};" in modules for name in ("shared", "trust", "incident"))
+        and "struct ReceiptExportContext" in shared
+        and "fn prepare_receipt_export_context(" in shared
+        and "fn export_signed_receipts(" in shared
+        and "load_receipt_signing_material(cli_override)?" in shared
+        and "FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH" in shared
+        and "decision_receipt_signing_key_path" in shared
+        and "append_signed_receipt(" in shared
+        and "export_receipts_to_path(" in shared
+        and "write_receipts_markdown(" in shared
+        and "ledger:pending-" not in shared
+        and all("demo_signing_key(" not in code for code in (shared, trust, incident))
+        and trust.count("prepare_receipt_export_context(") >= 2
+        and trust.count("export_signed_receipts(") >= 3
+        and "handle_incident_bundle_command(&args)" in incident
+        and "prepare_receipt_export_context(" in incident
+        and "export_signed_receipts(" in incident
+    )
 
 
 def check(check_id: str, description: str, passed: bool, details: str | None = None) -> bool:
@@ -36,6 +135,7 @@ def check(check_id: str, description: str, passed: bool, details: str | None = N
 
 
 def main() -> int:
+    CHECKS.clear()
     logger = configure_test_logging("check_signed_receipt")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -77,29 +177,10 @@ def main() -> int:
         impl_exists and all(marker in impl_content for marker in error_markers),
     )
 
-    cli_path = os.path.join(ROOT, "crates/franken-node/src/cli.rs")
-    main_path = os.path.join(ROOT, "crates/franken-node/src/main.rs")
-    cli_ok = False
-    if os.path.isfile(cli_path) and os.path.isfile(main_path):
-        cli_content = Path(cli_path).read_text()
-        main_content = Path(main_path).read_text()
-        cli_ok = (
-            "receipt_out" in cli_content
-            and "receipt_summary_out" in cli_content
-            and "receipt_signing_key" in cli_content
-            and "TrustRevokeArgs" in cli_content
-            and "TrustQuarantineArgs" in cli_content
-            and "IncidentBundleArgs" in cli_content
-            and "export_signed_receipts" in main_content
-            and "ReceiptExportContext" in main_content
-            and "prepare_receipt_export_context" in main_content
-            and "FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH" in main_content
-            and "decision_receipt_signing_key_path" in main_content
-        )
     all_pass &= check(
         "SR-CLI",
         "CLI receipt export wiring exists for trust/incident paths without implicit demo signing",
-        cli_ok,
+        cli_export_wired(Path(ROOT) / "crates/franken-node/src"),
     )
 
     fixture_path = os.path.join(ROOT, "fixtures/security/decision_receipt_samples.json")
@@ -152,61 +233,16 @@ def main() -> int:
         )
     all_pass &= check("SR-SPEC", "Spec contract defines receipt invariants", spec_ok)
 
-    # Signature correctness proof against deterministic demo signing key.
+    # This historical artifact predates the audience and nonce fields.
     signature_ok = False
     signature_details = None
     try:
         chain = json.loads(Path(artifact_path).read_text()).get("chain", [])
-        verify_key = SigningKey(bytes([42] * 32)).verify_key
-        signer_key_id = hashlib.sha256(
-            b"artifact_signing_keyid_v1:" + bytes(verify_key)
-        ).digest()[:8].hex()
-        previous = None
-        for receipt in chain:
-            payload_fields = {
-                "receipt_id": receipt["receipt_id"],
-                "action_name": receipt["action_name"],
-                "actor_identity": receipt["actor_identity"],
-                "timestamp": receipt["timestamp"],
-                "input_hash": receipt["input_hash"],
-                "output_hash": receipt["output_hash"],
-                "decision": receipt["decision"],
-                "rationale": receipt["rationale"],
-                "evidence_refs": receipt["evidence_refs"],
-                "policy_rule_chain": receipt["policy_rule_chain"],
-                "confidence": receipt["confidence"],
-                "rollback_command": receipt["rollback_command"],
-                "previous_receipt_hash": previous,
-            }
-
-            payload = json.dumps(payload_fields, separators=(",", ":"), sort_keys=True).encode()
-            prev_bytes = (previous or "GENESIS").encode()
-            hasher = hashlib.sha256()
-            hasher.update(b"decision_receipt_chain_v1:")
-            hasher.update(len(prev_bytes).to_bytes(8, "little"))
-            hasher.update(prev_bytes)
-            hasher.update(len(payload).to_bytes(8, "little"))
-            hasher.update(payload)
-            expected_chain_hash = hasher.hexdigest()
-            if expected_chain_hash != receipt["chain_hash"]:
-                raise ValueError(
-                    f"chain hash mismatch for {receipt['receipt_id']}: "
-                    f"expected={expected_chain_hash} actual={receipt['chain_hash']}"
-                )
-            if receipt.get("signer_key_id") != signer_key_id:
-                raise ValueError(
-                    f"signer_key_id mismatch for {receipt['receipt_id']}: "
-                    f"expected={signer_key_id} actual={receipt.get('signer_key_id')}"
-                )
-
-            signature_bytes = base64.b64decode(receipt["signature"])
-            verify_key.verify(payload, signature_bytes)
-            previous = expected_chain_hash
-
-        signature_ok = len(chain) > 0
+        verify_receipt_chain(chain, FIXTURE_PUBLIC_KEY, historical_fixture=True)
+        signature_ok = True
         signature_details = f"verified {len(chain)} signed receipt(s)"
     except Exception as exc:  # pylint: disable=broad-except
-        signature_details = str(exc)
+        signature_details = f"{type(exc).__name__}: {exc}"
 
     all_pass &= check(
         "SR-SIGNATURE",

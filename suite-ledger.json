@@ -73,6 +73,16 @@
       "reason": "Only detector in the installer and benchmark panel for publishing outside the user's PATH. Also rejects a wrong checksum."
     },
     {
+      "match": "tests/test_installed_runtime.py::test_checked_migration_preserves_operator_edits_and_restores_exact_files",
+      "action": "keep",
+      "reason": "Checks three executable identities, exact test output, the saved journal and atomic refusal of rollback on a conflicting second file. Compares every restored project file and its mode."
+    },
+    {
+      "match": "tests/test_installed_runtime.py::test_signed_trust_decisions_control_later_native_runs",
+      "action": "keep",
+      "reason": "Caught a real mismatch between valid signatures and the decisions they claimed to cover. Checks continued enforcement in new processes even after a second dependency scan."
+    },
+    {
       "match": "tests/test_installed_runtime.py::test_live_triad_signed_report_and_independent_replay",
       "action": "keep",
       "reason": "Replays a report from three distinct executables and caught both changed samples and a corrupted signature."

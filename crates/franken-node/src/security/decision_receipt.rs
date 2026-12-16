@@ -662,7 +662,8 @@ pub fn verify_receipt_with_audience(
     Ok(true)
 }
 
-/// Deterministic key ID shared with release-verification trust roots.
+/// Decision receipt v1 hashes the raw key after the domain separator.
+/// Artifact signatures use a separate, length-prefixed key ID.
 #[must_use]
 pub fn signing_key_id(public_key: &Ed25519PublicKey) -> String {
     let hash = Sha256::digest(

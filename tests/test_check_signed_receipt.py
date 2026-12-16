@@ -1,8 +1,14 @@
 """Unit tests for scripts/check_signed_receipt.py verification logic."""
 
+import base64
 import json
 import os
 import unittest
+from pathlib import Path
+
+from cryptography.exceptions import InvalidSignature
+
+from scripts.check_signed_receipt import FIXTURE_PUBLIC_KEY, cli_export_wired, verify_receipt_chain
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -56,6 +62,34 @@ class TestReceiptArtifact(unittest.TestCase):
             self.assertIn("chain_hash", receipt)
             self.assertIn("signer_key_id", receipt)
 
+    def test_signed_chain_and_corruption_controls(self):
+        path = Path(ROOT) / "artifacts/section_10_5/bd-21z/decision_receipt_chain.json"
+        chain = json.loads(path.read_bytes())["chain"]
+
+        def verify(rows):
+            verify_receipt_chain(rows, FIXTURE_PUBLIC_KEY, historical_fixture=True)
+
+        verify(chain)
+        with self.assertRaisesRegex(ValueError, "schema"):
+            verify_receipt_chain(chain, FIXTURE_PUBLIC_KEY)
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            verify(chain[1:])
+        with self.assertRaisesRegex(ValueError, "empty"):
+            verify([])
+        signature = bytearray(base64.b64decode(chain[1]["signature"], validate=True))
+        signature[-1] ^= 1
+        mutations = [
+            ("previous_receipt_hash", "00" * 32, ValueError),
+            ("signer_key_id", "untrusted", ValueError),
+            ("input_hash", "00" * 32, ValueError),
+            ("chain_hash", "00" * 32, ValueError),
+            ("signature", base64.b64encode(signature).decode(), InvalidSignature),
+            ("unsigned_extra", "must not be ignored", ValueError),
+        ]
+        for field, value, error in mutations:
+            with self.subTest(field=field), self.assertRaises(error):
+                verify([chain[0], {**chain[1], field: value}, *chain[2:]])
+
 
 class TestReceiptImplementation(unittest.TestCase):
     def setUp(self):
@@ -92,6 +126,9 @@ class TestReceiptImplementation(unittest.TestCase):
     def test_has_high_impact_registry(self):
         self.assertIn("struct HighImpactActionRegistry", self.content)
         self.assertIn("fn enforce_high_impact_receipt", self.content)
+
+    def test_export_wiring_follows_the_product_dispatch(self):
+        self.assertTrue(cli_export_wired(Path(ROOT) / "crates/franken-node/src"))
 
 
 class TestReceiptSpec(unittest.TestCase):
