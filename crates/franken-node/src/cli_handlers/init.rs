@@ -13,7 +13,6 @@ use frankenengine_node::supply_chain::{
     trust_card::{SnapshotSourceContext, TrustCardRegistry},
 };
 use serde::Serialize;
-use sha2::Digest;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -22,13 +21,12 @@ use crate::sync_directory;
 use crate::try_parse_cli_from;
 use crate::{
     MAX_SIGNING_KEY_BYTES, PROFILE_EXAMPLES_TEMPLATE, REMOTECAP_SIGNING_KEY_RELATIVE_PATH,
-    RUN_EXECUTION_RECEIPT_DEFAULT_MAX_RECEIPTS, RunExecutionReceiptCore,
-    RunExecutionTelemetrySummary, TRUST_SCAN_DEFAULT_TOKEN_RELATIVE_PATH,
-    TRUST_SCAN_DEFAULT_TOKEN_TTL_SECS, TRUST_SCAN_DEPS_DEV_BASE_URL,
-    TRUST_SCAN_NPM_REGISTRY_BASE_URL, TRUST_SCAN_OSV_QUERY_URL, TrustScanReport,
-    fail_closed_after_json, normalized_directory, now_unix_secs, parse_profile_override,
-    parse_signing_key_from_blob, read_remotecap_token, resolve_remotecap_signing_key_for,
-    run_trust_scan, write_bytes_atomically,
+    RUN_EXECUTION_RECEIPT_DEFAULT_MAX_RECEIPTS, RunExecutionTelemetrySummary,
+    TRUST_SCAN_DEFAULT_TOKEN_RELATIVE_PATH, TRUST_SCAN_DEFAULT_TOKEN_TTL_SECS,
+    TRUST_SCAN_DEPS_DEV_BASE_URL, TRUST_SCAN_NPM_REGISTRY_BASE_URL, TRUST_SCAN_OSV_QUERY_URL,
+    TrustScanReport, fail_closed_after_json, normalized_directory, now_unix_secs,
+    parse_profile_override, parse_signing_key_from_blob, read_remotecap_token,
+    resolve_remotecap_signing_key_for, run_trust_scan, write_bytes_atomically,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -1363,17 +1361,6 @@ pub(crate) fn extract_ssrf_violations(
     violations.sort();
     violations.dedup();
     violations
-}
-
-pub(crate) fn compute_run_execution_receipt_hash(core: &RunExecutionReceiptCore) -> Result<String> {
-    let payload =
-        serde_json::to_vec(core).context("failed serializing run execution receipt for hashing")?;
-    Ok(format!(
-        "sha256:{}",
-        hex::encode(sha2::Sha256::digest(
-            [b"run_execution_receipt_v1:" as &[u8], payload.as_slice()].concat()
-        ))
-    ))
 }
 
 #[derive(Debug, Clone, Serialize)]

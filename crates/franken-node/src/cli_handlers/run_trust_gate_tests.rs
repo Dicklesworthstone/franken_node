@@ -1361,6 +1361,62 @@ mod run_trust_gate_tests {
 
         assert_eq!(first.core.receipt_id, second.core.receipt_id);
         assert_eq!(first.receipt_hash, second.receipt_hash);
+        assert_v1_run_receipt(&first);
+    }
+
+    fn full_v1_receipt_hash(core: &RunExecutionReceiptCore) -> String {
+        let body = serde_json::to_string(core).unwrap();
+        let digest = sha2::Sha256::digest(format!("run_execution_receipt_v1:{body}"));
+        format!("sha256:{}", hex::encode(digest))
+    }
+
+    // Reconstruct both v1 preimages by fully serializing the typed core.
+    // Decode the issued UUID and compare its bits independently of the issuer.
+    fn assert_v1_run_receipt(receipt: &RunExecutionReceipt) {
+        let mut blank = receipt.core.clone();
+        blank.receipt_id.clear();
+        let body = serde_json::to_string(&blank).unwrap();
+        let seed = sha2::Sha256::digest(format!("run_execution_receipt_identity_v1:{body}"));
+        let id = sha2::Sha256::digest(format!("sha256:{}", hex::encode(seed)));
+        let first = u128::from_be_bytes(id[..16].try_into().unwrap());
+        let expected = (first & !((15u128 << 76) | (3u128 << 62))) | (8u128 << 76) | (2u128 << 62);
+        let uuid = uuid::Uuid::parse_str(&receipt.core.receipt_id).unwrap();
+        assert_eq!(uuid.as_u128(), expected);
+        assert_eq!(receipt.core.receipt_id, uuid.hyphenated().to_string());
+        assert_eq!(receipt.receipt_hash, full_v1_receipt_hash(&receipt.core));
+    }
+
+    fn issued_run_id(core: &RunExecutionReceiptCore) -> String {
+        let receipt = issue_run_execution_receipt(core.clone()).unwrap();
+        assert_v1_run_receipt(&receipt);
+        receipt.core.receipt_id
+    }
+
+    #[test]
+    fn run_receipt_id_and_hash_match_v1_for_escaped_nested_and_resized_payloads() {
+        for size in [0, 1, 4095, 4096, 4097, 65_537] {
+            let mut core = sample_failed_run_receipt_core();
+            core.app_path = "guest/🦀\n\"receipt_id\":\"\"".to_string();
+            core.execution_failure = Some(format!("{}\0\\\nλ", "x".repeat(size)));
+            core.compat_preflight = Some(serde_json::json!({
+                "receipt_id": "",
+                "nested": [{"receipt_id": "still here", "other": null}, false, u64::MAX]
+            }));
+            let mut expected = core.clone();
+            let mut issued = issue_run_execution_receipt(core).unwrap();
+            assert_v1_run_receipt(&issued);
+            expected.receipt_id.clone_from(&issued.core.receipt_id);
+            assert_eq!(issued.core, expected);
+
+            // An incident is attached after issuance, without changing the ID.
+            issued.core.incident_capture = Some(RunIncidentCaptureRef {
+                incident_id: "incident-1".to_string(),
+                evidence_path: "incidents/incident-1/λ.json".to_string(),
+            });
+            let updated = compute_run_execution_receipt_hash(&issued.core).unwrap();
+            assert_ne!(issued.receipt_hash, updated);
+            assert_eq!(updated, full_v1_receipt_hash(&issued.core));
+        }
     }
 
     fn sample_failed_run_receipt_core() -> RunExecutionReceiptCore {
@@ -1500,9 +1556,7 @@ mod run_trust_gate_tests {
         for grant in [None, Some(false), Some(true)] {
             core.process_shape_read_allowed = grant;
             hashes.insert(compute_run_execution_receipt_hash(&core).expect("receipt hash"));
-            ids.insert(deterministic_run_execution_receipt_id(
-                &compute_run_execution_receipt_seed_hash(&core).expect("receipt seed"),
-            ));
+            ids.insert(issued_run_id(&core));
         }
         assert_eq!(hashes.len(), 3, "unknown, denied, and allowed are distinct");
         assert_eq!(ids.len(), 3, "grant changes cannot reuse a run identity");
@@ -1560,9 +1614,7 @@ mod run_trust_gate_tests {
         ] {
             core.filesystem_write_policy = policy;
             hashes.insert(compute_run_execution_receipt_hash(&core).unwrap());
-            ids.insert(deterministic_run_execution_receipt_id(
-                &compute_run_execution_receipt_seed_hash(&core).unwrap(),
-            ));
+            ids.insert(issued_run_id(&core));
         }
         assert_eq!(
             hashes.len(),
@@ -1580,9 +1632,7 @@ mod run_trust_gate_tests {
     fn run_failure_reason_is_bound_to_receipt_hash_and_identity() {
         let core = sample_failed_run_receipt_core();
         let original_hash = compute_run_execution_receipt_hash(&core).expect("receipt hash");
-        let original_id = deterministic_run_execution_receipt_id(
-            &compute_run_execution_receipt_seed_hash(&core).expect("receipt seed"),
-        );
+        let original_id = issued_run_id(&core);
         for replacement in [None, Some("different failure".to_string())] {
             let mut tampered = core.clone();
             tampered.execution_failure = replacement;
@@ -1592,9 +1642,7 @@ mod run_trust_gate_tests {
                 "removing or changing the failure must change the authenticated receipt"
             );
             assert_ne!(
-                deterministic_run_execution_receipt_id(
-                    &compute_run_execution_receipt_seed_hash(&tampered).expect("tampered seed"),
-                ),
+                issued_run_id(&tampered),
                 original_id,
                 "the execution failure must participate in receipt identity"
             );
@@ -1617,17 +1665,13 @@ mod run_trust_gate_tests {
         core.exit_code = Some(0);
         core.native_replay_payload_sha256 = Some("ab".repeat(32));
         let hash = compute_run_execution_receipt_hash(&core).expect("captured receipt hash");
-        let id = deterministic_run_execution_receipt_id(
-            &compute_run_execution_receipt_seed_hash(&core).expect("captured receipt identity"),
-        );
+        let id = issued_run_id(&core);
         for replacement in [None, Some("cd".repeat(32))] {
             let mut changed = core.clone();
             changed.native_replay_payload_sha256 = replacement;
             assert_ne!(compute_run_execution_receipt_hash(&changed).unwrap(), hash);
             assert_ne!(
-                deterministic_run_execution_receipt_id(
-                    &compute_run_execution_receipt_seed_hash(&changed).unwrap(),
-                ),
+                issued_run_id(&changed),
                 id,
                 "a different or missing captured execution must have a different receipt identity"
             );
@@ -1667,9 +1711,7 @@ mod run_trust_gate_tests {
         };
         core.native_module_graph = Some(graph.clone());
         let original_hash = compute_run_execution_receipt_hash(&core).unwrap();
-        let original_id = deterministic_run_execution_receipt_id(
-            &compute_run_execution_receipt_seed_hash(&core).unwrap(),
-        );
+        let original_id = issued_run_id(&core);
         let mut replacements = vec![None];
         for mutate in [
             (|graph: &mut NativeModuleGraphSummary| {
@@ -1718,9 +1760,7 @@ mod run_trust_gate_tests {
                 "source or publisher substitution must change the authenticated receipt"
             );
             assert_ne!(
-                deterministic_run_execution_receipt_id(
-                    &compute_run_execution_receipt_seed_hash(&changed).unwrap()
-                ),
+                issued_run_id(&changed),
                 original_id,
                 "source or publisher substitution must change receipt identity"
             );
@@ -1867,9 +1907,7 @@ mod run_trust_gate_tests {
         core.execution_failure = Some("native execution timed out".to_string());
         core.interruption_evidence = Some(journal.clone());
         let original_hash = compute_run_execution_receipt_hash(&core).expect("receipt hash");
-        let original_id = deterministic_run_execution_receipt_id(
-            &compute_run_execution_receipt_seed_hash(&core).expect("receipt seed"),
-        );
+        let original_id = issued_run_id(&core);
 
         let mut forged_completion = journal.clone();
         forged_completion.entries[1].state = NativeEffectWalState::ProviderReturned;
@@ -1898,9 +1936,7 @@ mod run_trust_gate_tests {
                 "journal removal, completion, certification, session substitution and admission erasure must change the receipt hash"
             );
             assert_ne!(
-                deterministic_run_execution_receipt_id(
-                    &compute_run_execution_receipt_seed_hash(&tampered).expect("tampered seed"),
-                ),
+                issued_run_id(&tampered),
                 original_id,
                 "the parent-observed interrupted boundary must participate in receipt identity"
             );

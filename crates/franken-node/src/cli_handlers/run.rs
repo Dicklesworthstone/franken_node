@@ -45,8 +45,8 @@ use crate::{
     SENTINEL_QUARANTINE_RECORD_SCHEMA_VERSION, SENTINEL_QUARANTINE_STATE_RELATIVE_DIR,
     SentinelEnforcementSummary, SentinelQuarantineRecord, TempFileGuard, TrustScanLockfileMetadata,
     TrustViolation, TrustViolationKind, collect_run_package_dependencies,
-    compute_run_execution_receipt_hash, configured_run_receipt_limit, detect_project_archetype,
-    emit_named_cli_error_json, ensure_state_dir, extract_ssrf_violations, fail_closed_after_json,
+    configured_run_receipt_limit, detect_project_archetype, emit_named_cli_error_json,
+    ensure_state_dir, extract_ssrf_violations, fail_closed_after_json,
     fail_closed_after_json_with_code, incident_id_slug, load_receipt_signing_material,
     load_run_registry_artifact, missing_replay_bundle_signing_key_error,
     missing_trust_registry_message, named_cli_fail, native_containment_action,
@@ -57,30 +57,50 @@ use crate::{
     write_captured_incident_evidence,
 };
 
-pub(crate) fn compute_run_execution_receipt_seed_hash(
-    core: &RunExecutionReceiptCore,
-) -> Result<String> {
-    let payload = serde_json::to_vec(core)
-        .context("failed serializing run execution receipt identity seed for hashing")?;
-    Ok(format!(
-        "sha256:{}",
-        hex::encode(sha2::Sha256::digest(
-            [
-                b"run_execution_receipt_identity_v1:" as &[u8],
-                payload.as_slice()
-            ]
-            .concat()
-        ))
-    ))
+fn run_receipt_hash(parts: &[&[u8]]) -> String {
+    let mut digest = sha2::Sha256::new().chain_update(b"run_execution_receipt_v1:");
+    for part in parts {
+        digest.update(part);
+    }
+    format!("sha256:{}", hex::encode(digest.finalize()))
 }
 
-pub(crate) fn deterministic_run_execution_receipt_id(seed_hash: &str) -> String {
+pub(crate) fn compute_run_execution_receipt_hash(core: &RunExecutionReceiptCore) -> Result<String> {
+    let payload =
+        serde_json::to_vec(core).context("failed serializing run execution receipt for hashing")?;
+    Ok(run_receipt_hash(&[&payload]))
+}
+
+pub(crate) fn issue_run_execution_receipt(
+    mut core: RunExecutionReceiptCore,
+) -> Result<RunExecutionReceipt> {
+    core.receipt_id.clear();
+    let mut seed = Vec::with_capacity(4096);
+    serde_json::to_writer(&mut seed, &core)
+        .context("failed serializing run execution receipt identity seed for hashing")?;
+    let identity = sha2::Sha256::new()
+        .chain_update(b"run_execution_receipt_identity_v1:")
+        .chain_update(&seed)
+        .finalize();
+    let seed_hash = format!("sha256:{}", hex::encode(identity));
     let digest = sha2::Sha256::digest(seed_hash.as_bytes());
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes).to_string()
+    core.receipt_id = Uuid::from_bytes(bytes).to_string();
+
+    // The compact v1 core starts with an empty receipt_id. Only that value
+    // changes during issuance, and a hyphenated UUID never needs escaping.
+    // If the wire layout changes, serialize the completed core normally.
+    const ID_PREFIX: &[u8] = b"{\"receipt_id\":\"";
+    let receipt_hash = match seed.strip_prefix(ID_PREFIX) {
+        Some(rest) if rest.starts_with(b"\",") => {
+            run_receipt_hash(&[ID_PREFIX, core.receipt_id.as_bytes(), rest])
+        }
+        _ => compute_run_execution_receipt_hash(&core)?,
+    };
+    Ok(RunExecutionReceipt { core, receipt_hash })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -103,7 +123,7 @@ pub(crate) fn build_run_execution_receipt(
             .validate()
             .map_err(|error| anyhow::anyhow!("native replay capture is invalid: {error}"))?;
     }
-    let mut core = RunExecutionReceiptCore {
+    issue_run_execution_receipt(RunExecutionReceiptCore {
         // Seed identity from the recorded inputs, without a fresh random UUID
         // changing otherwise identical receipts before the content hash.
         receipt_id: String::new(),
@@ -189,11 +209,7 @@ pub(crate) fn build_run_execution_receipt(
         auto_quarantined_extensions,
         sentinel_enforcement,
         incident_capture: None,
-    };
-    let seed_hash = compute_run_execution_receipt_seed_hash(&core)?;
-    core.receipt_id = deterministic_run_execution_receipt_id(&seed_hash);
-    let receipt_hash = compute_run_execution_receipt_hash(&core)?;
-    Ok(RunExecutionReceipt { core, receipt_hash })
+    })
 }
 
 pub(crate) fn run_execution_receipts_root(project_root: &Path) -> Result<PathBuf> {
