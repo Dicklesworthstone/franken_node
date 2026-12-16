@@ -237,10 +237,10 @@ fn build_conformance_report() -> ConformanceReport {
     }
 }
 
-fn build_deadline_case(
+fn enqueue_deadline_fixture(
     entries: &[ReceiptChainEntry],
     checkpoints: &[ReceiptCheckpoint],
-) -> DeadlineCase {
+) -> VefProofScheduler {
     let mut deadline_policy = conformance_policy();
     deadline_policy
         .tier_deadline_millis
@@ -253,10 +253,23 @@ fn build_deadline_case(
         .enqueue_windows(&windows, ENQUEUED_AT_MILLIS)
         .expect("deadline fixture enqueue must succeed");
     scheduler
-        .dispatch_jobs(DISPATCHED_AT_MILLIS)
-        .expect("deadline fixture dispatch must succeed");
+}
 
-    let exceeded_job_ids = scheduler.enforce_deadlines(ENQUEUED_AT_MILLIS + 2);
+fn build_deadline_case(
+    entries: &[ReceiptChainEntry],
+    checkpoints: &[ReceiptCheckpoint],
+) -> DeadlineCase {
+    // The frozen case observes the pending queue. A dispatch at +10 ms
+    // would already have expired the critical job and dispatched both peers.
+    let mut scheduler = enqueue_deadline_fixture(entries, checkpoints);
+    assert!(scheduler.enforce_deadlines(ENQUEUED_AT_MILLIS).is_empty());
+    let exceeded_job_ids = scheduler.enforce_deadlines(ENQUEUED_AT_MILLIS + 1);
+    assert!(
+        scheduler
+            .enforce_deadlines(ENQUEUED_AT_MILLIS + 2)
+            .is_empty()
+    );
+
     let deadline_event_codes = scheduler
         .events()
         .iter()
@@ -277,6 +290,46 @@ fn build_deadline_case(
         deadline_event_codes,
         job_statuses,
     }
+}
+
+#[test]
+fn vef_proof_scheduler_expires_critical_job_once_before_late_dispatch() {
+    let (entries, checkpoints) = sample_stream();
+    let mut scheduler = enqueue_deadline_fixture(&entries, &checkpoints);
+    let dispatched = scheduler
+        .dispatch_jobs(DISPATCHED_AT_MILLIS)
+        .expect("both live high-tier jobs fit after the critical job expires");
+    assert_eq!(
+        dispatched
+            .iter()
+            .map(|job| job.job_id.as_str())
+            .collect::<Vec<_>>(),
+        ["job-00000000", "job-00000002"]
+    );
+    assert_eq!(
+        scheduler.jobs()["job-00000001"].status,
+        ProofJobStatus::DeadlineExceeded
+    );
+    assert!(
+        scheduler
+            .enforce_deadlines(DISPATCHED_AT_MILLIS + 1)
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler
+            .events()
+            .iter()
+            .map(|event| event.event_code.as_str())
+            .collect::<Vec<_>>(),
+        [
+            event_codes::VEF_SCHED_001_WINDOW_SELECTED,
+            event_codes::VEF_SCHED_001_WINDOW_SELECTED,
+            event_codes::VEF_SCHED_001_WINDOW_SELECTED,
+            event_codes::VEF_SCHED_ERR_001_DEADLINE,
+            event_codes::VEF_SCHED_002_JOB_DISPATCHED,
+            event_codes::VEF_SCHED_002_JOB_DISPATCHED,
+        ]
+    );
 }
 
 fn sample_stream() -> (Vec<ReceiptChainEntry>, Vec<ReceiptCheckpoint>) {
