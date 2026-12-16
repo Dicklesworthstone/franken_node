@@ -12,11 +12,13 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts import check_adjacent_substrate_policy as policy
+from scripts.lib.rust_checks import production_code, production_string_literals
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
-from typing import Any
 
 
 BEAD_ID = "bd-3u2o"
@@ -45,6 +47,19 @@ EXPECTED_EVENTS = [
 TIER_KEYS = ("mandatory_modules", "should_use_modules", "optional_modules")
 STATUSES = {"pass", "fail", "waived"}
 MODULE_ROOT_FALLBACK = "crates/franken-node/src"
+RAW_OUTPUT = re.compile(r"\b(?:e?print(?:ln)?|dbg)\s*!")
+ANSI_ESCAPE = re.compile(r"(?<!\\)(?:\\\\)*\\(?:x1b|u001b|u\{0*1b\})\[", re.IGNORECASE)
+RAW_SQL = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|CREATE\s+TABLE|DROP\s+TABLE)\b", re.IGNORECASE)
+DIRECT_FS = re.compile(
+    r"\bfs\s*::|File\s*::|OpenOptions|create_dir|remove_file|remove_dir"
+)
+
+
+def _has_ansi_literal(source: str) -> bool:
+    for token in production_string_literals(source):
+        if "\x1b[" in token or (token.startswith('"') and ANSI_ESCAPE.search(token)):
+            return True
+    return False
 
 
 def _now_utc() -> dt.datetime:
@@ -60,7 +75,7 @@ def _load_json(path: Path) -> dict[str, Any] | None:
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -73,7 +88,7 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _git_changed_files() -> list[str]:
     base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
-    diff_cmd = ["git", "diff", "--name-only"]
+    diff_cmd = ["git", "diff", "--name-only", "-z", "HEAD", "--", MODULE_ROOT_FALLBACK]
     if base_ref:
         candidate = f"origin/{base_ref}"
         probe = subprocess.run(
@@ -82,9 +97,11 @@ def _git_changed_files() -> list[str]:
             check=False,
             capture_output=True,
             text=True,
+            timeout=30,
         )
-        if probe.returncode == 0:
-            diff_cmd = ["git", "diff", "--name-only", f"{candidate}...HEAD"]
+        if probe.returncode != 0:
+            raise ValueError(f"unresolved change base {candidate}")
+        diff_cmd = ["git", "diff", "--name-only", "-z", f"{candidate}...HEAD"]
 
     proc = subprocess.run(
         diff_cmd,
@@ -92,10 +109,18 @@ def _git_changed_files() -> list[str]:
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if proc.returncode != 0:
-        return []
-    return sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
+        raise ValueError(f"git diff failed: {proc.stderr.strip()}")
+    paths = set(filter(None, proc.stdout.split("\0")))
+    if not base_ref:
+        untracked = subprocess.run(
+            ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", MODULE_ROOT_FALLBACK],
+            cwd=ROOT, capture_output=True, text=True, check=True, timeout=30,
+        )
+        paths.update(filter(None, untracked.stdout.split("\0")))
+    return sorted(paths)
 
 
 def _normalize_changed_modules(changed_modules: list[str], module_root: str) -> list[str]:
@@ -103,7 +128,11 @@ def _normalize_changed_modules(changed_modules: list[str], module_root: str) -> 
     out = []
     for path in changed_modules:
         normalized = path.replace("\\", "/")
-        if normalized.startswith(root) and normalized.endswith(".rs"):
+        if (
+            normalized.startswith(root)
+            and normalized.endswith(".rs")
+            and not {"", ".", ".."}.intersection(normalized.split("/"))
+        ):
             out.append(normalized)
     return sorted(set(out))
 
@@ -121,16 +150,6 @@ def _classify_module(module_path: str, substrate: dict[str, Any]) -> str | None:
             if isinstance(pattern, str) and fnmatch.fnmatchcase(module_path, pattern):
                 return tier_key
     return None
-
-
-def _parse_waiver_registry() -> list[dict[str, Any]]:
-    payload = _load_json(WAIVER_REGISTRY_PATH)
-    if payload is None:
-        return []
-    waivers = payload.get("waivers")
-    if not isinstance(waivers, list):
-        return []
-    return [entry for entry in waivers if isinstance(entry, dict)]
 
 
 def _waiver_for_rule(
@@ -151,7 +170,7 @@ def _waiver_for_rule(
         status = str(waiver.get("status", "")).lower()
         rules = waiver.get("rules_waived", [])
         expires_at = waiver.get("expires_at")
-        waiver_id = str(waiver.get("waiver_id", ""))
+        waiver_id = waiver.get("waiver_id")
 
         if not isinstance(module_pattern, str) or not module_pattern:
             continue
@@ -164,17 +183,17 @@ def _waiver_for_rule(
         if status not in {"active", "approved"}:
             continue
 
-        if isinstance(expires_at, str) and expires_at:
-            try:
-                expiry = dt.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-                if expiry.tzinfo is None:
-                    expiry = expiry.replace(tzinfo=dt.timezone.utc)
-                expiry = expiry.astimezone(dt.timezone.utc)
-                if expiry <= now_utc:
-                    return None, True
-            except ValueError:
+        if not isinstance(waiver_id, str) or not waiver_id.strip():
+            return None, False
+        if not isinstance(expires_at, str) or not expires_at:
+            return None, True
+        try:
+            expiry = dt.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expiry.tzinfo is None or expiry <= now_utc:
                 return None, True
-        return waiver_id or None, False
+        except ValueError:
+            return None, True
+        return waiver_id, False
     return None, False
 
 
@@ -238,20 +257,20 @@ def _evaluate_mandatory_rules(
     checks: list[dict[str, Any]] = []
 
     if substrate == "frankentui":
-        has_raw_print = re.search(r"\b(?:e?println!)\s*!", source_text) is not None
+        has_raw_print = RAW_OUTPUT.search(production_code(source_text)) is not None
         checks.append(
             _rule_result(
                 module_path,
                 substrate,
                 "adjacent-substrate.mandatory.frankentui.raw-output",
                 not has_raw_print,
-                "Replace raw println!/eprintln! usage with frankentui rendering primitives.",
+                "Route raw print and debug macros through frankentui rendering primitives.",
                 waivers,
                 events,
                 now_utc,
             )
         )
-        has_ansi_literal = "\\x1b[" in source_text or "\\u001b[" in source_text
+        has_ansi_literal = _has_ansi_literal(source_text)
         checks.append(
             _rule_result(
                 module_path,
@@ -266,10 +285,7 @@ def _evaluate_mandatory_rules(
         )
 
     elif substrate == "frankensqlite":
-        has_direct_fs = re.search(
-            r"std::fs::|File::|OpenOptions|create_dir|remove_file|remove_dir",
-            source_text,
-        )
+        has_direct_fs = DIRECT_FS.search(production_code(source_text))
         checks.append(
             _rule_result(
                 module_path,
@@ -284,17 +300,15 @@ def _evaluate_mandatory_rules(
         )
 
     elif substrate == "sqlmodel_rust":
-        has_raw_sql = re.search(
-            r"\"(?:[^\"\\]|\\.)*\b(SELECT|INSERT|UPDATE|DELETE|CREATE\s+TABLE|DROP\s+TABLE)\b",
-            source_text,
-            flags=re.IGNORECASE,
-        )
+        # A regex spanning the closing quote of one string and the opening
+        # quote of the next also sees unrelated map.insert() calls.
+        has_raw_sql = any(RAW_SQL.search(s) for s in production_string_literals(source_text))
         checks.append(
             _rule_result(
                 module_path,
                 substrate,
                 "adjacent-substrate.mandatory.sqlmodel.raw-sql",
-                has_raw_sql is None,
+                not has_raw_sql,
                 "Use sqlmodel_rust typed models/query builders instead of raw SQL string literals.",
                 waivers,
                 events,
@@ -303,11 +317,8 @@ def _evaluate_mandatory_rules(
         )
 
     elif substrate == "fastapi_rust":
-        has_pipeline_marker = (
-            "middleware" in source_text
-            or "TraceContext" in source_text
-            or "session_auth" in source_text
-        )
+        code = production_code(source_text)
+        has_pipeline_marker = any(marker in code for marker in ("middleware", "TraceContext", "session_auth"))
         checks.append(
             _rule_result(
                 module_path,
@@ -324,28 +335,90 @@ def _evaluate_mandatory_rules(
     return checks
 
 
-def build_gate_report(changed_modules: list[str] | None = None) -> dict[str, Any]:
+def _input_failure(message: str) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0.0",
+        "bead_id": BEAD_ID,
+        "gate_verdict": "fail",
+        "error": message,
+        "changed_modules": [],
+        "checks": [{
+            "module": "n/a", "substrate": "n/a", "rule": "adjacent-substrate.inputs",
+            "status": "fail", "remediation_hint": message, "waiver_id": "",
+        }],
+        "summary": {"total_checks": 1, "passed": 0, "failed": 1, "waived": 0},
+        "events": [{"code": EVENT_FAIL, "detail": message}],
+    }
+
+
+def _gate_inputs(
+    changed_modules: list[str] | None,
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
     manifest = _load_json(MANIFEST_PATH)
     if manifest is None:
-        return {
-            "schema_version": "1.0.0",
-            "bead_id": BEAD_ID,
-            "gate_verdict": "fail",
-            "error": f"missing or invalid manifest: {MANIFEST_PATH}",
-            "checks": [],
-            "summary": {"total_checks": 0, "passed": 0, "failed": 1, "waived": 0},
-            "events": [{"code": EVENT_FAIL, "detail": "manifest load failed"}],
-        }
+        raise ValueError(f"missing or invalid manifest: {MANIFEST_PATH}")
+    errors = policy.validate_manifest_schema(manifest)
+    if errors:
+        raise ValueError(", ".join(errors))
+    substrates = manifest["substrates"]
+    if {entry["name"] for entry in substrates} != policy.ALLOWED_SUBSTRATES:
+        raise ValueError("policy must declare all four substrates")
+    if manifest["metadata"]["policy_hash"] != policy.compute_policy_hash(manifest):
+        raise ValueError("policy hash mismatch")
+    module_root = manifest["module_root"]
+    if module_root != MODULE_ROOT_FALLBACK:
+        raise ValueError("unexpected policy module root")
+    if changed_modules is None:
+        modules = _detect_changed_modules(module_root)
+    else:
+        modules = _normalize_changed_modules(changed_modules, module_root)
+        if {path.replace("\\", "/") for path in changed_modules} != set(modules):
+            raise ValueError("explicit module must be a Rust source path under the module root")
 
-    module_root = str(manifest.get("module_root") or MODULE_ROOT_FALLBACK)
-    modules = (
-        sorted(set(changed_modules))
-        if changed_modules is not None
-        else _detect_changed_modules(module_root)
-    )
-    modules = _normalize_changed_modules(modules, module_root)
+    registry = _load_json(WAIVER_REGISTRY_PATH)
+    waivers = registry.get("waivers") if registry else None
+    if not isinstance(waivers, list) or not all(isinstance(item, dict) for item in waivers):
+        raise ValueError("missing or malformed waiver registry")
+    return substrates, modules, waivers
 
-    waivers = _parse_waiver_registry()
+
+def _module_checks(
+    module: str,
+    substrates: list[dict[str, Any]],
+    waivers: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    now: dt.datetime,
+) -> list[dict[str, Any]]:
+    source = ROOT / module
+    if not source.is_file() or source.resolve() != source:
+        return [_rule_result(
+            module, "n/a", "adjacent-substrate.module.exists", False,
+            "Ensure changed module path resolves to an existing source file.",
+            [], events, now,
+        )]
+    required = []
+    for substrate in substrates:
+        tier = _classify_module(module, substrate)
+        if tier is None:
+            raise ValueError(f"unclassified {substrate['name']} module: {module}")
+        if tier == "mandatory_modules":
+            required.append(substrate["name"])
+    if not required:
+        return []
+    text = source.read_text(encoding="utf-8")
+    return [
+        check
+        for name in required
+        for check in _evaluate_mandatory_rules(module, name, text, waivers, events, now)
+    ]
+
+
+def build_gate_report(changed_modules: list[str] | None = None) -> dict[str, Any]:
+    try:
+        substrates, modules, waivers = _gate_inputs(changed_modules)
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return _input_failure(str(error))
+
     events: list[dict[str, Any]] = [
         {
             "code": EVENT_START,
@@ -353,50 +426,15 @@ def build_gate_report(changed_modules: list[str] | None = None) -> dict[str, Any
         }
     ]
 
-    checks: list[dict[str, Any]] = []
     now_utc = _now_utc()
-    substrates = [item for item in manifest.get("substrates", []) if isinstance(item, dict)]
-
-    for module_path in modules:
-        source_path = ROOT / module_path
-        if not source_path.is_file():
-            checks.append(
-                {
-                    "module": module_path,
-                    "substrate": "n/a",
-                    "rule": "adjacent-substrate.module.exists",
-                    "status": "fail",
-                    "remediation_hint": "Ensure changed module path resolves to an existing source file.",
-                    "waiver_id": "",
-                }
-            )
-            events.append(
-                {
-                    "code": EVENT_VIOLATION,
-                    "module": module_path,
-                    "substrate": "n/a",
-                    "rule": "adjacent-substrate.module.exists",
-                    "detail": "changed module path missing on disk",
-                }
-            )
-            continue
-
-        source_text = source_path.read_text(encoding="utf-8")
-        for substrate_entry in substrates:
-            substrate_name = str(substrate_entry.get("name", ""))
-            tier = _classify_module(module_path, substrate_entry)
-            if tier != "mandatory_modules":
-                continue
-            checks.extend(
-                _evaluate_mandatory_rules(
-                    module_path,
-                    substrate_name,
-                    source_text,
-                    waivers,
-                    events,
-                    now_utc,
-                )
-            )
+    try:
+        checks = [
+            check
+            for module in modules
+            for check in _module_checks(module, substrates, waivers, events, now_utc)
+        ]
+    except (OSError, ValueError) as error:
+        return _input_failure(str(error))
 
     checks.sort(key=lambda item: (item["module"], item["substrate"], item["rule"]))
     passed = sum(1 for item in checks if item["status"] == "pass")
@@ -411,20 +449,12 @@ def build_gate_report(changed_modules: list[str] | None = None) -> dict[str, Any
         }
     )
 
-    generated_at = (
-        str(manifest.get("metadata", {}).get("created_at"))
-        if isinstance(manifest.get("metadata"), dict)
-        else "1970-01-01T00:00:00Z"
-    )
-    if not generated_at:
-        generated_at = "1970-01-01T00:00:00Z"
-
     return {
         "schema_version": "1.0.0",
         "bead_id": BEAD_ID,
         "section": SECTION,
         "title": TITLE,
-        "generated_at": generated_at,
+        "generated_at": now_utc.isoformat(timespec="seconds").replace("+00:00", "Z"),
         "policy_manifest": str(MANIFEST_PATH.relative_to(ROOT)),
         "waiver_registry": str(WAIVER_REGISTRY_PATH.relative_to(ROOT)),
         "changed_modules": modules,
@@ -440,7 +470,10 @@ def build_gate_report(changed_modules: list[str] | None = None) -> dict[str, Any
     }
 
 
-def validate_gate_report(report: dict[str, Any]) -> dict[str, Any]:
+def validate_gate_report(
+    report: dict[str, Any], *, current: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate the report format. With current evidence, enforce the gate too."""
     checks: list[dict[str, Any]] = []
 
     required_top = [
@@ -482,11 +515,12 @@ def validate_gate_report(report: dict[str, Any]) -> dict[str, Any]:
                 if field not in entry:
                     detail_errors.append(f"checks[{idx}] missing {field}")
             status = entry.get("status")
-            if status not in STATUSES:
+            if not isinstance(status, str) or status not in STATUSES:
                 detail_errors.append(f"checks[{idx}] invalid status {status}")
-            if status == "fail" and not str(entry.get("remediation_hint", "")).strip():
+            hint, waiver = entry.get("remediation_hint"), entry.get("waiver_id")
+            if status == "fail" and not (isinstance(hint, str) and hint.strip()):
                 fail_without_hint += 1
-            if status == "waived" and not str(entry.get("waiver_id", "")).strip():
+            if status == "waived" and not (isinstance(waiver, str) and waiver.strip()):
                 waived_without_id += 1
 
     checks.append(
@@ -514,12 +548,13 @@ def validate_gate_report(report: dict[str, Any]) -> dict[str, Any]:
     summary = report.get("summary", {})
     if not isinstance(summary, dict):
         summary = {}
-    passed = sum(1 for entry in report_checks or [] if isinstance(entry, dict) and entry.get("status") == "pass")
-    failed = sum(1 for entry in report_checks or [] if isinstance(entry, dict) and entry.get("status") == "fail")
-    waived = sum(1 for entry in report_checks or [] if isinstance(entry, dict) and entry.get("status") == "waived")
-    total = len(report_checks or []) if isinstance(report_checks, list) else 0
+    entries = report_checks if isinstance(report_checks, list) else []
+    statuses = [entry.get("status") for entry in entries if isinstance(entry, dict)]
+    passed, failed, waived = (statuses.count(key) for key in ("pass", "fail", "waived"))
+    total = len(entries)
     summary_match = (
-        summary.get("total_checks") == total
+        all(type(summary.get(k)) is int for k in ("total_checks", "passed", "failed", "waived"))
+        and summary.get("total_checks") == total
         and summary.get("passed") == passed
         and summary.get("failed") == failed
         and summary.get("waived") == waived
@@ -545,8 +580,10 @@ def validate_gate_report(report: dict[str, Any]) -> dict[str, Any]:
     )
 
     changed_modules = report.get("changed_modules")
-    changed_ok = isinstance(changed_modules, list) and all(
-        isinstance(item, str) and item.startswith(MODULE_ROOT_FALLBACK) for item in (changed_modules or [])
+    changed_ok = (
+        isinstance(changed_modules, list)
+        and all(isinstance(item, str) for item in changed_modules)
+        and changed_modules == _normalize_changed_modules(changed_modules, MODULE_ROOT_FALLBACK)
     )
     checks.append(
         _check(
@@ -556,18 +593,40 @@ def validate_gate_report(report: dict[str, Any]) -> dict[str, Any]:
         )
     )
 
+    events = report.get("events")
     event_codes = {
         item.get("code")
-        for item in (report.get("events") or [])
+        for item in (events if isinstance(events, list) else [])
         if isinstance(item, dict) and isinstance(item.get("code"), str)
     }
     checks.append(
         _check(
             "event_codes_from_expected_set",
-            event_codes.issubset(set(EXPECTED_EVENTS)),
+            isinstance(events, list)
+            and all(isinstance(e, dict) and isinstance(e.get("code"), str) for e in events)
+            and event_codes.issubset(EXPECTED_EVENTS),
             f"event_codes={sorted(event_codes)}",
         )
     )
+
+    if current is not None:
+        # A consistent report of a violation is valid evidence of a failed gate.
+        # Replay the declared scope so omitted rules and stale waivers cannot pass.
+        fields = (
+            "schema_version", "bead_id", "section", "title", "policy_manifest",
+            "waiver_registry", "changed_modules", "checks", "summary", "events",
+        )
+        drift = [field for field in fields if report.get(field) != current.get(field)]
+        checks.append(_check("current_policy_coverage", not drift, f"drift={drift}"))
+        violations = [
+            f"{entry['module']}: {entry['rule']} — {entry['remediation_hint']}"
+            for entry in current["checks"] if entry["status"] == "fail"
+        ]
+        checks.append(_check(
+            "mandatory_rules_pass",
+            report.get("gate_verdict") == current["gate_verdict"] == "pass",
+            ", ".join(violations) or f"reported={report.get('gate_verdict')}",
+        ))
 
     passed_checks = sum(1 for item in checks if item["pass"])
     failed_checks = len(checks) - passed_checks
@@ -589,12 +648,17 @@ def validate_gate_report(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_all(build_report: bool, changed_modules: list[str] | None) -> dict[str, Any]:
-    if build_report:
+def run_all(
+    build_report: bool, changed_modules: list[str] | None, report_path: Path | None = None,
+) -> dict[str, Any]:
+    path = report_path or REPORT_PATH
+    if build_report or changed_modules is not None:
         report = build_gate_report(changed_modules)
-        _write_json(REPORT_PATH, report)
+        if build_report and "error" not in report:
+            _write_json(path, report)
+        current = report
     else:
-        report = _load_json(REPORT_PATH)
+        report = _load_json(path)
         if report is None:
             return {
                 "bead_id": BEAD_ID,
@@ -604,7 +668,7 @@ def run_all(build_report: bool, changed_modules: list[str] | None) -> dict[str, 
                     _check(
                         "report_exists",
                         False,
-                        f"missing or invalid report: {REPORT_PATH}",
+                        f"missing or invalid report: {path}",
                     )
                 ],
                 "total": 1,
@@ -616,23 +680,28 @@ def run_all(build_report: bool, changed_modules: list[str] | None) -> dict[str, 
                 "metrics": {},
             }
 
-    return validate_gate_report(report)
+        modules = report.get("changed_modules")
+        if isinstance(modules, list) and all(isinstance(item, str) for item in modules):
+            current = build_gate_report(modules)
+        else:
+            current = _input_failure("invalid changed module list")
+    return validate_gate_report(report, current=current)
 
 
 def self_test() -> bool:
     live_report = build_gate_report(["crates/franken-node/src/cli.rs"])
-    assert "checks" in live_report and isinstance(live_report["checks"], list)
-
-    validation = validate_gate_report(live_report)
-    assert validation["verdict"] in {"PASS", "FAIL"}
+    validation = validate_gate_report(live_report, current=live_report)
+    if not validation["overall_pass"] or len(live_report["checks"]) != 2:
+        return False
 
     tampered = dict(live_report)
     tampered["summary"] = {"total_checks": 999, "passed": 0, "failed": 0, "waived": 0}
     invalid = validate_gate_report(tampered)
-    assert any(
+    if not any(
         check["check"] == "summary_matches_checks" and not check["pass"]
         for check in invalid["checks"]
-    )
+    ):
+        return False
 
     broken = {
         "schema_version": "1.0.0",
@@ -653,18 +722,18 @@ def self_test() -> bool:
         "changed_modules": ["crates/franken-node/src/cli.rs"],
     }
     broken_validation = validate_gate_report(broken)
-    assert any(
+    return any(
         check["check"] == "failure_remediation_hints_present" and not check["pass"]
         for check in broken_validation["checks"]
-    )
-    return True
+    ) and not run_all(False, [MODULE_ROOT_FALLBACK + "/absent-module.rs"])["overall_pass"]
 
 
 def main() -> None:
-    logger = configure_test_logging("check_substrate_gate")
+    configure_test_logging("check_substrate_gate")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Emit JSON validation report")
     parser.add_argument("--self-test", action="store_true", help="Run internal self test")
+    parser.add_argument("--report-path", type=Path, help="Read or build the report at this path.")
     parser.add_argument(
         "--build-report",
         action="store_true",
@@ -674,17 +743,18 @@ def main() -> None:
         "--changed-module",
         action="append",
         default=[],
-        help="Optional explicit changed module path (repeatable).",
+        help="Evaluate a live source path (repeatable). Only --build-report writes a file.",
     )
     args = parser.parse_args()
 
     if args.self_test:
-        self_test()
+        if not self_test():
+            raise SystemExit("self_test failed")
         print("self_test passed")
         return
 
     changed_modules = args.changed_module or None
-    result = run_all(build_report=args.build_report, changed_modules=changed_modules)
+    result = run_all(args.build_report, changed_modules, args.report_path)
 
     if args.json:
         print(json.dumps(result, indent=2))

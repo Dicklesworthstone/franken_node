@@ -886,7 +886,7 @@ pub(crate) fn handle_runtime_supervision_audit(args: &RuntimeSupervisionAuditArg
             "audit_entries": vef_dm.audit_log().len(),
         },
     });
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -1144,7 +1144,7 @@ pub(crate) fn handle_runtime_region_quiescence_audit(
         },
     });
 
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {

@@ -1407,8 +1407,10 @@ pub(crate) fn bootstrap_receipt_signing_key() -> Result<()> {
     fs::write(&key_path, hex_key)
         .with_context(|| format!("failed writing signing key to {}", key_path.display()))?;
 
-    eprintln!("✓ Generated fleet signing key: {}", key_path.display());
-    Ok(())
+    write_human_line(
+        std::io::stderr().lock(),
+        &format!("✓ Generated fleet signing key: {}", key_path.display()),
+    )
 }
 
 pub(crate) fn load_fleet_signing_material() -> Result<Ed25519SigningMaterial> {
@@ -1650,15 +1652,16 @@ pub(crate) fn export_signed_receipts(
         write_receipts_markdown(&chain, path)
             .with_context(|| format!("failed writing receipt summary to {}", path.display()))?;
     }
-    eprintln!(
-        "receipt export signed: action={} signer_key_id={} signing_source={} signing_key_path={}",
-        action_name,
-        signed.signer_key_id,
-        ctx.signing_material.source,
-        ctx.signing_material.path.display()
-    );
-
-    Ok(())
+    write_human_line(
+        std::io::stderr().lock(),
+        &format!(
+            "receipt export signed: action={} signer_key_id={} signing_source={} signing_key_path={}",
+            action_name,
+            signed.signer_key_id,
+            ctx.signing_material.source,
+            ctx.signing_material.path.display()
+        ),
+    )
 }
 
 pub(crate) fn incident_id_slug(incident_id: &str) -> String {
@@ -1731,10 +1734,27 @@ pub(crate) fn emit_json_or_human<T: Serialize>(
     human: impl FnOnce() -> String,
 ) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(value)?);
+        write_json_line(std::io::stdout().lock(), value, true)
     } else {
-        println!("{}", human());
+        let text = human();
+        write_human_line(std::io::stdout().lock(), &text)
     }
+}
+
+fn write_json_line(
+    mut output: impl std::io::Write,
+    value: &impl Serialize,
+    pretty: bool,
+) -> Result<()> {
+    // Complete serialization before touching the stream. An error must never
+    // leave a partial JSON document mixed with a subsequent diagnostic.
+    let mut bytes = if pretty {
+        serde_json::to_vec_pretty(value)?
+    } else {
+        serde_json::to_vec(value)?
+    };
+    bytes.push(b'\n');
+    output.write_all(&bytes)?;
     Ok(())
 }
 
@@ -1760,9 +1780,9 @@ pub(crate) fn audit_input_source(
         "{command} has no live input. {hint} --self-test-fixture to run the built-in self-test."
     );
     if flags.structured_logs_jsonl {
-        eprintln!(
-            "{}",
-            serde_json::json!({
+        write_json_line(
+            std::io::stderr().lock(),
+            &serde_json::json!({
                 "command": command,
                 "ok": false,
                 "source": "none",
@@ -1770,26 +1790,32 @@ pub(crate) fn audit_input_source(
                 "input_source": "none",
                 "live_state_backed": false,
                 "error": message,
-            })
-        );
+            }),
+            false,
+        )?;
     }
     anyhow::bail!(message)
 }
 
-pub(crate) fn emit_audit_diagnostic(flags: &cli::AuditEvidenceArgs, report: &serde_json::Value) {
+pub(crate) fn emit_audit_diagnostic(
+    flags: &cli::AuditEvidenceArgs,
+    report: &serde_json::Value,
+) -> Result<()> {
     if flags.structured_logs_jsonl {
-        eprintln!(
-            "{}",
-            serde_json::json!({
+        write_json_line(
+            std::io::stderr().lock(),
+            &serde_json::json!({
                 "command": report["command"],
                 "ok": report["ok"],
                 "source": report["source"],
                 "input_source": report["input_source"],
                 "evidence_class": report["evidence_class"],
                 "live_state_backed": report["live_state_backed"],
-            })
-        );
+            }),
+            false,
+        )?;
     }
+    Ok(())
 }
 
 /// After a `--json` report has already been written to stdout, fail closed
@@ -1842,48 +1868,98 @@ pub(crate) fn sanitize_run_trace_segment(input: &str) -> String {
     }
 }
 
+/// Copy only the cells populated since the previous flush. A wide glyph
+/// already includes its continuation columns in the terminal text.
+fn append_operator_cells(row: &frankentui::Buffer, used: u16, text: &mut String) {
+    text.extend(
+        row.row_cells(0)
+            .iter()
+            .take(usize::from(used))
+            .filter(|cell| !cell.is_continuation())
+            .map(|cell| cell.content.as_char().unwrap_or(' ')),
+    );
+}
+
+enum OperatorLayout {
+    Surface,
+    Verbatim,
+}
+
+fn append_operator_text(
+    row: &mut frankentui::Buffer,
+    text: &mut String,
+    chars: impl Iterator<Item = char>,
+    layout: OperatorLayout,
+) {
+    let mut used = 0;
+    for ch in chars {
+        if matches!(layout, OperatorLayout::Verbatim) && ch.is_ascii_control() {
+            // Tabs, line endings and embedded controls are part of the plain
+            // command text, whereas the screen normalizes tabs into cells.
+            append_operator_cells(row, used, text);
+            used = 0;
+            text.push(ch);
+            continue;
+        }
+        let cell = frankentui::Cell::from_char(ch);
+        let columns = if ch.is_ascii() {
+            1
+        } else {
+            u16::try_from(cell.content.width()).unwrap_or(1).max(1)
+        };
+        if columns > row.width() - used {
+            append_operator_cells(row, used, text);
+            used = 0;
+        }
+        row.set(used, 0, cell);
+        used += columns;
+    }
+    append_operator_cells(row, used, text);
+}
+
+fn render_operator_text(rendered: &str, layout: OperatorLayout) -> String {
+    // Reuse a single bounded row. One long line in an otherwise narrow report
+    // used to allocate and scan the maximum width for every line.
+    let width = u16::try_from(rendered.len().clamp(4, 256)).unwrap_or(256);
+    let mut row = frankentui::Buffer::new(width, 1);
+    let mut text = String::with_capacity(rendered.len().min(64 * 1024));
+    match layout {
+        OperatorLayout::Verbatim => {
+            append_operator_text(&mut row, &mut text, rendered.chars(), layout);
+        }
+        OperatorLayout::Surface => {
+            let limit = usize::from(u16::MAX);
+            for (index, line) in rendered.lines().take(limit).enumerate() {
+                if index > 0 {
+                    text.push('\n');
+                }
+                append_operator_text(
+                    &mut row,
+                    &mut text,
+                    line.chars().take(limit),
+                    OperatorLayout::Surface,
+                );
+                while text.ends_with(' ') {
+                    text.pop();
+                }
+            }
+        }
+    }
+    text
+}
+
+fn write_human_line(mut output: impl std::io::Write, rendered: &str) -> Result<()> {
+    let mut text = render_operator_text(rendered, OperatorLayout::Verbatim);
+    text.push('\n');
+    output.write_all(text.as_bytes())?;
+    Ok(())
+}
+
 pub(crate) fn render_operator_surface_with_frankentui(
     _surface_name: &str,
     rendered: &str,
 ) -> String {
-    let lines: Vec<&str> = rendered.lines().collect();
-    let height = u16::try_from(lines.len().max(1)).unwrap_or(u16::MAX);
-    let width = lines
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let width = u16::try_from(width).unwrap_or(u16::MAX);
-    let mut buffer = frankentui::Buffer::new(width, height);
-
-    for (y, line) in lines.iter().take(usize::from(height)).enumerate() {
-        for (x, ch) in line.chars().take(usize::from(width)).enumerate() {
-            buffer.set(
-                u16::try_from(x).unwrap_or(u16::MAX),
-                u16::try_from(y).unwrap_or(u16::MAX),
-                frankentui::Cell::from_char(ch),
-            );
-        }
-    }
-
-    let mut surface_lines = Vec::with_capacity(usize::from(height));
-    for y in 0..height {
-        let mut line = String::with_capacity(usize::from(width));
-        for x in 0..width {
-            let ch = buffer
-                .get(x, y)
-                .and_then(|cell| cell.content.as_char())
-                .unwrap_or(' ');
-            line.push(ch);
-        }
-        while line.ends_with(' ') {
-            line.pop();
-        }
-        surface_lines.push(line);
-    }
-
-    surface_lines.join("\n")
+    render_operator_text(rendered, OperatorLayout::Surface)
 }
 
 pub(crate) fn emit_operator_surface_output(surface_name: &str, rendered: &str) -> Result<()> {
@@ -2235,4 +2311,62 @@ pub(crate) fn parse_cli() -> Cli {
 pub(crate) fn test_cwd_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
+mod operator_output_tests {
+    use super::*;
+
+    #[test]
+    fn operator_surface_preserves_glyphs_across_row_and_chunk_boundaries() {
+        let surface = |s: &str| render_operator_surface_with_frankentui("test", s);
+        assert_eq!(surface(""), "");
+        assert_eq!(surface("\n\n"), "\n");
+        assert_eq!(surface("x\tz   \r\n  \n  y \n"), "x z\n\n  y");
+        let prefix = "A".repeat(255);
+        let wide = "界".repeat(129);
+        let source = format!("{prefix}界t\n{wide}    \nZ\n\n界x\ne\u{301}\n界");
+        assert_eq!(
+            surface(&source),
+            format!("{prefix}界t\n{wide}\nZ\n\n界x\ne\u{301}\n界")
+        );
+    }
+
+    #[test]
+    fn operator_surface_bounds_both_axes_without_truncating_plain_output() {
+        let limit = usize::from(u16::MAX);
+        let long = "x".repeat(limit);
+        let source = format!("{long}extra\ns");
+        assert_eq!(
+            render_operator_surface_with_frankentui("test", &source),
+            format!("{long}\ns")
+        );
+        let tall = "z\n".repeat(limit);
+        assert_eq!(
+            render_operator_surface_with_frankentui("test", &format!("{tall}extra")),
+            tall.trim_end()
+        );
+        let verbatim = format!("{source}\n{tall}界\t \0\r\n  ");
+        let mut bytes = Vec::new();
+        write_human_line(&mut bytes, &verbatim).unwrap();
+        assert_eq!(bytes, format!("{verbatim}\n").as_bytes());
+    }
+
+    #[test]
+    fn operator_json_keeps_protocol_escaping_and_no_partial_serialization() {
+        let report = serde_json::json!({"line": "a\n界\t  "});
+        let mut bytes = Vec::new();
+        write_json_line(&mut bytes, &report, false).unwrap();
+        assert_eq!(bytes, "{\"line\":\"a\\n界\\t  \"}\n".as_bytes());
+        bytes.clear();
+        write_json_line(&mut bytes, &report, true).unwrap();
+        assert_eq!(bytes, "{\n  \"line\": \"a\\n界\\t  \"\n}\n".as_bytes());
+        bytes.clear();
+        let invalid = std::collections::BTreeMap::from([(vec![1, 2], true)]);
+        assert!(write_json_line(&mut bytes, &invalid, true).is_err());
+        assert!(bytes.is_empty());
+        let mut short = [0_u8; 2];
+        assert!(write_json_line(&mut short[..], &report, false).is_err());
+        assert!(write_human_line(&mut short[..], "x界").is_err());
+    }
 }

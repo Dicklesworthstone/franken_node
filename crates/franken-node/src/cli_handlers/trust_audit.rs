@@ -771,7 +771,7 @@ pub(crate) fn handle_trust_governance_audit(args: &TrustGovernanceAuditArgs) -> 
             "decisions_recorded": complexity_summary.total_decisions,
         },
     });
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -1039,7 +1039,7 @@ pub(crate) fn handle_trust_fabric_convergence_audit(
         },
     });
 
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -1277,7 +1277,7 @@ pub(crate) fn handle_trust_provenance_and_cohort_audit(
         },
     });
 
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {

@@ -790,7 +790,7 @@ pub(crate) fn handle_migrate_kit_plan(args: &MigrateKitPlanArgs) -> Result<()> {
         scanned_project || minimized
     };
     payload["ok"] = serde_json::json!(ok);
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {

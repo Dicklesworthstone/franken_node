@@ -3,31 +3,48 @@
 from functools import lru_cache
 import re
 
-from scripts.check_placeholder_surface_inventory import _advance_rust_non_code, _rust_test_lines
+from scripts.check_placeholder_surface_inventory import _advance_rust_non_code, _rust_test_items
 
 
 @lru_cache(maxsize=8)
-def production_code(source: str, literal: str = "") -> str:
-    """Keep only the requested string token, never comments or cfg(test) items."""
-    test_lines = _rust_test_lines(source)
+def _production_tokens(source: str, literal: str) -> tuple[str, tuple[str, ...]]:
+    # A production item can share a line with a test. Skip only the item's span.
+    tests = iter(_rust_test_items(source))
+    test = next(tests, None)
     parts = []
+    strings = []
     start = pos = 0
     while pos < len(source):
+        if test is not None and pos == test[0]:
+            parts.extend((source[start:pos], " "))
+            start = pos = test[1]
+            test = next(tests, None)
+            continue
         end = _advance_rust_non_code(source, pos)
         if end is None:
             pos += 1
             continue
         fragment = source[pos:end]
         parts.append(source[start:pos])
+        if fragment.startswith(('"', 'r', 'br', 'cr')):
+            strings.append(fragment)
         if fragment == literal:
             parts.append(literal)
         else:
             parts.append((" " if fragment.startswith("/") else "?") + "\n" * fragment.count("\n"))
         start = pos = end
     parts.append(source[start:])
-    return "\n".join(
-        line for n, line in enumerate("".join(parts).split("\n"), 1) if n not in test_lines
-    )
+    return "".join(parts), tuple(strings)
+
+
+def production_code(source: str, literal: str = "") -> str:
+    """Keep only the requested string token, never comments or cfg(test) items."""
+    return _production_tokens(source, literal)[0]
+
+
+def production_string_literals(source: str) -> tuple[str, ...]:
+    """Return string tokens in production order, including their Rust delimiters."""
+    return _production_tokens(source, "")[1]
 
 
 def _root_match(code: str, pattern: str) -> re.Match[str] | None:

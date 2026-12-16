@@ -601,15 +601,15 @@ def _skip_rust_attribute(text: str, pos: int) -> int:
     return n
 
 
-def _rust_test_lines(text: str) -> set[int]:
-    """Return 1-based line numbers inside real `#[cfg(test)]`-annotated Rust items.
+def _rust_test_items(text: str) -> list[tuple[int, int, int, int]]:
+    """Return half-open source offsets and inclusive line numbers of cfg(test) items.
 
     Lexes comments (including nested block comments), normal/raw string literals,
     and char literals so unbalanced braces inside strings (e.g. `"{ invalid JSON"`)
     never corrupt test-scope tracking.
     """
     n = len(text)
-    test_lines: set[int] = set()
+    items = []
     line_no = 1
     i = 0
 
@@ -623,6 +623,7 @@ def _rust_test_lines(text: str) -> set[int]:
         if text[i] == "#":
             match = _CFG_TEST_ATTR_RE.match(text, i)
             if match is not None:
+                start = i
                 start_line = line_no
                 end_pos = match.end()
                 line_no += text.count("\n", i, end_pos)
@@ -672,14 +673,22 @@ def _rust_test_lines(text: str) -> set[int]:
                         break
                     i += 1
 
-                test_lines.update(range(start_line, line_no + 1))
+                items.append((start, i, start_line, line_no))
                 continue
 
         if text[i] == "\n":
             line_no += 1
         i += 1
 
-    return test_lines
+    return items
+
+
+def _rust_test_lines(text: str) -> set[int]:
+    return {
+        line
+        for _, _, first, last in _rust_test_items(text)
+        for line in range(first, last + 1)
+    }
 
 
 def _matches_any(rel_path: str, patterns: tuple[str, ...]) -> bool:

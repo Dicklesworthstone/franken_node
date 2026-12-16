@@ -732,7 +732,7 @@ pub(crate) fn handle_ops_fault_schedule_audit(args: &OpsFaultScheduleAuditArgs) 
             ],
         },
     });
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -1306,7 +1306,7 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         },
     });
 
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -1817,7 +1817,7 @@ pub(crate) fn handle_ops_contract_and_transport_audit(
         },
     });
 
-    crate::emit_audit_diagnostic(&args.evidence, &payload);
+    crate::emit_audit_diagnostic(&args.evidence, &payload)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {

@@ -3,52 +3,79 @@
   "bead_id": "bd-3u2o",
   "section": "10.16",
   "title": "Adjacent substrate conformance gate",
-  "generated_at": "2026-12-13T00:00:00Z",
+  "generated_at": "2026-12-16T08:43:50Z",
   "policy_manifest": "artifacts/10.16/adjacent_substrate_policy_manifest.json",
   "waiver_registry": "artifacts/10.16/waiver_registry.json",
   "changed_modules": [
-    "crates/franken-node/src/cli.rs"
+    "crates/franken-node/src/cli.rs",
+    "crates/franken-node/src/cli_handlers/shared.rs",
+    "crates/franken-node/src/tools/operator_screens.rs"
   ],
   "checks": [
     {
       "module": "crates/franken-node/src/cli.rs",
       "substrate": "frankentui",
       "rule": "adjacent-substrate.mandatory.frankentui.ansi-literal",
-      "status": "fail",
+      "status": "pass",
       "remediation_hint": "Remove raw ANSI escape literals and route presentation through frankentui theming.",
-      "waiver_id": null
+      "waiver_id": ""
     },
     {
       "module": "crates/franken-node/src/cli.rs",
       "substrate": "frankentui",
       "rule": "adjacent-substrate.mandatory.frankentui.raw-output",
       "status": "pass",
-      "remediation_hint": "Replace raw println!/eprintln! usage with frankentui rendering primitives.",
+      "remediation_hint": "Route raw print and debug macros through frankentui rendering primitives.",
+      "waiver_id": ""
+    },
+    {
+      "module": "crates/franken-node/src/cli_handlers/shared.rs",
+      "substrate": "frankentui",
+      "rule": "adjacent-substrate.mandatory.frankentui.ansi-literal",
+      "status": "pass",
+      "remediation_hint": "Remove raw ANSI escape literals and route presentation through frankentui theming.",
+      "waiver_id": ""
+    },
+    {
+      "module": "crates/franken-node/src/cli_handlers/shared.rs",
+      "substrate": "frankentui",
+      "rule": "adjacent-substrate.mandatory.frankentui.raw-output",
+      "status": "pass",
+      "remediation_hint": "Route raw print and debug macros through frankentui rendering primitives.",
+      "waiver_id": ""
+    },
+    {
+      "module": "crates/franken-node/src/tools/operator_screens.rs",
+      "substrate": "frankentui",
+      "rule": "adjacent-substrate.mandatory.frankentui.ansi-literal",
+      "status": "pass",
+      "remediation_hint": "Remove raw ANSI escape literals and route presentation through frankentui theming.",
+      "waiver_id": ""
+    },
+    {
+      "module": "crates/franken-node/src/tools/operator_screens.rs",
+      "substrate": "frankentui",
+      "rule": "adjacent-substrate.mandatory.frankentui.raw-output",
+      "status": "pass",
+      "remediation_hint": "Route raw print and debug macros through frankentui rendering primitives.",
       "waiver_id": ""
     }
   ],
   "summary": {
-    "total_checks": 2,
-    "passed": 1,
-    "failed": 1,
+    "total_checks": 6,
+    "passed": 6,
+    "failed": 0,
     "waived": 0
   },
-  "gate_verdict": "fail",
+  "gate_verdict": "pass",
   "events": [
     {
       "code": "SUBSTRATE_GATE_START",
-      "detail": "evaluating 1 changed modules"
+      "detail": "evaluating 3 changed modules"
     },
     {
-      "code": "SUBSTRATE_GATE_VIOLATION",
-      "module": "crates/franken-node/src/cli.rs",
-      "substrate": "frankentui",
-      "rule": "adjacent-substrate.mandatory.frankentui.ansi-literal",
-      "detail": "Remove raw ANSI escape literals and route presentation through frankentui theming."
-    },
-    {
-      "code": "SUBSTRATE_GATE_FAIL",
-      "detail": "gate_verdict=fail"
+      "code": "SUBSTRATE_GATE_PASS",
+      "detail": "gate_verdict=pass"
     }
   ]
 }

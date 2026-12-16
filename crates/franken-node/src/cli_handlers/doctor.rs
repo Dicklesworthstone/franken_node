@@ -43,8 +43,7 @@ use crate::{
     collect_run_package_dependencies, doctor_screen_model, emit_operator_surface_output,
     fail_closed_after_json, fail_closed_after_json_with_code, load_receipt_signing_material,
     missing_receipt_signing_key_error, named_cli_fail, now_unix_secs, operator_screen_width,
-    parse_profile_override, render_operator_surface_with_frankentui,
-    sqlite_store_path_is_uninitialized, workspace_sqlite_store_specs,
+    parse_profile_override, sqlite_store_path_is_uninitialized, workspace_sqlite_store_specs,
 };
 
 pub(crate) fn handle_doctor_close_condition(
@@ -3167,8 +3166,8 @@ impl DoctorPresentationView {
             }
         }
 
-        let raw = lines.join("\n");
-        render_operator_surface_with_frankentui("doctor_surface", &raw)
+        // The output boundary renders this model into FrankenTUI cells once.
+        lines.join("\n")
     }
 }
 

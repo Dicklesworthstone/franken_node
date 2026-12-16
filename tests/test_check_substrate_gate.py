@@ -170,14 +170,21 @@ class TestGateScriptExists:
 class TestJsonOutput:
     """Verify the --json CLI flag produces valid, parseable JSON."""
 
-    def test_json_output(self):
+    def test_json_output(self, tmp_path):
+        destination = tmp_path / "report.json"
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--build-report", "--json"],
+            [sys.executable, "-O", str(SCRIPT), "--build-report", "--json",
+             "--report-path", str(destination), "--changed-module", "crates/franken-node/src/cli.rs"],
             capture_output=True,
             text=True,
             timeout=30,
         )
         data = json.loads(result.stdout)
+        assert result.returncode == 0, (result.stderr, data)
+        assert data["verdict"] == "PASS"
+        assert json.loads(destination.read_text())["summary"] == {
+            "total_checks": 2, "passed": 2, "failed": 0, "waived": 0,
+        }
         assert data["bead_id"] == "bd-3u2o"
         assert data["section"] == "10.16"
         assert "verdict" in data
@@ -191,14 +198,17 @@ class TestJsonOutput:
         parsed = json.loads(blob)
         assert parsed["bead_id"] == "bd-3u2o"
 
-    def test_json_all_required_fields(self):
+    def test_json_all_required_fields(self, tmp_path):
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--build-report", "--json"],
+            [sys.executable, str(SCRIPT), "--build-report", "--json",
+             "--report-path", str(tmp_path / "report.json"), "--changed-module",
+             "crates/franken-node/src/tools/operator_screens.rs"],
             capture_output=True,
             text=True,
             timeout=30,
         )
         data = json.loads(result.stdout)
+        assert result.returncode == 0, (result.stderr, data)
         for key in ("bead_id", "section", "title", "checks", "verdict", "total", "passed", "failed"):
             assert key in data, f"missing required field: {key}"
 
@@ -221,6 +231,7 @@ class TestManifestSchemaValid:
         fake_root = tmp_path / "repo"
         fake_root.mkdir()
         manifest_path = fake_root / "manifest.json"
+        valid_manifest["metadata"]["policy_hash"] = mod.policy.compute_policy_hash(valid_manifest)
         manifest_path.write_text(json.dumps(valid_manifest), encoding="utf-8")
         waiver_path = fake_root / "waiver_registry.json"
         waiver_path.write_text(json.dumps({"schema_version": "1.0.0", "waivers": []}), encoding="utf-8")
@@ -240,8 +251,7 @@ class TestManifestSchemaValid:
     def test_real_manifest_valid(self):
         """The on-disk manifest must produce a loadable, non-None result."""
         manifest = mod._load_json(mod.MANIFEST_PATH)
-        if manifest is None:
-            pytest.skip("manifest not present on disk")
+        assert manifest is not None, "required policy manifest is missing"
         assert isinstance(manifest.get("substrates"), list)
         assert len(manifest["substrates"]) >= 4
         assert manifest.get("classification_mode") == "first_match"
@@ -277,8 +287,7 @@ class TestManifestSchemaInvalid:
             report = mod.build_gate_report(changed_modules=[])
         assert report["gate_verdict"] == "fail"
 
-    def test_manifest_empty_substrates_no_substrate_checks(self, valid_manifest, tmp_path):
-        """A manifest with empty substrates produces no substrate rule checks."""
+    def test_manifest_empty_substrates_fails_even_on_empty_diff(self, valid_manifest, tmp_path):
         fake_root = tmp_path / "repo"
         fake_root.mkdir()
         bad = copy.deepcopy(valid_manifest)
@@ -292,9 +301,9 @@ class TestManifestSchemaInvalid:
              mock.patch.object(mod, "ROOT", fake_root):
             # Use no changed modules so no module-existence checks fire either
             report = mod.build_gate_report(changed_modules=[])
-        # With no substrates and no changed modules, zero checks and pass
-        assert report["summary"]["total_checks"] == 0
-        assert report["gate_verdict"] == "pass"
+        assert report["summary"]["failed"] == 1
+        assert report["gate_verdict"] == "fail"
+        assert "substrates must be a non-empty array" in report["error"]
 
     def test_manifest_missing_classification_mode(self, valid_manifest, tmp_path):
         """A manifest missing classification_mode is still loadable but may produce
@@ -311,9 +320,9 @@ class TestManifestSchemaInvalid:
              mock.patch.object(mod, "WAIVER_REGISTRY_PATH", waiver_path), \
              mock.patch.object(mod, "ROOT", fake_root):
             report = mod.build_gate_report(changed_modules=[])
-        # Should still produce a report (not crash)
         assert isinstance(report, dict)
-        assert "gate_verdict" in report
+        assert report["gate_verdict"] == "fail"
+        assert "classification_mode" in report["error"]
 
 
 # ===========================================================================
@@ -355,8 +364,7 @@ class TestFourSubstrates:
 
     def test_four_substrates(self):
         manifest = mod._load_json(mod.MANIFEST_PATH)
-        if manifest is None:
-            pytest.skip("manifest not present on disk")
+        assert manifest is not None, "required policy manifest is missing"
         substrates = manifest.get("substrates", [])
         names = {s.get("name") for s in substrates if isinstance(s, dict)}
         assert len(names) == 4, f"expected 4 substrates, got {names}"
@@ -719,6 +727,20 @@ class TestWaiverForRule:
         assert waiver_id == "waiver-001"
         assert not expired
 
+    @pytest.mark.parametrize("overrides", [
+        {"expires_at": None}, {"expires_at": ""}, {"expires_at": "2027-01-01"},
+        {"waiver_id": None}, {"waiver_id": "   "},
+    ])
+    def test_partial_approval_never_masks_a_violation(self, overrides):
+        events = []
+        rows = mod._evaluate_mandatory_rules(
+            "crates/franken-node/src/cli.rs", "frankentui", 'println!("raw");',
+            [self._make_waiver(**overrides)], events,
+            dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc),
+        )
+        assert [row["status"] for row in rows] == ["fail", "pass"]
+        assert events[0]["code"] in {mod.EVENT_VIOLATION, mod.EVENT_WAIVER_EXPIRED}
+
     def test_expired_waiver_rejected(self):
         now = dt.datetime(2027, 6, 1, tzinfo=dt.timezone.utc)
         waiver = self._make_waiver()
@@ -814,6 +836,56 @@ class TestWaiverForRule:
 
 class TestEvaluateMandatoryRules:
     """Test substrate-specific mandatory rule evaluation."""
+
+    @pytest.mark.parametrize(("substrate", "source", "status"), [
+        ("sqlmodel_rust", 'let a = "a"; map.insert(a, "b");', "pass"),
+        ("sqlmodel_rust", r'let sql = r#"SELECT "user" FROM accounts"#;', "fail"),
+        ("sqlmodel_rust", r'let sql = "delete from notes";', "fail"),
+        ("sqlmodel_rust", r'#[cfg(test)] fn f(){ let s = "UPDATE notes"; }', "pass"),
+        ("frankensqlite", 'fs /* local import */ ::write(name, body)?;', "fail"),
+        ("frankensqlite", 'std :: fs :: read(p)?;', "fail"),
+        ("frankensqlite", 'let example = "File::create"; // std::fs::write', "pass"),
+        ("frankensqlite", '#[cfg(test)] fn f(){ fs::create_dir_all(path)?; }', "pass"),
+        ("fastapi_rust", 'const DOMAIN: &str = "session_auth"; // middleware', "fail"),
+        ("fastapi_rust", '#[cfg(test)] fn test_route(ctx: TraceContext) {}', "fail"),
+        ("fastapi_rust", 'fn handle(ctx: TraceContext) { middleware::run(ctx) }', "pass"),
+    ])
+    def test_rule_uses_the_right_kind_of_rust_token(self, substrate, source, status):
+        events = []
+        rows = mod._evaluate_mandatory_rules(
+            "crates/franken-node/src/api/mod.rs", substrate, source, [], events,
+            dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc),
+        )
+        assert [row["status"] for row in rows] == [status]
+        assert [e["code"] for e in events] == ([mod.EVENT_VIOLATION] if status == "fail" else [])
+
+    @pytest.mark.parametrize(("source", "expected"), [
+        ('println!("one");', ["raw-output"]),
+        ('std::eprintln /* comment */ !("two");', ["raw-output"]),
+        ('print !("no newline");', ["raw-output"]),
+        ('eprint! {"err"}', ["raw-output"]),
+        ('dbg!(42);', ["raw-output"]),
+        (r'fn f() { let s = "\x1B[31m"; }', ["ansi-literal"]),
+        (r'const S: &str = "\u{001b}[m";', ["ansi-literal"]),
+        (r'fn f(){ eprintln!(b"\x1b[H"); }', ["raw-output", "ansi-literal"]),
+        ('let s = r#"\x1b[0m"#;', ["ansi-literal"]),
+        (r'let s = r#"print!("\x1b[31m")"#;', []),
+        (r'let s = "eprintln! \\x1b[";', []),
+        ('/* outer /* println! */ end */ fn f() {}', []),
+        ('// println!("raw")\n#[cfg(test)] mod tests { fn f(){ print!("test"); }}', []),
+        (r'#[cfg(test)] fn f(){ eprintln!("\x1b[0m"); } fn g(){print!("live");}', ["raw-output"]),
+        (r'fn g(){let t="\x1b[m";} #[cfg(test)] fn f(){println!("test");}', ["ansi-literal"]),
+        ('#[cfg(not(test))] fn f() {println!("live");}', ["raw-output"]),
+    ])
+    def test_frankentui_lexical_boundaries(self, source, expected):
+        events = []
+        rows = mod._evaluate_mandatory_rules(
+            "crates/franken-node/src/cli.rs", "frankentui", source, [], events,
+            dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc),
+        )
+        assert len(rows) == 2
+        assert [c["rule"].split(".")[-1] for c in rows if c["status"] == "fail"] == expected
+        assert [event["code"] for event in events] == [mod.EVENT_VIOLATION] * len(expected)
 
     def test_frankentui_clean_source_passes(self):
         source = "use frankentui::render;\nfn display() { render::panel(); }\n"
@@ -932,21 +1004,87 @@ class TestBuildGateReport:
 class TestRunAll:
     """Test the run_all orchestrator."""
 
-    def test_run_all_build_report(self):
-        result = mod.run_all(build_report=True, changed_modules=[])
+    @pytest.mark.parametrize("module", [
+        "crates/franken-node/src/nonexistent_file.rs",
+        "crates/franken-node/src/../build.rs",
+        "other/src/main.rs",
+        "README.md",
+    ])
+    def test_changed_module_without_write_fails_closed(self, module, tmp_path):
+        destination = tmp_path / "report.json"
+        result = subprocess.run(
+            [sys.executable, "-O", str(SCRIPT), "--json", "--report-path", str(destination),
+             "--changed-module", "crates/franken-node/src/cli.rs", "--changed-module", module],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 1, result.stderr
+        data = json.loads(result.stdout)
+        assert data["verdict"] == "FAIL"
+        assert any(c["check"] == "mandatory_rules_pass" and not c["pass"] for c in data["checks"])
+        assert not destination.exists()
+
+    def test_consistent_failure_rejected_by_live_and_stored_gate(self, tmp_path):
+        destination = tmp_path / "report.json"
+        result = mod.run_all(True, ["crates/franken-node/src/absent.rs"], destination)
+        report = json.loads(destination.read_text())
+        assert mod.validate_gate_report(report)["overall_pass"]
+        assert report["gate_verdict"] == "fail"
+        assert not result["overall_pass"]
+        stored = subprocess.run(
+            [sys.executable, "-O", str(SCRIPT), "--json", "--report-path", str(destination)],
+            text=True, capture_output=True, timeout=30,
+        )
+        assert stored.returncode == 1, stored.stderr
+        assert not json.loads(stored.stdout)["overall_pass"]
+
+    @pytest.mark.parametrize("fault", ["omit", "duplicate", "waiver", "module", "event"])
+    def test_consistent_counts_cannot_replace_current_rules(self, tmp_path, fault):
+        destination = tmp_path / "report.json"
+        modules = ["crates/franken-node/src/cli.rs"]
+        report = mod.build_gate_report(modules)
+        assert report["summary"]["passed"] == 2
+        if fault == "omit":
+            report["checks"].pop()
+            report["summary"].update(total_checks=1, passed=1)
+        elif fault == "duplicate":
+            report["checks"][0] = report["checks"][1]
+        elif fault == "waiver":
+            report["checks"][0].update(status="waived", waiver_id="unregistered")
+            report["summary"].update(passed=1, waived=1)
+        elif fault == "module":
+            report["changed_modules"] = ["crates/franken-node/src/tools/operator_screens.rs"]
+        else:
+            report["events"][-1]["code"] = mod.EVENT_FAIL
+        destination.write_text(json.dumps(report))
+        assert mod.validate_gate_report(report)["overall_pass"]
+        result = mod.run_all(False, None, destination)
+        assert not result["overall_pass"]
+        assert any(c["check"] == "current_policy_coverage" and not c["pass"] for c in result["checks"])
+
+    @pytest.mark.parametrize(("field", "value"), [
+        ("events", 1), ("changed_modules", [[]]), ("checks", 3), ("summary", []),
+    ])
+    def test_malformed_report_fails_without_type_exception(self, valid_gate_report, field, value):
+        valid_gate_report[field] = value
+        assert not mod.validate_gate_report(valid_gate_report)["overall_pass"]
+
+    def test_run_all_build_report(self, tmp_path):
+        result = mod.run_all(True, [], tmp_path / "empty.json")
         assert result["bead_id"] == "bd-3u2o"
         assert result["section"] == "10.16"
         assert "verdict" in result
         assert isinstance(result["checks"], list)
 
-    def test_run_all_build_creates_report_file(self):
+    def test_run_all_build_creates_report_file(self, tmp_path):
+        destination = tmp_path / "report.json"
         result = mod.run_all(
             build_report=True,
             changed_modules=["crates/franken-node/src/cli.rs"],
+            report_path=destination,
         )
         assert result["verdict"] == "PASS"
-        assert mod.REPORT_PATH.is_file()
-        loaded = mod._load_json(mod.REPORT_PATH)
+        assert destination.is_file()
+        loaded = mod._load_json(destination)
         assert loaded is not None
         assert "checks" in loaded
         assert "summary" in loaded
