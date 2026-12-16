@@ -4,11 +4,10 @@ from pathlib import Path
 
 import json
 import os
-import re
-import subprocess
 import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, str(ROOT))
+from scripts.check_inline_lib_tests import run_inline_module_tests
 from scripts.lib.test_logger import configure_test_logging
 CHECKS = []
 
@@ -78,20 +77,8 @@ def main():
     all_pass &= check("OCT-INTEG", "Integration tests cover all 4 invariants",
                        integ_exists and has_cont and has_breach and has_trace and has_det)
 
-    try:
-        result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "test", "-p", "frankenengine-node", "--", "connector::offline_coverage"],
-            capture_output=True, text=True, timeout=3600,
-            cwd=os.path.join(ROOT, "crates/franken-node")
-        )
-        test_output = result.stdout + result.stderr
-        matches = re.findall(r"test result: ok\. (\d+) passed", test_output)
-        rust_tests = sum(int(m) for m in matches)
-        tests_pass = result.returncode == 0 and rust_tests > 0
-        all_pass &= check("OCT-TESTS", "Rust unit tests pass", tests_pass,
-                          f"{rust_tests} tests passed")
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        all_pass &= check("OCT-TESTS", "Rust unit tests pass", False, str(e))
+    tests_pass, details = run_inline_module_tests(Path(ROOT), "connector::offline_coverage")
+    all_pass &= check("OCT-TESTS", "Rust unit tests pass", tests_pass, details)
 
     spec_path = os.path.join(ROOT, "docs/specs/section_10_13/bd-29w6_contract.md")
     spec_exists = os.path.isfile(spec_path)

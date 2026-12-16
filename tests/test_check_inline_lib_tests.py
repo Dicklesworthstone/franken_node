@@ -20,8 +20,8 @@ from check_inline_lib_tests import (  # noqa: E402
     build_shard_plan,
     classify_outcome,
     evaluate,
-    inline_module_result,
     inline_test_names,
+    libtest_result,
     main,
     preflight,
     readme_documents_inline_lane_compiled_out,
@@ -255,18 +255,34 @@ class InlineLibShardPlanTest(unittest.TestCase):
 
         def evaluate_rows(output: str, code: int = 0) -> str:
             run = subprocess.CompletedProcess(["cargo", "test"], code, "", output)
-            return inline_module_result("HEALTH-TESTS", modules, run)["status"]
+            return libtest_result("HEALTH-TESTS", run, modules=modules)["status"]
 
         self.assertEqual(evaluate_rows(health + rollout + summary), "PASS")
+        self.assertEqual(
+            evaluate_rows(
+                "\x1b[32m" + health.rstrip() + "\x1b[0m\n"
+                + rollout.replace(" ...", " - should panic ...")
+                + "test connector::health_gate::tests::manual ... ignored, requires hardware\n"
+                + summary.strip().replace("0 ignored", "1 ignored") + "; finished in 0.02s\n"
+            ),
+            "PASS",
+        )
         self.assertEqual(evaluate_rows(health + rollout + summary, 1), "FAIL")
         for output in (
             "",
+            summary,
             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 202 filtered out",
             health + rollout.replace("rollout_state", "rollout_state_other") + summary,
             health + rollout.replace("... ok", "... ignored") + summary.replace("2 passed", "1 passed"),
             health + rollout + summary.replace("2 passed", "3 passed"),
             health + rollout + summary + summary,
             health + rollout + "test connector::health_gate::tests::other ... FAILED\n" + summary,
+            health.replace("... ok", "... FAILED") + health + rollout + summary,
+            health + health + rollout + summary,
+            health + "test connector::rollout_state:: ... ok\n" + summary,
+            health + rollout + summary.replace("0 ignored", "1 ignored"),
+            health + rollout + summary.split("0 ignored")[0],
+            health + rollout + summary.strip() + " corrupt",
         ):
             with self.subTest(output=output):
                 self.assertEqual(evaluate_rows(output), "FAIL")

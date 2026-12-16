@@ -31,6 +31,10 @@ TEST_LINE_RE = re.compile(r"^[^\s:].*: test$")
 TEST_RESULT_RE = re.compile(
     r"^test (?P<name>.*?)(?: - should panic)? \.\.\. (?P<status>ok|FAILED|ignored)(?:, .*)?$"
 )
+LIBTEST_SUCCESS_RE = re.compile(
+    r"test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<ignored>\d+) ignored; "
+    r"0 measured; \d+ filtered out(?:; finished in \d+(?:\.\d+)?s)?"
+)
 FN_HEADER_RE = re.compile(r"\bfn\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\b")
 MACRO_HEADER_RE = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*")
 TEST_ATTR_RE = re.compile(r"#\s*\[\s*(?:[\w:]+::)?test(?:\s*\([^)]*\))?\s*\]")
@@ -354,37 +358,52 @@ def write_plan_jsonl(plan: dict[str, object], output: Path) -> None:
             handle.write(json.dumps(line, sort_keys=True) + "\n")
 
 
-def test_results_from_run(output: str) -> dict[str, str]:
-    results: dict[str, str] = {}
+def test_rows_from_run(output: str) -> list[tuple[str, str]]:
+    rows = []
     for raw_line in strip_ansi(output).splitlines():
         line = raw_line.strip()
         match = TEST_RESULT_RE.match(line)
         if match:
-            results[match.group("name")] = match.group("status")
-    return results
+            rows.append((match.group("name"), match.group("status")))
+    return rows
 
 
-def inline_module_result(
-    check_id: str, modules: Sequence[str], result: subprocess.CompletedProcess[str]
+def libtest_result(
+    check_id: str,
+    result: subprocess.CompletedProcess[str],
+    *,
+    modules: Sequence[str] = (),
+    required_tests: Sequence[str] = (),
 ) -> dict[str, object]:
-    """Require actual passing libtest rows for every module, even on exit zero."""
+    """Require passing rows for every requested module and test, even on exit zero."""
     output = result.stdout + "\n" + result.stderr
-    observed = test_results_from_run(output)
+    rows = test_rows_from_run(output)
+    observed = dict(rows)
     passing = [name for name, status in observed.items() if status == "ok"]
-    missing = [module for module in modules if not any(name.startswith(module + "::") for name in passing)]
+    missing = [
+        module for module in modules
+        if not any(name.startswith(f"{module}::") and len(name) > len(module) + 2 for name in passing)
+    ]
+    missing_tests = sorted(set(required_tests).difference(passing))
     summaries = [
         line.strip() for line in strip_ansi(output).splitlines()
         if line.strip().startswith("test result:")
     ]
     summary = summaries[-1] if summaries else ""
-    expected = f"test result: ok. {len(passing)} passed; 0 failed;"
+    counts = LIBTEST_SUCCESS_RE.fullmatch(summary)
+    ignored = sum(status == "ignored" for status in observed.values())
     passed = (
         result.returncode == 0
+        and bool(modules or required_tests)
         and bool(passing)
         and not missing
+        and not missing_tests
+        and len(rows) == len(observed)
         and "FAILED" not in observed.values()
         and len(summaries) == 1
-        and summary.startswith(expected)
+        and counts is not None
+        and counts["passed"] == str(len(passing))
+        and counts["ignored"] == str(ignored)
     )
     return {
         "id": check_id,
@@ -393,7 +412,10 @@ def inline_module_result(
             "returncode": result.returncode,
             "summary": summary,
             "observed_passes": len(passing),
+            "observed_ignored": ignored,
+            "duplicate_rows": len(rows) - len(observed),
             "missing_modules": missing,
+            "missing_tests": missing_tests,
         },
     }
 
@@ -410,7 +432,19 @@ def run_inline_module_gate(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"id": check_id, "status": "FAIL", "details": {"error": str(exc)}}
-    return inline_module_result(check_id, required_modules or (test_filter.rstrip(":"),), result)
+    return libtest_result(check_id, result, modules=required_modules or (test_filter.rstrip(":"),))
+
+
+def libtest_details(report: dict[str, object]) -> tuple[bool, str]:
+    """Present libtest evidence to checkers with a boolean and text detail."""
+    details = report["details"]
+    if report["status"] == "PASS" and isinstance(details, dict):
+        return True, f"{details['observed_passes']} tests passed"
+    return False, json.dumps(details, sort_keys=True)
+
+
+def run_inline_module_tests(root: Path, module: str) -> tuple[bool, str]:
+    return libtest_details(run_inline_module_gate(root, module, f"{module}::"))
 
 
 def stream_summary(text: str, max_chars: int = 1200) -> str:
@@ -531,7 +565,7 @@ def run_shards(
             stderr_path = output_dir / f"{shard_id}.stderr.txt"
             stdout_path.write_text(stdout, encoding="utf-8")
             stderr_path.write_text(stderr, encoding="utf-8")
-            observed = test_results_from_run(f"{stdout}\n{stderr}")
+            observed = dict(test_rows_from_run(f"{stdout}\n{stderr}"))
             passed_count = sum(1 for v in observed.values() if v == "ok")
             failed_count = sum(1 for v in observed.values() if v == "FAILED")
             ignored_count = sum(1 for v in observed.values() if v == "ignored")

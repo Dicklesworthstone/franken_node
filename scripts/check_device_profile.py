@@ -5,14 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
-import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from scripts.check_inline_lib_tests import run_inline_module_tests  # noqa: E402
 from scripts.lib.test_logger import configure_test_logging  # noqa: E402
 
 IMPL_PATH = ROOT / "crates/franken-node/src/connector/device_profile.rs"
@@ -174,26 +173,6 @@ def check(
     )
 
 
-def run_rust_tests() -> tuple[bool, str]:
-    try:
-        result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "test", "-p", "frankenengine-node", "--", "connector::device_profile"],
-            capture_output=True,
-            text=True,
-            timeout=3600,
-            cwd=ROOT / "crates/franken-node",
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
-        return False, str(exc)
-
-    test_output = result.stdout + result.stderr
-    matches = re.findall(r"test result: ok\. (\d+) passed", test_output)
-    rust_tests = sum(int(match) for match in matches)
-    tests_pass = result.returncode == 0 and rust_tests > 0
-    return tests_pass, f"{rust_tests} tests passed"
-
-
 def should_run_rust_tests(args: argparse.Namespace) -> bool:
     return args.run_rust_tests or not args.structural_only
 
@@ -332,7 +311,7 @@ def run_checks(*, run_tests: bool, emit_human: bool) -> dict[str, object]:
 
     # DPR-TESTS: Rust unit tests pass
     if run_tests:
-        tests_pass, details = run_rust_tests()
+        tests_pass, details = run_inline_module_tests(ROOT, "connector::device_profile")
         check(
             checks,
             "DPR-TESTS",

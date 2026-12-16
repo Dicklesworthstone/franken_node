@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts import check_ssrf_policy
 
@@ -185,9 +186,24 @@ class TestSsrfChecker(unittest.TestCase):
         self.assertNotIn("CHECKS = []", self.content)
 
     def test_checker_uses_rch_exec_not_local_cargo(self):
-        for token in ['"rch"', '"exec"', '"--"', '"cargo"', '"test"']:
-            self.assertIn(token, self.content)
-        self.assertIn("check=False", self.content)
+        unrelated = subprocess.CompletedProcess(
+            [], 0, "test security::ssrf_policy_other::tests::check ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 90 filtered out\n", ""
+        )
+        with mock.patch("subprocess.run", return_value=unrelated) as run:
+            report = check_ssrf_policy.run_checks(run_tests=True, emit_human=False)
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertEqual(command[:5], ["rch", "exec", "--require-remote", "--", "env"])
+        self.assertIn("RUSTFLAGS=--cfg franken_node_inline_tests", command)
+        self.assertEqual(command[command.index("cargo"):command.index("--features")],
+                         ["cargo", "test", "--locked", "-p", "frankenengine-node", "--lib"])
+        self.assertEqual(command[-3:], ["security::ssrf_policy::", "--", "--format=pretty"])
+        self.assertIs(run.call_args.kwargs["check"], False)
+        self.assertEqual(report["verdict"], "FAIL")
+        proof = next(row for row in report["checks"] if row["id"] == "SSRF-TESTS")
+        self.assertEqual(proof["status"], "FAIL")
+        self.assertEqual(decode_json_object(proof["details"])["missing_modules"], ["security::ssrf_policy"])
 
 
 class TestSsrfPolicyCli(unittest.TestCase):

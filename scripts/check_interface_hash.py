@@ -4,11 +4,10 @@ from pathlib import Path
 
 import json
 import os
-import re
-import subprocess
 import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, str(ROOT))
+from scripts.check_inline_lib_tests import run_inline_module_tests
 from scripts.lib.test_logger import configure_test_logging
 CHECKS = []
 
@@ -100,20 +99,8 @@ def main():
                        conf_exists and has_domain and has_admission and has_telemetry)
 
     # IH-TESTS: Rust unit tests pass
-    try:
-        result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "test", "-p", "frankenengine-node", "--", "security::interface_hash"],
-            capture_output=True, text=True, timeout=3600,
-            cwd=os.path.join(ROOT, "crates/franken-node")
-        )
-        test_output = result.stdout + result.stderr
-        matches = re.findall(r"test result: ok\. (\d+) passed", test_output)
-        rust_tests = sum(int(m) for m in matches)
-        tests_pass = result.returncode == 0 and rust_tests > 0
-        all_pass &= check("IH-TESTS", "Rust unit tests pass", tests_pass,
-                          f"{rust_tests} tests passed")
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        all_pass &= check("IH-TESTS", "Rust unit tests pass", False, str(e))
+    tests_pass, details = run_inline_module_tests(Path(ROOT), "security::interface_hash")
+    all_pass &= check("IH-TESTS", "Rust unit tests pass", tests_pass, details)
 
     # IH-SPEC: Spec contract
     spec_path = os.path.join(ROOT, "docs/specs/section_10_13/bd-3n58_contract.md")

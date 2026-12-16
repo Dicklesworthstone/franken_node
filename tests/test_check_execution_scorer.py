@@ -21,7 +21,7 @@ class TestExecutionScorerCheckerCli(unittest.TestCase):
 
     def test_help_does_not_run_rust_tests(self):
         stdout = io.StringIO()
-        with mock.patch.object(checker.subprocess, "run", side_effect=AssertionError("unexpected rust test")):
+        with mock.patch.object(checker, "run_inline_module_tests", side_effect=AssertionError("unexpected rust test")):
             with self.assertRaises(SystemExit) as raised:
                 with contextlib.redirect_stdout(stdout):
                     checker.main(["--help"])
@@ -32,7 +32,7 @@ class TestExecutionScorerCheckerCli(unittest.TestCase):
 
     def test_json_mode_is_structural_without_rust_or_artifact_write(self):
         stdout = io.StringIO()
-        with mock.patch.object(checker.subprocess, "run", side_effect=AssertionError("unexpected rust test")):
+        with mock.patch.object(checker, "run_inline_module_tests", side_effect=AssertionError("unexpected rust test")):
             with mock.patch.object(checker, "write_evidence", side_effect=AssertionError("unexpected evidence write")):
                 with contextlib.redirect_stdout(stdout):
                     exit_code = checker.main(["--json"])

@@ -5,6 +5,9 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from scripts import check_retention_policy
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts/check_retention_policy.py"
@@ -102,9 +105,20 @@ class TestRetentionChecker(unittest.TestCase):
         self.content = SCRIPT.read_text(encoding="utf-8")
 
     def test_checker_uses_explicit_rch_full_proof(self):
-        for token in ['"rch"', '"exec"', '"--"', '"cargo"', '"connector::retention_policy"']:
-            self.assertIn(token, self.content)
-        self.assertIn("check=False", self.content)
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("rch missing")) as run:
+            report = check_retention_policy.run_checks(run_tests=True, emit_human=False)
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertEqual(command[:5], ["rch", "exec", "--require-remote", "--", "env"])
+        self.assertIn("RUSTFLAGS=--cfg franken_node_inline_tests", command)
+        self.assertEqual(command[command.index("cargo"):command.index("--features")],
+                         ["cargo", "test", "--locked", "-p", "frankenengine-node", "--lib"])
+        self.assertEqual(command[-3:], ["connector::retention_policy::", "--", "--format=pretty"])
+        self.assertIs(run.call_args.kwargs["check"], False)
+        self.assertEqual(report["verdict"], "FAIL")
+        proof = next(row for row in report["checks"] if row["id"] == "CPR-TESTS")
+        self.assertEqual(proof["status"], "FAIL")
+        self.assertIn("rch missing", proof["details"])
 
     def test_json_mode_is_structural_and_machine_readable(self):
         result = subprocess.run(

@@ -1,6 +1,7 @@
 """Unit tests for check_threshold_sig.py verification logic."""
 
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -117,8 +118,9 @@ class TestThresholdSigSecurityTestSurface(unittest.TestCase):
     def test_has_at_least_twelve_explicit_tests(self):
         self.assertGreaterEqual(self.content.count("#[test]"), 12)
 
-    def test_covers_cached_verifier_and_identifier_edges(self):
-        self.assertIn("cached_verifier_matches_standard_verifier", self.content)
+    def test_covers_preparsed_verifier_and_identifier_edges(self):
+        self.assertIn("fn preparsed_verifier_matches_standard_verifier()", self.content)
+        self.assertIn("verify_threshold_preparsed(&preparsed,", self.content)
         self.assertIn("invalid_artifact_id_rejected_before_counting_signatures", self.content)
         self.assertIn("signer_identity_must_match_key_id", self.content)
 
@@ -163,10 +165,15 @@ class TestThresholdSigCli(unittest.TestCase):
         self.assertTrue(check_threshold_sig.should_run_rust_tests(args))
 
     def test_rust_proof_uses_security_integration_target(self):
+        source = (ROOT / "tests/security/threshold_signature_verification.rs").read_text()
+        names = re.findall(r"(?m)^#\[test\]\s+fn (\w+)\(", source)
+        self.assertGreaterEqual(len(names), 16)
+        summary = f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        rows = "".join(f"test {name} ... ok\n" for name in names)
         completed = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            stdout=rows + summary,
             stderr="",
         )
 
@@ -174,12 +181,13 @@ class TestThresholdSigCli(unittest.TestCase):
             passed, details = check_threshold_sig.run_rust_tests()
 
         self.assertTrue(passed)
-        self.assertEqual(details, "73 tests passed")
+        self.assertEqual(details, f"{len(names)} tests passed")
         run.assert_called_once()
         kwargs = run.call_args.kwargs
         command = run.call_args.args[0]
         self.assertEqual(kwargs["cwd"], ROOT)
-        self.assertEqual(command[:4], ["rch", "exec", "--", "env"])
+        self.assertEqual(command[:5], ["rch", "exec", "--require-remote", "--", "env"])
+        self.assertIn("--locked", command)
         self.assertIn("RUSTFLAGS=-C linker=cc", command)
         self.assertIn("CARGO_BUILD_JOBS=1", command)
         self.assertIn("CARGO_INCREMENTAL=0", command)
@@ -187,7 +195,15 @@ class TestThresholdSigCli(unittest.TestCase):
         self.assertIn("threshold_signature_verification", command)
         self.assertIn("--no-default-features", command)
         self.assertNotIn("--", command[4:command.index("cargo")])
-        self.assertEqual(command[-2:], ["threshold_signature_verification", "--no-default-features"])
+        self.assertEqual(command[-4:], ["threshold_signature_verification", "--no-default-features", "--", "--format=pretty"])
+
+        for missing in ("", "quorum_met_admits", "preparsed_verifier_matches_standard_verifier"):
+            with self.subTest(missing=missing):
+                completed.stdout = (rows.replace(missing, f"unrelated::{missing}") if missing else "") + summary
+                with mock.patch("scripts.check_threshold_sig.subprocess.run", return_value=completed):
+                    passed, details = check_threshold_sig.run_rust_tests()
+                self.assertFalse(passed)
+                self.assertIn(missing or "quorum_met_admits", decode_json_object(details)["missing_tests"])
 
     def test_structural_json_mode_is_partial_and_machine_readable(self):
         result = subprocess.run(

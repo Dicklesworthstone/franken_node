@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from scripts.check_inline_lib_tests import libtest_details, libtest_result  # noqa: E402
 from scripts.lib.test_logger import configure_test_logging  # noqa: E402
 
 IMPL_PATH = ROOT / "crates/franken-node/src/security/threshold_sig.rs"
@@ -93,6 +93,7 @@ def run_rust_tests() -> tuple[bool, str]:
             [
                 "rch",
                 "exec",
+                "--require-remote",
                 "--",
                 "env",
                 "RUSTFLAGS=-C linker=cc",
@@ -100,11 +101,14 @@ def run_rust_tests() -> tuple[bool, str]:
                 "CARGO_INCREMENTAL=0",
                 "cargo",
                 "test",
+                "--locked",
                 "-p",
                 "frankenengine-node",
                 "--test",
                 "threshold_signature_verification",
                 "--no-default-features",
+                "--",
+                "--format=pretty",
             ],
             capture_output=True,
             text=True,
@@ -112,14 +116,32 @@ def run_rust_tests() -> tuple[bool, str]:
             cwd=ROOT,
             check=False,
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+    except (subprocess.TimeoutExpired, OSError) as exc:
         return False, str(exc)
 
-    test_output = result.stdout + result.stderr
-    matches = re.findall(r"test result: ok\. (\d+) passed", test_output)
-    rust_tests = sum(int(match) for match in matches)
-    tests_pass = result.returncode == 0 and rust_tests > 0
-    return tests_pass, f"{rust_tests} tests passed"
+    proof = libtest_result(
+        "TS-TESTS",
+        result,
+        required_tests=(
+            "quorum_met_admits",
+            "partial_set_rejected",
+            "empty_set_rejected",
+            "unknown_signer_ignored",
+            "invalid_sig_ignored",
+            "duplicate_counted_once",
+            "failure_reason_is_stable",
+            "trace_id_preserved",
+            "invalid_config_rejected",
+            "content_hash_mismatch_rejected",
+            "signer_identity_must_match_key_id",
+            "unsafe_key_id_rejected_before_lookup",
+            "preparsed_verifier_matches_standard_verifier",
+            "invalid_artifact_id_rejected_before_counting_signatures",
+            "zero_threshold_rejected_as_invalid_config",
+            "total_signer_count_mismatch_rejected_as_invalid_config",
+        ),
+    )
+    return libtest_details(proof)
 
 
 def should_run_rust_tests(args: argparse.Namespace) -> bool:
