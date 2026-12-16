@@ -1478,6 +1478,68 @@ fn collect_private_directory_entry_names(
     })
 }
 
+// Keep the directory descriptor and enumerated names together in the
+// inspector. Neither the file count nor any size hint authorizes a write.
+struct ParallelCapacityCheck<'a> {
+    workers: usize,
+    inspect: Box<dyn Fn(usize) -> Result<usize> + Sync + std::panic::RefUnwindSafe + 'a>,
+    files: usize,
+    additional_bytes: usize,
+    max_files: usize,
+    max_bytes: usize,
+    item_kind: &'a str,
+    plural_kind: &'a str,
+}
+
+impl ParallelCapacityCheck<'_> {
+    fn chunk_bytes(&self, index: usize) -> Result<usize> {
+        std::panic::catch_unwind(|| (self.inspect)(index))
+            .map_err(|_| anyhow::anyhow!("native-session capacity accounting thread panicked"))?
+    }
+
+    fn check(&self, mut background: impl FnMut(usize) -> Result<usize>) -> Result<()> {
+        let mut bytes = self
+            .chunk_bytes(0)
+            .map(|size| self.additional_bytes.saturating_add(size));
+        for index in 1..self.workers {
+            // Always consume every result. Report failures in enumeration order.
+            let chunk = background(index);
+            bytes = bytes.and_then(|total| chunk.map(|n| total.saturating_add(n)));
+        }
+        let bytes = bytes?;
+        if self.files > self.max_files || bytes > self.max_bytes {
+            bail!(
+                "native-session {} capacity exceeded: {}/{} retained \
+                 files, {bytes}/{} bytes; refusing to discard retained {}",
+                self.item_kind,
+                self.files,
+                self.max_files,
+                self.max_bytes,
+                self.plural_kind
+            );
+        }
+        Ok(())
+    }
+
+    fn run(&self) -> Result<()> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..self.workers)
+                .map(|index| scope.spawn(move || self.chunk_bytes(index)))
+                .collect();
+            let mut workers = handles.into_iter();
+            self.check(|_| {
+                workers
+                    .next()
+                    .context("missing native-session capacity worker")?
+                    .join()
+                    .map_err(|_| {
+                        anyhow::anyhow!("native-session capacity accounting thread panicked")
+                    })?
+            })
+        })
+    }
+}
+
 fn check_private_directory_capacity(
     directory: &Path,
     additional_files: usize,
@@ -1487,6 +1549,32 @@ fn check_private_directory_capacity(
     item_kind: &str,
     plural_kind: &str,
 ) -> Result<()> {
+    if let Some(scan) = prepare_private_directory_capacity(
+        directory,
+        additional_files,
+        additional_bytes,
+        max_files,
+        max_bytes,
+        item_kind,
+        plural_kind,
+    )? {
+        scan.run()?;
+    }
+    Ok(())
+}
+
+// Small and non-Unix scans complete inline. A large scan can use threads
+// already needed to stage the next admission instead of starting another set.
+#[must_use = "a returned scan must finish before publication"]
+fn prepare_private_directory_capacity<'a>(
+    directory: &Path,
+    additional_files: usize,
+    additional_bytes: usize,
+    max_files: usize,
+    max_bytes: usize,
+    item_kind: &'a str,
+    plural_kind: &'a str,
+) -> Result<Option<ParallelCapacityCheck<'a>>> {
     let mut files = additional_files;
     let mut bytes = additional_bytes;
     #[cfg(unix)]
@@ -1544,94 +1632,38 @@ fn check_private_directory_capacity(
             }
         } else {
             let chunk_size = spans.len().div_ceil(workers);
-            let names_ref = names_buf.as_slice();
-            let dir_ref = &dir_fd;
-            let (counted_files, counted_bytes) =
-                std::thread::scope(|scope| -> Result<(usize, usize)> {
-                    let mut chunks = spans.chunks(chunk_size);
-                    let first_chunk = chunks.next().unwrap_or(&[]);
-                    let handles: Vec<_> = chunks
-                        .map(|chunk| {
-                            scope.spawn(move || -> Result<(usize, usize)> {
-                                let mut local_files = 0usize;
-                                let mut local_bytes = 0usize;
-                                for &(start, end) in chunk {
-                                    let name = CStr::from_bytes_with_nul(&names_ref[start..end])
-                                        .context("decode retained native-session entry name")?;
-                                    let len = inspect_private_directory_entry(
-                                        dir_ref.as_fd(),
-                                        name,
-                                        expected_uid,
-                                        item_kind,
-                                    )?;
-                                    local_files = local_files.saturating_add(1);
-                                    local_bytes = local_bytes.saturating_add(len);
-                                }
-                                Ok((local_files, local_bytes))
-                            })
-                        })
-                        .collect();
-
-                    let mut total_files = 0usize;
-                    let mut total_bytes = 0usize;
-                    let mut first_error: Option<anyhow::Error> = None;
-                    for &(start, end) in first_chunk {
-                        let name = match CStr::from_bytes_with_nul(&names_ref[start..end])
-                            .context("decode retained native-session entry name")
-                        {
-                            Ok(name) => name,
-                            Err(err) => {
-                                first_error = Some(err);
-                                break;
-                            }
-                        };
-                        match inspect_private_directory_entry(
-                            dir_ref.as_fd(),
+            return Ok(Some(ParallelCapacityCheck {
+                files: files.saturating_add(spans.len()),
+                workers,
+                additional_bytes,
+                max_files,
+                max_bytes,
+                item_kind,
+                plural_kind,
+                inspect: Box::new(move |index| {
+                    let from = index.saturating_mul(chunk_size);
+                    let to = from.saturating_add(chunk_size).min(spans.len());
+                    let chunk = spans
+                        .get(from..to)
+                        .context("invalid retained native-session capacity chunk")?;
+                    let mut total = 0usize;
+                    for &(start, end) in chunk {
+                        let raw = names_buf
+                            .get(start..end)
+                            .context("invalid retained native-session entry span")?;
+                        let name = CStr::from_bytes_with_nul(raw)
+                            .context("decode retained native-session entry name")?;
+                        let len = inspect_private_directory_entry(
+                            dir_fd.as_fd(),
                             name,
                             expected_uid,
                             item_kind,
-                        ) {
-                            Ok(len) => {
-                                total_files = total_files.saturating_add(1);
-                                total_bytes = total_bytes.saturating_add(len);
-                            }
-                            Err(err) => {
-                                first_error = Some(err);
-                                break;
-                            }
-                        }
+                        )?;
+                        total = total.saturating_add(len);
                     }
-                    for handle in handles {
-                        let worker_result = handle.join().unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!(
-                                "native-session capacity accounting thread panicked"
-                            ))
-                        });
-                        match worker_result {
-                            Ok((chunk_files, chunk_bytes)) => {
-                                total_files = total_files.saturating_add(chunk_files);
-                                total_bytes = total_bytes.saturating_add(chunk_bytes);
-                            }
-                            Err(err) => {
-                                if first_error.is_none() {
-                                    first_error = Some(err);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(err) = first_error {
-                        return Err(err);
-                    }
-                    Ok((total_files, total_bytes))
-                })?;
-            files = files.saturating_add(counted_files);
-            bytes = bytes.saturating_add(counted_bytes);
-            if files > max_files || bytes > max_bytes {
-                bail!(
-                    "native-session {item_kind} capacity exceeded: {files}/{max_files} retained \
-                     files, {bytes}/{max_bytes} bytes; refusing to discard retained {plural_kind}"
-                );
-            }
+                    Ok(total)
+                }),
+            }));
         }
     }
     #[cfg(not(unix))]
@@ -1656,7 +1688,7 @@ fn check_private_directory_capacity(
     if files > max_files || bytes > max_bytes {
         bail!("native-session {item_kind} capacity exceeded before retention");
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -2392,6 +2424,65 @@ fn sync_native_session_evidence_directories<'a>(
     std::fs::File::open(protected_root)?.sync_all()
 }
 
+// Each staging worker reports its share of a large scan before waiting for
+// permission to create a file. Dropping the senders on error or unwind wakes
+// every waiter without granting permission. Small scans need no channels.
+struct AdmissionStaging<'a> {
+    scan: Option<&'a ParallelCapacityCheck<'a>>,
+    workers: Vec<StagingWorker>,
+}
+
+struct StagingWorker {
+    bytes: std::sync::mpsc::Receiver<Result<usize>>,
+    start: std::sync::mpsc::SyncSender<()>,
+}
+
+impl<'a> AdmissionStaging<'a> {
+    fn new(scan: Option<&'a ParallelCapacityCheck<'a>>) -> Self {
+        Self {
+            scan,
+            workers: Vec::with_capacity(if scan.is_some() { 4 } else { 0 }),
+        }
+    }
+
+    fn worker(&mut self) -> impl FnOnce() -> Result<()> + Send + use<'a> {
+        let task = self.scan.map(|scan| {
+            let (send, bytes) = std::sync::mpsc::sync_channel(1);
+            let (start, wait) = std::sync::mpsc::sync_channel(1);
+            self.workers.push(StagingWorker { bytes, start });
+            (scan, self.workers.len(), send, wait)
+        });
+        move || {
+            if let Some((scan, index, send, wait)) = task {
+                if index < scan.workers {
+                    send.send(scan.chunk_bytes(index))
+                        .context("report native-session admission capacity")?;
+                }
+                wait.recv()
+                    .context("admission staging was not authorized")?;
+            }
+            Ok(())
+        }
+    }
+
+    fn authorize(self) -> Result<()> {
+        if let Some(scan) = self.scan {
+            scan.check(|index| match self.workers.get(index - 1) {
+                Some(worker) => worker
+                    .bytes
+                    .recv()
+                    .context("admission staging worker exited during capacity check")?,
+                // Repeated admissions may omit the capture or the journal.
+                None => scan.chunk_bytes(index),
+            })?;
+            for worker in self.workers {
+                worker.start.send(()).context("start admission staging")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Stage and durably flush pre-spawn admission artifacts (optionally including
 /// the freshly minted identity capture and pre-staged effect-journal header,
 /// plus the unpublished supervisor ownership lease) in parallel before
@@ -2432,7 +2523,7 @@ fn retain_pre_spawn_artifacts_with_root(
     .map_err(|_| anyhow::anyhow!("admission receipt signing panicked"))??;
     ensure_runtime_evidence_directory(&record_dir, true)?;
     let record_exists = validate_private_path_if_present(&record_path)?;
-    check_admission_record_capacity(
+    let capacity = prepare_private_directory_capacity(
         &record_dir,
         usize::from(!record_exists),
         if record_exists {
@@ -2442,15 +2533,20 @@ fn retain_pre_spawn_artifacts_with_root(
         },
         MAX_STORED_SESSIONS,
         MAX_RETAINED_ADMISSION_BYTES,
+        "admission record",
+        "admissions",
     )?;
 
     // Phase 1: Stage and `fsync` all pre-spawn temp files concurrently so ext4
     // jbd2 coalesces up to 5 file `fsync`s into one journal commit. No final
     // path is published yet.
     let (capture_stage, receipt_stage, journal_stage, lease_stage, record_stage) =
-        std::thread::scope(|scope| {
+        std::thread::scope(|scope| -> Result<_> {
+            let mut staging = AdmissionStaging::new(capacity.as_ref());
             let capture_handle = deferred_capture_bytes.map(|capture_bytes| {
+                let ready = staging.worker();
                 scope.spawn(|| -> Result<tempfile::NamedTempFile> {
+                    ready()?;
                     let mut staged = tempfile::NamedTempFile::new_in(&capture_dir)
                         .context("stage private runtime evidence identity capture")?;
                     validate_runtime_evidence_private_file_metadata(
@@ -2468,7 +2564,9 @@ fn retain_pre_spawn_artifacts_with_root(
                 })
             });
 
+            let ready = staging.worker();
             let receipt_handle = scope.spawn(|| -> Result<tempfile::NamedTempFile> {
+                ready()?;
                 ensure_runtime_evidence_directory(&receipt_dir, true)?;
                 let mut staged = tempfile::NamedTempFile::new_in(&receipt_dir)
                     .context("stage private native-session admission receipt")?;
@@ -2480,7 +2578,9 @@ fn retain_pre_spawn_artifacts_with_root(
             let journal_handle = if stage_journal {
                 let root_clone = root.clone();
                 let admission_sha256 = encoded.sha256.as_str();
+                let ready = staging.worker();
                 Some(scope.spawn(move || {
+                    ready()?;
                     super::native_session_journal::StagedNativeSessionEffectJournal::stage(
                         protected_root,
                         &admission.session_nonce,
@@ -2495,7 +2595,9 @@ fn retain_pre_spawn_artifacts_with_root(
 
             let lease_handle = {
                 let admission_sha256 = encoded.sha256.as_str();
+                let ready = staging.worker();
                 scope.spawn(move || {
+                    ready()?;
                     supervisor_lease::stage(
                         protected_root,
                         &supervisor_lease::Binding {
@@ -2508,6 +2610,7 @@ fn retain_pre_spawn_artifacts_with_root(
                 })
             };
 
+            staging.authorize()?;
             let record_result = (|| -> Result<Option<tempfile::NamedTempFile>> {
                 if record_exists {
                     Ok(None)
@@ -2536,14 +2639,15 @@ fn retain_pre_spawn_artifacts_with_root(
             let lease_result = lease_handle.join().unwrap_or_else(|_| {
                 Err(anyhow::anyhow!("supervisor lease staging thread panicked"))
             });
-            (
+            Ok((
                 capture_result,
                 receipt_result,
                 journal_result,
                 lease_result,
                 record_result,
-            )
-        });
+            ))
+        })?;
+    drop(capacity);
 
     let capture_staged = capture_stage.transpose()?;
     let receipt_staged = receipt_stage?;
@@ -10662,6 +10766,104 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn pre_spawn_publication_workers_check_every_chunk_before_staging_or_refusal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for background in [0, 2, 3, 4] {
+            for failure in [None, Some(0), Some(1), Some(3)] {
+                let inspected = AtomicUsize::new(0);
+                let scan = ParallelCapacityCheck {
+                    workers: 4,
+                    inspect: Box::new(|index| {
+                        assert_eq!(
+                            inspected.fetch_or(1 << index, Ordering::SeqCst) & (1 << index),
+                            0
+                        );
+                        if failure == Some(index) {
+                            if index == 1 {
+                                panic!("inspection interrupted");
+                            }
+                            bail!("refused entry in chunk {index}");
+                        }
+                        Ok(index + 1)
+                    }),
+                    files: 4,
+                    additional_bytes: 5,
+                    max_files: 4,
+                    max_bytes: 15,
+                    item_kind: "admission record",
+                    plural_kind: "admissions",
+                };
+                std::thread::scope(|scope| {
+                    let mut staging = AdmissionStaging::new(Some(&scan));
+                    let mut handles = Vec::new();
+                    let inspected = &inspected;
+                    for _ in 0..background {
+                        let ready = staging.worker();
+                        handles.push(scope.spawn(move || {
+                            ready()?;
+                            assert_eq!(inspected.load(Ordering::SeqCst), 0b1111);
+                            Ok::<_, anyhow::Error>(())
+                        }));
+                    }
+                    let result = staging.authorize();
+                    assert_eq!(inspected.load(Ordering::SeqCst), 0b1111);
+                    match failure {
+                        None => result.unwrap(),
+                        Some(1) => assert!(result.unwrap_err().to_string().contains("panicked")),
+                        Some(i) => assert_eq!(
+                            result.unwrap_err().to_string(),
+                            format!("refused entry in chunk {i}")
+                        ),
+                    }
+                    for handle in handles {
+                        assert_eq!(handle.join().unwrap().is_ok(), failure.is_none());
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn pre_spawn_publication_worker_disconnect_and_owner_unwind_release_waiters() {
+        let scan = ParallelCapacityCheck {
+            workers: 3,
+            inspect: Box::new(|_| Ok(0)),
+            files: 3,
+            additional_bytes: 0,
+            max_files: 3,
+            max_bytes: 0,
+            item_kind: "admission record",
+            plural_kind: "admissions",
+        };
+        std::thread::scope(|scope| {
+            let mut staging = AdmissionStaging::new(Some(&scan));
+            let waiting = scope.spawn(staging.worker());
+            drop(staging.worker());
+            let error = staging.authorize().unwrap_err();
+            assert!(error.to_string().contains("worker exited"));
+            assert!(waiting.join().unwrap().is_err());
+        });
+        std::thread::scope(|scope| {
+            let mut staging = AdmissionStaging::new(Some(&scan));
+            let waiting = scope.spawn(staging.worker());
+            // Same sender drop as unwinding after a failed thread launch.
+            drop(staging);
+            assert!(waiting.join().unwrap().is_err());
+        });
+    }
+
+    fn populate_admission_directory(directory: &Path) -> Vec<tempfile::TempPath> {
+        (0..140)
+            .map(|_| {
+                tempfile::NamedTempFile::new_in(directory)
+                    .unwrap()
+                    .into_temp_path()
+            })
+            .collect()
+    }
+
+    #[test]
     fn pre_spawn_publication_rejects_bad_signer_and_full_inventory_before_staging() {
         use super::super::native_session_journal::native_session_effect_journal_path;
 
@@ -10712,6 +10914,20 @@ mod tests {
         );
         check_absent();
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        // The large-directory path must reach the same decision before
+        // creating any files, even when four staging threads are waiting.
+        let retained = populate_admission_directory(&directory);
+        let error = try_sign(&trusted);
+        assert!(
+            error
+                .to_string()
+                .contains("admission record capacity exceeded")
+        );
+        check_absent();
+        assert_eq!(
+            std::fs::read_dir(&directory).unwrap().count(),
+            1 + retained.len()
+        );
         // A bad signer remains the first error if both preflight checks fail.
         let error = try_sign(&wrong_key);
         assert!(error.to_string().contains("signature verification failed"));
@@ -10804,6 +11020,55 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn pre_spawn_publication_large_inventory_reuses_exact_records_without_optional_stages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        let (admission, capture) = unpublished_fixture(&root, 114);
+        let encoded = EncodedAdmission::new(&admission).unwrap();
+        let signing =
+            load_runtime_evidence_product_root(&root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH))
+                .unwrap();
+        let verifying = signing.verifying_key();
+        let directory = root.join(ADMISSION_RECORD_DIRECTORY);
+        ensure_runtime_evidence_directory(&directory, true).unwrap();
+        let retained = populate_admission_directory(&directory);
+        let body = serde_json::to_vec(&capture).unwrap();
+        let (journal, lease) = retain_pre_spawn_artifacts_with_root(
+            &root,
+            &encoded,
+            &signing,
+            &verifying,
+            Some(&body),
+            true,
+        )
+        .unwrap();
+        assert!(journal.is_some());
+        drop((journal, lease));
+        let (journal, _lease) = retain_pre_spawn_artifacts_with_root(
+            &root, &encoded, &signing, &verifying, None, false,
+        )
+        .unwrap();
+        assert!(journal.is_none());
+        assert_eq!(
+            std::fs::read_dir(directory).unwrap().count(),
+            retained.len() + 1
+        );
+        assert_eq!(
+            std::fs::read(&admission.identity_capture_path).unwrap(),
+            body
+        );
+        let (record, receipt) =
+            read_retained_admission_record(&root, &admission.session_nonce, &verifying)
+                .unwrap()
+                .unwrap();
+        assert_eq!(record, admission);
+        assert_eq!(
+            receipt.admission_sha256,
+            admission_digest(&admission).unwrap()
+        );
     }
 
     #[test]
