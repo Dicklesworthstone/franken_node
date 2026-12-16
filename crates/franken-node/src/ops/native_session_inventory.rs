@@ -1479,12 +1479,82 @@ fn collect_private_directory_entry_names(
     })
 }
 
-// Keep the directory descriptor and enumerated names together in the
-// inspector. Neither the file count nor any size hint authorizes a write.
+#[derive(Default)]
+struct CapacityTotals {
+    files: usize,
+    bytes: usize,
+}
+
+// The ordinal identifies the failing batch, independently of which worker
+// happened to claim it. Always refuse publication on an incomplete inspection.
+type CapacityInspection = Result<CapacityTotals, (usize, anyhow::Error)>;
+
+#[cfg(target_os = "linux")]
+const CAPACITY_BATCH_BYTES: usize = 16 * 1024;
+
+#[cfg(target_os = "linux")]
+fn inspect_directory_batches(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    cursor: &std::sync::Mutex<Option<usize>>,
+    expected_uid: u32,
+    item_kind: &str,
+    plural_kind: &str,
+) -> CapacityInspection {
+    use rustix::fs::RawDir;
+
+    // All readers share one open file description. Serialize just the refill
+    // (one getdents64 call) and assignment of its ordinal. Each worker then
+    // checks the names directly in its own buffer while the next reader runs.
+    let mut buffer = [std::mem::MaybeUninit::uninit(); CAPACITY_BATCH_BYTES];
+    let mut reader = RawDir::new(dir_fd, &mut buffer);
+    let mut totals = CapacityTotals::default();
+    loop {
+        let (batch, first) = {
+            let mut next = cursor
+                .lock()
+                .map_err(|_| (0, anyhow::anyhow!("capacity scan cursor poisoned")))?;
+            let Some(batch) = *next else {
+                break;
+            };
+            let Some(first) = reader.next() else {
+                *next = None;
+                break;
+            };
+            *next = Some(batch.saturating_add(1));
+            (batch, first)
+        };
+        let mut entry = first;
+        loop {
+            let item = entry
+                .with_context(|| format!("enumerate retained native-session {plural_kind}"))
+                .map_err(|error| (batch, error))?;
+            let name = item.file_name();
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                let len = inspect_private_directory_entry(dir_fd, name, expected_uid, item_kind)
+                    .map_err(|error| (batch, error))?;
+                totals.files = totals.files.saturating_add(1);
+                totals.bytes = totals.bytes.saturating_add(len);
+            }
+            if reader.is_buffer_empty() {
+                break;
+            }
+            entry = reader.next().ok_or_else(|| {
+                (
+                    batch,
+                    anyhow::anyhow!("incomplete retained directory batch"),
+                )
+            })?;
+        }
+    }
+    Ok(totals)
+}
+
+// Keep the directory descriptor with its inspector. Neither the file count
+// nor any size hint authorizes a write.
 struct ParallelCapacityCheck<'a> {
     workers: usize,
-    inspect: Box<dyn Fn(usize) -> Result<usize> + Sync + std::panic::RefUnwindSafe + 'a>,
-    files: usize,
+    inspect: Box<dyn Fn(usize) -> CapacityInspection + Sync + std::panic::RefUnwindSafe + 'a>,
+    additional_files: usize,
     additional_bytes: usize,
     max_files: usize,
     max_bytes: usize,
@@ -1493,27 +1563,46 @@ struct ParallelCapacityCheck<'a> {
 }
 
 impl ParallelCapacityCheck<'_> {
-    fn chunk_bytes(&self, index: usize) -> Result<usize> {
-        std::panic::catch_unwind(|| (self.inspect)(index))
-            .map_err(|_| anyhow::anyhow!("native-session capacity accounting thread panicked"))?
+    fn inspect_chunk(&self, index: usize) -> CapacityInspection {
+        std::panic::catch_unwind(|| (self.inspect)(index)).unwrap_or_else(|_| {
+            Err((
+                index,
+                anyhow::anyhow!("native-session capacity accounting thread panicked"),
+            ))
+        })
     }
 
-    fn check(&self, mut background: impl FnMut(usize) -> Result<usize>) -> Result<()> {
-        let mut bytes = self
-            .chunk_bytes(0)
-            .map(|size| self.additional_bytes.saturating_add(size));
-        for index in 1..self.workers {
-            // Always consume every result. Report failures in enumeration order.
-            let chunk = background(index);
-            bytes = bytes.and_then(|total| chunk.map(|n| total.saturating_add(n)));
+    fn check(&self, mut background: impl FnMut(usize) -> Result<CapacityInspection>) -> Result<()> {
+        let mut bytes = self.additional_bytes;
+        let mut files = self.additional_files;
+        let mut failure = None;
+        for index in 0..self.workers {
+            let chunk = if index == 0 {
+                self.inspect_chunk(index)
+            } else {
+                background(index).unwrap_or_else(|error| Err((index, error)))
+            };
+            // Drain every worker, including when a later batch failed first.
+            match chunk {
+                Ok(totals) => {
+                    files = files.saturating_add(totals.files);
+                    bytes = bytes.saturating_add(totals.bytes);
+                }
+                Err((batch, error)) => {
+                    if failure.as_ref().is_none_or(|(first, _)| batch < *first) {
+                        failure = Some((batch, error));
+                    }
+                }
+            }
         }
-        let bytes = bytes?;
-        if self.files > self.max_files || bytes > self.max_bytes {
+        if let Some((_, error)) = failure {
+            return Err(error);
+        }
+        if files > self.max_files || bytes > self.max_bytes {
             bail!(
-                "native-session {} capacity exceeded: {}/{} retained \
+                "native-session {} capacity exceeded: {files}/{} retained \
                  files, {bytes}/{} bytes; refusing to discard retained {}",
                 self.item_kind,
-                self.files,
                 self.max_files,
                 self.max_bytes,
                 self.plural_kind
@@ -1522,10 +1611,11 @@ impl ParallelCapacityCheck<'_> {
         Ok(())
     }
 
-    fn run(&self) -> Result<()> {
+    fn run(self) -> Result<()> {
         std::thread::scope(|scope| {
+            let scan = &self;
             let handles: Vec<_> = (1..self.workers)
-                .map(|index| scope.spawn(move || self.chunk_bytes(index)))
+                .map(|index| scope.spawn(move || scan.inspect_chunk(index)))
                 .collect();
             let mut workers = handles.into_iter();
             self.check(|_| {
@@ -1535,7 +1625,7 @@ impl ParallelCapacityCheck<'_> {
                     .join()
                     .map_err(|_| {
                         anyhow::anyhow!("native-session capacity accounting thread panicked")
-                    })?
+                    })
             })
         })
     }
@@ -1599,19 +1689,47 @@ fn prepare_private_directory_capacity<'a>(
         {
             bail!("retained native-session {plural_kind} directory must be private and owned");
         }
-        let PrivateDirectoryEntryNames {
-            buf: names_buf,
-            spans,
-        } = collect_private_directory_entry_names(
-            dir_fd.as_fd(),
-            plural_kind,
-            usize::try_from(dir_stat.st_size).unwrap_or(0),
-        )?;
-        let workers = if spans.len() >= PARALLEL_CAPACITY_STAT_THRESHOLD {
+        let directory_bytes = usize::try_from(dir_stat.st_size).unwrap_or(0);
+        let worker_count = || {
             std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(1)
                 .clamp(1, MAX_PARALLEL_CAPACITY_STAT_WORKERS)
+        };
+        // Prefer static partitions when there may be too few batches to
+        // occupy the workers. Sparse directories can report a large size
+        // even when nearly empty. Both paths count actual entries to EOF.
+        #[cfg(target_os = "linux")]
+        if directory_bytes >= CAPACITY_BATCH_BYTES * MAX_PARALLEL_CAPACITY_STAT_WORKERS {
+            let workers = worker_count();
+            if workers > 1 {
+                let cursor = std::sync::Mutex::new(Some(0));
+                return Ok(Some(ParallelCapacityCheck {
+                    workers,
+                    additional_files,
+                    additional_bytes,
+                    max_files,
+                    max_bytes,
+                    item_kind,
+                    plural_kind,
+                    inspect: Box::new(move |_| {
+                        inspect_directory_batches(
+                            dir_fd.as_fd(),
+                            &cursor,
+                            expected_uid,
+                            item_kind,
+                            plural_kind,
+                        )
+                    }),
+                }));
+            }
+        }
+        let PrivateDirectoryEntryNames {
+            buf: names_buf,
+            spans,
+        } = collect_private_directory_entry_names(dir_fd.as_fd(), plural_kind, directory_bytes)?;
+        let workers = if spans.len() >= PARALLEL_CAPACITY_STAT_THRESHOLD {
+            worker_count()
         } else {
             1
         };
@@ -1633,37 +1751,41 @@ fn prepare_private_directory_capacity<'a>(
             }
         } else {
             let chunk_size = spans.len().div_ceil(workers);
+            let inspect = move |index: usize| -> Result<CapacityTotals> {
+                let from = index.saturating_mul(chunk_size);
+                let to = from.saturating_add(chunk_size).min(spans.len());
+                let chunk = spans
+                    .get(from..to)
+                    .context("invalid retained native-session capacity chunk")?;
+                let mut bytes = 0usize;
+                for &(start, end) in chunk {
+                    let raw = names_buf
+                        .get(start..end)
+                        .context("invalid retained native-session entry span")?;
+                    let name = CStr::from_bytes_with_nul(raw)
+                        .context("decode retained native-session entry name")?;
+                    let len = inspect_private_directory_entry(
+                        dir_fd.as_fd(),
+                        name,
+                        expected_uid,
+                        item_kind,
+                    )?;
+                    bytes = bytes.saturating_add(len);
+                }
+                Ok(CapacityTotals {
+                    files: chunk.len(),
+                    bytes,
+                })
+            };
             return Ok(Some(ParallelCapacityCheck {
-                files: files.saturating_add(spans.len()),
                 workers,
+                additional_files,
                 additional_bytes,
                 max_files,
                 max_bytes,
                 item_kind,
                 plural_kind,
-                inspect: Box::new(move |index| {
-                    let from = index.saturating_mul(chunk_size);
-                    let to = from.saturating_add(chunk_size).min(spans.len());
-                    let chunk = spans
-                        .get(from..to)
-                        .context("invalid retained native-session capacity chunk")?;
-                    let mut total = 0usize;
-                    for &(start, end) in chunk {
-                        let raw = names_buf
-                            .get(start..end)
-                            .context("invalid retained native-session entry span")?;
-                        let name = CStr::from_bytes_with_nul(raw)
-                            .context("decode retained native-session entry name")?;
-                        let len = inspect_private_directory_entry(
-                            dir_fd.as_fd(),
-                            name,
-                            expected_uid,
-                            item_kind,
-                        )?;
-                        total = total.saturating_add(len);
-                    }
-                    Ok(total)
-                }),
+                inspect: Box::new(move |index| inspect(index).map_err(|error| (index, error))),
             }));
         }
     }
@@ -2434,7 +2556,7 @@ struct AdmissionStaging<'a> {
 }
 
 struct StagingWorker {
-    bytes: std::sync::mpsc::Receiver<Result<usize>>,
+    inspection: std::sync::mpsc::Receiver<CapacityInspection>,
     start: std::sync::mpsc::SyncSender<()>,
 }
 
@@ -2448,15 +2570,15 @@ impl<'a> AdmissionStaging<'a> {
 
     fn worker(&mut self) -> impl FnOnce() -> Result<()> + Send + use<'a> {
         let task = self.scan.map(|scan| {
-            let (send, bytes) = std::sync::mpsc::sync_channel(1);
+            let (send, inspection) = std::sync::mpsc::sync_channel(1);
             let (start, wait) = std::sync::mpsc::sync_channel(1);
-            self.workers.push(StagingWorker { bytes, start });
+            self.workers.push(StagingWorker { inspection, start });
             (scan, self.workers.len(), send, wait)
         });
         move || {
             if let Some((scan, index, send, wait)) = task {
                 if index < scan.workers {
-                    send.send(scan.chunk_bytes(index))
+                    send.send(scan.inspect_chunk(index))
                         .context("report native-session admission capacity")?;
                 }
                 wait.recv()
@@ -2470,11 +2592,11 @@ impl<'a> AdmissionStaging<'a> {
         if let Some(scan) = self.scan {
             scan.check(|index| match self.workers.get(index - 1) {
                 Some(worker) => worker
-                    .bytes
+                    .inspection
                     .recv()
-                    .context("admission staging worker exited during capacity check")?,
+                    .context("admission staging worker exited during capacity check"),
                 // Repeated admissions may omit the capture or the journal.
-                None => scan.chunk_bytes(index),
+                None => Ok(scan.inspect_chunk(index)),
             })?;
             for worker in self.workers {
                 worker.start.send(()).context("start admission staging")?;
@@ -10767,11 +10889,14 @@ mod tests {
                             if index == 1 {
                                 panic!("inspection interrupted");
                             }
-                            bail!("refused entry in chunk {index}");
+                            return Err((index, anyhow::anyhow!("refused entry in chunk {index}")));
                         }
-                        Ok(index + 1)
+                        Ok(CapacityTotals {
+                            files: 1,
+                            bytes: index + 1,
+                        })
                     }),
-                    files: 4,
+                    additional_files: 0,
                     additional_bytes: 5,
                     max_files: 4,
                     max_bytes: 15,
@@ -10809,11 +10934,32 @@ mod tests {
     }
 
     #[test]
+    fn capacity_failure_order_follows_batch_assignment_instead_of_worker_index() {
+        let scan = ParallelCapacityCheck {
+            workers: 4,
+            inspect: Box::new(|index| {
+                let batch = [7, 5, 1, 3][index];
+                Err((batch, anyhow::anyhow!("invalid entry in batch {batch}")))
+            }),
+            additional_files: 0,
+            additional_bytes: 0,
+            max_files: 100,
+            max_bytes: 4096,
+            item_kind: "admission record",
+            plural_kind: "admissions",
+        };
+        assert_eq!(
+            scan.run().unwrap_err().to_string(),
+            "invalid entry in batch 1"
+        );
+    }
+
+    #[test]
     fn pre_spawn_publication_worker_disconnect_and_owner_unwind_release_waiters() {
         let scan = ParallelCapacityCheck {
             workers: 3,
-            inspect: Box::new(|_| Ok(0)),
-            files: 3,
+            inspect: Box::new(|_| Ok(CapacityTotals { files: 1, bytes: 0 })),
+            additional_files: 0,
             additional_bytes: 0,
             max_files: 3,
             max_bytes: 0,
@@ -12578,6 +12724,94 @@ mod tests {
         assert!(
             check_source_capsule_capacity(&dir, 0, 0, file_count + 10, total_bytes + 1024).is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_directory_capacity_streams_every_batch_and_refuses_a_late_unsafe_record() {
+        use std::ffi::OsStr;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("records");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Even a single-core test host must exercise multiple refills. Each
+        // file has a different length and a non-UTF8 component.
+        let count = 641;
+        let mut bytes = 0;
+        for i in 0..count {
+            let mut name = format!("signed-{i:04}-").into_bytes();
+            name.extend(std::iter::repeat_n(b'x', 128 + i % 64));
+            name.push(0xfe);
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(OsStr::from_bytes(&name)))
+                .unwrap();
+            file.set_len(i as u64).unwrap();
+            bytes += i;
+        }
+        let scan = |workers, max_files, max_bytes| {
+            let fd = std::fs::File::open(&dir).unwrap();
+            let cursor = std::sync::Mutex::new(Some(0));
+            let uid = rustix::process::geteuid().as_raw();
+            ParallelCapacityCheck {
+                workers,
+                inspect: Box::new(move |_| {
+                    inspect_directory_batches(
+                        fd.as_fd(),
+                        &cursor,
+                        uid,
+                        "admission record",
+                        "admissions",
+                    )
+                }),
+                additional_files: 1,
+                additional_bytes: 31,
+                max_files,
+                max_bytes,
+                item_kind: "admission record",
+                plural_kind: "admissions",
+            }
+            .run()
+        };
+        for workers in [1, 2, 4] {
+            scan(workers, count + 1, bytes + 31).unwrap();
+            for (limit, budget) in [(count, bytes + 31), (count + 1, bytes + 30)] {
+                let error = scan(workers, limit, budget).unwrap_err().to_string();
+                let expected = format!(
+                    "{}/{limit} retained files, {}/{budget} bytes",
+                    count + 1,
+                    bytes + 31
+                );
+                assert!(error.contains(&expected), "{error}");
+            }
+        }
+        check_admission_record_capacity(&dir, 1, 31, count + 1, bytes + 31).unwrap();
+        assert!(check_admission_record_capacity(&dir, 1, 31, count, bytes + 31).is_err());
+        assert!(check_source_capsule_capacity(&dir, 1, 31, count + 1, bytes + 30).is_err());
+
+        // Select by directory order. Creation order need not match getdents.
+        let last = std::fs::read_dir(&dir)
+            .unwrap()
+            .last()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::set_permissions(&last, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let error = scan(4, count + 1, bytes + 31).unwrap_err().to_string();
+        assert!(
+            error.contains("must not grant group or other access"),
+            "{error}"
+        );
+        std::fs::set_permissions(&last, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&last, temp.path().join("other-link")).unwrap();
+        let error = scan(4, count + 1, bytes + 31).unwrap_err().to_string();
+        assert!(error.contains("single link"), "{error}");
     }
 
     #[cfg(unix)]
