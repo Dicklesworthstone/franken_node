@@ -11,11 +11,11 @@ verifiers to replay detached-signature-bound capsules and reproduce claim verdic
 privileged internal access. The capsule schema and verification APIs must be
 stable and versioned.
 
-The standalone workspace crate `sdk/verifier` is structural-only. Its
-`sign_capsule` and `verify_signature` helpers provide deterministic structural
-signature digest binding for external tooling, but they are not the
-replacement-critical canonical verifier and must not be presented as detached
-cryptographic authority.
+In the standalone workspace crate `sdk/verifier`, `VerifierSdk::verify_claim`
+verifies Ed25519 signatures with a caller-supplied key. The SDK checks the
+signature before comparing the replay digest. For its separate capsule
+format, the connector reads the signer key from manifest metadata. A valid
+signature alone does not establish that the caller trusts the signer.
 
 The replacement-critical implementation surface is
 `connector::universal_verifier_sdk`. That module signs and verifies capsules

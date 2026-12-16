@@ -22,7 +22,7 @@
     "command": "python3 scripts/check_verifier_sdk_capsule.py --build-report --json",
     "exit_code": 0,
     "report_path": "artifacts/10.17/verifier_sdk_certification_report.json",
-    "passed_checks": 89,
+    "passed_checks": 90,
     "failed_checks": 0
   },
   "self_test": {
@@ -32,7 +32,7 @@
   "unit_tests": {
     "command": "python3 -m unittest tests/test_check_verifier_sdk_capsule.py",
     "exit_code": 0,
-    "passed_tests": 22,
+    "passed_tests": 25,
     "failed_tests": 0
   },
   "capsule_contract": {
@@ -40,7 +40,7 @@
     "no_privileged_access": true,
     "schema_versioned": true,
     "signature_bound": true,
-    "workspace_sdk_structural_only_posture_explicit": true,
+    "workspace_sdk_ed25519_posture_explicit": true,
     "connector_signature_authority_explicit": true,
     "workspace_manifest_binding_explicit": true
   },
@@ -97,8 +97,9 @@
     ]
   },
   "rust_tests": {
-    "universal_verifier_sdk": 54,
-    "sdk_verifier_facade": 53
+    "count_basis": "Rust test attributes in the checked source files, without compilation or execution",
+    "universal_verifier_sdk": 99,
+    "sdk_verifier_facade": 253
   },
   "security_hardening": {
     "xor_hash_replaced_with_sha256": true,
@@ -109,12 +110,12 @@
   },
   "notes": [
     "The connector universal_verifier_sdk module is the replacement-critical implementation and uses detached Ed25519 signatures over a canonical signing payload.",
-    "The sdk/verifier crate is a structural-only companion surface for external tooling and does not claim detached cryptographic verification authority.",
+    "In sdk/verifier, verify_claim passes the caller's verification key to capsule replay. Both signing and strict Ed25519 verification use the workspace signing payload.",
     "External verifiers can replay signed capsules without privileged access through connector::universal_verifier_sdk.",
     "The workspace replay-capsule contract now explicitly requires sha256-shaped expected_output_hash values, exact manifest.input_refs to replayed inputs binding, non-empty created_at metadata, and non-empty external verifier:// verifier identities.",
     "The bd-nbwo certification gate now fail-closes on those manifest-binding invariants in docs, code, and conformance artifacts.",
     "Schema version vsdk-v1.0 is stable and versioned.",
-    "54 inline Rust tests in the implementation, 49 across the SDK facade crate.",
+    "The source checks cover the connector and the SDK lib.rs and capsule.rs files. The Python verdict does not establish a Rust test result.",
     "SDK facade hardened: XOR hash -> SHA-256, pipe-delimited -> length-prefixed, != -> ct_eq.",
     "6 adversarial regression tests: collision resistance, cross-claim replay, payload swap, forged sig."
   ]

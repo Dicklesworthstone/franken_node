@@ -132,19 +132,20 @@ class TestCapsuleContract(unittest.TestCase):
         self.assertTrue(contract["no_privileged_access"])
         self.assertTrue(contract["schema_versioned"])
         self.assertTrue(contract["signature_bound"])
-        self.assertTrue(contract["workspace_sdk_structural_only_posture_explicit"])
+        self.assertTrue(contract["workspace_sdk_ed25519_posture_explicit"])
         self.assertTrue(contract["connector_signature_authority_explicit"])
         self.assertTrue(contract["workspace_manifest_binding_explicit"])
 
     def test_doc_and_metadata_checks_present(self):
         result = mod.run_all()
         check_names = {check["check"] for check in result["checks"]}
-        self.assertIn("Public docs distinguish structural-only workspace SDK", check_names)
+        self.assertIn("Public docs distinguish the two verification key sources", check_names)
+        self.assertIn("Connector replay checks the canonical signature", check_names)
         self.assertIn(
             "Public docs describe connector detached Ed25519 signature authority",
             check_names,
         )
-        self.assertIn("SDK package metadata marks structural-only posture", check_names)
+        self.assertIn("SDK package declares Ed25519 verification", check_names)
         self.assertIn("SDK package metadata avoids signed-capsule overclaim", check_names)
         self.assertIn("Public docs pin sha256-shaped expected_output_hash", check_names)
         self.assertIn("Public docs pin exact input_refs to inputs binding", check_names)
@@ -167,18 +168,65 @@ class TestCapsuleContract(unittest.TestCase):
             check_names,
         )
 
-    def test_structural_only_contract_fails_closed_when_required_check_missing(self):
+    def test_signature_contract_refuses_absent_duplicate_or_untyped_evidence(self):
         baseline = mod.run_all_checks()
-        mutated_checks = [
-            check
-            for check in baseline
-            if check["check"] != "Workspace SDK structural-only posture explicit"
-        ]
+        name = "Workspace SDK passes the caller key to replay"
+        others = [check for check in baseline if check["check"] != name]
+        self.assertEqual(len(others), len(baseline) - 1)
+        for statuses in ([], [False, True], [True, True], ["false"], [1]):
+            with self.subTest(statuses=statuses):
+                checks = others + [{"check": name, "passed": value, "detail": ""} for value in statuses]
+                with mock.patch.object(mod, "run_all_checks", return_value=checks):
+                    result = mod.run_all()
+                self.assertEqual(result["verdict"], "FAIL")
+                contract = result["capsule_contract"]
+                self.assertFalse(contract["workspace_sdk_ed25519_posture_explicit"])
+                self.assertFalse(contract["signature_bound"])
 
-        with mock.patch.object(mod, "run_all_checks", return_value=mutated_checks):
-            contract = mod.run_all()["capsule_contract"]
+    def test_workspace_replay_requires_production_signing_and_strict_verification(self):
+        source = mod.SDK_CAPSULE_FILE.read_text(encoding="utf-8")
+        for original, changed in (
+            ("signing_key.sign(&payload)", "signing_key.sign(&[])"),
+            (".verify_strict(&payload, &signature)", ".verify(&payload, &signature)"),
+            ("signature_bytes.len() != 64", "signature_bytes.len() < 64"),
+            ("verify_signature(verifying_key, capsule)?;", "/* verify_signature(verifying_key, capsule)?; */"),
+            ("verify_signature(verifying_key, capsule)?;", "let _ = verify_signature(verifying_key, capsule);"),
+        ):
+            with self.subTest(change=changed):
+                self.assertIn(original, source)
+                self.assertFalse(mod._workspace_signature_path(source.replace(original, changed)))
 
-        self.assertFalse(contract["workspace_sdk_structural_only_posture_explicit"])
+    def test_workspace_and_connector_key_paths_are_independently_required(self):
+        read = mod._read
+        for path, target, key in (
+            (mod.SDK_MOD_FILE, "capsule::replay(verifying_key, claim,", "workspace_sdk_ed25519_posture_explicit"),
+            (mod.IMPL_FILE, "verify_capsule_signature(capsule)?;", "connector_signature_authority_explicit"),
+        ):
+            with self.subTest(source=path.name):
+                source = read(path)
+                self.assertIn(target, source)
+                changed = source.replace(target, f"/* {target} */")
+                with mock.patch.object(mod, "_read", lambda p: changed if p == path else read(p)):
+                    result = mod.run_all()
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertFalse(result["capsule_contract"][key])
+                self.assertFalse(result["capsule_contract"]["signature_bound"])
+
+    def test_missing_dependency_or_obsolete_docs_do_not_certify_the_sdk(self):
+        read = mod._read
+        for path, original, changed in (
+            (mod.SDK_CARGO_FILE, "ed25519-dalek =", "# ed25519-dalek ="),
+            (mod.SPEC_FILE, "a caller-supplied key", "an embedded key"),
+            (mod.CONTRACT_FILE, "the connector reads the signer key", "the API reads the key"),
+        ):
+            with self.subTest(source=path.name):
+                source = read(path)
+                self.assertIn(original, source)
+                text = source.replace(original, changed)
+                with mock.patch.object(mod, "_read", lambda p: text if p == path else read(p)):
+                    result = mod.run_all()
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertFalse(result["capsule_contract"]["workspace_sdk_ed25519_posture_explicit"])
 
     def test_connector_authority_contract_fails_closed_when_required_check_missing(self):
         baseline = mod.run_all_checks()

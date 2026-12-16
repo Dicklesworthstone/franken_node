@@ -12,9 +12,9 @@ and verification APIs are stable and versioned.
 
 The replacement-critical implementation surface is
 `connector::universal_verifier_sdk`, which uses detached Ed25519 signatures
-over a canonical signing payload. The standalone workspace crate
-`sdk/verifier` remains structural-only and is documented as a companion
-tooling surface rather than detached cryptographic authority.
+over a canonical signing payload and reads the signer key from manifest
+metadata. The standalone workspace crate `sdk/verifier` verifies a separate
+signing payload with the key that the caller passes to `verify_claim`.
 
 The workspace replay-capsule companion contract now explicitly requires
 sha256-shaped `expected_output_hash` values and exact `manifest.input_refs`
@@ -108,10 +108,10 @@ The SDK facade crate was hardened to eliminate three security bugs:
 | Delimiter collision | Pipe-delimited field concatenation | Length-prefixed encoding |
 | Timing attack | `!=` string comparison | `ct_eq` via `subtle::ConstantTimeEq` |
 
-The SDK facade is now a proper Cargo crate (`frankenengine-verifier-sdk`) added to the
-workspace, with `sha2`, `hex`, and `subtle` dependencies. 6 adversarial regression tests
-cover: XOR collision resistance, delimiter collision, payload-input confusion, forged
-same-length signatures, payload swap under reused signature, and cross-claim replay.
+The SDK crate (`frankenengine-verifier-sdk`) uses `ed25519-dalek`, `sha2`,
+`hex`, and `subtle`. Regression tests cover XOR collisions, delimiter
+collisions, payload and input confusion, same-length signature replacement,
+payload swaps, and cross-claim replay.
 
 The public certification surface was also tightened so `bd-nbwo` fails closed
 if docs/code/conformance drift away from these workspace manifest-binding
@@ -124,12 +124,13 @@ invariants:
 
 ## Verification
 
-- Check script: `scripts/check_verifier_sdk_capsule.py` -- 89/89 checks PASS
+- Check script: `scripts/check_verifier_sdk_capsule.py` -- 90/90 checks PASS
 - Self-test: 15/15 checks PASS
-- Unit tests: `tests/test_check_verifier_sdk_capsule.py` -- 22/22 tests PASS
-- Rust unit tests: 54 inline tests in implementation, 53 across the SDK facade crate
-- Clippy: 0 warnings with `-D warnings`
-- All types are Send + Sync, serde-serializable, BTreeMap for determinism
+- Unit tests: `tests/test_check_verifier_sdk_capsule.py` -- 25/25 tests PASS
+
+The checker counts 99 Rust test attributes in the connector and 253 in
+the SDK's `lib.rs` and `capsule.rs`. Its verdict covers source and artifact
+checks. Rust execution and warnings-denied Clippy require separate runs.
 
 ## Relationship to Existing Code
 
@@ -138,7 +139,6 @@ Section 10.12) with universally accessible capsule replay. Where bd-3c2 provides
 claim/evidence/bundle verification primitives, bd-nbwo adds detached-signature-
 bound replay capsules, verification sessions, and a stable external API surface.
 
-The workspace `sdk/verifier` crate stays in the repo as a structural-only
-companion package for deterministic schema/replay tooling. It is explicitly not
-the replacement-critical canonical verifier, which prevents the docs and
-package metadata from overstating the trust posture of that helper surface.
+The connector remains the canonical product verifier. The standalone SDK
+checks the supplied key and capsule signature before comparing the replay
+digest. Each caller establishes trust in its signer independently.

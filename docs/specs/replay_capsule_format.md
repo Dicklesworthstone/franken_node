@@ -18,10 +18,12 @@ and verifies capsules with detached Ed25519 signatures over a canonical signing
 payload that binds manifest fields, metadata, payload bytes, and ordered
 inputs.
 
-The standalone workspace crate `sdk/verifier` is structural-only. It exposes
-deterministic schema, replay, and integrity digest helpers for
-external tooling, but it is not the replacement-critical canonical verifier and
-does not claim detached cryptographic verification authority.
+In the standalone workspace crate `sdk/verifier`, `VerifierSdk::verify_claim`
+verifies Ed25519 signatures with a caller-supplied key. For its own capsule
+format, the connector reads the signer key from manifest metadata. The two
+formats use distinct signing payloads. Callers must establish trust in the
+signer independently. A matching replay digest alone cannot authenticate a
+capsule.
 
 ## Capsule Format
 

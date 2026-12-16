@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts.lib.rust_checks import has_root_item, root_body
 from scripts.lib.test_logger import configure_test_logging
 
 
@@ -147,12 +150,69 @@ def _check(name: str, ok: bool, detail: str = "") -> dict:
 
 def _required_checks_pass(checks: list[dict], required_names: set[str]) -> bool:
     """Fail closed when any required check is missing or failing."""
-    passed_by_name = {
-        check.get("check"): bool(check.get("passed"))
-        for check in checks
-        if isinstance(check.get("check"), str)
-    }
-    return all(passed_by_name.get(name) is True for name in required_names)
+    remaining = required_names.copy()
+    for check in checks:
+        name = check.get("check")
+        if isinstance(name, str) and name in required_names:
+            if name not in remaining or check.get("passed") is not True:
+                return False
+            remaining.remove(name)
+    return not remaining
+
+
+def _function(source: str, name: str) -> str:
+    """Inspect production functions, excluding comments, strings and test modules."""
+    body = root_body(source, rf"\bpub\s+fn\s+{name}\s*\([^{{}};]*\)[^{{}};]*")
+    return "".join(body.split())
+
+
+def _workspace_posture(source: str, rule: str) -> bool:
+    def declared(name: str, value: str) -> bool:
+        literal = json.dumps(value)
+        return has_root_item(
+            source,
+            rf"^\s*pub\s+const\s+{name}\s*:\s*&str\s*=\s*{re.escape(literal)}\s*;",
+            literal,
+        )
+
+    return (
+        declared("CRYPTOGRAPHIC_SECURITY_POSTURE", "cryptographic_ed25519_authenticated")
+        and declared("STRUCTURAL_ONLY_RULE_ID", f"VERIFIER_SHORTCUT_GUARD::{rule}")
+    )
+
+
+def _workspace_signature_path(source: str) -> bool:
+    sign = _function(source, "sign_capsule")
+    verify = _function(source, "verify_signature")
+    replay = _function(source, "replay")
+    payload = "letpayload=ed25519_capsule_signature_payload(capsule);"
+    return (
+        payload + "letsignature=signing_key.sign(&payload);" in sign
+        and "capsule.signature=hex::encode(signature.to_bytes());" in sign
+        and "hex::decode(&capsule.signature)" in verify
+        and "signature_bytes.len()!=64" in verify
+        and verify.endswith(
+            payload + "verifying_key.verify_strict(&payload,&signature)"
+            ".map_err(|_|CapsuleError::Ed25519SignatureInvalid)"
+        )
+        and "verify_signature(verifying_key,capsule)?;validate_declared_input_refs(capsule)?;" in replay
+        and replay.index("verify_signature(") < replay.find("compute_replay_hash(")
+    )
+
+
+def _connector_signature_path(source: str) -> bool:
+    sign = _function(source, "sign_capsule")
+    verify = _function(source, "verify_capsule_signature")
+    replay = _function(source, "replay_capsule")
+    payload = "letpayload=canonical_capsule_signature_payload(capsule);"
+    return (
+        payload in sign and "signing_key.sign(&payload)" in sign
+        and "letsigner_public_key=capsule_signer_public_key(capsule)?;" in verify
+        and payload in verify
+        and "verify_ed25519_signature_hex(signer_public_key,&payload,&capsule.signature,).is_err()" in verify
+        and "returnErr(VsdkError::SignatureMismatch" in verify
+        and "verify_capsule_signature(capsule)?;" in replay
+    )
 
 
 def _parse_json_document(raw: str) -> dict:
@@ -253,27 +313,21 @@ def run_all_checks() -> list[dict]:
     evidence_doc = _parse_json_document(_read(EVIDENCE_FILE))
     summary_src = _read(SUMMARY_FILE)
 
+    verify_claim = _function(root_body(sdk_mod_src, r"impl\s+VerifierSdk"), "verify_claim")
     workspace_sdk_posture_explicit = (
-        'pub const STRUCTURAL_ONLY_SECURITY_POSTURE: &str = "structural_only_not_replacement_critical";'
-        in sdk_mod_src
-        and 'pub const STRUCTURAL_ONLY_RULE_ID: &str = "VERIFIER_SHORTCUT_GUARD::WORKSPACE_VERIFIER_SDK";'
-        in sdk_mod_src
+        _workspace_posture(sdk_mod_src, "WORKSPACE_VERIFIER_SDK")
+        and "letreplay=capsule::replay(verifying_key,claim,&self.verifier_identity)?;" in verify_claim
     )
     workspace_capsule_posture_explicit = (
-        'pub const STRUCTURAL_ONLY_SECURITY_POSTURE: &str = "structural_only_not_replacement_critical";'
-        in sdk_capsule_src
-        and 'pub const STRUCTURAL_ONLY_RULE_ID: &str = "VERIFIER_SHORTCUT_GUARD::WORKSPACE_REPLAY_CAPSULE";'
-        in sdk_capsule_src
-        and "structural signature digest" in sdk_capsule_src
+        _workspace_posture(sdk_capsule_src, "WORKSPACE_REPLAY_CAPSULE")
+        and _workspace_signature_path(sdk_capsule_src)
     )
-    workspace_docs_structural_only = all(
-        marker in sdk_doc_src
-        for marker in (
-            "The standalone workspace crate `sdk/verifier` is structural-only.",
-            "structural signature digest helpers",
-            "not the replacement-critical canonical verifier",
-            "does not claim detached cryptographic verification authority",
-        )
+    workspace_docs_key_sources = all(
+        "`sdk/verifier`" in doc
+        and "`VerifierSdk::verify_claim` verifies Ed25519 signatures with a caller-supplied key" in doc
+        and "the connector reads the signer key from manifest metadata" in doc
+        and "structural-only" not in doc
+        for doc in (spec_doc, contract_doc)
     )
     connector_docs_detached_signature_authority = all(
         marker in sdk_doc_src
@@ -303,9 +357,18 @@ def run_all_checks() -> list[dict]:
             "must use the external `verifier://` scheme",
         )
     )
-    workspace_metadata_structural_only = (
-        'description = "Structural-only verifier SDK for replaying structurally bound capsules and reproducing claim verdicts"'
-        in sdk_cargo_src
+    try:
+        manifest = tomllib.loads(sdk_cargo_src)
+    except tomllib.TOMLDecodeError:
+        manifest = {}
+    package = manifest.get("package")
+    dependencies = manifest.get("dependencies")
+    workspace_metadata_ed25519 = (
+        isinstance(package, dict)
+        and package.get("description")
+        == "Verifier SDK for replaying bundles, checking canonical hashes, and verifying Ed25519 signatures"
+        and isinstance(dependencies, dict)
+        and "ed25519-dalek" in dependencies
     )
     workspace_metadata_avoid_overclaim = all(
         marker not in sdk_cargo_src
@@ -350,27 +413,33 @@ def run_all_checks() -> list[dict]:
         checks.append(_check(f"Invariant {inv}", found, inv))
 
     checks.append(_check(
-        "Workspace SDK structural-only posture explicit",
+        "Workspace SDK passes the caller key to replay",
         workspace_sdk_posture_explicit,
-        "sdk/verifier/src/lib.rs structural-only posture markers",
+        "VerifierSdk::verify_claim propagates replay errors and the caller key",
     ))
 
     checks.append(_check(
-        "Workspace replay capsule structural-only posture explicit",
+        "Workspace replay verifies Ed25519 before comparing content",
         workspace_capsule_posture_explicit,
-        "sdk/verifier/src/capsule.rs structural-only posture markers",
+        "Workspace signing and strict verification use the same capsule payload",
     ))
 
     checks.append(_check(
-        "Public docs distinguish structural-only workspace SDK",
-        workspace_docs_structural_only,
-        "replay capsule spec and bd-nbwo contract describe the structural-only workspace companion",
+        "Public docs distinguish the two verification key sources",
+        workspace_docs_key_sources,
+        "Both documents distinguish the SDK caller key from the connector manifest key",
+    ))
+
+    checks.append(_check(
+        "Connector replay checks the canonical signature",
+        _connector_signature_path(impl_src),
+        "The connector checks its canonical payload against the manifest signer before replay",
     ))
 
     checks.append(_check(
         "Public docs describe connector detached Ed25519 signature authority",
         connector_docs_detached_signature_authority,
-            "replay capsule spec and bd-nbwo contract describe detached Ed25519 signatures over the canonical signing payload",
+        "replay capsule spec and bd-nbwo contract describe detached Ed25519 signatures over the canonical signing payload",
     ))
 
     checks.append(_check(
@@ -392,9 +461,9 @@ def run_all_checks() -> list[dict]:
     ))
 
     checks.append(_check(
-        "SDK package metadata marks structural-only posture",
-        workspace_metadata_structural_only,
-        "sdk/verifier/Cargo.toml description aligns with structural-only posture",
+        "SDK package declares Ed25519 verification",
+        workspace_metadata_ed25519,
+        "The package description and dependency table both declare Ed25519",
     ))
 
     checks.append(_check(
@@ -579,16 +648,9 @@ def run_all_checks() -> list[dict]:
 
     # -- Evidence and summary ------------------------------------------------
 
-    evidence_pass = False
-    if EVIDENCE_FILE.exists():
-        try:
-            ev = json.loads(EVIDENCE_FILE.read_text(encoding="utf-8"))
-            evidence_pass = ev.get("verdict") == "PASS"
-        except (json.JSONDecodeError, OSError):
-            pass
     checks.append(_check(
         "Evidence exists with PASS verdict",
-        evidence_pass,
+        evidence_doc.get("verdict") == "PASS",
         str(EVIDENCE_FILE),
     ))
 
@@ -613,7 +675,18 @@ def run_all_checks() -> list[dict]:
 def run_all() -> dict:
     """Run all checks and return structured result."""
     checks = run_all_checks()
-    passed = sum(1 for c in checks if c["passed"])
+    signature_bound = _required_checks_pass(
+        checks,
+        {
+            "Workspace SDK passes the caller key to replay",
+            "Workspace replay verifies Ed25519 before comparing content",
+            "Connector replay checks the canonical signature",
+            "ReplayCapsule has signature field",
+        },
+    )
+    if not signature_bound and all(c.get("passed") is True for c in checks):
+        checks = [*checks, _check("Signature evidence is complete and unique", False)]
+    passed = sum(1 for c in checks if c.get("passed") is True)
     failed = len(checks) - passed
     verdict = "PASS" if failed == 0 else "FAIL"
 
@@ -627,7 +700,7 @@ def run_all() -> dict:
         f"Verdict: {verdict}",
     ]
     if failed > 0:
-        failing = [c for c in checks if not c["passed"]]
+        failing = [c for c in checks if c.get("passed") is not True]
         for c in failing[:5]:
             summary_lines.append(f"  FAIL: {c['check']}: {c['detail']}")
 
@@ -654,20 +727,23 @@ def run_all() -> dict:
                 },
             ),
             "schema_versioned": True,
-            "signature_bound": True,
-            "workspace_sdk_structural_only_posture_explicit": _required_checks_pass(
+            "signature_bound": signature_bound,
+            "workspace_sdk_ed25519_posture_explicit": _required_checks_pass(
                 checks,
                 {
-                    "Workspace SDK structural-only posture explicit",
-                    "Workspace replay capsule structural-only posture explicit",
-                    "Public docs distinguish structural-only workspace SDK",
-                    "SDK package metadata marks structural-only posture",
+                    "Workspace SDK passes the caller key to replay",
+                    "Workspace replay verifies Ed25519 before comparing content",
+                    "Public docs distinguish the two verification key sources",
+                    "SDK package declares Ed25519 verification",
                     "SDK package metadata avoids signed-capsule overclaim",
                 },
             ),
             "connector_signature_authority_explicit": _required_checks_pass(
                 checks,
-                {"Public docs describe connector detached Ed25519 signature authority"},
+                {
+                    "Public docs describe connector detached Ed25519 signature authority",
+                    "Connector replay checks the canonical signature",
+                },
             ),
             "workspace_manifest_binding_explicit": _required_checks_pass(
                 checks,
