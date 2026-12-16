@@ -10,10 +10,12 @@
       "plane": "presentation",
       "mandatory_modules": [
         "crates/franken-node/src/cli.rs",
+        "crates/franken-node/src/cli_handlers/shared.rs",
         "crates/franken-node/src/tools/operator_screens.rs"
       ],
       "should_use_modules": [
         "crates/franken-node/src/main.rs",
+        "crates/franken-node/src/cli_handlers/**",
         "crates/franken-node/src/product_cli.rs",
         "crates/franken-node/src/trust_observe_cli.rs",
         "crates/franken-node/src/operator_json_contracts.rs",
@@ -76,6 +78,7 @@
       ],
       "should_use_modules": [
         "crates/franken-node/src/main.rs",
+        "crates/franken-node/src/cli_handlers/**",
         "crates/franken-node/src/runtime/**",
         "crates/franken-node/src/supply_chain/**",
         "crates/franken-node/src/remote/**",
@@ -134,6 +137,7 @@
       ],
       "should_use_modules": [
         "crates/franken-node/src/main.rs",
+        "crates/franken-node/src/cli_handlers/**",
         "crates/franken-node/src/cli.rs",
         "crates/franken-node/src/operator_json_contracts.rs",
         "crates/franken-node/src/trust_observe_cli.rs",
@@ -186,6 +190,7 @@
       ],
       "should_use_modules": [
         "crates/franken-node/src/main.rs",
+        "crates/franken-node/src/cli_handlers/**",
         "crates/franken-node/src/connector/**",
         "crates/franken-node/src/control_plane/**",
         "crates/franken-node/src/policy/**",
@@ -272,6 +277,6 @@
   "metadata": {
     "schema_version": "1.0.0",
     "created_at": "2026-12-13T00:00:00Z",
-    "policy_hash": "sha256:15f2f907bf40c1a4f6e1197f6c638c1abaf2db494978df7915d2b9e1c152eb3a"
+    "policy_hash": "sha256:12e038495a930a8b8605424cae42fa70dc15bcd12ff1b1680cfe86ccef447e03"
   }
 }

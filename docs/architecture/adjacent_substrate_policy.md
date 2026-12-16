@@ -33,9 +33,10 @@ At minimum, policy classification covers:
 - `crates/franken-node/src/security/`
 - `crates/franken-node/src/supply_chain/`
 - `crates/franken-node/src/cli.rs`
+- `crates/franken-node/src/cli_handlers/`
 - `crates/franken-node/src/config.rs`
 
-The sidecar manifest explicitly enumerates the complete `crates/franken-node/src/**/*.rs` inventory (539 source files across 40 directories, including `api/`, `atc/`, `bin/`, `claims/`, `config/`, `crypto/`, `dgis/`, `encoding/`, `extensions/`, `federation/`, `migration/`, `observability/`, `ops/`, `perf/`, `policy/`, `registry/`, `remote/`, `repair/`, `replay/`, `sdk/`, `storage/`, `test_strategies/`, `testing/`, `tools/`, `vef/`, `verifier_economy/`, and top-level files).
+The dependency matrix inventories 575 Rust source files and 41 directories including the module root. The CLI handlers extracted from `main.rs` retain its `should_use` tier on all four planes. The shared renderer in `cli_handlers/shared.rs` directly uses the frankentui buffer, so its presentation binding is `mandatory`. A handler that delegates work to a domain module uses the rationale in its file-level matrix entry.
 
 ### Prohibition On Blanket Catch-All Wildcards
 
@@ -119,6 +120,6 @@ Required waiver metadata fields:
       "plane": "service"
     }
   ],
-  "policy_hash": "sha256:15f2f907bf40c1a4f6e1197f6c638c1abaf2db494978df7915d2b9e1c152eb3a"
+  "policy_hash": "sha256:12e038495a930a8b8605424cae42fa70dc15bcd12ff1b1680cfe86ccef447e03"
 }
 <!-- POLICY_CONTRACT_END -->

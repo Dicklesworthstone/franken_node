@@ -54,6 +54,10 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(payload["bead_id"], "bd-2owx")
         self.assertEqual(payload["section"], "10.16")
         self.assertEqual(payload["verdict"], "PASS")
+        self.assertIn(
+            "matrix_tiers_reconciled",
+            {check["check"] for check in payload["checks"] if check["pass"]},
+        )
 
     def test_self_test_cli(self):
         proc = run_script("--self-test")
@@ -182,6 +186,55 @@ class TestContractConsistency(unittest.TestCase):
         errors = mod.validate_exception_governance(tampered)
         self.assertTrue(any("owner" in err for err in errors))
         self.assertTrue(any("expiry" in err for err in errors))
+
+    def test_extracted_cli_keeps_dispatch_policy_and_mandatory_renderer(self):
+        root = "crates/franken-node/src"
+        handlers = [
+            path for path in mod.list_source_modules(root)
+            if path.startswith(f"{root}/cli_handlers/")
+        ]
+        self.assertIn(f"{root}/cli_handlers/shared.rs", handlers)
+        self.assertIn(f"{root}/cli_handlers/run.rs", handlers)
+        for substrate in self.manifest["substrates"]:
+            main, _ = mod.classify_module(f"{root}/main.rs", substrate)
+            self.assertEqual(main, "should_use_modules")
+            for path in handlers:
+                renderer = substrate["name"] == "frankentui" and path.endswith("/shared.rs")
+                tier, _ = mod.classify_module(path, substrate)
+                self.assertEqual(tier, "mandatory_modules" if renderer else main, path)
+
+    def test_matrix_rejects_rehashed_binding_and_inventory_drift(self):
+        from scripts.check_substrate_dependency_map import compute_map_digest
+
+        matrix = json.loads(mod.MATRIX_PATH.read_text(encoding="utf-8"))
+        modules = mod.list_source_modules(self.manifest["module_root"])
+        assignments, unmapped = mod.classify_modules(modules, self.manifest["substrates"])
+        self.assertEqual(unmapped, [])
+        target = "crates/franken-node/src/cli_handlers/shared.rs"
+        index = next(i for i, row in enumerate(matrix["modules"]) if row["path"] == target)
+        stale = dict(matrix, map_digest="sha256:" + "0" * 64)
+        self.assertIn("digest mismatch", str(mod.matrix_tier_errors(stale, modules, assignments)))
+        for fault in ("missing file", "duplicate file", "missing binding", "duplicate binding", "demotion"):
+            with self.subTest(fault=fault):
+                damaged = copy.deepcopy(matrix)
+                rows = damaged["modules"]
+                bindings = rows[index]["substrates"]
+                presentation = next(b for b in bindings if b["name"] == "frankentui")
+                if fault == "missing file":
+                    rows.pop(index)
+                elif fault == "duplicate file":
+                    rows.append(rows[index])
+                elif fault == "missing binding":
+                    bindings.remove(presentation)
+                elif fault == "duplicate binding":
+                    bindings.append(presentation)
+                else:
+                    presentation["integration_type"] = "should_use"
+                damaged["map_digest"] = compute_map_digest(damaged)
+                errors = mod.matrix_tier_errors(damaged, modules, assignments)
+                self.assertTrue(any(target in error for error in errors), errors)
+                if "binding" in fault or fault == "demotion":
+                    self.assertTrue(any("frankentui" in error for error in errors), errors)
 
     def test_matrix_tiers_reconciled_with_policy_manifest(self):
         matrix_path = ROOT / "artifacts" / "10.16" / "substrate_dependency_matrix.json"

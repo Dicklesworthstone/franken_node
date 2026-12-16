@@ -25,6 +25,7 @@ TITLE = (
 
 POLICY_PATH = ROOT / "docs" / "architecture" / "adjacent_substrate_policy.md"
 MANIFEST_PATH = ROOT / "artifacts" / "10.16" / "adjacent_substrate_policy_manifest.json"
+MATRIX_PATH = ROOT / "artifacts" / "10.16" / "substrate_dependency_matrix.json"
 EVIDENCE_PATH = (
     ROOT / "artifacts" / "section_10_16" / BEAD_ID / "verification_evidence.json"
 )
@@ -54,6 +55,7 @@ REQUIRED_SCOPE_PATHS = [
     "crates/franken-node/src/security/",
     "crates/franken-node/src/supply_chain/",
     "crates/franken-node/src/cli.rs",
+    "crates/franken-node/src/cli_handlers/",
     "crates/franken-node/src/config.rs",
 ]
 REQUIRED_WAIVER_FIELDS = ["risk_analysis", "scope", "owner_signoff", "expiry"]
@@ -283,6 +285,49 @@ def classify_modules(
     return assignments, unmapped
 
 
+def matrix_tier_errors(
+    matrix: dict[str, Any] | None,
+    modules: list[str],
+    assignments: dict[str, dict[str, dict[str, str]]],
+) -> list[str]:
+    """Reconcile the effective policy with the independent file inventory."""
+    from scripts.check_substrate_dependency_map import compute_map_digest
+
+    if not matrix or not isinstance(matrix.get("modules"), list):
+        return ["missing or invalid dependency matrix"]
+    if matrix.get("map_digest") != compute_map_digest(matrix):
+        return ["dependency matrix digest mismatch"]
+    errors = []
+    missing = set(modules)
+    for row in matrix["modules"]:
+        if not isinstance(row, dict):
+            return ["invalid dependency matrix row"]
+        if row.get("kind") == "directory":
+            continue
+        path = row.get("path")
+        if row.get("kind") != "file" or not isinstance(path, str) or path not in missing:
+            errors.append(f"unexpected or duplicate file {path!r}")
+            continue
+        missing.remove(path)
+        bindings = row.get("substrates")
+        if not isinstance(bindings, list):
+            errors.append(f"{path} lacks a substrate list")
+            continue
+        actual = {}
+        for binding in bindings:
+            name = binding.get("name") if isinstance(binding, dict) else None
+            if not isinstance(name, str) or name not in assignments or name in actual:
+                errors.append(f"{path} has unknown or duplicate substrate {name!r}")
+                continue
+            actual[name] = binding.get("integration_type")
+        for name, mapping in assignments.items():
+            tier = mapping.get(path, {}).get("tier", "").removesuffix("_modules")
+            if (name in actual or tier == "mandatory") and actual.get(name) != tier:
+                errors.append(f"{path} {name} has {actual.get(name)!r}, policy requires {tier!r}")
+    errors.extend(f"file missing from matrix {path}" for path in sorted(missing))
+    return errors
+
+
 def tier_counts(assignments: dict[str, dict[str, dict[str, str]]]) -> dict[str, dict[str, int]]:
     counts: dict[str, dict[str, int]] = {}
     for substrate, mapping in assignments.items():
@@ -493,9 +538,20 @@ def run_all() -> dict[str, Any]:
             {
                 "code": EVENT_MODULE_UNMAPPED,
                 "detail": f"unmapped modules found: {len(unmapped)}",
+                "unmapped": unmapped,
             }
         )
-    else:
+    matrix_errors = matrix_tier_errors(_load_json(MATRIX_PATH), modules, assignments)
+    checks.append(
+        _check(
+            "matrix_tiers_reconciled",
+            not matrix_errors,
+            f"matched {len(modules)} source files" if not matrix_errors else str(matrix_errors),
+        )
+    )
+    if matrix_errors:
+        events.append({"code": EVENT_SCHEMA_INVALID, "detail": str(matrix_errors)})
+    if not unmapped and not matrix_errors:
         events.append(
             {
                 "code": EVENT_POLICY_LOADED,
