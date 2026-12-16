@@ -42,8 +42,15 @@
       "door": "franken-node verify source-graph and franken-node run",
       "real_inputs": "A package manifest, JS or TS entry, dependency tree and independently retained source pin",
       "effects": "Check guest output and the admitted graph in its receipt, then refuse a changed selection",
-      "tests": [{"id": "frozen_module_graph_pin_binds_native_cjs_and_esm_bytes"}],
-      "gap": "Run the native_engine_compat Cargo target and verify two distinct resolution faults."
+      "tests": [
+        {"id": "frozen_module_graph_pin_binds_native_cjs_and_esm_bytes"},
+        {
+          "id": "tests/test_installed_runtime::test_frozen_package_graph_binds_entry_dependency_and_selection",
+          "read_on": "2026-12-16",
+          "scope": "Release-perf de4b8fc367fe6f36cfeb953f96bf91e00efd3b01. Review a graph without executing it, then bind real CommonJS and ESM package runs to the saved receipt. Entry edits, dependency edits and routing to identical bytes each require a new pin."
+        }
+      ],
+      "gap": "Run native_engine_compat and demonstrate two product faults caught by the public package test."
     },
     {
       "id": "migrate",
@@ -94,9 +101,14 @@
       "effects": "Check replay against the original decision and reject modified evidence",
       "tests": [
         {"id": "native_incident_replay_uses_captured_code_and_io_after_original_files_change"},
-        {"id": "native_incident_replay_rejects_authenticated_wrong_outputs_and_unused_io"}
+        {"id": "native_incident_replay_rejects_authenticated_wrong_outputs_and_unused_io"},
+        {
+          "id": "tests/test_installed_runtime::test_authenticated_replay_uses_recorded_source_io_and_policy",
+          "read_on": "2026-12-16",
+          "scope": "Release-perf de4b8fc367fe6f36cfeb953f96bf91e00efd3b01. A recipient with empty state and pre-export public keys re-executes a signed read after live code and input change. The CLI must reject an unrelated runtime key and a one-byte integrity change."
+        }
       ],
-      "gap": "Run incident_cli_e2e and exercise replay faults with the original keys retained independently."
+      "gap": "Run incident_cli_e2e and demonstrate two product faults caught by the public replay test."
     },
     {
       "id": "release",
@@ -107,9 +119,10 @@
       "effects": "Check the per-file verdicts and refusal of a changed binary or unrelated signer",
       "tests": [
         {"id": "verify_release_succeeds_with_hex_encoded_signatures_and_key_dir"},
-        {"id": "release_manifest_modified_field_invalidates_signature"}
+        {"id": "release_manifest_modified_field_invalidates_signature"},
+        {"id": "tests/test_installed_runtime::test_verify_signed_release_archive_and_reject_changed_bytes"}
       ],
-      "gap": "Run verify_release_cli_e2e and prove the same checks against a packaged release."
+      "gap": "The release CLI tests passed in RCH 110 at 9aee3d442. Check signed release-perf archive bytes and reproduce the product faults."
     },
     {
       "id": "diagnose",
@@ -119,7 +132,7 @@
       "real_inputs": "A project before and after a native execution",
       "effects": "Compare the reported source revision and evidence status with the actual persisted files",
       "tests": [{"id": "ops_health_check_binds_real_evidence_to_the_pinned_build"}],
-      "gap": "Run ops_cli_e2e with test-support against the source revision under review."
+      "gap": "RCH 110 exercised the pinned 9aee3d442 health check with test-support. Prove revision and evidence drift detection on the release binary."
     },
     {
       "id": "verifier",
