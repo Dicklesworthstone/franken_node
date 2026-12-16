@@ -6326,6 +6326,94 @@ fn native_script_goal_checks_top_level_return_and_keeps_frozen_authority() {
 }
 
 #[test]
+fn native_frozen_replay_keeps_entry_and_origin_on_success_and_exception() {
+    use sha2::{Digest, Sha256};
+
+    fn assert_frozen_entry_replay(
+        statement: &str,
+        output: &str,
+        tail: &str,
+        exit: i32,
+        state: &str,
+    ) {
+        let project = profile_selection_workspace(Some("balanced"));
+        let root = project.path().canonicalize().unwrap();
+        let path = root.join("builtin.cjs");
+        let dependency = root.join("value.cjs");
+        let source = format!("{statement}{tail}\n");
+        std::fs::write(&path, &source).unwrap();
+        std::fs::write(&dependency, "module.exports = 6 * 7;\n").unwrap();
+        let (run, report) = run_workspace_json(
+            project.path(),
+            &[
+                "run",
+                "builtin.cjs",
+                "--runtime",
+                "franken-engine",
+                "--frozen-modules",
+                "--capture-replay",
+                "--json",
+            ],
+        );
+        assert_eq!(run.exit_code, Some(exit), "{source}: {report}");
+        assert_eq!(report["dispatch"]["captured_output"]["stdout"], output);
+        let mut capture: NativeReplayCapture =
+            serde_json::from_value(report["dispatch"]["native_replay"].clone()).unwrap();
+        assert_eq!(
+            report["receipt"]["native_replay_payload_sha256"],
+            capture.payload_sha256
+        );
+        let payload: Value = serde_json::from_str(&capture.payload_json).unwrap();
+        assert_eq!(payload["expected"]["terminal_state"], state);
+        assert_eq!(payload["package"]["module_root"], root.to_str().unwrap());
+        assert_eq!(payload["package"]["source_file"], path.to_str().unwrap());
+        assert_eq!(payload["package"]["source"], source);
+        let graph_hash = payload["module_sources"]["graph_input_hash"]
+            .as_str()
+            .unwrap();
+        assert!(graph_hash.starts_with("sha256:"));
+        if exit == 0 {
+            assert_eq!(
+                report["receipt"]["native_module_graph"]["graph_input_hash"],
+                graph_hash
+            );
+        } else {
+            assert_eq!(payload["expected"]["exception_value"], "after require");
+        }
+
+        std::fs::write(&path, "throw 'changed on disk';").unwrap();
+        std::fs::write(&dependency, "module.exports = 0;").unwrap();
+        let replay = reexecute(&capture).unwrap();
+        assert!(replay.matched && replay.host_effects_match && replay.console_match);
+
+        // A rehashed payload still has to identify the original module origin.
+        let origin = format!(r#""module_root":{}"#, payload["package"]["module_root"]);
+        assert!(capture.payload_json.contains(&origin));
+        capture.payload_json = capture
+            .payload_json
+            .replacen(&origin, r#""module_root":null"#, 1);
+        capture.payload_sha256 = hex::encode(Sha256::digest(&capture.payload_json));
+        let error = reexecute(&capture).err().expect("reject an unbound origin");
+        assert!(error.contains("original absolute module origin"), "{error}");
+    }
+
+    for (statement, output) in [
+        (
+            "const cluster = require('cluster'); console.log(cluster.isPrimary);",
+            "true\n",
+        ),
+        ("console.log(require('./value.cjs'));", "42\n"),
+    ] {
+        for (tail, exit, state) in [
+            ("", 0, "completed"),
+            (" throw 'after require';", 1, "uncaught_exception"),
+        ] {
+            assert_frozen_entry_replay(statement, output, tail, exit, state);
+        }
+    }
+}
+
+#[test]
 fn native_empty_file_modules_run_and_replay_the_exact_frozen_source() {
     use sha2::{Digest, Sha256};
 

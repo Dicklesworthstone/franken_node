@@ -16494,46 +16494,57 @@ impl EngineDispatcher {
         } else {
             None
         };
-        let frozen_module_summary = frozen_modules
-            .as_ref()
-            .map(|modules| modules.summary.clone());
-        let attribution_tracker = match frozen_modules.as_ref() {
-            Some(modules) => Some(Arc::clone(&modules.attribution_tracker)),
-            None => prepare_best_effort_package_attribution_tracker(
-                &project_paths,
-                &orchestrator_config,
-                config.runtime.frozen_module_symlinks == Some(true),
-            ),
-        };
-        let replay_module_sources = frozen_modules
-            .as_ref()
-            .and_then(|modules| modules.replay_sources.clone());
-        let source_code = if let Some(modules) = &frozen_modules {
+        let mut frozen_module_summary = None;
+        let mut replay_module_sources = None;
+        let mut resolved_entry = None;
+        let mut execution_root = Some(module_root);
+        let mut replay_root = None;
+        let attribution_tracker;
+        let source_code = if let Some(modules) = frozen_modules {
             use frankenengine_engine::module_resolver::ModuleSyntax;
+            frozen_module_summary = Some(modules.summary);
+            replay_module_sources = modules.replay_sources;
+            attribution_tracker = Some(modules.attribution_tracker);
             let syntax = modules.entry.module.record.syntax;
             orchestrator_config.commonjs_entry = syntax == ModuleSyntax::CommonJs;
             orchestrator_config.parse_goal = match syntax {
                 ModuleSyntax::Script | ModuleSyntax::CommonJs => ParseGoal::Script,
                 _ => ParseGoal::Module,
             };
-            modules.entry.module.record.source.clone()
+            if modules.uses_closed_world_lowering_only_builtins {
+                // This authorized entry needs no runtime resolver. Move the
+                // body directly into the package and withhold the filesystem
+                // root until capture, including on failed execution.
+                replay_root = execution_root.take();
+                modules.entry.module.record.source
+            } else {
+                // Resolved execution admits the record by canonical hash.
+                // Keep its only source here until dispatch returns, then
+                // transfer it into the capture package on either outcome.
+                resolved_entry = Some((modules.entry, modules.resolver));
+                String::new()
+            }
         } else {
-            read_native_entry_source(execution_app_path, parser_budget.max_source_bytes).map_err(
-                |error| {
-                    native_engine_spawn_error_with_telemetry_cleanup(error, &mut telemetry_guard)
-                },
-            )?
-        };
-        if frozen_modules.is_none() {
-            Self::detect_native_entry_format(
+            attribution_tracker = prepare_best_effort_package_attribution_tracker(
                 &project_paths,
-                &source_code,
-                &mut orchestrator_config,
+                &orchestrator_config,
+                config.runtime.frozen_module_symlinks == Some(true),
             );
-        }
+            let source =
+                read_native_entry_source(execution_app_path, parser_budget.max_source_bytes)
+                    .map_err(|error| {
+                        native_engine_spawn_error_with_telemetry_cleanup(
+                            error,
+                            &mut telemetry_guard,
+                        )
+                    })?;
+            Self::detect_native_entry_format(&project_paths, &source, &mut orchestrator_config);
+            source
+        };
 
-        // Create extension package from source
-        let package = ExtensionPackage {
+        // The resolver supplies its own code. Only direct execution reads
+        // the package's source before this call completes.
+        let mut package = ExtensionPackage {
             extension_id: format!(
                 "franken_node_app_{}",
                 execution_app_path
@@ -16543,7 +16554,7 @@ impl EngineDispatcher {
             ),
             source: source_code,
             source_file: Some(execution_app_path.to_string_lossy().to_string()),
-            module_root: Some(module_root),
+            module_root: execution_root,
             capabilities,
             version: env!("CARGO_PKG_VERSION").to_string(), // Extract from package metadata
             metadata: attribution_tracker
@@ -16886,20 +16897,18 @@ impl EngineDispatcher {
             )
             .entered();
 
-            let result = match frozen_modules {
-                Some(modules) if modules.uses_closed_world_lowering_only_builtins => {
-                    let mut delivered = package.clone();
-                    delivered.source = modules.entry.module.record.source.clone();
-                    delivered.module_root = None;
-                    orchestrator.execute(&delivered)
+            let result = match resolved_entry {
+                Some((entry, resolver)) => {
+                    let result = orchestrator
+                        .execute_resolved_entry_with_resolver(&package, &entry, resolver);
+                    package.source = entry.module.record.source;
+                    result
                 }
-                Some(modules) => orchestrator.execute_resolved_entry_with_resolver(
-                    &package,
-                    &modules.entry,
-                    modules.resolver,
-                ),
                 None => orchestrator.execute(&package),
             };
+            if let Some(root) = replay_root {
+                package.module_root = Some(root);
+            }
             match result {
                 Ok(result) => result,
                 Err(error) => {
