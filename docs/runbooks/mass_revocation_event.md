@@ -73,7 +73,8 @@ and selective rollback restores test delegations correctly.
 - `franken-node trust revoke <extension-id> --json`
 - `franken-node trust list --revoked true --json`
 - `franken-node trust sync --force --json`
-- `POST /api/v1/trust/revocations/pause`
+- `POST /v1/fleet/revoke` (publish a fleet revocation)
+- Manual: throttle or pause propagation at the deployment coordinator.
 
 ## Cross-References
 

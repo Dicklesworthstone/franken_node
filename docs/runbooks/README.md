@@ -41,3 +41,24 @@ The following high-severity categories must be covered at minimum:
 - `malicious-extension-detection`
 
 Coverage is validated by `scripts/check_operator_runbooks.py` against JSON fixture `coverage_tags`.
+
+## Exercising the runbooks
+
+Run the installed CLI in fresh staging projects with isolated homes and a file-backed fleet.
+
+```sh
+python3 scripts/run_drill.py --bin "$FRANKEN_NODE_BIN" --all --json
+```
+
+Inspect the five observations per scenario before recording a batch in
+`artifacts/section_10_8/bd-nr4/drill_results.json`. Use `--runbook-id RB-005`
+in place of `--all` to investigate one failure. The gate requires one complete
+batch from a single executable within 30 days. Run
+`python3 scripts/check_operator_runbooks.py --json` to check the recorded results.
+
+The harness exercises receipt and ledger integrity, explicit safe mode, 200
+staged revocations, release of a separate local hold and three fleet agents.
+It uses integer comparisons for epoch drift and snapshots for broker recovery.
+Operators still need to exercise alert delivery, automatic containment, rate
+limits, signing quorum, replica synchronization and live worker recovery in
+their deployment. A successful restart request does not start a worker.

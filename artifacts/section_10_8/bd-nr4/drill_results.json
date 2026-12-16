@@ -1,222 +1,323 @@
 {
-  "drill_id": "drill-rb-002",
-  "trace_id": "trace-drill-rb-002",
-  "runbook_id": "RB-002",
-  "runbook_title": "Mass Revocation Event",
-  "runbook_path": "fixtures/runbooks/rb_002_mass_revocation_event.json",
-  "status": "PASS",
-  "started_at": "2026-11-11T09:34:14.826034+00:00",
-  "completed_at": "2026-11-11T09:34:14.826052+00:00",
-  "steps_executed": 24,
-  "required_phases": [
-    "containment",
-    "investigation",
-    "repair",
-    "verification",
-    "rollback"
-  ],
-  "events": [
+  "drills": [
     {
-      "event": "DRILL_STARTED",
-      "trace_id": "trace-drill-rb-002",
-      "status": "INFO"
+      "schema_version": "franken-node/operator-drill/v2",
+      "trace_id": "3f0c61b1-cd3c-40b9-af44-4fba4c0be0fc",
+      "runbook_id": "RB-001",
+      "runbook_sha256": "b1d778cb62d1871555f1627c0c3573067715bc328b60216d692484aa4653777b",
+      "binary_sha256": "13177dd3629de1e921af36eec986776af33021cdb3e2ad37aa09a5ab13e73592",
+      "scope": "Receipt hash corruption and operator safe mode",
+      "status": "PASS",
+      "started_at": "2026-12-16T19:05:30.736296+00:00",
+      "events": [
+        {
+          "phase": "containment",
+          "observed": {
+            "authentication_failed": true,
+            "new_runs_blocked": true
+          },
+          "passed": true
+        },
+        {
+          "phase": "investigation",
+          "observed": {
+            "divergence_identified": true,
+            "changed": true
+          },
+          "passed": true
+        },
+        {
+          "phase": "repair",
+          "observed": {
+            "snapshot_restored": true,
+            "binding": "authenticated"
+          },
+          "passed": true
+        },
+        {
+          "phase": "verification",
+          "observed": {
+            "signature": "valid",
+            "chain": "valid",
+            "resumed": "drill-verified\n"
+          },
+          "passed": true
+        },
+        {
+          "phase": "rollback",
+          "observed": {
+            "bad_resync_rejected": true,
+            "backup_chain": "valid"
+          },
+          "passed": true
+        }
+      ],
+      "completed_at": "2026-12-16T19:05:30.959472+00:00"
     },
     {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "containment",
-      "step_index": 1,
-      "step": "Throttle revocation processing to prevent cascade",
-      "status": "PASS"
+      "schema_version": "franken-node/operator-drill/v2",
+      "trace_id": "303d1443-c196-4bd9-a4d0-dec7e6f61665",
+      "runbook_id": "RB-002",
+      "runbook_sha256": "f146431df9e803c9d27377519a20b6450fd8b52cff79986a1eeb4ec87a077655",
+      "binary_sha256": "13177dd3629de1e921af36eec986776af33021cdb3e2ad37aa09a5ab13e73592",
+      "scope": "Staged revocations and selective local hold release",
+      "status": "PASS",
+      "started_at": "2026-12-16T19:05:30.960055+00:00",
+      "events": [
+        {
+          "phase": "containment",
+          "observed": {
+            "new_runs_blocked": true
+          },
+          "passed": true
+        },
+        {
+          "phase": "investigation",
+          "observed": {
+            "initially_active": 201
+          },
+          "passed": true
+        },
+        {
+          "phase": "repair",
+          "observed": {
+            "batch_totals": [
+              50,
+              100,
+              150,
+              200
+            ]
+          },
+          "passed": true
+        },
+        {
+          "phase": "verification",
+          "observed": {
+            "controlled_hold": true
+          },
+          "passed": true
+        },
+        {
+          "phase": "rollback",
+          "observed": {
+            "released": 1,
+            "control": "active",
+            "preserved": 200
+          },
+          "passed": true
+        }
+      ],
+      "completed_at": "2026-12-16T19:05:51.217572+00:00"
     },
     {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "containment",
-      "step_index": 2,
-      "step": "Activate fleet-wide revocation pause if rate exceeds 500/min",
-      "status": "PASS"
+      "schema_version": "franken-node/operator-drill/v2",
+      "trace_id": "7a3f0487-3259-44ab-8c88-7f9cddef3228",
+      "runbook_id": "RB-003",
+      "runbook_sha256": "7be55d67040aa3e45ac14b5a29ad43b47d8ff28a5e228072f11d9b741ae03fdc",
+      "binary_sha256": "13177dd3629de1e921af36eec986776af33021cdb3e2ad37aa09a5ab13e73592",
+      "scope": "Three file-transport agents and operator quarantine",
+      "status": "PASS",
+      "started_at": "2026-12-16T19:05:51.217977+00:00",
+      "events": [
+        {
+          "phase": "containment",
+          "observed": {
+            "active": 1
+          },
+          "passed": true
+        },
+        {
+          "phase": "investigation",
+          "observed": {
+            "incident_matched": true,
+            "converged": 3
+          },
+          "passed": true
+        },
+        {
+          "phase": "repair",
+          "observed": {
+            "active": 0
+          },
+          "passed": true
+        },
+        {
+          "phase": "verification",
+          "observed": {
+            "healthy": 3,
+            "active": 0
+          },
+          "passed": true
+        },
+        {
+          "phase": "rollback",
+          "observed": {
+            "requarantined": 1
+          },
+          "passed": true
+        }
+      ],
+      "completed_at": "2026-12-16T19:05:52.370723+00:00"
     },
     {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "containment",
-      "step_index": 3,
-      "step": "Snapshot current revocation state before further processing",
-      "status": "PASS"
+      "schema_version": "franken-node/operator-drill/v2",
+      "trace_id": "7dc763c9-b7e5-4d00-ac5c-87d6bf90d79f",
+      "runbook_id": "RB-004",
+      "runbook_sha256": "f14541deb617ac2f358a77f1ab5f85ef5b92c18555b6749211e0e1150cd621f3",
+      "binary_sha256": "13177dd3629de1e921af36eec986776af33021cdb3e2ad37aa09a5ab13e73592",
+      "scope": "Integer epoch simulation and operator safe mode",
+      "status": "PASS",
+      "started_at": "2026-12-16T19:05:52.371486+00:00",
+      "events": [
+        {
+          "phase": "containment",
+          "observed": {
+            "verdict": "mismatch",
+            "new_runs_blocked": true
+          },
+          "passed": true
+        },
+        {
+          "phase": "investigation",
+          "observed": {
+            "delta": 1,
+            "live_node": false
+          },
+          "passed": true
+        },
+        {
+          "phase": "repair",
+          "observed": {
+            "retry": "matched"
+          },
+          "passed": true
+        },
+        {
+          "phase": "verification",
+          "observed": {
+            "resumed": "drill-verified\n"
+          },
+          "passed": true
+        },
+        {
+          "phase": "rollback",
+          "observed": {
+            "previous_epoch": "matched"
+          },
+          "passed": true
+        }
+      ],
+      "completed_at": "2026-12-16T19:05:52.531394+00:00"
     },
     {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "containment",
-      "step_index": 4,
-      "step": "Alert security operations center",
-      "status": "PASS"
+      "schema_version": "franken-node/operator-drill/v2",
+      "trace_id": "77448631-46ef-46ae-98ab-3a2f79b51d8c",
+      "runbook_id": "RB-005",
+      "runbook_sha256": "5bcbc1a58807444eca40b9b9e173218429b4785c882a52b4d679b88c371c034a",
+      "binary_sha256": "13177dd3629de1e921af36eec986776af33021cdb3e2ad37aa09a5ab13e73592",
+      "scope": "Conflicting signed ledger copy and snapshot restore",
+      "status": "PASS",
+      "started_at": "2026-12-16T19:05:52.531930+00:00",
+      "events": [
+        {
+          "phase": "containment",
+          "observed": {
+            "authentication_failed": true,
+            "new_runs_blocked": true
+          },
+          "passed": true
+        },
+        {
+          "phase": "investigation",
+          "observed": {
+            "divergence_identified": true,
+            "changed": true
+          },
+          "passed": true
+        },
+        {
+          "phase": "repair",
+          "observed": {
+            "snapshot_restored": true,
+            "binding": "authenticated"
+          },
+          "passed": true
+        },
+        {
+          "phase": "verification",
+          "observed": {
+            "signature": "valid",
+            "chain": "valid",
+            "resumed": "drill-verified\n"
+          },
+          "passed": true
+        },
+        {
+          "phase": "rollback",
+          "observed": {
+            "bad_resync_rejected": true,
+            "backup_chain": "valid"
+          },
+          "passed": true
+        }
+      ],
+      "completed_at": "2026-12-16T19:05:52.681560+00:00"
     },
     {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "investigation",
-      "step_index": 1,
-      "step": "Identify revocation source (automated policy vs manual operator action)",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "investigation",
-      "step_index": 2,
-      "step": "Audit revocation requests for unauthorized or anomalous patterns",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "investigation",
-      "step_index": 3,
-      "step": "Check whether revocation trigger was a compromised signing key",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "investigation",
-      "step_index": 4,
-      "step": "Determine blast radius: how many nodes and delegations are affected",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "investigation",
-      "step_index": 5,
-      "step": "Review recent CRL updates",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "repair",
-      "step_index": 1,
-      "step": "If revocations are legitimate, resume processing at controlled rate",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "repair",
-      "step_index": 2,
-      "step": "If revocations are illegitimate, restore the durable trust-card registry store from verified backup snapshot",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "repair",
-      "step_index": 3,
-      "step": "Re-issue trust delegations for incorrectly revoked entities",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "repair",
-      "step_index": 4,
-      "step": "If a signing key is compromised, follow the governed signer-config and evidence-ledger rotation procedure; this release exposes no CLI key-rotation subcommand",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "repair",
-      "step_index": 5,
-      "step": "Use franken-node trust revoke --publisher-public-key <pubkey-path> --json to revoke all artifacts signed by a compromised publisher key",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "repair",
-      "step_index": 6,
-      "step": "Update revocation policy to prevent recurrence",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "verification",
-      "step_index": 1,
-      "step": "Confirm revocation list consistency across all fleet nodes",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "verification",
-      "step_index": 2,
-      "step": "Validate that legitimate revocations are honored fleet-wide",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "verification",
-      "step_index": 3,
-      "step": "Verify that incorrectly revoked entities have restored access",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "verification",
-      "step_index": 4,
-      "step": "For any key-rotation emergency, verify that the applied signer-config and evidence-ledger entries identify the old key, new key, approval trace, and rotation timestamp before considering remediation complete",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "verification",
-      "step_index": 5,
-      "step": "Run trust delegation audit via franken-node trust scan --deep --audit --json",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "rollback",
-      "step_index": 1,
-      "step": "Restore pre-revocation trust state from snapshot",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "rollback",
-      "step_index": 2,
-      "step": "Re-process revocations selectively (legitimate only)",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "rollback",
-      "step_index": 3,
-      "step": "Coordinate fleet-wide epoch reset if full rollback needed",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_STEP_EXECUTED",
-      "trace_id": "trace-drill-rb-002",
-      "phase": "rollback",
-      "step_index": 4,
-      "step": "Escalate to governance board if policy-level changes required",
-      "status": "PASS"
-    },
-    {
-      "event": "DRILL_COMPLETED",
-      "trace_id": "trace-drill-rb-002",
-      "status": "PASS"
+      "schema_version": "franken-node/operator-drill/v2",
+      "trace_id": "02c9574d-f2db-4533-9766-6b9c28837e7f",
+      "runbook_id": "RB-006",
+      "runbook_sha256": "10ab0869eb60354c2d0a75c4b708054f5630859846a4d09dbef77b22dce0fa13",
+      "binary_sha256": "13177dd3629de1e921af36eec986776af33021cdb3e2ad37aa09a5ab13e73592",
+      "scope": "Broker snapshots and restart requests without execution",
+      "status": "PASS",
+      "started_at": "2026-12-16T19:05:52.682385+00:00",
+      "events": [
+        {
+          "phase": "containment",
+          "observed": {
+            "status": "degraded",
+            "queued": 1
+          },
+          "passed": true
+        },
+        {
+          "phase": "investigation",
+          "observed": {
+            "degraded": 1,
+            "refusal": "ERR_PROOF_RESTART_PERMISSION_DENIED"
+          },
+          "passed": true
+        },
+        {
+          "phase": "repair",
+          "observed": {
+            "decision": "accepted",
+            "workers": [
+              "staging"
+            ],
+            "executed": false
+          },
+          "passed": true
+        },
+        {
+          "phase": "verification",
+          "observed": {
+            "status": "healthy",
+            "passed": 1,
+            "depth": 0
+          },
+          "passed": true
+        },
+        {
+          "phase": "rollback",
+          "observed": {
+            "refusal": "ERR_PROOF_RESTART_WORKER_NOT_DEGRADED"
+          },
+          "passed": true
+        }
+      ],
+      "completed_at": "2026-12-16T19:05:52.759943+00:00"
     }
   ]
 }

@@ -3,17 +3,20 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import re
 import sys
 from pathlib import Path
+from typing import Any
+import uuid
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts import run_drill
 from scripts.lib.test_logger import configure_test_logging
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 
 
 BEAD_ID = "bd-nr4"
@@ -62,6 +65,23 @@ REQUIRED_CROSS_REFERENCES = {
 }
 
 RUNBOOK_COMMAND_TRUTH_REQUIREMENTS = {
+    "RB-002": {
+        "required": ["franken-node trust revoke", "POST /v1/fleet/revoke"],
+        "forbidden": ["POST /api/v1/trust/revocations/pause"],
+    },
+    "RB-003": {
+        "required": ["franken-node fleet release --incident", "POST /v1/fleet/quarantine"],
+        "forbidden": ["POST /api/v1/fleet/quarantine/activate"],
+    },
+    "RB-004": {
+        "required": ["franken-node runtime epoch --peer-epoch"],
+        "forbidden": ["POST /api/v1/control/epoch/retry", "runtime epoch --local-epoch"],
+    },
+    "RB-005": {
+        "required": ["franken-node incident capture --from-run", "franken-node debug evidence --artifact",
+                     "franken-node verify transparency-log", "--public-key", "--expected-head-hash"],
+        "forbidden": ["POST /api/v1/ledger/reconcile", "transparency-log --receipt"],
+    },
     "RB-006": {
         "required": [
             "franken-node ops validation-readiness",
@@ -135,6 +155,7 @@ def is_operator_reference(reference: Any) -> bool:
     return (
         "franken-node " in normalized
         or "/api/v1/" in normalized
+        or normalized in {"POST /v1/fleet/quarantine", "POST /v1/fleet/revoke"}
         or "crates/franken-node/src/" in normalized
         or normalized.startswith("Runtime ")
         or normalized.startswith("Manual:")
@@ -325,6 +346,55 @@ def check_index(entries: list[RunbookEntry]) -> list[dict[str, Any]]:
     return checks
 
 
+def drill_failure(row: dict, entry: RunbookEntry, now: datetime) -> str | None:
+    rid = entry.runbook_id
+    if row.get("status") != "PASS" or row.get("schema_version") != run_drill.SCHEMA or "error" in row:
+        return "missing successful scenario execution"
+    try:
+        started = datetime.fromisoformat(row["started_at"])
+        completed = datetime.fromisoformat(row["completed_at"])
+        if not started <= completed <= now or now - completed > timedelta(days=30):
+            return "out of order, future or stale"
+        trace = uuid.UUID(str(row["trace_id"]))
+        if trace.version != 4 or str(trace) != row["trace_id"]:
+            return "invalid trace"
+        digest = hashlib.sha256((ROOT / entry.json_fixture).read_bytes()).hexdigest()
+    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        return "missing fixture, trace or timezone-aware timestamps"
+    binary = row.get("binary_sha256")
+    if (row.get("runbook_sha256") != digest or row.get("scope") != run_drill.SCENARIOS[rid][1]
+            or not isinstance(binary, str) or not re.fullmatch(r"[a-f0-9]{64}", binary)):
+        return "wrong runbook, scenario or binary identity"
+    expected = [
+        {"phase": phase, "observed": observation, "passed": True}
+        for phase, observation in zip(run_drill.REQUIRED_PHASES, run_drill.EXPECTED[rid], strict=True)
+    ]
+    if not run_drill.agrees(row.get("events"), expected):
+        return "missing, reordered or unsuccessful phase observations"
+    return None
+
+
+def audit_drills(payload: Any, now: datetime) -> list[dict[str, Any]]:
+    # One current batch, bound to one executable. A fresh failure or an
+    # unrelated successful scenario cannot refresh an older observation.
+    rows = payload.get("drills") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return [{"check": "drill: complete batch", "pass": False, "detail": "invalid drill collection"}]
+    unique = (len(rows) == len(RUNBOOKS)
+              and len({str(r.get("trace_id")) for r in rows}) == len(rows)
+              and len({str(r.get("binary_sha256")) for r in rows}) == 1)
+    checks = [{"check": "drill: one binary, distinct traces", "pass": unique, "detail": f"entries={len(rows)}"}]
+    for entry in RUNBOOKS:
+        matches = [r for r in rows if r.get("runbook_id") == entry.runbook_id]
+        reason = (drill_failure(matches[0], entry, now) if len(matches) == 1
+                  else "expected exactly one execution")
+        checks.append({
+            "check": f"drill: {entry.runbook_id} passed all phases within 30 days",
+            "pass": reason is None, "detail": reason or "current",
+        })
+    return checks
+
+
 def check_drill_results() -> list[dict[str, Any]]:
     checks = [check_file(DRILL_HARNESS, "run_drill harness"), check_file(DRILL_RESULTS, "drill results")]
     if not DRILL_RESULTS.exists():
@@ -332,53 +402,7 @@ def check_drill_results() -> list[dict[str, Any]]:
 
     payload, load_check = load_json(DRILL_RESULTS)
     checks.append(load_check)
-    if payload is None:
-        return checks
-
-    rows: list[dict[str, Any]]
-    if isinstance(payload, dict) and "drills" in payload and isinstance(payload.get("drills"), list):
-        rows = payload["drills"]
-    elif isinstance(payload, list):
-        rows = payload
-    elif isinstance(payload, dict):
-        rows = [payload]
-    else:
-        rows = []
-
-    checks.append({
-        "check": "drill: at least one drill entry",
-        "pass": len(rows) >= 1,
-        "detail": f"entries={len(rows)}",
-    })
-
-    any_pass = any(str(row.get("status", "")).upper() == "PASS" for row in rows)
-    checks.append({
-        "check": "drill: at least one PASS execution",
-        "pass": any_pass,
-        "detail": "pass found" if any_pass else "no PASS entries",
-    })
-
-    freshness_ok = False
-    now = datetime.now(timezone.utc)
-    for row in rows:
-        completed = row.get("completed_at") or row.get("timestamp")
-        if not completed:
-            continue
-        try:
-            ts = datetime.fromisoformat(str(completed).replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        age_days = (now - ts).days
-        if age_days <= 30:
-            freshness_ok = True
-            break
-
-    checks.append({
-        "check": "drill: freshness <=30 days",
-        "pass": freshness_ok,
-        "detail": "fresh" if freshness_ok else "stale or missing timestamps",
-    })
-
+    checks.extend(audit_drills(payload, datetime.now(timezone.utc)))
     return checks
 
 

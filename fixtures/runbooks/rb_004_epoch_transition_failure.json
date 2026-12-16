@@ -52,9 +52,9 @@
   "cross_references": ["bd-k6o", "fencing.rs", "state_model.rs"],
   "drill_scenario": "Simulate epoch transition failure by withholding one signatory approval in staging. Verify that the timeout fires, containment activates, and the retry-with-re-signing path completes successfully.",
   "command_references": [
-    "franken-node runtime epoch --local-epoch <current> --json",
+    "franken-node runtime epoch --peer-epoch <expected> --json",
     "franken-node ops health-check --json",
-    "POST /api/v1/control/epoch/retry"
+    "Manual: obtain the missing approvals and retry through the epoch coordinator."
   ],
   "coverage_tags": [
     "control-plane-split-brain"

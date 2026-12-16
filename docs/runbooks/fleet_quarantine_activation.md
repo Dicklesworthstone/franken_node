@@ -64,7 +64,8 @@ the simulated failure, and re-admit nodes through the graduated process.
 
 - `franken-node fleet status --zone <zone> --json`
 - `franken-node fleet release --incident <incident-id>`
-- `POST /api/v1/fleet/quarantine/activate`
+- `franken-node trust quarantine --artifact <extension-id> --json`
+- `POST /v1/fleet/quarantine`
 
 ## Cross-References
 

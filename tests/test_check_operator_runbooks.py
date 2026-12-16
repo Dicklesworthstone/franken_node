@@ -1,6 +1,11 @@
 """Unit tests for scripts/check_operator_runbooks.py."""
 
+import copy
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -86,6 +91,96 @@ class TestRepositoryChecks(unittest.TestCase):
         self.assertTrue(result["pass"])
 
 
+class TestDrillEvidence(unittest.TestCase):
+    def setUp(self):
+        self.payload, check = mod.load_json(mod.DRILL_RESULTS)
+        self.assertTrue(check["pass"], check["detail"])
+        self.rows = self.payload["drills"]
+        self.now = max(datetime.fromisoformat(r["completed_at"]) for r in self.rows)
+
+    def accepted(self, payload):
+        return all(check["pass"] for check in mod.audit_drills(payload, self.now))
+
+    def test_exact_freshness_boundary_and_one_microsecond_older(self):
+        first = self.rows[0]
+        self.now = datetime.fromisoformat(first["completed_at"]) + timedelta(days=30)
+        self.assertTrue(self.accepted(self.payload))
+        self.now += timedelta(microseconds=1)
+        self.assertFalse(self.accepted(self.payload))
+
+    def test_recent_failure_cannot_refresh_an_old_success(self):
+        self.rows[0]["started_at"] = (self.now - timedelta(days=32)).isoformat()
+        self.rows[0]["completed_at"] = (self.now - timedelta(days=31)).isoformat()
+        self.rows[1]["status"] = "FAIL"
+        self.assertFalse(self.accepted(self.payload))
+
+    def test_malformed_records_are_failures(self):
+        for payload in [None, [], {"status": "PASS"}, {"drills": [None]}, {"drills": "PASS"}]:
+            with self.subTest(payload=payload):
+                self.assertFalse(self.accepted(payload))
+        for field, value in [
+            ("started_at", "invalid"), ("completed_at", None),
+            ("started_at", (self.now + timedelta(seconds=2)).isoformat()),
+            ("completed_at", (self.now + timedelta(seconds=1)).isoformat()),
+            ("completed_at", self.now.replace(tzinfo=None).isoformat()),
+            ("status", "FAIL"), ("runbook_sha256", "0" * 64), ("scope", "unverified"),
+            ("binary_sha256", "0" * 64), ("trace_id", self.rows[1]["trace_id"]),
+            ("runbook_id", self.rows[1]["runbook_id"]), ("error", "interrupted"),
+        ]:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(self.payload)
+                changed["drills"][0][field] = value
+                self.assertFalse(self.accepted(changed))
+
+    def test_rejects_each_missing_or_reordered_phase_and_disputed_observation(self):
+        for index, row in enumerate(self.rows):
+            with self.subTest(runbook=row["runbook_id"]):
+                self.assertFalse(self.accepted({"drills": self.rows[:index] + self.rows[index + 1:]}))
+                for phase in range(5):
+                    changed = copy.deepcopy(self.payload)
+                    events = changed["drills"][index]["events"]
+                    events[phase]["observed"] = {}
+                    self.assertFalse(self.accepted(changed))
+                changed = copy.deepcopy(self.payload)
+                events = changed["drills"][index]["events"]
+                events.reverse()
+                self.assertFalse(self.accepted(changed))
+                events.pop()
+                self.assertFalse(self.accepted(changed))
+        # A JSON false is not evidence that a worker count reached zero.
+        proofs = next(row for row in self.rows if row["runbook_id"] == "RB-006")
+        proofs["events"][3]["observed"]["depth"] = False
+        self.assertFalse(self.accepted(self.payload))
+
+    @unittest.skipUnless(os.environ.get("FRANKEN_NODE_BIN"), "requires the installed CLI")
+    def test_staged_incidents_from_installed_binary(self):
+        binary = Path(os.environ["FRANKEN_NODE_BIN"]).resolve(strict=True)
+        command = [sys.executable, mod.DRILL_HARNESS, "--all", "--json", "--bin", binary]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout[-1500:] + result.stderr[-500:])
+        try:
+            batch = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            self.fail(f"invalid drill report at {error.pos}")
+        with binary.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        self.assertEqual({row["binary_sha256"] for row in batch["drills"]}, {digest})
+        self.assertEqual(len(batch["drills"]), 6)
+        self.assertTrue(all(c["pass"] for c in mod.audit_drills(batch, datetime.now(timezone.utc))))
+
+    def test_operator_references_reject_nonexistent_actions(self):
+        for rid, invalid in [
+            ("RB-002", "POST /api/v1/trust/revocations/pause"),
+            ("RB-003", "POST /api/v1/fleet/quarantine/activate"),
+            ("RB-004", "franken-node runtime epoch --local-epoch 4"),
+            ("RB-005", "franken-node verify transparency-log --receipt missing.json"),
+        ]:
+            with self.subTest(runbook=rid):
+                refs = mod.run_drill.load_runbook(rid)["command_references"]
+                self.assertTrue(all(c["pass"] for c in mod.check_command_reference_truth(rid, refs)))
+                self.assertFalse(all(c["pass"] for c in mod.check_command_reference_truth(rid, refs + [invalid])))
+
+
 class TestGateExecution(unittest.TestCase):
     def test_run_checks_passes(self):
         result = mod.run_checks()
@@ -100,7 +195,10 @@ class TestGateExecution(unittest.TestCase):
     def test_json_serializable(self):
         result = mod.run_checks()
         blob = json.dumps(result, indent=2)
-        parsed = json.loads(blob)
+        try:
+            parsed = json.loads(blob)
+        except json.JSONDecodeError as error:
+            self.fail(f"invalid operator verdict at {error.pos}")
         self.assertEqual(parsed["bead_id"], "bd-nr4")
 
 

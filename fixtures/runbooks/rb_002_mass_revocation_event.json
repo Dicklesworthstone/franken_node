@@ -59,7 +59,8 @@
     "franken-node trust revoke npm:@example/ext --json",
     "franken-node trust list --revoked true --json",
     "franken-node trust sync --force --json",
-    "POST /api/v1/trust/revocations/pause"
+    "POST /v1/fleet/revoke",
+    "Manual: throttle or pause propagation at the deployment coordinator."
   ],
   "coverage_tags": [
     "key-rotation-emergency",

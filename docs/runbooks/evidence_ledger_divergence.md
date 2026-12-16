@@ -62,11 +62,12 @@ suspends writes, and the re-sync procedure restores consistency.
 
 ## Command References
 
-- `franken-node debug evidence <evidence-ledger.jsonl> --json`
-- `franken-node verify transparency-log --receipt <inclusion-receipt.json> --json`
+- `franken-node incident capture --from-run <receipt-id> --json` authenticates a retained run record.
+- `franken-node debug evidence --artifact <evidence-capsule.json> --json` checks a supported evidence artifact.
+- `franken-node verify transparency-log <log-path> --public-key <key-file> --expected-head-hash <trusted-checkpoint> --json` verifies a separately retained transparency log.
 - `franken-node ops health-check --json`
 - `crates/franken-node/src/observability/evidence_ledger.rs` (library-level hash-chain verification; no standalone `ledger` CLI subcommand is shipped)
-- `POST /api/v1/ledger/reconcile`
+- Manual: reconcile the divergent ledger replica through the deployment's storage controls.
 
 ## Cross-References
 

@@ -54,7 +54,8 @@
   "command_references": [
     "franken-node fleet status --zone <zone> --json",
     "franken-node fleet release --incident <incident-id>",
-    "POST /api/v1/fleet/quarantine/activate"
+    "franken-node trust quarantine --artifact <extension-id> --json",
+    "POST /v1/fleet/quarantine"
   ],
   "coverage_tags": [
     "fleet-wide-quarantine-escalation",

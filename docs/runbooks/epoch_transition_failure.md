@@ -45,7 +45,9 @@
 1. Confirm new epoch is fully committed and finalized.
 2. Validate epoch transition receipt with all required signatures.
 3. Verify trust state is consistent with new epoch parameters.
-4. Run epoch consistency check: `franken-node runtime epoch --local-epoch <current>`.
+4. Compare the authenticated durable epoch with the expected peer epoch using
+   `franken-node runtime epoch --peer-epoch <expected> --json`. Supplying
+   `--local-epoch` selects an integer simulation and skips the durable read.
 
 ## Rollback
 
@@ -62,8 +64,8 @@ activates, and the retry-with-re-signing path completes successfully.
 
 ## Command References
 
-- `franken-node runtime epoch --local-epoch <current> --json`
-- `POST /api/v1/control/epoch/retry`
+- `franken-node runtime epoch --peer-epoch <expected> --json`
+- Manual: obtain the missing approvals and retry through the epoch coordinator.
 - `franken-node ops health-check --json`
 
 ## Cross-References
