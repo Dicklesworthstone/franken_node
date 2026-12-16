@@ -704,6 +704,10 @@ path = "tests/fastapi_rust_control_plane_integration.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "error_contract_stability"
+path = "../../tests/integration/error_contract_stability.rs"
+
+[[test]]
 name = "extension_artifact_contract_conformance"
 path = "tests/extension_artifact_contract_conformance.rs"
 required-features = ["extended-surfaces"]

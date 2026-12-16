@@ -40,6 +40,14 @@ All groups must define:
 - auth method
 - policy hook
 
+The group fields describe transport requirements. The v2 checklist also records
+the concrete method, path, authentication method, policy hook and lifecycle for
+each route in `service::all_route_metadata`. The catalog has 9 operator, 7
+verifier and 10 fleet-control routes. The original 12 routes in
+`fastapi_endpoint_report.json` remain a required subset. Only
+`POST /v1/fleet/coordinate` is experimental. The in-process report describes
+configured middleware and cannot establish listener behavior or latency.
+
 ## Auth and Policy Hooks
 
 Middleware order:
@@ -54,6 +62,8 @@ Policy hook registration:
 - Each route binds a named policy hook ID from control-plane policy modules.
 - Hook result must be explicit allow/deny with reason code.
 - Deny responses must include a stable problem code and trace ID.
+- The public health check is limited to `GET /v1/operator/health` with
+  `operator.health.read` and no required roles. No other route may omit authentication.
 
 ## Error Contract Mapping
 
@@ -61,6 +71,16 @@ Policy hook registration:
 - Response schema: RFC 7807 Problem Details (`application/problem+json`)
 - Required fields: `type`, `title`, `status`, `detail`, `instance`, `code`, `trace_id`
 - All known `FRANKEN_*` registry codes must have explicit HTTP mapping.
+
+`ErrorCodeRegistry::product()` registers and freezes the published codes.
+`artifacts/section_10_13/bd-novi/error_code_registry.json` records their
+versioned recovery metadata. Every published entry must have exactly one
+RFC 7807 row in the checklist and one matching status in `api/error.rs`.
+Unpublished caller registrations use marker and severity defaults. Test
+registrations and intentionally invalid namespace examples are confined to tests.
+The `error_contract_stability` Cargo test compares the frozen registry to API
+and protocol output. With `control-plane` it also checks HTTP bodies and
+every entry in the assembled catalog.
 
 ## Observability Requirements
 
@@ -75,6 +95,8 @@ Policy hook registration:
 - Endpoint throttling integrates with `crates/franken-node/src/connector/anti_amplification.rs`.
 - Limits are group-specific and fail-closed for dangerous/fleet-control mutations.
 - Burst + sustained controls required for operator and verifier APIs.
+- Reports evaluate the configured group limits. An explicit zero rate, zero
+  burst or fail-open setting fails coverage for every route in that group.
 
 ## Event Codes
 

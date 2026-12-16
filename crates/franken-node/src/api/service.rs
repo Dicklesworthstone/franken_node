@@ -13,10 +13,13 @@
 //! boundary instead of remaining metadata and dispatch assembly.
 
 use crate::config::Config as RuntimeConfig;
+use crate::connector::error_code_registry::ErrorCodeRegistry;
 use crate::push_bounded;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
+use super::error::{ProblemDetail, frozen_status};
 use super::fleet_control_routes;
 use super::middleware::{
     EndpointGroup, RateLimitConfig, RateLimiter, RequestLog, RouteMetadata, ServiceMetrics,
@@ -80,25 +83,31 @@ pub struct EndpointCatalogEntry {
 
 /// Build the full endpoint catalog from all route groups.
 pub fn build_endpoint_catalog() -> Vec<EndpointCatalogEntry> {
-    let mut catalog = Vec::new();
+    catalog_for_routes(all_route_metadata(), &BTreeMap::new()).0
+}
 
-    let all_routes = all_route_metadata();
-
-    for route in &all_routes {
+fn catalog_for_routes(
+    routes: Vec<RouteMetadata>,
+    overrides: &BTreeMap<String, RateLimitConfig>,
+) -> (Vec<EndpointCatalogEntry>, MiddlewareCoverage) {
+    let mut catalog = Vec::with_capacity(routes.len());
+    let mut coverage = MiddlewareCoverage::for_routes(&routes);
+    for route in routes {
+        let valid = coverage.observe(&route, overrides);
         catalog.push(EndpointCatalogEntry {
             group: route.group.as_str().to_string(),
-            path: route.path.clone(),
-            method: route.method.clone(),
+            path: route.path,
+            status_codes: default_status_codes(&route.method),
+            method: route.method,
             auth_method: format!("{:?}", route.auth_method),
-            policy_hook: route.policy_hook.hook_id.clone(),
+            policy_hook: route.policy_hook.hook_id,
             lifecycle: route.lifecycle.as_str().to_string(),
             trace_propagation: route.trace_propagation,
-            status_codes: default_status_codes(&route.method),
-            conformance_status: "pass".to_string(),
+            conformance_status: if valid { "pass" } else { "fail" }.to_owned(),
         });
     }
 
-    catalog
+    (catalog, coverage)
 }
 
 /// Collect all route metadata from all endpoint groups.
@@ -135,33 +144,95 @@ pub struct MiddlewareCoverage {
     pub rate_limiting_coverage: bool,
 }
 
-/// Check that all routes have the required middleware wired.
-pub fn check_middleware_coverage() -> MiddlewareCoverage {
-    let routes = all_route_metadata();
+// The built-in catalog and its HTTP mappings are immutable for this executable.
+static ERROR_FORMATTING_COVERAGE: LazyLock<bool> = LazyLock::new(|| {
+    ErrorCodeRegistry::product().is_ok_and(|registry| covers_error_catalog(&registry))
+});
 
-    let auth_coverage = routes
-        .iter()
-        .all(|r| !format!("{:?}", r.auth_method).is_empty());
+fn covers_error_catalog(registry: &ErrorCodeRegistry) -> bool {
+    !registry.is_empty()
+        && registry.entries().all(|entry| {
+            let Some(status) = frozen_status(&entry.code) else {
+                return false;
+            };
+            let problem = ProblemDetail::from_registry_entry(
+                entry,
+                &entry.description,
+                "/",
+                "catalog-validation",
+            );
+            entry.frozen
+                && !problem.title.trim().is_empty()
+                && (400..=599).contains(&status)
+                && problem.status == status
+                && problem.code == entry.code
+                && problem.to_json().is_ok()
+        })
+}
 
-    let policy_hook_coverage = routes.iter().all(|r| !r.policy_hook.hook_id.is_empty());
+fn auth_is_defined(route: &RouteMetadata) -> bool {
+    route.auth_method != super::middleware::AuthMethod::None
+        || (route.group == EndpointGroup::Operator
+            && route.method == "GET"
+            && route.path == "/v1/operator/health"
+            && route.policy_hook.hook_id == "operator.health.read"
+            && route.policy_hook.required_roles.is_empty())
+}
 
-    let tracing_coverage = routes.iter().all(|r| r.trace_propagation);
+fn effective_limit(
+    group: EndpointGroup,
+    overrides: &BTreeMap<String, RateLimitConfig>,
+) -> RateLimitConfig {
+    overrides
+        .get(group.as_str())
+        .cloned()
+        .unwrap_or_else(|| default_rate_limit(group))
+}
 
-    MiddlewareCoverage {
-        auth_coverage,
-        policy_hook_coverage,
-        error_formatting_coverage: true, // ProblemDetail always available
-        tracing_coverage,
-        rate_limiting_coverage: rate_limiting_coverage_for_routes(&routes),
+impl MiddlewareCoverage {
+    fn for_routes(routes: &[RouteMetadata]) -> Self {
+        let populated = !routes.is_empty();
+        Self {
+            auth_coverage: populated,
+            policy_hook_coverage: populated,
+            error_formatting_coverage: populated && *ERROR_FORMATTING_COVERAGE,
+            tracing_coverage: populated,
+            rate_limiting_coverage: populated,
+        }
+    }
+
+    // Update the aggregate and return the verdict for just this endpoint.
+    fn observe(
+        &mut self,
+        route: &RouteMetadata,
+        overrides: &BTreeMap<String, RateLimitConfig>,
+    ) -> bool {
+        let auth = auth_is_defined(route);
+        let policy = !route.policy_hook.hook_id.trim().is_empty();
+        let limit = effective_limit(route.group, overrides);
+        let limited = limit.fail_closed && limit.sustained_rps > 0 && limit.burst_size > 0;
+        self.auth_coverage &= auth;
+        self.policy_hook_coverage &= policy;
+        self.tracing_coverage &= route.trace_propagation;
+        self.rate_limiting_coverage &= limited;
+        auth && policy && route.trace_propagation && limited && self.error_formatting_coverage
     }
 }
 
-fn rate_limiting_coverage_for_routes(routes: &[RouteMetadata]) -> bool {
-    !routes.is_empty()
-        && routes.iter().all(|route| {
-            let limit = default_rate_limit(route.group);
-            limit.fail_closed && limit.sustained_rps > 0 && limit.burst_size > 0
-        })
+/// Check the default middleware policy for the whole registered route set.
+pub fn check_middleware_coverage() -> MiddlewareCoverage {
+    middleware_coverage_for_routes(&all_route_metadata(), &BTreeMap::new())
+}
+
+fn middleware_coverage_for_routes(
+    routes: &[RouteMetadata],
+    overrides: &BTreeMap<String, RateLimitConfig>,
+) -> MiddlewareCoverage {
+    let mut coverage = MiddlewareCoverage::for_routes(routes);
+    for route in routes {
+        coverage.observe(route, overrides);
+    }
+    coverage
 }
 
 // ── Performance Baselines ──────────────────────────────────────────────────
@@ -250,8 +321,8 @@ pub struct EndpointReport {
 
 /// Generate the endpoint report for artifact output.
 pub fn generate_endpoint_report(config: &ServiceConfig) -> EndpointReport {
-    let endpoints = build_endpoint_catalog();
-    let middleware_coverage = check_middleware_coverage();
+    let (endpoints, middleware_coverage) =
+        catalog_for_routes(all_route_metadata(), &config.rate_limits);
     let transport_boundary =
         TransportBoundaryStatus::in_process_catalog(config.bind_target_hint.clone());
 
@@ -301,21 +372,9 @@ impl ControlPlaneService {
         super::operator_routes::init_process_start();
         super::operator_routes::init_operator_config(&config.runtime_config);
 
-        let operator_limit = config
-            .rate_limits
-            .get("operator")
-            .cloned()
-            .unwrap_or_else(|| default_rate_limit(EndpointGroup::Operator));
-        let verifier_limit = config
-            .rate_limits
-            .get("verifier")
-            .cloned()
-            .unwrap_or_else(|| default_rate_limit(EndpointGroup::Verifier));
-        let fleet_limit = config
-            .rate_limits
-            .get("fleet_control")
-            .cloned()
-            .unwrap_or_else(|| default_rate_limit(EndpointGroup::FleetControl));
+        let operator_limit = effective_limit(EndpointGroup::Operator, &config.rate_limits);
+        let verifier_limit = effective_limit(EndpointGroup::Verifier, &config.rate_limits);
+        let fleet_limit = effective_limit(EndpointGroup::FleetControl, &config.rate_limits);
 
         Self {
             config,
@@ -400,7 +459,7 @@ impl ControlPlaneService {
 
     /// Get the full route catalog.
     pub fn catalog(&self) -> Vec<EndpointCatalogEntry> {
-        build_endpoint_catalog()
+        catalog_for_routes(all_route_metadata(), &self.config.rate_limits).0
     }
 
     /// Describe what transport boundary this surface actually owns.
@@ -526,10 +585,107 @@ mod tests {
     }
 
     #[test]
+    fn coverage_rejects_anonymous_routes_outside_public_health_and_blank_hooks() {
+        let mut routes = all_route_metadata();
+        let health = routes
+            .iter_mut()
+            .find(|r| r.path == "/v1/operator/health")
+            .unwrap();
+        assert!(auth_is_defined(health));
+        health.method = "POST".to_owned();
+        assert!(!auth_is_defined(health));
+        health.method = "GET".to_owned();
+        health
+            .policy_hook
+            .required_roles
+            .push("operator".to_owned());
+        assert!(!auth_is_defined(health));
+        health.policy_hook.required_roles.clear();
+        let private = routes
+            .iter_mut()
+            .find(|r| r.path == "/v1/operator/config")
+            .unwrap();
+        private.auth_method = super::super::middleware::AuthMethod::None;
+        private.policy_hook.hook_id = "   ".to_owned();
+        private.trace_propagation = false;
+        let (catalog, coverage) = catalog_for_routes(routes, &BTreeMap::new());
+        assert!(!coverage.auth_coverage);
+        assert!(!coverage.policy_hook_coverage);
+        assert!(!coverage.tracing_coverage);
+        assert!(coverage.rate_limiting_coverage);
+        let rejected: Vec<_> = catalog
+            .iter()
+            .filter(|entry| entry.conformance_status == "fail")
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(rejected, ["/v1/operator/config"]);
+    }
+
+    #[test]
+    fn error_coverage_requires_explicit_published_statuses() {
+        use crate::connector::error_code_registry::{
+            ErrorCodeRegistration, RecoveryInfo, Severity,
+        };
+        assert!(!covers_error_catalog(&ErrorCodeRegistry::new()));
+        let mut registry = ErrorCodeRegistry::product().unwrap();
+        assert!(covers_error_catalog(&registry));
+        let code = "FRANKEN_RUNTIME_SERVICE_NOT_FOUND";
+        registry
+            .register(&ErrorCodeRegistration {
+                code: code.into(),
+                severity: Severity::Fatal,
+                recovery: RecoveryInfo {
+                    retryable: false,
+                    retry_after_ms: None,
+                    recovery_hint: String::new(),
+                },
+                description: "Service not found".into(),
+                version: 1,
+            })
+            .unwrap();
+        assert!(!covers_error_catalog(&registry));
+        registry.freeze(code).unwrap();
+        // A generic NOT_FOUND fallback would give a plausible 404.
+        assert!(!covers_error_catalog(&registry));
+    }
+
+    #[test]
+    fn custom_rate_limits_affect_both_the_catalog_and_report() {
+        let _lock = super::operator_routes::process_start_test_lock();
+        for (sustained_rps, burst_size, fail_closed) in [(0, 5, true), (5, 0, true), (5, 5, false)]
+        {
+            let mut config = ServiceConfig::default();
+            config.rate_limits.insert(
+                "fleet_control".into(),
+                RateLimitConfig {
+                    sustained_rps,
+                    burst_size,
+                    fail_closed,
+                },
+            );
+            let service = ControlPlaneService::new(config);
+            let report = service.report();
+            assert!(!report.middleware_coverage.rate_limiting_coverage);
+            assert!(report.middleware_coverage.auth_coverage);
+            for catalog in [service.catalog(), report.endpoints] {
+                assert_eq!(catalog.len(), 26);
+                for entry in catalog {
+                    let expected = if entry.group == "fleet_control" {
+                        "fail"
+                    } else {
+                        "pass"
+                    };
+                    assert_eq!(entry.conformance_status, expected, "{}", entry.path);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rate_limiting_coverage_is_derived_from_route_groups() {
         let routes = all_route_metadata();
 
-        assert!(rate_limiting_coverage_for_routes(&routes));
+        assert!(middleware_coverage_for_routes(&routes, &BTreeMap::new()).rate_limiting_coverage);
         for group in [
             EndpointGroup::Operator,
             EndpointGroup::Verifier,
@@ -556,7 +712,12 @@ mod tests {
 
     #[test]
     fn rate_limiting_coverage_fails_closed_for_empty_route_set() {
-        assert!(!rate_limiting_coverage_for_routes(&[]));
+        let empty = middleware_coverage_for_routes(&[], &BTreeMap::new());
+        assert!(!empty.rate_limiting_coverage);
+        assert!(!empty.auth_coverage);
+        assert!(!empty.error_formatting_coverage);
+        assert!(!empty.policy_hook_coverage);
+        assert!(!empty.tracing_coverage);
     }
 
     #[test]
@@ -2418,112 +2579,33 @@ mod integration_tests {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
-    use std::path::{Path, PathBuf};
 
-    const ARTIFACT_PATH: &str = "artifacts/10.16/fastapi_endpoint_report.json";
-
-    fn artifact_report_path() -> Option<PathBuf> {
-        Some(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|p| p.join(ARTIFACT_PATH))?,
-        )
-    }
-
-    fn load_artifact_report() -> Option<EndpointReport> {
-        let path = artifact_report_path()?;
-
-        if !path.exists() {
-            return None;
+    #[test]
+    fn runtime_includes_all_artifact_endpoints_and_published_middleware() {
+        let artifact: EndpointReport = serde_json::from_str(include_str!(
+            "../../../../artifacts/10.16/fastapi_endpoint_report.json"
+        ))
+        .expect("required base endpoint report must deserialize");
+        let runtime = generate_endpoint_report(&ServiceConfig::default());
+        let by_route: BTreeMap<_, _> = runtime
+            .endpoints
+            .iter()
+            .map(|e| ((&e.method, &e.path), e))
+            .collect();
+        assert_eq!(by_route.len(), runtime.endpoints.len());
+        assert_eq!(artifact.endpoints.len(), 12);
+        assert!(runtime.endpoints.len() >= artifact.endpoints.len());
+        let mut baseline = std::collections::BTreeSet::new();
+        for entry in &artifact.endpoints {
+            let key = (&entry.method, &entry.path);
+            assert!(baseline.insert(key), "duplicate base endpoint {key:?}");
+            assert_eq!(entry.conformance_status, "pass", "{key:?}");
+            assert_eq!(
+                serde_json::to_value(by_route[&key]).unwrap(),
+                serde_json::to_value(entry).unwrap(),
+                "{key:?}"
+            );
         }
-
-        let contents = std::fs::read_to_string(&path).ok()?;
-        serde_json::from_str(&contents).ok()
-    }
-
-    #[test]
-    fn runtime_includes_all_artifact_endpoints() {
-        // In test mode, control-plane feature adds extra endpoints beyond
-        // the base artifact. This test validates that all artifact endpoints
-        // are present in runtime (runtime is a superset of artifact).
-        let _lock = super::operator_routes::process_start_test_lock();
-        super::operator_routes::clear_process_start_override_for_tests();
-        let artifact_path = artifact_report_path().unwrap_or_else(|| PathBuf::from(ARTIFACT_PATH));
-
-        let Some(artifact) = load_artifact_report() else {
-            tracing::warn!(
-                artifact_path = %artifact_path.display(),
-                operation = "runtime_includes_all_artifact_endpoints",
-                "artifact file not found, skipping contract validation"
-            );
-            return;
-        };
-
-        let runtime = generate_endpoint_report(&ServiceConfig::default());
-
-        // Runtime should have at least as many endpoints as artifact
-        assert!(
-            runtime.endpoints.len() >= artifact.endpoints.len(),
-            "runtime ({}) has fewer endpoints than artifact ({})",
-            runtime.endpoints.len(),
-            artifact.endpoints.len()
-        );
-    }
-
-    #[test]
-    fn artifact_endpoints_present_in_runtime() {
-        // Validates that all base endpoints in the artifact are present in runtime.
-        // Runtime may include additional endpoints from control-plane feature.
-        let _lock = super::operator_routes::process_start_test_lock();
-        super::operator_routes::clear_process_start_override_for_tests();
-        let artifact_path = artifact_report_path().unwrap_or_else(|| PathBuf::from(ARTIFACT_PATH));
-
-        let Some(artifact) = load_artifact_report() else {
-            tracing::warn!(
-                artifact_path = %artifact_path.display(),
-                operation = "artifact_endpoints_present_in_runtime",
-                "artifact file not found, skipping contract validation"
-            );
-            return;
-        };
-
-        let runtime = generate_endpoint_report(&ServiceConfig::default());
-
-        let runtime_paths: std::collections::BTreeSet<_> = runtime
-            .endpoints
-            .iter()
-            .map(|e| format!("{} {}", e.method, e.path))
-            .collect();
-        let artifact_paths: std::collections::BTreeSet<_> = artifact
-            .endpoints
-            .iter()
-            .map(|e| format!("{} {}", e.method, e.path))
-            .collect();
-
-        let missing_in_runtime: Vec<_> = artifact_paths.difference(&runtime_paths).collect();
-
-        assert!(
-            missing_in_runtime.is_empty(),
-            "artifact endpoints missing in runtime: {:?}",
-            missing_in_runtime
-        );
-    }
-
-    #[test]
-    fn runtime_middleware_coverage_matches_artifact() {
-        let artifact_path = artifact_report_path().unwrap_or_else(|| PathBuf::from(ARTIFACT_PATH));
-
-        let Some(artifact) = load_artifact_report() else {
-            tracing::warn!(
-                artifact_path = %artifact_path.display(),
-                operation = "runtime_middleware_coverage_matches_artifact",
-                "artifact file not found, skipping contract validation"
-            );
-            return;
-        };
-
-        let runtime = generate_endpoint_report(&ServiceConfig::default());
 
         assert_eq!(
             runtime.middleware_coverage.auth_coverage, artifact.middleware_coverage.auth_coverage,
@@ -2549,30 +2631,9 @@ mod contract_tests {
             artifact.middleware_coverage.rate_limiting_coverage,
             "rate_limiting_coverage mismatch"
         );
-    }
-
-    #[test]
-    fn runtime_transport_boundary_matches_artifact() {
-        let artifact_path = artifact_report_path().unwrap_or_else(|| PathBuf::from(ARTIFACT_PATH));
-
-        let Some(artifact) = load_artifact_report() else {
-            tracing::warn!(
-                artifact_path = %artifact_path.display(),
-                operation = "runtime_transport_boundary_matches_artifact",
-                "artifact file not found, skipping contract validation"
-            );
-            return;
-        };
-
-        let runtime = generate_endpoint_report(&ServiceConfig::default());
-
         assert_eq!(
-            runtime.transport_boundary.kind, artifact.transport_boundary.kind,
-            "transport_boundary.kind mismatch"
-        );
-        assert_eq!(
-            runtime.transport_boundary.owns_listener, artifact.transport_boundary.owns_listener,
-            "transport_boundary.owns_listener mismatch"
+            serde_json::to_value(runtime.transport_boundary).unwrap(),
+            serde_json::to_value(artifact.transport_boundary).unwrap()
         );
     }
 
@@ -2592,36 +2653,14 @@ mod contract_tests {
                 baseline.status
             );
             assert!(
-                baseline.p50_ms.is_none(),
-                "baseline {} should have no p50_ms",
+                baseline.p50_ms.is_none() && baseline.p95_ms.is_none() && baseline.p99_ms.is_none(),
+                "baseline {} should have no measured latency",
                 baseline.endpoint
             );
             assert!(
                 !baseline.provenance.is_empty(),
                 "baseline {} should have provenance explanation",
                 baseline.endpoint
-            );
-        }
-    }
-
-    #[test]
-    fn all_endpoints_have_conformance_pass_in_artifact() {
-        let artifact_path = artifact_report_path().unwrap_or_else(|| PathBuf::from(ARTIFACT_PATH));
-
-        let Some(artifact) = load_artifact_report() else {
-            tracing::warn!(
-                artifact_path = %artifact_path.display(),
-                operation = "all_endpoints_have_conformance_pass_in_artifact",
-                "artifact file not found, skipping contract validation"
-            );
-            return;
-        };
-
-        for entry in &artifact.endpoints {
-            assert_eq!(
-                entry.conformance_status, "pass",
-                "endpoint {} {} has non-pass conformance: {}",
-                entry.method, entry.path, entry.conformance_status
             );
         }
     }
@@ -2735,6 +2774,12 @@ mod contract_tests {
 pub mod http_server {
     use super::*;
     use serde_json::json;
+    use std::borrow::Cow;
+
+    // Both read-only dispatches use the same immutable default catalog.
+    // Per-service overrides stay in ControlPlaneService::catalog and report.
+    static DEFAULT_CATALOG: LazyLock<Vec<EndpointCatalogEntry>> =
+        LazyLock::new(build_endpoint_catalog);
 
     pub const EVENT_FASTAPI_SERVER_STARTED: &str = "FASTAPI_SERVER_STARTED";
     pub const EVENT_FASTAPI_REQUEST_SERVED: &str = "FASTAPI_REQUEST_SERVED";
@@ -2749,9 +2794,9 @@ pub mod http_server {
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct ControlPlaneCatalogResponse {
+    pub struct ControlPlaneCatalogResponse<'a> {
         pub schema_version: String,
-        pub endpoints: Vec<EndpointCatalogEntry>,
+        pub endpoints: Cow<'a, [EndpointCatalogEntry]>,
         pub total_count: usize,
         pub trace_id: String,
     }
@@ -2764,11 +2809,10 @@ pub mod http_server {
     ) -> (u16, String, String) {
         let (status, content_type, body) = match (method, path) {
             ("GET", "/health") | ("GET", "/api/v1/health") => {
-                let catalog = build_endpoint_catalog();
                 let resp = HealthStatusResponse {
                     status: "ok".to_string(),
                     service: "franken-node-control-plane".to_string(),
-                    catalog_endpoint_count: catalog.len(),
+                    catalog_endpoint_count: DEFAULT_CATALOG.len(),
                     trace_id: trace_id.to_string(),
                 };
                 (
@@ -2778,12 +2822,10 @@ pub mod http_server {
                 )
             }
             ("GET", "/v1/catalog") | ("GET", "/api/v1/catalog") => {
-                let catalog = build_endpoint_catalog();
-                let count = catalog.len();
                 let resp = ControlPlaneCatalogResponse {
                     schema_version: "franken-node/control-plane-catalog/v1".to_string(),
-                    endpoints: catalog,
-                    total_count: count,
+                    endpoints: Cow::Borrowed(DEFAULT_CATALOG.as_slice()),
+                    total_count: DEFAULT_CATALOG.len(),
                     trace_id: trace_id.to_string(),
                 };
                 (

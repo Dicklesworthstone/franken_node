@@ -157,6 +157,91 @@ impl ErrorCodeRegistry {
         Self::default()
     }
 
+    /// Build the published product catalog through the same namespace,
+    /// recovery and freeze checks as a caller-supplied registration.
+    pub fn product() -> Result<Self, RegistryError> {
+        let mut registry = Self::new();
+        for (code, description, severity, retry_after_ms, recovery_hint) in [
+            (
+                "FRANKEN_PROTOCOL_AUTH_FAILED",
+                "Authentication failed",
+                Severity::Transient,
+                Some(1000),
+                "Re-authenticate with fresh credentials",
+            ),
+            (
+                "FRANKEN_PROTOCOL_AUTH_TIMEOUT",
+                "Authentication timed out",
+                Severity::Transient,
+                Some(1000),
+                "Retry authentication with backoff",
+            ),
+            (
+                "FRANKEN_PROTOCOL_SEQUENCE_REGRESS",
+                "Protocol sequence regressed",
+                Severity::Degraded,
+                None,
+                "Reset channel and re-establish session",
+            ),
+            (
+                "FRANKEN_SECURITY_KEY_COMPROMISED",
+                "Signing key compromised",
+                Severity::Fatal,
+                None,
+                "",
+            ),
+            (
+                "FRANKEN_EGRESS_TIMEOUT",
+                "Outbound request timed out",
+                Severity::Transient,
+                Some(2000),
+                "Retry with exponential backoff",
+            ),
+            (
+                "FRANKEN_CONNECTOR_LEASE_EXPIRED",
+                "Connector lease expired",
+                Severity::Transient,
+                Some(5000),
+                "Re-negotiate lease with coordinator",
+            ),
+            (
+                "FRANKEN_CAPABILITY_NOT_AVAILABLE",
+                "Capability unavailable",
+                Severity::Degraded,
+                None,
+                "Check capability registry and provider status",
+            ),
+            (
+                "FRANKEN_CAPABILITY_NOT_FOUND",
+                "Capability not found",
+                Severity::Degraded,
+                None,
+                "Check the requested capability identifier",
+            ),
+            (
+                "FRANKEN_RUNTIME_INIT",
+                "Runtime initialization failed",
+                Severity::Fatal,
+                None,
+                "",
+            ),
+        ] {
+            registry.register(&ErrorCodeRegistration {
+                code: code.to_owned(),
+                severity,
+                recovery: RecoveryInfo {
+                    retryable: retry_after_ms.is_some(),
+                    retry_after_ms,
+                    recovery_hint: recovery_hint.to_owned(),
+                },
+                description: description.to_owned(),
+                version: 1,
+            })?;
+            registry.freeze(code)?;
+        }
+        Ok(registry)
+    }
+
     /// Register a new error code.
     ///
     /// Enforces INV-ECR-NAMESPACED, INV-ECR-UNIQUE, INV-ECR-RECOVERY.
@@ -230,20 +315,20 @@ impl ErrorCodeRegistry {
 
     /// List all entries for a given subsystem.
     pub fn list_by_subsystem(&self, subsystem: &str) -> Vec<&ErrorCodeEntry> {
-        let mut out: Vec<_> = self
-            .entries
+        self.entries
             .values()
             .filter(|e| e.subsystem == subsystem)
-            .collect();
-        out.sort_by(|a, b| a.code.cmp(&b.code));
-        out
+            .collect()
     }
 
     /// Export a catalog of all registered error codes.
     pub fn catalog(&self) -> Vec<ErrorCodeEntry> {
-        let mut out: Vec<_> = self.entries.values().cloned().collect();
-        out.sort_by(|a, b| a.code.cmp(&b.code));
-        out
+        self.entries.values().cloned().collect()
+    }
+
+    /// Iterate in canonical code order without copying descriptions or recovery hints.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &ErrorCodeEntry> {
+        self.entries.values()
     }
 
     /// Total number of registered codes.
@@ -278,6 +363,35 @@ mod tests {
             description: format!("Test: {code}"),
             version,
         }
+    }
+
+    #[test]
+    fn product_catalog_is_frozen_and_iterates_in_code_order() {
+        let registry = ErrorCodeRegistry::product().unwrap();
+        let codes: Vec<_> = registry
+            .entries()
+            .map(|entry| entry.code.as_str())
+            .collect();
+        assert_eq!(codes.len(), 9);
+        assert!(codes.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            registry
+                .entries()
+                .all(|entry| entry.frozen && entry.version == 1)
+        );
+        let protocol: Vec<_> = registry
+            .list_by_subsystem("PROTOCOL")
+            .into_iter()
+            .map(|entry| entry.code.as_str())
+            .collect();
+        assert_eq!(
+            protocol,
+            [
+                "FRANKEN_PROTOCOL_AUTH_FAILED",
+                "FRANKEN_PROTOCOL_AUTH_TIMEOUT",
+                "FRANKEN_PROTOCOL_SEQUENCE_REGRESS",
+            ]
+        );
     }
 
     #[test]

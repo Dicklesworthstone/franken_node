@@ -4,6 +4,7 @@
   "error_codes": [
     {
       "code": "FRANKEN_PROTOCOL_AUTH_FAILED",
+      "description": "Authentication failed",
       "subsystem": "PROTOCOL",
       "severity": "transient",
       "retryable": true,
@@ -13,7 +14,19 @@
       "frozen": true
     },
     {
+      "code": "FRANKEN_PROTOCOL_AUTH_TIMEOUT",
+      "description": "Authentication timed out",
+      "subsystem": "PROTOCOL",
+      "severity": "transient",
+      "retryable": true,
+      "retry_after_ms": 1000,
+      "recovery_hint": "Retry authentication with backoff",
+      "version": 1,
+      "frozen": true
+    },
+    {
       "code": "FRANKEN_PROTOCOL_SEQUENCE_REGRESS",
+      "description": "Protocol sequence regressed",
       "subsystem": "PROTOCOL",
       "severity": "degraded",
       "retryable": false,
@@ -24,6 +37,7 @@
     },
     {
       "code": "FRANKEN_SECURITY_KEY_COMPROMISED",
+      "description": "Signing key compromised",
       "subsystem": "SECURITY",
       "severity": "fatal",
       "retryable": false,
@@ -34,6 +48,7 @@
     },
     {
       "code": "FRANKEN_EGRESS_TIMEOUT",
+      "description": "Outbound request timed out",
       "subsystem": "EGRESS",
       "severity": "transient",
       "retryable": true,
@@ -44,6 +59,7 @@
     },
     {
       "code": "FRANKEN_CONNECTOR_LEASE_EXPIRED",
+      "description": "Connector lease expired",
       "subsystem": "CONNECTOR",
       "severity": "transient",
       "retryable": true,
@@ -54,11 +70,34 @@
     },
     {
       "code": "FRANKEN_CAPABILITY_NOT_AVAILABLE",
+      "description": "Capability unavailable",
       "subsystem": "CAPABILITY",
       "severity": "degraded",
       "retryable": false,
       "retry_after_ms": null,
       "recovery_hint": "Check capability registry and provider status",
+      "version": 1,
+      "frozen": true
+    },
+    {
+      "code": "FRANKEN_CAPABILITY_NOT_FOUND",
+      "description": "Capability not found",
+      "subsystem": "CAPABILITY",
+      "severity": "degraded",
+      "retryable": false,
+      "retry_after_ms": null,
+      "recovery_hint": "Check the requested capability identifier",
+      "version": 1,
+      "frozen": true
+    },
+    {
+      "code": "FRANKEN_RUNTIME_INIT",
+      "description": "Runtime initialization failed",
+      "subsystem": "RUNTIME",
+      "severity": "fatal",
+      "retryable": false,
+      "retry_after_ms": null,
+      "recovery_hint": "",
       "version": 1,
       "frozen": true
     }

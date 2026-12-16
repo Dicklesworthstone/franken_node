@@ -26,7 +26,12 @@ use crate::connector::error_code_registry::{ErrorCodeEntry, Severity};
 ///     title: "Resource Not Found".to_string(),
 ///     status: 404,
 ///     detail: "The requested session 'sess-123' does not exist".to_string(),
-///     instance: Some("/sessions/sess-123".to_string()),
+///     instance: "/sessions/sess-123".to_string(),
+///     code: "FASTAPI_NOT_FOUND".to_string(),
+///     trace_id: "trace-123".to_string(),
+///     retryable: None,
+///     retry_after_ms: None,
+///     recovery_hint: None,
 /// };
 /// assert_eq!(problem.status, 404);
 /// assert_eq!(problem.title, "Resource Not Found");
@@ -79,6 +84,21 @@ fn severity_to_status(severity: Severity) -> u16 {
     }
 }
 
+/// Explicit published mappings apply to frozen product codes. Dynamic
+/// registrations keep the marker and severity rules until they are frozen.
+#[cfg(any(test, feature = "control-plane"))]
+pub(super) fn frozen_status(code: &str) -> Option<u16> {
+    match code {
+        "FRANKEN_CAPABILITY_NOT_AVAILABLE" | "FRANKEN_SECURITY_KEY_COMPROMISED" => Some(503),
+        "FRANKEN_CAPABILITY_NOT_FOUND" => Some(404),
+        "FRANKEN_CONNECTOR_LEASE_EXPIRED" | "FRANKEN_PROTOCOL_SEQUENCE_REGRESS" => Some(409),
+        "FRANKEN_EGRESS_TIMEOUT" | "FRANKEN_PROTOCOL_AUTH_TIMEOUT" => Some(504),
+        "FRANKEN_PROTOCOL_AUTH_FAILED" => Some(401),
+        "FRANKEN_RUNTIME_INIT" => Some(500),
+        _ => None,
+    }
+}
+
 /// Well-known error code to HTTP status overrides.
 ///
 /// Codes not listed here fall back to [`severity_to_status`].
@@ -124,8 +144,14 @@ impl ProblemDetail {
         instance: &str,
         trace_id: &str,
     ) -> Self {
-        let status =
-            code_to_status(&entry.code).unwrap_or_else(|| severity_to_status(entry.severity));
+        let published = if entry.frozen {
+            frozen_status(&entry.code)
+        } else {
+            None
+        };
+        let status = published
+            .or_else(|| code_to_status(&entry.code))
+            .unwrap_or_else(|| severity_to_status(entry.severity));
 
         let retryable = if entry.recovery.retryable {
             Some(true)
@@ -204,8 +230,8 @@ impl ProblemDetail {
 ///     ApiError::AuthFailed { detail, trace_id } => {
 ///         println!("Authentication failed: {} (trace: {})", detail, trace_id);
 ///     }
-///     ApiError::ValidationFailed { field, detail, .. } => {
-///         println!("Validation error in {}: {}", field, detail);
+///     ApiError::BadRequest { detail, .. } => {
+///         println!("Invalid request: {}", detail);
 ///     }
 ///     _ => println!("Other error"),
 /// }
