@@ -4,9 +4,11 @@
 
 The old harness passed four stages and failed two with exit 127 because the
 vendored snapshot tools were retired. The new harness passed five clean,
-one degraded and one drifted stage. The installed `d6929765d` binary handled
-run help, profile resolution and doctor. The three source checks used real
-local Git inputs. The replay bundle records eight file digests.
+one degraded and one drifted stage. The 12:59 UTC rerun used the RCH-built
+`de4b8fc36` binary for run help, profile resolution and doctor. The three
+source checks used real local Git inputs. Of eight replay inputs, only
+`tests/test_transplant_lockfile_scripts.py` changed since the previous run.
+The verifier rejected the old bundle against that file before the rerun.
 
 The verifier passed 16 checks, its optimized Python self-test and nine
 unit tests. With the executable absent, three of seven stages failed.

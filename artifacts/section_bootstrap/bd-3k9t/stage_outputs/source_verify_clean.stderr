@@ -1,6 +1,6 @@
 test_verify_passes_on_clean_snapshot (tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_passes_on_clean_snapshot) ... ok
 
 ----------------------------------------------------------------------
-Ran 1 test in 1.361s
+Ran 1 test in 1.401s
 
 OK

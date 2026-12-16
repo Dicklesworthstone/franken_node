@@ -1,6 +1,6 @@
 test_verify_reports_mismatch_missing_and_extra (tests.test_transplant_lockfile_scripts.SourceLockfileTests.test_verify_reports_mismatch_missing_and_extra) ... ok
 
 ----------------------------------------------------------------------
-Ran 1 test in 0.911s
+Ran 1 test in 0.945s
 
 OK

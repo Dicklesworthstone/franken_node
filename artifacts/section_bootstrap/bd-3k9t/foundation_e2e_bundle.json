@@ -23,7 +23,7 @@
     "scripts/bootstrap_source.sh": "1f662866c34dd85e72e7979aee0b6a7b5f664f0cfaf0080e20944763ada8d504",
     "scripts/lockfile_drift_guard.py": "e32147ab8625bc432b067671409c6a5b6d6929ce912bb257f0c85fb8f01af225",
     "tests/test_source_bootstrap.py": "22bcc5715e0e0a0d74ab30a2452020ec8b4a984b511d7481630a7afebca475ef",
-    "tests/test_transplant_lockfile_scripts.py": "9dfbd5869d23a3227ae15f9470fdf8bac55666895daa2f0f54046ebc72ca6576"
+    "tests/test_transplant_lockfile_scripts.py": "cade5e99fb7b9bffcf241dcf2884f4ef598f7c56ea069503d70385a5c75ac348"
   },
   "schema_version": "bootstrap-e2e-bundle-v1",
   "stage_results": [

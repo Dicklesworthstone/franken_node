@@ -2,11 +2,11 @@
   "bead_id": "bd-3k9t",
   "section": "bootstrap",
   "title": "Foundation e2e scripts with structured log bundles",
-  "generated_at_utc": "2026-12-16T05:58:40Z",
+  "generated_at_utc": "2026-12-16T12:59:11Z",
   "live_binary": {
-    "franken_node_commit": "d6929765dbe7ecbdc64a37bb12f137b056dc05d3",
-    "franken_engine_commit": "59d07c113ff09cf2e6b994140c65f8566bed027c",
-    "sha256": "d71ae43cc48375408791fc2a106fc87d4b053b880590ac967b56a352658de086"
+    "franken_node_commit": "de4b8fc367fe6f36cfeb953f96bf91e00efd3b01",
+    "franken_engine_commit": "fabb4ff244c568a9559912788bbe923db1f3f8e0",
+    "sha256": "f0de7d17a7b9487fb813843e6af62b4d06533d92d733e39b0521ec44eb752096"
   },
   "status": "implemented_with_baseline_quality_debt",
   "implementation": {
@@ -50,7 +50,7 @@
       "artifact": "artifacts/section_bootstrap/bd-3k9t/check_self_test.txt"
     },
     "unit_tests": {
-      "command": "python3 -m unittest tests/test_check_foundation_e2e_bundle.py",
+      "command": "python3 -m unittest tests.test_check_foundation_e2e_bundle",
       "status": "pass",
       "exit_code": 0,
       "artifact": "artifacts/section_bootstrap/bd-3k9t/unit_tests.txt"

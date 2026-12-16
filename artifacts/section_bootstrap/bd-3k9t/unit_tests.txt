@@ -1,6 +1,6 @@
 .........
 ----------------------------------------------------------------------
-Ran 9 tests in 0.051s
+Ran 9 tests in 0.062s
 
 OK
 self_test passed: 16 checks and missing-command rejection
