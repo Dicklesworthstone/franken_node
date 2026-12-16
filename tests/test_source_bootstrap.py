@@ -24,6 +24,8 @@ MANIFESTS = {
     "fastapi_rust": ["crates/fastapi/Cargo.toml"],
     "sqlmodel_rust": ["crates/sqlmodel/Cargo.toml", "crates/sqlmodel-core/Cargo.toml", "crates/sqlmodel-schema/Cargo.toml"],
 }
+SOURCE_NAMES = ("FRANKEN_NODE", *(name.upper() for name in MANIFESTS))
+SOURCE_ENV = {f"{name}{suffix}" for name in SOURCE_NAMES for suffix in ("_SOURCE_GIT_SHA", "_GIT_SHA")}
 
 
 def git(directory: Path, *args: str, env: dict[str, str] | None = None) -> str:
@@ -54,7 +56,7 @@ class BuildSourceIdentityTests(unittest.TestCase):
         self.crate.mkdir(parents=True)
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith("GIT_")
-                    and key not in {"FRANKEN_NODE_SOURCE_GIT_SHA", "FRANKEN_NODE_GIT_SHA"}}
+                    and key not in SOURCE_ENV}
         self.env.update({"CARGO_MANIFEST_DIR": str(self.crate),
                          "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                          "GIT_AUTHOR_NAME": "Build identity test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -63,7 +65,7 @@ class BuildSourceIdentityTests(unittest.TestCase):
 
     def initialize_git(self, directory):
         git(directory, "init", "--quiet", "--initial-branch=main", env=self.env)
-        (directory / "tracked-input.txt").write_text("source input\n", encoding="utf-8")
+        (directory / "tracked-input.txt").write_text(f"source input for {directory.name}\n", encoding="utf-8")
         git(directory, "add", ".", env=self.env)
         git(directory, "commit", "--quiet", "-m", "source input", env=self.env)
         return git(directory, "rev-parse", "HEAD", env=self.env)
@@ -75,11 +77,17 @@ class BuildSourceIdentityTests(unittest.TestCase):
         return subprocess.run([str(self.binary)], cwd=self.crate, env=env,
                               text=True, capture_output=True, timeout=15)
 
-    def assert_revision(self, result, revision):
+    def assert_revision(self, result, revision, siblings=None):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        emitted = [line for line in result.stdout.splitlines() if line.startswith("cargo:rustc-env=")]
-        self.assertEqual(emitted, ["cargo:rustc-env=FRANKEN_NODE_GIT_SHA=" + revision])
-        self.assertIn("cargo:rerun-if-env-changed=FRANKEN_NODE_SOURCE_GIT_SHA", result.stdout.splitlines())
+        lines = result.stdout.splitlines()
+        emitted = [line for line in lines if line.startswith("cargo:rustc-env=")]
+        expected = ["cargo:rustc-env=FRANKEN_NODE_GIT_SHA=" + revision]
+        for repo in MANIFESTS:
+            commit = (siblings or {}).get(repo, "unknown")
+            expected.append(f"cargo:rustc-env={repo.upper()}_GIT_SHA={commit}")
+        self.assertEqual(emitted, expected)
+        for name in SOURCE_NAMES:
+            self.assertEqual(lines.count(f"cargo:rerun-if-env-changed={name}_SOURCE_GIT_SHA"), 1)
 
     def assert_refused(self, result, reason):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -97,6 +105,57 @@ class BuildSourceIdentityTests(unittest.TestCase):
     def test_unbound_source_stays_unknown(self):
         self.assert_revision(self.run_build_script(), "unknown")
 
+    def test_source_archive_preserves_each_sibling_declaration_without_git(self):
+        pins = {name: str(i) * 40 for i, name in enumerate(MANIFESTS, 1)}
+        declared = {f"{name.upper()}_SOURCE_GIT_SHA": sha for name, sha in pins.items()}
+        result = self.run_build_script("a" * 40, PATH=str(self.workspace), **declared)
+        self.assert_revision(result, "a" * 40, pins)
+
+    def test_sibling_heads_are_observed_watched_and_checked_independently(self):
+        primary = self.initialize_git(self.workspace)
+        pins = {}
+        for repo in MANIFESTS:
+            sibling = self.root / repo
+            sibling.mkdir()
+            pins[repo] = self.initialize_git(sibling)
+        self.assertEqual(len(set(pins.values())), len(MANIFESTS))
+        observed = self.run_build_script()
+        self.assert_revision(observed, primary, pins)
+        for repo in MANIFESTS:
+            for path in (".git/HEAD", ".git/refs/heads/main"):
+                self.assertIn(f"cargo:rerun-if-changed={self.root / repo / path}", observed.stdout.splitlines())
+        declared = {f"{name.upper()}_SOURCE_GIT_SHA": sha for name, sha in pins.items()}
+        self.assert_revision(self.run_build_script(primary, **declared), primary, pins)
+        for repo in MANIFESTS:
+            with self.subTest(repo=repo):
+                key = f"{repo.upper()}_SOURCE_GIT_SHA"
+                foreign = next(sha for sha in pins.values() if sha != pins[repo])
+                self.assert_refused(
+                    self.run_build_script(primary, **{**declared, key: foreign}),
+                    f"{key} {foreign} does not match sibling {repo} HEAD {pins[repo]}",
+                )
+
+    def test_bad_sibling_revision_cannot_emit_a_partial_build_identity(self):
+        for repo in MANIFESTS:
+            key = f"{repo.upper()}_SOURCE_GIT_SHA"
+            for value in ("", "b" * 39, "C" * 40, "a" * 40 + "\ncargo:rustc-env=UNEXPECTED=1"):
+                with self.subTest(repo=repo, value=value):
+                    self.assert_refused(
+                        self.run_build_script("d" * 40, **{key: value}),
+                        f"{key} must be a lowercase 40-hex Git commit SHA",
+                    )
+
+    def test_unreadable_final_sibling_cannot_publish_the_other_revisions(self):
+        (self.root / "sqlmodel_rust" / ".git").mkdir(parents=True)
+        result = self.run_build_script("e" * 40, SQLMODEL_RUST_SOURCE_GIT_SHA="f" * 40)
+        self.assert_refused(result, "cannot inspect FrankenNode source repository")
+
+    @unittest.skipUnless(os.name == "posix", "a non-directory component yields ENOTDIR on POSIX")
+    def test_sibling_file_cannot_pass_as_an_absent_archive_repository(self):
+        (self.root / "frankentui").write_text("not a checkout", encoding="utf-8")
+        result = self.run_build_script("e" * 40, FRANKENTUI_SOURCE_GIT_SHA="c" * 40)
+        self.assert_refused(result, "cannot inspect FrankenNode .git entry")
+
     def test_malformed_declared_revision_cannot_become_build_metadata(self):
         for value in ["", "a" * 12, "a" * 39, "a" * 41, "A" * 40, "g" * 40,
                       " a" + "b" * 38, "a" * 40 + "\n",
@@ -113,10 +172,13 @@ class BuildSourceIdentityTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "non-Unicode environment bytes require POSIX")
     def test_non_unicode_declared_revision_is_not_treated_as_absent(self):
         env = {os.fsencode(key): os.fsencode(value) for key, value in self.env.items()}
-        env[b"FRANKEN_NODE_SOURCE_GIT_SHA"] = b"\xff"
-        result = subprocess.run([str(self.binary)], cwd=self.crate, env=env,
-                                text=True, capture_output=True, timeout=15)
-        self.assert_refused(result, "FRANKEN_NODE_SOURCE_GIT_SHA is not UTF-8")
+        for name in SOURCE_NAMES:
+            key = f"{name}_SOURCE_GIT_SHA"
+            with self.subTest(name=name):
+                result = subprocess.run([str(self.binary)], cwd=self.crate,
+                                        env={**env, os.fsencode(key): b"\xff"},
+                                        text=True, capture_output=True, timeout=15)
+                self.assert_refused(result, f"{key} is not UTF-8")
 
     def test_normal_checkout_embeds_full_head_and_watches_branch_updates(self):
         first = self.initialize_git(self.workspace)

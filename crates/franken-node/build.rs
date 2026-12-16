@@ -205,12 +205,10 @@ fn main() -> Result<(), String> {
         .or(observed)
         .unwrap_or_else(|| "unknown".to_owned());
 
-    println!("cargo:rustc-env=FRANKEN_NODE_GIT_SHA={git_sha}");
-
-    // Embed verified 40-hex Git SHAs for all four sibling repositories when
-    // available (declared via `*_SOURCE_GIT_SHA` or observed from the sibling
-    // `.git` checkout), failing closed on declared vs observed mismatch.
+    // Validate the entire source set before emitting any identity. A failed
+    // sibling check must never leave a partial set of cargo:rustc-env lines.
     let workspace_parent = repository.parent();
+    let mut sibling_revisions = Vec::with_capacity(SIBLING_REPOS.len());
     for (dir_name, declared_env, out_env) in SIBLING_REPOS {
         println!("cargo:rerun-if-env-changed={declared_env}");
         let sibling_declared = match env::var(declared_env) {
@@ -223,9 +221,9 @@ fn main() -> Result<(), String> {
                 return Err(format!("{declared_env} is not UTF-8"));
             }
         };
-        let sibling_observed = match workspace_parent.map(|parent| parent.join(dir_name)) {
-            Some(sibling_root) if sibling_root.is_dir() => repository_revision(&sibling_root)?,
-            _ => None,
+        let sibling_observed = match workspace_parent {
+            Some(parent) => repository_revision(&parent.join(dir_name))?,
+            None => None,
         };
         if let (Some(dec), Some(obs)) = (&sibling_declared, &sibling_observed)
             && dec != obs
@@ -237,6 +235,11 @@ fn main() -> Result<(), String> {
         let resolved = sibling_declared
             .or(sibling_observed)
             .unwrap_or_else(|| "unknown".to_owned());
+        sibling_revisions.push((out_env, resolved));
+    }
+
+    println!("cargo:rustc-env=FRANKEN_NODE_GIT_SHA={git_sha}");
+    for (out_env, resolved) in sibling_revisions {
         println!("cargo:rustc-env={out_env}={resolved}");
     }
     Ok(())
