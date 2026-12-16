@@ -474,13 +474,31 @@ struct NativeSessionAdmissionReceipt {
     signature_hex: String,
 }
 
+/// Keep the signed digest and retained bytes tied to the same immutable
+/// admission. Never construct this from a receipt or a database digest.
+struct EncodedAdmission<'a> {
+    admission: &'a NativeSessionAdmission,
+    json: String,
+    sha256: String,
+}
+
+impl<'a> EncodedAdmission<'a> {
+    fn new(admission: &'a NativeSessionAdmission) -> Result<Self> {
+        let json = bounded_json(admission, MAX_ADMISSION_BYTES)?;
+        let mut digest = Sha256::new();
+        digest.update(b"franken-node/native-session-admission/v1\0");
+        digest.update(u64::try_from(json.len())?.to_be_bytes());
+        digest.update(json.as_bytes());
+        Ok(Self {
+            admission,
+            json,
+            sha256: hex::encode(digest.finalize()),
+        })
+    }
+}
+
 fn admission_digest(admission: &NativeSessionAdmission) -> Result<String> {
-    let bytes = bounded_json(admission, MAX_ADMISSION_BYTES)?;
-    let mut digest = Sha256::new();
-    digest.update(b"franken-node/native-session-admission/v1\0");
-    digest.update(u64::try_from(bytes.len())?.to_be_bytes());
-    digest.update(bytes.as_bytes());
-    Ok(hex::encode(digest.finalize()))
+    Ok(EncodedAdmission::new(admission)?.sha256)
 }
 
 impl NativeSessionAdmissionReceipt {
@@ -510,25 +528,26 @@ impl NativeSessionAdmissionReceipt {
     #[cfg_attr(not(test), allow(dead_code))]
     fn issue(admission: &NativeSessionAdmission, root: &ed25519_dalek::SigningKey) -> Result<Self> {
         let verifying_key = root.verifying_key();
-        Self::issue_with_verifying_key(admission, root, &verifying_key)
+        Self::issue_with_verifying_key(&EncodedAdmission::new(admission)?, root, &verifying_key)
     }
 
     fn issue_with_verifying_key(
-        admission: &NativeSessionAdmission,
+        encoded: &EncodedAdmission<'_>,
         root: &ed25519_dalek::SigningKey,
         verifying_key: &ed25519_dalek::VerifyingKey,
     ) -> Result<Self> {
         use ed25519_dalek::Signer as _;
+        let admission = encoded.admission;
         validate_admission(admission)?;
         let mut receipt = Self {
             schema_version: ADMISSION_RECEIPT_SCHEMA.to_owned(),
             session_nonce: admission.session_nonce.clone(),
             product_root_key_id: admission.product_root_key_id.clone(),
-            admission_sha256: admission_digest(admission)?,
+            admission_sha256: encoded.sha256.clone(),
             signature_hex: String::new(),
         };
         receipt.signature_hex = hex::encode(root.sign(&receipt.preimage()?).to_bytes());
-        receipt.verify(admission, verifying_key)?;
+        receipt.verify_encoded(encoded, verifying_key)?;
         Ok(receipt)
     }
 
@@ -538,12 +557,21 @@ impl NativeSessionAdmissionReceipt {
         trusted_root: &ed25519_dalek::VerifyingKey,
     ) -> Result<()> {
         validate_admission(admission)?;
+        self.verify_encoded(&EncodedAdmission::new(admission)?, trusted_root)
+    }
+
+    fn verify_encoded(
+        &self,
+        encoded: &EncodedAdmission<'_>,
+        trusted_root: &ed25519_dalek::VerifyingKey,
+    ) -> Result<()> {
+        let admission = encoded.admission;
         if self.schema_version != ADMISSION_RECEIPT_SCHEMA
             || self.session_nonce != admission.session_nonce
             || self.product_root_key_id != admission.product_root_key_id
             || self.product_root_key_id
                 != format!("ed25519:{}", hex::encode(trusted_root.as_bytes()))
-            || self.admission_sha256 != admission_digest(admission)?
+            || !crate::security::constant_time::ct_eq(&self.admission_sha256, &encoded.sha256)
             || self.signature_hex.len() != 128
         {
             bail!(
@@ -614,16 +642,17 @@ impl NativeSessionOutcomeReceipt {
 
         validate_admission(admission)?;
         validate_outcome(admission, outcome)?;
+        let encoded = EncodedAdmission::new(admission)?;
         let mut receipt = Self {
             schema_version: OUTCOME_RECEIPT_SCHEMA.to_owned(),
             session_nonce: admission.session_nonce.clone(),
             product_root_key_id: admission.product_root_key_id.clone(),
-            admission_sha256: admission_digest(admission)?,
+            admission_sha256: encoded.sha256.clone(),
             outcome: outcome.clone(),
             signature_hex: String::new(),
         };
         receipt.signature_hex = hex::encode(root.sign(&receipt.preimage()?).to_bytes());
-        receipt.verify(admission, verifying_key)?;
+        receipt.verify_encoded(&encoded, verifying_key)?;
         Ok(receipt)
     }
 
@@ -632,12 +661,21 @@ impl NativeSessionOutcomeReceipt {
         admission: &NativeSessionAdmission,
         trusted_root: &ed25519_dalek::VerifyingKey,
     ) -> Result<()> {
+        self.verify_encoded(&EncodedAdmission::new(admission)?, trusted_root)
+    }
+
+    fn verify_encoded(
+        &self,
+        encoded: &EncodedAdmission<'_>,
+        trusted_root: &ed25519_dalek::VerifyingKey,
+    ) -> Result<()> {
+        let admission = encoded.admission;
         if self.schema_version != OUTCOME_RECEIPT_SCHEMA
             || self.session_nonce != admission.session_nonce
             || self.product_root_key_id != admission.product_root_key_id
             || self.product_root_key_id
                 != format!("ed25519:{}", hex::encode(trusted_root.as_bytes()))
-            || self.admission_sha256 != admission_digest(admission)?
+            || !crate::security::constant_time::ct_eq(&self.admission_sha256, &encoded.sha256)
             || self.signature_hex.len() != 128
         {
             bail!("native-session outcome receipt is not bound to this admission and trusted root");
@@ -2360,22 +2398,21 @@ fn sync_native_session_evidence_directories<'a>(
 /// inserting the inventory row. The transaction publishes the lease after
 /// uniqueness and capacity checks, and the journal only for admitted sessions,
 /// before committing the row.
-#[allow(clippy::too_many_arguments)]
 fn retain_pre_spawn_artifacts_with_root(
     protected_root: &Path,
-    admission: &NativeSessionAdmission,
+    encoded: &EncodedAdmission<'_>,
     root: &ed25519_dalek::SigningKey,
     verifying_key: &ed25519_dalek::VerifyingKey,
-    admission_json: &str,
     deferred_capture_bytes: Option<&[u8]>,
     stage_journal: bool,
 ) -> Result<(
     Option<super::native_session_journal::StagedNativeSessionEffectJournal>,
     supervisor_lease::StagedSupervisorLease,
-    String,
 )> {
     use std::io::Write as _;
 
+    let admission = encoded.admission;
+    let admission_json = &encoded.json;
     let capture_dir = protected_root.join(RUNTIME_EVIDENCE_CAPTURE_DIR_RELATIVE_PATH);
     let receipt_dir = protected_root.join(ADMISSION_RECEIPT_DIRECTORY);
     let record_dir = protected_root.join(ADMISSION_RECORD_DIRECTORY);
@@ -2387,14 +2424,13 @@ fn retain_pre_spawn_artifacts_with_root(
     // Both complete BEFORE Phase 1 creates any temp files so a failure still
     // fails fast cleanly and preserves the exact coalesced jbd2 commit barrier.
     let (receipt_prep, record_prep) = std::thread::scope(|scope| {
-        let receipt_handle = scope.spawn(|| -> Result<(String, String)> {
+        let receipt_handle = scope.spawn(|| -> Result<String> {
             let receipt = NativeSessionAdmissionReceipt::issue_with_verifying_key(
-                admission,
+                encoded,
                 root,
                 verifying_key,
             )?;
-            let receipt_bytes = bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)?;
-            Ok((receipt_bytes, receipt.admission_sha256))
+            bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)
         });
 
         let record_result = (|| -> Result<bool> {
@@ -2419,7 +2455,7 @@ fn retain_pre_spawn_artifacts_with_root(
             .unwrap_or_else(|_| Err(anyhow::anyhow!("admission receipt signing thread panicked")));
         (receipt_result, record_result)
     });
-    let (receipt_bytes, admission_sha256) = receipt_prep?;
+    let receipt_bytes = receipt_prep?;
     let record_exists = record_prep?;
 
     // Phase 1: Stage and `fsync` all pre-spawn temp files concurrently so ext4
@@ -2457,7 +2493,7 @@ fn retain_pre_spawn_artifacts_with_root(
 
             let journal_handle = if stage_journal {
                 let root_clone = root.clone();
-                let admission_sha256 = admission_sha256.as_str();
+                let admission_sha256 = encoded.sha256.as_str();
                 Some(scope.spawn(move || {
                     super::native_session_journal::StagedNativeSessionEffectJournal::stage(
                         protected_root,
@@ -2472,7 +2508,7 @@ fn retain_pre_spawn_artifacts_with_root(
             };
 
             let lease_handle = {
-                let admission_sha256 = admission_sha256.as_str();
+                let admission_sha256 = encoded.sha256.as_str();
                 scope.spawn(move || {
                     supervisor_lease::stage(
                         protected_root,
@@ -2609,7 +2645,7 @@ fn retain_pre_spawn_artifacts_with_root(
         published_receipt,
         published_record,
     );
-    Ok((journal_staged, lease_staged, admission_sha256))
+    Ok((journal_staged, lease_staged))
 }
 
 fn read_admission_receipt(
@@ -2656,8 +2692,11 @@ fn retain_admission_receipt_with_root(
 ) -> Result<()> {
     use std::io::Write as _;
 
-    let receipt =
-        NativeSessionAdmissionReceipt::issue_with_verifying_key(admission, root, verifying_key)?;
+    let receipt = NativeSessionAdmissionReceipt::issue_with_verifying_key(
+        &EncodedAdmission::new(admission)?,
+        root,
+        verifying_key,
+    )?;
     let bytes = bounded_json(&receipt, MAX_ADMISSION_RECEIPT_BYTES)?;
     let directory = protected_root.join(ADMISSION_RECEIPT_DIRECTORY);
     let created_directory = ensure_runtime_evidence_directory_with_status(&directory, true)?;
@@ -3878,7 +3917,7 @@ impl NativeSessionInventoryGuard {
             read_retained_native_session_source_capsule(protected_root, &admission)
                 .context("native-session sources must be retained before admission")?;
         }
-        let admission_json = bounded_json(&admission, MAX_ADMISSION_BYTES)?;
+        let encoded = EncodedAdmission::new(&admission)?;
         let write_lock = lock_inventory_file(protected_root, true)?;
         let database_identity = lock_file_identity(write_lock.as_ref());
         let (mut connection, pre_admit_usage_hint) =
@@ -3946,16 +3985,15 @@ impl NativeSessionInventoryGuard {
                     (Some(connection), hint)
                 }
             };
-        let (mut staged_journal, staged_lease, admission_sha256) =
-            retain_pre_spawn_artifacts_with_root(
-                protected_root,
-                &admission,
-                &product_root,
-                &verifying_key,
-                &admission_json,
-                deferred_capture.map(|(_, bytes)| bytes),
-                deferred_capture.is_some(),
-            )?;
+        let (mut staged_journal, staged_lease) = retain_pre_spawn_artifacts_with_root(
+            protected_root,
+            &encoded,
+            &product_root,
+            &verifying_key,
+            deferred_capture.map(|(_, bytes)| bytes),
+            deferred_capture.is_some(),
+        )?;
+        let admission_sha256 = encoded.sha256;
         let mut staged_lease = Some(staged_lease);
         // Keep acquired descriptors across transaction retries. Refused
         // uniqueness/capacity checks must not create extra ownership objects.
@@ -3969,6 +4007,14 @@ impl NativeSessionInventoryGuard {
         let _ = pre_admit_usage_hint;
         let mut refused_outcome = None;
         let mut commit_attempt = 0_u32;
+        // A retry can change the outcome while the nonce and the exact JSON
+        // just retained on disk remain fixed. Let the SQL parameters own them.
+        let admission_bytes = encoded.json.len();
+        let mut insert_params = [
+            SqliteValue::Text(admission.session_nonce.clone().into()),
+            SqliteValue::Text(encoded.json.into()),
+            SqliteValue::Null,
+        ];
         let (admitted, recovered_sessions, committed_usage) = retry_snapshot_conflict(|| {
             if commit_attempt > 0 {
                 connection = None;
@@ -4012,14 +4058,11 @@ impl NativeSessionInventoryGuard {
                 SqliteValue::Text(json) => json.len(),
                 _ => MAX_OUTCOME_BYTES,
             };
+            insert_params[2] = outcome;
             tx.execute_with_params(
                 "INSERT INTO native_sessions(session_nonce, admission_json, outcome_json)
                  VALUES (?1, ?2, ?3);",
-                &[
-                    SqliteValue::Text(admission.session_nonce.clone().into()),
-                    SqliteValue::Text(admission_json.clone().into()),
-                    outcome,
-                ],
+                &insert_params,
             )?;
             #[cfg(unix)]
             let hinted_usage = (commit_attempt == 1)
@@ -4027,7 +4070,7 @@ impl NativeSessionInventoryGuard {
                 .flatten()
                 .and_then(|(prev_count, prev_bytes)| {
                     let next_count = prev_count.checked_add(1)?;
-                    let added_bytes = admission_json.len().checked_add(outcome_bytes)?;
+                    let added_bytes = admission_bytes.checked_add(outcome_bytes)?;
                     let next_bytes = prev_bytes.checked_add(added_bytes)?;
                     (next_count <= MAX_STORED_SESSIONS && next_bytes <= MAX_RESERVED_BYTES)
                         .then_some((next_count, next_bytes))
@@ -4043,7 +4086,7 @@ impl NativeSessionInventoryGuard {
                     protected_root,
                     &mut tx,
                     &admission.session_nonce,
-                    admission_json.len().saturating_add(outcome_bytes),
+                    admission_bytes.saturating_add(outcome_bytes),
                 )?
             } else {
                 0
@@ -10564,6 +10607,85 @@ mod tests {
     }
 
     #[test]
+    fn encoded_admission_preserves_v1_signatures_and_rejects_rebinding() {
+        use ed25519_dalek::Signer as _;
+
+        fn frame(domain: &[u8], payload: &[u8]) -> Vec<u8> {
+            let length = u64::try_from(payload.len()).unwrap().to_be_bytes();
+            [domain, &length, payload].concat()
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut admission = fixture(&temp.path().join("evidence"), 138);
+        admission.dependency_ids.push("café/\"🦀\"".to_owned());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+        let trusted = key.verifying_key();
+        let foreign = ed25519_dalek::SigningKey::from_bytes(&[18; 32]).verifying_key();
+        let bytes = serde_json::to_vec(&admission).unwrap();
+        let digest = hex::encode(Sha256::digest(frame(
+            b"franken-node/native-session-admission/v1\0",
+            &bytes,
+        )));
+        let nonce = &admission.session_nonce;
+        let product = &admission.product_root_key_id;
+        let payload = format!(
+            r#"{{"schema_version":"franken-node/native-session-admission-receipt/v1","session_nonce":"{nonce}","product_root_key_id":"{product}","admission_sha256":"{digest}"}}"#
+        );
+        let expected = key.sign(&frame(
+            b"franken-node/native-session-admission-signature/v1\0",
+            payload.as_bytes(),
+        ));
+        let receipt = NativeSessionAdmissionReceipt::issue(&admission, &key).unwrap();
+        assert_eq!(receipt.admission_sha256, digest);
+        assert_eq!(receipt.signature_hex, hex::encode(expected.to_bytes()));
+
+        let outcome = terminal_outcome();
+        let outcome_json = serde_json::to_string(&outcome).unwrap();
+        let payload = format!(
+            r#"{{"schema_version":"franken-node/native-session-outcome-receipt/v1","session_nonce":"{nonce}","product_root_key_id":"{product}","admission_sha256":"{digest}","outcome":{outcome_json}}}"#
+        );
+        let expected = key.sign(&frame(
+            b"franken-node/native-session-outcome-signature/v1\0",
+            payload.as_bytes(),
+        ));
+        let terminal = NativeSessionOutcomeReceipt::issue(&admission, &outcome, &key).unwrap();
+        assert_eq!(terminal.admission_sha256, digest);
+        assert_eq!(terminal.signature_hex, hex::encode(expected.to_bytes()));
+        receipt.verify(&admission, &trusted).unwrap();
+        terminal.verify(&admission, &trusted).unwrap();
+        assert!(receipt.verify(&admission, &foreign).is_err());
+        assert!(terminal.verify(&admission, &foreign).is_err());
+
+        // A later read must recompute from the presented admission, even
+        // when nonce, product root and both signed payloads are unchanged.
+        admission.dependency_ids[0].push('x');
+        assert!(receipt.verify(&admission, &trusted).is_err());
+        assert!(terminal.verify(&admission, &trusted).is_err());
+    }
+
+    #[test]
+    fn encoded_admission_enforces_the_exact_wire_byte_limit_for_both_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut admission = fixture(&temp.path().join("evidence"), 139);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+        let outcome = terminal_outcome();
+        let remaining = MAX_ADMISSION_BYTES - serde_json::to_vec(&admission).unwrap().len();
+        admission.dependency_ids[0].push_str(&"x".repeat(remaining));
+        assert_eq!(
+            EncodedAdmission::new(&admission).unwrap().json.len(),
+            MAX_ADMISSION_BYTES
+        );
+        let receipt = NativeSessionAdmissionReceipt::issue(&admission, &key).unwrap();
+        let terminal = NativeSessionOutcomeReceipt::issue(&admission, &outcome, &key).unwrap();
+        admission.dependency_ids[0].push('x');
+        let trusted = key.verifying_key();
+        assert!(NativeSessionAdmissionReceipt::issue(&admission, &key).is_err());
+        assert!(NativeSessionOutcomeReceipt::issue(&admission, &outcome, &key).is_err());
+        assert!(receipt.verify(&admission, &trusted).is_err());
+        assert!(terminal.verify(&admission, &trusted).is_err());
+    }
+
+    #[test]
     fn pre_spawn_publication_reopens_authenticated_evidence_and_pending_inventory() {
         for existing_capture in [false, true] {
             let temp = tempfile::tempdir().unwrap();
@@ -10615,6 +10737,17 @@ mod tests {
             assert_eq!(report.pending_sessions, 1);
             assert_eq!(report.records[0].admission, admission);
             assert!(report.records[0].outcome.is_none());
+            let expected = serde_json::to_string(&admission).unwrap();
+            assert_eq!(
+                std::fs::read(admission_record_path(&root, nonce)).unwrap(),
+                expected.as_bytes()
+            );
+            let connection = open_inventory(&root, false).unwrap().unwrap();
+            let rows = connection
+                .query("SELECT admission_json FROM native_sessions;")
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].values(), &[SqliteValue::Text(expected.into())]);
         }
     }
 
