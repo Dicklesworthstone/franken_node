@@ -891,30 +891,34 @@ mod tests {
         assert!(result.edits.len() <= MAX_PROPOSALS);
     }
 
+    // Keep the reducer oracle byte-exact. Test runners can force ANSI
+    // colors even on a pipe, and Node can warn on conflicting color flags.
+    fn run_node(source: &[u8]) -> std::process::Output {
+        std::process::Command::new("node")
+            .env_remove("FORCE_COLOR")
+            .env_remove("NODE_OPTIONS")
+            .env("NO_COLOR", "1")
+            .args([
+                "--input-type=commonjs",
+                "-e",
+                std::str::from_utf8(source).unwrap(),
+            ])
+            .output()
+            .expect("Node is required for the process-backed reducer test")
+    }
+
     #[test]
     fn list_reductions_are_only_adopted_after_real_node_execution() {
-        // Execute pure, finite programs with no filesystem/network effects.
-        // This is the actual Rust reducer with a process-backed test oracle,
-        // not a claim about Franken/Node parity or the product's full oracle.
-        let run = |source: &[u8]| {
-            std::process::Command::new("node")
-                .args([
-                    "--input-type=commonjs",
-                    "-e",
-                    std::str::from_utf8(source).unwrap(),
-                ])
-                .output()
-                .expect("Node is required for the process-backed reducer test")
-        };
         let mut best = b"function keep(value){console.log(value)}keep(42,400,500);".to_vec();
-        let expected = run(&best);
+        let expected = run_node(&best);
         assert!(expected.status.success());
         assert_eq!(expected.stdout, b"42\n");
+        assert!(expected.stderr.is_empty());
         let result = reduce_all(
             best.clone(),
             Instant::now() + Duration::from_secs(30),
             |candidate| {
-                let observed = run(&candidate);
+                let observed = run_node(&candidate);
                 if observed.status == expected.status
                     && observed.stdout == expected.stdout
                     && observed.stderr == expected.stderr
@@ -930,7 +934,10 @@ mod tests {
         assert!(result.complete && !result.stopped);
         assert!(result.statistics.accepted > 0);
         assert!(!best.contains(&b','), "{}", String::from_utf8_lossy(&best));
-        assert_eq!(run(&best).stdout, expected.stdout);
+        let observed = run_node(&best);
+        assert_eq!(observed.stdout, expected.stdout);
+        assert_eq!(observed.stderr, expected.stderr);
+        assert_eq!(observed.status, expected.status);
     }
 
     #[test]
@@ -1021,28 +1028,21 @@ mod tests {
 
     #[test]
     fn real_execution_reduces_nested_expressions_but_rejects_lost_side_effects() {
-        let run = |source: &[u8]| {
-            std::process::Command::new("node")
-                .args([
-                    "--input-type=commonjs",
-                    "-e",
-                    std::str::from_utf8(source).unwrap(),
-                ])
-                .output()
-                .expect("Node is required for the process-backed reducer test")
-        };
-        for source in [
-            b"console.log((false?300:42)+0);".as_slice(),
-            b"let n=0;console.log((n=7,42),n);".as_slice(),
+        for (source, stdout) in [
+            ("console.log((false?300:42)+0);", "42\n"),
+            ("let n=0;console.log((n=7,42),n);", "42 7\n"),
         ] {
-            let expected = run(source);
+            let source = source.as_bytes();
+            let expected = run_node(source);
             assert!(expected.status.success());
+            assert_eq!(expected.stdout, stdout.as_bytes());
+            assert!(expected.stderr.is_empty());
             let mut best = source.to_vec();
             let result = reduce_all(
                 best.clone(),
                 Instant::now() + Duration::from_secs(30),
                 |candidate| {
-                    let observed = run(&candidate);
+                    let observed = run_node(&candidate);
                     if observed.status == expected.status
                         && observed.stdout == expected.stdout
                         && observed.stderr == expected.stderr
@@ -1062,7 +1062,7 @@ mod tests {
                 assert_eq!(expected.stdout, b"42 7\n");
                 assert!(String::from_utf8_lossy(&best).contains("n=7"));
             }
-            let observed = run(&best);
+            let observed = run_node(&best);
             assert_eq!(observed.stdout, expected.stdout);
             assert_eq!(observed.stderr, expected.stderr);
             assert_eq!(observed.status, expected.status);

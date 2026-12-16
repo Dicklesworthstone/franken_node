@@ -639,6 +639,11 @@ impl Invocation {
             .current_dir(workspace)
             .env_clear()
             .envs(environment)
+            // The comparison transports each stream through a pipe.
+            // A runner's forced terminal formatting must not change raw
+            // observations or add a Node color warning on stderr. Explicit
+            // per-case environment settings are applied after this point.
+            .env_remove("FORCE_COLOR")
             .env_remove("FRANKEN_NODE_ALLOW_DEGRADED_RUNTIME_FALLBACK")
             .env_remove(native_replay::failure_capture::DIRECTORY_ENV);
         command
@@ -1579,7 +1584,7 @@ mod tests {
             root,
             "bun",
             &format!(
-                "#!/bin/sh\nentry=$1\nshift\nexec {quoted_node} \"$entry\" {bun_role} \"$@\"\n"
+                "#!/bin/sh\nentry=$1\nshift\n[ \"$1\" = -- ] || exit 98\nshift\nexec {quoted_node} \"$entry\" {bun_role} \"$@\"\n"
             ),
         );
         (native, bun)

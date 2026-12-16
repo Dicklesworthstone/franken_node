@@ -11,7 +11,8 @@ use frankenengine_node::connector::migration_artifact::{
     verify_behavioral_conformance_certificate_signature,
 };
 use frankenengine_node::migration::{
-    migration_runtime_smoke_stderr_sha256_hex, migration_runtime_smoke_stdout_sha256_hex,
+    MigrationCategory, MigrationValidateReport, migration_runtime_smoke_stderr_sha256_hex,
+    migration_runtime_smoke_stdout_sha256_hex,
 };
 use frankenengine_verifier_sdk::{
     MIGRATION_EQUIVALENCE_ARTIFACT_PATH, MIGRATION_EQUIVALENCE_SCHEMA_VERSION, SDK_VERSION,
@@ -2566,6 +2567,117 @@ fn migrate_validate_json_fails_closed_for_risky_project() {
         !stderr.contains("Error: migration validation failed for"),
         "--json must not append a second human Error line after the JSON report: {stderr}"
     );
+}
+
+#[test]
+fn run_validate_passes_for_hardened_project() {
+    let report = validate_native_package(false);
+    assert!(report.is_pass(), "{report:#?}");
+    assert!(report.blocking_findings.is_empty());
+    assert!(report.checks.iter().all(|check| check.passed));
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.id == "mig-validate-005")
+    );
+    let receipt = report.runtime_smoke.expect("native execution receipt");
+    assert_eq!(
+        receipt.schema_version,
+        "franken-node/migrate-validate-runtime-smoke/v1"
+    );
+    assert_eq!(receipt.runtime, "franken-node");
+    assert_eq!(receipt.target, "package.json:scripts.test -> index.js");
+    assert_eq!(receipt.exit_code, 0);
+    assert_ne!(receipt.stdout_sha256, receipt.stderr_sha256);
+}
+
+// These cases require both init and a native subprocess. Cargo binds the
+// actual product executable to integration targets, including in a clean
+// target directory where a library test has no adjacent product binary.
+fn validate_native_package(with_typescript: bool) -> MigrationValidateReport {
+    let temp = TempDir::new().expect("project");
+    let project = temp.path();
+    initialize_native_project(project, false);
+    std::fs::write(project.join("index.js"), "console.log('hello');").expect("write js");
+    if with_typescript {
+        std::fs::write(
+            project.join("index.ts"),
+            "export const answer: number = 42;",
+        )
+        .expect("write ts");
+    }
+    std::fs::write(
+        project.join("package.json"),
+        r#"{
+          "name":"demo",
+          "version":"1.0.0",
+          "engines":{"node":">=20 <23"},
+          "scripts":{"test":"franken-node run --console-only index.js"}
+        }"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        project.join("package-lock.json"),
+        "{\"lockfileVersion\":3,\"packages\":{\"\":{}}}\n",
+    )
+    .expect("write lockfile");
+    let home = TempDir::new().expect("private validation home");
+    let output = franken_node_command()
+        .current_dir(project)
+        .args(["migrate", "validate", ".", "--json"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("XDG_STATE_HOME", home.path())
+        .env("TMPDIR", home.path())
+        .env(
+            "FRANKEN_NODE_MIGRATION_REQUIRE_LOCKSTEP_VALIDATION",
+            "false",
+        )
+        .output()
+        .expect("validate with the product CLI");
+    assert!(
+        output.status.success(),
+        "validation stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: MigrationValidateReport =
+        serde_json::from_slice(&output.stdout).expect("typed validation report");
+    assert!(report.runtime_validation_passed(), "{report:#?}");
+    assert!(report.runtime_smoke.is_some());
+    report
+}
+
+#[test]
+fn run_validate_surfaces_lockstep_warning_for_js_only_project() {
+    let report = validate_native_package(false);
+    assert!(report.is_pass(), "{report:#?}");
+    assert!(report.blocking_findings.is_empty());
+    assert!(report.warning_findings.iter().any(|finding| {
+        finding.category == MigrationCategory::Runtime
+            && finding
+                .message
+                .contains("JavaScript files and no TypeScript files")
+            && finding
+                .recommendation
+                .as_deref()
+                .is_some_and(|text| text.contains("lockstep validation coverage"))
+    }));
+}
+
+#[test]
+fn run_validate_does_not_emit_lockstep_warning_when_typescript_is_present() {
+    let report = validate_native_package(true);
+    assert!(report.is_pass(), "{report:#?}");
+    assert!(!report.warning_findings.iter().any(|finding| {
+        finding
+            .recommendation
+            .as_deref()
+            .is_some_and(|text| text.contains("lockstep validation coverage"))
+    }));
 }
 
 #[test]

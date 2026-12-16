@@ -366,7 +366,7 @@ fn minimize_loaded(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{capture_project, export_inputs, inspect, reexecute, replay};
+    use super::super::{capture_project, export_inputs, reexecute};
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -436,86 +436,25 @@ mod tests {
         }
     }
 
-    // /bin/true is an explicitly empty-output reference/candidate here, NOT a
-    // Bun/Franken implementation. The separate executable integration runs real
-    // Node and Bun. These tests exercise the shared production reducer/codec.
+    // The full reduction and replay test lives in native_project_suite_cli
+    // so it can run the Cargo-built binary alongside real Node and Bun.
     #[test]
-    fn reference_disagreement_reduces_and_replays_without_losing_passing_cases() {
+    fn reference_disagreement_cannot_be_seeded_with_a_reference_as_the_candidate() {
         let root = tempfile::tempdir().unwrap();
-        let output = tempfile::tempdir().unwrap();
-        let original = "// α removable\r\nconsole.log('preserved');\r\n// tail";
-        put(root.path(), "case.test.js", original);
+        put(root.path(), "case.test.js", "console.log('preserved');");
         put(root.path(), "passing.test.js", "globalThis.answer = 42;");
-        let capture = capture_project(
+        let error = capture_project(
             root.path(),
             None,
             Path::new("/bin/true"),
             Path::new("/bin/true"),
             true,
         )
-        .unwrap();
-        assert_eq!(capture.report.verdict, "INCONCLUSIVE");
-        assert_eq!(capture.report.passed, 1);
-        let path = output.path().join("seed.json");
-        let pin = capture.write_capsule(&path).unwrap().content_sha256;
-        let seed_bytes = fs::read(&path).unwrap();
-        put(
-            root.path(),
-            "case.test.js",
-            "throw new Error('later input must not execute');",
-        );
-        let reduced = minimize(
-            &path,
-            &pin,
-            Path::new("/bin/true"),
-            Path::new("/bin/true"),
-            &options(),
-        )
-        .unwrap();
-        assert_eq!(reduced.report.verdict, "REDUCED");
-        assert_eq!(reduced.report.captured_verdict, "INCONCLUSIVE");
-        assert_eq!(reduced.report.validation.cases, capture.report.cases);
-        assert_eq!(reduced.report.selected_sources.len(), 1);
-        assert!(reduced.report.reduced_source_bytes < reduced.report.original_source_bytes);
-        assert_eq!(reduced.report.parent_content_sha256, pin);
-        assert!(reduced.report.statistics.accepted > 0);
-        assert!(!reduced.report.environment_reproduced && !reduced.report.release_certification);
-        let result = output.path().join("reduced.json");
-        let summary = reduced.write_capsule(&result).unwrap();
-        assert_eq!(summary.schema_version, SCHEMA);
+        .err()
+        .expect("one executable cannot occupy two runtime roles");
         assert_eq!(
-            inspect(&result).unwrap().content_sha256,
-            summary.content_sha256
-        );
-        assert_eq!(
-            fs::metadata(&result).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(reduced.write_capsule(&result).is_err());
-        let replayed = replay(
-            &result,
-            &summary.content_sha256,
-            Path::new("/bin/true"),
-            Path::new("/bin/true"),
-            false,
-        )
-        .unwrap();
-        assert_eq!(replayed.verdict, "REPRODUCED");
-        assert_eq!(replayed.validation.cases, capture.report.cases);
-        let export = export_inputs(
-            &result,
-            &summary.content_sha256,
-            &output.path().join("fixture"),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(export.destination.join("original/case.test.js")).unwrap(),
-            b"console.log('preserved');\r\n"
-        );
-        assert_eq!(fs::read(&path).unwrap(), seed_bytes);
-        assert_eq!(
-            fs::read_to_string(root.path().join("case.test.js")).unwrap(),
-            "throw new Error('later input must not execute');"
+            error.to_string(),
+            "native runtime must have different executable bytes from both references"
         );
     }
 

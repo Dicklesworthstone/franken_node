@@ -599,6 +599,16 @@ mod tests {
         assert_eq!(command.get_program(), native.executable.as_os_str());
     }
 
+    fn installed_bun(project: &Path) -> PathBuf {
+        super::super::super::bun_on_path(
+            &std::env::var_os("PATH").unwrap_or_default(),
+            project,
+            &node().executable,
+            &std::env::current_exe().unwrap(),
+        )
+        .expect("real Bun reference")
+    }
+
     #[test]
     fn bun_reference_receives_literal_leading_separators_like_node() {
         let root = tempfile::tempdir().unwrap();
@@ -609,13 +619,7 @@ mod tests {
             b"process.stdout.write(JSON.stringify(process.argv.slice(2)));",
         );
         let node = node();
-        let bun_path = super::super::super::bun_on_path(
-            &std::env::var_os("PATH").unwrap_or_default(),
-            root.path(),
-            &node.executable,
-            &std::env::current_exe().unwrap(),
-        )
-        .expect("real Bun reference");
+        let bun_path = installed_bun(root.path());
         let bun = Invocation::bun(&bun_path).unwrap();
         let environment = std::env::vars_os().collect();
         for arguments in [
@@ -1240,6 +1244,37 @@ process.stdout.write(result);
     }
 
     #[test]
+    fn terminal_color_is_an_explicit_case_input_and_never_a_runner_side_effect() {
+        let root = tempfile::tempdir().unwrap();
+        let test = Path::new("color.cjs");
+        put(
+            root.path(),
+            "color.cjs",
+            b"process.stdout.write((process.env.FORCE_COLOR || 'pipe') + ':');console.log(42);",
+        );
+        let environment = BTreeMap::from([(OsString::from("FORCE_COLOR"), OsString::from("1"))]);
+        for (explicit, expected) in [
+            (None, b"pipe:42\n".as_slice()),
+            (Some("1"), b"1:\x1b[33m42\x1b[39m\n".as_slice()),
+        ] {
+            let mut settings = Settings::default();
+            if let Some(value) = explicit {
+                settings
+                    .environment
+                    .insert("FORCE_COLOR".into(), Some(value.into()));
+            }
+            validate(&mut settings, &BTreeMap::new(), test).unwrap();
+            let mut command =
+                configured_command(&settings, test, &node(), root.path(), &environment).unwrap();
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            assert_eq!(output.stdout, expected);
+        }
+        assert_eq!(environment[&OsString::from("FORCE_COLOR")], "1");
+    }
+
+    #[test]
     fn per_case_overrides_remove_values_without_mutating_the_base_environment() {
         let root = fixture();
         put(root.path(), "scripts/other.cjs", b"console.log(process.env.APP_MODE,process.env.DROP_ME);console.log(require('fs').readFileSync(0).length);");
@@ -1249,6 +1284,7 @@ process.stdout.write(result);
         let environment = BTreeMap::from([
             (OsString::from("APP_MODE"), OsString::from("ambient")),
             (OsString::from("DROP_ME"), OsString::from("retained")),
+            (OsString::from("FORCE_COLOR"), OsString::from("1")),
         ]);
         for (index, test) in [TEST, "scripts/other.cjs"].into_iter().enumerate() {
             let workspace = workspaces.path().join(index.to_string());
@@ -1569,23 +1605,37 @@ process.stdin.on('end', () => {
     #[test]
     fn pipe_mode_capsules_preserve_transport_and_request_across_pair_and_product_replay() {
         use native_replay::failure_capture::product;
+        use sha2::Digest;
         for three in [false, true] {
             let root = pipe_fixture();
             let output = tempfile::tempdir().unwrap();
             let capsule = output.path().join("pipe-input-capsule.json");
-            let (pin, cases) = if three {
-                // /bin/false is an explicitly failing leg, never a Bun or
-                // Franken substitute claimed to pass compatibility. Nonzero
-                // native failures stay observable even with partial input.
-                let captured = product::capture_project(
-                    root.path(),
-                    None,
-                    Path::new("/bin/false"),
-                    Path::new("/bin/false"),
-                    true,
-                )
-                .unwrap();
+            let bun = three.then(|| installed_bun(root.path()));
+            let (pin, cases) = if let Some(bun) = &bun {
+                // Keep a failing candidate and an unsuccessful reference
+                // without assigning both roles to the same executable.
+                // Both real references still have to consume the pipe.
+                let mut script = fs::read(root.path().join(TEST)).unwrap();
+                script
+                    .extend_from_slice(b"\nif (typeof Bun !== 'undefined') process.exitCode = 7;");
+                put(root.path(), TEST, &script);
+                let captured =
+                    product::capture_project(root.path(), None, Path::new("/bin/false"), bun, true)
+                        .unwrap();
                 assert_eq!(captured.report.verdict, "INCONCLUSIVE");
+                assert_eq!(captured.report.reference_failures, 1);
+                let case = &captured.report.cases[0];
+                let node = case.node.as_ref().unwrap();
+                let reference = case.bun.as_ref().unwrap();
+                assert_eq!(node.exit_code, Some(0));
+                assert_eq!(reference.exit_code, Some(7));
+                assert_eq!(case.native.as_ref().unwrap().exit_code, Some(1));
+                assert_eq!(
+                    node.stdout.sha256,
+                    hex::encode(sha2::Sha256::digest(b"\0\xffx\n"))
+                );
+                assert_eq!(node.stdout, reference.stdout);
+                assert_eq!(node.workspace_delta, reference.workspace_delta);
                 (
                     captured.write_capsule(&capsule).unwrap().content_sha256,
                     serde_json::to_value(&captured.report.cases).unwrap(),
@@ -1612,16 +1662,9 @@ process.stdin.on('end', () => {
                     "cwd":"packages/api", "stdin":"fixtures/input.bin", "stdin_mode":"file"
                 }}),
             );
-            let replay = if three {
+            let replay = if let Some(bun) = &bun {
                 serde_json::to_value(
-                    product::replay(
-                        &capsule,
-                        &pin,
-                        Path::new("/bin/false"),
-                        Path::new("/bin/false"),
-                        false,
-                    )
-                    .unwrap(),
+                    product::replay(&capsule, &pin, Path::new("/bin/false"), bun, false).unwrap(),
                 )
                 .unwrap()
             } else {

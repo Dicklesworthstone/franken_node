@@ -1681,10 +1681,9 @@ mod tests {
         }"#,
         )
         .unwrap();
-        fs::write(root.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
         let audit = run_audit(root.path()).unwrap();
-        assert_eq!(audit.summary.lockfiles, ["yarn.lock"]);
-        let admission = audit.dependency_admission.as_ref().unwrap();
+        assert!(audit.summary.lockfiles.is_empty());
+        let admission = audit.dependency_admission.as_ref().expect("manifest alone");
         assert_eq!(admission.packages_scanned, 0);
         assert_eq!(admission.inputs.len(), 1);
         assert!(
@@ -1692,6 +1691,20 @@ mod tests {
                 .findings
                 .iter()
                 .any(|finding| finding.code == "unresolved_declaration")
+        );
+        // Adding an unreviewed lockfile changes the authority. Reporting a
+        // partial npm graph would now hide that input from the operator.
+        fs::write(root.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+        let audit = run_audit(root.path()).unwrap();
+        assert_eq!(audit.summary.lockfiles, ["yarn.lock"]);
+        assert!(audit.dependency_admission.is_none());
+        let reason = audit
+            .dependency_admission_error
+            .as_deref()
+            .expect("unsupported authority");
+        assert!(
+            reason.contains("unsupported dependency authority: yarn.lock"),
+            "{reason}"
         );
         assert!(
             !run_validate(
@@ -2063,7 +2076,22 @@ mod tests {
         let report = run_with_evidence(root.path(), |_| {
             panic!("ambiguous installed metadata must not execute")
         });
-        assert_eq!(report.status, CheckedRewriteStatus::Error, "{report:#?}");
+        assert_eq!(report.status, CheckedRewriteStatus::Rejected, "{report:#?}");
+        let verdict = report
+            .static_validation
+            .as_ref()
+            .expect("staged validation");
+        assert!(!verdict.is_pass());
+        assert!(verdict.dependency_admission.is_none());
+        assert!(
+            verdict
+                .dependency_admission_error
+                .as_deref()
+                .is_some_and(|error| {
+                    error.contains("node_modules/ordinary/package.json")
+                        && error.contains("duplicate dependency JSON member")
+                })
+        );
         assert!(
             report
                 .errors

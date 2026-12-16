@@ -5996,33 +5996,6 @@ mod tests {
         );
     }
 
-    fn init_native_smoke_config(project: &Path) {
-        let home = tempfile::tempdir().expect("private bootstrap home");
-        let exe = crate::resolve_product_cli_executable().expect("resolve franken-node executable");
-        let output = std::process::Command::new(&exe)
-            .current_dir(project)
-            .env_clear()
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
-            .args([
-                "init",
-                "--profile",
-                "balanced",
-                "--out-dir",
-                ".",
-                "--no-state",
-            ])
-            .output()
-            .expect("bootstrap native franken_node.toml for smoke validation");
-        assert!(
-            output.status.success(),
-            "native smoke bootstrap failed via {}: {}",
-            exe.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
     fn write_lockfile(project: &Path) {
         write_project_file(
             project,
@@ -7385,24 +7358,47 @@ mod tests {
 
     #[test]
     fn run_rewrite_flags_non_automatable_module_transforms() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let project = temp.path();
         let source = "import path from \"node:path\";\nconst loader = require(runtimeName);\nmodule.exports = loader(path);\n";
-        write_hardened_manifest(project);
-        write_project_file(project, "index.js", source);
-        let report = run_rewrite(project, false).expect("dry-run source rewrite");
-        assert_eq!(report.rewrites_planned, 0);
-        assert_eq!(report.rewrites_applied, 0);
-        assert!(report.rollback_entries.is_empty());
-        assert_eq!(report.manual_review_items, 1);
-        assert!(report.entries.iter().any(|entry| {
-            entry.action == MigrationRewriteAction::ManualModuleReview
-                && entry.detail.contains("mixed module syntax")
-        }));
-        assert_eq!(
-            std::fs::read_to_string(project.join("index.js")).expect("read source"),
-            source
-        );
+        for file in ["index.js", "index.cjs"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let project = temp.path();
+            write_hardened_manifest(project);
+            if file == "index.cjs" {
+                write_project_file(project, "index.js", "console.log('entry');");
+            }
+            write_project_file(project, file, source);
+            let report = run_rewrite(project, false).expect("dry-run source rewrite");
+            assert_eq!(report.rewrites_planned, 0);
+            assert_eq!(report.rewrites_applied, 0);
+            assert!(report.rollback_entries.is_empty());
+            assert_eq!(report.manual_review_items, 1);
+            let entry = report
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.action == MigrationRewriteAction::ManualModuleReview
+                        && entry.path.as_deref() == Some(file)
+                })
+                .expect("mixed module requires manual review");
+            assert!(!entry.applied);
+            if file == "index.cjs" {
+                assert!(entry.detail.contains("mixed module syntax"));
+            } else {
+                // A static import selects the ESM planner in a typeless
+                // package. Both the require and export need review.
+                assert!(entry.detail.contains("ESM/CJS module mixing detected"));
+                assert!(entry.detail.contains("automatic import rewrite skipped"));
+                assert!(
+                    entry
+                        .detail
+                        .contains("CommonJS export assignment requires manual migration")
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(project.join(file)).expect("read source"),
+                source
+            );
+        }
     }
 
     #[test]
@@ -7606,87 +7602,6 @@ mod tests {
                 .iter()
                 .any(|check| check.id == "mig-validate-003" && !check.passed)
         );
-    }
-
-    #[test]
-    fn run_validate_passes_for_hardened_project() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let project = temp.path();
-
-        std::fs::write(project.join("index.js"), "console.log('hello');").expect("write js");
-        std::fs::write(
-            project.join("package.json"),
-            r#"{
-              "name":"demo",
-              "version":"1.0.0",
-              "engines":{"node":">=20 <23"},
-              "scripts":{"test":"franken-node run --console-only index.js"}
-            }"#,
-        )
-        .expect("write package");
-        std::fs::write(
-            project.join("package-lock.json"),
-            "{\"lockfileVersion\":3,\"packages\":{\"\":{}}}\n",
-        )
-        .expect("write lockfile");
-        init_native_smoke_config(project);
-
-        let report =
-            run_validate(project, MigrationValidationOptions::default()).expect("validate report");
-        assert!(report.is_pass(), "{report:#?}");
-        assert!(report.blocking_findings.is_empty());
-        assert!(report.checks.iter().all(|check| check.passed));
-    }
-
-    #[test]
-    fn run_validate_surfaces_lockstep_warning_for_js_only_project() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let project = temp.path();
-
-        write_project_file(project, "index.js", "console.log('hello');");
-        write_hardened_manifest(project);
-        write_lockfile(project);
-        init_native_smoke_config(project);
-
-        let report =
-            run_validate(project, MigrationValidationOptions::default()).expect("validate report");
-
-        assert!(report.is_pass(), "{report:#?}");
-        assert!(report.blocking_findings.is_empty());
-        assert!(report.warning_findings.iter().any(|finding| {
-            finding.category == MigrationCategory::Runtime
-                && finding
-                    .message
-                    .contains("JavaScript files and no TypeScript files")
-                && finding
-                    .recommendation
-                    .as_deref()
-                    .is_some_and(|text| text.contains("lockstep validation coverage"))
-        }));
-    }
-
-    #[test]
-    fn run_validate_does_not_emit_lockstep_warning_when_typescript_is_present() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let project = temp.path();
-
-        write_project_file(project, "index.js", "console.log('hello');");
-        write_project_file(project, "index.ts", "export const answer: number = 42;");
-        write_hardened_manifest(project);
-        write_lockfile(project);
-        init_native_smoke_config(project);
-
-        let report =
-            run_validate(project, MigrationValidationOptions::default()).expect("validate report");
-        let has_lockstep_warning = report.warning_findings.iter().any(|finding| {
-            finding
-                .recommendation
-                .as_deref()
-                .is_some_and(|text| text.contains("lockstep validation coverage"))
-        });
-
-        assert!(report.is_pass(), "{report:#?}");
-        assert!(!has_lockstep_warning);
     }
 
     #[test]

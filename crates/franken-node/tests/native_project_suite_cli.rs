@@ -299,19 +299,105 @@ fn autopilot_pending_rewrite_stops_preview_without_recovering_or_resolving_runti
     assert_no_guest_state(&project);
 }
 
+fn real_bun() -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("bun"))
+        .find(|path| path.is_file())
+        .expect("native migration tests require installed Bun on an absolute PATH entry")
+        .canonicalize()
+        .unwrap()
+}
+
+#[test]
+fn reference_disagreement_reduces_and_replays_without_losing_passing_cases() {
+    use frankenengine_node::migration::validation_suite::native_replay::failure_capture::product::{
+        capture_project, export_inputs, inspect,
+        minimizer::{Options, minimize},
+        replay,
+    };
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let output = TempDir::new().unwrap();
+    initialize_native_project(root.path(), false);
+    let native = fs::canonicalize(franken_node_command().get_program()).unwrap();
+    let bun = real_bun();
+    // Both references succeed. Only Bun has its global, so this is a
+    // genuine three-way disagreement with a separate passing case.
+    let source = "console.log('preserved',typeof Bun);\r\n";
+    let case = root.path().join("case.test.js");
+    fs::write(&case, format!("// α removable\r\n{source}// tail")).unwrap();
+    fs::write(
+        root.path().join("passing.test.js"),
+        "globalThis.answer = 42;",
+    )
+    .unwrap();
+    let capture = capture_project(root.path(), None, &native, &bun, true).unwrap();
+    assert_eq!(capture.report.verdict, "INCONCLUSIVE");
+    assert_eq!(capture.report.reference_divergences, 1);
+    assert_eq!(capture.report.passed, 1);
+    assert!(capture.report.distinct_reference_binaries);
+    let path = output.path().join("seed.json");
+    let pin = capture.write_capsule(&path).unwrap().content_sha256;
+    let seed_bytes = fs::read(&path).unwrap();
+    let replacement = "throw new Error('later input must not execute');";
+    fs::write(&case, replacement).unwrap();
+    let options = Options {
+        seconds: 600,
+        max_executions: 48,
+        ..Options::default()
+    };
+    let reduced = minimize(&path, &pin, &native, &bun, &options).unwrap();
+    assert_eq!(reduced.report.verdict, "REDUCED");
+    assert_eq!(reduced.report.captured_verdict, "INCONCLUSIVE");
+    assert_eq!(reduced.report.validation.cases, capture.report.cases);
+    assert_eq!(reduced.report.selected_sources.len(), 1);
+    assert!(reduced.report.reduced_source_bytes < reduced.report.original_source_bytes);
+    assert_eq!(reduced.report.parent_content_sha256, pin);
+    assert!(reduced.report.statistics.accepted > 0);
+    assert!(!reduced.report.environment_reproduced && !reduced.report.release_certification);
+    let result = output.path().join("reduced.json");
+    let summary = reduced.write_capsule(&result).unwrap();
+    assert_eq!(
+        summary.schema_version,
+        "franken-node/product-migration-capsule/v1"
+    );
+    assert_eq!(
+        inspect(&result).unwrap().content_sha256,
+        summary.content_sha256
+    );
+    assert_eq!(
+        fs::metadata(&result).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(reduced.write_capsule(&result).is_err());
+    let replayed = replay(&result, &summary.content_sha256, &native, &bun, false).unwrap();
+    assert_eq!(replayed.verdict, "REPRODUCED");
+    assert_eq!(replayed.validation.cases, capture.report.cases);
+    let export = export_inputs(
+        &result,
+        &summary.content_sha256,
+        &output.path().join("fixture"),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(export.destination.join("original/case.test.js")).unwrap(),
+        source.as_bytes()
+    );
+    assert_eq!(fs::read(&path).unwrap(), seed_bytes);
+    assert_eq!(fs::read_to_string(&case).unwrap(), replacement);
+    assert_no_guest_state(&root);
+}
+
 #[cfg(feature = "engine")]
 #[test]
 fn autopilot_real_triad_preview_apply_and_exact_transaction_rollback() {
     use frankenengine_node::migration::validation_suite::rewrite_candidate::RewriteCandidate;
     use std::time::Instant;
 
-    let bun = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join("bun"))
-        .find(|path| path.is_file())
-        .expect("the native autopilot acceptance test requires installed Bun")
-        .canonicalize()
-        .unwrap();
+    let bun = real_bun();
     let source = "console.log(require('path').basename('/tmp/42'));\n";
     let project = project(source);
     initialize_native_project(project.path(), false);
@@ -856,17 +942,6 @@ mod autopilot_rollout_cli {
         }
     }
 
-    #[cfg(feature = "engine")]
-    fn real_bun() -> PathBuf {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join("bun"))
-            .find(|path| path.is_file())
-            .expect("the native autopilot rollout acceptance tests require real installed Bun")
-            .canonicalize()
-            .unwrap()
-    }
-
     #[test]
     fn autopilot_rollout_rejects_bad_authority_and_existing_report_before_installation() {
         for fault in 0..3 {
@@ -1146,17 +1221,6 @@ mod attested_validation_cli {
         }
     }
 
-    fn actual_bun() -> PathBuf {
-        let path = std::env::var_os("PATH").expect("real reference runtimes must be installed");
-        std::env::split_paths(&path)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join("bun"))
-            .find(|candidate| candidate.is_file())
-            .expect("attested native CLI regressions require real Bun on an absolute PATH entry")
-            .canonicalize()
-            .unwrap()
-    }
-
     #[test]
     fn primary_attestation_measures_real_cohort_and_enters_default_rollout_gate() {
         // These curated cases exercise the whole default admission pipeline;
@@ -1169,7 +1233,7 @@ mod attested_validation_cli {
             String::from_utf8_lossy(&initialized.stderr)
         );
         let out = fixture.root.path().join("canary.signed.json");
-        let bun = actual_bun();
+        let bun = real_bun();
         let output = fixture.validate(&bun, &out, false);
         let summary = parse_json_stdout(&output, "primary attested validation");
         assert!(output.status.success(), "{summary}");
@@ -1218,7 +1282,7 @@ mod attested_validation_cli {
             "require('fs').writeFileSync('guest-output.txt','written');\n",
         );
         assert!(fixture.rollout("status", None).status.success());
-        let bun = actual_bun();
+        let bun = real_bun();
         let unapproved = fixture.root.path().join("unsigned-regression.json");
         assert!(!fixture.validate(&bun, &unapproved, false).status.success());
         assert!(!unapproved.exists());

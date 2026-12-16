@@ -756,6 +756,8 @@ mod tests {
             fs::write(root.path().join(name), source).unwrap();
             let execute = || {
                 std::process::Command::new("node")
+                    .env_remove("FORCE_COLOR")
+                    .env("NO_COLOR", "1")
                     .arg(name)
                     .current_dir(root.path())
                     .output()
