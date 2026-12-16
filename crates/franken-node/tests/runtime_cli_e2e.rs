@@ -14,6 +14,9 @@ use tempfile::TempDir;
 #[path = "cli_golden_helpers.rs"]
 mod cli_golden_helpers;
 
+#[path = "../../../tests/integration/crash_loop_rollback.rs"]
+mod crash_loop_rollback;
+
 use cli_golden_helpers::with_scrubbed_snapshot_settings;
 
 fn franken_node() -> Command {

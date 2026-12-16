@@ -37,6 +37,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+#[path = "../../../tests/perf/hardware_planner_policy_conformance.rs"]
+mod hardware_planner_policy_conformance;
+
 const GOLDEN: &str =
     include_str!("../../../artifacts/golden/workspace_pressure_governance_e2e.json");
 const OPERATOR_WHAT_IF_FIXTURES: &str =

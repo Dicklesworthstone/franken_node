@@ -196,23 +196,43 @@ impl CrashLoopDetector {
 
     /// Record a crash event. Returns the current crash count within the window.
     pub fn record_crash(&mut self, event: &CrashEvent, epoch_secs: u64) -> u32 {
-        let connector_id = event.connector_id.clone();
-        let times = self
-            .crash_times_by_connector
-            .entry(connector_id.clone())
-            .or_default();
-        // Prune timestamps outside the sliding window to bound memory.
+        let times = match self.crash_times_by_connector.get_mut(&event.connector_id) {
+            Some(times) => times,
+            None => self
+                .crash_times_by_connector
+                .entry(event.connector_id.clone())
+                .or_default(),
+        };
+        // A backwards clock can leave future crashes among the retained
+        // entries. Only that case needs a recount after FIFO eviction.
         let cutoff = epoch_secs.saturating_sub(self.config.window_secs);
-        times.retain(|&t| t >= cutoff);
+        let mut has_future = false;
+        times.retain(|&t| {
+            has_future |= t > epoch_secs;
+            t >= cutoff
+        });
         push_bounded(times, epoch_secs, MAX_CRASH_TIMESTAMPS_PER_CONNECTOR);
-        self.crashes_in_window_for(&connector_id, epoch_secs)
+        let count = if has_future {
+            times.iter().filter(|&&t| t <= epoch_secs).count()
+        } else {
+            times.len()
+        };
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    fn count_in_window(&self, times: &[u64], now: u64) -> u32 {
+        let cutoff = now.saturating_sub(self.config.window_secs);
+        let count = times.iter().filter(|&&t| t >= cutoff && t <= now).count();
+        u32::try_from(count).unwrap_or(u32::MAX)
     }
 
     /// Count crashes across all connectors within the sliding window ending at `now`.
     pub fn crashes_in_window(&self, now: u64) -> u32 {
-        self.crash_times_by_connector.keys().fold(0_u32, |acc, id| {
-            acc.saturating_add(self.crashes_in_window_for(id, now))
-        })
+        self.crash_times_by_connector
+            .values()
+            .fold(0_u32, |acc, times| {
+                acc.saturating_add(self.count_in_window(times, now))
+            })
     }
 
     /// Count crashes for a single connector within the sliding window ending at `now`.
@@ -222,21 +242,16 @@ impl CrashLoopDetector {
     /// must not inflate a past window's count and spuriously trigger a
     /// rollback.
     pub fn crashes_in_window_for(&self, connector_id: &str, now: u64) -> u32 {
-        let cutoff = now.saturating_sub(self.config.window_secs);
-        let count = self
-            .crash_times_by_connector
+        self.crash_times_by_connector
             .get(connector_id)
-            .map_or(0_usize, |times| {
-                times.iter().filter(|&&t| t >= cutoff && t <= now).count()
-            });
-        u32::try_from(count).unwrap_or(u32::MAX)
+            .map_or(0, |times| self.count_in_window(times, now))
     }
 
     /// Check if the crash-loop threshold is exceeded for any connector at time `now`.
     pub fn is_looping(&self, now: u64) -> bool {
         self.crash_times_by_connector
-            .keys()
-            .any(|id| self.is_looping_for(id, now))
+            .values()
+            .any(|times| self.count_in_window(times, now) >= self.config.max_crashes)
     }
 
     /// Check if the crash-loop threshold is exceeded for a connector at time `now`.
@@ -247,8 +262,8 @@ impl CrashLoopDetector {
     /// Check if any connector is still in cooldown at time `now`.
     pub fn in_cooldown(&self, now: u64) -> bool {
         self.last_rollback_epoch_by_connector
-            .keys()
-            .any(|id| self.in_cooldown_for(id, now))
+            .values()
+            .any(|last| now <= last.saturating_add(self.config.cooldown_secs))
     }
 
     /// Check if cooldown is still active for a connector at time `now`.
@@ -264,17 +279,17 @@ impl CrashLoopDetector {
     /// Remaining cooldown seconds across all connectors (0 if none in cooldown).
     pub fn cooldown_remaining(&self, now: u64) -> u64 {
         self.last_rollback_epoch_by_connector
-            .keys()
-            .map(|id| self.cooldown_remaining_for(id, now))
+            .values()
+            .map(|last| {
+                last.saturating_add(self.config.cooldown_secs)
+                    .saturating_sub(now)
+            })
             .max()
             .unwrap_or(0)
     }
 
     /// Remaining cooldown seconds for a connector (0 if not in cooldown).
     pub fn cooldown_remaining_for(&self, connector_id: &str, now: u64) -> u64 {
-        if !self.in_cooldown_for(connector_id, now) {
-            return 0;
-        }
         self.last_rollback_epoch_by_connector
             .get(connector_id)
             .map_or(0, |last_rollback_epoch| {
@@ -321,7 +336,7 @@ impl CrashLoopDetector {
             };
             let incident = CrashLoopIncident {
                 connector_id: connector_id.to_string(),
-                crash_events: connector_events.clone(),
+                crash_events: connector_events,
                 decision: decision.clone(),
                 trace_id: trace_id.to_string(),
             };
@@ -345,8 +360,8 @@ impl CrashLoopDetector {
             };
             let incident = CrashLoopIncident {
                 connector_id: connector_id.to_string(),
-                crash_events: connector_events.clone(),
-                decision: decision.clone(),
+                crash_events: connector_events,
+                decision,
                 trace_id: trace_id.to_string(),
             };
             self.push_incident(incident);
@@ -373,8 +388,8 @@ impl CrashLoopDetector {
                 };
                 let incident = CrashLoopIncident {
                     connector_id: connector_id.to_string(),
-                    crash_events: connector_events.clone(),
-                    decision: decision.clone(),
+                    crash_events: connector_events,
+                    decision,
                     trace_id: trace_id.to_string(),
                 };
                 self.push_incident(incident);
@@ -401,8 +416,8 @@ impl CrashLoopDetector {
             };
             let incident = CrashLoopIncident {
                 connector_id: connector_id.to_string(),
-                crash_events: connector_events.clone(),
-                decision: decision.clone(),
+                crash_events: connector_events,
+                decision,
                 trace_id: trace_id.to_string(),
             };
             self.push_incident(incident);
@@ -427,8 +442,8 @@ impl CrashLoopDetector {
             };
             let incident = CrashLoopIncident {
                 connector_id: connector_id.to_string(),
-                crash_events: connector_events.clone(),
-                decision: decision.clone(),
+                crash_events: connector_events,
+                decision,
                 trace_id: trace_id.to_string(),
             };
             self.push_incident(incident);
@@ -895,6 +910,35 @@ mod tests {
         assert_eq!(det.record_crash(&ev, 100), 1);
         assert_eq!(det.record_crash(&ev, 101), 2);
         assert_eq!(det.record_crash(&ev, 102), 3);
+    }
+
+    #[test]
+    fn crash_counts_match_arrival_order_after_clock_reversals_and_eviction() {
+        let mut detector = CrashLoopDetector::new(CrashLoopConfig {
+            max_crashes: 32,
+            window_secs: 60,
+            cooldown_secs: 30,
+        });
+        let mut history: Vec<u64> = Vec::new();
+        let event = crash("busy", "t", "oom");
+        detector.record_crash(&crash("other", "t", "oom"), 100);
+        for now in [0, 60, 59, 61]
+            .into_iter()
+            .chain((0..400).map(|i| 100 + (i * 13) % 29))
+            .chain([160, 161, 99, u64::MAX, 0, u64::MAX - 60])
+        {
+            history.push(now);
+            history.retain(|t| t.saturating_add(60) >= now);
+            if history.len() > MAX_CRASH_TIMESTAMPS_PER_CONNECTOR {
+                history.remove(0);
+            }
+            let count = u32::try_from(history.iter().filter(|&&t| t <= now).count()).unwrap();
+            let other = u32::from((100..=160).contains(&now));
+            assert_eq!(detector.record_crash(&event, now), count);
+            assert_eq!(detector.crashes_in_window_for("busy", now), count);
+            assert_eq!(detector.crashes_in_window(now), count + other);
+            assert_eq!(detector.is_looping(now), count >= 32);
+        }
     }
 
     #[test]

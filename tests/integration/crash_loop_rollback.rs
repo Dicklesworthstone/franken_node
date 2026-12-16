@@ -3,7 +3,9 @@
 //! Verifies threshold enforcement, automatic rollback, trust policy
 //! enforcement, cooldown, and audit trail.
 
-use frankenengine_node::runtime::crash_loop_detector::*;
+use frankenengine_node::runtime::crash_loop_detector::{
+    CrashEvent, CrashLoopConfig, CrashLoopDetector, KnownGoodPin,
+};
 
 fn cfg() -> CrashLoopConfig {
     CrashLoopConfig {
@@ -47,7 +49,12 @@ fn inv_cld_threshold_below() {
     let events = vec![crash("conn-1"); 2];
     let result = det.evaluate("conn-1", &events, Some(&good_pin()), 101, "tr", "ts");
     let d = result.unwrap();
-    assert!(!d.triggered, "INV-CLD-THRESHOLD: should not trigger below threshold");
+    assert!(
+        !d.triggered,
+        "INV-CLD-THRESHOLD: should not trigger below threshold"
+    );
+    assert_eq!(d.crash_count, 2);
+    assert!(d.rollback_target.is_none());
 }
 
 #[test]
@@ -59,7 +66,11 @@ fn inv_cld_threshold_at() {
     let events = vec![crash("conn-1"); 3];
     let result = det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr", "ts");
     let d = result.unwrap();
-    assert!(d.triggered, "INV-CLD-THRESHOLD: should trigger at threshold");
+    assert!(
+        d.triggered,
+        "INV-CLD-THRESHOLD: should trigger at threshold"
+    );
+    assert_eq!(d.crash_count, 3);
 }
 
 #[test]
@@ -69,9 +80,17 @@ fn inv_cld_rollback_auto() {
         det.record_crash(&crash("conn-1"), 100 + i);
     }
     let events = vec![crash("conn-1"); 3];
-    let d = det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr", "ts").unwrap();
-    assert!(d.rollback_allowed, "INV-CLD-ROLLBACK-AUTO: rollback must be automatic");
-    assert!(d.rollback_target.is_some());
+    let d = det
+        .evaluate("conn-1", &events, Some(&good_pin()), 102, "tr", "ts")
+        .unwrap();
+    assert!(
+        d.rollback_allowed,
+        "INV-CLD-ROLLBACK-AUTO: rollback must be automatic"
+    );
+    let target = d.rollback_target.expect("rollback pin");
+    assert_eq!(target.version, "1.0.0");
+    assert_eq!(target.pin_hash, "abc");
+    assert!(target.trusted);
 }
 
 #[test]
@@ -83,7 +102,13 @@ fn inv_cld_trust_policy_rejects_untrusted() {
     let events = vec![crash("conn-1"); 3];
     let result = det.evaluate("conn-1", &events, Some(&bad_pin()), 102, "tr", "ts");
     let err = result.unwrap_err();
-    assert_eq!(err.code(), "CLD_PIN_UNTRUSTED", "INV-CLD-TRUST-POLICY violated");
+    assert_eq!(
+        err.code(),
+        "CLD_PIN_UNTRUSTED",
+        "INV-CLD-TRUST-POLICY violated"
+    );
+    assert_eq!(det.crashes_in_window_for("conn-1", 102), 3);
+    assert!(!det.in_cooldown(102));
 }
 
 #[test]
@@ -92,10 +117,15 @@ fn inv_cld_audit_trail() {
     for i in 0..3 {
         det.record_crash(&crash("conn-1"), 100 + i);
     }
-    let events = vec![crash("conn-1"); 3];
-    det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr", "ts").unwrap();
-    assert!(!det.incidents.is_empty(), "INV-CLD-AUDIT: must produce incident record");
+    let mut events = vec![crash("conn-1"); 3];
+    events.insert(1, crash("unrelated"));
+    det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr", "ts")
+        .unwrap();
+    assert_eq!(det.incidents.len(), 1, "INV-CLD-AUDIT: expected one record");
     assert_eq!(det.incidents[0].trace_id, "tr");
+    let retained = &det.incidents[0].crash_events;
+    assert_eq!(retained.len(), 3);
+    assert!(retained.iter().all(|e| e.connector_id == "conn-1"));
 }
 
 #[test]
@@ -116,7 +146,8 @@ fn cooldown_blocks_immediate_retrigger() {
         det.record_crash(&crash("conn-1"), 100 + i);
     }
     let events = vec![crash("conn-1"); 3];
-    det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr1", "ts").unwrap();
+    det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr1", "ts")
+        .unwrap();
     // Immediately try again
     for i in 0..3 {
         det.record_crash(&crash("conn-1"), 110 + i);
@@ -124,6 +155,12 @@ fn cooldown_blocks_immediate_retrigger() {
     let events2 = vec![crash("conn-1"); 3];
     let result = det.evaluate("conn-1", &events2, Some(&good_pin()), 112, "tr2", "ts");
     assert_eq!(result.unwrap_err().code(), "CLD_COOLDOWN_ACTIVE");
+    assert_eq!(det.cooldown_remaining(112), 20);
+    assert!(det.in_cooldown(132));
+    assert_eq!(det.cooldown_remaining(132), 0);
+    assert!(!det.in_cooldown(133));
+    assert!(!det.in_cooldown_for("other", 112));
+    assert_eq!(det.cooldown_remaining_for("other", 112), 0);
 }
 
 #[test]
@@ -133,13 +170,20 @@ fn rollback_clears_window() {
         det.record_crash(&crash("conn-1"), 100 + i);
     }
     let events = vec![crash("conn-1"); 3];
-    det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr", "ts").unwrap();
+    det.evaluate("conn-1", &events, Some(&good_pin()), 102, "tr", "ts")
+        .unwrap();
     assert_eq!(det.crashes_in_window(103), 0);
 }
 
 #[test]
 fn sliding_window_correctness() {
     let mut det = CrashLoopDetector::new(cfg());
+    for now in [200, 201, 202] {
+        det.record_crash(&crash("other"), now);
+    }
+    assert_eq!(det.crashes_in_window_for("other", 199), 0);
+    assert_eq!(det.crashes_in_window_for("other", 260), 3);
+    assert_eq!(det.crashes_in_window_for("other", 261), 2);
     // Crashes at t=0..2 are outside window at t=200 (window=60)
     for i in 0..3 {
         det.record_crash(&crash("conn-1"), i);

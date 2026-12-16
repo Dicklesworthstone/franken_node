@@ -726,40 +726,34 @@ impl HardwarePlanner {
             });
         }
 
-        let policy = self
-            .policies
-            .get(&request.policy_id)
-            .cloned()
-            .ok_or_else(|| HardwarePlannerError::UnknownPolicy {
+        let policy = self.policies.get(&request.policy_id).ok_or_else(|| {
+            HardwarePlannerError::UnknownPolicy {
                 policy_id: request.policy_id.clone(),
-            })?;
+            }
+        })?;
         let effective_max_risk = policy.max_risk_tolerance.min(request.max_risk);
 
         let mut evidence = PolicyEvidence::new(&request.policy_id);
 
-        // INV-HWP-DETERMINISTIC: BTreeMap iterates in sorted order
-        let profile_ids: Vec<String> = self.profiles.keys().cloned().collect();
-        evidence.candidates_considered = profile_ids.clone();
-
-        // Phase 1: capability + metadata filter
-        let required_metadata_keys = policy.required_metadata_keys.clone();
-
-        let mut capable: Vec<String> = Vec::new();
-        for pid in &profile_ids {
-            let prof = &self.profiles[pid];
-            let missing_capabilities: Vec<String> = request
+        // Keep the map's ID order for both the audit and the final tie break.
+        // Only the evidence owns its IDs. Retain borrowed profiles in place
+        // through each phase so the order of rejection reasons stays stable.
+        evidence.candidates_considered.reserve(self.profiles.len());
+        let mut candidates = Vec::new();
+        for (pid, prof) in &self.profiles {
+            evidence.candidates_considered.push(pid.clone());
+            let missing_capabilities: Vec<_> = request
                 .required_capabilities
                 .difference(&prof.capabilities)
-                .cloned()
                 .collect();
-            let missing_metadata_keys: Vec<String> = required_metadata_keys
+            let missing_metadata_keys: Vec<_> = policy
+                .required_metadata_keys
                 .iter()
                 .filter(|key| !prof.metadata.contains_key(*key))
-                .cloned()
                 .collect();
 
             if missing_capabilities.is_empty() && missing_metadata_keys.is_empty() {
-                capable.push(pid.clone());
+                candidates.push(prof);
             } else {
                 let mut rejection_reasons = Vec::new();
                 if !missing_capabilities.is_empty() {
@@ -787,7 +781,7 @@ impl HardwarePlanner {
             }
         }
 
-        if capable.is_empty() {
+        if candidates.is_empty() {
             // HWP-005
             self.emit_audit(PlannerAuditEvent {
                 event_code: event_codes::HWP_005.to_string(),
@@ -808,34 +802,32 @@ impl HardwarePlanner {
                 timestamp_ms,
                 schema_version: SCHEMA_VERSION.to_string(),
             };
-            push_bounded(&mut self.decisions, decision.clone(), MAX_DECISIONS);
+            push_bounded(&mut self.decisions, decision, MAX_DECISIONS);
             return Err(HardwarePlannerError::NoCapableTarget {
                 workload_id: request.workload_id.clone(),
             });
         }
 
         // Phase 2: risk filter
-        let mut risk_ok: Vec<String> = Vec::new();
-        for pid in &capable {
-            let prof = &self.profiles[pid];
+        candidates.retain(|prof| {
             if prof.within_risk_tolerance(effective_max_risk) {
-                risk_ok.push(pid.clone());
-            } else {
-                evidence.rejections.insert(
-                    pid.clone(),
-                    format!(
-                        "risk_exceeded: {} > {}",
-                        prof.risk_level, effective_max_risk
-                    ),
-                );
-                evidence.reasoning_chain.push(format!(
-                    "rejected {}: risk {} exceeds tolerance {}",
-                    pid, prof.risk_level, effective_max_risk
-                ));
+                return true;
             }
-        }
+            evidence.rejections.insert(
+                prof.profile_id.clone(),
+                format!(
+                    "risk_exceeded: {} > {}",
+                    prof.risk_level, effective_max_risk
+                ),
+            );
+            evidence.reasoning_chain.push(format!(
+                "rejected {}: risk {} exceeds tolerance {}",
+                prof.profile_id, prof.risk_level, effective_max_risk
+            ));
+            false
+        });
 
-        if risk_ok.is_empty() {
+        if candidates.is_empty() {
             // HWP-006
             self.emit_audit(PlannerAuditEvent {
                 event_code: event_codes::HWP_006.to_string(),
@@ -856,20 +848,22 @@ impl HardwarePlanner {
                 timestamp_ms,
                 schema_version: SCHEMA_VERSION.to_string(),
             };
-            push_bounded(&mut self.decisions, decision.clone(), MAX_DECISIONS);
+            push_bounded(&mut self.decisions, decision, MAX_DECISIONS);
             return Err(HardwarePlannerError::RiskExceeded {
                 workload_id: request.workload_id.clone(),
             });
         }
 
         // Phase 3: capacity filter (primary)
-        let with_capacity: Vec<String> = risk_ok
-            .iter()
-            .filter(|pid| self.profiles[*pid].has_capacity())
-            .cloned()
-            .collect();
-
-        if with_capacity.is_empty() {
+        candidates.retain(|prof| prof.has_capacity());
+        let Some(best) = candidates.iter().min_by_key(|prof| {
+            (
+                policy.prefer_lowest_risk.then_some(prof.risk_level),
+                policy
+                    .prefer_most_capacity
+                    .then(|| std::cmp::Reverse(prof.available_slots())),
+            )
+        }) else {
             // HWP-007
             self.emit_audit(PlannerAuditEvent {
                 event_code: event_codes::HWP_007.to_string(),
@@ -893,19 +887,18 @@ impl HardwarePlanner {
                 timestamp_ms,
                 schema_version: SCHEMA_VERSION.to_string(),
             };
-            push_bounded(&mut self.decisions, decision.clone(), MAX_DECISIONS);
+            push_bounded(&mut self.decisions, decision, MAX_DECISIONS);
             return Err(HardwarePlannerError::CapacityExhausted {
                 workload_id: request.workload_id.clone(),
             });
-        }
+        };
 
-        // Phase 4: select best candidate per policy
-        let selected = self.select_best(&with_capacity, Some(&policy));
+        let selected = best.profile_id.clone();
         evidence.selected_target = Some(selected.clone());
         evidence.reasoning_chain.push(format!(
             "selected {} from {} candidates",
             selected,
-            with_capacity.len()
+            candidates.len()
         ));
 
         // Allocate slot
@@ -1174,42 +1167,6 @@ impl HardwarePlanner {
     }
 
     // -- Private helpers --
-
-    /// Select the best candidate from a list per policy preferences.
-    /// INV-HWP-DETERMINISTIC: deterministic selection using sorted IDs and
-    /// stable comparison criteria.
-    fn select_best(&self, candidates: &[String], policy: Option<&PlacementPolicy>) -> String {
-        assert!(
-            !candidates.is_empty(),
-            "select_best: invariant violated — candidates must be non-empty"
-        );
-        if candidates.len() == 1 {
-            return candidates[0].clone();
-        }
-
-        let prefer_lowest_risk = policy.is_none_or(|p| p.prefer_lowest_risk);
-        let prefer_most_capacity = policy.is_some_and(|p| p.prefer_most_capacity);
-
-        let mut best = candidates[0].clone();
-        let mut best_risk = self.profiles[&best].risk_level;
-        let mut best_available = self.profiles[&best].available_slots();
-
-        for pid in &candidates[1..] {
-            let prof = &self.profiles[pid];
-            let is_better = (prefer_lowest_risk && prof.risk_level < best_risk)
-                || (prefer_most_capacity
-                    && prof.available_slots() > best_available
-                    && (!prefer_lowest_risk || prof.risk_level == best_risk));
-
-            if is_better {
-                best = pid.clone();
-                best_risk = prof.risk_level;
-                best_available = prof.available_slots();
-            }
-        }
-
-        best
-    }
 
     /// Push an audit event into the bounded audit log.
     fn emit_audit(&mut self, event: PlannerAuditEvent) {
@@ -1580,6 +1537,46 @@ mod tests {
     }
 
     // ---- Policy prefers most capacity ----
+
+    #[test]
+    fn placement_rank_respects_both_preferences_and_id_ties() -> Result<(), HardwarePlannerError> {
+        for (risk, capacity, expected) in [
+            (false, false, "a"),
+            (false, true, "b"),
+            (true, false, "c"),
+            (true, true, "d"),
+        ] {
+            let mut planner = make_planner();
+            let mut policy = default_policy();
+            policy.prefer_lowest_risk = risk;
+            policy.prefer_most_capacity = capacity;
+            planner.register_policy(policy, 1, "setup")?;
+            for (id, level, slots) in [
+                ("e", 10, 4),
+                ("d", 10, 4),
+                ("c", 10, 1),
+                ("b", 20, 8),
+                ("a", 30, 2),
+                ("full", 1, 0),
+            ] {
+                planner.register_profile(gpu_profile(id, level, slots), 2, "setup")?;
+            }
+            let decision = planner.request_placement(&workload("w", &["gpu"], 50, "default"), 3)?;
+            assert_eq!(decision.target_profile_id.as_deref(), Some(expected));
+            assert_eq!(
+                decision.evidence.candidates_considered,
+                ["a", "b", "c", "d", "e", "full"]
+            );
+            assert_eq!(
+                decision.evidence.reasoning_chain,
+                [format!("selected {expected} from 5 candidates")]
+            );
+            for (id, profile) in planner.profiles() {
+                assert_eq!(profile.used_slots, u32::from(id == expected));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn policy_prefers_most_capacity_when_risk_equal() {
