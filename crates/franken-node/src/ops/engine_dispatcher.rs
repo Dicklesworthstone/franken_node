@@ -1675,6 +1675,17 @@ fn decode_native_session_frame<T: serde::de::DeserializeOwned>(
     payload_cap: usize,
     allow_test_harness_noise: bool,
 ) -> std::result::Result<T, String> {
+    let payload = verified_native_session_payload(frame, payload_cap, allow_test_harness_noise)?;
+    serde_json::from_slice(payload)
+        .map_err(|error| format!("failed decoding native-session payload: {error}"))
+}
+
+#[cfg(feature = "engine")]
+fn verified_native_session_payload(
+    frame: &[u8],
+    payload_cap: usize,
+    allow_test_harness_noise: bool,
+) -> std::result::Result<&[u8], String> {
     use sha2::{Digest, Sha256};
 
     const VERSION_BYTES: usize = 4;
@@ -1740,8 +1751,7 @@ fn decode_native_session_frame<T: serde::de::DeserializeOwned>(
     if !crate::security::constant_time::ct_eq_bytes(expected_digest, &actual_digest) {
         return Err("native-session frame digest mismatch".to_string());
     }
-    serde_json::from_slice(payload)
-        .map_err(|error| format!("failed decoding native-session payload: {error}"))
+    Ok(payload)
 }
 
 #[cfg(feature = "engine")]
@@ -1793,17 +1803,20 @@ fn native_session_frame_extent(
 }
 
 #[cfg(feature = "engine")]
+#[derive(Default)]
 struct ParsedNativeSessionOutput {
     frames: Vec<NativeSessionOutputFrame>,
     protocol_error: Option<String>,
 }
 
-/// The live reader needs only provider-boundary metadata. A potentially large
-/// final engine response is decoded by the existing terminal verifier once.
+/// The live reader enforces the closed envelope even for malformed terminal
+/// responses. Decode a valid final response here and move it to the supervisor.
+/// A malformed response can still terminate the journal without certifying a
+/// successful session. In that case the supervisor gets the original bytes.
 #[cfg(feature = "engine")]
 #[derive(Deserialize)]
 #[serde(tag = "message_type", rename_all = "snake_case", deny_unknown_fields)]
-enum NativeSessionJournalFrame {
+enum NativeSessionJournalFrame<Response> {
     HostEffectAdmitted {
         schema_version: String,
         nonce: String,
@@ -1823,8 +1836,7 @@ enum NativeSessionJournalFrame {
         _openings: serde::de::IgnoredAny,
     },
     Final {
-        #[serde(rename = "response")]
-        _response: serde::de::IgnoredAny,
+        response: Response,
     },
 }
 
@@ -1839,10 +1851,10 @@ fn native_effect_ack_hash(request_hash: &str) -> std::result::Result<[u8; 32], S
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         })
         .ok_or_else(|| "native effect admission has an invalid request commitment".to_string())?;
-    hex::decode(hash)
-        .map_err(|_| "native effect admission has an invalid request commitment".to_string())?
-        .try_into()
-        .map_err(|_| "native effect admission has an invalid request commitment length".to_string())
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(hash, &mut bytes)
+        .map_err(|_| "native effect admission has an invalid request commitment".to_string())?;
+    Ok(bytes)
 }
 
 /// Owned by the response reader, never the supervisor's deadline loop. Each
@@ -1857,6 +1869,7 @@ struct NativeSessionDurableOutput {
     started: bool,
     process_outcomes_seen: bool,
     final_seen: bool,
+    terminal: Option<(usize, Box<NativeSessionResponse>)>,
     allow_test_harness_noise: bool,
 }
 
@@ -1940,11 +1953,30 @@ impl NativeSessionDurableOutput {
             if remaining.len() < frame_len {
                 return Ok(frame_len - remaining.len());
             }
-            let frame: NativeSessionJournalFrame = decode_native_session_frame(
+            let payload = verified_native_session_payload(
                 &remaining[..frame_len],
                 NATIVE_SESSION_MAX_RESPONSE_BYTES,
                 false,
             )?;
+            type LiveFrame = NativeSessionJournalFrame<Box<NativeSessionResponse>>;
+            type OpaqueFrame = NativeSessionJournalFrame<serde::de::IgnoredAny>;
+            let frame = match serde_json::from_slice::<LiveFrame>(payload) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    // Keep the live protocol's distinction between an invalid
+                    // envelope and an opaque final payload. The latter must
+                    // still preserve the authenticated prefix for recovery.
+                    if matches!(
+                        serde_json::from_slice::<OpaqueFrame>(payload),
+                        Ok(OpaqueFrame::Final { .. })
+                    ) {
+                        self.final_seen = true;
+                        self.offset += frame_len;
+                        continue;
+                    }
+                    return Err(format!("failed decoding native-session payload: {error}"));
+                }
+            };
             if !matches!(frame, NativeSessionJournalFrame::Final { .. }) {
                 self.journal_bytes = self
                     .journal_bytes
@@ -2005,11 +2037,36 @@ impl NativeSessionDurableOutput {
                     }
                     self.process_outcomes_seen = true;
                 }
-                NativeSessionJournalFrame::Final { .. } => self.final_seen = true,
+                NativeSessionJournalFrame::Final { response } => {
+                    self.final_seen = true;
+                    self.terminal = Some((self.offset, response));
+                }
             }
             self.offset += frame_len;
         }
         Ok(0)
+    }
+
+    /// Called only by the owner of the append-only pipe buffer at EOF. The
+    /// observer has validated the version, bounds, digest and closed envelope
+    /// of the last frame. Keep the independent WAL parser (including all of
+    /// its budgets and process-outcome checks) and all supervisor checks.
+    fn finish(self, output: &[u8]) -> Option<ParsedNativeSessionOutput> {
+        if self.offset != output.len() {
+            return None;
+        }
+        let (start, response) = self.terminal?;
+        let mut parsed = if self.journal_bytes == 0 {
+            ParsedNativeSessionOutput::default()
+        } else {
+            parse_native_session_output(output.get(..start)?, self.allow_test_harness_noise)
+        };
+        if parsed.protocol_error.is_none() {
+            parsed
+                .frames
+                .push(NativeSessionOutputFrame::Final { response });
+        }
+        Some(parsed)
     }
 
     fn validate_event(
@@ -2035,10 +2092,7 @@ fn parse_native_session_output(
     output: &[u8],
     allow_test_harness_noise: bool,
 ) -> ParsedNativeSessionOutput {
-    let mut parsed = ParsedNativeSessionOutput {
-        frames: Vec::new(),
-        protocol_error: None,
-    };
+    let mut parsed = ParsedNativeSessionOutput::default();
     let mut offset = if allow_test_harness_noise {
         match output
             .windows(NATIVE_SESSION_FRAME_MAGIC.len())
@@ -3070,12 +3124,62 @@ enum NativeEffectWalFrame {
     },
 }
 
+/// Stdout is normally line buffered. The last byte of the v10 protocol
+/// version is 0x0a, and arbitrary digest bytes can also look like newlines.
+/// Write the complete binary frame under one stdout lock. Flush any earlier
+/// buffered bytes first so the direct write cannot reorder the stream.
+#[cfg(feature = "engine")]
+enum NativeSessionFrameSink {
+    Stdout,
+    #[cfg(test)]
+    Writer(Box<dyn Write + Send>),
+}
+
+#[cfg(feature = "engine")]
+impl NativeSessionFrameSink {
+    fn publish(&mut self, frame: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Stdout => {
+                let stdout = io::stdout();
+                let mut locked = stdout.lock();
+                #[cfg(unix)]
+                {
+                    locked.flush()?;
+                    Self::write_binary(&stdout, frame)
+                }
+                #[cfg(not(unix))]
+                {
+                    locked.write_all(frame)?;
+                    locked.flush()
+                }
+            }
+            #[cfg(test)]
+            Self::Writer(writer) => {
+                writer.write_all(frame)?;
+                writer.flush()
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_binary(fd: &impl std::os::fd::AsFd, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let written = rustix::io::retry_on_intr(|| rustix::io::write(fd, bytes))?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[written..];
+        }
+        Ok(())
+    }
+}
+
 /// Worker-side writer for the parent-observed host-effect write-ahead stream.
 /// The cap reserves room for the completion marker before admitting an effect,
 /// so capacity exhaustion always refuses the provider call before execution.
 #[cfg(feature = "engine")]
 struct NativeEffectWalWriter {
-    sink: Box<dyn Write + Send>,
+    sink: NativeSessionFrameSink,
     nonce: String,
     next_sequence: u64,
     emitted_events: usize,
@@ -3105,7 +3209,7 @@ impl std::fmt::Debug for NativeEffectWalWriter {
 impl NativeEffectWalWriter {
     fn new(
         nonce: String,
-        sink: Box<dyn Write + Send>,
+        sink: NativeSessionFrameSink,
         admission_acks: NativeEffectAdmissionAcks,
     ) -> Self {
         Self {
@@ -3162,11 +3266,7 @@ impl NativeEffectWalWriter {
                 NATIVE_SESSION_MAX_EFFECT_WAL_STREAM_BYTES
             )));
         }
-        if let Err(error) = self
-            .sink
-            .write_all(&encoded)
-            .and_then(|()| self.sink.flush())
-        {
+        if let Err(error) = self.sink.publish(&encoded) {
             return Err(self.fail(format!(
                 "failed flushing native effect WAL to the parent: {error}"
             )));
@@ -3229,11 +3329,7 @@ impl NativeEffectWalWriter {
                 "native process outcomes exceeded the existing stream budget".to_string()
             })?;
         self.process_outcomes_written = true;
-        if let Err(error) = self
-            .sink
-            .write_all(&encoded)
-            .and_then(|()| self.sink.flush())
-        {
+        if let Err(error) = self.sink.publish(&encoded) {
             return Err(self.fail(format!(
                 "failed flushing native process outcomes to the parent: {error}"
             )));
@@ -3325,7 +3421,7 @@ struct NativeEffectWalEmitter {
 impl NativeEffectWalEmitter {
     fn new(
         nonce: String,
-        sink: Box<dyn Write + Send>,
+        sink: NativeSessionFrameSink,
         admission_acks: NativeEffectAdmissionAcks,
     ) -> Self {
         Self {
@@ -3343,7 +3439,11 @@ impl NativeEffectWalEmitter {
     /// Production construction always requires the authenticated ACK gate.
     #[cfg(test)]
     fn unpersisted_fixture(nonce: String, sink: Box<dyn Write + Send>) -> Self {
-        let emitter = Self::new(nonce, sink, NativeEffectAdmissionAcks::new());
+        let emitter = Self::new(
+            nonce,
+            NativeSessionFrameSink::Writer(sink),
+            NativeEffectAdmissionAcks::new(),
+        );
         emitter.writer.lock().unwrap().unpersisted_fixture = true;
         emitter
     }
@@ -12853,14 +12953,9 @@ impl EngineDispatcher {
             };
             let frame = encode_native_session_frame(&output, NATIVE_SESSION_MAX_RESPONSE_BYTES)
                 .map_err(anyhow::Error::msg)?;
-            let stdout = io::stdout();
-            let mut locked = stdout.lock();
-            locked
-                .write_all(&frame)
+            NativeSessionFrameSink::Stdout
+                .publish(&frame)
                 .context("failed writing native-session response")?;
-            locked
-                .flush()
-                .context("failed flushing native-session response")?;
             Ok(())
         }
 
@@ -13093,8 +13188,11 @@ impl EngineDispatcher {
         let admitted_source_snapshot = request.admitted_source_snapshot;
         let ifc_trust_key_hex = request.ifc_trust_key_hex;
         let nonce = request.nonce;
-        let effect_wal =
-            NativeEffectWalEmitter::new(nonce.clone(), Box::new(io::stdout()), admission_acks);
+        let effect_wal = NativeEffectWalEmitter::new(
+            nonce.clone(),
+            NativeSessionFrameSink::Stdout,
+            admission_acks,
+        );
         #[cfg(feature = "test-support")]
         let effect_wal = effect_wal.with_post_effect_panic_marker(project_paths.entrypoint());
         let spawned = spawn_caught_native_engine_worker(cleanup_for_worker, move || {
@@ -13447,10 +13545,10 @@ impl EngineDispatcher {
         use base64::Engine as _;
         use std::sync::mpsc;
 
-        #[derive(Clone)]
         struct BoundedPipeRead {
             bytes: Vec<u8>,
             cap_exceeded: bool,
+            parsed: Option<ParsedNativeSessionOutput>,
         }
 
         fn spawn_bounded_reader(
@@ -13514,9 +13612,11 @@ impl EngineDispatcher {
                             }
                         }
                     }
+                    let parsed = durable.and_then(|observer| observer.finish(&output));
                     let _ = sender.send(Ok(BoundedPipeRead {
                         bytes: output,
                         cap_exceeded: exceeded,
+                        parsed,
                     }));
                 })?;
             Ok((worker, receiver))
@@ -13809,8 +13909,8 @@ impl EngineDispatcher {
         fn native_session_cleanup_failure(
             process_cleanup: io::Result<()>,
             request_writer_cleanup: Option<std::result::Result<(), String>>,
-            response_drain: Option<std::result::Result<BoundedPipeRead, String>>,
-            diagnostic_drain: Option<std::result::Result<BoundedPipeRead, String>>,
+            response_drain: Option<&std::result::Result<BoundedPipeRead, String>>,
+            diagnostic_drain: Option<&std::result::Result<BoundedPipeRead, String>>,
         ) -> Option<String> {
             let mut failures = Vec::new();
             if let Err(error) = process_cleanup {
@@ -13820,10 +13920,10 @@ impl EngineDispatcher {
                 failures.push(error);
             }
             if let Some(Err(error)) = response_drain {
-                failures.push(error);
+                failures.push(error.clone());
             }
             if let Some(Err(error)) = diagnostic_drain {
-                failures.push(error);
+                failures.push(error.clone());
             }
             (!failures.is_empty()).then(|| failures.join("; "))
         }
@@ -14474,6 +14574,7 @@ impl EngineDispatcher {
             started: false,
             process_outcomes_seen: false,
             final_seen: false,
+            terminal: None,
             allow_test_harness_noise: cfg!(test),
         };
         let stdout_reader = match spawn_bounded_reader(
@@ -14522,7 +14623,7 @@ impl EngineDispatcher {
                 let cleanup_failure = native_session_cleanup_failure(
                     kill_and_reap_native_session(&mut child, &containment, &mut session_inventory),
                     None,
-                    Some(receive_reader(stdout_reader, "response")),
+                    Some(&receive_reader(stdout_reader, "response")),
                     None,
                 );
                 let error_message = cleanup_failure.map_or_else(
@@ -14550,8 +14651,8 @@ impl EngineDispatcher {
                 let cleanup_failure = native_session_cleanup_failure(
                     kill_and_reap_native_session(&mut child, &containment, &mut session_inventory),
                     None,
-                    Some(receive_reader(stdout_reader, "response")),
-                    Some(receive_reader(stderr_reader, "diagnostics")),
+                    Some(&receive_reader(stdout_reader, "response")),
+                    Some(&receive_reader(stderr_reader, "diagnostics")),
                 );
                 let dispatch_error = EngineDispatchError::EngineExecutionError {
                     app_path: app_path_buf,
@@ -14580,8 +14681,8 @@ impl EngineDispatcher {
                 let cleanup_failure = native_session_cleanup_failure(
                     kill_and_reap_native_session(&mut child, &containment, &mut session_inventory),
                     None,
-                    Some(receive_reader(stdout_reader, "response")),
-                    Some(receive_reader(stderr_reader, "diagnostics")),
+                    Some(&receive_reader(stdout_reader, "response")),
+                    Some(&receive_reader(stderr_reader, "diagnostics")),
                 );
                 let error_message = cleanup_failure.map_or_else(
                     || format!("failed spawning native-session request writer: {error}"),
@@ -14618,8 +14719,8 @@ impl EngineDispatcher {
                 let cleanup = native_session_cleanup_failure(
                     kill_and_reap_native_session(&mut child, &containment, &mut session_inventory),
                     Some(receive_native_session_request_writer(request_writer, true)),
-                    Some(receive_reader(stdout_reader, "response")),
-                    Some(receive_reader(stderr_reader, "diagnostics")),
+                    Some(&receive_reader(stdout_reader, "response")),
+                    Some(&receive_reader(stderr_reader, "diagnostics")),
                 );
                 return Err(EngineDispatchError::EngineExecutionError {
                     app_path: app_path_buf,
@@ -14775,8 +14876,8 @@ impl EngineDispatcher {
                     let cleanup_failure = native_session_cleanup_failure(
                         process_cleanup,
                         Some(request_writer_cleanup),
-                        Some(response_drain.clone()),
-                        Some(diagnostic_drain),
+                        Some(&response_drain),
+                        Some(&diagnostic_drain),
                     );
                     let mut terminal_evidence_rejection = None;
                     let verified_final_host_effect_ledger = if cleanup_failure.is_none()
@@ -14884,8 +14985,8 @@ impl EngineDispatcher {
                             &mut session_inventory,
                         ),
                         Some(receive_native_session_request_writer(request_writer, true)),
-                        Some(receive_reader(stdout_reader, "response")),
-                        Some(receive_reader(stderr_reader, "diagnostics")),
+                        Some(&receive_reader(stdout_reader, "response")),
+                        Some(&receive_reader(stderr_reader, "diagnostics")),
                     );
                     let cleanup_detail = cleanup_failure.map_or_else(String::new, |cleanup| {
                         format!("; cleanup could not prove quiescence: {cleanup}")
@@ -14903,7 +15004,7 @@ impl EngineDispatcher {
         };
 
         let request_write_result = receive_native_session_request_writer(request_writer, false);
-        let response_result = receive_reader(stdout_reader, "response");
+        let mut response_result = receive_reader(stdout_reader, "response");
         let diagnostic_result = receive_reader(stderr_reader, "diagnostics");
         if !status.success() {
             // The parent has reaped this worker. Never signal its numeric PID
@@ -14923,8 +15024,8 @@ impl EngineDispatcher {
             let cleanup_failure = native_session_cleanup_failure(
                 process_cleanup,
                 Some(request_write_result),
-                Some(response_result.clone()),
-                Some(diagnostic_result.clone()),
+                Some(&response_result),
+                Some(&diagnostic_result),
             );
             let mut evidence = native_worker_exit_effect_evidence(
                 response_result
@@ -14992,6 +15093,10 @@ impl EngineDispatcher {
                 }),
             NativeSessionContainment::ProcessGroup => Ok(()),
         };
+        let observed = response_result
+            .as_mut()
+            .ok()
+            .and_then(|read| read.parsed.take());
         let protocol_failure =
             |inventory: &mut NativeSessionInventoryGuard, message: String, phase: &str| {
                 // Retain the bounded wire buffer by reference on success. Only
@@ -15106,7 +15211,8 @@ impl EngineDispatcher {
             protocol_failure(&mut session_inventory, message.clone(), "worker cleanup")
         })?;
         let diagnostics = String::from_utf8_lossy(diagnostic_bytes).trim().to_string();
-        let parsed = parse_native_session_output(response_bytes, cfg!(test));
+        let parsed =
+            observed.unwrap_or_else(|| parse_native_session_output(response_bytes, cfg!(test)));
         let mut reconciled = reconcile_native_session_output(parsed, &nonce);
         if reconciled
             .entries
@@ -33718,6 +33824,7 @@ exec "$2" pinned-worker-image"#,
             started: false,
             process_outcomes_seen: false,
             final_seen: false,
+            terminal: None,
             allow_test_harness_noise: false,
         };
         (directory, observer, receiver, public_key, path)
@@ -33772,6 +33879,58 @@ exec "$2" pinned-worker-image"#,
         }
     }
 
+    #[cfg(all(feature = "engine", unix))]
+    #[test]
+    fn native_session_binary_pipe_preserves_frames_and_reports_short_writes() {
+        let nonce = "019a7f53-c180-7001-8001-000000000073";
+        let mut wire = native_session_test_wal_prefix(2, nonce);
+        let frame = encode_native_session_frame(
+            &NativeSessionOutputFrame::Final {
+                response: Box::new(NativeSessionResponse::TelemetryFailed {
+                    schema_version: NATIVE_SESSION_SCHEMA.to_string(),
+                    nonce: nonce.to_string(),
+                    message: "x\n".repeat(256 * 1024),
+                }),
+            },
+            NATIVE_SESSION_MAX_RESPONSE_BYTES,
+        )
+        .unwrap();
+        let (mut reader, writer) = io::pipe().unwrap();
+        let drain = thread::spawn(move || {
+            let mut received = Vec::new();
+            reader.read_to_end(&mut received).unwrap();
+            received
+        });
+        NativeSessionFrameSink::write_binary(&writer, &wire).unwrap();
+        NativeSessionFrameSink::write_binary(&writer, &frame).unwrap();
+        drop(writer);
+        wire.extend_from_slice(&frame);
+        let received = drain.join().unwrap();
+        assert_eq!(received, wire);
+        let parsed = parse_native_session_output(&received, false);
+        assert!(parsed.protocol_error.is_none());
+        assert_eq!(parsed.frames.len(), 3);
+
+        let (mut reader, writer) = io::pipe().unwrap();
+        rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
+        let result = NativeSessionFrameSink::write_binary(&writer, &wire);
+        drop(writer);
+        let mut prefix = Vec::new();
+        reader.read_to_end(&mut prefix).unwrap();
+        assert!(!prefix.is_empty());
+        assert!(wire.starts_with(&prefix));
+        if prefix.len() < wire.len() {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        } else {
+            result.unwrap();
+        }
+
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let error = NativeSessionFrameSink::write_binary(&writer, &frame).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
     #[cfg(feature = "engine")]
     #[test]
     fn durable_provider_entry_waits_for_the_retained_admission_ack() {
@@ -33811,10 +33970,10 @@ exec "$2" pinned-worker-image"#,
         let (frames, observed_frames) = channel();
         let emitter = NativeEffectWalEmitter::new(
             observer.nonce.clone(),
-            Box::new(FlushedFrames {
+            NativeSessionFrameSink::Writer(Box::new(FlushedFrames {
                 bytes: Vec::new(),
                 sender: frames,
-            }),
+            })),
             gate.clone(),
         );
         let provider = WriteAheadHostIo::new(
@@ -33931,11 +34090,11 @@ exec "$2" pinned-worker-image"#,
             native_effect_ack_hash(&native_effect_wal_request_hash(&request).unwrap()).unwrap();
         let emitter = NativeEffectWalEmitter::new(
             "019a7f53-c180-7001-8001-000000000073".to_string(),
-            Box::new(AckThenFailFlush {
+            NativeSessionFrameSink::Writer(Box::new(AckThenFailFlush {
                 gate: gate.clone(),
                 hash,
                 flushes: Arc::clone(&flushes),
-            }),
+            })),
             gate.clone(),
         );
         let provider = WriteAheadHostIo::new(
@@ -33998,11 +34157,115 @@ exec "$2" pinned-worker-image"#,
         assert!(observer.final_seen);
         assert_eq!(observer.offset, total);
         assert!(receiver.try_recv().is_err());
-        assert!(
-            parse_native_session_output(&wire, false)
-                .protocol_error
-                .is_none()
+        let terminal = std::ptr::from_ref(observer.terminal.as_ref().unwrap().1.as_ref());
+        let parsed = observer.finish(&wire).expect("complete frame at EOF");
+        let independent = parse_native_session_output(&wire, false);
+        assert!(independent.protocol_error.is_none());
+        assert!(parsed.protocol_error.is_none());
+        assert_eq!(
+            serde_json::to_vec(&parsed.frames).unwrap(),
+            serde_json::to_vec(&independent.frames).unwrap()
         );
+        let [
+            NativeSessionOutputFrame::HostEffectAdmitted { sequence: 0, .. },
+            NativeSessionOutputFrame::HostEffectCompleted { sequence: 0, .. },
+            NativeSessionOutputFrame::Final { response },
+        ] = parsed.frames.as_slice()
+        else {
+            panic!("expected both WAL entries and the response");
+        };
+        assert!(std::ptr::eq(terminal, response.as_ref()));
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn durable_observer_moves_a_terminal_response_only_at_an_exact_frame_boundary() {
+        let (_directory, mut observer, receiver, _key, _path) = durable_observer_fixture();
+        let frame = encode_native_session_frame(
+            &NativeSessionOutputFrame::Final {
+                response: Box::new(NativeSessionResponse::Panicked {
+                    schema_version: NATIVE_SESSION_SCHEMA.to_string(),
+                    nonce: observer.nonce.clone(),
+                    panic_message: "line one\n\"line two\" \u{03bb}".to_string(),
+                    cleanup_successful: false,
+                }),
+            },
+            NATIVE_SESSION_MAX_RESPONSE_BYTES,
+        )
+        .unwrap();
+        for end in 0..frame.len() {
+            observer.observe(&frame[..end]).unwrap();
+            assert_eq!(observer.offset, 0);
+            assert!(!observer.final_seen);
+            assert!(observer.terminal.is_none());
+        }
+        observer.observe(&frame).unwrap();
+        assert!(receiver.try_recv().is_err());
+        let parsed = observer.finish(&frame).expect("complete final at EOF");
+        assert!(parsed.protocol_error.is_none());
+        assert_eq!(parsed.frames.len(), 1);
+        assert_eq!(
+            encode_native_session_frame(&parsed.frames[0], NATIVE_SESSION_MAX_RESPONSE_BYTES)
+                .unwrap(),
+            frame
+        );
+
+        for trailing in [false, true] {
+            let (_dir, mut observer, _rx, _key, _path) = durable_observer_fixture();
+            let mut wire = frame.clone();
+            if trailing {
+                observer.allow_test_harness_noise = true;
+                wire.extend_from_slice(b"\ntest result: ok");
+            } else {
+                wire.pop();
+            }
+            observer.observe(&wire).unwrap();
+            assert!(observer.finish(&wire).is_none());
+            let parsed = parse_native_session_output(&wire, trailing);
+            assert_eq!(parsed.protocol_error.is_none(), trailing);
+            assert_eq!(parsed.frames.len(), usize::from(trailing));
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn durable_observer_never_transfers_an_opaque_or_corrupt_final() {
+        for fault in ["missing outcome", "unknown field", "bad digest"] {
+            let (_dir, mut observer, receiver, _key, _path) = durable_observer_fixture();
+            let mut wire = native_session_test_wal_prefix(2, &observer.nonce);
+            observer.observe(&wire).unwrap();
+            receiver.try_recv().unwrap();
+            let mut body = serde_json::json!({
+                "message_type": "final",
+                "response": {
+                    "outcome": "telemetry_failed", "schema_version": NATIVE_SESSION_SCHEMA,
+                    "nonce": observer.nonce, "message": "no telemetry"
+                }
+            });
+            if fault == "missing outcome" {
+                body["response"] = serde_json::json!({});
+            } else if fault == "unknown field" {
+                body["unrecognized"] = true.into();
+            }
+            let mut terminal =
+                encode_native_session_frame(&body, NATIVE_SESSION_MAX_RESPONSE_BYTES).unwrap();
+            if fault == "bad digest" {
+                terminal[24] ^= 1;
+            }
+            wire.extend(terminal);
+            let result = observer.observe(&wire);
+            if fault == "missing outcome" {
+                result.unwrap();
+                assert!(observer.final_seen);
+                let parsed = parse_native_session_output(&wire, false);
+                assert!(parsed.protocol_error.is_some());
+                assert_eq!(parsed.frames.len(), 2);
+            } else {
+                assert!(result.is_err(), "{fault}");
+            }
+            assert!(observer.finish(&wire).is_none(), "{fault}");
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     #[cfg(feature = "engine")]
