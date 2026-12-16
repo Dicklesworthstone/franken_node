@@ -24,7 +24,9 @@ class TestRunAllShape(unittest.TestCase):
         result = mod.run_all()
         self.assertEqual(result["bead_id"], "bd-1u8m")
         self.assertEqual(result["section"], "10.18")
-        self.assertIn(result["verdict"], ("PASS", "FAIL"))
+        self.assertEqual(result["verdict"], "PASS", [
+            check for check in result["checks"] if not check["pass"]
+        ])
         self.assertEqual(result["failed"], result["total"] - result["passed"])
         self.assertEqual(result["total"], len(result["checks"]))
 
@@ -57,7 +59,7 @@ class TestCli(unittest.TestCase):
             timeout=30,
             check=False,
         )
-        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         parsed = json.loads(proc.stdout)
         self.assertEqual(parsed["bead_id"], "bd-1u8m")
         self.assertIn("checks", parsed)
@@ -74,6 +76,18 @@ class TestCli(unittest.TestCase):
 
 
 class TestFailureInjection(unittest.TestCase):
+    def test_deadline_requires_live_admission_and_cli_call(self) -> None:
+        src, cli = mod._read(mod.IMPL), mod._read(mod.CLI)
+        self.assertTrue(mod.scheduled_deadline_wired(src, cli))
+        for token in ("now_millis >= job.deadline_millis", "Some(job), backend_override",
+                      "error_codes::ERR_VEF_PROOF_TIMEOUT", "return Err(error)"):
+            with self.subTest(token=token):
+                disabled = src.replace(token, f"/* {token} */ unreachable!()")
+                self.assertFalse(mod.scheduled_deadline_wired(disabled, cli))
+        detached = cli.replace(".generate_scheduled_proof(", ".generate_proof(")
+        self.assertFalse(mod.scheduled_deadline_wired(src, detached))
+        self.assertFalse(mod.scheduled_deadline_wired(src, "#[cfg(test)]\nmod tests {" + cli + "}"))
+
     def test_missing_summary_fails(self) -> None:
         original = mod.SUMMARY
         with tempfile.TemporaryDirectory() as tmp:

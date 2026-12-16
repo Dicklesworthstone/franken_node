@@ -3,18 +3,8 @@
 //! These tests validate deterministic behavior and tick-budget enforcement on
 //! larger synthetic streams without using timing-sensitive assertions.
 
-#[path = "../../crates/franken-node/src/connector/vef_execution_receipt.rs"]
-pub mod vef_execution_receipt;
-
-mod connector {
-    pub use super::vef_execution_receipt;
-}
-
-#[path = "../../crates/franken-node/src/vef/receipt_chain.rs"]
-mod receipt_chain;
-
-#[path = "../../crates/franken-node/src/vef/proof_scheduler.rs"]
-mod proof_scheduler;
+use frankenengine_node::connector::vef_execution_receipt;
+use frankenengine_node::vef::{proof_scheduler, receipt_chain};
 
 #[cfg(test)]
 mod tests {
@@ -117,6 +107,15 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(tuple_a, tuple_b);
+        assert_eq!(windows_a.len(), 16);
+        assert_eq!(checkpoints.len(), 16);
+        for (window, checkpoint) in windows_a.iter().zip(&checkpoints) {
+            assert_eq!(window.entry_count, 16);
+            assert_eq!(window.end_index, checkpoint.end_index);
+            assert_eq!(window.start_index, checkpoint.end_index - 15);
+            assert_eq!(window.aligned_checkpoint_id, Some(checkpoint.checkpoint_id));
+            assert_eq!(window.tier, super::proof_scheduler::WorkloadTier::Critical);
+        }
     }
 
     #[test]
@@ -154,6 +153,11 @@ mod tests {
             .map(|job| job.estimated_memory_mib)
             .sum::<u64>();
 
+        assert_eq!(windows.len(), 60);
+        assert_eq!(scheduler.jobs().len(), 60);
+        assert_eq!(dispatched.len(), 4);
+        assert_eq!(compute_sum, 1_200);
+        assert_eq!(memory_sum, 96);
         assert!(dispatched.len() <= policy.max_concurrent_jobs);
         assert!(compute_sum <= policy.max_compute_millis_per_tick);
         assert!(memory_sum <= policy.max_memory_mib_per_tick);

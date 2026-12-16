@@ -1,27 +1,13 @@
 //! Supplemental conformance coverage for bd-1u8m proof-generation service.
 //!
 //! These tests exercise backend selection, fail-closed behavior, and
-//! deterministic semantics using standalone fixture wiring.
+//! deterministic semantics through the public service and scheduler.
 
-#[path = "../../crates/franken-node/src/connector/vef_execution_receipt.rs"]
-pub mod vef_execution_receipt;
-
-mod connector {
-    pub use super::vef_execution_receipt;
-}
-
-#[path = "../../crates/franken-node/src/vef/receipt_chain.rs"]
-mod receipt_chain;
-
-#[path = "../../crates/franken-node/src/vef/proof_scheduler.rs"]
-mod proof_scheduler;
-
-#[path = "../../crates/franken-node/src/vef/proof_service.rs"]
-mod proof_service;
+use frankenengine_node::vef::{proof_scheduler, proof_service};
 
 #[cfg(test)]
 mod tests {
-    use super::proof_scheduler::WorkloadTier;
+    use super::proof_scheduler::{ProofWindow, SchedulerPolicy, VefProofScheduler, WorkloadTier};
     use super::proof_service::{
         ProofBackendId, ProofInputEnvelope, ProofServiceConfig, VefProofService, error_codes,
         event_codes,
@@ -111,24 +97,43 @@ mod tests {
 
     #[test]
     fn timeout_failure_is_classified_and_logged() {
+        let queued_at = 1_705_000_300_000;
         let mut input = sample_input(40, 49, 3);
-        input
-            .metadata
-            .insert("simulate_failure".to_string(), "timeout".to_string());
+        let mut scheduler = VefProofScheduler::new(SchedulerPolicy::default());
+        let window = ProofWindow {
+            window_id: input.window_id.clone(),
+            start_index: input.receipt_start_index,
+            end_index: input.receipt_end_index,
+            entry_count: 10,
+            aligned_checkpoint_id: None,
+            tier: input.tier,
+            created_at_millis: queued_at,
+            trace_id: input.trace_id.clone(),
+        };
+        scheduler.enqueue_windows(&[window], queued_at).unwrap();
+        let job = scheduler.dispatch_jobs(queued_at + 1).unwrap().remove(0);
+        input.job_id.clone_from(&job.job_id);
         let mut service =
             VefProofService::new(ProofServiceConfig::reference_attestation_defaults());
         let err = service
-            .generate_proof(&input, None, 1_705_000_300_000)
-            .expect_err("simulated timeout must fail");
+            .generate_scheduled_proof(&job, &input, None, job.deadline_millis)
+            .expect_err("a proof may not start at its deadline");
         assert_eq!(err.code, error_codes::ERR_VEF_PROOF_TIMEOUT);
         assert_eq!(err.event_code, event_codes::VEF_PROOF_ERR_001_TIMEOUT);
         assert!(err.retriable, "timeout should be retriable");
-        assert!(
-            service
-                .events()
-                .iter()
-                .any(|entry| entry.event_code == event_codes::VEF_PROOF_001_REQUEST_RECEIVED),
-            "request-received event should be recorded"
+        let [received, rejected] = service.events() else {
+            panic!("expected request and timeout only, before backend selection");
+        };
+        assert_eq!(
+            received.event_code,
+            event_codes::VEF_PROOF_001_REQUEST_RECEIVED
+        );
+        assert_eq!(rejected.event_code, err.event_code);
+        assert_eq!(rejected.trace_id, job.trace_id);
+        assert_eq!(rejected.detail, err.message);
+        assert_eq!(
+            scheduler.enforce_deadlines(job.deadline_millis),
+            [job.job_id]
         );
     }
 

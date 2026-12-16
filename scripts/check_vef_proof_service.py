@@ -5,18 +5,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from pathlib import Path
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-from scripts.lib.test_logger import configure_test_logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from scripts.lib.rust_checks import production_string_literals, root_body
+from scripts.lib.test_logger import configure_test_logging
+
 
 IMPL = ROOT / "crates" / "franken-node" / "src" / "vef" / "proof_service.rs"
 MOD = ROOT / "crates" / "franken-node" / "src" / "vef" / "mod.rs"
+CLI = IMPL.parents[1] / "cli_handlers" / "zk_vef.rs"
 INTEGRATION_TEST = ROOT / "crates" / "franken-node" / "tests" / "vef_proof_service.rs"
 DOC = ROOT / "docs" / "specs" / "vef_proof_service_contract.md"
 CONTRACT = ROOT / "docs" / "specs" / "section_10_18" / "bd-1u8m_contract.md"
@@ -104,6 +107,25 @@ def check_presence() -> None:
         _check(name, path.is_file(), _safe_rel(path))
 
 
+def scheduled_deadline_wired(src: str, cli: str) -> bool:
+    """Structural check only. The scheduler/service tests exercise the clock."""
+    service = root_body(src, r"\bimpl\s+VefProofService")
+    scheduled = root_body(service, r"\bpub\s+fn\s+generate_scheduled_proof\b[^{}]*")
+    generate = root_body(service, r"\bfn\s+generate\b[^{}]*")
+    prove = root_body(cli, r"\bfn\s+handle_trust_vef_prove\b[^{}]*")
+    before_backend, selection, _ = generate.partition("self.resolve_backend(")
+    return bool(
+        re.search(r"\.generate_scheduled_proof\(\s*&job\s*,\s*&service_input\b", prove)
+        and re.search(r"self\.generate\(\s*input\s*,\s*Some\(job\)", scheduled)
+        and selection
+        and re.search(r"\bnow_millis\s*>=\s*job\.deadline_millis\b", before_backend)
+        and "ProofJobStatus::Dispatched" in before_backend
+        and "event_codes::VEF_PROOF_ERR_001_TIMEOUT" in before_backend
+        and "error_codes::ERR_VEF_PROOF_TIMEOUT" in before_backend
+        and "return Err(error)" in before_backend
+    )
+
+
 def check_impl() -> None:
     src = _read(IMPL)
     for symbol in REQUIRED_SYMBOLS:
@@ -118,8 +140,14 @@ def check_impl() -> None:
     _check("impl_has_backend_swap_test_hint", "backend_swap" in src.lower(), "backend swap")
     _check(
         "impl_has_simulated_failure_modes",
-        all(token in src for token in ("timeout", "crash", "malformed_output")),
-        "timeout/crash/malformed_output",
+        all(token in src for token in ("timeout", "crash", "malformed_output"))
+        and not any("simulate_failure" in token for token in production_string_literals(src)),
+        "timeout/crash/malformed_output stay test inputs only",
+    )
+    _check(
+        "scheduled_deadline_wired",
+        scheduled_deadline_wired(src, _read(CLI)),
+        "scheduled proof admission checks the deadline before selecting a backend",
     )
 
     for code in REQUIRED_EVENT_CODES:

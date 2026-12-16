@@ -297,15 +297,33 @@ impl VefProofScheduler {
             return Ok(Vec::new());
         }
 
+        // A chain's window ends advance monotonically. Only the last eligible
+        // checkpoint can win, including ties after clamping to the slice. Keep
+        // the full search for callers supplying out-of-order views.
+        let ordered = !checkpoints.is_empty()
+            && checkpoints.is_sorted_by_key(|checkpoint| checkpoint.end_index)
+            && entries.is_sorted_by_key(|entry| entry.index);
+        let mut checkpoint_end = 0;
         let mut windows = Vec::new();
         let mut start = 0usize;
         while start < entries.len() {
-            let max_end = (start + self.policy.max_receipts_per_window.saturating_sub(1))
+            let max_end = start
+                .saturating_add(self.policy.max_receipts_per_window - 1)
                 .min(entries.len().saturating_sub(1));
             let global_start = entries[start].index;
             let global_max_end = entries[max_end].index;
 
-            let aligned = checkpoints
+            let candidates = if ordered {
+                while checkpoint_end < checkpoints.len()
+                    && checkpoints[checkpoint_end].end_index <= global_max_end
+                {
+                    checkpoint_end += 1;
+                }
+                &checkpoints[checkpoint_end.saturating_sub(1)..checkpoint_end]
+            } else {
+                checkpoints
+            };
+            let aligned = candidates
                 .iter()
                 .filter(|checkpoint| {
                     checkpoint.end_index >= global_start && checkpoint.end_index <= global_max_end
@@ -432,12 +450,20 @@ impl VefProofScheduler {
             .max_concurrent_jobs
             .saturating_sub(active_dispatched);
 
-        let mut pending = self
-            .jobs
-            .values()
-            .filter(|job| job.status == ProofJobStatus::Pending)
-            .cloned()
-            .collect::<Vec<_>>();
+        // Preserve the BTreeMap key order on a priority/time tie. Sorting
+        // references leaves every unselected job and its strings in place.
+        let mut pending = Vec::new();
+        for (key, job) in &mut self.jobs {
+            if job.status == ProofJobStatus::Pending {
+                if key != &job.job_id {
+                    return Err(SchedulerError::internal(format!(
+                        "job {} stored under mismatched key {key}",
+                        job.job_id
+                    )));
+                }
+                pending.push(job);
+            }
+        }
         pending.sort_by_key(|job| (std::cmp::Reverse(job.priority_score), job.created_at_millis));
 
         let mut dispatched = Vec::new();
@@ -458,21 +484,17 @@ impl VefProofScheduler {
                 continue;
             }
 
-            let entry = self
-                .jobs
-                .get_mut(&job.job_id)
-                .ok_or_else(|| SchedulerError::internal(format!("missing job {}", job.job_id)))?;
-            entry.status = ProofJobStatus::Dispatched;
-            entry.dispatched_at_millis = Some(now_millis);
-            compute_used = compute_used.saturating_add(entry.estimated_compute_millis);
-            memory_used = memory_used.saturating_add(entry.estimated_memory_mib);
-            let evt_trace = entry.trace_id.clone();
-            let evt_detail = format!("job={} window={}", entry.job_id, entry.window_id);
-            dispatched.push(entry.clone());
+            job.status = ProofJobStatus::Dispatched;
+            job.dispatched_at_millis = Some(now_millis);
+            compute_used = next_compute;
+            memory_used = next_memory;
+            dispatched.push(job.clone());
+        }
+        for job in &dispatched {
             self.push_event(SchedulerEvent {
                 event_code: event_codes::VEF_SCHED_002_JOB_DISPATCHED.to_string(),
-                trace_id: evt_trace,
-                detail: evt_detail,
+                trace_id: job.trace_id.clone(),
+                detail: format!("job={} window={}", job.job_id, job.window_id),
             });
         }
 
@@ -765,6 +787,68 @@ mod tests {
             .map(|w| (w.start_index, w.end_index))
             .collect::<Vec<_>>();
         assert_eq!(bounds_1, bounds_2);
+    }
+
+    #[test]
+    fn checkpoint_cursor_preserves_ties_gaps_and_unsorted_views() {
+        let (entries, mut checkpoints) = sample_stream();
+        let mut tie = checkpoints[0].clone();
+        tie.checkpoint_id = 99;
+        checkpoints.insert(1, tie);
+        let mut gapped = entries.clone();
+        for entry in &mut gapped[1..] {
+            entry.index += 2;
+        }
+        let mut shuffled = entries.clone();
+        shuffled.swap(1, 4);
+        let mut reversed = checkpoints.clone();
+        reversed.reverse();
+        for view in [&entries, &gapped, &shuffled] {
+            for points in [&checkpoints, &reversed] {
+                for width in [1, 2, 3, 5, usize::MAX] {
+                    let mut scheduler = VefProofScheduler::new(SchedulerPolicy {
+                        max_receipts_per_window: width,
+                        ..SchedulerPolicy::default()
+                    });
+                    let windows = scheduler.select_windows(view, points, 7, "trace").unwrap();
+                    let mut next = 0;
+                    for window in &windows {
+                        let limit = next + width.min(view.len() - next) - 1;
+                        let first = view[next].index;
+                        let last = view[limit].index;
+                        // Exhaustively score every eligible checkpoint, keeping
+                        // the last winner even for equal or clamped offsets.
+                        let mut best = None;
+                        for point in points {
+                            if (first..=last).contains(&point.end_index) {
+                                let distance = usize::try_from(point.end_index - first).unwrap();
+                                let end = limit.min(next + distance);
+                                if best.is_none_or(|(position, _)| end >= position) {
+                                    best = Some((end, point.checkpoint_id));
+                                }
+                            }
+                        }
+                        let end = best.map_or(limit, |(position, _)| position);
+                        assert_eq!(window.aligned_checkpoint_id, best.map(|(_, id)| id));
+                        assert_eq!(window.start_index, first);
+                        assert_eq!(window.end_index, view[end].index);
+                        assert_eq!(window.entry_count, (end - next + 1) as u64);
+                        next = end + 1;
+                    }
+                    assert_eq!(next, view.len());
+                    assert_eq!(scheduler.events().len(), windows.len());
+                    for (event, window) in scheduler.events().iter().zip(&windows) {
+                        assert_eq!(event.event_code, event_codes::VEF_SCHED_001_WINDOW_SELECTED);
+                        assert_eq!(event.trace_id, "trace");
+                        assert!(
+                            event
+                                .detail
+                                .starts_with(&format!("window={} ", window.window_id))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1102,6 +1186,33 @@ mod tests {
                 scheduler.jobs.insert(job.job_id.clone(), job.clone());
             }
             scheduler
+        }
+
+        #[test]
+        fn dispatch_ties_keep_key_order_and_reject_miskeyed_jobs_before_dispatch() {
+            let jobs = ["c", "a", "b"].map(|id| make_job(id, ProofJobStatus::Pending, 42, id));
+            let mut scheduler = scheduler_with_jobs(&jobs, 2);
+            let mut invalid = scheduler.clone();
+            invalid.jobs.get_mut("c").unwrap().job_id = "a".to_string();
+            let before = invalid.jobs.clone();
+            let err = invalid.dispatch_jobs(43).unwrap_err();
+            assert_eq!(err.code, error_codes::ERR_VEF_SCHED_INTERNAL);
+            assert_eq!(before, invalid.jobs);
+            assert!(invalid.events().is_empty());
+
+            let selected = scheduler.dispatch_jobs(43).unwrap();
+            assert_eq!(selected.len(), 2);
+            assert_eq!(scheduler.events().len(), 2);
+            for (index, key) in ["a", "b"].into_iter().enumerate() {
+                assert_eq!(selected[index], scheduler.jobs()[key]);
+                assert_eq!(selected[index].status, ProofJobStatus::Dispatched);
+                assert_eq!(selected[index].dispatched_at_millis, Some(43));
+                let event = &scheduler.events()[index];
+                assert_eq!(event.event_code, event_codes::VEF_SCHED_002_JOB_DISPATCHED);
+                assert_eq!(event.trace_id, key);
+                assert_eq!(event.detail, format!("job={key} window=window-for-{key}"));
+            }
+            assert_eq!(scheduler.jobs()["c"], jobs[0]);
         }
 
         #[test]

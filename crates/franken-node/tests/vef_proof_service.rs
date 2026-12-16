@@ -1,4 +1,4 @@
-#![allow(clippy::duplicate_mod)]
+mod vef_proof_service_support;
 
 use chrono::Utc;
 use serde_json::json;

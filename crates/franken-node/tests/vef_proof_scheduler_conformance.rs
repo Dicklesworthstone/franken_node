@@ -1,3 +1,5 @@
+mod vef_proof_scheduler_support;
+
 use std::collections::BTreeMap;
 
 use frankenengine_node::connector::vef_execution_receipt::{

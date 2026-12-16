@@ -5,7 +5,7 @@
 //! SHA-256 attestation so integration surfaces can validate backend swaps
 //! without changing verification semantics.
 
-use super::proof_scheduler::{ProofJob, ProofWindow, WorkloadTier};
+use super::proof_scheduler::{ProofJob, ProofJobStatus, ProofWindow, WorkloadTier};
 use super::receipt_chain::{ReceiptChainEntry, ReceiptCheckpoint};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -601,6 +601,12 @@ impl ProofInputEnvelope {
 
     pub fn commitment_hash(&self) -> Result<String, ProofServiceError> {
         self.validate()?;
+        if self
+            .policy_predicates
+            .is_sorted_by(|left, right| left < right)
+        {
+            return sha256_json(self);
+        }
         let mut canonical = self.clone();
         canonical.policy_predicates.sort();
         canonical.policy_predicates.dedup();
@@ -1369,6 +1375,28 @@ impl VefProofService {
         backend_override: Option<ProofBackendId>,
         now_millis: u64,
     ) -> Result<ProofOutputEnvelope, ProofServiceError> {
+        self.generate(input, None, backend_override, now_millis)
+    }
+
+    /// Admit a dispatched job using the scheduler's clock. Completion is
+    /// checked separately by the scheduler after proof verification.
+    pub fn generate_scheduled_proof(
+        &mut self,
+        job: &ProofJob,
+        input: &ProofInputEnvelope,
+        backend_override: Option<ProofBackendId>,
+        now_millis: u64,
+    ) -> Result<ProofOutputEnvelope, ProofServiceError> {
+        self.generate(input, Some(job), backend_override, now_millis)
+    }
+
+    fn generate(
+        &mut self,
+        input: &ProofInputEnvelope,
+        job: Option<&ProofJob>,
+        backend_override: Option<ProofBackendId>,
+        now_millis: u64,
+    ) -> Result<ProofOutputEnvelope, ProofServiceError> {
         self.emit_event(ProofServiceEvent {
             event_code: event_codes::VEF_PROOF_001_REQUEST_RECEIVED.to_string(),
             trace_id: input.trace_id.clone(),
@@ -1379,6 +1407,39 @@ impl VefProofService {
         });
 
         input.validate()?;
+        if let Some(job) = job {
+            if job.status != ProofJobStatus::Dispatched
+                || job.completed_at_millis.is_some()
+                || !job.dispatched_at_millis.is_some_and(|at| {
+                    at >= job.created_at_millis && at <= now_millis && at < job.deadline_millis
+                })
+                || job.job_id != input.job_id
+                || job.window_id != input.window_id
+                || job.tier != input.tier
+                || job.trace_id != input.trace_id
+            {
+                return Err(ProofServiceError::input_error(
+                    "proof input requires a matching dispatched job",
+                ));
+            }
+            if now_millis >= job.deadline_millis {
+                let error = ProofServiceError {
+                    code: error_codes::ERR_VEF_PROOF_TIMEOUT.to_string(),
+                    event_code: event_codes::VEF_PROOF_ERR_001_TIMEOUT.to_string(),
+                    message: format!(
+                        "job={} deadline={} expired at {now_millis}",
+                        job.job_id, job.deadline_millis
+                    ),
+                    retriable: true,
+                };
+                self.emit_event(ProofServiceEvent {
+                    event_code: error.event_code.clone(),
+                    trace_id: input.trace_id.clone(),
+                    detail: error.message.clone(),
+                });
+                return Err(error);
+            }
+        }
         let backend_id = self.resolve_backend(backend_override)?;
 
         self.emit_event(ProofServiceEvent {
@@ -1388,9 +1449,9 @@ impl VefProofService {
         });
 
         let params = self.parameters_for(backend_id)?;
-        let proof = self.run_backend_generate(backend_id, input, now_millis, &params)?;
+        let proof = self.run_backend_generate(backend_id, input, now_millis, params)?;
         proof.validate_against(input)?;
-        self.run_backend_verify(backend_id, input, &proof, &params)?;
+        self.run_backend_verify(backend_id, input, &proof, params)?;
 
         self.emit_event(ProofServiceEvent {
             event_code: event_codes::VEF_PROOF_003_PROOF_GENERATED.to_string(),
@@ -1422,7 +1483,7 @@ impl VefProofService {
         }
 
         let params = self.parameters_for(proof.backend_id)?;
-        self.run_backend_verify(proof.backend_id, input, proof, &params)
+        self.run_backend_verify(proof.backend_id, input, proof, params)
     }
 
     pub fn generate_capability_proof(
@@ -1481,11 +1542,10 @@ impl VefProofService {
     fn parameters_for(
         &self,
         backend_id: ProofBackendId,
-    ) -> Result<BTreeMap<String, String>, ProofServiceError> {
+    ) -> Result<&BTreeMap<String, String>, ProofServiceError> {
         self.config
             .backend_parameters
             .get(&backend_id)
-            .cloned()
             .ok_or_else(|| {
                 ProofServiceError::backend_unavailable(format!(
                     "backend {} missing backend_parameters configuration",
@@ -1540,7 +1600,7 @@ mod tests {
     use super::super::connector::vef_execution_receipt::{
         ExecutionActionType, ExecutionReceipt, RECEIPT_SCHEMA_VERSION,
     };
-    use super::super::proof_scheduler::{ProofJobStatus, SchedulerPolicy, VefProofScheduler};
+    use super::super::proof_scheduler::{SchedulerPolicy, VefProofScheduler};
     use super::super::receipt_chain::{ReceiptChain, ReceiptChainConfig};
     use super::*;
     use crate::runtime::effect_receipt::{EffectKind, EffectReceipt};
@@ -1696,6 +1756,59 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_admission_binds_dispatch_clock_and_job_before_selecting_backend() {
+        let (mut input, _, mut job) = sample_request();
+        let mut service =
+            VefProofService::new(ProofServiceConfig::reference_attestation_defaults());
+        let dispatched_at = job.created_at_millis + 1;
+        let mut rejected = vec![job.clone()];
+        job.status = ProofJobStatus::Dispatched;
+        rejected.push(job.clone());
+        job.dispatched_at_millis = Some(dispatched_at);
+        for field in 0..7 {
+            let mut other = job.clone();
+            match field {
+                0 => other.job_id.push('x'),
+                1 => other.window_id.push('x'),
+                2 => other.trace_id.push('x'),
+                3 => other.tier = WorkloadTier::Background,
+                4 => other.completed_at_millis = Some(dispatched_at),
+                5 => other.dispatched_at_millis = Some(job.created_at_millis - 1),
+                _ => other.dispatched_at_millis = Some(dispatched_at + 1),
+            }
+            rejected.push(other);
+        }
+        for other in &rejected {
+            let err = service
+                .generate_scheduled_proof(other, &input, None, dispatched_at)
+                .unwrap_err();
+            assert_eq!(err.code, error_codes::ERR_VEF_PROOF_INPUT);
+            assert!(!err.retriable);
+        }
+        assert_eq!(service.events().len(), rejected.len());
+        for event in service.events() {
+            assert_eq!(
+                event.event_code,
+                event_codes::VEF_PROOF_001_REQUEST_RECEIVED
+            );
+        }
+
+        input
+            .metadata
+            .insert("simulate_failure".into(), "timeout".into());
+        let proof = service
+            .generate_scheduled_proof(&job, &input, None, job.deadline_millis - 1)
+            .unwrap();
+        service.verify_proof(&input, &proof).unwrap();
+        input.metadata.clear();
+        assert!(service.verify_proof(&input, &proof).is_err());
+        let late = service
+            .generate_scheduled_proof(&job, &input, None, u64::MAX)
+            .unwrap_err();
+        assert_eq!(late.code, error_codes::ERR_VEF_PROOF_TIMEOUT);
+    }
+
+    #[test]
     fn commitment_hash_is_deterministic_for_same_input() {
         let (input_a, _, _) = sample_request();
         let mut input_b = input_a.clone();
@@ -1704,6 +1817,12 @@ mod tests {
         let commitment_a = input_a.commitment_hash().expect("hash A");
         let commitment_b = input_b.commitment_hash().expect("hash B");
         assert_eq!(commitment_a, commitment_b);
+        input_b
+            .policy_predicates
+            .push(input_a.policy_predicates[0].clone());
+        assert_eq!(input_b.commitment_hash().unwrap(), commitment_a);
+        input_b.policy_predicates.sort();
+        assert_eq!(input_b.commitment_hash().unwrap(), commitment_a);
     }
 
     #[test]

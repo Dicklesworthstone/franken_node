@@ -3,21 +3,7 @@
 //! These tests focus on high-volume deterministic behavior without relying on
 //! timing-sensitive assertions.
 
-#[path = "../../crates/franken-node/src/connector/vef_execution_receipt.rs"]
-pub mod vef_execution_receipt;
-
-mod connector {
-    pub use super::vef_execution_receipt;
-}
-
-#[path = "../../crates/franken-node/src/vef/receipt_chain.rs"]
-mod receipt_chain;
-
-#[path = "../../crates/franken-node/src/vef/proof_scheduler.rs"]
-mod proof_scheduler;
-
-#[path = "../../crates/franken-node/src/vef/proof_service.rs"]
-mod proof_service;
+use frankenengine_node::vef::{proof_scheduler, proof_service};
 
 #[cfg(test)]
 mod tests {

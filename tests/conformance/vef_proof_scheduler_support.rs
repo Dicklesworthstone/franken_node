@@ -1,20 +1,7 @@
 //! Supplemental conformance tests for bd-28u0 proof scheduler behavior.
-//!
-//! These tests intentionally avoid touching the main implementation file while
-//! validating additional edge conditions requested by the bead contract.
 
-#[path = "../../crates/franken-node/src/connector/vef_execution_receipt.rs"]
-pub mod vef_execution_receipt;
-
-mod connector {
-    pub use super::vef_execution_receipt;
-}
-
-#[path = "../../crates/franken-node/src/vef/receipt_chain.rs"]
-mod receipt_chain;
-
-#[path = "../../crates/franken-node/src/vef/proof_scheduler.rs"]
-mod proof_scheduler;
+use frankenengine_node::connector::vef_execution_receipt;
+use frankenengine_node::vef::{proof_scheduler, receipt_chain};
 
 #[cfg(test)]
 mod tests {

@@ -819,9 +819,10 @@ pub(crate) fn handle_trust_vef_prove(args: &TrustVefProveArgs) -> Result<()> {
         )
         .map_err(|err| anyhow::anyhow!("proof scheduler window selection failed: {err}"))?;
     let window = windows
-        .first()
-        .cloned()
+        .into_iter()
+        .next()
         .ok_or_else(|| anyhow::anyhow!("proof scheduler produced no receipt window"))?;
+    let queued_at = std::time::Instant::now();
     scheduler
         .enqueue_windows(std::slice::from_ref(&window), now_millis)
         .map_err(|err| anyhow::anyhow!("proof scheduler enqueue failed: {err}"))?;
@@ -829,8 +830,8 @@ pub(crate) fn handle_trust_vef_prove(args: &TrustVefProveArgs) -> Result<()> {
         .dispatch_jobs(now_millis)
         .map_err(|err| anyhow::anyhow!("proof scheduler dispatch failed: {err}"))?;
     let job = dispatched
-        .first()
-        .cloned()
+        .into_iter()
+        .next()
         .ok_or_else(|| anyhow::anyhow!("proof scheduler dispatched no proof job"))?;
 
     let policy_predicates = predicate_set
@@ -860,13 +861,16 @@ pub(crate) fn handle_trust_vef_prove(args: &TrustVefProveArgs) -> Result<()> {
         vef::proof_service::ProofServiceConfig::ed25519_merkle_signing(&signing_key),
     );
     let service_output = service
-        .generate_proof(&service_input, None, now_millis)
+        .generate_scheduled_proof(&job, &service_input, None, now_millis)
         .map_err(|err| anyhow::anyhow!("proof service generation failed: {err}"))?;
     service
         .verify_proof(&service_input, &service_output)
         .map_err(|err| anyhow::anyhow!("proof service self-verification failed: {err}"))?;
+    // Keep the signed bundle's single logical generation timestamp, but
+    // charge elapsed work against the scheduler's completion deadline.
+    let elapsed_ms = u64::try_from(queued_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     scheduler
-        .mark_completed(&job.job_id, now_millis)
+        .mark_completed(&job.job_id, now_millis.saturating_add(elapsed_ms))
         .map_err(|err| anyhow::anyhow!("proof scheduler completion failed: {err}"))?;
 
     let backend = std::sync::Arc::new(Ed25519ReceiptWindowBackend::from_signing_key(
