@@ -59,7 +59,7 @@ struct RunOutcome {
 #[test]
 fn private_native_session_worker_refuses_direct_cli_invocation() {
     let missing_nonce = Command::new(franken_node_bin())
-        .arg("__franken-native-session-worker-v10")
+        .arg("__franken-native-session-worker-v11")
         .stdin(Stdio::null())
         .output()
         .expect("invoke private worker marker directly");
@@ -78,7 +78,7 @@ fn private_native_session_worker_refuses_direct_cli_invocation() {
     {
         let forged_nonce = Command::new(franken_node_bin())
             .args([
-                "__franken-native-session-worker-v10",
+                "__franken-native-session-worker-v11",
                 "00000000-0000-4000-8000-000000000001",
             ])
             .stdin(Stdio::null())
@@ -3335,7 +3335,15 @@ fn native_read_transcript_survives_transfer_and_authenticated_replay() {
     let state = tempfile::tempdir().unwrap();
     let root = workspace.path();
     let invoke = |args: &[&str], success: bool| {
-        let output = Command::new(franken_node_bin())
+        let mut command = Command::new(franken_node_bin());
+        // The worker has a local queue, even during signed replay capture.
+        // A short absolute path to a non-directory makes any attempt to
+        // allocate a temporary telemetry socket fail deterministically.
+        #[cfg(unix)]
+        if args.first() == Some(&"run") {
+            command.env("TMPDIR", "/dev/null");
+        }
+        let output = command
             .args(args)
             .env("XDG_STATE_HOME", state.path())
             .env_remove("FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE")

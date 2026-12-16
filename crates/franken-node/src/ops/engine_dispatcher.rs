@@ -123,18 +123,17 @@ const NATIVE_ENGINE_WORKER_NAME: &str = "franken-node-native-engine";
 /// before Clap so the worker can never recursively enter the public `run`
 /// command.
 ///
-/// Version 10 retains durable supervisor acknowledgment before provider I/O and
-/// binds child terminal accounting to the signed process-effect ledger. Advance
-/// the marker, frame and schema together so older workers cannot imply the new
-/// terminal-accounting contract.
+/// Version 11 removes the unused telemetry socket from the private request.
+/// It retains durable supervisor acknowledgment before provider I/O and
+/// signed child terminal accounting. Advance marker, frame and schema together.
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_WORKER_ARG: &str = "__franken-native-session-worker-v10";
+const NATIVE_SESSION_WORKER_ARG: &str = "__franken-native-session-worker-v11";
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_SCHEMA: &str = "franken-node/native-session/v10";
+const NATIVE_SESSION_SCHEMA: &str = "franken-node/native-session/v11";
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_FRAME_MAGIC: &[u8; 12] = b"FNNS-IPCV10\0";
+const NATIVE_SESSION_FRAME_MAGIC: &[u8; 12] = b"FNNS-IPCV11\0";
 #[cfg(feature = "engine")]
-const NATIVE_SESSION_PROTOCOL_VERSION: u32 = 10;
+const NATIVE_SESSION_PROTOCOL_VERSION: u32 = 11;
 #[cfg(feature = "engine")]
 const NATIVE_SESSION_FRAME_HEADER_BYTES: usize = 12 + 4 + 8 + 32;
 #[cfg(feature = "engine")]
@@ -316,7 +315,6 @@ struct NativeSessionRequest {
     fleet_policy: Option<ActiveFleetPolicy>,
     policy_mode: String,
     config: Config,
-    telemetry_socket_path: PathBuf,
     process_spawn_trust_key_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ifc_trust_key_hex: Option<String>,
@@ -3124,8 +3122,8 @@ enum NativeEffectWalFrame {
     },
 }
 
-/// Stdout is normally line buffered. The last byte of the v10 protocol
-/// version is 0x0a, and arbitrary digest bytes can also look like newlines.
+/// Stdout is normally line buffered. Arbitrary frame bytes, including
+/// lengths and digests, can look like newlines.
 /// Write the complete binary frame under one stdout lock. Flush any earlier
 /// buffered bytes first so the direct write cannot reorder the stream.
 #[cfg(feature = "engine")]
@@ -9559,8 +9557,10 @@ fn captured_output_from(stdout: Vec<u8>, stderr: Vec<u8>) -> CapturedProcessOutp
     }
 }
 
+#[cfg(any(not(feature = "engine"), test))]
 const TELEMETRY_SOCKET_FILE_NAME: &str = "telemetry.sock";
 
+#[cfg(any(not(feature = "engine"), test))]
 fn create_telemetry_socket_directory(preferred_root: &Path) -> Result<tempfile::TempDir> {
     const PREFIX: &str = "franken_telemetry_";
     #[cfg(unix)]
@@ -12586,19 +12586,17 @@ impl EngineDispatcher {
             })?;
         }
 
-        let temp_dir = create_telemetry_socket_directory(&std::env::temp_dir())?;
-        let socket_path = temp_dir
-            .path()
-            .join(TELEMETRY_SOCKET_FILE_NAME)
-            .to_string_lossy()
-            .into_owned();
-
-        // The killable native-session worker owns telemetry too; otherwise a
-        // wedged telemetry join in the parent would recreate the very
-        // unbounded cleanup seam this supervisor closes. The external-engine
-        // compatibility path retains its parent-owned bridge and command setup.
+        // Only the external engine connects to a socket. Its directory
+        // lives through the join. The embedded worker owns its bounded
+        // queue and drains it within the supervised execution deadline.
         #[cfg(not(feature = "engine"))]
-        let (telemetry_handle, mut cmd) = {
+        let (temp_dir, telemetry_handle, mut cmd) = {
+            let temp_dir = create_telemetry_socket_directory(&std::env::temp_dir())?;
+            let socket_path = temp_dir
+                .path()
+                .join(TELEMETRY_SOCKET_FILE_NAME)
+                .to_string_lossy()
+                .into_owned();
             let serialized_config = config.to_toml()?;
             let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
             let telemetry_handle = TelemetryBridge::new(&socket_path, adapter)
@@ -12658,7 +12656,7 @@ impl EngineDispatcher {
                 cmd.env("FRANKEN_ENGINE_NETWORK_ALLOWLIST", allowlist_json);
             }
 
-            (telemetry_handle, cmd)
+            (temp_dir, telemetry_handle, cmd)
         };
 
         #[cfg(feature = "engine")]
@@ -12679,7 +12677,6 @@ impl EngineDispatcher {
                 active_fleet_policy.as_ref(),
                 config,
                 policy_mode,
-                Path::new(&socket_path),
                 &native_session_worker_path,
                 process_spawn_admission.as_ref(),
                 process_spawn_trust_key_hex.as_deref(),
@@ -12759,7 +12756,7 @@ impl EngineDispatcher {
             );
         }
 
-        // Clean up temp directory explicitly before potential process exit
+        #[cfg(not(feature = "engine"))]
         drop(temp_dir);
 
         Ok((
@@ -13112,15 +13109,7 @@ impl EngineDispatcher {
             .into_authority()
             .context("failed authenticating runtime evidence session grant")?;
         let adapter = Arc::new(Mutex::new(FrankensqliteAdapter::default()));
-        let telemetry_handle = match TelemetryBridge::new(
-            request
-                .telemetry_socket_path
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("telemetry socket path was not UTF-8"))?,
-            adapter,
-        )
-        .start_native()
-        {
+        let telemetry_handle = match TelemetryBridge::start_native(adapter) {
             Ok(handle) => handle,
             Err(error) => {
                 return write_response(NativeSessionResponse::TelemetryFailed {
@@ -13337,7 +13326,6 @@ impl EngineDispatcher {
         fleet_policy: Option<&ActiveFleetPolicy>,
         config: &Config,
         policy_mode: &str,
-        telemetry_socket_path: &Path,
         native_session_worker_path: &Path,
         process_spawn_admission: Option<&ChildProcessSpawnAdmission>,
         process_spawn_trust_key_hex: Option<&str>,
@@ -13367,7 +13355,6 @@ impl EngineDispatcher {
             fleet_policy,
             config,
             policy_mode,
-            telemetry_socket_path,
             native_session_worker_path,
             process_spawn_admission,
             process_spawn_trust_key_hex,
@@ -13394,7 +13381,6 @@ impl EngineDispatcher {
         fleet_policy: Option<&ActiveFleetPolicy>,
         config: &Config,
         policy_mode: &str,
-        telemetry_socket_path: &Path,
         native_session_worker_path: &Path,
         process_spawn_admission: Option<&ChildProcessSpawnAdmission>,
         process_spawn_trust_key_hex: Option<&str>,
@@ -13409,7 +13395,6 @@ impl EngineDispatcher {
             fleet_policy,
             config,
             policy_mode,
-            telemetry_socket_path,
             native_session_worker_path,
             process_spawn_admission,
             process_spawn_trust_key_hex,
@@ -13425,19 +13410,8 @@ impl EngineDispatcher {
     #[cfg(feature = "engine")]
     #[allow(clippy::type_complexity)]
     #[allow(clippy::option_option)]
-    // Nine arguments, two over the lint's threshold. Every one is a distinct,
-    // independently-sourced input to a single subprocess supervision call — the
-    // app, the resolved config, the policy mode, two socket/worker paths, the
-    // optional signed spawn admission, its trust key, the program's own
-    // arguments (bd-my9hk), and the deadline. Bundling
-    // them into a struct would only move the argument list one call frame up, so
-    // the lint is allowed here rather than worked around. The `timeout` argument
-    // in particular is deliberate (see the doc comment above): passing it
-    // explicitly is what makes timeout regressions deterministic instead of
-    // depending on process-wide environment state.
-    //
-    // Surfaced 2026-07-28: this was introduced by a51b429fd (bd-muy9u) and could
-    // not be seen until bd-3mj98 made the workspace compile again.
+    // Pass the deadline explicitly so supervision tests never have to
+    // mutate process-wide environment variables.
     #[allow(clippy::too_many_arguments)]
     fn run_engine_native_with_timeout_and_finalizer(
         app_path: &Path,
@@ -13446,7 +13420,6 @@ impl EngineDispatcher {
         fleet_policy: Option<&ActiveFleetPolicy>,
         config: &Config,
         policy_mode: &str,
-        telemetry_socket_path: &Path,
         native_session_worker_path: &Path,
         process_spawn_admission: Option<&ChildProcessSpawnAdmission>,
         process_spawn_trust_key_hex: Option<&str>,
@@ -14146,7 +14119,6 @@ impl EngineDispatcher {
             fleet_policy: fleet_policy.cloned(),
             policy_mode: policy_mode.to_string(),
             config: config.clone(),
-            telemetry_socket_path: telemetry_socket_path.to_path_buf(),
             process_spawn_trust_key_hex: process_spawn_trust_key_hex.map(str::to_string),
             ifc_trust_key_hex,
             runtime_evidence_grant,
@@ -32619,18 +32591,24 @@ exec "$2" pinned-worker-image"#,
 
     #[cfg(feature = "engine")]
     #[test]
-    fn native_session_frame_preserves_v10_wire_bytes_and_unframed_commitments() {
+    fn native_session_frame_preserves_v11_wire_bytes_and_unframed_commitments() {
         // Fixed wire vector, including the SHA-256 of the seven bytes "hello"
         // with both JSON quotes. Don't use the decoder to construct the oracle.
         let frame = encode_native_session_frame(&"hello", 7).expect("exact payload cap");
-        assert_eq!(&frame[..12], b"FNNS-IPCV10\0");
-        assert_eq!(&frame[12..16], &10_u32.to_be_bytes());
+        assert_eq!(&frame[..12], b"FNNS-IPCV11\0");
+        assert_eq!(&frame[12..16], &11_u32.to_be_bytes());
         assert_eq!(&frame[16..24], &7_u64.to_be_bytes());
         assert_eq!(
             hex::encode(&frame[24..56]),
             "5aa762ae383fbb727af3c7a36d4940a5b8c40a989452d2304fc958ff3f354e7a"
         );
         assert_eq!(&frame[56..], br#""hello""#);
+        let mut obsolete = frame.clone();
+        obsolete[..12].copy_from_slice(b"FNNS-IPCV10\0");
+        obsolete[12..16].copy_from_slice(&10_u32.to_be_bytes());
+        assert!(decode_native_session_frame::<String>(&obsolete, 7, false).is_err());
+        obsolete[..12].copy_from_slice(&frame[..12]);
+        assert!(decode_native_session_frame::<String>(&obsolete, 7, false).is_err());
         let raw = encode_bounded_native_session_payload::<0>(&"hello", 7).unwrap();
         assert_eq!(raw.as_slice(), br#""hello""#);
         assert_eq!(
@@ -32732,7 +32710,6 @@ exec "$2" pinned-worker-image"#,
                 config.runtime.frozen_modules = Some(false);
                 config
             },
-            telemetry_socket_path: PathBuf::from("/tmp/native-session-frame.sock"),
             process_spawn_trust_key_hex: Some("11".repeat(32)),
             ifc_trust_key_hex: None,
             runtime_evidence_grant: runtime_evidence_grant_for_test(&nonce, [0x21; 32], [0x42; 32]),
@@ -34341,7 +34318,6 @@ exec "$2" pinned-worker-image"#,
         let app_path = temp_dir.path().join("bd-sfr61-containment-escape.js");
         std::fs::write(&app_path, b"// test worker replaces guest execution\n")
             .expect("write containment fixture");
-        let telemetry_path = temp_dir.path().join("containment.sock");
         let config = Config::for_profile(Profile::Balanced);
         let admission = ChildProcessSpawnAdmission::verified_for_test(
             u64::MAX,
@@ -34358,7 +34334,6 @@ exec "$2" pinned-worker-image"#,
             None,
             &config,
             "balanced",
-            &telemetry_path,
             &std::env::current_exe().expect("resolve containment test executable"),
             Some(&admission),
             None,
@@ -34410,7 +34385,6 @@ exec "$2" pinned-worker-image"#,
             None,
             &Config::for_profile(Profile::Balanced),
             "balanced",
-            &project.path().join("unused-telemetry.sock"),
             &std::env::current_exe().expect("resolve worker executable"),
             None,
             None,
@@ -34463,7 +34437,6 @@ exec "$2" pinned-worker-image"#,
         let temp_dir = tempfile::tempdir().expect("create timeout fixture directory");
         let app_path = temp_dir.path().join("infinite-loop.js");
         std::fs::write(&app_path, "while (true) {}\n").expect("write hanging JS");
-        let socket_path = temp_dir.path().join("timeout-telemetry.sock");
         let config = Config::for_profile(Profile::Balanced);
         // The baseline interpreter also has an instruction budget, so the
         // deadline must win deterministically even on a fast worker. Engine-
@@ -34480,7 +34453,6 @@ exec "$2" pinned-worker-image"#,
             None,
             &config,
             "balanced",
-            &socket_path,
             &std::env::current_exe().expect("resolve test worker executable"),
             None,
             None,
