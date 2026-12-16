@@ -3283,19 +3283,21 @@ fn authenticated_failed_run_record(
     Some(record)
 }
 
-fn assert_distinct_read_receipts(dispatch: &Value, inputs: &[(&str, Vec<u8>); 2]) {
-    use frankenengine_verifier_sdk::VerifierSdk;
-    use frankenengine_verifier_sdk::bundle::{EffectKind, EffectReceiptChainEntry};
+fn expected_read_commitment(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
     // Independent wire preimage, including the little-endian byte count.
-    let cas = |bytes: &[u8]| {
-        let mut digest = Sha256::new();
-        digest.update(b"storage_cas_content_hash_v1:");
-        digest.update(u64::try_from(bytes.len()).unwrap().to_le_bytes());
-        digest.update(bytes);
-        format!("sha256:{}", hex::encode(digest.finalize()))
-    };
+    let mut digest = Sha256::new();
+    digest.update(b"storage_cas_content_hash_v1:");
+    digest.update(u64::try_from(bytes.len()).unwrap().to_le_bytes());
+    digest.update(bytes);
+    format!("sha256:{}", hex::encode(digest.finalize()))
+}
+
+fn assert_distinct_read_receipts(dispatch: &Value, inputs: &[(&str, Vec<u8>); 2]) {
+    use frankenengine_verifier_sdk::VerifierSdk;
+    use frankenengine_verifier_sdk::bundle::{EffectKind, EffectReceiptChainEntry};
+
     let ledger = &dispatch["host_effect_ledger"];
     assert_eq!(ledger["effect_count"], 2);
     assert_eq!(ledger["allowed_count"], 2);
@@ -3307,10 +3309,10 @@ fn assert_distinct_read_receipts(dispatch: &Value, inputs: &[(&str, Vec<u8>); 2]
     assert_eq!(ledger["chain_head_hash"], verified.head_chain_hash);
     for (index, (entry, (name, bytes))) in entries.iter().zip(inputs).enumerate() {
         let receipt = &entry.receipt;
-        let expected = cas(bytes);
+        let expected = expected_read_commitment(bytes);
         assert_eq!(receipt.seq, u64::try_from(index).unwrap());
         assert_eq!(receipt.effect_kind, EffectKind::FsRead);
-        assert_eq!(receipt.args_hash, cas(name.as_bytes()));
+        assert_eq!(receipt.args_hash, expected_read_commitment(name.as_bytes()));
         assert_eq!(receipt.pre_state_hash, expected);
         assert_eq!(receipt.result_hash.as_ref(), Some(&expected));
         assert_eq!(receipt.post_state_hash.as_ref(), Some(&expected));
@@ -7114,7 +7116,7 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
     let state = tempfile::tempdir().expect("private state home");
     let cache = state
         .path()
-        .join("franken-node/runtime-evidence/native-ir3-v2");
+        .join("franken-node/runtime-evidence/native-ir3-v3");
     let untrusted = workspace.path().join("guest-cache");
     let data = workspace.path().join("data.txt");
     std::fs::write(
@@ -7149,6 +7151,12 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
         );
         let ledger = &report["dispatch"]["host_effect_ledger"];
         assert_eq!(ledger["effect_count"], 1);
+        let read = &ledger["entries"][0]["receipt"];
+        assert_eq!(read["args_hash"], expected_read_commitment(b"data.txt"));
+        let observed = expected_read_commitment(value.as_bytes());
+        for field in ["pre_state_hash", "result_hash", "post_state_hash"] {
+            assert_eq!(read[field], observed, "{field} for {value}");
+        }
         assert_eq!(
             ledger["entries"][0]["receipt"]["policy_outcome"]["outcome"],
             "allowed"
@@ -7190,9 +7198,10 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
     );
     let files = entries();
     assert!(!files.is_empty(), "expected a compiled native fs factory");
+    let mut before = Vec::new();
     for path in &files {
         let frame = std::fs::read(path).unwrap();
-        assert_eq!(&frame[..12], b"FRKNCIR3\x02\0\0\0");
+        assert_eq!(&frame[..12], b"FRKNCIR3\x03\0\0\0");
         assert_eq!(
             path.file_stem().unwrap(),
             hex::encode(&frame[12..44]).as_str()
@@ -7200,6 +7209,16 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
         assert_eq!(&frame[44..76], &Sha256::digest(&frame[84..])[..]);
         let length = u64::from_le_bytes(frame[76..84].try_into().unwrap());
         assert_eq!(length, (frame.len() - 84) as u64);
+        let packed = u32::from_le_bytes(frame[84..88].try_into().unwrap()) as usize;
+        let metadata: Value = serde_json::from_slice(&frame[88 + packed..]).unwrap();
+        let count = metadata["instruction_count"].as_u64().unwrap();
+        assert!(count > 0 && count <= packed as u64);
+        assert!(metadata["uncommon"].is_array());
+        for table in ["instructions", "constant_pool", "function_table"] {
+            assert!(metadata["module"][table].as_array().unwrap().is_empty());
+        }
+        assert!(metadata["retained_bytes"].as_u64().unwrap() > 0);
+        before.push(Sha256::digest(&frame));
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -7207,6 +7226,10 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
     }
     let second = run("second", "1", false);
     assert_ne!(first, second, "each read needs independent evidence");
+    assert_eq!(entries().len(), files.len());
+    for (path, expected) in files.iter().zip(&before) {
+        assert_eq!(&Sha256::digest(std::fs::read(path).unwrap()), expected);
+    }
     std::fs::write(
         workspace.path().join("write.cjs"),
         "const fs = require('fs'); fs.writeFileSync('denied.txt', 'unexpected');",
@@ -7231,6 +7254,14 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
         std::fs::write(path, frame).unwrap();
     }
     run("after-checksum-mismatch", "1", false);
+    for path in &files {
+        let mut frame = std::fs::read(path).unwrap();
+        frame[84..88].copy_from_slice(&u32::MAX.to_le_bytes());
+        let digest = Sha256::digest(&frame[84..]);
+        frame[44..76].copy_from_slice(&digest);
+        std::fs::write(path, frame).unwrap();
+    }
+    run("after-invalid-packed-length", "1", false);
     for path in files {
         std::fs::write(path, b"truncated native program").unwrap();
     }

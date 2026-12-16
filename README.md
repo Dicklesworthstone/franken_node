@@ -8509,7 +8509,7 @@ JS
 )
 ```
 
-The directory is `$XDG_STATE_HOME/franken-node/runtime-evidence/native-ir3-v2`
+The directory is `$XDG_STATE_HOME/franken-node/runtime-evidence/native-ir3-v3`
 when `XDG_STATE_HOME` is set. It must be an owned directory with mode
 `0700` under the protected state root. The supervisor ignores a caller's
 `FRANKEN_NATIVE_CACHE_DIR` when choosing this location. A checksum can
@@ -8517,8 +8517,10 @@ detect a torn write. The directory's isolation is what keeps a project
 from supplying executable instructions.
 
 Each `.frkncir3` file contains a version, a key digest, a SHA-256 digest
-of the payload and its byte count. The loader opens the file without
-following symlinks, checks the open descriptor and rejects hard links,
+of the payload and its byte count. Version 3 packs instructions, exact
+JavaScript strings, function descriptors, shared source text and source
+locations. Older versions stay in their own directories. The loader opens
+the file without following symlinks, checks the open descriptor and rejects hard links,
 excess permissions, short reads and trailing bytes. The key binds the
 factory to the executable and the engine's lowering inputs. Two programs
 can share a compiled factory and still see different file contents.
