@@ -140,6 +140,8 @@ default = ["engine", "http-client", "external-commands", "fleet-control-plane-se
 anyhow.workspace = true
 thiserror.workspace = true
 clap = { version = "4.5.32", features = ["derive", "env"] }
+# Already resolved via asupersync. Also used by the standalone contract test.
+semver = "1.0.28"
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -1818,6 +1820,11 @@ required-features = ["advanced-features"]
 [[test]]
 name = "bd_7s2p_connector_method_validator_conformance"
 path = "../../tests/conformance/bd_7s2p_connector_method_validator_conformance.rs"
+required-features = ["advanced-features"]
+
+[[test]]
+name = "bd_kpygy_metamorphic_invariant_conformance"
+path = "../../tests/conformance/bd_kpygy_metamorphic_invariant_conformance.rs"
 required-features = ["advanced-features"]
 
 [[test]]

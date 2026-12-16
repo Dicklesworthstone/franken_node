@@ -5,7 +5,6 @@
 //! validation report.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fmt;
 use tracing::{debug, info, instrument, warn};
 
@@ -145,13 +144,26 @@ pub fn validate_contract(connector_id: &str, declarations: &[MethodDeclaration])
         declared = declarations.len(),
         "validating connector contract"
     );
-    let decl_map: BTreeMap<&str, &MethodDeclaration> =
-        declarations.iter().map(|d| (d.name.as_str(), d)).collect();
-
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(STANDARD_METHODS.len());
 
     for spec in STANDARD_METHODS {
-        match decl_map.get(spec.name) {
+        // The report has one row per standard method. Check every declaration,
+        // even if a later one is valid. Keep the failing version first, using
+        // lexical order to break ties so the report is stable under permutation.
+        let mut version: Option<(bool, &str)> = None;
+        let mut has_input_schema = true;
+        let mut has_output_schema = true;
+        for decl in declarations.iter().filter(|decl| decl.name == spec.name) {
+            let candidate = (
+                is_version_compatible(spec.version, &decl.version),
+                decl.version.as_str(),
+            );
+            version = Some(version.map_or(candidate, |old| old.min(candidate)));
+            has_input_schema &= decl.has_input_schema;
+            has_output_schema &= decl.has_output_schema;
+        }
+
+        match version {
             None => {
                 let mut errors = Vec::new();
                 if spec.required {
@@ -175,32 +187,31 @@ pub fn validate_contract(connector_id: &str, declarations: &[MethodDeclaration])
                     errors,
                 });
             }
-            Some(decl) => {
+            Some((compatible, found)) => {
                 let mut errors = Vec::new();
 
-                // Version compatibility check (major version must match)
-                if !is_version_compatible(spec.version, &decl.version) {
+                if !compatible {
                     warn!(
                         method = spec.name,
                         expected = spec.version,
-                        found = %decl.version,
+                        found,
                         "version incompatible"
                     );
                     errors.push(MethodValidationError {
                         code: MethodErrorCode::VersionIncompatible,
                         message: format!(
                             "Method '{}' version {} is not compatible with pinned {}",
-                            spec.name, decl.version, spec.version
+                            spec.name, found, spec.version
                         ),
                     });
                 }
 
                 // Schema presence check
-                if !decl.has_input_schema || !decl.has_output_schema {
+                if !has_input_schema || !has_output_schema {
                     warn!(
                         method = spec.name,
-                        has_input = decl.has_input_schema,
-                        has_output = decl.has_output_schema,
+                        has_input = has_input_schema,
+                        has_output = has_output_schema,
                         "schema mismatch"
                     );
                     errors.push(MethodValidationError {
@@ -211,7 +222,7 @@ pub fn validate_contract(connector_id: &str, declarations: &[MethodDeclaration])
                         message: format!(
                             "Method '{}' missing {} schema",
                             spec.name,
-                            match (decl.has_input_schema, decl.has_output_schema) {
+                            match (has_input_schema, has_output_schema) {
                                 (false, false) => "input and output",
                                 (false, true) => "input",
                                 _ => "output",
@@ -229,7 +240,7 @@ pub fn validate_contract(connector_id: &str, declarations: &[MethodDeclaration])
                     required: spec.required,
                     status: if errors.is_empty() { "PASS" } else { "FAIL" }.to_string(),
                     version_expected: spec.version.to_string(),
-                    version_found: Some(decl.version.clone()),
+                    version_found: Some(found.to_owned()),
                     errors,
                 });
             }
@@ -276,15 +287,8 @@ fn is_version_compatible(pinned: &str, declared: &str) -> bool {
     pinned_major == declared_major
 }
 
-fn parse_major_version(version: &str) -> Option<&str> {
-    if version.trim() != version {
-        return None;
-    }
-    let major = version.split('.').next()?;
-    if major.is_empty() || !major.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some(major)
+fn parse_major_version(version: &str) -> Option<u64> {
+    semver::Version::parse(version).ok().map(|v| v.major)
 }
 
 /// Return the list of required method names.
@@ -409,6 +413,29 @@ mod tests {
     #[test]
     fn minor_version_compatible() {
         assert!(is_version_compatible("1.0.0", "1.2.3"));
+        assert!(is_version_compatible("1.0.0", "1.2.3-rc.2+build.004"));
+    }
+
+    #[test]
+    fn numeric_major_does_not_make_an_invalid_schema_version_compatible() {
+        for malformed in [
+            "1",
+            "1.",
+            "1..0",
+            "1.0",
+            "1.02.3",
+            "1.2.03",
+            "1.x.0",
+            "1.2.3.4",
+            "1.2.3-01",
+            "1.2.3+",
+            "1.2.3+build..4",
+            "1.2.3\0",
+            "1.2.18446744073709551616",
+        ] {
+            assert!(!is_version_compatible("1.0.0", malformed), "{malformed:?}");
+            assert!(!is_version_compatible(malformed, "1.0.0"), "{malformed:?}");
+        }
     }
 
     #[test]
@@ -1061,20 +1088,49 @@ mod tests {
         // pass a partial contract twice and appear to satisfy more
         // methods than it actually does.
         let mut decls = required_only_declarations();
-        if let Some(first) = decls.first().cloned() {
-            decls.push(first);
-        }
+        let expected = validate_contract("test-conn", &decls);
+        decls.extend_from_within(..);
         let report = validate_contract("test-conn", &decls);
         let unique_names: std::collections::BTreeSet<&str> =
             report.methods.iter().map(|m| m.method.as_str()).collect();
-        assert!(
-            report.methods.len() == unique_names.len() || report.summary.failing > 0,
-            "duplicate declaration must either dedupe (methods.len() == unique) \
-             OR fail validation (summary.failing > 0); got methods={} unique={} failing={}",
-            report.methods.len(),
-            unique_names.len(),
-            report.summary.failing
-        );
+        assert_eq!(report.verdict, "PASS");
+        assert_eq!(report.methods.len(), unique_names.len());
+        assert_eq!(report.summary.passing, 8);
+        assert_eq!(report, expected);
+    }
+
+    #[test]
+    fn duplicate_versions_preserve_failures_and_choose_a_stable_diagnostic() {
+        let mut decls = full_declarations();
+        let mut invoke = decls.iter().find(|d| d.name == "invoke").unwrap().clone();
+        let good = validate_contract("test-conn", &decls);
+        for (version, found, verdict) in [
+            ("1.7.0", "1.0.0", "PASS"),
+            ("2.0.0", "2.0.0", "FAIL"),
+            ("1.invalid", "1.invalid", "FAIL"),
+            ("0.0.0", "0.0.0", "FAIL"),
+        ] {
+            invoke.version = version.into();
+            decls.push(invoke.clone());
+            let report = validate_contract("test-conn", &decls);
+            assert_eq!(report.verdict, verdict);
+            let row = report
+                .methods
+                .iter()
+                .find(|m| m.method == "invoke")
+                .expect("invoke result");
+            assert_eq!(row.version_found.as_deref(), Some(found));
+            if verdict == "PASS" {
+                assert_eq!(report, good);
+            } else {
+                assert_eq!(report.summary.failing, 1);
+                assert_eq!(row.errors.len(), 1);
+                assert_eq!(row.errors[0].code, MethodErrorCode::VersionIncompatible);
+                assert!(row.errors[0].message.contains(found));
+            }
+            decls.reverse();
+            assert_eq!(validate_contract("test-conn", &decls), report);
+        }
     }
 
     #[test]
