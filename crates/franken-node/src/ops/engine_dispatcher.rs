@@ -112,9 +112,8 @@ fn security_epoch_for_profile(profile: Profile) -> SecurityEpoch {
     }
 }
 
-/// Native engine execution can traverse deeply nested parser/lowering/interpreter
-/// frames. Give that one bounded worker an explicit stack so its correctness does
-/// not depend on the process-wide `RUST_MIN_STACK` ambient setting.
+/// Stack for the native host frames, independent of `RUST_MIN_STACK`. The
+/// engine provisions its recursive stages in addition to this host budget.
 #[cfg(feature = "engine")]
 const NATIVE_ENGINE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(feature = "engine")]
@@ -2857,10 +2856,11 @@ fn receive_authenticated_corpus_process_authority() -> Result<Option<String>> {
 fn spawn_native_engine_worker(
     worker: impl FnOnce() + Send + 'static,
 ) -> io::Result<thread::JoinHandle<()>> {
-    thread::Builder::new()
-        .name(NATIVE_ENGINE_WORKER_NAME.to_string())
-        .stack_size(NATIVE_ENGINE_WORKER_STACK_BYTES)
-        .spawn(worker)
+    frankenengine_engine::baseline_interpreter::spawn_execution_thread(
+        NATIVE_ENGINE_WORKER_NAME,
+        NATIVE_ENGINE_WORKER_STACK_BYTES,
+        worker,
+    )
 }
 
 #[cfg(feature = "engine")]
