@@ -3993,11 +3993,11 @@ impl NativeSessionInventoryGuard {
             deferred_capture.map(|(_, bytes)| bytes),
             deferred_capture.is_some(),
         )?;
-        let admission_sha256 = encoded.sha256;
         let mut staged_lease = Some(staged_lease);
-        // Keep acquired descriptors across transaction retries. Refused
-        // uniqueness/capacity checks must not create extra ownership objects.
-        let mut supervisor_lease = None;
+        // Keep acquired descriptors across transaction retries. The outer
+        // option also records successful publication on platforms without
+        // inode-bound leases, where the inner descriptor is always absent.
+        let mut durable_lease = None;
         let mut published_journal = None;
         // A refused attempt keeps the same decision and timestamp through
         // transaction retries. Its receipt is issued only after this unique
@@ -4096,70 +4096,51 @@ impl NativeSessionInventoryGuard {
             } else {
                 check_reservation_usage(count, bytes, MAX_STORED_SESSIONS, MAX_RESERVED_BYTES)?;
             }
-            // The row is still private to this transaction and the inventory
-            // writer lock excludes compaction and concurrent drain transitions.
-            // Publish the pre-staged, locked, already-`fsync`ed ownership lease
-            // (and, when `admitted`, the pre-staged effect journal) concurrently
-            // so their two disjoint directory `fsync`s coalesce into one ext4
-            // jbd2 barrier before `tx.commit()`. Refused/drain-fenced attempts
-            // leave `staged_journal` unpublished so it drops cleanly below.
-            let pending_lease = if supervisor_lease.is_none() {
-                Some(staged_lease.take())
+            // Both files are staged and synced. While the writer lock and
+            // private transaction exclude compaction and drain transitions,
+            // publish both names before either directory flush. This lets a
+            // journaled filesystem commit the two renames together without
+            // spawning a thread. Each directory still needs its own barrier.
+            let lease_entry = if durable_lease.is_none() {
+                Some(
+                    staged_lease
+                        .take()
+                        .context("native-session supervisor lease publication failed earlier")?
+                        .publish_entry(),
+                )
             } else {
                 None
             };
-            let pending_journal = if admitted && published_journal.is_none() {
-                staged_journal.take()
+            let needs_journal =
+                admitted && deferred_capture.is_some() && published_journal.is_none();
+            let journal_result = if needs_journal {
+                Some(
+                    staged_journal
+                        .take()
+                        .context("native-session journal publication failed earlier")
+                        .and_then(|journal| {
+                            std::panic::catch_unwind(|| journal.publish(protected_root))
+                                .unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!("effect journal publication panicked"))
+                                })
+                        }),
+                )
             } else {
                 None
             };
-            match (pending_lease, pending_journal) {
-                (Some(lease_opt), Some(journal_staged)) => {
-                    let (lease_res, journal_res) = std::thread::scope(|scope| {
-                        let journal_handle =
-                            scope.spawn(|| journal_staged.publish(protected_root));
-                        let lease_res = match lease_opt {
-                            Some(staged) => staged.publish(protected_root),
-                            None => supervisor_lease::acquire(
-                                protected_root,
-                                &supervisor_lease::Binding {
-                                    session_nonce: &admission.session_nonce,
-                                    product_root_key_id: &admission.product_root_key_id,
-                                    admission_sha256: &admission_sha256,
-                                },
-                                &product_root,
-                            ),
-                        };
-                        let journal_res = journal_handle.join().unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!("effect journal publication thread panicked"))
-                        });
-                        (lease_res, journal_res)
-                    });
-                    supervisor_lease = lease_res?;
-                    published_journal = Some(journal_res.context(
-                        "native-session durable effect journal could not be established; worker was not started",
-                    )?);
-                }
-                (Some(lease_opt), None) => {
-                    supervisor_lease = match lease_opt {
-                        Some(staged) => staged.publish(protected_root)?,
-                        None => supervisor_lease::acquire(
-                            protected_root,
-                            &supervisor_lease::Binding {
-                                session_nonce: &admission.session_nonce,
-                                product_root_key_id: &admission.product_root_key_id,
-                                admission_sha256: &admission_sha256,
-                            },
-                            &product_root,
-                        )?,
-                    };
-                }
-                (None, Some(journal_staged)) => {
-                    published_journal = Some(journal_staged.publish(protected_root).context(
-                        "native-session durable effect journal could not be established; worker was not started",
-                    )?);
-                }
-                (None, None) => {}
+            // Attempt both publications even on error. Keep lease errors
+            // first, and flush a published lease even if the journal failed.
+            if let Some(entry) = lease_entry {
+                durable_lease = Some(
+                    entry?
+                        .map(|lease| lease.synchronize(protected_root))
+                        .transpose()?,
+                );
+            }
+            if let Some(result) = journal_result {
+                published_journal = Some(result.context(
+                    "native-session durable effect journal could not be established; worker was not started",
+                )?);
             }
             tx.commit()?;
             protect_sidecars(protected_root)?;
@@ -4225,7 +4206,8 @@ impl NativeSessionInventoryGuard {
             process: NativeSessionProcessObservation::NotSpawned,
             containment_empty_observed: false,
             finished: false,
-            supervisor_lease,
+            supervisor_lease: durable_lease
+                .context("native-session lease did not reach its publication barrier")?,
             cached_root: Some(CachedOutcomeSigningContext {
                 product_root,
                 verifying_key,
@@ -4242,14 +4224,7 @@ impl NativeSessionInventoryGuard {
             #[cfg(unix)]
             post_admit_usage,
         };
-        let journal = match published_journal {
-            Some(writer) => Some(writer),
-            None => staged_journal
-                .map(|staged| staged.publish(protected_root))
-                .transpose()
-                .context("native-session durable effect journal could not be established; worker was not started")?,
-        };
-        Ok((guard, journal))
+        Ok((guard, published_journal))
     }
 
     /// Establish a durable provider journal before the worker can start. This
@@ -10683,6 +10658,94 @@ mod tests {
         assert!(NativeSessionOutcomeReceipt::issue(&admission, &outcome, &key).is_err());
         assert!(receipt.verify(&admission, &trusted).is_err());
         assert!(terminal.verify(&admission, &trusted).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_spawn_publication_preserves_collisions_and_rolls_back_the_admission() {
+        use super::super::native_session_journal::native_session_effect_journal_path;
+
+        for (lease_collision, journal_collision) in [(true, false), (false, true), (true, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("evidence");
+            let (admission, capture) = unpublished_fixture(&root, 123);
+            let nonce = &capture.session_nonce;
+            let digest = admission_digest(&admission).unwrap();
+            let lease = supervisor_lease::path(&root, nonce);
+            let journal = native_session_effect_journal_path(&root, nonce);
+            for (file, collision) in [(&lease, lease_collision), (&journal, journal_collision)] {
+                if collision {
+                    ensure_runtime_evidence_directory(file.parent().unwrap(), true).unwrap();
+                    assert!(create_new_runtime_evidence_private_file(file, b"retained").unwrap());
+                }
+            }
+            let key = load_runtime_evidence_product_root(
+                &root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+            )
+            .unwrap();
+            let verifying_key = key.verifying_key();
+            let result = NativeSessionInventoryGuard::admit_and_prepare_journal_with_capture(
+                &root,
+                admission,
+                NativeSessionAdmissionTicket::bare(0),
+                (key, verifying_key),
+                &capture,
+                &serde_json::to_vec(&capture).unwrap(),
+                None,
+            );
+            let Err(error) = result else {
+                panic!("a publication collision must prevent admission");
+            };
+            let expected = if lease_collision {
+                "publish immutable native-session supervisor lease"
+            } else {
+                "existing journals cannot be resumed"
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            // Both names were attempted, neither collision could be replaced,
+            // and the private inventory transaction was never committed.
+            if lease_collision {
+                assert_eq!(std::fs::read(&lease).unwrap(), b"retained");
+            } else {
+                let binding = supervisor_lease::Binding {
+                    session_nonce: nonce,
+                    product_root_key_id: &capture.product_root_key_id,
+                    admission_sha256: &digest,
+                };
+                assert!(matches!(
+                    supervisor_lease::probe(&root, &binding, &verifying_key).unwrap(),
+                    supervisor_lease::Probe::Orphaned(_)
+                ));
+            }
+            let bytes = std::fs::read(&journal).unwrap();
+            if journal_collision {
+                assert_eq!(bytes, b"retained");
+            } else {
+                let line: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let payload = line["payload_json"].as_str().unwrap();
+                let header: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(header["session_nonce"], nonce.as_str());
+                assert_eq!(header["admission_sha256"], digest);
+                assert_eq!(header["event_index"], 0);
+                let mut preimage = b"franken-node/native-effect-journal-signature/v1\0".to_vec();
+                preimage.extend_from_slice(&u64::try_from(payload.len()).unwrap().to_be_bytes());
+                preimage.extend_from_slice(payload.as_bytes());
+                let signature = hex::decode(line["signature_hex"].as_str().unwrap()).unwrap();
+                verifying_key
+                    .verify_strict(
+                        &preimage,
+                        &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let connection = open_inventory(&root, false).unwrap().unwrap();
+            assert!(
+                connection
+                    .query("SELECT session_nonce FROM native_sessions;")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

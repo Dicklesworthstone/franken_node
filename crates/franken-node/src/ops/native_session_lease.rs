@@ -42,6 +42,25 @@ pub(super) struct StagedSupervisorLease {
 #[cfg(not(unix))]
 pub(super) struct StagedSupervisorLease;
 
+/// The immutable name now exists and the staged inode is still locked.
+/// Only a successful directory barrier can hand that lock to an admission.
+#[must_use]
+pub(super) struct PublishedSupervisorLease {
+    owner: SupervisorLease,
+    directory: PathBuf,
+    created_directory: bool,
+}
+
+impl PublishedSupervisorLease {
+    pub(super) fn synchronize(self, protected_root: &Path) -> Result<SupervisorLease> {
+        File::open(&self.directory)?.sync_all()?;
+        if self.created_directory {
+            File::open(protected_root)?.sync_all()?;
+        }
+        Ok(self.owner)
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) enum Probe {
@@ -61,7 +80,7 @@ pub(super) fn path(protected_root: &Path, nonce: &str) -> PathBuf {
 /// unpublished private temp file inside `session-supervisor-leases/`.
 ///
 /// The final `path(protected_root, nonce)` is NOT created until
-/// [`StagedSupervisorLease::publish`] runs after uniqueness and capacity
+/// [`StagedSupervisorLease::publish_entry`] runs after uniqueness and capacity
 /// checks succeed; dropping an unpublished handle unlinks the temp file and
 /// leaves no ownership object behind. Because `persist_noclobber` atomically
 /// links the same inode inside the same directory, the signed `(dev, ino)`
@@ -83,40 +102,18 @@ pub(super) fn stage(
 }
 
 impl StagedSupervisorLease {
-    /// Atomically publish the already-locked, already-`fsync`ed lease marker
-    /// at its final immutable path and durably sync its parent directory.
-    pub(super) fn publish(self, protected_root: &Path) -> Result<Option<SupervisorLease>> {
+    /// Publish the locked marker so the subsequent journal publication and
+    /// this rename can share a filesystem commit. Durability is still pending.
+    pub(super) fn publish_entry(self) -> Result<Option<PublishedSupervisorLease>> {
         #[cfg(unix)]
         {
-            unix::publish(self, protected_root).map(Some)
+            unix::publish_entry(self).map(Some)
         }
         #[cfg(not(unix))]
         {
-            let _ = (self, protected_root);
+            let _ = self;
             Ok(None)
         }
-    }
-}
-
-/// Called only after bounded immutable admission retention and before the DB
-/// admission commits, with the inventory writer lock still held. A failed
-/// publication is never resumed or overwritten.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn acquire(
-    protected_root: &Path,
-    binding: &Binding<'_>,
-    signing_root: &SigningKey,
-) -> Result<Option<SupervisorLease>> {
-    #[cfg(unix)]
-    {
-        unix::acquire(protected_root, binding, signing_root).map(Some)
-    }
-    #[cfg(not(unix))]
-    {
-        // Preserve admission on platforms without this inode-bound protocol.
-        // Their pending sessions cannot be finalized by guessing ownership.
-        let _ = (protected_root, binding, signing_root);
-        Ok(None)
     }
 }
 
@@ -357,10 +354,7 @@ mod unix {
         })
     }
 
-    pub(super) fn publish(
-        staged: StagedSupervisorLease,
-        protected_root: &Path,
-    ) -> Result<SupervisorLease> {
+    pub(super) fn publish_entry(staged: StagedSupervisorLease) -> Result<PublishedSupervisorLease> {
         let StagedSupervisorLease {
             staged,
             directory,
@@ -374,69 +368,11 @@ mod unix {
             )
         })?;
         validate_opened(&lease_path, &file)?;
-        File::open(&directory)?.sync_all()?;
-        if created_directory {
-            File::open(protected_root)?.sync_all()?;
-        }
-        Ok(SupervisorLease { _file: file })
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn acquire(
-        protected_root: &Path,
-        binding: &Binding<'_>,
-        signing_root: &SigningKey,
-    ) -> Result<SupervisorLease> {
-        let trusted_root = signing_root.verifying_key();
-        validate_binding(binding, &trusted_root)?;
-        validate_root(protected_root)?;
-        let directory = protected_root.join(DIRECTORY);
-        let created_directory = match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(error) => {
-                return Err(error)
-                    .context("create private native-session supervisor lease directory");
-            }
-        };
-        validate_directory(&directory)?;
-        let lease_path = path(protected_root, binding.session_nonce);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(flags())
-            .open(&lease_path)
-            .context("create immutable native-session supervisor lease")?;
-        file.try_lock().map_err(|error| {
-            anyhow::anyhow!("native-session supervisor lease could not be acquired: {error}")
-        })?;
-        let metadata = validate_opened(&lease_path, &file)?;
-        let mut marker = Marker {
-            schema_version: SCHEMA.to_owned(),
-            session_nonce: binding.session_nonce.to_owned(),
-            product_root_key_id: binding.product_root_key_id.to_owned(),
-            admission_sha256: binding.admission_sha256.to_owned(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            signature_hex: String::new(),
-        };
-        marker.signature_hex = hex::encode(signing_root.sign(&marker.preimage()?).to_bytes());
-        marker.verify(binding, &metadata, &trusted_root)?;
-        let bytes = serde_json::to_vec(&marker)?;
-        if bytes.len() > MAX_MARKER_BYTES {
-            bail!("native-session supervisor lease exceeds its marker byte bound");
-        }
-        file.write_all(&bytes)
-            .context("write native-session supervisor lease marker")?;
-        file.sync_all()
-            .context("sync native-session supervisor lease marker")?;
-        File::open(&directory)?.sync_all()?;
-        if created_directory {
-            File::open(protected_root)?.sync_all()?;
-        }
-        Ok(SupervisorLease { _file: file })
+        Ok(PublishedSupervisorLease {
+            owner: SupervisorLease { _file: file },
+            directory,
+            created_directory,
+        })
     }
 
     pub(super) fn probe(
@@ -511,6 +447,13 @@ mod tests {
     const DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const CHILD_ROOT_ENV: &str = "FRANKEN_NODE_SUPERVISOR_LEASE_CHILD_ROOT";
 
+    fn acquire(root: &Path, binding: &Binding<'_>, key: &SigningKey) -> Result<SupervisorLease> {
+        stage(root, binding, key)?
+            .publish_entry()?
+            .expect("Unix must publish a locked lease")
+            .synchronize(root)
+    }
+
     fn binding(root_id: &str) -> Binding<'_> {
         Binding {
             session_nonce: NONCE,
@@ -547,7 +490,7 @@ mod tests {
     fn lease_is_exclusive_until_its_owner_releases_the_actual_descriptor() {
         let (_temp, root, key, root_id) = fixture();
         let binding = binding(&root_id);
-        let owner = acquire(&root, &binding, &key).unwrap().unwrap();
+        let owner = acquire(&root, &binding, &key).unwrap();
         let bytes = std::fs::read(path(&root, NONCE)).unwrap();
         assert!(matches!(
             probe(&root, &binding, &key.verifying_key()).unwrap(),
@@ -576,7 +519,7 @@ mod tests {
     fn copied_or_replaced_marker_cannot_hide_a_live_supervisor() {
         let (_temp, root, key, root_id) = fixture();
         let binding = binding(&root_id);
-        let _owner = acquire(&root, &binding, &key).unwrap().unwrap();
+        let _owner = acquire(&root, &binding, &key).unwrap();
         let original = path(&root, NONCE);
         let retained = original.with_extension("retained");
         let bytes = std::fs::read(&original).unwrap();
@@ -596,7 +539,7 @@ mod tests {
             Probe::Unproven
         ));
         assert!(!root.join(DIRECTORY).exists());
-        let owner = acquire(&root, &binding, &key).unwrap().unwrap();
+        let owner = acquire(&root, &binding, &key).unwrap();
         drop(owner);
         let lease_path = path(&root, NONCE);
         let original = std::fs::read(&lease_path).unwrap();
@@ -672,7 +615,7 @@ mod tests {
         let root = PathBuf::from(root);
         let key = SigningKey::from_bytes(&[81; 32]);
         let root_id = format!("ed25519:{}", hex::encode(key.verifying_key().as_bytes()));
-        let _owner = acquire(&root, &binding(&root_id), &key).unwrap().unwrap();
+        let _owner = acquire(&root, &binding(&root_id), &key).unwrap();
         let ready = root.join("child-ready");
         let pending = ready.with_extension("pending");
         std::fs::write(&pending, b"lease-owned").unwrap();
@@ -729,6 +672,43 @@ mod tests {
     }
 
     #[test]
+    fn published_lease_requires_the_directory_and_new_parent_barriers() {
+        for missing_parent in [false, true] {
+            let (_temp, root, key, root_id) = fixture();
+            let binding = binding(&root_id);
+            let pending = stage(&root, &binding, &key)
+                .unwrap()
+                .publish_entry()
+                .unwrap()
+                .unwrap();
+            let original = std::fs::read(path(&root, NONCE)).unwrap();
+            let directory = root.join(DIRECTORY);
+            let moved = root.join("retained-leases");
+            let result = if missing_parent {
+                pending.synchronize(&root.join("missing"))
+            } else {
+                std::fs::rename(&directory, &moved).unwrap();
+                let result = pending.synchronize(&root);
+                std::fs::rename(&moved, &directory).unwrap();
+                result
+            };
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast::<std::io::Error>()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(std::fs::read(path(&root, NONCE)).unwrap(), original);
+            assert!(matches!(
+                probe(&root, &binding, &key.verifying_key()).unwrap(),
+                Probe::Orphaned(_)
+            ));
+        }
+    }
+
+    #[test]
     fn staged_lease_publishes_same_locked_inode_and_drops_cleanly_when_unpublished() {
         let (_temp, root, key, root_id) = fixture();
         let binding = binding(&root_id);
@@ -751,16 +731,21 @@ mod tests {
 
         // Publishing keeps the signed (dev, ino) and held flock continuous.
         let staged = stage(&root, &binding, &key).unwrap();
-        let owner = staged.publish(&root).unwrap().unwrap();
+        let pending = staged.publish_entry().unwrap().unwrap();
         assert!(lease_path.exists());
         let original = std::fs::read(&lease_path).unwrap();
         assert!(matches!(
             probe(&root, &binding, &key.verifying_key()).unwrap(),
             Probe::Live
         ));
+        let owner = pending.synchronize(&root).unwrap();
+        assert!(matches!(
+            probe(&root, &binding, &key.verifying_key()).unwrap(),
+            Probe::Live
+        ));
         // Second staged lease for the same nonce must refuse to clobber.
         let duplicate = stage(&root, &binding, &key).unwrap();
-        assert!(duplicate.publish(&root).is_err());
+        assert!(duplicate.publish_entry().is_err());
         assert_eq!(std::fs::read(&lease_path).unwrap(), original);
         drop(owner);
         assert!(matches!(
