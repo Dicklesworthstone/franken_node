@@ -200,102 +200,103 @@ pub(crate) fn run_execution_receipts_root(project_root: &Path) -> Result<PathBuf
     Ok(ensure_state_dir(project_root)?.join("execution-receipts"))
 }
 
+// Keep only the day and filename during rotation. The common absolute prefix
+// does not affect the ordering and can be much longer than the receipt name.
+fn active_run_receipt_names(receipts_root: &Path) -> Result<Vec<PathBuf>> {
+    let mut receipts = Vec::new();
+    for entry in std::fs::read_dir(receipts_root)
+        .with_context(|| format!("failed listing {}", receipts_root.display()))?
+    {
+        let entry = entry.with_context(|| format!("failed reading {}", receipts_root.display()))?;
+        let day = entry.file_name();
+        if day == "archive"
+            || !entry
+                .file_type()
+                .with_context(|| {
+                    format!("failed reading file type for {}", entry.path().display())
+                })?
+                .is_dir()
+        {
+            continue;
+        }
+
+        let path = entry.path();
+        for file in std::fs::read_dir(&path)
+            .with_context(|| format!("failed listing {}", path.display()))?
+        {
+            let file = file.with_context(|| format!("failed reading {}", path.display()))?;
+            let name = file.file_name();
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "json")
+                && file
+                    .file_type()
+                    .with_context(|| {
+                        format!("failed reading file type for {}", file.path().display())
+                    })?
+                    .is_file()
+            {
+                receipts.push(Path::new(&day).join(name));
+            }
+        }
+    }
+    Ok(receipts)
+}
+
 pub(crate) fn list_active_run_receipts(receipts_root: &Path) -> Result<Vec<PathBuf>> {
     if !receipts_root.is_dir() {
         return Ok(Vec::new());
     }
-
-    let mut receipts = Vec::new();
-    for entry in std::fs::read_dir(receipts_root)
-        .with_context(|| format!("failed listing {}", receipts_root.display()))?
-    {
-        let entry = entry.with_context(|| format!("failed reading {}", receipts_root.display()))?;
-        let path = entry.path();
-        if !entry
-            .file_type()
-            .with_context(|| format!("failed reading file type for {}", path.display()))?
-            .is_dir()
-        {
-            continue;
-        }
-        if entry.file_name() == "archive" {
-            continue;
-        }
-
-        for file in std::fs::read_dir(&path)
-            .with_context(|| format!("failed listing {}", path.display()))?
-        {
-            let file = file.with_context(|| format!("failed reading {}", path.display()))?;
-            let file_path = file.path();
-            if file
-                .file_type()
-                .with_context(|| format!("failed reading file type for {}", file_path.display()))?
-                .is_file()
-                && file_path.extension().and_then(|ext| ext.to_str()) == Some("json")
-            {
-                receipts.push(file_path);
-            }
-        }
-    }
-
-    receipts.sort();
-    Ok(receipts)
+    let mut names = active_run_receipt_names(receipts_root)?;
+    names.sort_unstable();
+    Ok(names
+        .into_iter()
+        .map(|name| receipts_root.join(name))
+        .collect())
 }
 
-pub(crate) fn archive_excess_run_receipts(receipts_root: &Path, max_receipts: usize) -> Result<()> {
-    if !receipts_root.is_dir() {
-        return Ok(());
-    }
-    let mut receipts = Vec::new();
-    for entry in std::fs::read_dir(receipts_root)
-        .with_context(|| format!("failed listing {}", receipts_root.display()))?
+fn archive_run_receipt(path: &Path, archive_path: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
-        let entry = entry.with_context(|| format!("failed reading {}", receipts_root.display()))?;
-        let path = entry.path();
-        if !entry
-            .file_type()
-            .with_context(|| format!("failed reading file type for {}", path.display()))?
-            .is_dir()
-            || entry.file_name() == "archive"
-        {
-            continue;
-        }
-        for file in std::fs::read_dir(&path)
-            .with_context(|| format!("failed listing {}", path.display()))?
-        {
-            let file = file.with_context(|| format!("failed reading {}", path.display()))?;
-            let file_path = file.path();
-            if file
-                .file_type()
-                .with_context(|| format!("failed reading file type for {}", file_path.display()))?
-                .is_file()
-                && file_path.extension().and_then(|ext| ext.to_str()) == Some("json")
-            {
-                receipts.push(file_path);
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, path, CWD, archive_path, RenameFlags::NOREPLACE)
+            .map_err(std::io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        // All product publishers hold the receipt root lock across this check.
+        match std::fs::symlink_metadata(archive_path) {
+            Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(path, archive_path)
             }
+            Err(error) => Err(error),
         }
     }
+}
+
+// Called with the receipt root locked from publication through the last move.
+fn archive_excess_run_receipts(receipts_root: &Path, max_receipts: usize) -> Result<()> {
+    let mut receipts = active_run_receipt_names(receipts_root)?;
     let overflow = receipts.len().saturating_sub(max_receipts);
     if overflow == 0 {
         return Ok(());
     }
-    receipts.sort();
+    // Steady state needs only the minimum. Still move a larger backlog in
+    // the same deterministic order, including when a later move fails.
+    receipts.select_nth_unstable(overflow - 1);
+    receipts.truncate(overflow);
+    receipts.sort_unstable();
 
     let archive_root = receipts_root.join("archive");
-    for path in receipts.into_iter().take(overflow) {
-        let relative = path.strip_prefix(receipts_root).with_context(|| {
-            format!(
-                "failed deriving relative receipt path {} from {}",
-                path.display(),
-                receipts_root.display()
-            )
-        })?;
-        let archive_path = archive_root.join(relative);
+    for relative in receipts {
+        let path = receipts_root.join(&relative);
+        let archive_path = archive_root.join(&relative);
         if let Some(parent) = archive_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed creating {}", parent.display()))?;
         }
-        std::fs::rename(&path, &archive_path).with_context(|| {
+        archive_run_receipt(&path, &archive_path).with_context(|| {
             format!(
                 "failed archiving old run receipt {} -> {}",
                 path.display(),
@@ -353,6 +354,26 @@ pub(crate) fn persist_run_execution_receipt(
             .and_then(|()| temp_file.sync_all())
             .with_context(|| format!("failed writing {}", temp_path.display()))?;
     }
+    // Keep staging and file fsync concurrent. Serialize only publication and
+    // rotation so two processes cannot select the same receipt for archival.
+    // The directory is stable across day boundaries and receipt renames.
+    #[cfg(unix)]
+    let publication = std::fs::File::open(&receipts_root);
+    #[cfg(not(unix))]
+    let publication = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(receipts_root.join(".publication.lock"));
+    let publication = publication
+        .with_context(|| format!("failed opening receipt lock in {}", receipts_root.display()))?;
+    publication.lock().with_context(|| {
+        format!(
+            "failed locking receipt directory {}",
+            receipts_root.display()
+        )
+    })?;
     std::fs::rename(&temp_path, &final_path).with_context(|| {
         format!(
             "failed promoting run execution receipt {} -> {}",

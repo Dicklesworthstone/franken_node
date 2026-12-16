@@ -25,7 +25,11 @@
      lockstep syscall audit, and native `--execute` replay fail closed explicitly
      rather than silently bypassing containment.
 
-## Machine-Checked Gate Matrix (25 Files, 362 Occurrences)
+## Machine-Checked Gate Matrix (25 Files, 364 Occurrences)
+
+The Linux and Not-Linux columns count the polarity of each Linux predicate.
+An odd number of enclosing `not(...)` operators makes it negative, including
+inside `any(...)` or `all(...)`. The strict check compares both counts.
 
 <!-- PARITY_MATRIX_START -->
 | File | Total | Linux | Not-Linux | Category | Non-Linux Contract | Rationale |
@@ -34,7 +38,7 @@
 | `crates/franken-node/src/cli_handlers/deploy.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Resolves current executable via `/proc/self/exe` on Linux with `std::env::current_exe()` fallback on non-Linux. |
 | `crates/franken-node/src/cli_handlers/migrate.rs` | 19 | 12 | 7 | `migration_linux_only` | `fail_closed_non_linux` | Linux-only `migrate kit-plan` tree-tx/capsule/minimize imports and `migrate autopilot`/`rollback` fail-closed dispatch on non-Linux. |
 | `crates/franken-node/src/cli_handlers/ops.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Resolves current executable via `/proc/self/exe` on Linux with `std::env::current_exe()` fallback on non-Linux for self-hash calculation. |
-| `crates/franken-node/src/cli_handlers/run.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Resolves native-session worker binary via `/proc/self/exe` on Linux with `std::env::current_exe()` fallback on non-Linux. |
+| `crates/franken-node/src/cli_handlers/run.rs` | 4 | 2 | 2 | `kernel_and_containment` | `cross_platform_fallback` | Linux resolves the native worker via `/proc/self/exe`. Other targets use `std::env::current_exe()`. All receipt publishers lock the receipt root across rotation. Linux, Android and Apple use an atomic no-replace rename. Other targets check for an existing archive entry under the publisher lock before renaming. |
 | `crates/franken-node/src/lib.rs` | 1 | 1 | 0 | `linux_only_test` | `linux_only_test` | Single Linux-specific unit test (`#[cfg(target_os = "linux")] #[test]`). |
 | `crates/franken-node/src/migration/mod.rs` | 86 | 54 | 32 | `migration_linux_only` | `fail_closed_non_linux` | Linux `openat2`/dirfd group-commit rewrite transactions, containment smoke runner, and paired `#[cfg(not(target_os = "linux"))]` fail-closed stubs. |
 | `crates/franken-node/src/migration/report_attestation.rs` | 6 | 6 | 0 | `migration_linux_only` | `fail_closed_non_linux` | Attestation signing tied to Linux migration execution receipts; caller `migration/mod.rs` fails closed on non-Linux. |
@@ -45,8 +49,8 @@
 | `crates/franken-node/src/migration/smoke_directory.rs` | 1 | 1 | 0 | `migration_linux_only` | `fail_closed_non_linux` | Helper for Linux directory-fd rewrite smoke validation; unreachable on non-Linux due to `migration/mod.rs` gate. |
 | `crates/franken-node/src/migration/smoke_sequence.rs` | 8 | 7 | 1 | `migration_linux_only` | `fail_closed_non_linux` | Linux smoke-sequence child runner with explicit `not(target_os = "linux")` fail-closed stub. |
 | `crates/franken-node/src/ops/compat_corpus_run.rs` | 28 | 21 | 7 | `kernel_and_containment` | `cross_platform_fallback` | Linux process-group/procfs cleanup & unix permission helpers with `not(target_os = "linux")` fallback execution path. |
-| `crates/franken-node/src/ops/engine_dispatcher.rs` | 67 | 63 | 4 | `kernel_and_containment` | `fail_closed_non_linux` | Linux Bubblewrap (`bwrap`) containment, procfs/namespace probe timeouts, private native factory cache directory (`not(target_os = "linux")` forces `FRANKEN_NATIVE_CACHE=0`), and `not(target_os = "linux")` fail-closed containment refusal while preserving uncontained native JS execution. |
-| `crates/franken-node/src/ops/native_replay.rs` | 18 | 14 | 4 | `kernel_and_containment` | `fail_closed_non_linux` | Linux-contained native replay (`--execute`) and time-travel robot execution; paired `not(target_os = "linux")` branches fail closed while offline integrity verification stays cross-platform. |
+| `crates/franken-node/src/ops/engine_dispatcher.rs` | 67 | 62 | 5 | `kernel_and_containment` | `fail_closed_non_linux` | Linux supports Bubblewrap containment, procfs probes and the private native factory cache. Other targets refuse containment and disable that cache. The corpus process authority requires both Linux and the engine feature. |
+| `crates/franken-node/src/ops/native_replay.rs` | 18 | 13 | 5 | `kernel_and_containment` | `fail_closed_non_linux` | The supervised worker requires Linux and the engine feature. Contained replay (`--execute`) and time-travel robot execution fail closed on other platforms. Offline integrity verification stays cross-platform. |
 | `crates/franken-node/src/ops/native_session_inventory.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux 64 KiB `rustix::fs::RawDir` directory enumeration in `collect_private_directory_entry_names` with `not(target_os = "linux")` `Dir::read_from` fallback; identical per-entry `statat` security checks on all Unix platforms. |
 | `crates/franken-node/src/runtime/executable_identity.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux `rustix::fs::open` regular-file verification (`O_NOFOLLOW`) with `not(target_os = "linux")` `symlink_metadata` + `File::open` fallback for admitted runtime identity checks. |
 | `crates/franken-node/src/runtime/lockstep_harness.rs` | 26 | 9 | 17 | `kernel_and_containment` | `cross_platform_fallback` | Linux `strace` syscall-audit capture, Linux-only `/proc/self/fd` execution pinning, and `--compare-filesystem` workspace capture (`not(target_os = "linux")` fails closed on `--compare-filesystem`) vs cross-platform/Unix pipe-draining fallback (`not(target_os = "linux")`). |

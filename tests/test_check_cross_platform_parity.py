@@ -23,7 +23,44 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
         self.assertEqual(report["stale_spec_files"], [])
         self.assertEqual(report["count_drifts"], [])
         self.assertEqual(report["observed_file_count"], 25)
-        self.assertEqual(report["observed_total_gates"], 362)
+        self.assertEqual(report["observed_total_gates"], 364)
+
+    def test_compound_cfgs_count_negations_per_operand(self) -> None:
+        cases = [
+            ('#[cfg(not(any(unix, target_os = "linux")))]', 1),
+            ('#[cfg(not(all(feature = ")", /* ) */ target_os = "linux")))]', 1),
+            ('#[cfg(not(not(target_os = "linux")))]', 0),
+            ('#[cfg(any(not(unix), target_os = "linux"))]', 0),
+            ('#[cfg_attr(not /* ( */ (target_os = "linux"), cold)]', 1),
+            ('cfg!(not(any(unix,\n target_os = "linux")))', 1),
+        ]
+        for condition, expected in cases:
+            with self.subTest(condition=condition):
+                self.assertEqual(gate._negated_linux_count(condition), expected)
+
+    def test_strict_gate_rejects_reversed_compound_polarity_at_equal_total(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            item = src / "mod.rs"
+            spec = root / "parity.md"
+            spec.write_text(
+                "<!-- PARITY_MATRIX_START -->\n"
+                "| `src/mod.rs` | 1 | 0 | 1 | `kernel_and_containment` | `cross_platform_fallback` | test |\n"
+                "<!-- PARITY_MATRIX_END -->\n",
+                encoding="utf-8",
+            )
+            item.write_text('#[cfg(not(any(target_os = "linux", target_os = "android")))]\nfn a() {}\n')
+            self.assertEqual(gate.evaluate_parity(src, spec, root, strict=True)["verdict"], "PASS")
+            for predicate in ('any(target_os = "linux", target_os = "android")',
+                              'not(not(target_os = "linux"))'):
+                with self.subTest(predicate=predicate):
+                    item.write_text(f"#[cfg({predicate})]\nfn a() {{}}\n")
+                    report = gate.evaluate_parity(src, spec, root, strict=True)
+                    self.assertEqual(report["verdict"], "FAIL")
+                    self.assertEqual(report["count_drifts"][0]["observed"],
+                                     {"total": 1, "linux": 1, "not_linux": 0})
 
     def test_detects_undocumented_linux_gate_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -75,19 +112,25 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts" / "check_cross_platform_parity.py"), "--strict", "--json"],
             capture_output=True,
             text=True,
-            check=False,
+            timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        payload = json.loads(proc.stdout)
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError as error:
+            self.fail(f"invalid parity report ({error}) {proc.stdout[:200]!r}")
         self.assertEqual(payload["verdict"], "PASS")
+        self.assertIs(payload["strict"], True)
+        self.assertEqual(payload["count_drifts"], [])
 
         st = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "check_cross_platform_parity.py"), "--self-test"],
+            [sys.executable, "-O", str(ROOT / "scripts" / "check_cross_platform_parity.py"), "--self-test"],
             capture_output=True,
             text=True,
-            check=False,
+            timeout=30,
         )
         self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        self.assertIn("self-test PASSED", st.stdout)
 
 
 if __name__ == "__main__":

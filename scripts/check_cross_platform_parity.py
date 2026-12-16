@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from scripts.check_placeholder_surface_inventory import _advance_rust_non_code
+
 SRC_ROOT = ROOT / "crates" / "franken-node" / "src"
 SPEC_PATH = ROOT / "docs" / "specs" / "cross_platform_parity.md"
 
@@ -34,7 +37,39 @@ VALID_CONTRACTS = {
 }
 
 LINUX_RE = re.compile(r'target_os\s*=\s*"linux"')
-NOT_LINUX_RE = re.compile(r'not\s*\(\s*target_os\s*=\s*"linux"\s*\)')
+CFG_START = re.compile(r'\bcfg(?:_attr)?\s*!?\s*\(')
+PREDICATE = re.compile(r'\w+')
+
+
+def _negated_linux_count(text: str) -> int:
+    """Track negation through compound cfg predicates, including nested not."""
+    count = 0
+    pos = 0
+    for cfg in CFG_START.finditer(text):
+        if cfg.start() < pos:
+            continue
+        pos = cfg.end()
+        negated = [False]
+        pending_not = False
+        while negated and pos < len(text):
+            end = _advance_rust_non_code(text, pos)
+            if end is not None:
+                pos = end
+                continue
+            if word := PREDICATE.match(text, pos):
+                if negated[-1] and LINUX_RE.match(text, pos):
+                    count += 1
+                pending_not = word[0] == "not"
+                pos = word.end()
+                continue
+            if text[pos] == "(":
+                negated.append(negated[-1] ^ pending_not)
+            elif text[pos] == ")":
+                negated.pop()
+            if not text[pos].isspace():
+                pending_not = False
+            pos += 1
+    return count
 
 
 def scan_source_gates(src_root: Path = SRC_ROOT, repo_root: Path = ROOT) -> dict[str, dict[str, int]]:
@@ -44,7 +79,7 @@ def scan_source_gates(src_root: Path = SRC_ROOT, repo_root: Path = ROOT) -> dict
         total = len(LINUX_RE.findall(text))
         if total == 0:
             continue
-        not_linux = len(NOT_LINUX_RE.findall(text))
+        not_linux = _negated_linux_count(text)
         rel = str(rs_file.relative_to(repo_root))
         results[rel] = {
             "total": total,
@@ -136,8 +171,8 @@ def evaluate_parity(
 
 def run_self_test() -> int:
     report = evaluate_parity(strict=True)
-    assert report["verdict"] == "PASS", report
-    assert report["observed_file_count"] == report["documented_file_count"]
+    if report["verdict"] != "PASS" or report["observed_file_count"] != report["documented_file_count"]:
+        raise AssertionError(report)
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -153,7 +188,8 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
         bad = evaluate_parity(src_root=src, spec_path=spec, repo_root=td_path, strict=True)
-        assert bad["verdict"] == "FAIL" and "src/sample.rs" in bad["undocumented_files"], bad
+        if bad["verdict"] != "FAIL" or "src/sample.rs" not in bad["undocumented_files"]:
+            raise AssertionError(bad)
 
     print("check_cross_platform_parity self-test PASSED")
     return 0

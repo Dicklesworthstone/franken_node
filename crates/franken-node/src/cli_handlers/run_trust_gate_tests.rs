@@ -2078,6 +2078,33 @@ mod run_trust_gate_tests {
         );
     }
 
+    fn receipt_for_rotation(
+        root: &Path,
+        preflight: &RunPreFlightReport,
+        day: u8,
+        minute: u8,
+    ) -> RunExecutionReceipt {
+        build_run_execution_receipt(
+            root,
+            "balanced",
+            Profile::Balanced,
+            preflight,
+            &sample_dispatch_report(
+                root,
+                &format!("2026-04-{day:02}T00:{minute:02}:00Z"),
+                &format!("2026-04-{day:02}T00:{minute:02}:05Z"),
+                None,
+            ),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("build rotation receipt")
+    }
+
     #[test]
     fn persist_run_execution_receipt_archives_old_receipts_when_limit_is_exceeded() {
         let tmp = TempDir::new().expect("tempdir");
@@ -2085,63 +2112,9 @@ mod run_trust_gate_tests {
         write_fixture_registry_to(tmp.path());
 
         let preflight = evaluate_preflight(tmp.path(), Profile::Balanced);
-        let receipt_one = build_run_execution_receipt(
-            tmp.path(),
-            "balanced",
-            Profile::Balanced,
-            &preflight,
-            &sample_dispatch_report(
-                tmp.path(),
-                "2026-04-01T00:00:00Z",
-                "2026-04-01T00:00:05Z",
-                None,
-            ),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("receipt one");
-        let receipt_two = build_run_execution_receipt(
-            tmp.path(),
-            "balanced",
-            Profile::Balanced,
-            &preflight,
-            &sample_dispatch_report(
-                tmp.path(),
-                "2026-04-02T00:00:00Z",
-                "2026-04-02T00:00:05Z",
-                None,
-            ),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("receipt two");
-        let receipt_three = build_run_execution_receipt(
-            tmp.path(),
-            "balanced",
-            Profile::Balanced,
-            &preflight,
-            &sample_dispatch_report(
-                tmp.path(),
-                "2026-04-03T00:00:00Z",
-                "2026-04-03T00:00:05Z",
-                None,
-            ),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("receipt three");
+        let receipt_one = receipt_for_rotation(tmp.path(), &preflight, 1, 0);
+        let receipt_two = receipt_for_rotation(tmp.path(), &preflight, 2, 0);
+        let receipt_three = receipt_for_rotation(tmp.path(), &preflight, 3, 0);
 
         let path_one =
             persist_run_execution_receipt(tmp.path(), &receipt_one, 2).expect("persist one");
@@ -2166,6 +2139,112 @@ mod run_trust_gate_tests {
             "archived receipt should exist at {}",
             archived_path.display()
         );
+    }
+
+    #[test]
+    fn concurrent_receipt_rotation_preserves_each_payload_and_the_sorted_active_set() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path();
+        write_demo_project(project, &[("@acme/auth-guard", "^1.4.2")]);
+        write_fixture_registry_to(project);
+        let preflight = evaluate_preflight(project, Profile::Balanced);
+        let receipts: Vec<_> = (0..24)
+            .map(|i| receipt_for_rotation(project, &preflight, 1 + i % 3, i))
+            .collect();
+        let batches = receipts.chunks(3);
+        let start = std::sync::Barrier::new(batches.len());
+        let root = project.join(".franken-node/state/execution-receipts");
+        assert!(list_active_run_receipts(&root).unwrap().is_empty());
+        std::thread::scope(|scope| {
+            for batch in batches {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for receipt in batch {
+                        persist_run_execution_receipt(project, receipt, 5).unwrap();
+                    }
+                });
+            }
+        });
+
+        let mut expected = receipts
+            .iter()
+            .map(|r| {
+                let day = &r.core.end_time_utc[..10];
+                (
+                    Path::new(day).join(format!("{}.json", r.core.receipt_id)),
+                    serde_json::to_vec_pretty(r).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let (archived, active) = expected.split_at(19);
+        for (dir, group) in [(root.join("archive"), archived), (root.clone(), active)] {
+            let actual = list_active_run_receipts(&dir).unwrap();
+            assert_eq!(actual.len(), group.len());
+            for (file, (name, bytes)) in actual.iter().zip(group) {
+                assert_eq!(file, &dir.join(name));
+                assert_eq!(&std::fs::read(file).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_rotation_refuses_archive_collision_without_losing_either_file() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path();
+        write_demo_project(project, &[("@acme/auth-guard", "^1.4.2")]);
+        write_fixture_registry_to(project);
+        let preflight = evaluate_preflight(project, Profile::Balanced);
+        let old = receipt_for_rotation(project, &preflight, 1, 0);
+        let new = receipt_for_rotation(project, &preflight, 2, 0);
+        let old_path = persist_run_execution_receipt(project, &old, 1).unwrap();
+        let archive = project.join(".franken-node/state/execution-receipts/archive/2026-04-01");
+        std::fs::create_dir_all(&archive).unwrap();
+        let destination = archive.join(old_path.file_name().unwrap());
+        std::fs::write(&destination, b"prior evidence").unwrap();
+        let error = persist_run_execution_receipt(project, &new, 1).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed archiving old run receipt")
+        );
+        assert_eq!(std::fs::read(destination).unwrap(), b"prior evidence");
+        assert_eq!(
+            std::fs::read(old_path).unwrap(),
+            serde_json::to_vec_pretty(&old).unwrap()
+        );
+    }
+
+    #[test]
+    fn receipt_rotation_drains_a_backlog_and_ignores_non_receipts() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path();
+        write_demo_project(project, &[("@acme/auth-guard", "^1.4.2")]);
+        write_fixture_registry_to(project);
+        let preflight = evaluate_preflight(project, Profile::Balanced);
+        let root = project.join(".franken-node/state/execution-receipts");
+        let day = root.join("2026-04-01");
+        std::fs::create_dir_all(day.join("nested.json")).unwrap();
+        let staging = day.join("preparing.json.tmp-01");
+        std::fs::write(&staging, b"still being written").unwrap();
+        for minute in 0..4 {
+            let receipt = receipt_for_rotation(project, &preflight, 1, minute);
+            persist_run_execution_receipt(project, &receipt, 4).unwrap();
+        }
+        assert_eq!(list_active_run_receipts(&root).unwrap().len(), 4);
+        assert!(!root.join("archive").exists());
+        let last = receipt_for_rotation(project, &preflight, 2, 0);
+        persist_run_execution_receipt(project, &last, 0).unwrap();
+        assert!(list_active_run_receipts(&root).unwrap().is_empty());
+        assert_eq!(
+            list_active_run_receipts(&root.join("archive"))
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(std::fs::read(staging).unwrap(), b"still being written");
+        assert!(day.join("nested.json").is_dir());
     }
 
     #[test]
