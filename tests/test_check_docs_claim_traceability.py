@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -83,6 +84,21 @@ class TestDocsClaimTraceability(unittest.TestCase):
         report = mod.run_checks()
         self.assertEqual(report["bead_id"], "bd-38hez.8")
         self.assertEqual(report["verdict"], "PASS")
+
+    def test_existing_claim_elsewhere_cannot_validate_a_stale_location(self) -> None:
+        payload = json.loads(mod.DEFAULT_MATRIX.read_text(encoding="utf-8"))
+        row = next(c for c in payload["claims"] if c["claim_id"] == "DOC-CLI-VERIFY-RELEASE")
+        source = row["source"]
+        correct = source["line"]
+        for line in (correct - 1, 0, -1, True, str(correct), None, 10**9):
+            with self.subTest(line=line):
+                source["line"] = line
+                report = mod.evaluate_matrix(payload)
+                self.assertEqual(report["verdict"], "FAIL")
+                failures = [item["check"] for item in report["checks"] if not item["pass"]]
+                self.assertEqual(failures, ["DOC-CLI-VERIFY-RELEASE: source line contains claim"])
+        source["line"] = correct
+        self.assertEqual(mod.evaluate_matrix(payload)["verdict"], "PASS")
 
     def test_covered_command_claim_passes_with_direct_fresh_evidence(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bd-38hez-8-") as tmp:

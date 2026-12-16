@@ -89,11 +89,24 @@ def _validate_source(
         return
 
     source_text = (base_dir / str(source_path)).read_text(encoding="utf-8")
+    lines = source_text.splitlines()
+    line = source.get("line")
+    at_location = (
+        type(line) is int
+        and 1 <= line <= len(lines)
+        and claim_text in lines[line - 1]
+    )
     _check(
         checks,
         f"{claim_id}: claim text appears in source",
         claim_text in source_text,
         "found" if claim_text in source_text else str(source_path),
+    )
+    _check(
+        checks,
+        f"{claim_id}: source line contains claim",
+        at_location,
+        f"{source_path}:{line}",
     )
 
 

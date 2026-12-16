@@ -1,7 +1,7 @@
 {
   "schema_version": "franken-node/docs-claim-traceability/v1",
   "bead_id": "bd-38hez.8",
-  "generated_at_utc": "2026-12-16T04:40:49Z",
+  "generated_at_utc": "2026-12-16T23:28:26Z",
   "summary": {
     "total_claims": 4,
     "covered": 4,
@@ -130,8 +130,8 @@
       "claim_kind": "current",
       "source": {
         "path": "docs/policy/artifact_signing_verification.md",
-        "line": 89,
-        "claim_text": "`franken-node verify release <path>` performs:"
+        "line": 93,
+        "claim_text": "Run `franken-node verify release <path> --key-dir <trusted-keys> --json`."
       },
       "command_surfaces": [
         "franken-node verify release"

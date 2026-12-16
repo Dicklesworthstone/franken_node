@@ -25,7 +25,7 @@
      lockstep syscall audit, and native `--execute` replay fail closed explicitly
      rather than silently bypassing containment.
 
-## Machine-Checked Gate Matrix (25 Files, 364 Occurrences)
+## Machine-Checked Gate Matrix (25 Files, 370 Occurrences)
 
 The Linux and Not-Linux columns count the polarity of each Linux predicate.
 An odd number of enclosing `not(...)` operators makes it negative, including
@@ -49,9 +49,9 @@ inside `any(...)` or `all(...)`. The strict check compares both counts.
 | `crates/franken-node/src/migration/smoke_directory.rs` | 1 | 1 | 0 | `migration_linux_only` | `fail_closed_non_linux` | Helper for Linux directory-fd rewrite smoke validation; unreachable on non-Linux due to `migration/mod.rs` gate. |
 | `crates/franken-node/src/migration/smoke_sequence.rs` | 8 | 7 | 1 | `migration_linux_only` | `fail_closed_non_linux` | Linux smoke-sequence child runner with explicit `not(target_os = "linux")` fail-closed stub. |
 | `crates/franken-node/src/ops/compat_corpus_run.rs` | 28 | 21 | 7 | `kernel_and_containment` | `cross_platform_fallback` | Linux process-group/procfs cleanup & unix permission helpers with `not(target_os = "linux")` fallback execution path. |
-| `crates/franken-node/src/ops/engine_dispatcher.rs` | 67 | 62 | 5 | `kernel_and_containment` | `fail_closed_non_linux` | Linux supports Bubblewrap containment, procfs probes and the private native factory cache. Other targets refuse containment and disable that cache. The corpus process authority requires both Linux and the engine feature. |
+| `crates/franken-node/src/ops/engine_dispatcher.rs` | 69 | 64 | 5 | `kernel_and_containment` | `fail_closed_non_linux` | Linux supports Bubblewrap containment, procfs probes and the private native factory cache. Other targets refuse containment and disable that cache. The corpus process authority requires both Linux and the engine feature. Linux can verify clean absolute paths with `openat2` and `NO_SYMLINKS`. Other targets and unresolved paths use standard canonicalization. |
 | `crates/franken-node/src/ops/native_replay.rs` | 18 | 13 | 5 | `kernel_and_containment` | `fail_closed_non_linux` | The supervised worker requires Linux and the engine feature. Contained replay (`--execute`) and time-travel robot execution fail closed on other platforms. Offline integrity verification stays cross-platform. |
-| `crates/franken-node/src/ops/native_session_inventory.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux 64 KiB `rustix::fs::RawDir` directory enumeration in `collect_private_directory_entry_names` with `not(target_os = "linux")` `Dir::read_from` fallback; identical per-entry `statat` security checks on all Unix platforms. |
+| `crates/franken-node/src/ops/native_session_inventory.rs` | 6 | 5 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux enumerates with `rustix::fs::RawDir` and can inspect large directories in 16 KiB batches. Other Unix systems use `Dir::read_from` and partition the collected names. Both paths inspect every entry through EOF and apply the same `statat` checks. |
 | `crates/franken-node/src/runtime/executable_identity.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux `rustix::fs::open` regular-file verification (`O_NOFOLLOW`) with `not(target_os = "linux")` `symlink_metadata` + `File::open` fallback for admitted runtime identity checks. |
 | `crates/franken-node/src/runtime/lockstep_harness.rs` | 26 | 9 | 17 | `kernel_and_containment` | `cross_platform_fallback` | Linux `strace` syscall-audit capture, Linux-only `/proc/self/fd` execution pinning, and `--compare-filesystem` workspace capture (`not(target_os = "linux")` fails closed on `--compare-filesystem`) vs cross-platform/Unix pipe-draining fallback (`not(target_os = "linux")`). |
 | `crates/franken-node/src/security/impossible_default.rs` | 3 | 2 | 1 | `kernel_and_containment` | `fail_closed_non_linux` | Active Linux containment trust-anchor loader; paired `not(target_os = "linux")` refuses unverified process-spawn containment claims. |
