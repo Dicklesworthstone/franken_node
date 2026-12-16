@@ -497,7 +497,15 @@ def _is_test_file(rel_path: str) -> bool:
 
 
 _IDENT_MARKER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_CFG_TEST_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+# Only skip items that unconditionally require the test harness. In particular,
+# any(test, feature = "...") and cfg_attr(..., test) can still ship.
+_CFG_TEST_ATTR_RE = re.compile(
+    r"#\s*\[\s*(?:test\s*\]|cfg\s*\(\s*(?:test\s*,?\s*\)\s*\]|all\s*\(\s*test\s*[,)]))"
+)
+# Jump across ordinary identifiers and punctuation in the lexer. Keep raw
+# string prefixes so a quoted hash or brace cannot start or end an item.
+_RUST_TOKEN_START = re.compile(r"""[/#'"]|[bc]?r(?=#*")""")
+_RUST_ITEM_DELIMITER = re.compile(r"""[/{};'"]|[bc]?r(?=#*")""")
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -602,7 +610,7 @@ def _skip_rust_attribute(text: str, pos: int) -> int:
 
 
 def _rust_test_items(text: str) -> list[tuple[int, int, int, int]]:
-    """Return half-open source offsets and inclusive line numbers of cfg(test) items.
+    """Return half-open source offsets and inclusive line numbers of test-only items.
 
     Lexes comments (including nested block comments), normal/raw string literals,
     and char literals so unbalanced braces inside strings (e.g. `"{ invalid JSON"`)
@@ -613,7 +621,9 @@ def _rust_test_items(text: str) -> list[tuple[int, int, int, int]]:
     line_no = 1
     i = 0
 
-    while i < n:
+    while match := _RUST_TOKEN_START.search(text, i):
+        line_no += text.count("\n", i, match.start())
+        i = match.start()
         skipped = _advance_rust_non_code(text, i)
         if skipped is not None:
             line_no += text.count("\n", i, skipped)
@@ -625,7 +635,7 @@ def _rust_test_items(text: str) -> list[tuple[int, int, int, int]]:
             if match is not None:
                 start = i
                 start_line = line_no
-                end_pos = match.end()
+                end_pos = _skip_rust_attribute(text, i)
                 line_no += text.count("\n", i, end_pos)
                 i = end_pos
 
@@ -652,15 +662,19 @@ def _rust_test_items(text: str) -> list[tuple[int, int, int, int]]:
                 brace_depth = 0
                 saw_brace = False
                 while i < n:
+                    delimiter = _RUST_ITEM_DELIMITER.search(text, i)
+                    end = delimiter.start() if delimiter else n
+                    line_no += text.count("\n", i, end)
+                    i = end
+                    if not delimiter:
+                        break
                     skipped_item = _advance_rust_non_code(text, i)
                     if skipped_item is not None:
                         line_no += text.count("\n", i, skipped_item)
                         i = skipped_item
                         continue
                     ch = text[i]
-                    if ch == "\n":
-                        line_no += 1
-                    elif ch == "{":
+                    if ch == "{":
                         brace_depth += 1
                         saw_brace = True
                     elif ch == "}":
@@ -676,8 +690,6 @@ def _rust_test_items(text: str) -> list[tuple[int, int, int, int]]:
                 items.append((start, i, start_line, line_no))
                 continue
 
-        if text[i] == "\n":
-            line_no += 1
         i += 1
 
     return items

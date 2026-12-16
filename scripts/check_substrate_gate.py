@@ -17,7 +17,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts import check_adjacent_substrate_policy as policy
-from scripts.lib.rust_checks import production_code, production_string_literals
+from scripts.lib.rust_checks import (
+    RAW_OUTPUT,
+    has_ansi_literal,
+    production_code,
+    production_string_literals,
+)
 from scripts.lib.test_logger import configure_test_logging
 
 
@@ -47,19 +52,10 @@ EXPECTED_EVENTS = [
 TIER_KEYS = ("mandatory_modules", "should_use_modules", "optional_modules")
 STATUSES = {"pass", "fail", "waived"}
 MODULE_ROOT_FALLBACK = "crates/franken-node/src"
-RAW_OUTPUT = re.compile(r"\b(?:e?print(?:ln)?|dbg)\s*!")
-ANSI_ESCAPE = re.compile(r"(?<!\\)(?:\\\\)*\\(?:x1b|u001b|u\{0*1b\})\[", re.IGNORECASE)
 RAW_SQL = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|CREATE\s+TABLE|DROP\s+TABLE)\b", re.IGNORECASE)
 DIRECT_FS = re.compile(
     r"\bfs\s*::|File\s*::|OpenOptions|create_dir|remove_file|remove_dir"
 )
-
-
-def _has_ansi_literal(source: str) -> bool:
-    for token in production_string_literals(source):
-        if "\x1b[" in token or (token.startswith('"') and ANSI_ESCAPE.search(token)):
-            return True
-    return False
 
 
 def _now_utc() -> dt.datetime:
@@ -270,13 +266,13 @@ def _evaluate_mandatory_rules(
                 now_utc,
             )
         )
-        has_ansi_literal = _has_ansi_literal(source_text)
+        contains_ansi = has_ansi_literal(source_text)
         checks.append(
             _rule_result(
                 module_path,
                 substrate,
                 "adjacent-substrate.mandatory.frankentui.ansi-literal",
-                not has_ansi_literal,
+                not contains_ansi,
                 "Remove raw ANSI escape literals and route presentation through frankentui theming.",
                 waivers,
                 events,

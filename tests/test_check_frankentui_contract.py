@@ -36,6 +36,33 @@ class TestDiscovery(TestCase):
         modules = mod.discover_output_modules(mod.MODULE_ROOT)
         self.assertIn("crates/franken-node/src/main.rs", modules)
         self.assertGreaterEqual(len(modules), 1)
+        for path in ("cli.rs", "cli_handlers/shared.rs", "tools/operator_screens.rs",
+                     "api/middleware.rs", "ops/native_replay.rs"):
+            self.assertIn("crates/franken-node/src/" + path, modules)
+
+    def test_discovery_separates_redirects_and_examples_from_output(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / mod.SOURCE_DIR
+            src.mkdir(parents=True)
+            cases = {
+                "live": 'fn a(){eprint /* diagnostic */ !("warn");}',
+                "also": '#[test] fn a(){} fn b(){ std::dbg!(2); }',
+                "redirect": 'fn a(){child. /* forward */ stderr(Stdio::piped());}',
+                "sink": 'fn a(){write!(io::stdout().lock(), "x");}',
+                "helper": 'fn a(){emit_audit_diagnostic(foo);}',
+                "conditional": '#[cfg(any(test, feature="a"))] fn a(){println!("x");}',
+                "examples": r'''/// eprintln!("diagnostic")
+                    fn a() {let message = r#"print!(); io::stderr();"#;}
+                    #[cfg(all(test, unix))] fn b() {dbg!(1);}
+                    #[test] fn c() {println!("test");}''',
+            }
+            for name, body in cases.items():
+                (src / f"{name}.rs").write_text(body, encoding="utf-8")
+            self.assertEqual(
+                [Path(p).stem for p in mod.discover_output_modules(src, root)],
+                ["also", "conditional", "helper", "live", "sink"],
+            )
 
 
 class TestVerification(TestCase):
@@ -50,8 +77,71 @@ class TestVerification(TestCase):
         self.assertTrue(ok)
         self.assertEqual(payload["self_test"], "passed")
 
+    def test_contract_uses_supplied_tree_and_enforces_every_group_member(self) -> None:
+        spec = mod.load_checklist(mod.CHECKLIST_PATH)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / mod.SOURCE_DIR
+            src.mkdir(parents=True)
+            entry = src / "cli.rs"
+            entry.write_text("enum Command {}", encoding="utf-8")
+            guard = src / "guard.rs"
+            guard.write_text(r'#[test] fn t(){println!("\x1b[m");} fn f(){dbg!(2);}', encoding="utf-8")
+            hook = root / "checks.rs"
+            hook.write_text('#[test]\nfn exact(){ assert!(enabled()); }', encoding="utf-8")
+            spec["components"] = spec["components"][:1]
+            component = spec["components"][0]
+            member = guard.relative_to(root).as_posix()
+            component.update(additional_modules=[member], snapshot_hook="checks.rs::exact")
+            manifest = root / "checklist.json"
+
+            def check():
+                manifest.write_text(json.dumps(spec), encoding="utf-8")
+                return mod.run_checks(manifest, mod.CONTRACT_PATH, src)
+
+            ok, report = check()
+            self.assertTrue(ok, report)
+            self.assertEqual(report["mapped_component_count"], 2)
+            for paths, reason in [
+                ([], "output module not mapped"),
+                ([member, member], "duplicate module"),
+                ([member, "crates/franken-node/src/unknown.rs"], "missing or invalid"),
+                ([member, "crates/franken-node/src/../src/cli.rs"], "missing or invalid"),
+                ([member, None], "invalid source module"),
+            ]:
+                with self.subTest(paths=paths):
+                    component["additional_modules"] = paths
+                    ok, report = check()
+                    self.assertFalse(ok)
+                    self.assertTrue(any(reason in e for e in report["errors"]), report)
+            component["additional_modules"] = [member]
+            for content, expected in [
+                (r'fn f(){println!(r"\x1b[0m");}', True),
+                (r'fn f(){println!("\\x1b[0m");}', True),
+                (r'fn f(){println!(concat!("\u{0_01B}", "[31m"));}', False),
+                (r'fn f(){let x=b"\x1B[31m";}', False),
+                ('fn f(){let x=r"\x1b[H";}', False),
+                (r'#[cfg(test)] fn t(){} fn f(){print!("\x1b[");}', False),
+            ]:
+                with self.subTest(content=content):
+                    guard.write_text(content, encoding="utf-8")
+                    ok, report = check()
+                    self.assertEqual(ok, expected, report)
+                    bad = [event["module"] for event in report["events"]
+                           if event["event_code"] == "FRANKENTUI_STYLING_VIOLATION"]
+                    self.assertEqual(bad, [] if expected else [member])
+
+            guard.write_text('fn out(){println!("ok");}', encoding="utf-8")
+            for body in ('fn exact(){}', '/*\n#[test]\nfn exact(){}\n*/',
+                         '#[test]\nfn almost(){}', 'const S: &str = "\n#[test]\nfn exact(){}\n";'):
+                with self.subTest(body=body):
+                    hook.write_text(body, encoding="utf-8")
+                    ok, report = check()
+                    self.assertFalse(ok)
+                    self.assertTrue(any("snapshot_hook" in e for e in report["errors"]))
+
     def test_pending_checklist_item_is_rejected(self) -> None:
-        checklist = json.loads(mod.CHECKLIST_PATH.read_text(encoding="utf-8"))
+        checklist = mod.load_checklist(mod.CHECKLIST_PATH)
         checklist["checklist"][0]["status"] = "pending"
 
         with TemporaryDirectory(prefix="frankentui-test-") as tmp:

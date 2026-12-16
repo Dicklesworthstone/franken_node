@@ -179,6 +179,31 @@ class EvaluateRuleTests(unittest.TestCase):
         self.assertEqual(result["reason_code"], mod.INVENTORY_DRIFT)
         self.assertTrue(result["inventory_alignment_failures"])
 
+    def test_skip_only_items_requiring_the_test_harness(self) -> None:
+        body = 'fn example() { eprintln!("}"); }'
+        live = 'fn live() { println!("still live"); }'
+        for attribute in (
+            '#[test]',
+            '#[cfg(test,)]',
+            '#[cfg(all(test, any()))]',
+            '#[cfg(all(test,\n feature = "a]", unix))] #[allow(unused)]',
+        ):
+            with self.subTest(attribute=attribute):
+                source = attribute + body + live
+                self.assertEqual(
+                    mod._rust_test_items(source),
+                    [(0, len(attribute + body), 1, 1 + attribute.count("\n"))],
+                )
+        for attribute in (
+            '#[cfg(any(test, feature = "prod"))]',
+            '#[cfg(not(test))]',
+            '#[cfg_attr(feature = "testing", test)]',
+            '#[cfg(all(test_support, unix))]',
+            '#[cfg(all(test = "off", unix))]',
+        ):
+            with self.subTest(attribute=attribute):
+                self.assertEqual(mod._rust_test_items(attribute + body + live), [])
+
     def test_unbalanced_braces_in_cfg_test_strings_do_not_hide_live_escapes(self) -> None:
         rule = _rule("activation_fixture_executor_boundary")
         with tempfile.TemporaryDirectory() as tmpdir:

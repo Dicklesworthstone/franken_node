@@ -22,6 +22,24 @@ This contract defines how `franken_node` presentation surfaces integrate with `f
 | `crates/franken-node/src/observability/evidence_ledger.rs` | `LogStreamPanel` | `diagnostic_renderer` | Audit/evidence stream visualization hooks. |
 | `crates/franken-node/src/tools/evidence_replay_validator.rs` | `DiffPanel`, `AlertBanner` | `diagnostic_renderer` | Replay mismatch/match visibility with deterministic ordering. |
 | `crates/franken-node/src/ops/tokio_drift_checker.rs` | `GuardReportPanel`, `AlertBanner` | `diagnostic_renderer` | Tokio/bootstrap guardrail findings and remediation report rendering. |
+| `cli_handlers/shared.rs`, `tools/operator_screens.rs` | `Panel` | `renderer` | Human output adapter, fleet and doctor screens, and the interactive console. |
+| `api/middleware.rs`, `api/service.rs` | `LogStreamPanel` | `diagnostic_renderer` | API diagnostics including structured event lines. |
+| `connector/obligation_tracker.rs`, `ops/telemetry_bridge.rs` | `ObligationPanel`, `TelemetryPanel` | `diagnostic_renderer` | Leak reports and bridge counters. |
+| `ops/engine_dispatcher.rs`, `ops/native_replay.rs`, `runtime/lockstep_harness.rs` | `DispatcherPanel`, `LockstepPanel` | `diagnostic_renderer` | Execution diagnostics. Guest streams and replay frames retain exact protocol bytes. |
+
+The checklist enumerates each source file once. `additional_modules` names
+the other producers at a boundary, including the split command handlers
+under the main panel, durable receipts under the evidence log, and diagnostic
+binaries under the guard report. Each entry describes who owns presentation.
+Protocol output, JSON lines, and guest bytes must pass through unchanged.
+Mapping a producer does not establish that it calls a widget or that a
+standalone source file ships as a binary.
+
+The source check covers command definitions and dispatch, frankentui imports,
+output macros, shared emitters, and standard stream access. It ignores examples
+in comments and strings, test-only items, and child process redirects.
+Each mapped source must exist and pass the ANSI rule, including helpers with
+no direct output call.
 
 ## Styling and Token Strategy
 
@@ -67,6 +85,13 @@ Each component type must expose deterministic snapshot hooks:
 - `LogStreamPanel`: stable ordering snapshots keyed by event timestamp + sequence.
 
 Snapshot hooks must accept explicit seed/theme/terminal-width inputs to eliminate nondeterminism.
+
+A `.snap` link identifies a fixed component descriptor under
+`fixtures/tui/snapshots/`. A `.rs::test_name` link identifies a Rust assertion
+over an output or the data feeding it. The static check resolves both forms
+in the selected project. The Cargo target `operator_screens_cli_e2e` exercises
+the actual console, including the complete 80×24 fleet screen in JSON and
+plain text. Static link validation alone gives no execution evidence.
 
 ## Contract Event Codes
 

@@ -3,22 +3,30 @@
 from functools import lru_cache
 import re
 
-from scripts.check_placeholder_surface_inventory import _advance_rust_non_code, _rust_test_items
+from scripts.check_placeholder_surface_inventory import (
+    _RUST_TOKEN_START,
+    _advance_rust_non_code,
+    _rust_test_items,
+)
+
+RAW_OUTPUT = re.compile(r"\b(?:e?print(?:ln)?|dbg)\s*!")
+_ESCAPE = re.compile(r"(?<!\\)(?:\\\\)*\\(?:x1b|u001b|u\{(?:0_*)*1_*b_*\})", re.IGNORECASE)
 
 
 @lru_cache(maxsize=8)
-def _production_tokens(source: str, literal: str) -> tuple[str, tuple[str, ...]]:
+def _rust_tokens(source: str, literal: str, *, tests: bool = False) -> tuple[str, tuple[str, ...]]:
     # A production item can share a line with a test. Skip only the item's span.
-    tests = iter(_rust_test_items(source))
-    test = next(tests, None)
+    spans = iter(()) if tests else iter(_rust_test_items(source))
+    test = next(spans, None)
     parts = []
     strings = []
     start = pos = 0
-    while pos < len(source):
+    while match := _RUST_TOKEN_START.search(source, pos):
+        pos = match.start()
         if test is not None and pos == test[0]:
             parts.extend((source[start:pos], " "))
             start = pos = test[1]
-            test = next(tests, None)
+            test = next(spans, None)
             continue
         end = _advance_rust_non_code(source, pos)
         if end is None:
@@ -39,12 +47,27 @@ def _production_tokens(source: str, literal: str) -> tuple[str, tuple[str, ...]]
 
 def production_code(source: str, literal: str = "") -> str:
     """Keep only the requested string token, never comments or cfg(test) items."""
-    return _production_tokens(source, literal)[0]
+    return _rust_tokens(source, literal)[0]
+
+
+def code_with_tests(source: str, literal: str = "") -> str:
+    """Keep test declarations and the requested literal, masking other non-code."""
+    return _rust_tokens(source, literal, tests=True)[0]
 
 
 def production_string_literals(source: str) -> tuple[str, ...]:
     """Return string tokens in production order, including their Rust delimiters."""
-    return _production_tokens(source, "")[1]
+    return _rust_tokens(source, "")[1]
+
+
+def has_ansi_literal(source: str) -> bool:
+    """Find ESC in emitted Rust strings, including split escape sequences."""
+    if "\x1b" not in source and not _ESCAPE.search(source):
+        return False
+    for token in production_string_literals(source):
+        if "\x1b" in token or (token.startswith('"') and _ESCAPE.search(token)):
+            return True
+    return False
 
 
 def _root_match(code: str, pattern: str) -> re.Match[str] | None:

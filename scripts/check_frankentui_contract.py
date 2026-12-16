@@ -6,14 +6,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+import sys
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import sys
-from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts.lib.rust_checks import RAW_OUTPUT, code_with_tests, has_ansi_literal, production_code
 from scripts.lib.test_logger import configure_test_logging
 
 CONTRACT_PATH = ROOT / "docs" / "specs" / "frankentui_integration_contract.md"
@@ -55,8 +57,50 @@ ALLOWED_STYLING_STRATEGIES = {
 
 ALLOWED_CHECKLIST_STATUS = {"defined", "pending", "waived"}
 
-OUTPUT_PATTERNS = ("println!(", "eprintln!(", "print!(")
-ANSI_PATTERNS = ("\x1b[", "\\x1b[", "\\u001b[", "\\u{1b}")
+SOURCE_DIR = MODULE_ROOT.relative_to(ROOT)
+OUTPUT_BOUNDARY = re.compile(
+    r"\bemit_(?:operator_surface_output|json_or_human|audit_diagnostic)\s*\("
+    r"|\bfrankentui\s*::"
+    r"|\bmatch\s+\w+\s*\.\s*command\s*\{"
+    r"|\benum\s+Command\s*\{"
+)
+STREAM = re.compile(r"\bstd(?:out|err)\s*\(")
+
+
+@lru_cache(maxsize=128)
+def _output_boundary(source: str) -> bool:
+    # Avoid lexing the entire crate. The cache key is content, never a filename.
+    keywords = ("print", "dbg", "emit_", "frankentui", "command", "Command", "stdout", "stderr")
+    if not any(k in source for k in keywords):
+        return False
+    code = production_code(source)
+    if RAW_OUTPUT.search(code) or OUTPUT_BOUNDARY.search(code):
+        return True
+    # Command::stdout(...) redirects a subprocess. io::stdout() owns an output sink.
+    return any(not code[:m.start()].rstrip().endswith(".") for m in STREAM.finditer(code))
+
+
+def _project_file(root: Path, name: str) -> Path | None:
+    path = root / name
+    if not name or Path(name).is_absolute() or ".." in Path(name).parts or _norm(Path(name)) != name:
+        return None
+    if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+        return None
+    return path
+
+
+def _valid_hook(root: Path, hook: str, component: str) -> bool:
+    path, _, test = hook.partition("::")
+    target = _project_file(root, path)
+    if target is None:
+        return False
+    if target.suffix == ".snap":
+        lines = target.read_text(encoding="utf-8").splitlines()
+        return hook == path and lines[:2] == [f"SURFACE: {target.stem}", f"COMPONENT: {component}"]
+    if target.suffix != ".rs" or not test.isidentifier():
+        return False
+    source = code_with_tests(target.read_text(encoding="utf-8"))
+    return re.search(rf"(?m)^\s*#\[test\]\s+fn\s+{re.escape(test)}\s*\(", source) is not None
 
 
 def _norm(path: Path | str) -> str:
@@ -74,13 +118,13 @@ def discover_output_modules(
     module_root: Path = MODULE_ROOT,
     project_root: Path = ROOT,
 ) -> list[str]:
-    if not module_root.exists():
+    if not module_root.is_dir():
         raise FileNotFoundError(f"module root not found: {module_root}")
 
     modules: list[str] = []
     for file_path in sorted(module_root.rglob("*.rs")):
         content = file_path.read_text(encoding="utf-8")
-        if any(pattern in content for pattern in OUTPUT_PATTERNS):
+        if _output_boundary(content):
             modules.append(_rel(file_path, project_root))
     return modules
 
@@ -94,6 +138,7 @@ def evaluate_contract(
     checklist: dict[str, Any],
     contract_text: str,
     output_modules: list[str],
+    project_root: Path = ROOT,
 ) -> tuple[bool, dict[str, Any]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -113,6 +158,8 @@ def evaluate_contract(
         if section not in contract_text:
             errors.append(f"contract missing section: {section}")
 
+    if not output_modules:
+        errors.append("no output modules discovered")
     components = checklist.get("components")
     if not isinstance(components, list) or not components:
         errors.append("components must be a non-empty list")
@@ -133,14 +180,30 @@ def evaluate_contract(
         if not isinstance(module_path, str) or not module_path:
             errors.append(f"components[{idx}].franken_node_module must be a non-empty string")
             continue
-        mapped_modules.add(module_path)
+        name = component["frankentui_component"]
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"{module_path}: missing component name")
+        hook = component["snapshot_hook"]
+        if not isinstance(hook, str) or not _valid_hook(project_root, hook, name):
+            errors.append(f"{module_path}: missing or invalid snapshot_hook {hook!r}")
+        additional = component.get("additional_modules", [])
+        if not isinstance(additional, list):
+            errors.append(f"{module_path}: additional_modules must be a list")
+            additional = []
+        for path in [module_path, *additional]:
+            if not isinstance(path, str) or not path.startswith(f"{SOURCE_DIR.as_posix()}/"):
+                errors.append(f"{module_path}: invalid source module {path!r}")
+                continue
+            if path in mapped_modules:
+                errors.append(f"duplicate module mapping: {path}")
+            mapped_modules.add(path)
 
         boundary_type = component["boundary_type"]
-        if boundary_type not in ALLOWED_BOUNDARY_TYPES:
+        if not isinstance(boundary_type, str) or boundary_type not in ALLOWED_BOUNDARY_TYPES:
             errors.append(f"{module_path}: invalid boundary_type `{boundary_type}`")
 
         styling_strategy = component["styling_strategy"]
-        if styling_strategy not in ALLOWED_STYLING_STRATEGIES:
+        if not isinstance(styling_strategy, str) or styling_strategy not in ALLOWED_STYLING_STRATEGIES:
             errors.append(f"{module_path}: invalid styling_strategy `{styling_strategy}`")
 
     for module_path in output_modules:
@@ -163,7 +226,11 @@ def evaluate_contract(
             "crates/franken-node/src/cli.rs"
         )
 
-    event_codes = set(checklist.get("event_codes", []))
+    event_codes = checklist.get("event_codes", [])
+    if not isinstance(event_codes, list) or not all(isinstance(s, str) for s in event_codes):
+        errors.append("event_codes must be a list of strings")
+        event_codes = []
+    event_codes = set(event_codes)
     missing_event_codes = sorted(REQUIRED_EVENT_CODES - event_codes)
     if missing_event_codes:
         errors.append(f"missing required event codes: {', '.join(missing_event_codes)}")
@@ -177,7 +244,7 @@ def evaluate_contract(
         propagation = event_loop_contract.get("state_propagation_pattern")
         if not isinstance(owner, str) or not owner.strip():
             errors.append("event_loop_contract.owner must be a non-empty string")
-        if not isinstance(tick_rate, int) or tick_rate <= 0:
+        if type(tick_rate) is not int or tick_rate <= 0:
             errors.append("event_loop_contract.tick_rate_ms must be a positive integer")
         if not isinstance(propagation, str) or not propagation.strip():
             errors.append(
@@ -206,21 +273,22 @@ def evaluate_contract(
                 errors.append(f"checklist[{idx}] must be an object")
                 continue
             status = item.get("status")
-            if status not in ALLOWED_CHECKLIST_STATUS:
+            if not isinstance(status, str) or status not in ALLOWED_CHECKLIST_STATUS:
                 errors.append(f"checklist[{idx}] has invalid status `{status}`")
                 continue
             if status == "pending":
-                pending.append(item.get("requirement", f"item_{idx}"))
+                pending.append(str(item.get("requirement", f"item_{idx}")))
         if pending:
             errors.append(f"pending checklist requirements: {', '.join(pending)}")
 
     # Enforce no raw ANSI escapes in mapped source modules.
     for module_path in sorted(mapped_modules):
-        abs_path = ROOT / module_path
-        if not abs_path.is_file() or abs_path.suffix != ".rs":
+        abs_path = _project_file(project_root, module_path)
+        if not abs_path or abs_path.suffix != ".rs":
+            errors.append(f"missing or invalid mapped source: {module_path}")
             continue
         content = abs_path.read_text(encoding="utf-8")
-        if any(pattern in content for pattern in ANSI_PATTERNS):
+        if has_ansi_literal(content):
             message = f"raw ANSI escape usage detected in mapped module: {module_path}"
             events.append(
                 {
@@ -247,6 +315,16 @@ def evaluate_contract(
     return success, report
 
 
+def load_checklist(path: Path) -> dict[str, Any]:
+    try:
+        checklist = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid contract checklist at {path}: {exc}") from exc
+    if not isinstance(checklist, dict):
+        raise ValueError(f"checklist must be an object: {path}")
+    return checklist
+
+
 def run_checks(
     checklist_path: Path = CHECKLIST_PATH,
     contract_path: Path = CONTRACT_PATH,
@@ -257,11 +335,15 @@ def run_checks(
     if not contract_path.is_file():
         raise FileNotFoundError(f"missing contract doc: {contract_path}")
 
-    checklist = json.loads(checklist_path.read_text(encoding="utf-8"))
+    checklist = load_checklist(checklist_path)
     contract_text = contract_path.read_text(encoding="utf-8")
-    output_modules = discover_output_modules(module_root, ROOT)
+    module_root = module_root.resolve()
+    if module_root.parts[-len(SOURCE_DIR.parts):] != SOURCE_DIR.parts:
+        raise ValueError(f"module root must end in {SOURCE_DIR}")
+    project_root = module_root.parents[len(SOURCE_DIR.parts) - 1]
+    output_modules = discover_output_modules(module_root, project_root)
 
-    ok, report = evaluate_contract(checklist, contract_text, output_modules)
+    ok, report = evaluate_contract(checklist, contract_text, output_modules, project_root)
     result = {
         "bead_id": "bd-34ll",
         "contract": _rel(contract_path),
@@ -279,6 +361,9 @@ def self_test() -> tuple[bool, dict[str, Any]]:
         src_root.mkdir(parents=True, exist_ok=True)
         (src_root / "main.rs").write_text('fn main() { println!("ok"); }\n', encoding="utf-8")
         (src_root / "cli.rs").write_text("pub struct Cli;\n", encoding="utf-8")
+        (root / "tests/snap").mkdir(parents=True)
+        (root / "tests/snap/main.snap").write_text("SURFACE: main\nCOMPONENT: Panel\n", encoding="utf-8")
+        (root / "tests/snap/cli.snap").write_text("SURFACE: cli\nCOMPONENT: CommandSurface\n", encoding="utf-8")
 
         contract = root / "contract.md"
         contract.write_text("\n".join(REQUIRED_CONTRACT_SECTIONS), encoding="utf-8")
@@ -313,22 +398,20 @@ def self_test() -> tuple[bool, dict[str, Any]]:
             "checklist": [{"requirement": "complete", "status": "defined"}],
         }
 
-        ok, report = evaluate_contract(
-            checklist,
-            contract.read_text(encoding="utf-8"),
-            discover_output_modules(src_root, root),
-        )
-        assert ok, f"self_test expected pass but got errors: {report['errors']}"
+        manifest = root / "checklist.json"
+        manifest.write_text(json.dumps(checklist), encoding="utf-8")
+        ok, report = run_checks(manifest, contract, src_root)
+        if not ok:
+            return False, report
 
-        checklist_bad = dict(checklist)
-        checklist_bad["components"] = checklist["components"][1:]
-        ok_bad, report_bad = evaluate_contract(
-            checklist_bad,
-            contract.read_text(encoding="utf-8"),
-            discover_output_modules(src_root, root),
-        )
-        assert not ok_bad, "self_test expected failure for unmapped output module"
-        assert report_bad["unmapped_output_modules"], "expected unmapped module report"
+        (src_root / "extra.rs").write_text('fn out(){ dbg!(1); }', encoding="utf-8")
+        ok, report = run_checks(manifest, contract, src_root)
+        if ok or report["unmapped_output_modules"] != ["crates/franken-node/src/extra.rs"]:
+            return False, {"ok": False, "self_test": "unmapped diagnostic went undetected"}
+        (src_root / "cli.rs").write_text(r'const ESC: &str = "\u{1B}[0m";', encoding="utf-8")
+        ok, report = run_checks(manifest, contract, src_root)
+        if ok or not any(e["event_code"] == "FRANKENTUI_STYLING_VIOLATION" for e in report["events"]):
+            return False, {"ok": False, "self_test": "raw ANSI in isolated project went undetected"}
 
     return True, {"ok": True, "self_test": "passed"}
 
@@ -351,11 +434,16 @@ def main() -> int:
             print("self_test: passed" if ok else "self_test: failed")
         return 0 if ok else 1
 
-    ok, report = run_checks(
-        checklist_path=Path(args.checklist),
-        contract_path=Path(args.contract),
-        module_root=Path(args.module_root),
-    )
+    try:
+        ok, report = run_checks(
+            checklist_path=Path(args.checklist),
+            contract_path=Path(args.contract),
+            module_root=Path(args.module_root),
+        )
+    except (OSError, ValueError) as exc:
+        report = {"ok": False, "errors": [str(exc)]}
+        print(json.dumps(report) if args.json else str(exc))
+        return 1
 
     if args.json:
         print(json.dumps(report, indent=2))

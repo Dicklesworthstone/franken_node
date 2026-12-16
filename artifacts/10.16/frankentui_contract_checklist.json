@@ -1,91 +1,162 @@
 {
   "contract_id": "bd-34ll",
-  "version": "1.0.0",
-  "generated_at": "2026-03-29T01:12:00Z",
+  "version": "1.1.0",
+  "generated_at": "2026-12-16T09:40:56Z",
   "components": [
     {
       "franken_node_module": "crates/franken-node/src/cli.rs",
       "frankentui_component": "CommandSurface",
       "boundary_type": "surface_definition",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/cli_command_surface.snap"
+      "snapshot_hook": "fixtures/tui/snapshots/cli_command_output.snap"
     },
     {
       "franken_node_module": "crates/franken-node/src/main.rs",
       "frankentui_component": "Panel",
       "boundary_type": "renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/main_panel.snap"
+      "snapshot_hook": "fixtures/tui/snapshots/main_panel_render.snap",
+      "additional_modules": [
+        "crates/franken-node/src/cli_handlers/bench.rs",
+        "crates/franken-node/src/cli_handlers/debug.rs",
+        "crates/franken-node/src/cli_handlers/deploy.rs",
+        "crates/franken-node/src/cli_handlers/doctor.rs",
+        "crates/franken-node/src/cli_handlers/fleet.rs",
+        "crates/franken-node/src/cli_handlers/fleet_agent.rs",
+        "crates/franken-node/src/cli_handlers/incident.rs",
+        "crates/franken-node/src/cli_handlers/init.rs",
+        "crates/franken-node/src/cli_handlers/ltv.rs",
+        "crates/franken-node/src/cli_handlers/migrate.rs",
+        "crates/franken-node/src/cli_handlers/ops.rs",
+        "crates/franken-node/src/cli_handlers/ops_audit.rs",
+        "crates/franken-node/src/cli_handlers/proofs.rs",
+        "crates/franken-node/src/cli_handlers/registry.rs",
+        "crates/franken-node/src/cli_handlers/remotecap.rs",
+        "crates/franken-node/src/cli_handlers/run.rs",
+        "crates/franken-node/src/cli_handlers/runtime.rs",
+        "crates/franken-node/src/cli_handlers/safe_mode.rs",
+        "crates/franken-node/src/cli_handlers/trust.rs",
+        "crates/franken-node/src/cli_handlers/trust_audit.rs",
+        "crates/franken-node/src/cli_handlers/trust_card.rs",
+        "crates/franken-node/src/cli_handlers/verify.rs",
+        "crates/franken-node/src/cli_handlers/zk_vef.rs",
+        "crates/franken-node/src/trust_observe_cli.rs"
+      ]
+    },
+    {
+      "franken_node_module": "crates/franken-node/src/cli_handlers/shared.rs",
+      "frankentui_component": "Panel",
+      "boundary_type": "renderer",
+      "styling_strategy": "token_only",
+      "snapshot_hook": "crates/franken-node/src/cli_handlers/shared.rs::operator_surface_preserves_glyphs_across_row_and_chunk_boundaries"
+    },
+    {
+      "franken_node_module": "crates/franken-node/src/tools/operator_screens.rs",
+      "frankentui_component": "Panel",
+      "boundary_type": "renderer",
+      "styling_strategy": "token_only",
+      "snapshot_hook": "tests/tui/frankentui_snapshots.rs::operator_console_fleet_screen_matches_in_json_and_plain_text"
     },
     {
       "franken_node_module": "crates/franken-node/src/policy/correctness_envelope.rs",
       "frankentui_component": "AlertBanner",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/correctness_alert.snap"
+      "snapshot_hook": "fixtures/tui/snapshots/correctness_alert.snap"
     },
     {
       "franken_node_module": "crates/franken-node/src/policy/controller_boundary_checks.rs",
       "frankentui_component": "Table",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/controller_boundary_table.snap"
+      "snapshot_hook": "fixtures/tui/snapshots/boundary_table.snap"
     },
     {
       "franken_node_module": "crates/franken-node/src/policy/evidence_emission.rs",
       "frankentui_component": "StatusBar",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/evidence_status.snap"
+      "snapshot_hook": "fixtures/tui/snapshots/evidence_status_bar.snap"
     },
     {
       "franken_node_module": "crates/franken-node/src/observability/evidence_ledger.rs",
       "frankentui_component": "LogStreamPanel",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/evidence_log_stream.snap"
+      "snapshot_hook": "fixtures/tui/snapshots/ledger_log_stream.snap",
+      "additional_modules": [
+        "crates/franken-node/src/observability/evidence_ledger_durable.rs",
+        "crates/franken-node/src/storage/cleanup_receipts.rs"
+      ]
+    },
+    {
+      "franken_node_module": "crates/franken-node/src/api/middleware.rs",
+      "frankentui_component": "LogStreamPanel",
+      "boundary_type": "diagnostic_renderer",
+      "styling_strategy": "token_only",
+      "snapshot_hook": "crates/franken-node/src/api/middleware.rs::write_auth_failure_event_matches_legacy_json_line_output",
+      "additional_modules": ["crates/franken-node/src/api/service.rs"]
     },
     {
       "franken_node_module": "crates/franken-node/src/tools/evidence_replay_validator.rs",
       "frankentui_component": "DiffPanel",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/replay_diff.snap"
+      "snapshot_hook": "fixtures/tui/snapshots/replay_diff_panel.snap"
     },
     {
       "franken_node_module": "crates/franken-node/src/connector/obligation_tracker.rs",
       "frankentui_component": "ObligationPanel",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/obligation_tracker.snap"
+      "snapshot_hook": "crates/franken-node/src/connector/obligation_tracker.rs::test_export_leak_oracle_json"
     },
     {
       "franken_node_module": "crates/franken-node/src/ops/engine_dispatcher.rs",
       "frankentui_component": "DispatcherPanel",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/engine_dispatcher.snap"
+      "snapshot_hook": "crates/franken-node/tests/run_console_exit_e2e.rs::console_only_run_emits_guest_streams_verbatim",
+      "additional_modules": ["crates/franken-node/src/ops/native_replay.rs"]
     },
     {
       "franken_node_module": "crates/franken-node/src/ops/telemetry_bridge.rs",
       "frankentui_component": "TelemetryPanel",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/telemetry_bridge.snap"
+      "snapshot_hook": "crates/franken-node/src/ops/telemetry_bridge.rs::snapshot_starts_with_empty_counters"
     },
     {
       "franken_node_module": "crates/franken-node/src/runtime/lockstep_harness.rs",
       "frankentui_component": "LockstepPanel",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/lockstep_harness.snap"
+      "snapshot_hook": "crates/franken-node/src/runtime/lockstep_harness.rs::comparison_framing_retains_every_guest_byte_near_the_output_bound"
     },
     {
       "franken_node_module": "crates/franken-node/src/ops/tokio_drift_checker.rs",
       "frankentui_component": "GuardReportPanel",
       "boundary_type": "diagnostic_renderer",
       "styling_strategy": "token_only",
-      "snapshot_hook": "tests/conformance/frankentui/tokio_drift_guard_report.snap"
+      "snapshot_hook": "crates/franken-node/src/ops/tokio_drift_checker.rs::report_format_is_human_readable",
+      "additional_modules": [
+        "crates/franken-node/src/bin/bd_137_policy_compatibility_gate_conformance.rs",
+        "crates/franken-node/src/bin/bd_15u3_decision_engine_conformance.rs",
+        "crates/franken-node/src/bin/bd_1ayu_hardening_clamps_conformance.rs",
+        "crates/franken-node/src/bin/bd_1nfu_remote_capability_gate_conformance.rs",
+        "crates/franken-node/src/bin/bd_1oof_witness_ref_conformance.rs",
+        "crates/franken-node/src/bin/bd_1xwz_perf_budget_guard_conformance.rs",
+        "crates/franken-node/src/bin/bd_20uo_proof_carrying_decode_conformance.rs",
+        "crates/franken-node/src/bin/bd_21fo_governor_conformance.rs",
+        "crates/franken-node/src/bin/bd_3a3q_guardrail_monitor_conformance.rs",
+        "crates/franken-node/src/bin/bd_3ku8_extension_artifact_conformance.rs",
+        "crates/franken-node/src/bin/bd_3rya_hardening_state_machine_conformance.rs",
+        "crates/franken-node/src/bin/bd_83lv0_profile_security_conformance.rs",
+        "crates/franken-node/src/bin/bd_tg2_fleet_quarantine_conformance.rs",
+        "crates/franken-node/src/bin/bd_w0jq_degraded_mode_audit_conformance.rs",
+        "crates/franken-node/src/bin/collect_production_metrics.rs",
+        "crates/franken-node/src/bin/test_engine.rs"
+      ]
     }
   ],
   "event_loop_contract": {

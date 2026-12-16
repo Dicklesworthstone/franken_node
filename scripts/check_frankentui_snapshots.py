@@ -7,16 +7,17 @@ import argparse
 import csv
 import hashlib
 import json
-import tempfile
+import re
+import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
-
-import sys
-from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts.lib.rust_checks import code_with_tests, has_root_item
 from scripts.lib.test_logger import configure_test_logging
+
 DEFAULT_INVENTORY = ROOT / "artifacts" / "10.16" / "frankentui_surface_inventory.csv"
 DEFAULT_TEST_SOURCE = ROOT / "tests" / "tui" / "frankentui_snapshots.rs"
 DEFAULT_SNAPSHOT_DIR = ROOT / "fixtures" / "tui" / "snapshots"
@@ -24,6 +25,8 @@ DEFAULT_REPORT = ROOT / "artifacts" / "10.16" / "frankentui_snapshot_report.json
 
 MANDATORY_PATTERNS = {"navigation", "confirmation", "cancellation", "scrolling"}
 SNAPSHOT_STATUSES = {"pass", "fail", "new"}
+TERMINAL = {"width": 80, "height": 24, "seed": "bd-1719"}
+SNAPSHOT_TARGET = "operator_screens_cli_e2e"
 
 
 def load_inventory(path: Path) -> list[str]:
@@ -31,16 +34,29 @@ def load_inventory(path: Path) -> list[str]:
         raise FileNotFoundError(f"inventory not found: {path}")
     with path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
-        surfaces = {row.get("surface_name", "").strip() for row in reader}
-    surfaces.discard("")
+        surfaces = []
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"malformed inventory row at line {reader.line_num}")
+            surfaces.append((row.get("surface_name") or "").strip())
+    if not surfaces or len(set(surfaces)) != len(surfaces):
+        raise ValueError("inventory must contain unique surfaces and cannot be empty")
+    if not all(re.fullmatch(r"[a-z][a-z0-9_]*", name) for name in surfaces):
+        raise ValueError("invalid inventory surface name")
     return sorted(surfaces)
 
 
 def load_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"json file not found: {path}")
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid snapshot JSON at {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"snapshot report must be an object: {path}")
+    return data
 
 
 def _trace_id(inventory: list[str], report: dict[str, Any]) -> str:
@@ -48,6 +64,56 @@ def _trace_id(inventory: list[str], report: dict[str, Any]) -> str:
     digest.update(json.dumps(inventory, sort_keys=True).encode("utf-8"))
     digest.update(json.dumps(report, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()
+
+
+def registered_test_source(root: Path = ROOT) -> Path:
+    crate = root / "crates/franken-node"
+    manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+    targets = [row for row in manifest.get("test", []) if row.get("name") == SNAPSHOT_TARGET]
+    if (len(targets) != 1 or targets[0].get("path") != f"tests/{SNAPSHOT_TARGET}.rs"
+            or targets[0].get("test", True) is not True
+            or targets[0].get("harness", True) is not True or targets[0].get("required-features")):
+        raise ValueError(f"{SNAPSHOT_TARGET} must be a registered test in the default build")
+    target = crate / targets[0]["path"]
+    source = target.read_text(encoding="utf-8")
+    relative = "../../../tests/tui/frankentui_snapshots.rs"
+    literal = f'"{relative}"'
+    if not has_root_item(
+        source, rf'#\s*\[\s*path\s*=\s*{re.escape(literal)}\s*\]\s*mod\s+frankentui_snapshots\s*;',
+        literal,
+    ):
+        raise ValueError(f"snapshot module is missing from {SNAPSHOT_TARGET}")
+    return (target.parent / relative).resolve(strict=True)
+
+
+def _checked_in_screen(source: str) -> bool:
+    code = code_with_tests(source, '"final_screen"')
+    screen_test = re.search(
+        r"#\[test\]\s+fn\s+operator_console_fleet_screen_matches_in_json_and_plain_text\s*"
+        r"\(\s*\)\s*\{(.*?)^\}", code, re.MULTILINE | re.DOTALL,
+    )
+    if screen_test is None:
+        return False
+    body = "".join(screen_test[1].split())
+    return (
+        body.count("super::cli(") == 2
+        and "assert_eq!(String::from_utf8(human.stdout).unwrap(),format!(" in body
+        and 'assert_eq!(sim["final_screen"],SCREEN);' in body
+        and re.search(r"#\[test\]\s+fn\s+\$test_name\s*\(\s*\)\s*\{\s*"
+                      r"assert_surface_snapshot\(\$surface_name,\s*stringify!\(\$test_name\)\);", code)
+        is not None
+    )
+
+
+def _matches_surface(source: str, surface: str, entry: dict[str, Any]) -> bool:
+    name = f"snapshot_{surface}"
+    literal = json.dumps(surface)
+    if (entry.get("test_name") != name
+            or entry.get("baseline_path") != f"fixtures/tui/snapshots/{surface}.snap"
+            or "diff_path" not in entry or entry["diff_path"] is not None):
+        return False
+    pattern = rf'(?m)^\s*snapshot_test!\(\s*{name}\s*,\s*{re.escape(literal)}\s*\);'
+    return len(re.findall(pattern, code_with_tests(source, literal))) == 1
 
 
 def evaluate(
@@ -61,6 +127,8 @@ def evaluate(
     warnings: list[str] = []
     checks: list[dict[str, Any]] = []
 
+    if not isinstance(report, dict):
+        raise ValueError("snapshot report must be an object")
     trace = _trace_id(inventory_surfaces, report)
     snapshots = report.get("snapshots", [])
     replays = report.get("interaction_replays", [])
@@ -70,14 +138,30 @@ def evaluate(
     if not isinstance(replays, list):
         raise ValueError("report.interaction_replays must be a list")
 
+    if not inventory_surfaces or len(inventory_surfaces) != len(set(inventory_surfaces)):
+        errors.append("empty or duplicate inventory")
+    terminal = report.get("terminal")
+    if (report.get("schema_version") != "1.0.0" or terminal != TERMINAL
+            or any(type(terminal[axis]) is not int for axis in ("width", "height"))):
+        errors.append("snapshot report requires schema 1.0.0 and the pinned 80x24 bd-1719 terminal")
+    if not _checked_in_screen(test_source_text):
+        errors.append("missing Rust snapshot assertions or live JSON and human screen comparisons")
+    fixtures: dict[str, bytes] = {}
     by_surface: dict[str, dict[str, Any]] = {}
     for entry in snapshots:
+        if not isinstance(entry, dict):
+            errors.append("snapshot report contains a non-object entry")
+            continue
         surface = entry.get("surface_name")
-        if isinstance(surface, str):
-            by_surface[surface] = entry
+        if not isinstance(surface, str) or surface not in inventory_surfaces or surface in by_surface:
+            errors.append(f"unknown or duplicate snapshot surface: {surface}")
+            continue
+        by_surface[surface] = entry
 
     for surface in inventory_surfaces:
-        present_in_tests = f'"{surface}"' in test_source_text
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", surface):
+            raise ValueError("invalid surface name")
+        present_in_tests = _matches_surface(test_source_text, surface, by_surface.get(surface, {}))
         checks.append(
             {
                 "check": f"surface in test source: {surface}",
@@ -85,10 +169,10 @@ def evaluate(
             }
         )
         if not present_in_tests:
-            errors.append(f"surface missing from test source: {surface}")
+            errors.append(f"incorrect surface test, baseline path or pending diff: {surface}")
 
         baseline = snapshot_dir / f"{surface}.snap"
-        baseline_exists = baseline.exists()
+        baseline_exists = baseline.is_file()
         checks.append(
             {
                 "check": f"baseline snapshot exists: {surface}",
@@ -97,6 +181,8 @@ def evaluate(
         )
         if not baseline_exists:
             errors.append(f"baseline snapshot missing: {baseline}")
+        else:
+            fixtures[surface] = baseline.read_bytes()
 
         entry = by_surface.get(surface)
         if entry is None:
@@ -110,7 +196,7 @@ def evaluate(
             continue
 
         status = entry.get("status")
-        status_valid = status in SNAPSHOT_STATUSES
+        status_valid = isinstance(status, str) and status in SNAPSHOT_STATUSES
         checks.append(
             {
                 "check": f"snapshot status valid: {surface}",
@@ -122,7 +208,7 @@ def evaluate(
             errors.append(f"invalid snapshot status `{status}` for {surface}")
             continue
 
-        if status == "pass":
+        if status == "pass" and present_in_tests and baseline_exists:
             events.append(
                 {
                     "event_code": "TUI_SNAPSHOT_PASS",
@@ -154,15 +240,42 @@ def evaluate(
             errors.append(f"gate rejects unapproved new snapshot: {surface}")
 
     patterns_seen: set[str] = set()
+    replays_seen: set[str] = set()
+    test_code = code_with_tests(test_source_text)
     for replay in replays:
+        if not isinstance(replay, dict):
+            errors.append("interaction_replays contains a non-object entry")
+            continue
         replay_name = replay.get("replay_name", "<unknown>")
         status = replay.get("status")
-        final_match = bool(replay.get("final_snapshot_match", False))
+        final_match = replay.get("final_snapshot_match") is True
         pattern = replay.get("pattern")
-        if isinstance(pattern, str) and pattern:
-            patterns_seen.add(pattern)
+        if (not isinstance(pattern, str) or pattern not in MANDATORY_PATTERNS
+                or pattern in patterns_seen or not isinstance(replay_name, str)
+                or not re.fullmatch(r"[a-z][a-z0-9_]*", replay_name) or replay_name in replays_seen):
+            errors.append(f"unknown or duplicate replay: {replay_name}, pattern: {pattern}")
+            continue
+        patterns_seen.add(pattern)
+        replays_seen.add(replay_name)
 
-        replay_ok = status == "pass" and final_match
+        key = f"replay_{replay_name}"
+        path = snapshot_dir / f"{key}.snap"
+        fixture_ok = False
+        if path.is_file():
+            fixtures[key] = path.read_bytes()
+            lines = fixtures[key].decode("utf-8").splitlines()
+            fixture_ok = (
+                len(lines) == 9 and lines[0] == f"REPLAY: {replay_name}"
+                and lines[1].removeprefix("SURFACE: ") in inventory_surfaces
+                and lines[2] == "DIMENSIONS: 80x24" and lines[-1].startswith("EVENTS: ")
+                and type(replay.get("steps_count")) is int
+                and replay["steps_count"] == len(lines[-1].split(","))
+                and replay_name.startswith(f"{pattern}_")
+                and re.search(rf"#\[test\]\s+fn\s+{key}_matches_snapshot\s*\(\s*\)\s*\{{\s*"
+                              r"assert_replay_snapshot\(", test_code) is not None
+            )
+
+        replay_ok = status == "pass" and final_match and fixture_ok
         checks.append(
             {
                 "check": f"interaction replay pass: {replay_name}",
@@ -204,22 +317,32 @@ def evaluate(
             f"missing mandatory interaction patterns: {', '.join(missing_patterns)}"
         )
 
-    declared_summary = report.get("summary", {})
-    if isinstance(declared_summary, dict):
-        computed_snapshot_total = len(snapshots)
-        declared_snapshot_total = declared_summary.get("snapshot_total")
-        checks.append(
-            {
-                "check": "summary snapshot_total matches",
-                "pass": declared_snapshot_total == computed_snapshot_total,
-                "declared": declared_snapshot_total,
-                "computed": computed_snapshot_total,
-            }
-        )
-        if declared_snapshot_total != computed_snapshot_total:
-            warnings.append(
-                "report.summary.snapshot_total does not match snapshots array length"
+    digest = hashlib.sha256()
+    for key, data in sorted(fixtures.items()):
+        digest.update(key.encode("utf-8") + b"\0")
+        digest.update(data)
+    literal = f'"{digest.hexdigest()}"'
+    if not re.search(
+        rf'assert_eq!\(\s*hex::encode\(digest\.finalize\(\)\),\s*{literal}\s*\)',
+        code_with_tests(test_source_text, literal),
+    ):
+        errors.append("snapshot bytes or file set differ from the Rust fixture digest")
+
+    summary = report.get("summary")
+    computed = {}
+    for prefix, rows, states in [
+        ("snapshot", snapshots, ("pass", "fail", "new")), ("replay", replays, ("pass", "fail")),
+    ]:
+        computed[f"{prefix}_total"] = len(rows)
+        for state in states:
+            computed[f"{prefix}_{state}"] = sum(
+                isinstance(row, dict) and row.get("status") == state for row in rows
             )
+    summary_ok = summary == computed and all(type(value) is int for value in summary.values())
+    checks.append({"check": "summary matches actual rows", "pass": summary_ok,
+                   "declared": summary, "computed": computed})
+    if not summary_ok:
+        errors.append("report.summary does not match snapshot and interaction results")
 
     ok = len(errors) == 0
     payload = {
@@ -238,89 +361,18 @@ def evaluate(
 
 
 def self_test() -> None:
-    with tempfile.TemporaryDirectory(prefix="fn-snapshot-selftest-") as tmp:
-        tmp_root = Path(tmp)
-        inventory = tmp_root / "inventory.csv"
-        snapshots = tmp_root / "snapshots"
-        test_source = tmp_root / "frankentui_snapshots.rs"
-        report_path = tmp_root / "report.json"
-
-        snapshots.mkdir(parents=True)
-        inventory.write_text(
-            "module_path,surface_name,migration_status,frankentui_component,boundary_type,notes\n"
-            "src/main.rs,main_panel_render,complete,Panel,renderer,x\n"
-            "src/main.rs,main_table_render,complete,Table,renderer,x\n",
-            encoding="utf-8",
-        )
-        test_source.write_text(
-            '"main_panel_render"\n"main_table_render"\n', encoding="utf-8"
-        )
-        (snapshots / "main_panel_render.snap").write_text("panel\n", encoding="utf-8")
-        (snapshots / "main_table_render.snap").write_text("table\n", encoding="utf-8")
-
-        passing_report = {
-            "snapshots": [
-                {"surface_name": "main_panel_render", "status": "pass"},
-                {"surface_name": "main_table_render", "status": "pass"},
-            ],
-            "interaction_replays": [
-                {
-                    "replay_name": "r1",
-                    "pattern": "navigation",
-                    "status": "pass",
-                    "final_snapshot_match": True,
-                },
-                {
-                    "replay_name": "r2",
-                    "pattern": "confirmation",
-                    "status": "pass",
-                    "final_snapshot_match": True,
-                },
-                {
-                    "replay_name": "r3",
-                    "pattern": "cancellation",
-                    "status": "pass",
-                    "final_snapshot_match": True,
-                },
-                {
-                    "replay_name": "r4",
-                    "pattern": "scrolling",
-                    "status": "pass",
-                    "final_snapshot_match": True,
-                },
-            ],
-            "summary": {"snapshot_total": 2},
-        }
-        report_path.write_text(
-            json.dumps(passing_report, indent=2) + "\n", encoding="utf-8"
-        )
-
-        inv = load_inventory(inventory)
-        rep = load_json(report_path)
-        src = test_source.read_text(encoding="utf-8")
-        ok, _payload = evaluate(inv, rep, src, snapshots)
-        assert ok, "self_test pass case failed"
-
-        failing_report = dict(passing_report)
-        failing_report["snapshots"] = [
-            {"surface_name": "main_panel_render", "status": "new"},
-            {"surface_name": "main_table_render", "status": "pass"},
-        ]
-        failing_report["interaction_replays"] = [
-            {
-                "replay_name": "r1",
-                "pattern": "navigation",
-                "status": "pass",
-                "final_snapshot_match": True,
-            }
-        ]
-        report_path.write_text(
-            json.dumps(failing_report, indent=2) + "\n", encoding="utf-8"
-        )
-        rep_fail = load_json(report_path)
-        ok_fail, payload_fail = evaluate(inv, rep_fail, src, snapshots)
-        assert not ok_fail, "self_test fail case unexpectedly passed"
-        assert payload_fail["errors"], "self_test fail case should produce errors"
+    inv = load_inventory(DEFAULT_INVENTORY)
+    src = registered_test_source().read_text(encoding="utf-8")
+    report = load_json(DEFAULT_REPORT)
+    ok, payload = evaluate(inv, report, src, DEFAULT_SNAPSHOT_DIR)
+    if not ok:
+        raise ValueError(f"self_test failed on published fixtures: {payload['errors']}")
+    report["snapshots"][0]["status"] = "new"
+    report["interaction_replays"].pop()
+    ok, payload = evaluate(inv, report, src, DEFAULT_SNAPSHOT_DIR)
+    for reason in ("unapproved new snapshot", "missing mandatory interaction patterns"):
+        if ok or not any(reason in error for error in payload["errors"]):
+            raise ValueError(f"self_test missed {reason}")
 
 
 def main() -> int:
@@ -334,19 +386,21 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Run internal self-test.")
     args = parser.parse_args()
 
-    if args.self_test:
-        self_test()
-        out = {"ok": True, "self_test": "passed"}
-        if args.json:
-            print(json.dumps(out, indent=2, sort_keys=True))
-        else:
-            print("self_test: passed")
-        return 0
+    try:
+        if args.self_test:
+            self_test()
+            print(json.dumps({"ok": True, "self_test": "passed"}) if args.json else "self_test: passed")
+            return 0
 
-    inventory_surfaces = load_inventory(args.inventory)
-    report = load_json(args.report)
-    test_source_text = args.test_source.read_text(encoding="utf-8")
-    ok, payload = evaluate(inventory_surfaces, report, test_source_text, args.snapshot_dir)
+        inventory_surfaces = load_inventory(args.inventory)
+        report = load_json(args.report)
+        test_source_text = args.test_source.read_text(encoding="utf-8")
+        if test_source_text != registered_test_source().read_text(encoding="utf-8"):
+            raise ValueError("test source differs from the module registered in Cargo")
+        ok, payload = evaluate(inventory_surfaces, report, test_source_text, args.snapshot_dir)
+    except (OSError, ValueError, csv.Error) as exc:
+        print(json.dumps({"ok": False, "errors": [str(exc)]}) if args.json else str(exc))
+        return 1
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
