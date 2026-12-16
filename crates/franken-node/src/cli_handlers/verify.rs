@@ -102,14 +102,15 @@ pub(crate) const VERIFY_CORPUS_REQUIRED_API_FAMILIES: &[&str] = &[
 pub(crate) const RELEASE_MANIFEST_FILE: &str = "SHA256SUMS";
 pub(crate) const RELEASE_MANIFEST_SIGNATURE_FILE: &str = "SHA256SUMS.sig";
 
-pub(crate) struct ReleaseVerificationContext {
-    pub(crate) manifest: supply_chain::artifact_signing::ChecksumManifest,
-    pub(crate) artifacts: BTreeMap<String, Vec<u8>>,
-    pub(crate) detached_signatures: BTreeMap<String, Vec<u8>>,
-    pub(crate) key_ring: supply_chain::artifact_signing::KeyRing,
-    pub(crate) unlisted_artifacts: Vec<String>,
-    pub(crate) blocked_artifacts: BTreeMap<String, String>,
-    pub(crate) blocked_signatures: BTreeMap<String, String>,
+// A signed release can contain the executable itself. Match install.sh's
+// binary ceiling while keeping the smaller limits on metadata and keys.
+const MAX_RELEASE_ARTIFACT_BYTES: u64 = 512 << 20;
+
+struct ReleaseVerification {
+    key_id: String,
+    manifest_signature_ok: bool,
+    results: Vec<supply_chain::artifact_signing::ArtifactVerificationResult>,
+    unlisted_artifact_count: usize,
 }
 
 pub(crate) fn decode_signature_blob(raw: &[u8]) -> Vec<u8> {
@@ -585,7 +586,7 @@ pub(crate) fn decode_signature_blob(raw: &[u8]) -> Vec<u8> {
 
 pub(crate) enum ReleaseEntryState {
     Missing,
-    File,
+    File(u64),
     Blocked(String),
 }
 
@@ -640,7 +641,7 @@ pub(crate) fn inspect_release_entry_path(root: &Path, path: &Path) -> Result<Rel
     };
 
     if meta.is_file() {
-        Ok(ReleaseEntryState::File)
+        Ok(ReleaseEntryState::File(meta.len()))
     } else {
         Ok(ReleaseEntryState::Blocked(format!(
             "release entry is not a file: {}",
@@ -1248,11 +1249,24 @@ pub(crate) fn find_unlisted_artifacts(
     Ok(extras)
 }
 
-pub(crate) fn load_release_verification_context(
-    release_dir: &Path,
-    key_dir: &Path,
-) -> Result<ReleaseVerificationContext> {
-    use supply_chain::artifact_signing::{ChecksumManifest, KeyRing, verify_signature};
+// Metadata can refuse work, never establish success. Only a trusted
+// signature admits a payload beyond the ordinary manifest limit.
+fn release_artifact_size_error(actual: u64, declared: u64, trusted: bool) -> Option<String> {
+    if actual != declared {
+        Some(format!("size mismatch: expected {declared}, got {actual}"))
+    } else if actual > MAX_RELEASE_ARTIFACT_BYTES {
+        Some("release artifact exceeds the 512 MiB limit".into())
+    } else if !trusted && actual > MAX_MANIFEST_FILE_BYTES {
+        Some("manifest signature invalid".into())
+    } else {
+        None
+    }
+}
+
+fn verify_release_directory(release_dir: &Path, key_dir: &Path) -> Result<ReleaseVerification> {
+    use supply_chain::artifact_signing::{
+        ArtifactVerificationResult, ChecksumManifest, KeyRing, verify_signature,
+    };
 
     if !release_dir.is_dir() {
         anyhow::bail!(
@@ -1263,7 +1277,7 @@ pub(crate) fn load_release_verification_context(
 
     let manifest_path = release_dir.join(RELEASE_MANIFEST_FILE);
     match inspect_release_entry_path(release_dir, &manifest_path)? {
-        ReleaseEntryState::File => {}
+        ReleaseEntryState::File(_) => {}
         ReleaseEntryState::Missing => {
             anyhow::bail!("manifest {} is missing", manifest_path.display());
         }
@@ -1286,7 +1300,7 @@ pub(crate) fn load_release_verification_context(
 
     let manifest_signature_path = release_dir.join(RELEASE_MANIFEST_SIGNATURE_FILE);
     match inspect_release_entry_path(release_dir, &manifest_signature_path)? {
-        ReleaseEntryState::File => {}
+        ReleaseEntryState::File(_) => {}
         ReleaseEntryState::Missing => {
             anyhow::bail!(
                 "manifest signature {} is missing",
@@ -1329,64 +1343,87 @@ pub(crate) fn load_release_verification_context(
     }
     let canonical_manifest_payload =
         ChecksumManifest::signature_payload_from_canonical(&canonical_manifest);
-    if let Some(matched_key_id) = key_ids
-        .iter()
-        .find(|key_id| {
-            key_ring.get_key(key_id).is_some_and(|key| {
-                verify_signature(key, &canonical_manifest_payload, &manifest.signature).is_ok()
-            })
+    let matched_key_id = key_ids.into_iter().find(|key_id| {
+        key_ring.get_key(key_id).is_some_and(|key| {
+            verify_signature(key, &canonical_manifest_payload, &manifest.signature).is_ok()
         })
-        .cloned()
-    {
-        manifest.key_id = matched_key_id;
+    });
+    let manifest_signature_ok = matched_key_id.is_some();
+    if let Some(key_id) = matched_key_id {
+        manifest.key_id = key_id;
     }
 
-    let mut artifacts = BTreeMap::new();
-    let mut detached_signatures = BTreeMap::new();
-    let mut blocked_artifacts = BTreeMap::new();
-    let mut blocked_signatures = BTreeMap::new();
-    for artifact_name in manifest.entries.keys() {
+    // Drop each artifact after its own decision. A directory can contain
+    // releases for many platforms, but only one payload needs to be live.
+    let mut results = Vec::with_capacity(manifest.entries.len());
+    for (artifact_name, entry) in &manifest.entries {
+        let failed = |reason: String| ArtifactVerificationResult {
+            artifact_name: artifact_name.clone(),
+            passed: false,
+            key_id: manifest.key_id.0.clone(),
+            failure_reason: Some(reason),
+        };
         let artifact_path = release_dir.join(artifact_name);
-        match inspect_release_entry_path(release_dir, &artifact_path)? {
-            ReleaseEntryState::File => {
-                let artifact_bytes =
-                    crate::bounded_read(&artifact_path, MAX_MANIFEST_FILE_BYTES)
-                        .with_context(|| format!("failed reading {}", artifact_path.display()))?;
-                artifacts.insert(artifact_name.clone(), artifact_bytes);
+        let size = match inspect_release_entry_path(release_dir, &artifact_path)? {
+            ReleaseEntryState::File(size) => size,
+            ReleaseEntryState::Missing => {
+                results.push(failed("artifact missing".into()));
+                continue;
             }
-            ReleaseEntryState::Missing => {}
             ReleaseEntryState::Blocked(reason) => {
-                blocked_artifacts.insert(artifact_name.clone(), reason);
+                results.push(failed(reason));
+                continue;
             }
+        };
+        if let Some(reason) =
+            release_artifact_size_error(size, entry.size_bytes, manifest_signature_ok)
+        {
+            results.push(failed(reason));
+            continue;
         }
 
         let signature_path = release_dir.join(format!("{artifact_name}.sig"));
-        match inspect_release_entry_path(release_dir, &signature_path)? {
-            ReleaseEntryState::File => {
+        let signature = match inspect_release_entry_path(release_dir, &signature_path)? {
+            ReleaseEntryState::File(_) => {
                 let detached_bytes = crate::bounded_read(&signature_path, MAX_SIGNING_KEY_BYTES)
                     .with_context(|| format!("failed reading {}", signature_path.display()))?;
-                detached_signatures.insert(
-                    artifact_name.clone(),
-                    decode_signature_blob(&detached_bytes),
-                );
+                decode_signature_blob(&detached_bytes)
             }
-            ReleaseEntryState::Missing => {}
+            ReleaseEntryState::Missing => {
+                results.push(failed("detached signature missing".into()));
+                continue;
+            }
             ReleaseEntryState::Blocked(reason) => {
-                blocked_signatures.insert(artifact_name.clone(), reason);
+                results.push(failed(reason));
+                continue;
             }
-        }
+        };
+        let bytes = crate::bounded_read(&artifact_path, entry.size_bytes)
+            .with_context(|| format!("failed reading {}", artifact_path.display()))?;
+        results.push(manifest.verify_artifact(
+            artifact_name,
+            Some(&bytes),
+            Some(&signature),
+            &key_ring,
+        ));
     }
 
     let unlisted_artifacts = find_unlisted_artifacts(release_dir, &manifest)?;
-
-    Ok(ReleaseVerificationContext {
-        manifest,
-        artifacts,
-        detached_signatures,
-        key_ring,
-        unlisted_artifacts,
-        blocked_artifacts,
-        blocked_signatures,
+    let unlisted_artifact_count = unlisted_artifacts.len();
+    for artifact_name in unlisted_artifacts {
+        results.push(ArtifactVerificationResult {
+            artifact_name,
+            passed: false,
+            key_id: manifest.key_id.0.clone(),
+            failure_reason: Some("artifact present but not listed in SHA256SUMS".to_string()),
+        });
+    }
+    results.sort_by(|left, right| left.artifact_name.cmp(&right.artifact_name));
+    Ok(ReleaseVerification {
+        key_id: manifest.key_id.0,
+        manifest_signature_ok,
+        results,
+        unlisted_artifact_count,
     })
 }
 
@@ -1596,8 +1633,7 @@ pub(crate) fn handle_verify_source_graph(args: &VerifySourceGraphArgs) -> Result
 
 pub(crate) fn handle_verify_release(args: &VerifyReleaseArgs) -> Result<()> {
     use supply_chain::artifact_signing::{
-        ASV_002_VERIFICATION_OK, ASV_003_VERIFICATION_FAILED, ArtifactVerificationResult,
-        AuditLogEntry, verify_release,
+        ASV_002_VERIFICATION_OK, ASV_003_VERIFICATION_FAILED, AuditLogEntry,
     };
 
     if args.release_path.as_os_str().is_empty() {
@@ -1608,57 +1644,28 @@ pub(crate) fn handle_verify_release(args: &VerifyReleaseArgs) -> Result<()> {
     }
 
     let release_dir = &args.release_path;
-    let context = load_release_verification_context(release_dir, &args.key_dir)?;
-    let mut report = verify_release(
-        &context.manifest,
-        &context.artifacts,
-        &context.detached_signatures,
-        &context.key_ring,
-    );
-
-    for artifact_name in &context.unlisted_artifacts {
-        report.results.push(ArtifactVerificationResult {
-            artifact_name: artifact_name.clone(),
-            passed: false,
-            key_id: context.manifest.key_id.0.clone(),
-            failure_reason: Some("artifact present but not listed in SHA256SUMS".to_string()),
-        });
-    }
-
-    for row in &mut report.results {
-        if let Some(reason) = context.blocked_artifacts.get(&row.artifact_name)
-            && matches!(row.failure_reason.as_deref(), Some("artifact missing"))
-        {
-            row.failure_reason = Some(reason.clone());
-        }
-        if let Some(reason) = context.blocked_signatures.get(&row.artifact_name)
-            && matches!(
-                row.failure_reason.as_deref(),
-                Some("detached signature missing")
-            )
-        {
-            row.failure_reason = Some(reason.clone());
-        }
-    }
-
-    report
-        .results
-        .sort_by(|left, right| left.artifact_name.cmp(&right.artifact_name));
-
+    let report = verify_release_directory(release_dir, &args.key_dir)?;
     let overall_pass = report.manifest_signature_ok && report.results.iter().all(|row| row.passed);
     let result_rows = report
         .results
         .iter()
         .map(|row| {
-            // Log detailed error for internal audit trail
-            if let Some(detailed_reason) = &row.failure_reason
-                && !row.passed
-            {
+            if row.passed && report.manifest_signature_ok {
+                tracing::info!(
+                    event_code = ASV_002_VERIFICATION_OK,
+                    artifact = row.artifact_name,
+                    key_id = row.key_id,
+                    "Release artifact verified"
+                );
+            } else {
                 tracing::warn!(
                     event_code = ASV_003_VERIFICATION_FAILED,
                     artifact = row.artifact_name,
                     key_id = row.key_id,
-                    detailed_failure = detailed_reason,
+                    detailed_failure = row
+                        .failure_reason
+                        .as_deref()
+                        .unwrap_or("manifest signature invalid"),
                     "Release verification failed with detailed error"
                 );
             }
@@ -1686,7 +1693,7 @@ pub(crate) fn handle_verify_release(args: &VerifyReleaseArgs) -> Result<()> {
         "manifest_signature_ok": report.manifest_signature_ok,
         "results": result_rows,
         "overall_pass": overall_pass,
-        "unlisted_artifact_count": context.unlisted_artifacts.len(),
+        "unlisted_artifact_count": report.unlisted_artifact_count,
     });
 
     if args.json {
@@ -1716,13 +1723,14 @@ pub(crate) fn handle_verify_release(args: &VerifyReleaseArgs) -> Result<()> {
     } else {
         ASV_003_VERIFICATION_FAILED
     };
-    let _audit_log = AuditLogEntry::now(
+    let audit_log = AuditLogEntry::now(
         event_code,
         &release_dir.display().to_string(),
-        &context.manifest.key_id.0,
+        &report.key_id,
         "verify-release",
         if overall_pass { "passed" } else { "failed" },
     );
+    tracing::info!(event_code, audit = %audit_log.to_json(), "Release verification complete");
 
     if !overall_pass {
         if args.json {
@@ -2651,6 +2659,40 @@ pub(crate) fn dispatch_verify_command(sub: VerifyCommand) -> Result<()> {
 #[cfg(test)]
 mod verify_contract_tests {
     use super::*;
+
+    #[test]
+    fn release_artifacts_require_exact_lengths_and_trust_before_large_reads() {
+        let small = 5_u64 << 20;
+        let large = 512_u64 << 20;
+        for trusted in [false, true] {
+            for size in [0, small - 1, small] {
+                assert_eq!(release_artifact_size_error(size, size, trusted), None);
+            }
+            for size in [small + 1, large - 1, large] {
+                assert_eq!(
+                    release_artifact_size_error(size, size, trusted).as_deref(),
+                    (!trusted).then_some("manifest signature invalid")
+                );
+            }
+            for size in [large + 1, u64::MAX] {
+                assert_eq!(
+                    release_artifact_size_error(size, size, trusted).as_deref(),
+                    Some("release artifact exceeds the 512 MiB limit")
+                );
+            }
+            for (actual, declared) in [
+                (0, 1),
+                (small + 1, small),
+                (large, large + 1),
+                (u64::MAX, 0),
+            ] {
+                assert!(
+                    release_artifact_size_error(actual, declared, trusted)
+                        .is_some_and(|reason| reason.starts_with("size mismatch"))
+                );
+            }
+        }
+    }
 
     #[test]
     fn build_verify_output_uses_schema_registry_contract_version() {

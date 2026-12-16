@@ -551,6 +551,60 @@ pub fn signing_key_from_seed_hex(seed_hex: &str) -> Result<SigningKey, ArtifactS
 // Verification functions
 // ---------------------------------------------------------------------------
 
+impl ChecksumManifest {
+    /// Check a single listed payload against its size, digest and detached
+    /// signature. The caller must separately authenticate the manifest and
+    /// check for extra files before accepting the release. Borrowing one
+    /// payload lets directory verifiers discard it before opening the next.
+    pub fn verify_artifact(
+        &self,
+        name: &str,
+        content: Option<&[u8]>,
+        signature: Option<&[u8]>,
+        key_ring: &KeyRing,
+    ) -> ArtifactVerificationResult {
+        let failure_reason = match (self.entries.get(name), content) {
+            (None, _) => Some("unlisted artifact".to_string()),
+            (Some(entry), _) if entry.name != name => Some("manifest name mismatch".to_string()),
+            (_, None) => Some("artifact missing".to_string()),
+            (Some(entry), Some(bytes)) => {
+                let size = len_to_u64(bytes.len());
+                if size != entry.size_bytes {
+                    Some(format!(
+                        "size mismatch: expected {}, got {size}",
+                        entry.size_bytes
+                    ))
+                } else {
+                    let digest = sha256_hex(bytes);
+                    if !constant_time::ct_eq_bytes(digest.as_bytes(), entry.sha256.as_bytes()) {
+                        tracing::warn!(
+                            artifact_name = %name,
+                            expected_checksum = %entry.sha256,
+                            actual_checksum = %digest,
+                            "artifact verification failed due to checksum mismatch"
+                        );
+                        Some("checksum mismatch".to_string())
+                    } else {
+                        match (signature, key_ring.get_key(&self.key_id)) {
+                            (None, _) => Some("detached signature missing".to_string()),
+                            (Some(sig), Some(key)) if verify_signature(key, bytes, sig).is_ok() => {
+                                None
+                            }
+                            _ => Some("detached signature invalid".to_string()),
+                        }
+                    }
+                }
+            }
+        };
+        ArtifactVerificationResult {
+            artifact_name: name.to_string(),
+            passed: failure_reason.is_none(),
+            key_id: self.key_id.0.clone(),
+            failure_reason,
+        }
+    }
+}
+
 /// Verify an entire release directory given in-memory content, detached
 /// signatures, a manifest, and a key ring.
 ///
@@ -572,82 +626,19 @@ pub fn verify_release(
         None => false,
     };
 
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(manifest.entries.len());
 
     // 2. Check each manifest entry.
-    for (name, entry) in &manifest.entries {
-        let key_id_str = manifest.key_id.0.clone();
-        match artifacts.get(name) {
-            None => {
-                results.push(ArtifactVerificationResult {
-                    artifact_name: name.clone(),
-                    passed: false,
-                    key_id: key_id_str,
-                    failure_reason: Some("artifact missing".into()),
-                });
-            }
-            Some(content) => {
-                let actual_hash = sha256_hex(content);
-                let actual_size = len_to_u64(content.len());
-                if actual_size != entry.size_bytes {
-                    results.push(ArtifactVerificationResult {
-                        artifact_name: name.clone(),
-                        passed: false,
-                        key_id: key_id_str,
-                        failure_reason: Some(format!(
-                            "size mismatch: expected {}, got {}",
-                            entry.size_bytes, actual_size
-                        )),
-                    });
-                } else if !constant_time::ct_eq_bytes(
-                    actual_hash.as_bytes(),
-                    entry.sha256.as_bytes(),
-                ) {
-                    tracing::warn!(
-                        artifact_name = %name,
-                        expected_checksum = %entry.sha256,
-                        actual_checksum = %actual_hash,
-                        "artifact verification failed due to checksum mismatch"
-                    );
-                    results.push(ArtifactVerificationResult {
-                        artifact_name: name.clone(),
-                        passed: false,
-                        key_id: key_id_str,
-                        failure_reason: Some("checksum mismatch".to_string()),
-                    });
-                } else {
-                    // Every manifest-listed artifact must carry a detached
-                    // signature; otherwise a checksum-only substitution slips
-                    // through as valid.
-                    let signature_failure = match detached_sigs.get(name) {
-                        Some(sig) => match key_ring.get_key(&manifest.key_id) {
-                            Some(vk) if verify_signature(vk, content, sig).is_ok() => None,
-                            Some(_) | None => Some("detached signature invalid"),
-                        },
-                        None => Some("detached signature missing"),
-                    };
-
-                    if let Some(reason) = signature_failure {
-                        results.push(ArtifactVerificationResult {
-                            artifact_name: name.clone(),
-                            passed: false,
-                            key_id: key_id_str,
-                            failure_reason: Some(reason.into()),
-                        });
-                    } else {
-                        results.push(ArtifactVerificationResult {
-                            artifact_name: name.clone(),
-                            passed: true,
-                            key_id: key_id_str,
-                            failure_reason: None,
-                        });
-                    }
-                }
-            }
-        }
+    for name in manifest.entries.keys() {
+        results.push(manifest.verify_artifact(
+            name,
+            artifacts.get(name).map(Vec::as_slice),
+            detached_sigs.get(name).map(Vec::as_slice),
+            key_ring,
+        ));
     }
 
-    // 4. Check for unlisted artifacts.
+    // 3. Check for unlisted artifacts.
     for name in artifacts.keys() {
         if !manifest.entries.contains_key(name) {
             results.push(ArtifactVerificationResult {
@@ -1101,6 +1092,29 @@ mod tests {
         assert!(report.overall_pass);
         assert_eq!(report.results.len(), 1);
         assert!(report.results[0].passed);
+    }
+
+    #[test]
+    fn signed_manifest_names_cannot_be_rekeyed_in_memory() {
+        let (sk, _vk, ring) = setup_keys();
+        let content = b"release binary";
+        let mut manifest = build_and_sign_manifest(&[("original", content)], &sk);
+        let entry = manifest.entries.remove("original").expect("signed entry");
+        manifest.entries.insert("alias".to_owned(), entry);
+        let artifacts = BTreeMap::from([("alias".to_owned(), content.to_vec())]);
+        let signatures = BTreeMap::from([("alias".to_owned(), sign_artifact(&sk, content))]);
+        let report = verify_release(&manifest, &artifacts, &signatures, &ring);
+        // The signed bytes still describe "original", even with a valid
+        // detached signature for these bytes under a different map key.
+        assert!(report.manifest_signature_ok);
+        assert!(!report.overall_pass);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].artifact_name, "alias");
+        assert!(!report.results[0].passed);
+        assert_eq!(
+            report.results[0].failure_reason.as_deref(),
+            Some("manifest name mismatch")
+        );
     }
 
     #[test]
@@ -2109,7 +2123,6 @@ mod artifact_signing_boundary_negative_tests {
         demo_signing_key_2, len_to_u64, push_bounded, sha256_hex, sign_bytes, verify_signature,
         verify_threshold,
     };
-    use ed25519_dalek::{SigningKey, VerifyingKey};
     use sha2::{Digest, Sha256};
 
     #[test]

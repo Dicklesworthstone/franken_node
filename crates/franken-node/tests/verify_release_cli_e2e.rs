@@ -1961,6 +1961,108 @@ fn verify_release_succeeds_with_hex_encoded_signatures_and_key_dir() {
 }
 
 #[test]
+fn verify_release_checks_large_signed_payload_and_small_neighbor_independently() {
+    let temp = TempDir::new().expect("temp dir");
+    let release = temp.path().join("release");
+    let keys = temp.path().join("keys");
+    std::fs::create_dir(&release).expect("release dir");
+    let large = vec![0x5a; (5 << 20) + 1];
+    write_signed_release_fixture(&release, &[("z.txt", b"small"), ("a.tar.xz", &large)]);
+    write_release_key_dir(&keys);
+    let verify = |success: bool| {
+        let output = run_cli(&[
+            "verify",
+            "release",
+            release.to_str().unwrap(),
+            "--key-dir",
+            keys.to_str().unwrap(),
+            "--json",
+        ]);
+        let payload = parse_json_stdout(&output);
+        assert_eq!(output.status.success(), success, "{payload}");
+        assert_eq!(payload["overall_pass"], success);
+        assert_eq!(payload["manifest_signature_ok"], true);
+        assert_eq!(payload["unlisted_artifact_count"], 0);
+        let rows = payload["results"].as_array().expect("two artifact reports");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["artifact_name"], "a.tar.xz");
+        assert_eq!(rows[0]["passed"], success);
+        assert_eq!(rows[0]["failure_reason"].is_null(), success);
+        assert_eq!(rows[1]["artifact_name"], "z.txt");
+        assert_eq!(rows[1]["passed"], true);
+        assert!(rows.iter().all(|row| row["key_id"] == "d71b59ff094a2868"));
+        if !success {
+            assert_eq!(rows[0]["failure_reason"], "verification failed");
+        }
+    };
+    verify(true);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(release.join("a.tar.xz"))
+        .expect("signed payload");
+    file.set_len((5 << 20) + 2).expect("extend by one byte");
+    verify(false);
+}
+
+#[test]
+fn verify_release_bounds_signed_sparse_payload_and_unsigned_manifest_separately() {
+    let temp = TempDir::new().expect("temp dir");
+    let release = temp.path().join("release");
+    let keys = temp.path().join("keys");
+    std::fs::create_dir(&release).expect("release dir");
+    write_release_key_dir(&keys);
+    let oversized = (512_u64 << 20) + 1;
+    let signer = fixture_artifact_signing_key(b"current");
+    let mut manifest = build_and_sign_manifest(&[("payload", b"")], &signer);
+    manifest.entries.get_mut("payload").unwrap().size_bytes = oversized;
+    let signature = sign_artifact(&signer, &manifest.canonical_signature_payload());
+    let sums = release.join("SHA256SUMS");
+    std::fs::write(&sums, manifest.canonical_bytes()).expect("signed sums");
+    std::fs::write(release.join("SHA256SUMS.sig"), hex::encode(signature)).unwrap();
+    std::fs::File::create(release.join("payload"))
+        .unwrap()
+        .set_len(oversized)
+        .expect("sparse oversized payload");
+    let rejected = || {
+        let output = run_cli(&[
+            "verify",
+            "release",
+            release.to_str().unwrap(),
+            "--key-dir",
+            keys.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(!output.status.success());
+        parse_json_stdout(&output)
+    };
+    let report = rejected();
+    assert_eq!(report["manifest_signature_ok"], true);
+    assert_eq!(report["overall_pass"], false);
+    assert_eq!(report["results"][0]["passed"], false);
+    assert_eq!(
+        report["results"][0]["failure_reason"],
+        "release artifact exceeds the 512 MiB limit"
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&sums)
+        .unwrap()
+        .set_len((5 << 20) + 1)
+        .expect("oversized manifest");
+    let error = rejected();
+    assert_eq!(
+        error["schema_version"],
+        "franken-node/verify-release-error-cli/v1"
+    );
+    assert_eq!(error["ok"], false);
+    let message = error["error"].as_str().expect("manifest error");
+    assert!(
+        message.contains("SHA256SUMS") && message.contains("5242880"),
+        "{message}"
+    );
+}
+
+#[test]
 fn verify_release_success_json_matches_snapshot() {
     let temp = TempDir::new().expect("temp dir");
     let release_dir = temp.path().join("release");

@@ -36,8 +36,17 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def test_offline_release_first_run_and_receipt(tmp_path):
+@pytest.fixture(scope="module")
+def packaged_runtime(tmp_path_factory):
     binary = release_binary("release-local")
+    archive = tmp_path_factory.mktemp("package") / "franken-node.tar.xz"
+    with tarfile.open(archive, "x:xz", preset=0) as bundle:
+        bundle.add(binary, arcname="bin/franken-node")
+    return binary, archive
+
+
+def test_offline_release_first_run_and_receipt(tmp_path, packaged_runtime):
+    binary, archive = packaged_runtime
     home = tmp_path / "home"
     project = tmp_path / "order report"
     home.mkdir()
@@ -54,9 +63,6 @@ def test_offline_release_first_run_and_receipt(tmp_path):
             args, cwd=project, env=env, capture_output=True, text=True, timeout=60
         )
 
-    archive = tmp_path / "franken-node.tar.xz"
-    with tarfile.open(archive, "x:xz", preset=0) as bundle:
-        bundle.add(binary, arcname="bin/franken-node")
     digest = sha256(archive)
     sidecar = archive.with_suffix(".xz.sha256")
     installer = ["bash", ROOT / "install.sh", "--offline", archive, "--verify", "--no-gum"]
@@ -101,6 +107,75 @@ def test_offline_release_first_run_and_receipt(tmp_path):
     assert saved == report["receipt"]
     assert saved["runtime_used"] == "franken_engine"
     assert saved["exit_code"] == 0
+
+
+def test_verify_signed_release_archive_and_reject_changed_bytes(tmp_path, packaged_runtime):
+    ed25519 = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    binary, archive = packaged_runtime
+    release = tmp_path / "release"
+    keys = tmp_path / "trusted"
+    rotated = tmp_path / "rotated"
+    for folder in (release, keys, rotated):
+        folder.mkdir()
+
+    def public_key(folder, key):
+        public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        (folder / "release.pub").write_text(public.hex())
+        return public
+
+    def frame(domain, content):
+        return domain + len(content).to_bytes(8, "little") + content
+
+    signer = ed25519.Ed25519PrivateKey.generate()
+    public = public_key(keys, signer)
+    public_key(rotated, ed25519.Ed25519PrivateKey.generate())
+    key_id = hashlib.sha256(frame(b"artifact_signing_keyid_v1:", public)).hexdigest()[:16]
+    target = release / archive.name
+    shutil.copyfile(archive, target)
+    payload = target.read_bytes()
+    digest = hashlib.sha256(b"artifact_signing_hash_v1:" + len(payload).to_bytes(8, "little"))
+    digest.update(payload)
+    manifest = f"{digest.hexdigest()}  {target.name}  {len(payload)}\n".encode()
+    (release / "SHA256SUMS").write_bytes(manifest)
+    manifest_signature = signer.sign(frame(b"release_manifest_v1:", manifest))
+    (release / "SHA256SUMS.sig").write_text(manifest_signature.hex())
+    detached = release / f"{target.name}.sig"
+    detached.write_text(signer.sign(payload).hex())
+    del payload
+
+    def verify(key_dir, expected):
+        result = subprocess.run(
+            [binary, "verify", "release", release, "--key-dir", key_dir, "--json"],
+            cwd=tmp_path, text=True, capture_output=True, timeout=60,
+        )
+        assert (result.returncode == 0) is expected, result.stdout + result.stderr
+        report = json.loads(result.stdout)
+        assert report["schema_version"] == "franken-node/verify-release-cli/v1", report
+        assert report["overall_pass"] is expected
+        assert report["unlisted_artifact_count"] == 0
+        (row,) = report["results"]
+        assert row["artifact_name"] == target.name
+        assert row["passed"] is expected
+        assert (row["failure_reason"] is None) is expected
+        return report["manifest_signature_ok"], row["key_id"]
+
+    assert verify(keys, True) == (True, key_id)
+    assert verify(rotated, False)[0] is False
+    # Keep the canonical manifest valid and isolate each failure. The first
+    # signs the wrong content. The second keeps the size and both signatures.
+    signature = detached.read_text()
+    detached.write_text(signer.sign(manifest).hex())
+    assert verify(keys, False) == (True, key_id)
+    detached.write_text(signature)
+    with target.open("r+b") as output:
+        offset = target.stat().st_size // 2
+        output.seek(offset)
+        byte = output.read(1)[0]
+        output.seek(offset)
+        output.write(bytes([byte ^ 1]))
+    assert verify(keys, False) == (True, key_id)
 
 
 def test_live_triad_signed_report_and_independent_replay(tmp_path):

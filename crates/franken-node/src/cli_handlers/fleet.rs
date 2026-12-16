@@ -2987,8 +2987,6 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
 mod fleet_command_tests {
     use super::*;
     use crate::api::fleet_quarantine::{ConvergencePhase, ConvergenceState, DecisionReceipt};
-    #[cfg(feature = "control-plane")]
-    use crate::api::fleet_quarantine::{RevocationScope, RevocationSeverity};
 
     #[test]
     fn fleet_cli_identity_has_operator_and_admin_roles() {

@@ -14,7 +14,7 @@ distributable artifact.
 
 ### 2.1 Individual Artifact Signing
 
-1. For each release artifact, compute its SHA-256 checksum.
+1. For each release artifact, compute the framed SHA-256 checksum in section 4.
 2. Sign the artifact bytes with the current Ed25519 signing key.
 3. Write the detached signature to `<artifact>.sig`.
 4. Emit audit log entry with event code `ASV-001`.
@@ -22,9 +22,10 @@ distributable artifact.
 ### 2.2 Manifest Generation
 
 1. Collect all artifacts and their SHA-256 checksums.
-2. Write `SHA256SUMS` in canonical format: `<sha256>  <name>  <size>\n`,
-   entries sorted lexicographically by filename.
-3. Sign the canonical manifest bytes with the current Ed25519 signing key.
+2. Write `SHA256SUMS` in the canonical format in section 4.
+3. Sign `release_manifest_v1:` followed by the canonical manifest byte
+   length (unsigned 64-bit little-endian) and the canonical manifest bytes
+   with the current Ed25519 signing key.
 4. Write the manifest signature to `SHA256SUMS.sig`.
 
 ### 2.3 Threshold Signing (when configured)
@@ -50,8 +51,9 @@ distributable artifact.
 
 ### 3.2 Key ID Derivation
 
-A key ID is the first 8 bytes of the SHA-256 hash of the 32-byte Ed25519
-public key, hex-encoded (16 characters).
+A key ID is the first 8 bytes of SHA-256, hex-encoded (16 characters).
+Hash the ASCII prefix `artifact_signing_keyid_v1:`, the public key length
+(unsigned 64-bit little-endian), then the 32 raw Ed25519 public key bytes.
 
 ### 3.3 Key Rotation
 
@@ -77,7 +79,9 @@ If a key is compromised:
 <sha256-hex>  <filename>  <size-bytes>
 ```
 
-- SHA-256 hex: 64 lowercase hex characters.
+- Use 64 lowercase hex characters for the SHA-256 digest. Hash the ASCII
+  prefix `artifact_signing_hash_v1:`, the file length (unsigned 64-bit
+  little-endian), then the file bytes. A plain file digest is incompatible.
 - Two-space separator between fields.
 - Filename: relative path within the release directory.
 - Size: decimal byte count.
@@ -86,26 +90,30 @@ If a key is compromised:
 
 ## 5. Verification Protocol
 
-`franken-node verify release <path>` performs:
+Run `franken-node verify release <path> --key-dir <trusted-keys> --json`.
 
-1. **Manifest signature check**: Load `SHA256SUMS` and `SHA256SUMS.sig`.
-   Verify the signature against the key ring. Fail if invalid.
-2. **Checksum verification**: For each entry in the manifest, compute
-   SHA-256 of the corresponding file. Fail if any hash mismatches.
-3. **Individual signature check**: For each artifact with a `.sig` file,
-   verify the detached Ed25519 signature. Fail if any is invalid.
-4. **Output**: Structured JSON with:
-   - `manifest_signature_ok`: boolean.
-   - `results`: array of per-artifact `{ artifact_name, passed, key_id, failure_reason }`.
-   - `overall_pass`: boolean (true only if all checks pass).
-5. **Exit code**: 0 on full success, non-zero on any failure.
-6. **Audit**: Emit `ASV-002` for each passing artifact, `ASV-003` for each failure.
+1. Check that the nonempty `SHA256SUMS` is canonical and verify
+   `SHA256SUMS.sig` against the trusted keys. Limit the manifest to 5 MiB
+   and each key or signature file to 64 KiB.
+2. Check each regular file against its declared size before reading it.
+   Read at most one artifact into memory at a time. Only an authenticated
+   manifest may authorize a read above 5 MiB. The maximum is 512 MiB per
+   artifact, inclusive. The separate distribution size budgets in
+   `packaging/profiles.toml` still apply.
+3. Verify the actual byte count, the checksum in section 4 and a required
+   detached Ed25519 signature over the raw artifact using the same key that
+   signed the manifest. Reject missing or unlisted files and symlink entries.
+4. Report `manifest_signature_ok`, `unlisted_artifact_count`, `overall_pass`
+   and `results` with each artifact's name, pass status, key ID and failure
+   reason. A passing row cannot override a failed manifest signature.
+5. Exit zero only on full success. Emit `ASV-002` for authenticated passing
+   artifacts and `ASV-003` for failures through structured tracing.
 
 ## 6. CI Release Gate
 
 The release pipeline MUST:
 
-1. Run `franken-node verify release <staging-dir>` against the staged release.
+1. Run `franken-node verify release <staging-dir> --key-dir <trusted-keys> --json` against the staged release.
 2. Block publication if the command exits non-zero.
 3. Record the verification report as a CI artifact.
 
