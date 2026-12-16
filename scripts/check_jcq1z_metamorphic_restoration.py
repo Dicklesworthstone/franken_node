@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Guard bd-jcq1z legacy test restoration debt.
 
-bd-jcq1z closed by quarantining unported real-service/metamorphic test drafts
-after they caused a large compile failure. This checker keeps that quarantine
-truthful: the files must stay source-only and excluded from live-code scanning
-until bd-jcq1z.2 ports or replaces them with registered, passing Cargo targets.
+Six original drafts remain quarantined. The connector stress suite returned
+to Cargo in daf3260f2, alongside the four replacement targets. Check actual
+Cargo registration and scan coverage here. Execution requires a Rust runner.
 """
 
 from __future__ import annotations
@@ -13,6 +12,8 @@ import argparse
 import json
 import os
 import sys
+import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,6 +39,15 @@ LEGACY_TEST_FILES = (
     "crates/franken-node/tests/integration_vef_receipt_chain_real_service.rs",
     "crates/franken-node/tests/vef_receipt_real_service_integration.rs",
 )
+
+RESTORED_STRESS = "crates/franken-node/tests/integration_connector_lifecycle_stress.rs"
+LIVE_TARGETS = {
+    "integration_connector_lifecycle_stress": ["control-plane"],
+    "connector_jcq1z_lifecycle_stress": ["control-plane"],
+    "remote_cap_jcq1z_real_enforcement": ["remote-ops"],
+    "session_auth_jcq1z_real_service": ["test-support"],
+    "vef_receipt_jcq1z_real_service": [],
+}
 
 REPLACEMENT_BEADS = (
     {
@@ -96,9 +106,55 @@ def _crate_test_path(rel_path: str) -> str:
     return rel_path[len(prefix):]
 
 
-def _cargo_registers_path(cargo_toml: str, rel_path: str) -> bool:
-    crate_path = _crate_test_path(rel_path)
-    return f'path = "{crate_path}"' in cargo_toml
+def _cargo_targets(crate: Path, manifest: dict) -> list[tuple[str, dict, Path]]:
+    targets = []
+    for kind in ("lib", "bin", "test", "example", "bench"):
+        entries = manifest.get(kind, [])
+        if kind == "lib" and isinstance(entries, dict):
+            entries = [entries]
+        if not isinstance(entries, list):
+            raise ValueError(f"invalid {kind} target list")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid {kind} entry")
+            source = entry.get("path")
+            if source is None and kind == "test" and isinstance(entry.get("name"), str):
+                source = f"tests/{entry['name']}.rs"
+            if source is not None:
+                if not isinstance(source, str) or not source:
+                    raise ValueError(f"invalid {kind} path")
+                targets.append((kind, entry, (crate / source).resolve()))
+    return targets
+
+
+def _excluded(rel_path: str, patterns: set[str]) -> bool:
+    path = Path(rel_path)
+    return any(
+        fnmatchcase(str(candidate), pattern.strip("/"))
+        or fnmatchcase(candidate.name, pattern)
+        for pattern in patterns
+        for candidate in (path, *path.parents)
+    )
+
+
+def _live_target_matches(targets: list[tuple[str, dict, Path]], source: Path,
+                         name: str, required: list[str]) -> bool:
+    matches = [
+        (kind, target, resolved)
+        for kind, target, resolved in targets
+        if resolved == source or (kind == "test" and target.get("name") == name)
+    ]
+    if len(matches) != 1:
+        return False
+    kind, target, resolved = matches[0]
+    return (
+        kind == "test"
+        and resolved == source
+        and target.get("name") == name
+        and target.get("test", True) is True
+        and target.get("harness", True) is True
+        and target.get("required-features", []) == required
+    )
 
 
 def _dependency_ids(bead: dict[str, object]) -> set[str]:
@@ -219,7 +275,12 @@ def check_follow_up_bead(root: Path = ROOT) -> list[dict[str, object]]:
 
 
 def check_legacy_test_quarantine(root: Path = ROOT) -> list[dict[str, object]]:
-    cargo_toml = _read(root / "crates/franken-node/Cargo.toml")
+    crate = root / "crates/franken-node"
+    try:
+        manifest = tomllib.loads(_read(crate / "Cargo.toml"))
+        targets = _cargo_targets(crate, manifest)
+    except (ValueError, OSError, RuntimeError) as error:
+        return [_check("read Cargo test targets", False, str(error))]
     ubsignore_entries = {
         line.strip()
         for line in _read(root / ".ubsignore").splitlines()
@@ -228,27 +289,49 @@ def check_legacy_test_quarantine(root: Path = ROOT) -> list[dict[str, object]]:
     checks: list[dict[str, object]] = [
         _check(
             "crate disables automatic test discovery",
-            "autotests = false" in cargo_toml,
+            isinstance(manifest.get("package"), dict)
+            and manifest["package"].get("autotests") is False,
             "autotests=false prevents source-only drafts from compiling implicitly",
         )
     ]
 
+    registered_sources = {source for _, _, source in targets}
     for rel_path in LEGACY_TEST_FILES:
         path = root / rel_path
         checks.append(_check(
             f"legacy test exists: {rel_path}",
-            path.exists(),
+            path.is_file(),
             rel_path,
         ))
+        if rel_path == RESTORED_STRESS:
+            continue  # Checked as a mandatory registered and scanned target below.
         checks.append(_check(
             f"legacy test not registered in Cargo: {rel_path}",
-            not _cargo_registers_path(cargo_toml, rel_path),
+            path.resolve() not in registered_sources,
             _crate_test_path(rel_path),
         ))
         checks.append(_check(
             f"legacy test excluded from UBS live-code scan: {rel_path}",
             rel_path in ubsignore_entries,
             ".ubsignore exact quarantine entry",
+        ))
+
+    features = manifest.get("features", {})
+    for name, required in LIVE_TARGETS.items():
+        rel_path = f"crates/franken-node/tests/{name}.rs"
+        path = root / rel_path
+        checks.append(_check(
+            f"live Cargo test target: {name}",
+            path.is_file()
+            and _live_target_matches(targets, path.resolve(), name, required)
+            and isinstance(features, dict)
+            and all(isinstance(features.get(feature), list) for feature in required),
+            f"{rel_path} required-features={required!r}",
+        ))
+        checks.append(_check(
+            f"live test included in UBS scan: {rel_path}",
+            not _excluded(rel_path, ubsignore_entries),
+            ".ubsignore",
         ))
 
     return checks
