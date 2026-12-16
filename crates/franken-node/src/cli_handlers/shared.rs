@@ -321,6 +321,32 @@ pub(crate) struct ReceiptExportContext {
     pub(crate) signing_material: Ed25519SigningMaterial,
 }
 
+impl ReceiptExportContext {
+    /// The atomic writer replaces the destination. Keep it separate from
+    /// the material the receipt is supposed to attest to or be verified by.
+    pub(crate) fn protect(&self, source: &Path) -> Result<()> {
+        let protected = match source.canonicalize() {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::path::absolute(source)?,
+            Err(err) => return Err(err.into()),
+        };
+        for path in [&self.receipt_out, &self.receipt_summary_out]
+            .into_iter()
+            .flatten()
+        {
+            // Preflight rejects symlink components, including dangling links.
+            let destination = std::path::absolute(path)?;
+            anyhow::ensure!(
+                !destination.starts_with(&protected) && !protected.starts_with(&destination),
+                "receipt destination {} overlaps protected path {}",
+                path.display(),
+                source.display(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct RunPackageDependency {
     pub(crate) dependency_name: String,
@@ -1600,46 +1626,53 @@ pub(crate) fn prepare_receipt_export_context(
 
     let signing_material = load_receipt_signing_material(cli_override)?
         .ok_or_else(missing_receipt_signing_key_error)?;
+    security::decision_receipt::validate_receipt_export_paths(receipt_out, receipt_summary_out)?;
 
-    Ok(Some(ReceiptExportContext {
+    let context = ReceiptExportContext {
         receipt_out: receipt_out.map(Path::to_path_buf),
         receipt_summary_out: receipt_summary_out.map(Path::to_path_buf),
         signing_material,
-    }))
+    };
+    context.protect(&context.signing_material.path)?;
+    // The registry, fleet transport and evidence ledger each have multiple
+    // authority files, including sidecars created during the decision.
+    context.protect(Path::new(".franken-node/state"))?;
+    context.protect(Path::new(".franken-node/keys"))?;
+    context.protect(Path::new("franken_node.toml"))?;
+    Ok(Some(context))
 }
 
-/// Export signed receipts using pre-validated context.
-///
-/// This function takes a `ReceiptExportContext` which guarantees signing material
-/// is available. The type system enforces the sign-or-fail contract: callers must
-/// obtain a `ReceiptExportContext` via `prepare_receipt_export_context`, which
-/// fails immediately if signing material cannot be loaded.
+/// Commit to the semantic request and the same result returned by `--json`,
+/// including for human output. Export paths and key material stay out of both
+/// hashes. An approved receipt records the completed operator action.
 pub(crate) fn export_signed_receipts(
     action_name: &str,
     actor_identity: &str,
     rationale: &str,
+    request: &impl Serialize,
+    result: &impl Serialize,
+    evidence_refs: Vec<String>,
     ctx: &ReceiptExportContext,
 ) -> Result<()> {
     let mut chain = Vec::new();
-
+    anyhow::ensure!(
+        !evidence_refs.is_empty(),
+        "receipt requires decision evidence"
+    );
     let receipt = Receipt::new(
         action_name,
         actor_identity,
         "franken-node", // audience binding
-        &serde_json::json!({
-            "command": action_name,
-            "actor": actor_identity,
-        }),
-        &serde_json::json!({
-            "status": "accepted",
-            "receipt_exported": true,
-        }),
+        request,
+        result,
         Decision::Approved,
         rationale,
-        vec!["ledger:pending-10.14".to_string()],
+        evidence_refs,
         vec!["policy.rule.high-impact-receipt".to_string()],
         0.93,
-        "franken-node trust sync --force",
+        // A trust refresh cannot undo a revocation, release containment or
+        // retract a bundle. None of these actions has an automatic rollback.
+        "",
     )?;
     let signed = append_signed_receipt(&mut chain, receipt, &ctx.signing_material.signing_key)?;
 

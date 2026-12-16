@@ -1193,6 +1193,12 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
             ),
         );
     }
+    let output_path = incident_bundle_output_path(&args.id);
+    if let Some(ctx) = &receipt_export_ctx
+        && let Err(err) = ctx.protect(&evidence_path).and_then(|()| ctx.protect(&output_path))
+    {
+        return incident_fail("incident.bundle", args.json, err);
+    }
     let (mut evidence, source_authority) =
         match read_incident_bundle_evidence(&evidence_path, &args.id, args.evidence_path.is_some())
         {
@@ -1242,8 +1248,13 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
         }
     }
 
-    let replay_signing_material =
-        match load_receipt_signing_material(args.receipt_signing_key.as_deref()) {
+    // When exporting both, sign the bundle and its receipt with the same
+    // loaded key even if a key rotation happens while gathering evidence.
+    let bundle_key;
+    let replay_signing_material = if let Some(ctx) = &receipt_export_ctx {
+        &ctx.signing_material
+    } else {
+        bundle_key = match load_receipt_signing_material(args.receipt_signing_key.as_deref()) {
             Ok(Some(material)) => material,
             Ok(None) => {
                 return incident_fail(
@@ -1254,6 +1265,8 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
             }
             Err(err) => return incident_fail("incident.bundle", args.json, err),
         };
+        &bundle_key
+    };
     let replay_bundle_signing_material = ReplayBundleSigningMaterial {
         signing_key: &replay_signing_material.signing_key,
         key_source: replay_signing_material.source,
@@ -1264,7 +1277,7 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
     {
         return incident_fail("incident.bundle", args.json, err);
     }
-    let trusted_key_id = signing_material_key_id(&replay_signing_material);
+    let trusted_key_id = signing_material_key_id(replay_signing_material);
 
     // Validate the original statement independently of the export signature,
     // including its receipt, ledger, timeline and captured-input bindings.
@@ -1300,7 +1313,6 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
         None
     };
 
-    let output_path = incident_bundle_output_path(&args.id);
     if let Err(err) = write_bundle_to_path_with_trusted_key(&bundle, &output_path, &trusted_key_id)
         .with_context(|| {
             format!(
@@ -1312,17 +1324,7 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
         return incident_fail("incident.bundle", args.json, err);
     }
 
-    if let Some(ref ctx) = receipt_export_ctx
-        && let Err(err) = export_signed_receipts(
-            "incident_bundle",
-            "incident-control-plane",
-            "Incident bundle receipt export for deterministic replay evidence",
-            ctx,
-        )
-    {
-        return incident_fail("incident.bundle", args.json, err);
-    }
-    if args.json {
+    if args.json || receipt_export_ctx.is_some() {
         let payload = serde_json::json!({
             "command": "incident.bundle",
             "schema_version": "incident-bundle-cli-v1",
@@ -1338,8 +1340,33 @@ pub(crate) fn handle_incident_bundle_command(args: &cli::IncidentBundleArgs) -> 
             "integrity_hash": bundle.integrity_hash,
             "timeline_event_count": bundle.timeline.len(),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-    } else {
+        if let Some(ref ctx) = receipt_export_ctx
+            && let Err(err) = export_signed_receipts(
+                "incident_bundle",
+                "incident-control-plane",
+                "Wrote the signed incident replay bundle",
+                &serde_json::json!({
+                    "command": "incident.bundle",
+                    "incident_id": args.id,
+                    "verify": args.verify,
+                    "evidence_path": evidence_path.display().to_string(),
+                }),
+                &payload,
+                vec![format!("replay-bundle:sha256:{}", bundle.integrity_hash)],
+                ctx,
+            )
+        {
+            return incident_fail(
+                "incident.bundle",
+                args.json,
+                err.context("incident bundle written but receipt export failed"),
+            );
+        }
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+    }
+    if !args.json {
         eprintln!(
             "incident bundle written: {} evidence={}",
             output_path.display(),

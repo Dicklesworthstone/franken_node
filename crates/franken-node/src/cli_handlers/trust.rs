@@ -879,7 +879,7 @@ pub(crate) fn handle_trust_release_command(args: &cli::TrustReleaseArgs) -> Resu
     record.release_operator = Some(args.operator_id.clone());
     record.release_reason = Some(args.reason.clone());
     persist_sentinel_quarantine_record(&record_path, &record)?;
-    record_trust_decision_evidence(
+    let _ = record_trust_decision_evidence(
         &project_ledger_dir(project_root),
         &format!("trust-release:{app_content_hash}:{released_at}"),
         observability::evidence_ledger::DecisionKind::Release,
@@ -967,7 +967,7 @@ pub(crate) fn handle_trust_artifact_release(
         .iter()
         .filter(|card| matches!(card.revocation_status, RevocationStatus::Revoked { .. }))
         .count();
-    record_trust_decision_evidence(
+    let _ = record_trust_decision_evidence(
         &project_ledger_dir(Path::new(".")),
         &operation_id,
         observability::evidence_ledger::DecisionKind::Release,
@@ -1200,11 +1200,26 @@ pub(crate) fn resolve_trust_execution_revocation_target(
     Ok(None)
 }
 
+/// The project ledger can have a different signer from an explicit export
+/// key, or no signer at all. Only refer to an entry the writer committed.
+fn trust_receipt_evidence(
+    primary: String,
+    entry: Option<observability::evidence_ledger::EvidenceEntry>,
+) -> Vec<String> {
+    let mut refs = vec![primary];
+    if let Some(entry) = entry {
+        let hash = observability::evidence_ledger::evidence_entry_hash_hex(&entry);
+        refs.push(format!("ledger:sha256:{hash}"));
+    }
+    refs
+}
+
 pub(crate) fn revoke_execution_authority_for_trust_command(
     state: &mut TrustCardCliRegistryState,
     target: supply_chain::trust_card::ExecutionRevocationTarget,
     now_secs: u64,
     json: bool,
+    export: Option<&crate::ReceiptExportContext>,
 ) -> Result<()> {
     let revocation = state.registry.revoke_execution_authority(
         target,
@@ -1214,7 +1229,7 @@ pub(crate) fn revoke_execution_authority_for_trust_command(
     persist_trust_card_cli_registry(state)?;
     let target_hash =
         supply_chain::registry_artifact::artifact_sha256(&serde_json::to_vec(&revocation.target)?);
-    record_trust_decision_evidence(
+    let entry = record_trust_decision_evidence(
         &project_ledger_dir(Path::new(".")),
         &format!(
             "trust-revoke-authority:{target_hash}:{}",
@@ -1234,6 +1249,18 @@ pub(crate) fn revoke_execution_authority_for_trust_command(
         "revoked": true,
         "revocation": &revocation,
     });
+    if let Some(ctx) = export {
+        export_signed_receipts(
+            "revocation",
+            "trust-control-plane",
+            "Revoked execution authority in the project registry",
+            &serde_json::json!({"command": "trust.revoke", "target": &revocation.target}),
+            &report,
+            trust_receipt_evidence(format!("execution-target:{target_hash}"), entry),
+            ctx,
+        )
+        .context("execution authority revoked but receipt export failed")?;
+    }
     emit_json_or_human(&report, json, || {
         format!(
             "execution authority revoked in this project's trust registry: {:?}\n{}",
@@ -1682,6 +1709,11 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                 Ok(ctx) => ctx,
                 Err(err) => return trust_fail("trust.revoke", args.json, err),
             };
+            if let (Some(ctx), Some(key)) = (&receipt_export_ctx, &args.publisher_public_key)
+                && let Err(err) = ctx.protect(key)
+            {
+                return trust_fail("trust.revoke", args.json, err);
+            }
             let now_secs = now_unix_secs();
             let mut state = match trust_card_cli_registry(now_secs) {
                 Ok(state) => state,
@@ -1689,7 +1721,11 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
             };
             if let Some(target) = execution_target {
                 if let Err(err) = revoke_execution_authority_for_trust_command(
-                    &mut state, target, now_secs, args.json,
+                    &mut state,
+                    target,
+                    now_secs,
+                    args.json,
+                    receipt_export_ctx.as_ref(),
                 ) {
                     return trust_fail("trust.revoke", args.json, err);
                 }
@@ -1702,7 +1738,7 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                 if let Err(err) = persist_trust_card_cli_registry(&state) {
                     return trust_fail("trust.revoke", args.json, err);
                 }
-                record_trust_decision_evidence(
+                let entry = record_trust_decision_evidence(
                     &project_ledger_dir(Path::new(".")),
                     &format!(
                         "trust-revoke:{}:v{}",
@@ -1717,17 +1753,30 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                         "card_hash": card.card_hash,
                     }),
                 );
+                if let Some(ref ctx) = receipt_export_ctx
+                    && let Err(err) = export_signed_receipts(
+                        "revocation",
+                        "trust-control-plane",
+                        "Revoked the extension in the project registry",
+                        &serde_json::json!({
+                            "command": "trust.revoke",
+                            "extension_id": args.extension_id,
+                        }),
+                        &card,
+                        trust_receipt_evidence(
+                            format!("trust-card:sha256:{}", card.card_hash),
+                            entry,
+                        ),
+                        ctx,
+                    )
+                {
+                    return trust_fail(
+                        "trust.revoke",
+                        args.json,
+                        err.context("extension revoked but receipt export failed"),
+                    );
+                }
                 println!("{}", render_trust_card_for_trust_command(&card, args.json)?);
-            }
-            if let Some(ref ctx) = receipt_export_ctx
-                && let Err(err) = export_signed_receipts(
-                    "revocation",
-                    "trust-control-plane",
-                    "Revocation decision exported for audit traceability",
-                    ctx,
-                )
-            {
-                return trust_fail("trust.revoke", args.json, err);
             }
         }
         TrustCommand::Quarantine(args) => {
@@ -1767,7 +1816,7 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
             if let Err(err) = persist_trust_card_cli_registry(&state) {
                 return trust_fail("trust.quarantine", args.json, err);
             }
-            record_trust_decision_evidence(
+            let entry = record_trust_decision_evidence(
                 &project_ledger_dir(Path::new(".")),
                 &format!("trust-quarantine:{fleet_incident_id}"),
                 observability::evidence_ledger::DecisionKind::Quarantine,
@@ -1789,6 +1838,23 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                 fleet_incident_id: fleet_incident_id.as_str(),
                 cards: &updates,
             };
+            if let Some(ref ctx) = receipt_export_ctx
+                && let Err(err) = export_signed_receipts(
+                    "quarantine",
+                    "trust-control-plane",
+                    "Quarantined the artifact and published the fleet action",
+                    &serde_json::json!({"command": "trust.quarantine", "artifact": args.artifact}),
+                    &report,
+                    trust_receipt_evidence(format!("fleet-incident:{fleet_incident_id}"), entry),
+                    ctx,
+                )
+            {
+                return trust_fail(
+                    "trust.quarantine",
+                    args.json,
+                    err.context("quarantine applied but receipt export failed"),
+                );
+            }
             emit_json_or_human(&report, args.json, || {
                 format!(
                     "quarantine applied: artifact={} affected_cards={}\nfile-transport incident={}\ntransport=file live_control_plane=false\n{}",
@@ -1798,16 +1864,6 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                     render_trust_card_list(&updates)
                 )
             })?;
-            if let Some(ref ctx) = receipt_export_ctx
-                && let Err(err) = export_signed_receipts(
-                    "quarantine",
-                    "trust-control-plane",
-                    "Quarantine decision exported for incident forensics",
-                    ctx,
-                )
-            {
-                return trust_fail("trust.quarantine", args.json, err);
-            }
         }
         TrustCommand::Release(args) => {
             if let Err(err) = handle_trust_release_command(&args) {

@@ -620,16 +620,15 @@ pub(crate) fn with_run_evidence_persistence<W, F, R>(
     persist(&mut evidence_worker, &mut session_finalizer)
 }
 
-/// Record an operator trust decision in the durable evidence ledger in
-/// `ledger_dir`; a failure is reported on stderr and never changes the
-/// command's outcome (the decision itself is already persisted).
+/// Return the exact committed entry for a signed export. A missing ledger
+/// key or a failed append cannot undo the already persisted trust decision.
 pub(crate) fn record_trust_decision_evidence(
     ledger_dir: &Path,
     decision_id: &str,
     decision_kind: observability::evidence_ledger::DecisionKind,
     payload: serde_json::Value,
-) {
-    if let Err(err) = append_decision_evidence(
+) -> Option<observability::evidence_ledger::EvidenceEntry> {
+    match append_decision_evidence(
         ledger_dir,
         TRUST_DECISION_EVIDENCE_SCHEMA,
         decision_id,
@@ -637,7 +636,11 @@ pub(crate) fn record_trust_decision_evidence(
         "trace-cli-trust-decision",
         payload,
     ) {
-        eprintln!("warning: evidence ledger append failed: {err:#}");
+        Ok(entry) => entry,
+        Err(err) => {
+            eprintln!("warning: evidence ledger append failed: {err:#}");
+            None
+        }
     }
 }
 

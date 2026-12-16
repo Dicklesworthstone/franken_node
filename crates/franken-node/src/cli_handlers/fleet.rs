@@ -2820,7 +2820,7 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
             debug_assert_eq!(report.state_dir, state_dir);
             // Fleet decisions are recorded beside the fleet state (the
             // project's `.franken-node/state/` for the default layout).
-            record_trust_decision_evidence(
+            let _ = record_trust_decision_evidence(
                 state_dir.parent().unwrap_or(&state_dir),
                 &format!("fleet-release:{operation_id}"),
                 observability::evidence_ledger::DecisionKind::Release,

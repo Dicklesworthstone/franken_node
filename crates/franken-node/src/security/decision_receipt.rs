@@ -850,6 +850,62 @@ pub fn import_receipts_cbor(bytes: &[u8]) -> Result<Vec<SignedReceipt>, ReceiptE
     Ok(envelope.receipts)
 }
 
+fn is_cbor_export(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "cbor")
+}
+
+/// Reject invalid output requests before a caller commits an operator action.
+/// The writers still check their own paths at the time of export.
+pub fn validate_receipt_export_paths(
+    receipts: Option<&Path>,
+    summary: Option<&Path>,
+) -> Result<(), ReceiptError> {
+    for path in [receipts, summary].into_iter().flatten() {
+        validate_safe_path(path)?;
+        let name = path.as_os_str().as_encoded_bytes();
+        if path.file_name().is_none() || name.ends_with(b"/") || name.ends_with(b"/.") {
+            return Err(ReceiptError::UnsafePath {
+                path: path.display().to_string(),
+                reason: "receipt destination must name a file".to_string(),
+            });
+        }
+        // A lexical relative-path check alone allows an existing directory
+        // symlink to redirect both writes outside the project. Allow missing
+        // directories, which the atomic writer creates on demand.
+        for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match component.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if component == path && meta.is_file() => {}
+                Ok(meta) if component != path && meta.is_dir() => {}
+                _ => {
+                    return Err(ReceiptError::UnsafePath {
+                        path: path.display().to_string(),
+                        reason: "receipt path must use regular files and real directories".into(),
+                    });
+                }
+            }
+        }
+    }
+    if let (Some(receipts), Some(summary)) = (receipts, summary) {
+        // Path comparison already ignores interior ./ and repeated separators.
+        let receipts = receipts.strip_prefix(".").unwrap_or(receipts);
+        let summary = summary.strip_prefix(".").unwrap_or(summary);
+        if receipts.starts_with(summary) || summary.starts_with(receipts) {
+            return Err(ReceiptError::UnsafePath {
+                path: summary.display().to_string(),
+                reason: "receipt and summary destinations overlap".to_string(),
+            });
+        }
+    }
+    #[cfg(not(feature = "cbor-serialization"))]
+    if receipts.is_some_and(is_cbor_export) {
+        return Err(ReceiptError::UnsupportedFormat(
+            "CBOR export disabled (cbor-serialization feature not enabled)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Write filtered receipt export to file. `.cbor` writes binary CBOR; all other
 /// suffixes write JSON.
 pub fn export_receipts_to_path(
@@ -857,24 +913,15 @@ pub fn export_receipts_to_path(
     filter: &ReceiptQuery,
     path: &Path,
 ) -> Result<(), ReceiptError> {
-    validate_safe_path(path)?;
+    validate_receipt_export_paths(Some(path), None)?;
     ensure_parent_dir(path)?;
-    if path.extension().and_then(std::ffi::OsStr::to_str) == Some("cbor") {
-        #[cfg(feature = "cbor-serialization")]
-        {
-            let bytes = export_receipts_cbor(receipts, filter)?;
-            write_bytes_atomically(path, &bytes)
-        }
-        #[cfg(not(feature = "cbor-serialization"))]
-        {
-            Err(ReceiptError::UnsupportedFormat(
-                "CBOR export disabled (cbor-serialization feature not enabled)".to_string(),
-            ))
-        }
-    } else {
-        let json = export_receipts_json(receipts, filter)?;
-        write_bytes_atomically(path, json.as_bytes())
+    #[cfg(feature = "cbor-serialization")]
+    if is_cbor_export(path) {
+        let bytes = export_receipts_cbor(receipts, filter)?;
+        return write_bytes_atomically(path, &bytes);
     }
+    let json = export_receipts_json(receipts, filter)?;
+    write_bytes_atomically(path, json.as_bytes())
 }
 
 /// Render a human-readable Markdown export.
@@ -906,7 +953,7 @@ pub fn write_receipts_markdown(
     receipts: &[SignedReceipt],
     path: &Path,
 ) -> Result<(), ReceiptError> {
-    validate_safe_path(path)?;
+    validate_receipt_export_paths(None, Some(path))?;
     ensure_parent_dir(path)?;
     let markdown = render_receipts_markdown(receipts);
     write_bytes_atomically(path, markdown.as_bytes())
@@ -2468,6 +2515,42 @@ mod tests {
             .expect_err("invalid path should fail");
 
         assert!(matches!(err, ReceiptError::UnsafePath { .. }));
+    }
+
+    #[test]
+    fn receipt_preflight_rejects_overlaps_and_directories_without_creating_outputs() {
+        let json = Path::new("reports/decision.json");
+        validate_receipt_export_paths(None, None).expect("disabled");
+        validate_receipt_export_paths(Some(json), Some(Path::new("./reports/decision.md")))
+            .expect("distinct siblings");
+        for other in [
+            "./reports//decision.json",
+            "reports/./decision.json/log",
+            "./reports",
+            ".",
+            "",
+            "invalid/",
+            "invalid/.",
+        ] {
+            let other = Path::new(other);
+            for (first, second) in [(json, other), (other, json)] {
+                assert!(matches!(
+                    validate_receipt_export_paths(Some(first), Some(second)),
+                    Err(ReceiptError::UnsafePath { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_preflight_matches_the_compiled_export_formats() {
+        let path = Path::new("reports/decision.cbor");
+        let result = validate_receipt_export_paths(Some(path), None);
+        #[cfg(feature = "cbor-serialization")]
+        result.expect("CBOR enabled");
+        #[cfg(not(feature = "cbor-serialization"))]
+        assert!(matches!(result, Err(ReceiptError::UnsupportedFormat(_))));
+        validate_receipt_export_paths(None, Some(path)).expect("summary is always Markdown");
     }
 
     #[test]
