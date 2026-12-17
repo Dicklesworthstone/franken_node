@@ -437,8 +437,9 @@ franken-node verify release ./release-dir --key-dir ./trusted-public-keys
    `.franken-node/keys/remotecap-signing.key` (mode 0600) and a 90-day token
    at `.franken-node/remotecap/trust-scan-token.json` whose only scope is
    network egress to `registry.npmjs.org`, `api.deps.dev` and the OSV query
-   endpoint. Re-running `init` renews an expired token; `remotecap revoke
-   --token-file` revokes it. `FRANKEN_NODE_REMOTECAP_KEY` and
+   endpoint. Re-running `init` renews an expired token and refreshes the
+   signature after a key change. A token revoked with `remotecap revoke
+   --token-file` stays revoked across initialization. `FRANKEN_NODE_REMOTECAP_KEY` and
    `FRANKEN_NODE_TRUST_SCAN_REMOTECAP_TOKEN` override both. Without a
    token the scan fails closed.
    Under `strict`, `run` admits a tracked dependency only if the recorded
@@ -2570,6 +2571,12 @@ The capability gate also tracks a `ConnectivityMode`:
 - `Connected`: outbound network is permitted under policy.
 - `LocalOnly`: every remote operation fails closed regardless of the
   capability token; useful in safe mode or for offline replays.
+
+The CLI signs grants with Ed25519. `FRANKEN_NODE_REMOTECAP_KEY` overrides
+the project's `.franken-node/keys/remotecap-signing.key`. A missing key or
+an empty override prevents issuance. The [RemoteCap contract](docs/specs/remote_cap_contract.md)
+defines key derivation and the signed bytes. Reissue older shared-secret
+grants before using them with the CLI.
 
 `RemoteScope` aggregates the set of allowed operations on a token.
 Single-use tokens (`remotecap issue --single-use`) burn their scope

@@ -799,6 +799,14 @@ fn init_provisions_trust_scan_remotecap_key_and_scoped_token() {
 
     // A second init keeps both.
     let token_before = std::fs::read(root.join(token_suffix)).expect("read token");
+    let envelope: serde_json::Value = serde_json::from_slice(&token_before).expect("token JSON");
+    let signature = envelope["token"]["signature"].as_str().expect("signature");
+    assert_eq!(signature.len(), 128);
+    assert!(
+        signature
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
     let second = init(&[
         "init",
         "--profile",

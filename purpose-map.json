@@ -92,6 +92,29 @@
       "gap": "Release-perf 845d4e09c enforced the decisions but signed placeholder hashes. Verify the corrected exports with a new binary and independent ledger reads from trust_cli_e2e."
     },
     {
+      "id": "remote-capability",
+      "name": "Authorize and revoke scoped network operations",
+      "priority": "critical",
+      "door": "franken-node init, trust sync, remotecap issue, verify, use, invoke and revoke",
+      "real_inputs": "A provisioned project, a signed revocation frontier, a scoped grant and a separate operator key",
+      "effects": "Verify the Ed25519 signature independently, observe consumption exactly once and check that revocation persists across processes",
+      "tests": [
+        {
+          "id": "tests/test_installed_runtime::test_ed25519_grants_survive_rechecks_and_reject_wrong_authority",
+          "read_on": "2026-12-17",
+          "scope": "A private project signs grants for a Unicode issuer. Independent HKDF and Ed25519 verification check the bytes before wrong-key failures, two rechecks, a consuming dry run, replay and revocation."
+        },
+        {
+          "id": "tests/test_installed_runtime::test_init_refreshes_changed_signer_and_preserves_a_revoked_default",
+          "read_on": "2026-12-17",
+          "scope": "Change the configured key, repeat initialization, independently verify the replacement and confirm a revoked grant stays revoked through another initialization."
+        },
+        {"id": "remotecap_cli_json_wire_lifecycle_conforms_to_contract"},
+        {"id": "invoke_rejects_revoked_and_non_egress_capabilities_without_contacting_peer"}
+      ],
+      "gap": "Release-perf 845d4e09c issued a 32-byte HMAC and retained a stale signature after a key change. Verify the corrected release and loopback invocation, then prove two independent faults are caught."
+    },
+    {
       "id": "fleet",
       "name": "Contain and release a fleet member",
       "priority": "critical",

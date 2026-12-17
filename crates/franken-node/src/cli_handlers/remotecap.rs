@@ -1381,7 +1381,10 @@ pub(crate) fn handle_remotecap_revoke(args: &RemoteCapRevokeArgs) -> Result<()> 
         return remotecap_fail(
             "remotecap.revoke",
             args.json,
-            audit_event.denial_code.as_deref().unwrap_or("REMOTECAP_REVOKE_REFUSED"),
+            audit_event
+                .denial_code
+                .as_deref()
+                .unwrap_or("REMOTECAP_REVOKE_REFUSED"),
         );
     }
 

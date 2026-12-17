@@ -305,6 +305,62 @@ fn remotecap_lifecycle_issue_use_revoke_uses_real_subprocesses() {
 }
 
 #[test]
+fn rejected_revocations_leave_an_authentic_token_usable() {
+    let workspace = setup_test_workspace();
+    let issued = issue_token(&workspace);
+    let path = workspace.path().join("issued.json");
+    write_json(&path, &issued);
+    let changed = workspace.path().join("changed.json");
+    let mut invalid = issued["token"].clone();
+    invalid["issuer_identity"] = Value::String("different operator".into());
+    write_json(&changed, &invalid);
+    for (candidate, key) in [
+        (&path, "other-operator-remotecap-key"),
+        (&changed, "remotecap-cli-e2e-key"),
+    ] {
+        let output = remotecap_cmd()
+            .current_dir(workspace.path())
+            .env("FRANKEN_NODE_REMOTECAP_KEY", key)
+            .args(["revoke", "--json", "--token-file"])
+            .arg(candidate)
+            .assert()
+            .failure()
+            .get_output()
+            .stdout
+            .clone();
+        let denied: Value = serde_json::from_slice(&output).expect("revocation error");
+        assert_eq!(denied["command"], "remotecap.revoke");
+        assert_eq!(denied["ok"], false);
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap()
+                .contains("REMOTECAP_INVALID")
+        );
+    }
+    let result = remotecap_cmd()
+        .current_dir(workspace.path())
+        .args([
+            "verify",
+            "--json",
+            "--operation",
+            "network_egress",
+            "--endpoint",
+            "https://api.example.com/v1/status",
+            "--token-file",
+        ])
+        .arg(&path)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let verified: Value = serde_json::from_slice(&result).expect("verified token");
+    assert_eq!(verified["token_id"], issued["token"]["token_id"]);
+    assert_eq!(verified["valid"], true);
+}
+
+#[test]
 fn concurrent_revoke_processes_preserve_every_denial() {
     let workspace = setup_test_workspace();
     let mut token_paths = Vec::new();

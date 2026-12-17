@@ -151,6 +151,116 @@ def native_project(project_cli):
     return project_cli
 
 
+def verify_remote_capability(token, material):
+    """Reconstruct the v1 signature independently from the issued wire object."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    def field(text):
+        data = text.encode("utf-8")
+        return str(len(data)).encode() + b":" + data
+
+    def entries(items):
+        return b"".join(field(text) + b"|" for text in items)
+
+    claim = b"|".join((
+        b"v1", field(token["token_id"]), field(token["issuer_identity"]),
+        b"issued=" + str(token["issued_at_epoch_secs"]).encode(),
+        b"expires=" + str(token["expires_at_epoch_secs"]).encode(),
+        b"ops=" + entries(token["scope"]["operations"]),
+        b"endpoints=" + entries(token["scope"]["endpoint_prefixes"]),
+        b"single_use=" + json.dumps(token["single_use"]).encode(),
+    ))
+    seed = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=b"franken-node.remotecap.v1",
+        info=b"ed25519-signing-key",
+    ).derive(material)
+    public = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+    signature = bytes.fromhex(token["signature"])
+    assert len(signature) == 64
+    assert hmac.compare_digest(signature.hex(), token["signature"])
+    public.verify(signature, b"remote_cap_ed25519_v1:" + claim)
+    return claim
+
+
+def test_ed25519_grants_survive_rechecks_and_reject_wrong_authority(native_project):
+    project, _, invoke = native_project
+    token_file = project / ".franken-node/remotecap/trust-scan-token.json"
+    key = (project / ".franken-node/keys/remotecap-signing.key").read_bytes().strip()
+    bootstrap = json.loads(token_file.read_bytes())["token"]
+    assert bootstrap["issuer_identity"] == "franken-node-init"
+    assert bootstrap["single_use"] is False
+    assert bootstrap["scope"] == {
+        "operations": ["network_egress"],
+        "endpoint_prefixes": [
+            "https://api.deps.dev/v3alpha", "https://api.osv.dev/v1/query",
+            "https://registry.npmjs.org",
+        ],
+    }
+    verify_remote_capability(bootstrap, key)
+    invoke("trust", "sync", "--force")
+    endpoint = "https://api.example.com/data"
+    issue = invoke(
+        "remotecap", "issue", "--scope", "network_egress", "--issuer", "operator|λ",
+        "--endpoint", endpoint, "--single-use", "--operator-approved", "--ttl", "15m",
+    )
+    token = issue["token"]
+    assert token["token_id"] == issue["audit_event"]["token_id"]
+    assert token["issuer_identity"] == "operator|λ"
+    assert token["expires_at_epoch_secs"] == token["issued_at_epoch_secs"] + 900
+    assert token["single_use"] is True
+    claim = verify_remote_capability(token, key)
+    path = project / "issued.json"
+    path.write_text(json.dumps(issue))
+    wrong = {"FRANKEN_NODE_REMOTECAP_KEY": "independent-test-project-override"}
+
+    def request(command, source=path, **kwargs):
+        scope = () if command == "revoke" else ("--operation", "network_egress", "--endpoint", endpoint)
+        return invoke("remotecap", command, "--token-file", source, *scope, **kwargs)
+
+    # Even a correct shared-secret MAC from the separate library mode must
+    # fail on the CLI. A rejected revoke must leave the real token usable.
+    incompatible = project / "shared.json"
+    mac = hmac.digest(key, b"remote_cap_keyed_digest_v1:" + claim, "sha256")
+    incompatible.write_text(json.dumps(token | {"signature": mac.hex()}))
+    for command in ("verify", "use", "revoke"):
+        assert "REMOTECAP_INVALID" in request(command, incompatible, expected=False)["error"]
+        assert "REMOTECAP_INVALID" in request(command, config=wrong, expected=False)["error"]
+    for _ in range(2):
+        verified = request("verify")
+        assert verified["valid"] and verified["token_id"] == token["token_id"]
+        assert verified["audit_event"]["event_code"] == "REMOTECAP_RECHECK_PASSED"
+    used = request("use")
+    assert used["allowed"] and used["dry_run"] and not used["request_executed"]
+    assert "REMOTECAP_REPLAY" in request("use", expected=False)["error"]
+    assert request("revoke")["revoked"]
+    assert "REMOTECAP_REVOKED" in request("verify", expected=False)["error"]
+
+
+def test_init_refreshes_changed_signer_and_preserves_a_revoked_default(native_project):
+    project, _, invoke = native_project
+    path = project / ".franken-node/remotecap/trust-scan-token.json"
+    previous = path.read_bytes()
+    config = {"FRANKEN_NODE_REMOTECAP_KEY": "new-trust-scan-operator-authority"}
+    init = ("init", "--profile", "balanced", "--out-dir", ".", "--overwrite")
+    invoke(*init, config=config)
+    current = path.read_bytes()
+    assert previous != current
+    token = json.loads(current)["token"]
+    verify_remote_capability(token, config["FRANKEN_NODE_REMOTECAP_KEY"].encode())
+    verify = (
+        "remotecap", "verify", "--operation", "network_egress", "--token-file", path,
+        "--endpoint", "https://registry.npmjs.org/lodash",
+    )
+    assert "REMOTECAP_INVALID" in invoke(*verify, expected=False)["error"]
+    assert invoke(*verify, config=config)["valid"]
+    assert invoke("remotecap", "revoke", "--token-file", path, config=config)["revoked"]
+    invoke(*init)
+    assert path.read_bytes() == current
+    assert "REMOTECAP_REVOKED" in invoke(*verify, config=config, expected=False)["error"]
+
+
 def test_checked_migration_preserves_operator_edits_and_restores_exact_files(project_cli):
     project, _, invoke = project_cli
     binary = release_binary("release-perf")

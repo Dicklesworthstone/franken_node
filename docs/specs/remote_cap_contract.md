@@ -17,7 +17,7 @@ Signed token with:
 - `expires_at_epoch_secs`
 - `scope.operations` (allowed remote operations)
 - `scope.endpoint_prefixes` (allowed endpoint prefixes)
-- `signature` (keyed SHA-256 over canonical payload)
+- `signature` (lowercase hexadecimal Ed25519 signature for the CLI, or HMAC-SHA256 for explicitly paired shared-secret library clients)
 - `single_use` (replay-protected one-shot token)
 
 ### `CapabilityProvider`
@@ -50,8 +50,10 @@ Single enforcement point for remote operations.
 - `REMOTECAP_MISSING` (compatibility alias: `ERR_REMOTE_CAP_REQUIRED`)
 - `REMOTECAP_OPERATOR_AUTH_REQUIRED`
 - `REMOTECAP_TTL_INVALID`
+- `REMOTECAP_NOT_YET_VALID`
 - `REMOTECAP_EXPIRED`
 - `REMOTECAP_INVALID`
+- `REMOTECAP_SCOPE_INVALID`
 - `REMOTECAP_SCOPE_DENIED`
 - `REMOTECAP_REVOKED`
 - `REMOTECAP_REPLAY`
@@ -62,8 +64,10 @@ Single enforcement point for remote operations.
 
 - `REMOTECAP_ISSUED`
 - `REMOTECAP_CONSUMED`
+- `REMOTECAP_RECHECK_PASSED`
 - `REMOTECAP_DENIED`
 - `REMOTECAP_REVOKED`
+- `REMOTECAP_REVOKE_REFUSED`
 - `REMOTECAP_LOCAL_MODE_ACTIVE`
 
 ### Legacy compatibility
@@ -92,6 +96,8 @@ Required operator flow:
 
 ```bash
 # Issue a capability token
+franken-node init --profile balanced --out-dir .
+franken-node trust sync --force
 franken-node remotecap issue \
   --scope network_egress,federation_sync,telemetry_export \
   --endpoint https://api.example.com \
@@ -124,9 +130,37 @@ franken-node remotecap revoke \
   --json
 ```
 
-The CLI uses `CapabilityProvider::issue` and enforces explicit operator authorization.
-Token signing secret is read from `FRANKEN_NODE_REMOTECAP_KEY` (falls back to
-a development default only in test/dev-key builds).
+The CLI uses `CapabilityProvider::issue` and enforces explicit operator authorization
+and a current revocation frontier. The issuer and verifier select Ed25519 before
+reading any token. A shared-secret MAC cannot authorize a CLI operation or revoke
+a token. The library's shared-secret provider and gate continue to use HMAC-SHA256.
+
+### Ed25519 wire format
+
+The CLI takes the UTF-8 bytes of `FRANKEN_NODE_REMOTECAP_KEY` if set.
+Otherwise it reads and trims the UTF-8 text of the project's
+`.franken-node/keys/remotecap-signing.key`, provisioned by `init`. The
+printable hex in that file is input as text. Missing, empty, malformed or
+weak material fails closed. HKDF-SHA256 extracts with salt
+`franken-node.remotecap.v1` and expands with info `ed25519-signing-key`
+to a 32-byte Ed25519 seed. Distribute only the resulting public key
+to independent verifiers through a trusted channel.
+
+The signature covers the following exact UTF-8 sequence without a newline.
+Each `field(x)` is the decimal UTF-8 byte length, a colon and the value.
+Each `entries(xs)` concatenates `field(x)` followed by a vertical bar for
+every entry in wire order, including the last. Times are decimal seconds
+and the final flag is lowercase `true` or `false`.
+
+```text
+remote_cap_ed25519_v1:v1|{field(token_id)}|{field(issuer_identity)}|issued={issued_at_epoch_secs}|expires={expires_at_epoch_secs}|ops={entries(scope.operations)}|endpoints={entries(scope.endpoint_prefixes)}|single_use={single_use}
+```
+
+Verification requires exactly 128 lowercase hex characters and strict
+Ed25519 verification. Revocation authenticates the signed claims before
+recording the token ID. It can revoke an already consumed token without
+performing another operation. Repeating `init` preserves an explicit
+revocation of the default trust-scan grant.
 
 ### Security Considerations
 

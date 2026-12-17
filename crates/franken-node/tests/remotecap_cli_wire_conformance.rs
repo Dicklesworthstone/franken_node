@@ -301,7 +301,30 @@ fn assert_issue_wire(value: &Value) -> Result<(), String> {
     );
     assert!(capability_payload["issued_at_epoch_secs"].is_u64());
     assert!(capability_payload["expires_at_epoch_secs"].is_u64());
-    expect_string(&capability_payload["signature"], "issue.token.signature")?;
+    let signature = expect_string(&capability_payload["signature"], "issue.token.signature")?;
+    assert_eq!(signature.len(), 128);
+    let bytes = hex::decode(signature).map_err(|error| error.to_string())?;
+    assert_eq!(hex::encode(&bytes), signature, "canonical signature");
+    // This public key was independently derived with HKDF-SHA256 from
+    // REMOTECAP_TEST_KEY. The verifier never sees the signing secret.
+    let public = hex::decode("5f8e1c8592c92f34a7a59cc528dbac91988fba416211cf45f4f327049f445a8c")
+        .expect("test public key");
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&public.try_into().expect("public key size"))
+        .expect("fixture verifier");
+    let issued = value["issued_at_epoch_secs"].as_u64().expect("issued");
+    let expires = issued + 900;
+    assert_eq!(capability_payload["issued_at_epoch_secs"], issued);
+    assert_eq!(capability_payload["expires_at_epoch_secs"], expires);
+    let id = capability_payload["token_id"].as_str().expect("token id");
+    assert_eq!(id.len(), 64);
+    let message = format!(
+        "remote_cap_ed25519_v1:v1|64:{id}|25:operator-wire-conformance|issued={issued}|expires={expires}|ops=14:network_egress|16:telemetry_export||endpoints=23:https://api.example.com|27:https://metrics.example.com||single_use=true"
+    );
+    key.verify_strict(
+        message.as_bytes(),
+        &ed25519_dalek::Signature::from_slice(&bytes).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("independent Ed25519 verification failed: {error}"))?;
     assert_bool(
         &capability_payload["single_use"],
         true,

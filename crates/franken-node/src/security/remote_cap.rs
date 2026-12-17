@@ -1223,7 +1223,7 @@ impl RemoteCap {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1246,7 +1246,7 @@ impl RemoteCap {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1269,7 +1269,7 @@ impl RemoteCap {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1292,7 +1292,7 @@ impl RemoteCap {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1315,7 +1315,7 @@ impl RemoteCap {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1338,7 +1338,7 @@ impl RemoteCap {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1361,7 +1361,7 @@ impl RemoteCap {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1620,15 +1620,15 @@ impl fmt::Debug for CapabilityProvider {
 }
 
 impl CapabilityProvider {
-    /// Create a new CapabilityProvider with validated signing secret.
-    /// Fails closed if signing secret is empty or whitespace-only.
+    /// Create a shared-secret HMAC issuer. The trimmed material must have at
+    /// least 16 bytes and 56 bits of estimated entropy and pass the weak-key check.
     ///
     /// # Examples
     ///
     /// ```rust
     /// use frankenengine_node::security::remote_cap::CapabilityProvider;
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// assert!(provider.audit_log().is_empty());
     /// ```
     pub fn new(signing_secret: &str) -> Result<Self, RemoteCapError> {
@@ -1655,7 +1655,7 @@ impl CapabilityProvider {
     /// ```rust
     /// use frankenengine_node::security::remote_cap::CapabilityProvider;
     ///
-    /// let provider = CapabilityProvider::try_new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::try_new("example-only-key-Zq7!Kp3m").unwrap();
     /// assert!(provider.audit_log().is_empty());
     /// ```
     pub fn try_new(signing_secret: &str) -> Result<Self, RemoteCapError> {
@@ -1671,7 +1671,7 @@ impl CapabilityProvider {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1780,7 +1780,7 @@ impl CapabilityProvider {
     ///     CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
@@ -1939,15 +1939,15 @@ impl fmt::Debug for CapabilityGate {
 }
 
 impl CapabilityGate {
-    /// Create a new CapabilityGate with validated verification secret.
-    /// Fails closed if verification secret is empty or whitespace-only.
+    /// Create a shared-secret HMAC gate. The trimmed material must have at
+    /// least 16 bytes and 56 bits of estimated entropy and pass the weak-key check.
     ///
     /// # Examples
     ///
     /// ```rust
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
-    /// let gate = CapabilityGate::new("shared-secret").unwrap();
+    /// let gate = CapabilityGate::new("example-only-key-Zq7!Kp3m").unwrap();
     /// assert_eq!(gate.mode(), ConnectivityMode::Connected);
     /// ```
     pub fn new(verification_secret: &str) -> Result<Self, RemoteCapError> {
@@ -1970,7 +1970,7 @@ impl CapabilityGate {
     /// ```rust
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
-    /// let gate = CapabilityGate::try_new("shared-secret").unwrap();
+    /// let gate = CapabilityGate::try_new("example-only-key-Zq7!Kp3m").unwrap();
     /// assert_eq!(gate.mode(), ConnectivityMode::Connected);
     /// ```
     pub fn try_new(verification_secret: &str) -> Result<Self, RemoteCapError> {
@@ -1984,7 +1984,7 @@ impl CapabilityGate {
     /// ```rust
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
-    /// let gate = CapabilityGate::with_mode("shared-secret", ConnectivityMode::LocalOnly).unwrap();
+    /// let gate = CapabilityGate::with_mode("example-only-key-Zq7!Kp3m", ConnectivityMode::LocalOnly).unwrap();
     /// assert_eq!(gate.mode(), ConnectivityMode::LocalOnly);
     /// ```
     pub fn with_mode(
@@ -2004,7 +2004,7 @@ impl CapabilityGate {
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
     /// let store_dir = tempfile::tempdir().unwrap();
-    /// let gate = CapabilityGate::with_durable_replay_store("shared-secret", store_dir.path()).unwrap();
+    /// let gate = CapabilityGate::with_durable_replay_store("example-only-key-Zq7!Kp3m", store_dir.path()).unwrap();
     ///
     /// assert_eq!(gate.mode(), ConnectivityMode::Connected);
     /// ```
@@ -2033,7 +2033,7 @@ impl CapabilityGate {
     ///
     /// let store_dir = tempfile::tempdir().unwrap();
     /// let gate = CapabilityGate::with_mode_and_durable_replay_store(
-    ///     "shared-secret",
+    ///     "example-only-key-Zq7!Kp3m",
     ///     ConnectivityMode::LocalOnly,
     ///     store_dir.path(),
     /// )
@@ -2114,7 +2114,7 @@ impl CapabilityGate {
     /// ```rust
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
-    /// let mut gate = CapabilityGate::new("shared-secret").unwrap();
+    /// let mut gate = CapabilityGate::new("example-only-key-Zq7!Kp3m").unwrap();
     /// gate.set_mode(ConnectivityMode::LocalOnly);
     ///
     /// assert_eq!(gate.mode(), ConnectivityMode::LocalOnly);
@@ -2130,7 +2130,7 @@ impl CapabilityGate {
     /// ```rust
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
-    /// let gate = CapabilityGate::with_mode("shared-secret", ConnectivityMode::LocalOnly).unwrap();
+    /// let gate = CapabilityGate::with_mode("example-only-key-Zq7!Kp3m", ConnectivityMode::LocalOnly).unwrap();
     /// assert_eq!(gate.mode(), ConnectivityMode::LocalOnly);
     /// ```
     #[must_use]
@@ -2145,7 +2145,7 @@ impl CapabilityGate {
     /// ```rust
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
-    /// let mut gate = CapabilityGate::with_mode("shared-secret", ConnectivityMode::LocalOnly).unwrap();
+    /// let mut gate = CapabilityGate::with_mode("example-only-key-Zq7!Kp3m", ConnectivityMode::LocalOnly).unwrap();
     /// gate.authorize_local_operation("emit_local_report", 100, "trace-local");
     ///
     /// assert_eq!(gate.audit_log().len(), 1);
@@ -2182,13 +2182,13 @@ impl CapabilityGate {
     ///     CapabilityGate, CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
     /// );
     /// let (cap, _) = provider.issue("ops@example", scope, 100, 60, true, false, "trace-issue").unwrap();
-    /// let mut gate = CapabilityGate::new("shared-secret").unwrap();
+    /// let mut gate = CapabilityGate::new("example-only-key-Zq7!Kp3m").unwrap();
     ///
     /// let event = gate.revoke(&cap, 110, "trace-revoke");
     ///
@@ -2271,13 +2271,13 @@ impl CapabilityGate {
     ///     CapabilityGate, CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
     /// );
     /// let (cap, _) = provider.issue("ops@example", scope, 100, 60, true, false, "trace-issue").unwrap();
-    /// let mut gate = CapabilityGate::new("shared-secret").unwrap();
+    /// let mut gate = CapabilityGate::new("example-only-key-Zq7!Kp3m").unwrap();
     ///
     /// gate.authorize_network(
     ///     Some(&cap),
@@ -2312,13 +2312,13 @@ impl CapabilityGate {
     ///     CapabilityGate, CapabilityProvider, RemoteOperation, RemoteScope,
     /// };
     ///
-    /// let provider = CapabilityProvider::new("shared-secret").unwrap();
+    /// let provider = CapabilityProvider::new("example-only-key-Zq7!Kp3m").unwrap();
     /// let scope = RemoteScope::new(
     ///     vec![RemoteOperation::FederationSync],
     ///     vec!["https://control.example/api".to_string()],
     /// );
     /// let (cap, _) = provider.issue("ops@example", scope, 100, 60, true, true, "trace-issue").unwrap();
-    /// let mut gate = CapabilityGate::new("shared-secret").unwrap();
+    /// let mut gate = CapabilityGate::new("example-only-key-Zq7!Kp3m").unwrap();
     ///
     /// gate.recheck_network(
     ///     Some(&cap),
@@ -2683,7 +2683,7 @@ impl CapabilityGate {
     /// ```rust
     /// use frankenengine_node::security::remote_cap::{CapabilityGate, ConnectivityMode};
     ///
-    /// let mut gate = CapabilityGate::with_mode("shared-secret", ConnectivityMode::LocalOnly).unwrap();
+    /// let mut gate = CapabilityGate::with_mode("example-only-key-Zq7!Kp3m", ConnectivityMode::LocalOnly).unwrap();
     /// gate.authorize_local_operation("emit_local_report", 100, "trace-local");
     ///
     /// assert_eq!(gate.audit_log().len(), 1);
@@ -3294,6 +3294,64 @@ mod tests {
         assert_eq!(event.event_code, "REMOTECAP_CONSUMED");
         assert!(event.allowed);
         assert_eq!(event.token_id.as_deref(), Some(cap.token_id()));
+    }
+
+    #[test]
+    fn ed25519_issuance_matches_independent_v1_transcript_and_refuses_wrong_authority() {
+        // Python cryptography Ed25519 over the fixed wire transcript from
+        // security_remote_cap_validation_conformance, using a 0x42 test seed.
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let mut gate = CapabilityGate::with_ed25519_verifying_key(key.verifying_key());
+        let provider = CapabilityProvider::with_ed25519_signing_key(key);
+        let now = 1_700_000_000;
+        let op = RemoteOperation::NetworkEgress;
+        let endpoint = "https://api.example.com/data";
+        let (cap, issued) = provider
+            .issue(
+                "test-conformance-issuer",
+                RemoteScope::new(vec![op], vec!["https://api.example.com/".into()]),
+                now,
+                3600,
+                true,
+                true,
+                "trace-durable-replay",
+            )
+            .expect("Ed25519 issue");
+        assert_eq!(issued.token_id.as_deref(), Some(cap.token_id()));
+        assert_eq!(
+            cap.token_id(),
+            "a68b8ef6207c847fa2e820a0c098682ea4c31549b39d249c91dceec366003482"
+        );
+        assert_eq!(
+            cap.signature(),
+            concat!(
+                "6e4274eefd695c484a49972cf667d727e9bbb6b6369fb162d53458141b6ab2b1",
+                "7045e8cd1d944bfd93784744b4cd9dc538ecff09eb423de93ec8d48981899f04"
+            )
+        );
+        let mut wrong = CapabilityGate::with_ed25519_verifying_key(
+            SigningKey::from_bytes(&[0x43; 32]).verifying_key(),
+        );
+        assert_eq!(
+            wrong.recheck_network(Some(&cap), op, endpoint, now, "wrong-key"),
+            Err(RemoteCapError::InvalidSignature)
+        );
+        let mut changed = cap.clone();
+        changed.single_use = false;
+        let refusal = gate.revoke(&changed, now, "wrong-claims");
+        assert_eq!(refusal.event_code, "REMOTECAP_REVOKE_REFUSED");
+        assert!(!refusal.allowed);
+        assert_eq!(refusal.denial_code.as_deref(), Some("REMOTECAP_INVALID"));
+        assert_eq!(gate.audit_log(), &[refusal]);
+        gate.authorize_network(Some(&cap), op, endpoint, now, "valid")
+            .expect("foreign revocation had no effect");
+        assert!(gate.revoke(&cap, now, "revoke-consumed").allowed);
+        assert_eq!(
+            gate.recheck_network(Some(&cap), op, endpoint, now, "after-revocation"),
+            Err(RemoteCapError::Revoked {
+                token_id: cap.token_id().to_owned()
+            })
+        );
     }
 
     #[test]
@@ -5418,6 +5476,18 @@ mod tests {
                 "expected invalid scope for {prefix}, got {err:?}"
             );
             assert_eq!(err.code(), "REMOTECAP_SCOPE_INVALID");
+        }
+        let denials = provider.audit_log();
+        assert_eq!(denials.len(), invalid_prefixes.len());
+        for event in denials {
+            assert_eq!(event.event_code, "REMOTECAP_DENIED");
+            assert_eq!(event.trace_id, "trace-invalid-scope-issue");
+            assert_eq!(
+                event.denial_code.as_deref(),
+                Some("REMOTECAP_SCOPE_INVALID")
+            );
+            assert!(event.token_id.is_none());
+            assert!(!event.allowed);
         }
     }
 
