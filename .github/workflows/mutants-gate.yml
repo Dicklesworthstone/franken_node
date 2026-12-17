@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/bootstrap_source.sh --workspace "$PWD" \
-            --engine-ref 7d4a9300f629debe8f839bf6e2dd6d347a8f3573 \
+            --engine-ref ad1ce2a4c154405637d6f5a1db7e7ccb425ddb54 \
             --receipt "$RUNNER_TEMP/mutation-source-inputs.tsv"
 
       - name: Install pinned Rust nightly
@@ -98,7 +98,7 @@ jobs:
           done < "$RUNNER_TEMP/mutation-source-inputs.tsv"
           (cd "$input_dir"; sha256sum ./*.tar > SHA256SUMS)
           bash scripts/bootstrap_source.sh --workspace "$PWD" \
-            --engine-ref 7d4a9300f629debe8f839bf6e2dd6d347a8f3573 --verify-only \
+            --engine-ref ad1ce2a4c154405637d6f5a1db7e7ccb425ddb54 --verify-only \
             --receipt "$RUNNER_TEMP/mutation-source-inputs-after-packaging.tsv"
           cmp "$RUNNER_TEMP/mutation-source-inputs.tsv" "$RUNNER_TEMP/mutation-source-inputs-after-packaging.tsv"
           cp -R "$input_dir" mutation-inputs
