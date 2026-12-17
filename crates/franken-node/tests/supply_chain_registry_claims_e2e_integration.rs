@@ -215,17 +215,28 @@ fn compile(claim: &ExternalClaim) -> Result<CompiledContract, ClaimRejectionReas
     }
 }
 
-fn publish(batch: &str, contracts: &[CompiledContract]) -> ScoreboardSnapshot {
+fn publish(
+    batch: &str,
+    contracts: &[CompiledContract],
+) -> Result<ScoreboardSnapshot, ScoreboardRejectionReason> {
     let board = scoreboard(NOW_MS);
-    assert_eq!(
-        board.publish(batch, contracts),
+    let snapshot = match board.publish(batch, contracts) {
         ScoreboardUpdateResult::Published {
-            snapshot_id: batch.into(),
-            entry_count: contracts.len(),
-            event_code: "SCOREBOARD_UPDATE_PUBLISHED".into(),
+            snapshot_id,
+            entry_count,
+            event_code,
+            evidence_event_code,
+            snapshot,
+        } => {
+            assert_eq!(snapshot_id, batch);
+            assert_eq!(entry_count, contracts.len());
+            assert_eq!(event_code, "SCOREBOARD_UPDATE_PUBLISHED");
+            assert_eq!(evidence_event_code, "SCOREBOARD_EVIDENCE_SIGNED");
+            snapshot
         }
-    );
-    let snapshot = board.build_snapshot(batch, contracts).expect("valid batch");
+        ScoreboardUpdateResult::Rejected { reason, .. } => return Err(reason),
+    };
+    assert_eq!(snapshot.snapshot_id, batch);
     assert_eq!(snapshot.entries.len(), contracts.len());
     for (i, contract) in contracts.iter().enumerate() {
         let id = format!("{batch}-entry-{i}");
@@ -235,7 +246,7 @@ fn publish(batch: &str, contracts: &[CompiledContract]) -> ScoreboardSnapshot {
         assert_eq!(entry.evidence_link, contract.evidence_uris[0]);
         assert_eq!(entry.published_at_epoch_ms, NOW_MS);
     }
-    snapshot
+    Ok(snapshot)
 }
 
 fn assert_rejected(
@@ -302,7 +313,7 @@ fn e2e_claims_envelope_lifecycle_real_services() -> Result<(), ClaimRejectionRea
         contract.signature,
         "8e7755d25a500def5ced5b0f0cd29274c5ffc5e12f5e5b4d6eb2b4d348186670"
     );
-    let snapshot = publish("batch-9", &[contract]);
+    let snapshot = publish("batch-9", &[contract]).expect("publish signed evidence");
     assert_eq!(
         snapshot.entries["batch-9-entry-0"].signed_digest,
         "8e41ce9191115e3fd9925df0751f18090a217deb476e2269625df28b01d94bf1"
@@ -315,13 +326,13 @@ fn e2e_claims_envelope_lifecycle_real_services() -> Result<(), ClaimRejectionRea
 }
 
 #[test]
-fn e2e_full_supply_chain_integration_real_services() {
+fn e2e_full_supply_chain_integration_real_services() -> Result<(), ScoreboardRejectionReason> {
     let mut registry = registry();
     let contracts = ["widget", "parser"].map(|name| {
         let claim = admit(&mut registry, request(name), name);
         compile(&claim).expect("compile admission evidence")
     });
-    let snapshot = publish("extensions", &contracts);
+    let snapshot = publish("extensions", &contracts)?;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("registry.jsonl");
     std::fs::write(&path, registry.export_audit_log_jsonl().unwrap()).unwrap();
@@ -354,6 +365,7 @@ fn e2e_full_supply_chain_integration_real_services() {
         &[right, left],
         ScoreboardRejectionReason::SignatureInvalid,
     );
+    Ok(())
 }
 
 #[test]
@@ -476,7 +488,7 @@ fn e2e_claims_compilation_error_paths_real_services() {
 }
 
 #[test]
-fn e2e_supply_chain_performance_under_load() {
+fn e2e_supply_chain_performance_under_load() -> Result<(), ScoreboardRejectionReason> {
     const WORKERS: usize = 10;
     const EACH: usize = 10;
     let registry = Mutex::new(registry());
@@ -503,7 +515,7 @@ fn e2e_supply_chain_performance_under_load() {
             .collect::<Vec<_>>()
     });
     assert_eq!(contracts.len(), WORKERS * EACH);
-    let snapshot = publish("load", &contracts);
+    let snapshot = publish("load", &contracts)?;
     let elapsed = start.elapsed();
     let registry = registry.into_inner().unwrap();
     let ids = registry
@@ -532,4 +544,5 @@ fn e2e_supply_chain_performance_under_load() {
         "signed admissions compiled and published={} workers={WORKERS} elapsed={elapsed:?}",
         ids.len()
     );
+    Ok(())
 }

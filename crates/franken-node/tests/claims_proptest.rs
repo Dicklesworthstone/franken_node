@@ -1,6 +1,6 @@
 use frankenengine_node::claims::claim_compiler::{
     ClaimCompiler, CompilationResult, CompiledContract, CompilerConfig, ExternalClaim,
-    ScoreboardConfig, ScoreboardPipeline, ScoreboardSnapshot,
+    ScoreboardConfig, ScoreboardPipeline, ScoreboardSnapshot, ScoreboardUpdateResult,
 };
 use frankenengine_node::connector::claim_compiler as connector_claims;
 use proptest::{collection::vec, prelude::*};
@@ -30,18 +30,35 @@ fn external_claim_strategy() -> impl Strategy<Value = ExternalClaim> {
         )
 }
 
+fn valid_external_claim() -> impl Strategy<Value = ExternalClaim> {
+    external_claim_strategy().prop_map(|mut claim| {
+        for field in [
+            &mut claim.claim_id,
+            &mut claim.claim_text,
+            &mut claim.source_id,
+        ] {
+            if field.trim().is_empty() {
+                field.push('x');
+            }
+        }
+        claim
+    })
+}
+
 fn compiled_contract_from_claim(
     claim: &ExternalClaim,
     now_epoch_ms: u64,
-) -> Option<CompiledContract> {
+) -> Result<CompiledContract, TestCaseError> {
     let compiler = ClaimCompiler::new(CompilerConfig::new(
         "proptest-signer",
         "proptest-key",
         now_epoch_ms,
     ));
     match compiler.compile(claim) {
-        CompilationResult::Compiled { contract, .. } => Some(contract),
-        CompilationResult::Rejected { .. } => None,
+        CompilationResult::Compiled { contract, .. } => Ok(contract),
+        CompilationResult::Rejected { reason, .. } => Err(TestCaseError::fail(format!(
+            "valid input rejected: {reason:?}"
+        ))),
     }
 }
 
@@ -181,12 +198,15 @@ proptest! {
 
     #[test]
     fn compiled_contract_json_roundtrip(
-        claim in external_claim_strategy(),
+        claim in valid_external_claim(),
         now_epoch_ms in 1_u64..1_000_000_u64,
     ) {
-        let Some(contract) = compiled_contract_from_claim(&claim, now_epoch_ms) else {
-            return Ok(());
-        };
+        let contract = compiled_contract_from_claim(&claim, now_epoch_ms)?;
+        prop_assert_eq!(&contract.claim_id, &claim.claim_id);
+        prop_assert_eq!(&contract.claim_text, &claim.claim_text);
+        prop_assert_eq!(&contract.evidence_uris, &claim.evidence_uris);
+        prop_assert_eq!(contract.source_id.as_str(), claim.source_id.trim());
+        prop_assert_eq!(contract.compiled_at_epoch_ms, now_epoch_ms);
         let encoded = serde_json::to_string(&contract).expect("compiled contract should encode");
         let decoded: CompiledContract = serde_json::from_str(&encoded)
             .expect("encoded compiled contract should decode");
@@ -197,21 +217,27 @@ proptest! {
 
     #[test]
     fn scoreboard_snapshot_json_roundtrip(
-        claim in external_claim_strategy(),
+        claim in valid_external_claim(),
         compiled_at_epoch_ms in 1_u64..1_000_000_u64,
     ) {
-        let Some(contract) = compiled_contract_from_claim(&claim, compiled_at_epoch_ms) else {
-            return Ok(());
-        };
+        let contract = compiled_contract_from_claim(&claim, compiled_at_epoch_ms)?;
         let scoreboard = ScoreboardPipeline::new(ScoreboardConfig::new(
             "proptest-signer",
             "proptest-key",
             compiled_at_epoch_ms + 1,
             60_000,
         ));
-        let Some(snapshot) = scoreboard.build_snapshot("proptest-snapshot", &[contract]) else {
-            return Ok(());
+        let ScoreboardUpdateResult::Published { snapshot, entry_count, .. } =
+            scoreboard.publish("proptest-snapshot", &[contract])
+        else {
+            return Err(TestCaseError::fail("fresh contract failed publication"));
         };
+        prop_assert_eq!(entry_count, 1);
+        prop_assert_eq!(snapshot.entries.len(), 1);
+        let entry = &snapshot.entries["proptest-snapshot-entry-0"];
+        prop_assert_eq!(&entry.claim_id, &claim.claim_id);
+        prop_assert_eq!(&entry.evidence_link, &claim.evidence_uris[0]);
+        prop_assert_eq!(entry.published_at_epoch_ms, compiled_at_epoch_ms + 1);
 
         let encoded = serde_json::to_string(&snapshot)
             .expect("scoreboard snapshot should encode");

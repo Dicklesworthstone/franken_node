@@ -7,10 +7,9 @@
 use crate::security::constant_time;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::capacity_defaults::aliases::MAX_BLOCKED_SOURCES;
-use crate::push_bounded;
 
 /// Report schema version.
 pub const SCHEMA_VERSION: &str = "claim-compiler-v1.0";
@@ -130,8 +129,62 @@ pub struct CompilerConfig {
     pub signer_id: String,
     pub signing_key: String,
     pub now_epoch_ms: u64,
-    /// Optional list of blocked source IDs.
-    pub blocked_sources: Vec<String>,
+    /// Normalized denials. Duplicate spellings do not consume extra capacity.
+    #[serde(deserialize_with = "deserialize_blocked_sources")]
+    blocked_sources: BTreeSet<String>,
+    /// A truncated deny list cannot safely authorize any source. This remains
+    /// set across serialization until a complete policy is supplied.
+    #[serde(default)]
+    pub block_all_sources: bool,
+}
+
+fn insert_blocked_source(
+    sources: &mut BTreeSet<String>,
+    source_id: String,
+) -> Result<(), &'static str> {
+    let normalized = normalize_source_id(&source_id).ok_or("invalid blocked source ID")?;
+    if sources.len() == MAX_BLOCKED_SOURCES {
+        return sources
+            .contains(normalized)
+            .then_some(())
+            .ok_or("blocked source capacity exceeded");
+    }
+    if normalized.len() == source_id.len() {
+        sources.insert(source_id);
+    } else {
+        sources.insert(normalized.to_owned());
+    }
+    Ok(())
+}
+
+fn deserialize_blocked_sources<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Sources;
+
+    impl<'de> serde::de::Visitor<'de> for Sources {
+        type Value = BTreeSet<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a bounded list of blocked source IDs")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            use serde::de::Error as _;
+
+            let mut sources = BTreeSet::new();
+            while let Some(value) = seq.next_element::<String>()? {
+                insert_blocked_source(&mut sources, value).map_err(A::Error::custom)?;
+            }
+            Ok(sources)
+        }
+    }
+
+    deserializer.deserialize_seq(Sources)
 }
 
 impl CompilerConfig {
@@ -144,18 +197,17 @@ impl CompilerConfig {
             signer_id: signer_id.into(),
             signing_key: signing_key.into(),
             now_epoch_ms,
-            blocked_sources: Vec::new(),
+            blocked_sources: BTreeSet::new(),
+            block_all_sources: false,
         }
     }
 
+    /// Invalid or excess denials fail closed until the policy is replaced.
+    #[must_use]
     pub fn with_blocked_source(mut self, source_id: impl Into<String>) -> Self {
-        let source_id = source_id.into();
-        if let Some(source_id) = normalize_source_id(&source_id) {
-            push_bounded(
-                &mut self.blocked_sources,
-                source_id.to_string(),
-                MAX_BLOCKED_SOURCES,
-            );
+        if !self.block_all_sources {
+            self.block_all_sources =
+                insert_blocked_source(&mut self.blocked_sources, source_id.into()).is_err();
         }
         self
     }
@@ -189,13 +241,7 @@ impl ClaimCompiler {
 
         // Check blocked source
         // INV-CLAIM-BLOCK-UNVERIFIABLE
-        if self
-            .config
-            .blocked_sources
-            .iter()
-            .filter_map(|blocked_source| normalize_source_id(blocked_source))
-            .any(|blocked_source| blocked_source == source_id)
-        {
+        if self.config.block_all_sources || self.config.blocked_sources.contains(source_id) {
             return CompilationResult::Rejected {
                 claim_id: claim.claim_id.clone(),
                 reason: ClaimRejectionReason::Blocked,
@@ -203,8 +249,7 @@ impl ClaimCompiler {
             };
         }
 
-        // Syntax validation: claim text must be non-empty
-        if claim.claim_text.trim().is_empty() {
+        if !valid_identifier(&claim.claim_id) || claim.claim_text.trim().is_empty() {
             return CompilationResult::Rejected {
                 claim_id: claim.claim_id.clone(),
                 reason: ClaimRejectionReason::SyntaxInvalid,
@@ -218,6 +263,14 @@ impl ClaimCompiler {
                 claim_id: claim.claim_id.clone(),
                 reason: ClaimRejectionReason::EvidenceMissing,
                 error_code: error_codes::ERR_CLAIM_EVIDENCE_MISSING.to_string(),
+            };
+        }
+
+        if !valid_identifier(&self.config.signer_id) || self.config.signing_key.trim().is_empty() {
+            return CompilationResult::Rejected {
+                claim_id: claim.claim_id.clone(),
+                reason: ClaimRejectionReason::Unverifiable,
+                error_code: error_codes::ERR_CLAIM_UNVERIFIABLE.to_string(),
             };
         }
 
@@ -277,6 +330,10 @@ fn normalize_source_id(source_id: &str) -> Option<&str> {
     (!trimmed.is_empty() && !trimmed.contains('\0')).then_some(trimmed)
 }
 
+fn valid_identifier(value: &str) -> bool {
+    normalize_source_id(value).is_some()
+}
+
 #[cfg(test)]
 fn is_valid_evidence_uri(uri: &str) -> bool {
     normalize_evidence_uri(uri).is_some()
@@ -284,16 +341,25 @@ fn is_valid_evidence_uri(uri: &str) -> bool {
 
 fn normalize_evidence_uri(uri: &str) -> Option<&str> {
     let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\\' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
         return None;
     }
-    // Must have a scheme prefix
-    (trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("ipfs://")
-        || trimmed.starts_with("file://")
-        || trimmed.starts_with("urn:"))
-    .then_some(trimmed)
+    // Validate the reference without performing I/O on the caller's behalf.
+    let (scheme, rest) = trimmed.split_once(':')?;
+    let valid = match scheme {
+        "http" | "https" | "ipfs" => {
+            let authority = rest.strip_prefix("//")?.split(['/', '?', '#']).next()?;
+            !authority.is_empty() && !authority.starts_with(':')
+        }
+        "file" => !rest.strip_prefix("//")?.is_empty(),
+        "urn" => !rest.is_empty(),
+        _ => false,
+    };
+    valid.then_some(trimmed)
 }
 
 fn len_u64(len: usize) -> u64 {
@@ -387,6 +453,8 @@ pub enum ScoreboardUpdateResult {
         snapshot_id: String,
         entry_count: usize,
         event_code: String,
+        evidence_event_code: String,
+        snapshot: ScoreboardSnapshot,
     },
     Rejected {
         reason: ScoreboardRejectionReason,
@@ -443,6 +511,7 @@ impl ScoreboardPipeline {
 
     fn validate_contracts(
         &self,
+        snapshot_id: &str,
         contracts: &[CompiledContract],
     ) -> Result<(), ScoreboardRejectionReason> {
         if contracts.len() > self.config.max_contracts_per_publish {
@@ -461,8 +530,28 @@ impl ScoreboardPipeline {
             }
         }
 
-        // INV-SCOREBOARD-SIGNED-EVIDENCE: reject payload/digest mismatches before signature checks.
+        if !valid_identifier(snapshot_id)
+            || !valid_identifier(&self.config.signer_id)
+            || self.config.signing_key.trim().is_empty()
+        {
+            return Err(ScoreboardRejectionReason::SignatureInvalid);
+        }
+
+        // A signed payload still needs an identity and publishable evidence.
+        // Recheck the compiler's canonical fields at the deserialization boundary.
         for contract in contracts {
+            if !valid_identifier(&contract.claim_id)
+                || !valid_identifier(&contract.signer_id)
+                || contract.claim_text.trim().is_empty()
+                || normalize_source_id(&contract.source_id) != Some(contract.source_id.as_str())
+                || !(1..=MAX_EVIDENCE_URIS_PER_CLAIM).contains(&contract.evidence_uris.len())
+                || contract
+                    .evidence_uris
+                    .iter()
+                    .any(|uri| normalize_evidence_uri(uri) != Some(uri.as_str()))
+            {
+                return Err(ScoreboardRejectionReason::SignatureInvalid);
+            }
             let expected_digest = compute_contract_digest(
                 &contract.claim_id,
                 &contract.claim_text,
@@ -502,41 +591,18 @@ impl ScoreboardPipeline {
         snapshot_id: &str,
         contracts: &[CompiledContract],
     ) -> ScoreboardUpdateResult {
-        if let Err(reason) = self.validate_contracts(contracts) {
-            return ScoreboardUpdateResult::Rejected {
+        match self.prepare_snapshot(snapshot_id, contracts) {
+            Ok(snapshot) => ScoreboardUpdateResult::Published {
+                snapshot_id: snapshot.snapshot_id.clone(),
+                entry_count: snapshot.entries.len(),
+                event_code: event_codes::SCOREBOARD_UPDATE_PUBLISHED.to_string(),
+                evidence_event_code: event_codes::SCOREBOARD_EVIDENCE_SIGNED.to_string(),
+                snapshot,
+            },
+            Err(reason) => ScoreboardUpdateResult::Rejected {
                 error_code: reason.code().to_string(),
                 reason,
-            };
-        }
-
-        // Build entries atomically
-        let mut entries = BTreeMap::new();
-        for (i, contract) in contracts.iter().enumerate() {
-            let entry_id = format!("{}-entry-{}", snapshot_id, i);
-            let evidence_link = contract.evidence_uris.first().cloned().unwrap_or_default();
-            let signed_digest = compute_entry_digest(
-                &entry_id,
-                &contract.claim_id,
-                &evidence_link,
-                &self.config.signer_id,
-                &self.config.signing_key,
-            );
-            let entry = ScoreboardEntry {
-                entry_id: entry_id.clone(),
-                claim_id: contract.claim_id.clone(),
-                trust_score: 100, // base trust score for valid contracts
-                evidence_link,
-                signed_digest,
-                published_at_epoch_ms: self.config.now_epoch_ms,
-            };
-            entries.insert(entry_id, entry);
-        }
-
-        // INV-SCOREBOARD-SIGNED-EVIDENCE
-        ScoreboardUpdateResult::Published {
-            snapshot_id: snapshot_id.to_string(),
-            entry_count: entries.len(),
-            event_code: event_codes::SCOREBOARD_UPDATE_PUBLISHED.to_string(),
+            },
         }
     }
 
@@ -546,14 +612,20 @@ impl ScoreboardPipeline {
         snapshot_id: &str,
         contracts: &[CompiledContract],
     ) -> Option<ScoreboardSnapshot> {
-        if self.validate_contracts(contracts).is_err() {
-            return None;
-        }
+        self.prepare_snapshot(snapshot_id, contracts).ok()
+    }
+
+    fn prepare_snapshot(
+        &self,
+        snapshot_id: &str,
+        contracts: &[CompiledContract],
+    ) -> Result<ScoreboardSnapshot, ScoreboardRejectionReason> {
+        self.validate_contracts(snapshot_id, contracts)?;
 
         let mut entries = BTreeMap::new();
         for (i, contract) in contracts.iter().enumerate() {
-            let entry_id = format!("{}-entry-{}", snapshot_id, i);
-            let evidence_link = contract.evidence_uris.first().cloned().unwrap_or_default();
+            let entry_id = format!("{snapshot_id}-entry-{i}");
+            let evidence_link = contract.evidence_uris[0].clone();
             let signed_digest = compute_entry_digest(
                 &entry_id,
                 &contract.claim_id,
@@ -574,7 +646,7 @@ impl ScoreboardPipeline {
 
         let snapshot_digest = compute_snapshot_digest(snapshot_id, &entries);
 
-        Some(ScoreboardSnapshot {
+        Ok(ScoreboardSnapshot {
             schema_version: SCHEMA_VERSION.to_string(),
             snapshot_id: snapshot_id.to_string(),
             entries,
@@ -1540,7 +1612,7 @@ mod tests {
         fn push_bounded_zero_capacity_discards_without_panicking() {
             let mut blocked_sources = vec!["oldest".to_string(), "newest".to_string()];
 
-            push_bounded(&mut blocked_sources, "ignored".to_string(), 0);
+            crate::push_bounded(&mut blocked_sources, "ignored".to_string(), 0);
 
             assert!(blocked_sources.is_empty());
         }
@@ -1861,222 +1933,81 @@ mod tests {
 mod claim_compiler_boundary_negative_tests {
     use super::*;
 
-    // FIXME(bd-yom8c): The helpers + tests in the disabled module below target a speculative
-    // claim-compiler API (TrustClaim / ClaimContract / compile_claim(&claim, trace) /
-    // publish_scoreboard_update) that was never implemented. The real surface is
-    // ClaimCompiler::new(CompilerConfig) + compile(&ExternalClaim) -> CompilationResult and the
-    // separate ScoreboardPipeline. Disabled via cfg(any()) until rewritten; equivalent real
-    // negative coverage already lives in `mod tests`.
-    #[cfg(any())]
-    mod speculative_trustclaim_api_disabled {
-        use super::*;
+    fn compiler_config() -> CompilerConfig {
+        CompilerConfig::new("test-signer", "test-key", 1000)
+    }
 
-        fn malicious_compiler() -> ClaimCompiler {
-            ClaimCompiler::new("test-signer", "test-secret")
-        }
+    fn publisher() -> ScoreboardPipeline {
+        ScoreboardPipeline::new(ScoreboardConfig::new("publisher", "test-key", 1000, 100))
+    }
 
-        fn malicious_trust_claim() -> TrustClaim {
-            TrustClaim {
-                claim_id: "claim-malicious".to_string(),
-                claimant: "malicious-claimant".to_string(),
-                claim_text: "Trust assertion for testing".to_string(),
-                evidence_links: vec!["https://example.com/evidence".to_string()],
-                timestamp_ms: 1000,
+    fn assert_blocked(compiler: &ClaimCompiler, source: &str) {
+        assert_eq!(
+            compiler.compile(&make_test_claim("id", source)),
+            CompilationResult::Rejected {
+                claim_id: "id".into(),
+                reason: ClaimRejectionReason::Blocked,
+                error_code: "ERR_CLAIM_BLOCKED".into(),
             }
-        }
+        );
+    }
 
-        #[test]
-        fn negative_compiler_rejects_empty_signer_id() {
-            let result = std::panic::catch_unwind(|| ClaimCompiler::new("", "test-secret"));
+    fn assert_invalid_signature(
+        board: &ScoreboardPipeline,
+        name: &str,
+        contracts: &[CompiledContract],
+    ) {
+        assert_eq!(
+            board.publish(name, contracts),
+            ScoreboardUpdateResult::Rejected {
+                reason: ScoreboardRejectionReason::SignatureInvalid,
+                error_code: "ERR_SCOREBOARD_SIGNATURE_INVALID".into(),
+            }
+        );
+        assert!(board.build_snapshot(name, contracts).is_none());
+    }
 
-            // Should either panic or return error, not succeed silently
-            match result {
-                Ok(compiler) => {
-                    // If construction succeeds, compilation should fail
-                    let claim = malicious_trust_claim();
-                    let result = compiler.compile_claim(&claim, "trace-empty-signer");
-                    assert!(result.is_err());
+    #[test]
+    fn invalid_claim_identifiers_are_echoed_on_rejection() {
+        let compiler = ClaimCompiler::new(compiler_config());
+        for id in ["", " \t ", "claim\0suffix"] {
+            let input = make_test_claim(id, "org");
+            assert_eq!(
+                compiler.compile(&input),
+                CompilationResult::Rejected {
+                    claim_id: id.into(),
+                    reason: ClaimRejectionReason::SyntaxInvalid,
+                    error_code: "ERR_CLAIM_SYNTAX_INVALID".into(),
                 }
-                Err(_) => {
-                    // Panic is also acceptable for invalid signer
-                }
-            }
-        }
-
-        #[test]
-        fn negative_compiler_rejects_empty_secret() {
-            let result = std::panic::catch_unwind(|| ClaimCompiler::new("test-signer", ""));
-
-            // Should either panic or return error, not succeed silently
-            match result {
-                Ok(compiler) => {
-                    // If construction succeeds, compilation should fail
-                    let claim = malicious_trust_claim();
-                    let result = compiler.compile_claim(&claim, "trace-empty-secret");
-                    assert!(result.is_err());
-                }
-                Err(_) => {
-                    // Panic is also acceptable for invalid secret
-                }
-            }
-        }
-
-        #[test]
-        fn negative_compile_claim_rejects_empty_claim_id() {
-            let compiler = malicious_compiler();
-            let mut claim = malicious_trust_claim();
-            claim.claim_id = String::new();
-
-            let result = compiler.compile_claim(&claim, "trace-empty-claim-id");
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(msg.contains(error_codes::ERR_CLAIM_SYNTAX_INVALID)),
-                Ok(_) => panic!("expected compilation failure for empty claim ID"),
-            }
-        }
-
-        #[test]
-        fn negative_compile_claim_rejects_claim_id_with_nul_bytes() {
-            let compiler = malicious_compiler();
-            let mut claim = malicious_trust_claim();
-            claim.claim_id = "claim\0injection".to_string();
-
-            let result = compiler.compile_claim(&claim, "trace-nul-claim-id");
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(msg.contains(error_codes::ERR_CLAIM_SYNTAX_INVALID)),
-                Ok(_) => panic!("expected compilation failure for nul bytes in claim ID"),
-            }
-        }
-
-        #[test]
-        fn negative_compile_claim_rejects_empty_claimant() {
-            let compiler = malicious_compiler();
-            let mut claim = malicious_trust_claim();
-            claim.claimant = String::new();
-
-            let result = compiler.compile_claim(&claim, "trace-empty-claimant");
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(msg.contains(error_codes::ERR_CLAIM_SYNTAX_INVALID)),
-                Ok(_) => panic!("expected compilation failure for empty claimant"),
-            }
-        }
-
-        #[test]
-        fn negative_compile_claim_rejects_empty_claim_text() {
-            let compiler = malicious_compiler();
-            let mut claim = malicious_trust_claim();
-            claim.claim_text = String::new();
-
-            let result = compiler.compile_claim(&claim, "trace-empty-text");
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(msg.contains(error_codes::ERR_CLAIM_UNVERIFIABLE)),
-                Ok(_) => panic!("expected compilation failure for empty claim text"),
-            }
-        }
-
-        #[test]
-        fn negative_compile_claim_rejects_malformed_evidence_links() {
-            let compiler = malicious_compiler();
-            let mut claim = malicious_trust_claim();
-            claim.evidence_links = vec!["not-a-url".to_string(), "".to_string()];
-
-            let result = compiler.compile_claim(&claim, "trace-malformed-links");
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(
-                    msg.contains(error_codes::ERR_CLAIM_EVIDENCE_MISSING)
-                        || msg.contains(error_codes::ERR_CLAIM_SYNTAX_INVALID)
-                ),
-                Ok(_) => panic!("expected compilation failure for malformed evidence links"),
-            }
-        }
-
-        #[test]
-        fn negative_compile_claim_rejects_extremely_old_timestamp() {
-            let compiler = malicious_compiler();
-            let mut claim = malicious_trust_claim();
-            claim.timestamp_ms = 0; // Unix epoch start
-
-            let result = compiler.compile_claim(&claim, "trace-old-timestamp");
-
-            // Should either reject old timestamps or handle gracefully
-            match result {
-                Ok(contract) => {
-                    // If accepted, contract should still be valid
-                    assert!(!contract.contract_hash.is_empty());
-                }
-                Err(msg) => {
-                    // Rejection is also acceptable for ancient timestamps
-                    assert!(msg.contains(error_codes::ERR_CLAIM_SYNTAX_INVALID));
-                }
-            }
-        }
-
-        #[test]
-        fn negative_compile_claim_rejects_future_timestamp() {
-            let compiler = malicious_compiler();
-            let mut claim = malicious_trust_claim();
-            claim.timestamp_ms = u64::MAX; // Far future timestamp
-
-            let result = compiler.compile_claim(&claim, "trace-future-timestamp");
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(msg.contains(error_codes::ERR_CLAIM_SYNTAX_INVALID)),
-                Ok(_) => panic!("expected compilation failure for future timestamp"),
-            }
-        }
-
-        #[test]
-        fn negative_scoreboard_update_rejects_empty_update_id() {
-            let mut compiler = malicious_compiler();
-            let contract = ClaimContract {
-                claim_id: "claim-test".to_string(),
-                contract_hash: "hash-test".to_string(),
-                evidence_digest: "digest-test".to_string(),
-                signature: "signature-test".to_string(),
-            };
-
-            let result = compiler.publish_scoreboard_update(
-                "", // Empty update ID
-                vec![contract],
-                2000,
-                "trace-empty-update-id",
             );
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(msg.contains("update_id") || msg.contains("empty")),
-                Ok(_) => panic!("expected failure for empty update ID"),
-            }
         }
+    }
 
-        #[test]
-        fn negative_scoreboard_update_rejects_empty_contracts_list() {
-            let mut compiler = malicious_compiler();
-
-            let result = compiler.publish_scoreboard_update(
-                "update-empty-contracts",
-                vec![], // Empty contracts
-                2000,
-                "trace-empty-contracts",
+    #[test]
+    fn invalid_signers_cannot_compile_or_publish() {
+        let claim = make_test_claim("claim", "org");
+        let contract = super::negative_tests::compiled(1, 1000);
+        for (signer, key) in [
+            ("", "test-key"),
+            (" \n", "test-key"),
+            ("bad\0signer", "test-key"),
+            ("issuer", ""),
+            ("issuer", "  "),
+        ] {
+            let compiler = ClaimCompiler::new(CompilerConfig::new(signer, key, 1000));
+            assert_eq!(
+                compiler.compile(&claim),
+                CompilationResult::Rejected {
+                    claim_id: "claim".into(),
+                    reason: ClaimRejectionReason::Unverifiable,
+                    error_code: "ERR_CLAIM_UNVERIFIABLE".into(),
+                }
             );
-
-            assert!(result.is_err());
-            match result {
-                Err(msg) => assert!(msg.contains("contracts") || msg.contains("empty")),
-                Ok(_) => panic!("expected failure for empty contracts list"),
-            }
+            let board = ScoreboardPipeline::new(ScoreboardConfig::new(signer, key, 1000, 100));
+            assert_invalid_signature(&board, "board", std::slice::from_ref(&contract));
+            assert_invalid_signature(&board, "board", &[]);
         }
-    } // end speculative_trustclaim_api_disabled (cfg(any()))
+    }
 
     #[test]
     fn negative_serde_rejects_unknown_compilation_status_variant() {
@@ -2086,673 +2017,235 @@ mod claim_compiler_boundary_negative_tests {
     }
 
     #[test]
-    fn negative_claim_contract_with_oversized_signature_serializes_safely() {
-        let contract = CompiledContract {
-            claim_id: "claim-oversized-sig".to_string(),
-            claim_text: "oversized signature contract".to_string(),
-            evidence_uris: vec!["https://example.com/evidence".to_string()],
-            source_id: "test-source".to_string(),
-            compiled_at_epoch_ms: 1000,
-            contract_digest: "hash-test".to_string(),
-            signer_id: "test-signer".to_string(),
-            signature: "x".repeat(100_000), // Very large signature
-        };
+    fn full_source_policy_preserves_oldest_denials_and_duplicate_capacity() {
+        let mut policy = compiler_config();
+        for index in 0..MAX_BLOCKED_SOURCES {
+            policy = policy.with_blocked_source(format!("deny-{index}"));
+        }
+        let last = format!("deny-{}", MAX_BLOCKED_SOURCES - 1);
+        policy = policy
+            .with_blocked_source("  deny-0 ")
+            .with_blocked_source(&last);
+        assert_eq!(policy.blocked_sources.len(), MAX_BLOCKED_SOURCES);
+        assert!(!policy.block_all_sources);
+        let compiler = ClaimCompiler::new(policy);
+        for source in ["deny-0", "\tdeny-0\n", &last] {
+            assert_blocked(&compiler, source);
+        }
+        assert!(matches!(
+            compiler.compile(&make_test_claim("id", "unlisted")),
+            CompilationResult::Compiled { .. }
+        ));
 
-        let serialized = serde_json::to_string(&contract);
-
-        // Should serialize without panic despite large signature
-        match serialized {
-            Ok(json) => {
-                assert!(json.len() > 100_000); // Should contain the large signature
-            }
-            Err(_) => {
-                // Serialization failure is acceptable for oversized data
-            }
+        let saturated = compiler.config.with_blocked_source("overflow");
+        assert_eq!(saturated.blocked_sources.len(), MAX_BLOCKED_SOURCES);
+        assert!(saturated.blocked_sources.contains("deny-0"));
+        assert!(saturated.blocked_sources.contains(&last));
+        assert!(saturated.block_all_sources);
+        let bytes = serde_json::to_vec(&saturated).unwrap();
+        let recovered = ClaimCompiler::new(serde_json::from_slice(&bytes).unwrap());
+        for source in ["deny-0", &last, "overflow", "unlisted"] {
+            assert_blocked(&recovered, source);
         }
     }
 
-    // ── NEGATIVE-PATH TESTS: Security & Robustness ──────────────────
+    #[test]
+    fn deserialized_policy_normalizes_before_enforcing_the_unique_source_bound() {
+        let mut wire = serde_json::json!({
+            "signer_id": "signer",
+            "signing_key": "test-key",
+            "now_epoch_ms": 1000,
+            "blocked_sources": [" org ", "org", "\torg"]
+        });
+        let config: CompilerConfig = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(config.blocked_sources.len(), 1);
+        assert_blocked(&ClaimCompiler::new(config), "org");
+        for bad in ["", " ", "bad\0source"] {
+            let denied = compiler_config().with_blocked_source(bad);
+            assert_blocked(&ClaimCompiler::new(denied), "unlisted");
+            wire["blocked_sources"] = serde_json::json!([bad]);
+            let error = serde_json::from_value::<CompilerConfig>(wire.clone()).unwrap_err();
+            assert!(error.to_string().contains("invalid blocked source ID"));
+        }
+        let distinct: Vec<_> = (0..=MAX_BLOCKED_SOURCES)
+            .map(|index| format!("deny-{index}"))
+            .collect();
+        wire["blocked_sources"] = serde_json::to_value(distinct).unwrap();
+        let error = serde_json::from_value::<CompilerConfig>(wire).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("blocked source capacity exceeded")
+        );
+    }
 
     #[test]
-    fn test_negative_claim_id_with_unicode_injection_attacks() {
-        use crate::security::constant_time;
-
-        let malicious_claim_ids = [
-            "claim\u{202E}fake\u{202C}",          // BiDi override attack
-            "claim\x1b[31mred\x1b[0m",            // ANSI escape injection
-            "claim\0null\r\n\t",                  // Control character injection
-            "claim\"}{\"admin\":true,\"bypass\"", // JSON injection attempt
-            "claim/../../etc/passwd",             // Path traversal attempt
-            "claim\u{FEFF}BOM",                   // Byte order mark
-            "claim\u{200B}\u{200C}\u{200D}",      // Zero-width characters
-            "claim<script>alert('XSS')</script>", // XSS attempt
-            "claim'; DROP TABLE claims; --",      // SQL injection attempt
-        ];
-
-        for malicious_id in malicious_claim_ids {
-            let malicious_claim = ExternalClaim {
-                claim_id: malicious_id.to_string(),
-                claim_text: "This is a test claim".to_string(),
-                evidence_uris: vec!["https://example.com/evidence".to_string()],
-                source_id: "test-source".to_string(),
+    fn source_denials_match_trimmed_ids_without_case_or_unicode_folding() {
+        let long = "x".repeat(100_000);
+        let config = compiler_config()
+            .with_blocked_source(" malicious-source ")
+            .with_blocked_source(&long);
+        let compiler = ClaimCompiler::new(config);
+        for source in ["malicious-source", "\tmalicious-source\u{2003}", &long] {
+            assert_blocked(&compiler, source);
+        }
+        for source in [
+            "Malicious-Source",
+            "malicious\u{2010}source",
+            "malicious-source\u{200b}",
+        ] {
+            let CompilationResult::Compiled { contract, .. } =
+                compiler.compile(&make_test_claim("claim", source))
+            else {
+                panic!("IDs are exact after trimming");
             };
+            assert_eq!(contract.source_id, source);
+        }
+        assert_eq!(
+            compiler.compile(&make_test_claim("claim", "malicious-source\0")),
+            CompilationResult::Rejected {
+                claim_id: "claim".into(),
+                reason: ClaimRejectionReason::InvalidSource,
+                error_code: "ERR_CLAIM_SOURCE_INVALID".into(),
+            }
+        );
+    }
 
-            // Test serialization safety
-            let json = serde_json::to_string(&malicious_claim).expect("serialization should work");
-            let parsed: ExternalClaim =
-                serde_json::from_str(&json).expect("deserialization should work");
-
-            // Verify malicious content is preserved exactly for forensics but contained
+    #[test]
+    fn malformed_links_are_rejected_even_when_surrounded_by_valid_evidence() {
+        let compiler = ClaimCompiler::new(compiler_config());
+        for bad in [
+            "https://",
+            "http:///missing-host",
+            "ipfs://",
+            "file://",
+            "urn:",
+            "https://example.test/a b",
+            "https://example.test/\r\nHost: other",
+            "https://example.test/\0link",
+            "https://exam\u{202e}ple.test/",
+            "https://example.test\\path",
+            "https://:80/empty",
+            "javascript:alert(1)",
+            "data:text/plain,foo",
+            "ftp://example.test/file",
+            "gopher://example.test/",
+            "ldap://example.test/",
+        ] {
+            let mut input = make_test_claim("claim", "org");
+            input.evidence_uris.push(bad.into());
+            input.evidence_uris.push("urn:proof:end".into());
             assert_eq!(
-                parsed.claim_id, malicious_id,
-                "claim ID should be preserved"
+                compiler.compile(&input),
+                CompilationResult::Rejected {
+                    claim_id: "claim".into(),
+                    reason: ClaimRejectionReason::Unverifiable,
+                    error_code: "ERR_CLAIM_UNVERIFIABLE".into(),
+                },
+                "URI {bad:?}",
             );
-
-            // Verify JSON structure integrity
-            let json_value: serde_json::Value =
-                serde_json::from_str(&json).expect("JSON should be valid");
-            let expected_keys = ["claim_id", "claim_text", "evidence_uris", "source_id"];
-
-            if let Some(obj) = json_value.as_object() {
-                for key in obj.keys() {
-                    assert!(
-                        expected_keys.contains(&key.as_str()),
-                        "unexpected field '{}' - possible JSON injection",
-                        key
-                    );
-                }
-            }
-
-            // Test constant-time comparison for claim IDs
-            let normal_id = "normal-claim-123";
-            assert!(
-                !constant_time::ct_eq(malicious_id, normal_id),
-                "claim ID comparison should be constant-time"
-            );
-
-            // Test claim compilation with malicious ID
-            let compiler =
-                ClaimCompiler::new(CompilerConfig::new("test-signer", "test-secret", 1000));
-            let result = compiler.compile(&malicious_claim);
-
-            // Should either succeed (with ID preserved) or fail gracefully
-            match result {
-                CompilationResult::Compiled { contract, .. } => {
-                    assert_eq!(
-                        contract.claim_id, malicious_id,
-                        "compiled contract should preserve claim ID"
-                    );
-                }
-                CompilationResult::Rejected { reason, .. } => {
-                    // Rejection is acceptable for malicious content
-                    assert!(matches!(
-                        reason,
-                        ClaimRejectionReason::SyntaxInvalid
-                            | ClaimRejectionReason::InvalidSource
-                            | ClaimRejectionReason::Unverifiable
-                            | ClaimRejectionReason::Blocked
-                    ));
-                }
-            }
         }
     }
 
     #[test]
-    fn test_negative_claim_text_with_massive_injection_payload() {
-        let massive_claim_text = "X".repeat(10_000_000); // 10MB claim text
+    fn claim_program_fragments_round_trip_as_uninterpreted_text() {
+        let compiler = ClaimCompiler::new(compiler_config());
+        for source in [
+            "console.log('hello')",
+            "{{ user.name }}",
+            "<script>throw 'boom'</script>",
+            "$(printf example)",
+            "line one\nline two\u{2028}line three",
+        ] {
+            let mut input = make_test_claim("text", "org");
+            input.claim_text = source.into();
+            let CompilationResult::Compiled { contract, .. } = compiler.compile(&input) else {
+                panic!("non-empty claim text with evidence must compile");
+            };
+            let json = serde_json::to_value(contract).unwrap();
+            assert_eq!(json["claim_text"], source);
+            assert!(json.get("executable_script").is_none());
+            let decoded = serde_json::from_value(json).unwrap();
+            assert!(matches!(
+                publisher().publish("board", &[decoded]),
+                ScoreboardUpdateResult::Published { entry_count: 1, .. }
+            ));
+        }
+    }
 
-        let massive_claim = ExternalClaim {
-            claim_id: "massive-test".to_string(),
-            claim_text: massive_claim_text.clone(),
-            evidence_uris: vec!["https://example.com/evidence".to_string()],
-            source_id: "test-source".to_string(),
+    #[test]
+    fn unicode_ids_and_large_quoted_payloads_are_data_across_publication() {
+        let compiler = ClaimCompiler::new(compiler_config());
+        let mut input = make_test_claim("α-🚀", "source");
+        input.claim_text = "\"},\"admin\":true,\"nested\":{\"a\":\"\n\t".repeat(32_768);
+        let CompilationResult::Compiled { contract, .. } = compiler.compile(&input) else {
+            panic!("quoted text should be verifiable");
         };
-
-        // Test serialization with massive payload
-        let json = serde_json::to_string(&massive_claim)
-            .expect("serialization should handle massive text");
-        assert!(
-            json.len() >= massive_claim_text.len(),
-            "JSON should include massive text"
-        );
-
-        let parsed: ExternalClaim =
-            serde_json::from_str(&json).expect("deserialization should work");
-        assert_eq!(
-            parsed.claim_text, massive_claim_text,
-            "massive text should be preserved"
-        );
-
-        // Test claim compilation with massive payload
-        let compiler = ClaimCompiler::new(CompilerConfig::new("test-signer", "test-secret", 1000));
-        let result = compiler.compile(&massive_claim);
-
-        match result {
-            CompilationResult::Compiled { .. } => {
-                // If compilation succeeds, verify it handles the massive payload safely
-                // Should be bounded or processed efficiently
-            }
-            CompilationResult::Rejected { reason, .. } => {
-                // Rejection of massive payloads is acceptable
-                assert!(matches!(
-                    reason,
-                    ClaimRejectionReason::SyntaxInvalid | ClaimRejectionReason::Unverifiable
-                ));
-            }
-        }
-
-        // Test with injection patterns in massive text
-        let injection_patterns = vec![
-            "normal text",
-            "text\u{202E}with BiDi\u{202C}",
-            "text\x1b[31mwith ANSI\x1b[0m",
-            "text\0with\0nulls",
-            "text\"}{\"admin\":true,\"bypass",
-            "text<script>alert('XSS')</script>",
-            "text'; DROP TABLE evidence; --",
-        ];
-
-        for injection_pattern in injection_patterns {
-            let injection_claim = ExternalClaim {
-                claim_id: "injection-test".to_string(),
-                claim_text: injection_pattern.repeat(1000), // 1000x repetition for memory stress
-                evidence_uris: vec!["https://example.com/evidence".to_string()],
-                source_id: "test-source".to_string(),
-            };
-
-            let json = serde_json::to_string(&injection_claim)
-                .expect("injection serialization should work");
-            let parsed: serde_json::Value =
-                serde_json::from_str(&json).expect("JSON should be valid");
-
-            // Verify no additional fields were injected
-            assert!(
-                parsed.get("admin").is_none(),
-                "JSON injection should not create admin field"
-            );
-            assert!(
-                parsed.get("bypass").is_none(),
-                "JSON injection should not create bypass field"
-            );
-        }
+        let wire = serde_json::to_value(&contract).unwrap();
+        assert!(wire.get("admin").is_none());
+        assert_eq!(wire["claim_text"], input.claim_text);
+        let decoded: CompiledContract = serde_json::from_value(wire).unwrap();
+        let ScoreboardUpdateResult::Published { snapshot, .. } =
+            publisher().publish("board", &[decoded])
+        else {
+            panic!("the original text must verify");
+        };
+        assert_eq!(snapshot.entries["board-entry-0"].claim_id, "α-🚀");
+        let mut tampered = contract;
+        tampered.claim_text.push('!');
+        assert_invalid_signature(&publisher(), "board", &[tampered]);
     }
 
     #[test]
-    fn test_negative_evidence_uris_with_malicious_url_schemes() {
-        let malicious_evidence_uris: Vec<Vec<String>> = vec![
-            vec!["file:///etc/passwd".to_string()], // Local file access
-            vec!["javascript:alert('XSS')".to_string()], // JavaScript scheme
-            vec!["data:text/html,<script>alert(1)</script>".to_string()], // Data URL injection
-            vec!["ftp://malicious.com/backdoor".to_string()], // Non-HTTP scheme
-            vec!["ldap://malicious.com/inject".to_string()], // LDAP injection
-            vec!["gopher://malicious.com/attack".to_string()], // Gopher protocol
-            vec!["https://example.com/../../etc/passwd".to_string()], // Path traversal in URL
-            vec!["https://example.com?injection='; DROP TABLE evidence; --".to_string()], // SQL injection in query
-            vec!["https://example.com\r\nHost: evil.com".to_string()], // HTTP header injection
-            vec!["https://\u{202E}evil\u{202C}example.com".to_string()], // BiDi override in domain
-            vec![
-                "https://example.com".to_string(),
-                "https://evil.com".to_string(),
-            ], // Mixed legitimate and malicious
-            (0..1000)
-                .map(|i| format!("https://spam{}.com", i))
-                .collect(), // URI spam (1000 URIs)
-        ];
-
-        for malicious_uris in malicious_evidence_uris {
-            let malicious_claim = ExternalClaim {
-                claim_id: "uri-test".to_string(),
-                claim_text: "Test claim with malicious evidence URIs".to_string(),
-                evidence_uris: malicious_uris.clone(),
-                source_id: "test-source".to_string(),
-            };
-
-            // Test serialization safety
-            let json = serde_json::to_string(&malicious_claim).expect("serialization should work");
-            let parsed: ExternalClaim =
-                serde_json::from_str(&json).expect("deserialization should work");
-
+    fn signed_noncanonical_or_missing_evidence_cannot_be_published() {
+        // Python hashlib vectors for the two malformed but correctly signed
+        // payloads. The ordinary digest and signature checks alone accept them.
+        for (uris, digest, signature) in [
+            (
+                vec![],
+                "0c808b388e8ac130fcbf94c1310555855f46253ef38bcb26b5c87e958169ecca",
+                "4973f8a6749edd6e5316b3ff436f0c12b14610d763a7445a07510fa48fa45936",
+            ),
+            (
+                vec!["  urn:proof:0".to_owned()],
+                "cfb7e6d4b9a3e1ddd84087a0c537800798869fe14416c1ec7ebf193824ef846c",
+                "82165f4578280cace484cdcd315a1b25a9ebb2a62d2d6e281f7e7078f11b5142",
+            ),
+        ] {
+            let mut contract = super::negative_tests::compiled(1, 1000);
+            contract.evidence_uris = uris;
+            contract.contract_digest = digest.into();
+            contract.signature = signature.into();
             assert_eq!(
-                parsed.evidence_uris, malicious_uris,
-                "URIs should be preserved for forensics"
+                compute_contract_digest("alpha", "Signed 🚀", &contract.evidence_uris, "org", 1000),
+                digest
             );
-
-            // Test claim compilation with malicious URIs
-            let compiler =
-                ClaimCompiler::new(CompilerConfig::new("test-signer", "test-secret", 1000));
-            let result = compiler.compile(&malicious_claim);
-
-            match result {
-                CompilationResult::Compiled { contract, .. } => {
-                    // If compilation succeeds, verify URIs are validated/sanitized
-                    assert_eq!(contract.claim_id, "uri-test");
-                    // Evidence links might be filtered/validated
-                }
-                CompilationResult::Rejected { reason, .. } => {
-                    // Rejection of malicious URIs is expected
-                    assert!(matches!(
-                        reason,
-                        ClaimRejectionReason::InvalidSource
-                            | ClaimRejectionReason::EvidenceMissing
-                            | ClaimRejectionReason::Unverifiable
-                            | ClaimRejectionReason::Blocked
-                    ));
-                }
-            }
-
-            // FIXME(bd-yom8c): ClaimScoreboard / EvidenceEntry / add_evidence_entry are a
-            // speculative API never implemented; scoreboard publishing lives in
-            // `ScoreboardPipeline`. The malicious-URI scoreboard sub-check is disabled until
-            // rewritten against the real ScoreboardPipeline surface.
+            assert_eq!(sign_contract(digest, "test-signer", "test-key"), signature);
+            assert_invalid_signature(&publisher(), "board", &[contract]);
         }
     }
 
     #[test]
-    fn test_negative_blocked_sources_with_bypass_attempts() {
-        let mut config = CompilerConfig::new("test-signer", "test-secret", 1000);
-
-        // Add sources to blocklist
-        let blocked_sources = vec!["malicious-source", "spam-source", "untrusted-source"];
-
-        for source in &blocked_sources {
-            config = config.with_blocked_source(*source);
-        }
-
-        // Test bypass attempts via case sensitivity
-        let case_bypass_attempts = vec![
-            "MALICIOUS-SOURCE",         // Uppercase
-            "Malicious-Source",         // Mixed case
-            "malicious-source",         // Exact match (should be blocked)
-            "malicious-source\0",       // Null byte suffix
-            "malicious-source\u{200B}", // Zero-width space suffix
-            "malicious\u{2010}source",  // Unicode hyphen instead of ASCII
-            " malicious-source",        // Leading space
-            "malicious-source ",        // Trailing space
-            "malicious\u{00AD}source",  // Soft hyphen
-        ];
-
-        for bypass_source in case_bypass_attempts {
-            let bypass_claim = ExternalClaim {
-                claim_id: "bypass-test".to_string(),
-                claim_text: "Attempting to bypass source block".to_string(),
-                evidence_uris: vec!["https://example.com/evidence".to_string()],
-                source_id: bypass_source.to_string(),
+    fn lengths_bind_uri_boundaries_even_when_concatenated_bytes_match() {
+        let compiler = ClaimCompiler::new(compiler_config());
+        let mut input = make_test_claim("a", "org");
+        input.claim_text = "Signed 🚀".into();
+        for (uris, digest) in [
+            (
+                vec!["urn:b".into(), "urn:c".into()],
+                "3a96e6bd8ee71f270c0fe08e7babc6a25378a80f4e317229d1c7fa9b9899cc34",
+            ),
+            (
+                vec!["urn:burn:c".into()],
+                "27e9faf5615702a01b8812b106acac0d68237fbdb776befeb7437805a43ad49a",
+            ),
+        ] {
+            input.evidence_uris = uris;
+            let CompilationResult::Compiled { contract, .. } = compiler.compile(&input) else {
+                panic!("valid URI sequence");
             };
-
-            let result = ClaimCompiler::new(config.clone()).compile(&bypass_claim);
-
-            if bypass_source == "malicious-source" {
-                // Exact match should be blocked
-                assert!(
-                    matches!(result, CompilationResult::Rejected { .. }),
-                    "exact match should be blocked"
-                );
-                if let CompilationResult::Rejected { reason, .. } = result {
-                    assert_eq!(reason, ClaimRejectionReason::Blocked);
-                }
-            } else {
-                // Other variants might pass or fail depending on implementation
-                // Key is that they don't bypass security through Unicode/case tricks
-                match result {
-                    CompilationResult::Compiled { .. } => {
-                        // If bypass succeeds, it should be through legitimate differences
-                        assert_ne!(bypass_source, "malicious-source");
-                    }
-                    CompilationResult::Rejected { reason, .. } => {
-                        // Blocking variants is acceptable security behavior
-                        if reason == ClaimRejectionReason::Blocked {
-                            // Good - caught potential bypass attempt
-                        }
-                    }
-                }
-            }
+            assert_eq!(contract.contract_digest, digest);
         }
-
-        // Test blocked sources list growth with spam
-        for i in 0..10_000 {
-            config = config.with_blocked_source(format!("spam-source-{}", i));
-        }
-
-        // Verify blocked sources are bounded
-        assert!(
-            config.blocked_sources.len() <= MAX_BLOCKED_SOURCES,
-            "blocked sources should be bounded to prevent memory exhaustion"
-        );
-
-        // Test with extremely long source IDs
-        let long_source = "x".repeat(100_000); // 100KB source ID
-        config = config.with_blocked_source(long_source.clone());
-
-        let long_source_claim = ExternalClaim {
-            claim_id: "long-source-test".to_string(),
-            claim_text: "Test with extremely long source ID".to_string(),
-            evidence_uris: vec!["https://example.com/evidence".to_string()],
-            source_id: long_source.clone(),
-        };
-
-        let result = ClaimCompiler::new(config.clone()).compile(&long_source_claim);
-        assert!(
-            matches!(result, CompilationResult::Rejected { .. }),
-            "extremely long blocked source should be rejected"
-        );
-        if let CompilationResult::Rejected { reason, .. } = result {
-            assert_eq!(reason, ClaimRejectionReason::Blocked);
-        }
-    }
-
-    // FIXME(bd-yom8c): ClaimScoreboard / EvidenceEntry / add_evidence_entry / compute_evidence_hash
-    // are a speculative API never implemented (scoreboard publishing lives in ScoreboardPipeline).
-    // Disabled via cfg(any()) until rewritten against the real surface.
-    #[cfg(any())]
-    #[test]
-    fn test_negative_evidence_hash_collision_simulation() {
-        use crate::security::constant_time;
-
-        let scoreboard = ClaimScoreboard::new();
-
-        // Create evidence entries with potential hash collisions
-        let collision_candidates = vec![
-            EvidenceEntry {
-                evidence_uri: "https://example.com/evidence1".to_string(),
-                content_hash: "sha256:a".repeat(32), // Fake SHA256 (64 chars)
-                verified_at_epoch: 1234567890,
-                verification_method: "manual".to_string(),
-            },
-            EvidenceEntry {
-                evidence_uri: "https://example.com/evidence2".to_string(),
-                content_hash: "sha256:b".repeat(32), // Different fake SHA256
-                verified_at_epoch: 1234567890,
-                verification_method: "manual".to_string(),
-            },
-            EvidenceEntry {
-                evidence_uri: "https://example.com/evidence1".to_string(), // Same URI, different hash
-                content_hash: "sha256:c".repeat(32),
-                verified_at_epoch: 1234567890,
-                verification_method: "manual".to_string(),
-            },
-        ];
-
-        // Test adding collision candidates
-        for entry in &collision_candidates {
-            let result = scoreboard.add_evidence_entry(entry.clone());
-            // Should handle potential hash collisions safely
-        }
-
-        // Test hash comparison with constant-time
-        let hash1 = &collision_candidates[0].content_hash;
-        let hash2 = &collision_candidates[1].content_hash;
-        assert!(
-            !constant_time::ct_eq(hash1, hash2),
-            "different hashes should not be equal"
-        );
-
-        // Test with malicious hash formats
-        let malicious_hashes = vec![
-            "not-a-hash",                // Invalid format
-            "",                          // Empty hash
-            "sha256:",                   // Missing hash value
-            "md5:abcd1234",              // Wrong algorithm
-            "sha256:not_hex_chars",      // Invalid hex
-            "sha256:" + &"g".repeat(64), // Invalid hex characters
-            "sha256:" + &"a".repeat(63), // Too short
-            "sha256:" + &"a".repeat(65), // Too long
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000", // All zeros (suspicious)
-            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", // All ones (suspicious)
-        ];
-
-        for malicious_hash in malicious_hashes {
-            let malicious_entry = EvidenceEntry {
-                evidence_uri: "https://example.com/malicious".to_string(),
-                content_hash: malicious_hash.to_string(),
-                verified_at_epoch: 1234567890,
-                verification_method: "automated".to_string(),
-            };
-
-            let result = scoreboard.add_evidence_entry(malicious_entry);
-            // Should either accept (with validation) or reject malicious hashes
-            // Key is that it doesn't crash or allow hash collision attacks
-        }
-
-        // Test hash computation for large evidence
-        let large_evidence_uri = "https://example.com/".to_owned() + &"x".repeat(100_000);
-        let hash = scoreboard.compute_evidence_hash(&large_evidence_uri);
-
-        // Should produce valid hash regardless of input size
-        assert!(
-            hash.starts_with("sha256:"),
-            "hash should have proper prefix"
-        );
-        assert_eq!(
-            hash.len(),
-            71,
-            "SHA256 hash should be 64 hex chars + 7 char prefix"
-        );
-    }
-
-    #[test]
-    fn test_negative_contract_generation_with_code_injection_attempts() {
-        let compiler = ClaimCompiler::new(CompilerConfig::new("test-signer", "test-secret", 1000));
-
-        // Test claims with potential code injection in contract generation
-        let code_injection_claims = vec![
-            ExternalClaim {
-                claim_id: "js-injection".to_string(),
-                claim_text: "function malicious() { return true; } // ".to_string(),
-                evidence_uris: vec!["https://example.com/evidence".to_string()],
-                source_id: "test-source".to_string(),
-            },
-            ExternalClaim {
-                claim_id: "sql-injection".to_string(),
-                claim_text: "'; DROP TABLE contracts; --".to_string(),
-                evidence_uris: vec!["https://example.com/evidence".to_string()],
-                source_id: "test-source".to_string(),
-            },
-            ExternalClaim {
-                claim_id: "template-injection".to_string(),
-                claim_text: "{{constructor.constructor('return process')().exit()}}".to_string(),
-                evidence_uris: vec!["https://example.com/evidence".to_string()],
-                source_id: "test-source".to_string(),
-            },
-            ExternalClaim {
-                claim_id: "shell-injection".to_string(),
-                claim_text: "; rm -rf / #".to_string(),
-                evidence_uris: vec!["https://example.com/evidence".to_string()],
-                source_id: "test-source".to_string(),
-            },
-        ];
-
-        for injection_claim in code_injection_claims {
-            let result = compiler.compile(&injection_claim);
-
-            match result {
-                CompilationResult::Compiled { contract, .. } => {
-                    // If compilation succeeds, verify the contract is safe
-                    assert_eq!(contract.claim_id, injection_claim.claim_id);
-
-                    // The compiled contract preserves the verbatim claim text as data; the
-                    // injection payload must round-trip exactly (not be executed/interpreted).
-                    assert_eq!(contract.claim_text, injection_claim.claim_text);
-                    // FIXME(bd-yom8c): the original test asserted on a `contract.executable_script`
-                    // field that does not exist in CompiledContract (speculative API). The real
-                    // contract carries claim_text + a contract_digest, not an executable script.
-                }
-                CompilationResult::Rejected { reason, .. } => {
-                    // Rejection of code injection attempts is expected
-                    assert!(matches!(
-                        reason,
-                        ClaimRejectionReason::SyntaxInvalid | ClaimRejectionReason::Unverifiable
-                    ));
-                }
-            }
-        }
-
-        // Test with massive contract generation
-        let massive_claim = ExternalClaim {
-            claim_id: "massive-contract".to_string(),
-            claim_text: "claim ".repeat(1_000_000), // 6MB claim text
-            evidence_uris: vec!["https://example.com/evidence".to_string()],
-            source_id: "test-source".to_string(),
-        };
-
-        let result = compiler.compile(&massive_claim);
-        match result {
-            CompilationResult::Compiled { contract, .. } => {
-                // If compilation succeeds, verify the contract is reasonably sized.
-                // FIXME(bd-yom8c): original asserted on `contract.executable_script` (speculative
-                // field). The real contract carries the claim_text verbatim; bound that instead so
-                // we still detect runaway memory amplification during compilation.
-                assert!(
-                    contract.claim_text.len() < 50_000_000,
-                    "contract should not cause memory explosion"
-                );
-            }
-            CompilationResult::Rejected { reason, .. } => {
-                // Rejection of massive claims is acceptable
-                assert!(matches!(
-                    reason,
-                    ClaimRejectionReason::SyntaxInvalid | ClaimRejectionReason::Unverifiable
-                ));
-            }
-        }
-    }
-
-    // FIXME(bd-yom8c): ClaimScoreboard / verify_signature / sign_data are a speculative API never
-    // implemented (signing lives in ScoreboardPipeline / sign_contract). Disabled via cfg(any())
-    // until rewritten against the real surface.
-    #[cfg(any())]
-    #[test]
-    fn test_negative_scoreboard_signature_with_malicious_keys() {
-        let scoreboard = ClaimScoreboard::new();
-
-        // Test with various malicious key formats
-        let malicious_keys = vec![
-            "",                                                                                  // Empty key
-            "not-a-valid-key", // Invalid format
-            "-----BEGIN PRIVATE KEY-----\nmalicious\n-----END PRIVATE KEY-----", // Wrong key type
-            "-----BEGIN PUBLIC KEY-----\n\n-----END PUBLIC KEY-----", // Empty key content
-            "-----BEGIN PUBLIC KEY-----\nABCDEF\n-----END PUBLIC KEY-----", // Invalid base64
-            "x".repeat(10_000), // Extremely long key
-            "-----BEGIN PUBLIC KEY-----\n" + &"A".repeat(10_000) + "\n-----END PUBLIC KEY-----", // Oversized key
-        ];
-
-        for malicious_key in malicious_keys {
-            // Test signature verification with malicious keys
-            let test_data = b"test signature data";
-            let test_signature = "fake-signature";
-
-            let result = scoreboard.verify_signature(test_data, test_signature, &malicious_key);
-
-            // Should either verify correctly or fail gracefully (not crash)
-            match result {
-                Ok(is_valid) => {
-                    // If verification succeeds, it should be deterministic
-                    assert!(is_valid == true || is_valid == false);
-                }
-                Err(_) => {
-                    // Verification failure for malicious keys is expected
-                }
-            }
-        }
-
-        // Test signature generation with extreme data sizes
-        let large_data = vec![0u8; 10_000_000]; // 10MB data
-        let signature = scoreboard.sign_data(&large_data);
-
-        // Should handle large data without memory issues
-        assert!(signature.len() > 0, "signature should be generated");
-        assert!(
-            signature.len() < 10_000,
-            "signature should be reasonably sized"
-        );
-
-        // Test with data containing potential injection patterns
-        let injection_data = b"data\0with\0nulls\r\n\x1b[31mcolored\x1b[0m";
-        let injection_signature = scoreboard.sign_data(injection_data);
-
-        // Should produce valid signature regardless of data content
-        assert!(
-            injection_signature.len() > 0,
-            "signature should handle injection data"
-        );
-
-        // Test signature verification with timing attack resistance
-        use crate::security::constant_time;
-
-        let valid_sig = scoreboard.sign_data(b"valid data");
-        let invalid_sig = "invalid-signature";
-
-        // Verify constant-time comparison is used for signatures
-        assert!(
-            !constant_time::ct_eq(&valid_sig, invalid_sig),
-            "signature comparison should be constant-time"
-        );
-    }
-
-    #[test]
-    fn test_negative_push_bounded_with_arithmetic_edge_cases() {
-        // Test push_bounded with potential overflow scenarios in claim storage
-        let mut test_claims = Vec::new();
-
-        // Test with maximum capacity
-        let large_cap = 10_000;
-
-        // Fill to capacity
-        for i in 0..large_cap {
-            push_bounded(&mut test_claims, format!("claim_{}", i), large_cap);
-        }
-        assert_eq!(test_claims.len(), large_cap);
-
-        // Test overflow protection
-        let mut overflow_vec = vec!["item"; large_cap * 2]; // Start with more than capacity
-        push_bounded(&mut overflow_vec, "new_item", large_cap);
-
-        assert_eq!(
-            overflow_vec.len(),
-            large_cap,
-            "should be reduced to capacity"
-        );
-        assert_eq!(
-            overflow_vec[overflow_vec.len() - 1],
-            "new_item",
-            "latest item should be preserved"
-        );
-
-        // Test with zero capacity (should clear)
-        let mut zero_cap_vec = vec!["a", "b", "c"];
-        push_bounded(&mut zero_cap_vec, "d", 0);
-        assert_eq!(zero_cap_vec.len(), 0, "zero capacity should clear vector");
-
-        // Test with capacity 1 (minimum)
-        let mut single_cap_vec = vec!["x", "y", "z"];
-        push_bounded(&mut single_cap_vec, "w", 1);
-        assert_eq!(
-            single_cap_vec.len(),
-            1,
-            "capacity 1 should keep only latest"
-        );
-        assert_eq!(single_cap_vec[0], "w", "should keep new item");
-
-        // Test arithmetic overflow protection in drain calculation
-        // overflow = items.len().saturating_sub(cap).saturating_add(1);
-        let mut extreme_vec = Vec::new();
-        extreme_vec.resize(10_000, "old");
-
-        // This should trigger the saturating arithmetic
-        push_bounded(&mut extreme_vec, "new", 100);
-        assert_eq!(extreme_vec.len(), 100, "should be reduced to capacity");
-        assert_eq!(extreme_vec[99], "new", "new item should be at end");
-
-        // Verify no elements from the beginning remain (all were drained)
-        // The drain should have removed items.len() - cap + 1 = 10000 - 100 + 1 = 9901 items
-        for item in &extreme_vec[0..99] {
-            assert_eq!(*item, "old", "remaining old items should be from the end");
-        }
-
-        // Test with saturating_sub edge case
-        let mut edge_vec = vec!["item"];
-        push_bounded(&mut edge_vec, "new", 1000); // cap > len
-        assert_eq!(edge_vec.len(), 2, "should not drain when capacity > length");
-        assert_eq!(edge_vec[1], "new", "new item should be appended");
     }
 
     #[test]
@@ -2779,55 +2272,28 @@ mod claim_compiler_boundary_negative_tests {
     }
 
     #[test]
-    fn test_constant_time_hash_comparison_validation() {
-        // Claim compiler uses ct_eq_bytes for hash comparisons - test timing attack resistance
-        use crate::security::constant_time;
-
-        let test_hashes = vec![
-            (
-                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            ),
-            ("", ""), // Empty hashes
-            (
-                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                "sha256:0000000000000000000000000000000000000000000000000000000000000001",
-            ), // Single bit diff
-            ("very_short", "also_short"), // Different lengths
-        ];
-
-        for (hash1, hash2) in test_hashes {
-            // Test byte comparison (used in contract validation)
-            let bytes_equal = constant_time::ct_eq_bytes(hash1.as_bytes(), hash2.as_bytes());
-            let string_equal = constant_time::ct_eq(hash1, hash2);
-
-            if hash1 == hash2 {
-                assert!(bytes_equal, "Equal hashes should match in constant time");
-                assert!(string_equal, "Equal strings should match in constant time");
-            } else {
-                assert!(!bytes_equal, "Different hashes should not match");
-                assert!(!string_equal, "Different strings should not match");
+    fn malformed_signatures_and_digests_fail_at_each_offset() {
+        let good = super::negative_tests::compiled(1, 1000);
+        let board = publisher();
+        for i in [0, 31, 63] {
+            for change_digest in [false, true] {
+                let mut altered = good.clone();
+                let field = if change_digest {
+                    &mut altered.contract_digest
+                } else {
+                    &mut altered.signature
+                };
+                // Both pinned vectors have a nonzero hex digit at these offsets.
+                field.replace_range(i..=i, "0");
+                assert_invalid_signature(&board, "board", &[altered]);
             }
         }
-
-        // Test with malicious inputs designed to exploit timing differences
-        let timing_attack_pairs = vec![
-            (
-                "prefix_match_but_different_suffix_aaaa",
-                "prefix_match_but_different_suffix_bbbb",
-            ),
-            (
-                "almost_identical_but_last_char_a",
-                "almost_identical_but_last_char_b",
-            ),
-            ("\0\0\0null_bytes", "\0\0\0different"),
-        ];
-
-        for (attack1, attack2) in timing_attack_pairs {
-            // Should be timing-attack resistant regardless of content
-            let result = constant_time::ct_eq_bytes(attack1.as_bytes(), attack2.as_bytes());
-            assert!(!result, "Attack vectors should not match");
-        }
+        let mut altered = good;
+        altered.signature = "x".repeat(100_000);
+        let encoded = serde_json::to_vec(&altered).unwrap();
+        let decoded: CompiledContract = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.signature.len(), 100_000);
+        assert_invalid_signature(&board, "board", &[decoded]);
     }
 
     #[test]
@@ -2892,146 +2358,79 @@ mod claim_compiler_boundary_negative_tests {
         }
     }
 
+    // Independent SHA-256 vectors use little-endian u64 byte lengths on the UTF-8 fields.
     #[test]
-    fn test_domain_separator_collision_resistance() {
-        // Claim compiler uses domain separators in hashing - test collision resistance
-        let domain_separators: Vec<&[u8]> = vec![
-            &b"claim_compiler_hash_v1:"[..],
-            &b"claim_compiler_sign_v1:"[..],
-            &b"claim_compiler_entry_v1:"[..],
-            &b"claim_compiler_snapshot_v1:"[..],
-        ];
+    fn published_wire_snapshot_includes_the_signed_evidence_from_the_same_batch() {
+        let board = publisher();
+        let contract = super::negative_tests::compiled(1, 1000);
+        let receipt = board.publish("β 🛠", &[contract]);
+        let wire = serde_json::to_value(&receipt).unwrap();
+        let published = &wire["published"];
+        assert_eq!(published["snapshot_id"], "β 🛠");
+        assert_eq!(published["event_code"], "SCOREBOARD_UPDATE_PUBLISHED");
+        assert_eq!(
+            published["evidence_event_code"],
+            "SCOREBOARD_EVIDENCE_SIGNED"
+        );
+        assert_eq!(published["entry_count"], 1);
+        let snapshot = &published["snapshot"];
+        assert_eq!(snapshot["schema_version"], "claim-compiler-v1.0");
+        assert_eq!(snapshot["snapshot_id"], "β 🛠");
+        assert_eq!(snapshot["published_at_epoch_ms"], 1000);
+        assert_eq!(
+            snapshot["snapshot_digest"],
+            "b36afcffd3b5391bdeef9626c41e3d59aef2ce17a4ce63d64cbb3a41ff0d1a0e"
+        );
+        let entry = &snapshot["entries"]["β 🛠-entry-0"];
+        assert_eq!(entry["claim_id"], "alpha");
+        assert_eq!(entry["entry_id"], "β 🛠-entry-0");
+        assert_eq!(entry["evidence_link"], "urn:proof:0");
+        assert_eq!(entry["trust_score"], 100);
+        assert_eq!(entry["published_at_epoch_ms"], 1000);
+        assert_eq!(
+            entry["signed_digest"],
+            "df938b3fdf90cfd83bd9ec9bff17abc0e7552b6a584de0de71d676ac10d2f7ae"
+        );
+        assert_eq!(
+            serde_json::from_value::<ScoreboardUpdateResult>(wire).unwrap(),
+            receipt
+        );
+    }
 
-        // Test that different domain separators produce different hash outputs
-        use sha2::{Digest, Sha256};
-        let test_data = b"identical_input_data";
-        let mut results = Vec::new();
-
-        for separator in &domain_separators {
-            let mut hasher = Sha256::new();
-            hasher.update(*separator);
-            hasher.update(test_data);
-            let result = hasher.finalize();
-            results.push(result);
-        }
-
-        // All results should be different
-        for i in 0..results.len() {
-            for j in i + 1..results.len() {
-                assert_ne!(
-                    results[i],
-                    results[j],
-                    "Domain separators {} and {} should produce different hashes",
-                    String::from_utf8_lossy(domain_separators[i]),
-                    String::from_utf8_lossy(domain_separators[j])
-                );
-            }
-        }
-
-        // Test collision attack resistance with malicious inputs
-        let collision_attempts = vec![
-            ("claim_compiler_hash_v1:malicious", "normal_data"),
-            ("normal", "claim_compiler_hash_v1:injected"),
-            ("claim_compiler_hash_v1:\0bypass", "data"),
-        ];
-
-        for (input1, input2) in collision_attempts {
-            let mut hasher1 = Sha256::new();
-            hasher1.update(b"claim_compiler_hash_v1:");
-            hasher1.update(input1.as_bytes());
-
-            let mut hasher2 = Sha256::new();
-            hasher2.update(b"claim_compiler_hash_v1:");
-            hasher2.update(input2.as_bytes());
-
-            let result1 = hasher1.finalize();
-            let result2 = hasher2.finalize();
-
-            if input1 != input2 {
-                assert_ne!(
-                    result1, result2,
-                    "Different inputs should produce different hashes"
-                );
-            }
+    #[test]
+    fn empty_batch_has_a_defined_digest_and_still_requires_a_snapshot_id() {
+        let board = publisher();
+        let ScoreboardUpdateResult::Published {
+            snapshot,
+            entry_count,
+            ..
+        } = board.publish("board", &[])
+        else {
+            panic!("a named empty snapshot is valid");
+        };
+        assert_eq!(entry_count, 0);
+        assert!(snapshot.entries.is_empty());
+        assert_eq!(
+            snapshot.snapshot_digest,
+            "b608ad6eb61b3836732fee33a8cb4b49a7f93edad82aba9db502badf78b23dd6"
+        );
+        for name in ["", " \n", "mixed\0id"] {
+            assert_invalid_signature(&board, name, &[]);
         }
     }
 
     #[test]
-    fn test_comprehensive_claim_compiler_edge_cases() {
-        // Comprehensive validation of edge cases in claim compiler patterns
-        use super::push_bounded;
-        use crate::security::constant_time;
-
-        // Test 1: Vector growth with malicious capacity manipulation
-        let mut test_vec = Vec::new();
-        let malicious_capacities = vec![0, 1, usize::MAX];
-
-        for cap in malicious_capacities {
-            let initial_len = test_vec.len();
-            push_bounded(&mut test_vec, "test_item".to_string(), cap);
-
-            if cap == 0 {
-                // Should not grow if capacity is 0
-                assert_eq!(test_vec.len(), initial_len);
-            } else if initial_len < cap {
-                // Should grow if under capacity
-                assert!(test_vec.len() > initial_len);
-            }
-        }
-
-        // Test 2: Hash validation with edge cases
-        let x_repeat = "x".repeat(1000);
-        let y_repeat = "y".repeat(1000);
-        let hash_test_cases = vec![
-            ("", ""),                               // Empty hashes
-            ("a", "a"),                             // Single char identical
-            ("a", "b"),                             // Single char different
-            (x_repeat.as_str(), x_repeat.as_str()), // Large identical
-            (x_repeat.as_str(), y_repeat.as_str()), // Large different
-        ];
-
-        for (hash1, hash2) in hash_test_cases {
-            let are_equal = constant_time::ct_eq_bytes(hash1.as_bytes(), hash2.as_bytes());
-            let expected = hash1 == hash2;
-            assert_eq!(are_equal, expected, "Constant-time comparison mismatch");
-        }
-
-        // Test 3: Boundary validation for compiler limits
-        let test_configs = vec![
-            (0usize, 100usize),   // Zero contracts, normal limit
-            (50usize, 100usize),  // Under limit
-            (100usize, 100usize), // At limit
-            (101usize, 100usize), // Over limit
-        ];
-
-        for (contract_count, max_contracts) in test_configs {
-            // Simulate the check from line 449
-            let exceeds_limit = contract_count > max_contracts;
-
-            if contract_count > max_contracts {
-                assert!(exceeds_limit, "Should detect limit violation");
-            } else {
-                assert!(!exceeds_limit, "Should accept within limits");
-            }
-        }
-
-        // Test 4: Time boundary edge cases
-        let time_boundaries = vec![
-            (1000u64, 999u64, 1u64),  // Just over limit
-            (1000u64, 1000u64, 0u64), // At limit
-            (1000u64, 1001u64, 0u64), // Under limit (saturating_sub protection)
-        ];
-
-        for (current_time, evidence_time, max_age) in time_boundaries {
-            let age = current_time.saturating_sub(evidence_time);
-            let is_stale = age >= max_age;
-
-            // Verify fail-closed semantics
-            if age >= max_age {
-                assert!(is_stale, "Should be stale when age >= max_age");
-            } else {
-                assert!(!is_stale, "Should be fresh when age < max_age");
-            }
-        }
+    fn wire_rejection_never_leaks_a_partial_snapshot() {
+        let good = super::negative_tests::compiled(1, 1000);
+        let mut bad = good.clone();
+        bad.signature.clear();
+        let wire = serde_json::to_value(publisher().publish("board", &[good, bad])).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"rejected": {
+                "reason": "signature_invalid",
+                "error_code": "ERR_SCOREBOARD_SIGNATURE_INVALID"
+            }})
+        );
     }
 }
