@@ -415,6 +415,60 @@ pub fn resolve_with_policy(
     Ok(CapturedResolution { report, source })
 }
 
+/// A successful lookup proves the exact input spelling and returns the
+/// descriptor from that walk. Leave aliases and lookup errors to canonicalize.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_plain_absolute(path: &Path, flags: OFlags) -> Option<rustix::fd::OwnedFd> {
+    use rustix::fs::{CWD, ResolveFlags, openat2};
+
+    // O_PATH with O_NOFOLLOW could return a descriptor to a final symlink
+    // even under RESOLVE_NO_SYMLINKS. Path::components hides dots and slashes.
+    let tail = path.as_os_str().as_encoded_bytes().strip_prefix(b"/")?;
+    if flags.contains(OFlags::PATH | OFlags::NOFOLLOW)
+        || tail
+            .split(|&byte| byte == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+    {
+        return None;
+    }
+    openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()
+}
+
+fn open_capture_root(project: &Path) -> Result<File> {
+    let check_spelling = |root: &Path| {
+        if root.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(operator_control_component)
+        }) {
+            return Err(error(
+                "ERR_INVALID_MODULE_SPECIFIER",
+                "operator control state cannot be a module capture root",
+            ));
+        }
+        Ok(())
+    };
+    let literal = check_spelling(project);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    if literal.is_ok()
+        && let Some(fd) = open_plain_absolute(project, flags)
+    {
+        // Both spellings coincide. Pin this directory even if its name changes.
+        return Ok(File::from(fd));
+    }
+    // An ordinary ancestor link may hide a reserved name, or vice versa.
+    // Check both spellings but open the original to reject a final symlink.
+    let canonical = project
+        .canonicalize()
+        .map_err(|e| io_error("<project>", e))?;
+    literal?;
+    check_spelling(&canonical)?;
+    open(project, flags, Mode::empty())
+        .map(File::from)
+        .map_err(|e| io_error("<project>", e))
+}
+
 impl Resolver {
     fn canonical_conditions(conditions: &[String]) -> Result<Vec<String>> {
         if conditions.len() > 64
@@ -436,33 +490,7 @@ impl Resolver {
     }
     fn new(project: &Path, conditions: &[String], symlink_policy: SymlinkPolicy) -> Result<Self> {
         let conditions = Self::canonical_conditions(conditions)?;
-        // A narrower root must not turn operator files into ordinary relative
-        // modules. Check both spellings so an ancestor symlink cannot hide the
-        // reserved namespace. Preserve the no-follow open below: canonicalizing
-        // for this check must not implicitly admit a symlink as the root itself.
-        let canonical = project
-            .canonicalize()
-            .map_err(|e| io_error("<project>", e))?;
-        if [project, canonical.as_path()].iter().any(|root| {
-            root.components().any(|part| {
-                part.as_os_str()
-                    .to_str()
-                    .is_some_and(operator_control_component)
-            })
-        }) {
-            return Err(error(
-                "ERR_INVALID_MODULE_SPECIFIER",
-                "operator control state cannot be a module capture root",
-            ));
-        }
-        let root = File::from(
-            open(
-                project,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| io_error("<project>", e))?,
-        );
+        let root = open_capture_root(project)?;
         Ok(Self {
             entries: BTreeMap::from([("".into(), Rc::new(Entry::Directory(Some(root))))]),
             manifests: BTreeMap::new(),
@@ -4755,6 +4783,59 @@ import 'tool/value.mjs/';"#,
                     rejected(root.path(), "app.js", request, mode),
                     "ERR_INVALID_MODULE_SPECIFIER"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn capture_root_pins_the_directory_before_the_first_module_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        put(&base, "project/src/input.js", b"first");
+        let project = base.join("project/src");
+        let mut captured = Resolver::new(&project, &[], SymlinkPolicy::Reject).unwrap();
+        fs::rename(&project, base.join("previous")).unwrap();
+        put(&project, "input.js", b"second");
+
+        let read = |resolver: &mut Resolver| {
+            let entry = resolver.probe("input.js").unwrap();
+            let Entry::File { bytes, .. } = entry.as_ref() else {
+                panic!("expected a captured source");
+            };
+            bytes.clone()
+        };
+        assert_eq!(read(&mut captured), b"first");
+        link(&base, "alias", "project");
+        for spelling in ["project/src", "project//./src", "alias/src", "project/src/"] {
+            let mut fresh =
+                Resolver::new(&base.join(spelling), &[], SymlinkPolicy::Reject).unwrap();
+            assert_eq!(read(&mut fresh), b"second", "{spelling}");
+        }
+    }
+
+    #[test]
+    fn capture_root_rejects_final_links_and_reserved_aliases_in_both_directions() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        put(&base, "ordinary/src/app.js", b"ordinary");
+        put(&base, ".franken-node/src/app.js", b"reserved");
+        link(&base, "visible", ".franken-node");
+        link(&base, "franken_node.toml", "ordinary");
+        link(&base, "final", "ordinary/src");
+        for policy in [SymlinkPolicy::Reject, SymlinkPolicy::Contained] {
+            for (spelling, expected) in [
+                ("final", "ERR_MODULE_CAPTURE"),
+                ("ordinary/src/app.js", "ERR_MODULE_CAPTURE"),
+                ("ordinary/missing", "ERR_MODULE_CAPTURE"),
+                (".franken-node/missing", "ERR_MODULE_CAPTURE"),
+                (".franken-node/src", "ERR_INVALID_MODULE_SPECIFIER"),
+                ("visible/src", "ERR_INVALID_MODULE_SPECIFIER"),
+                ("franken_node.toml/src", "ERR_INVALID_MODULE_SPECIFIER"),
+            ] {
+                let Err(error) = Resolver::new(&base.join(spelling), &[], policy) else {
+                    panic!("unexpected capture root {spelling}");
+                };
+                assert_eq!(error.code, expected, "{spelling}");
             }
         }
     }

@@ -22,11 +22,17 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
         self.assertEqual(report["undocumented_files"], [])
         self.assertEqual(report["stale_spec_files"], [])
         self.assertEqual(report["count_drifts"], [])
-        self.assertEqual(report["observed_file_count"], 25)
-        self.assertEqual(report["observed_total_gates"], 404)
+        self.assertEqual(report["observed_file_count"], 26)
+        self.assertEqual(report["observed_total_gates"], 406)
         dispatcher = "crates/franken-node/src/ops/engine_dispatcher.rs"
+        capture = "crates/franken-node/src/supply_chain/module_file_resolution.rs"
+        observed = gate.scan_source_gates()
         self.assertEqual(
-            gate.scan_source_gates()[dispatcher],
+            observed[capture],
+            {"total": 2, "linux": 2, "not_linux": 0},
+        )
+        self.assertEqual(
+            observed[dispatcher],
             {"total": 103, "linux": 92, "not_linux": 11},
         )
 

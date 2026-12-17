@@ -5096,21 +5096,10 @@ fn path_requires_directory_target(path: &Path) -> bool {
 pub fn canonicalize_run_path(path: &Path) -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        use crate::supply_chain::module_resolution_graph::file_resolution::open_plain_absolute;
+        use rustix::fs::OFlags;
 
-        if let Some(tail) = path.as_os_str().as_encoded_bytes().strip_prefix(b"/")
-            && tail
-                .split(|&byte| byte == b'/')
-                .all(|part| !matches!(part, b"" | b"." | b".."))
-            && openat2(
-                CWD,
-                path,
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )
-            .is_ok()
-        {
+        if open_plain_absolute(path, OFlags::PATH | OFlags::CLOEXEC).is_some() {
             return Ok(path.to_path_buf());
         }
     }
