@@ -673,7 +673,6 @@ impl Default for IdempotencyDedupeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
     use proptest::prelude::*;
 
     /// Deterministic key for testing.

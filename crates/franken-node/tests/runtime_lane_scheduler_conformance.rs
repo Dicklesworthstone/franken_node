@@ -36,19 +36,39 @@ fn policy_with_starvation_window(window_ms: u64) -> LaneMappingPolicy {
     policy
 }
 
+fn expect_queued(
+    result: Result<TaskAssignment, LaneSchedulerError>,
+    expected_lane: SchedulerLane,
+    expected_cap: usize,
+) -> String {
+    let error = result.expect_err("an assignment at capacity must be refused");
+    assert_eq!(error.code(), error_codes::ERR_LANE_CAP_EXCEEDED);
+    let queued = match error {
+        LaneSchedulerError::CapExceeded {
+            lane,
+            cap,
+            current,
+            queued_task_id,
+        } => {
+            assert_eq!(lane, expected_lane);
+            assert_eq!(cap, expected_cap);
+            assert_eq!(current, expected_cap);
+            queued_task_id
+        }
+        _ => None,
+    };
+    queued.expect("a blocked task must retain its queue identity")
+}
+
 #[test]
 fn saturating_arithmetic_prevents_counter_overflow() {
     let mut scheduler = LaneScheduler::new(minimal_policy()).unwrap();
 
-    // Manipulate internal counter to near-max values to test overflow protection
     let mut current = scheduler
         .assign_task(&task_classes::log_rotation(), 1000, "overflow-test")
         .unwrap();
 
-    // Complete many tasks to test completed_total overflow protection.
-    // Each completion retires the *currently active* task (a task cannot be
-    // completed twice — a second completion of the same id now correctly
-    // returns TaskNotFound), so we complete the freshest assignment each pass.
+    // Each iteration must retire exactly one currently active task.
     for i in 0..10 {
         scheduler
             .complete_task(&current.task_id, 1001 + i, "test")
@@ -63,8 +83,19 @@ fn saturating_arithmetic_prevents_counter_overflow() {
     }
 
     let counters = scheduler.lane_counter(SchedulerLane::Background).unwrap();
-    // If saturating arithmetic works correctly, counters should never overflow
-    assert!(counters.completed_total < u64::MAX);
+    assert_eq!(counters.completed_total, 10);
+    assert_eq!(counters.active_count, 1);
+
+    // A clock regression must saturate elapsed time without losing a completion.
+    scheduler
+        .complete_task(&current.task_id, 0, "rewind")
+        .unwrap();
+    let event = scheduler.audit_log().last().unwrap();
+    assert_eq!(event.event_code, event_codes::LANE_TASK_COMPLETED);
+    assert_eq!(event.task_id, current.task_id);
+    assert_eq!(event.detail, "completed in 0ms");
+    assert_eq!(scheduler.total_completed(), 11);
+    assert_eq!(scheduler.total_active(), 0);
 }
 
 #[test]
@@ -97,21 +128,21 @@ fn starvation_detection_timing_precision_at_boundaries() {
         .assign_task(&task_classes::log_rotation(), 1000, "fill")
         .unwrap();
 
-    // Queue a task
-    let _ = scheduler.assign_task(&task_classes::log_rotation(), 1001, "queue");
-
-    // Test starvation detection at exact boundary (should not detect yet)
-    let starved_at_boundary = scheduler.check_starvation(2000, "boundary-test");
-    assert!(
-        starved_at_boundary.is_empty(),
-        "Should not detect starvation exactly at window boundary"
+    let lane = SchedulerLane::Background;
+    let queued = expect_queued(
+        scheduler.assign_task(&task_classes::log_rotation(), 1001, "queue"),
+        lane,
+        1,
     );
+    assert_eq!(scheduler.active_task_ids(lane), [assignment.task_id]);
+    assert_eq!(scheduler.queued_task_ids(lane), [queued]);
 
-    // Test starvation detection just past boundary (should detect)
-    let starved_past_boundary = scheduler.check_starvation(2001, "past-boundary");
-    assert_eq!(starved_past_boundary.len(), 1);
+    // The window starts at enqueue (1001), one millisecond after assignment.
+    assert!(scheduler.check_starvation(2000, "before").is_empty());
+    let starved_at_boundary = scheduler.check_starvation(2001, "at-boundary");
+    assert_eq!(starved_at_boundary.len(), 1);
     assert_eq!(
-        starved_past_boundary[0],
+        starved_at_boundary[0],
         LaneSchedulerError::Starvation {
             lane: SchedulerLane::Background,
             queue_depth: 1,
@@ -144,12 +175,15 @@ fn fail_closed_capacity_enforcement_under_concurrent_load_simulation() {
         .assign_task(&task_classes::epoch_transition(), 1001, "concurrent-2")
         .unwrap();
 
-    // Third assignment should fail (capacity enforcement)
-    let result3 = scheduler.assign_task(&task_classes::epoch_transition(), 1002, "concurrent-3");
-    assert!(result3.is_err());
+    let lane = SchedulerLane::ControlCritical;
+    let third = expect_queued(
+        scheduler.assign_task(&task_classes::epoch_transition(), 1002, "concurrent-3"),
+        lane,
+        2,
+    );
     assert_eq!(
-        result3.unwrap_err().code(),
-        error_codes::ERR_LANE_CAP_EXCEEDED
+        scheduler.active_task_ids(lane),
+        [task1.task_id, task2.task_id]
     );
 
     // Verify queue depth tracking
@@ -174,15 +208,19 @@ fn fail_closed_capacity_enforcement_under_concurrent_load_simulation() {
     assert_eq!(counters.active_count, 2); // Still at capacity (queued task promoted)
     assert_eq!(counters.queued_count, 0); // Queue drained via promotion
     assert_eq!(counters.first_queued_at_ms, None); // No more queued items
+    assert_eq!(
+        scheduler.active_task_ids(lane),
+        [task2.task_id.to_string(), third]
+    );
 
     // Fail-closed: with the lane still at capacity, a further assignment is
     // rejected rather than silently over-committing the lane.
-    let result4 = scheduler.assign_task(&task_classes::epoch_transition(), 1004, "post-completion");
-    assert!(result4.is_err());
-    assert_eq!(
-        result4.unwrap_err().code(),
-        error_codes::ERR_LANE_CAP_EXCEEDED
+    let fourth = expect_queued(
+        scheduler.assign_task(&task_classes::epoch_transition(), 1004, "post-completion"),
+        lane,
+        2,
     );
+    assert_eq!(scheduler.queued_task_ids(lane), [fourth]);
 }
 
 #[test]
@@ -280,6 +318,7 @@ fn audit_log_integrity_under_high_throughput() {
 
     // Generate high throughput to test audit log bounds and integrity
     let mut completed_task_ids = Vec::new();
+    let mut background_queue = Vec::new();
 
     // Create many assignments to exceed audit log capacity
     for i in 0..20 {
@@ -290,38 +329,47 @@ fn audit_log_integrity_under_high_throughput() {
             _ => task_classes::telemetry_export(),
         };
 
-        if let Ok(assignment) =
-            scheduler.assign_task(&task_class, 1000 + i, &format!("high-throughput-{}", i))
-        {
-            completed_task_ids.push(assignment.task_id);
+        let result = scheduler.assign_task(&task_class, 1000 + i, &format!("high-throughput-{i}"));
+        // Five rounds exceed only the maintenance (4) and background (2) caps.
+        match (i % 4, i / 4) {
+            (2, 4..) => {
+                let lane = SchedulerLane::Maintenance;
+                let queued = expect_queued(result, lane, 4);
+                assert_eq!(scheduler.queued_task_ids(lane), [queued]);
+            }
+            (3, 2..) => {
+                background_queue.push(expect_queued(result, SchedulerLane::Background, 2));
+            }
+            _ => completed_task_ids.push(result.expect("lane has capacity").task_id),
         }
     }
 
-    // Complete all tasks
-    for (i, task_id) in completed_task_ids.into_iter().enumerate() {
-        let _ = scheduler.complete_task(&task_id, 2000 + i as u64, &format!("complete-{}", i));
+    // Complete all immediately admitted tasks, allowing FIFO promotions.
+    assert_eq!(completed_task_ids.len(), 16);
+    for (i, task_id) in completed_task_ids.iter().enumerate() {
+        scheduler
+            .complete_task(task_id, 2000 + i as u64, &format!("complete-{i}"))
+            .unwrap();
     }
+    assert_eq!(scheduler.total_completed(), 16);
 
     // Verify audit log respects capacity bounds
     assert_eq!(scheduler.audit_log().len(), 10);
     assert_eq!(scheduler.audit_log_capacity(), 10);
 
     // Verify audit log contains most recent events (oldest-first eviction)
-    let audit_events: Vec<_> = scheduler
+    let completion_events: Vec<_> = scheduler
         .audit_log()
         .iter()
-        .map(|e| &e.event_code)
+        .filter(|event| event.event_code == event_codes::LANE_TASK_COMPLETED)
+        .map(|event| event.task_id.as_str())
         .collect();
-    let completion_events = audit_events
-        .iter()
-        .filter(|&&code| code == event_codes::LANE_TASK_COMPLETED)
-        .count();
-
-    // Should have some completion events (most recent ones kept)
-    assert!(
-        completion_events > 0,
-        "Audit log should retain recent completion events"
-    );
+    // Completing the second background task promotes the second waiting task.
+    let promoted = &scheduler.audit_log()[1];
+    assert_eq!(promoted.event_code, event_codes::LANE_TASK_PROMOTED);
+    assert_eq!(promoted.task_id, background_queue[1]);
+    assert_eq!(promoted.timestamp_ms, 2007);
+    assert_eq!(completion_events, completed_task_ids[7..]);
 
     // Verify JSONL export works correctly
     let jsonl = scheduler.export_audit_log_jsonl();
@@ -348,10 +396,15 @@ fn starvation_detection_algorithm_accuracy_across_complex_scenarios() {
         .assign_task(&task_classes::log_rotation(), 1000, "initial")
         .unwrap();
 
-    // Queue multiple tasks
-    let _ = scheduler.assign_task(&task_classes::log_rotation(), 1100, "queue-1");
-    let _ = scheduler.assign_task(&task_classes::log_rotation(), 1200, "queue-2");
-    let _ = scheduler.assign_task(&task_classes::log_rotation(), 1300, "queue-3");
+    let lane = SchedulerLane::Background;
+    let queued = [(1100, "queue-1"), (1200, "queue-2"), (1300, "queue-3")].map(|(time, trace)| {
+        expect_queued(
+            scheduler.assign_task(&task_classes::log_rotation(), time, trace),
+            lane,
+            1,
+        )
+    });
+    assert_eq!(scheduler.queued_task_ids(lane), queued);
 
     // Before starvation window expires (should not detect)
     let check1 = scheduler.check_starvation(1550, "check-1");
@@ -368,26 +421,21 @@ fn starvation_detection_algorithm_accuracy_across_complex_scenarios() {
         .complete_task(&initial_task.task_id, 1700, "complete-initial")
         .unwrap();
 
-    // Starvation should persist (queue not empty)
-    let check3 = scheduler.check_starvation(1800, "check-3");
-    assert_eq!(check3.len(), 1);
+    // The second task, queued at 1200, now sets the waiting time.
+    assert_eq!(
+        scheduler.check_starvation(1800, "check-3"),
+        [LaneSchedulerError::Starvation {
+            lane,
+            queue_depth: 2,
+            elapsed_ms: 600,
+        }]
+    );
 
-    // Drain the remaining backlog. With a cap of 1 the lane holds exactly one
-    // active task at a time and each completion auto-promotes the next queued
-    // task, so completing whatever task is currently active repeatedly clears
-    // the queue. (Assigning new work here would only re-queue behind the
-    // backlog and never drain it, since the lane is already at capacity.)
-    let mut drain_ts = 1850;
-    while let Some(active_id) = scheduler
-        .active_task_ids(SchedulerLane::Background)
-        .into_iter()
-        .next()
-    {
-        scheduler
-            .complete_task(&active_id, drain_ts, "drain")
-            .unwrap();
-        drain_ts += 10;
+    for (task_id, time) in queued.into_iter().zip([1850, 1860, 1870]) {
+        assert_eq!(scheduler.active_task_ids(lane), [task_id.as_str()]);
+        scheduler.complete_task(&task_id, time, "drain").unwrap();
     }
+    assert!(scheduler.active_task_ids(lane).is_empty());
 
     // Now starvation should clear
     let check4 = scheduler.check_starvation(2000, "check-4");
@@ -470,12 +518,19 @@ fn multi_lane_interaction_isolation_and_independence() {
     let cc_counters_after = scheduler
         .lane_counter(SchedulerLane::ControlCritical)
         .unwrap();
-    let re_counters_after = scheduler.lane_counter(SchedulerLane::RemoteEffect).unwrap();
 
     assert_eq!(cc_counters_after.active_count, 0);
     assert_eq!(cc_counters_after.completed_total, 3);
-    assert_eq!(re_counters_after.active_count, 5); // Unchanged
-    assert_eq!(re_counters_after.completed_total, 0); // Unchanged
+    for (lane, tasks, count) in [
+        (SchedulerLane::RemoteEffect, re_tasks, 5),
+        (SchedulerLane::Maintenance, maint_tasks, 2),
+    ] {
+        let expected: Vec<_> = tasks.into_iter().map(|task| task.task_id).collect();
+        assert_eq!(scheduler.active_task_ids(lane), expected);
+        let counters = scheduler.lane_counter(lane).unwrap();
+        assert_eq!(counters.active_count, count);
+        assert_eq!(counters.completed_total, 0);
+    }
 }
 
 #[test]
@@ -491,27 +546,21 @@ fn task_id_uniqueness_and_collision_resistance() {
             task_classes::telemetry_export()
         };
 
-        if let Ok(assignment) =
-            scheduler.assign_task(&task_class, 1000 + i, &format!("unique-test-{}", i))
-        {
-            let was_new = seen_task_ids.insert(assignment.task_id.clone());
-            assert!(
-                was_new,
-                "Task ID collision detected: {}",
-                assignment.task_id
-            );
-
-            // Complete the task to free up lane capacity
-            let _ =
-                scheduler.complete_task(&assignment.task_id, 2000 + i, &format!("complete-{}", i));
-        }
+        let assignment = scheduler
+            .assign_task(&task_class, 1000 + i, &format!("unique-test-{i}"))
+            .expect("each task starts with the lane empty");
+        assert!(
+            seen_task_ids.insert(assignment.task_id),
+            "Task ID collision detected: {}",
+            assignment.task_id
+        );
+        scheduler
+            .complete_task(&assignment.task_id, 2000 + i, &format!("complete-{i}"))
+            .unwrap();
     }
 
-    // Should have seen many unique IDs
-    assert!(
-        seen_task_ids.len() >= 500,
-        "Should generate unique task IDs"
-    );
+    assert_eq!(seen_task_ids.len(), 1000);
+    assert_eq!(scheduler.total_completed(), 1000);
 }
 
 #[test]
@@ -527,11 +576,29 @@ fn zero_value_boundary_conditions() {
     let assignment = scheduler
         .assign_task(&task_classes::log_rotation(), 1000, "zero-window")
         .unwrap();
-    let _ = scheduler.assign_task(&task_classes::log_rotation(), 1001, "queue");
+    let lane = SchedulerLane::Background;
+    assert!(scheduler.check_starvation(1000, "unblocked").is_empty());
+    let queued = expect_queued(
+        scheduler.assign_task(&task_classes::log_rotation(), 1001, "queue"),
+        lane,
+        1,
+    );
 
     // With zero window, should immediately detect starvation
     let starved = scheduler.check_starvation(1001, "immediate");
-    assert_eq!(starved.len(), 1);
+    assert_eq!(
+        starved,
+        [LaneSchedulerError::Starvation {
+            lane,
+            queue_depth: 1,
+            elapsed_ms: 0,
+        }]
+    );
+    scheduler
+        .complete_task(&assignment.task_id, 1001, "release")
+        .unwrap();
+    assert_eq!(scheduler.active_task_ids(lane), [queued]);
+    assert!(scheduler.check_starvation(1001, "promoted").is_empty());
 }
 
 #[test]

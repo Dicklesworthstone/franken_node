@@ -665,8 +665,6 @@ impl ParticipationWeightEngine {
 
 #[cfg(test)]
 mod tests {
-    use crate::lock_utils::try_lock;
-
     use super::*;
 
     fn make_established_participant(id: &str) -> ParticipantIdentity {
@@ -1728,7 +1726,7 @@ mod atc_participation_weighting_negative_path_tests {
 
     #[test]
     fn negative_arithmetic_boundary_stake_amounts_saturated_safely() {
-        let mut engine = ParticipationWeightEngine::default();
+        let engine = ParticipationWeightEngine::default();
         let boundary_values = [
             f64::MAX,                 // Maximum finite value
             f64::MIN,                 // Minimum finite value
@@ -1896,7 +1894,7 @@ mod atc_participation_weighting_negative_path_tests {
 
     #[test]
     fn negative_massive_attestation_chain_memory_stress_test() {
-        let mut engine = ParticipationWeightEngine::default();
+        let engine = ParticipationWeightEngine::default();
 
         // Test with increasingly large attestation chains
         let chain_sizes = [100, 1000, 10_000];

@@ -667,7 +667,6 @@ pub fn parse_baseline_csv(csv: &str) -> Vec<BaselineRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::constant_time;
 
     fn legacy_unframed_profile_hash(domain: &[u8], payload: &[u8]) -> String {
         let mut hasher = Sha256::new();

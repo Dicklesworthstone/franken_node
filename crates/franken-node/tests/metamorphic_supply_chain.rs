@@ -5,18 +5,15 @@
 //! 2. Registry admission+eviction idempotence
 //! 3. Trust-card envelope encode/decode/re-encode invariance
 //!
-//! DE-MOCKED: Uses real TrustCard with ed25519-dalek signing + canonical serialization
+//! Trust cards use an HMAC-SHA256 registry key over a canonical card hash.
 
-use ed25519_dalek::{Signer, SigningKey};
 use frankenengine_node::supply_chain::certification::{EvidenceType, VerifiedEvidenceRef};
 use frankenengine_node::supply_chain::trust_card::{
-    AuditRecord, BehavioralProfile, CapabilityDeclaration, CapabilityRisk, CertificationLevel,
-    DependencyTrustStatus, ExtensionIdentity, ProvenanceSummary, PublisherIdentity,
-    ReputationTrend, RevocationStatus, RiskAssessment, RiskLevel, TrustCard, TrustCardInput,
-    TrustCardMutation, TrustCardRegistry, compute_card_hash, verify_card_signature,
+    BehavioralProfile, CapabilityDeclaration, CapabilityRisk, CertificationLevel,
+    ExtensionIdentity, ProvenanceSummary, PublisherIdentity, ReputationTrend, RevocationStatus,
+    RiskAssessment, RiskLevel, TrustCard, TrustCardError, TrustCardInput, TrustCardMutation,
+    TrustCardRegistry, compute_card_hash, verify_card_signature,
 };
-use rand::rngs::OsRng;
-use std::collections::BTreeMap;
 
 /// Fixed timestamp (2024-01-01T00:00:00Z) so metamorphic comparisons stay deterministic
 /// and cached reads (TTL 3600s) never go stale within a single test.
@@ -24,14 +21,34 @@ const TEST_NOW_SECS: u64 = 1_704_067_200;
 /// Operator-visible correlation ID recorded in trust-card telemetry for these tests.
 const TEST_TRACE_ID: &str = "metamorphic-supply-chain-test";
 
-// Real cryptographic helper for tests with ed25519-dalek signing
-fn generate_test_signing_key() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+fn assert_signature_refused(card: &TrustCard, key: &[u8]) {
+    let error = verify_card_signature(card, key).expect_err("wrong MAC must be rejected");
+    let rejected_id = match error {
+        TrustCardError::SignatureInvalid(id) => Some(id),
+        _ => None,
+    };
+    assert_eq!(rejected_id.as_ref(), Some(&card.extension.extension_id));
 }
 
-fn test_registry_key_from_signing_key(signing_key: &SigningKey) -> Vec<u8> {
-    // Use signing key bytes as registry key for HMAC-based verification
-    signing_key.to_bytes().to_vec()
+fn assert_successor(before: &TrustCard, after: &TrustCard, key: &[u8]) {
+    assert_eq!(before.extension, after.extension);
+    assert_eq!(after.trust_card_version, before.trust_card_version + 1);
+    assert_eq!(
+        after.previous_version_hash.as_ref(),
+        Some(&before.card_hash)
+    );
+    assert_ne!(before.card_hash, after.card_hash);
+    verify_card_signature(before, key).expect("predecessor signature");
+    verify_card_signature(after, key).expect("successor signature");
+
+    let mut broken = after.clone();
+    broken.previous_version_hash = None;
+    assert!(matches!(
+        verify_card_signature(&broken, key),
+        Err(TrustCardError::CardHashMismatch(id)) if id == before.extension.extension_id
+    ));
+    broken.card_hash = compute_card_hash(&broken).expect("recompute tampered bytes");
+    assert_signature_refused(&broken, key);
 }
 
 fn create_minimal_trust_card_input(
@@ -99,11 +116,8 @@ mod trust_card_commutativity_tests {
 
     #[test]
     fn mr_add_revoke_commutativity() {
-        // DE-MOCKED: Use real signing keys and registry
-        let signing_key1 = generate_test_signing_key();
-        let signing_key2 = generate_test_signing_key();
-        let registry_key1 = test_registry_key_from_signing_key(&signing_key1);
-        let registry_key2 = test_registry_key_from_signing_key(&signing_key2);
+        let registry_key1 = [0x11; 32];
+        let registry_key2 = [0x22; 32];
 
         let mut registry1 = TrustCardRegistry::new(3600, &registry_key1); // 1 hour cache TTL
         let mut registry2 = TrustCardRegistry::new(3600, &registry_key2);
@@ -151,23 +165,20 @@ mod trust_card_commutativity_tests {
             )
             .expect("revoke should succeed");
 
-        // Path 2: Create already-revoked (simulate revoke during creation)
+        // Path 2 starts with the same revocation in the very first version.
         let input2 = create_minimal_trust_card_input(
             extension_id,
             CertificationLevel::Bronze,
-            RevocationStatus::Active,
+            revoke_mutation.revocation_status.unwrap(),
         );
-        let _result2 = registry2
+        let updated2 = registry2
             .create(input2, TEST_NOW_SECS, TEST_TRACE_ID)
             .expect("create should succeed");
-        let updated2 = registry2
-            .update(
-                extension_id,
-                revoke_mutation.clone(),
-                TEST_NOW_SECS,
-                TEST_TRACE_ID,
-            )
-            .expect("revoke should succeed");
+        assert_successor(&result1, &updated1, &registry_key1);
+        assert_eq!(updated2.trust_card_version, 1);
+        assert_eq!(updated2.previous_version_hash, None);
+        assert_eq!(updated1.revocation_status, updated2.revocation_status);
+        assert_signature_refused(&updated2, &registry_key1);
 
         // MR assertion: both paths lead to equivalent revoked state
         assert!(
@@ -185,19 +196,6 @@ mod trust_card_commutativity_tests {
             "Add+Revoke commutativity violated: certification levels differ"
         );
 
-        match (&updated1.revocation_status, &updated2.revocation_status) {
-            (
-                RevocationStatus::Revoked { reason: r1, .. },
-                RevocationStatus::Revoked { reason: r2, .. },
-            ) => {
-                assert_eq!(r1, r2, "Revocation reasons should match");
-            }
-            _ => panic!("Both should be revoked"),
-        }
-
-        // DE-MOCKED: Verify both cards have valid cryptographic signatures
-        verify_card_signature(&updated1, &registry_key1)
-            .expect("updated card 1 should have valid signature");
         verify_card_signature(&updated2, &registry_key2)
             .expect("updated card 2 should have valid signature");
     }
@@ -205,10 +203,8 @@ mod trust_card_commutativity_tests {
     #[test]
     fn mr_multiple_operations_commutativity() {
         // Test commutativity of: upgrade → revoke vs revoke → upgrade
-        let signing_key1 = generate_test_signing_key();
-        let signing_key2 = generate_test_signing_key();
-        let registry_key1 = test_registry_key_from_signing_key(&signing_key1);
-        let registry_key2 = test_registry_key_from_signing_key(&signing_key2);
+        let registry_key1 = [0x11; 32];
+        let registry_key2 = [0x22; 32];
 
         let mut registry1 = TrustCardRegistry::new(3600, &registry_key1);
         let mut registry2 = TrustCardRegistry::new(3600, &registry_key2);
@@ -366,8 +362,7 @@ mod registry_idempotence_tests {
     #[test]
     fn mr_admission_idempotence() {
         // DE-MOCKED: Use real signing key and registry
-        let signing_key = generate_test_signing_key();
-        let registry_key = test_registry_key_from_signing_key(&signing_key);
+        let registry_key = [0x11; 32];
         let mut registry = TrustCardRegistry::new(3600, &registry_key);
 
         let extension_id = "npm:@test/idempotent";
@@ -458,8 +453,7 @@ mod registry_idempotence_tests {
         // It follows immutable append-only pattern for audit trails
         // This test validates the versioning and update behavior instead
 
-        let signing_key = generate_test_signing_key();
-        let registry_key = test_registry_key_from_signing_key(&signing_key);
+        let registry_key = [0x11; 32];
         let mut registry = TrustCardRegistry::new(3600, &registry_key);
 
         let extension_id = "npm:@test/evict-idempotent";
@@ -536,8 +530,7 @@ mod registry_idempotence_tests {
 
     #[test]
     fn mr_revoke_idempotence() {
-        let signing_key = generate_test_signing_key();
-        let registry_key = test_registry_key_from_signing_key(&signing_key);
+        let registry_key = [0x11; 32];
         let mut registry = TrustCardRegistry::new(3600, &registry_key);
 
         let extension_id = "npm:@test/revoke-idempotent";
@@ -585,58 +578,35 @@ mod registry_idempotence_tests {
         verify_card_signature(&result1, &registry_key)
             .expect("first revoked card should have valid signature");
 
-        let version_after_first = result1.trust_card_version;
+        let repeated = registry
+            .update(
+                extension_id,
+                revoke_mutation.clone(),
+                TEST_NOW_SECS,
+                TEST_TRACE_ID,
+            )
+            .expect("repeated revocation appends a version");
+        assert_successor(&result1, &repeated, &registry_key);
+        assert_eq!(repeated.revocation_status, result1.revocation_status);
+        assert!(matches!(
+            repeated.revocation_status,
+            RevocationStatus::Revoked { .. }
+        ));
 
-        // Second revocation (idempotent due to monotonic revocation)
-        let result2 = registry.update(
-            extension_id,
-            revoke_mutation.clone(),
-            TEST_NOW_SECS,
-            TEST_TRACE_ID,
-        );
-
-        // MR assertion: second revocation should be handled gracefully
-        // (Either succeed idempotently or fail predictably)
-        match result2 {
-            Ok(card) => {
-                // If it succeeds, it should be idempotent
-                assert_eq!(
-                    card.trust_card_version,
-                    version_after_first.saturating_add(1),
-                    "Version should increment even on redundant revoke"
-                );
-                assert!(
-                    matches!(card.revocation_status, RevocationStatus::Revoked { .. }),
-                    "Should remain revoked"
-                );
-
-                // DE-MOCKED: Verify signature on redundant revocation
-                verify_card_signature(&card, &registry_key)
-                    .expect("redundant revoked card should have valid signature");
-            }
-            Err(_) => {
-                // If it fails, the original revocation should be preserved
-                let existing_cards: Vec<_> = registry
-                    .read(extension_id, TEST_NOW_SECS, TEST_TRACE_ID)
-                    .expect("Should get existing cards after failed re-revoke")
-                    .into_iter()
-                    .collect();
-                assert!(
-                    !existing_cards.is_empty(),
-                    "Card should still exist after failed re-revoke"
-                );
-
-                let existing = &existing_cards[0];
-                assert!(
-                    matches!(existing.revocation_status, RevocationStatus::Revoked { .. }),
-                    "Should remain revoked even after failed re-revoke"
-                );
-
-                // DE-MOCKED: Verify signature preservation after failed operation
-                verify_card_signature(existing, &registry_key)
-                    .expect("original revoked card should maintain valid signature");
-            }
-        }
+        let reactivate = TrustCardMutation {
+            revocation_status: Some(RevocationStatus::Active),
+            ..revoke_mutation
+        };
+        assert!(matches!(
+            registry.update(extension_id, reactivate, TEST_NOW_SECS, TEST_TRACE_ID),
+            Err(TrustCardError::RevocationIrreversible)
+        ));
+        let stored = registry
+            .read(extension_id, TEST_NOW_SECS, TEST_TRACE_ID)
+            .expect("read after failed reactivation")
+            .expect("revoked card remains in registry");
+        assert_eq!(stored, repeated);
+        verify_card_signature(&stored, &registry_key).expect("unchanged revoked signature");
     }
 }
 
@@ -699,8 +669,7 @@ mod trust_card_roundtrip_tests {
     #[test]
     fn mr_trust_card_roundtrip_invariance() {
         // DE-MOCKED: Use real signing key and registry for real TrustCards
-        let signing_key = generate_test_signing_key();
-        let registry_key = test_registry_key_from_signing_key(&signing_key);
+        let registry_key = [0x11; 32];
         let mut registry = TrustCardRegistry::new(3600, &registry_key);
 
         // Test with active card
@@ -750,6 +719,15 @@ mod trust_card_roundtrip_tests {
                 TEST_TRACE_ID,
             )
             .expect("should revoke card");
+        assert_successor(&revoked_initial, &revoked_card, &registry_key);
+        assert!(matches!(
+            revoked_initial.revocation_status,
+            RevocationStatus::Active
+        ));
+        assert!(matches!(
+            revoked_card.revocation_status,
+            RevocationStatus::Revoked { .. }
+        ));
         test_trust_card_roundtrip_invariance(&revoked_card, &registry_key);
 
         // Test with minimal card
@@ -813,6 +791,15 @@ mod trust_card_roundtrip_tests {
             )
             .expect("should revoke complex card");
 
+        assert_successor(&complex_initial, &complex_card, &registry_key);
+        assert_eq!(
+            complex_initial.capability_declarations,
+            complex_card.capability_declarations
+        );
+        assert!(matches!(
+            complex_card.revocation_status,
+            RevocationStatus::Revoked { .. }
+        ));
         test_trust_card_roundtrip_invariance(&complex_card, &registry_key);
     }
 
@@ -916,10 +903,8 @@ mod composite_metamorphic_tests {
     #[test]
     fn mr_composite_registry_operations() {
         // Test composition of: admission → mutation → "eviction" (revocation) → versioning behavior
-        let signing_key1 = generate_test_signing_key();
-        let signing_key2 = generate_test_signing_key();
-        let registry_key1 = test_registry_key_from_signing_key(&signing_key1);
-        let registry_key2 = test_registry_key_from_signing_key(&signing_key2);
+        let registry_key1 = [0x11; 32];
+        let registry_key2 = [0x22; 32];
 
         let mut registry1 = TrustCardRegistry::new(3600, &registry_key1);
         let mut registry2 = TrustCardRegistry::new(3600, &registry_key2);

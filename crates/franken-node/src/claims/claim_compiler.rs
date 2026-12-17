@@ -2734,8 +2734,6 @@ mod claim_compiler_boundary_negative_tests {
     #[test]
     fn test_saturating_arithmetic_counter_protection() {
         // Claim compiler uses saturating arithmetic - test overflow protection
-        use super::push_bounded;
-
         let test_cases = vec![
             (0usize, 1usize),
             (usize::MAX - 1, 1usize),

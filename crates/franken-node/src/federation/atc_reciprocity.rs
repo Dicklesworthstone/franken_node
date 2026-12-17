@@ -556,8 +556,6 @@ impl ReciprocityEngine {
 
 #[cfg(test)]
 mod tests {
-    use crate::lock_utils::try_lock;
-
     use super::*;
     use std::collections::BTreeSet;
 

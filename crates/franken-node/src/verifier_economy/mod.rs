@@ -5007,7 +5007,7 @@ mod tests {
     fn now_epoch_clock_rewind_attack_scenarios() {
         // Test various clock manipulation scenarios that could be used in attacks
         // This verifies the u64::MAX fallback prevents time-based bypasses
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, UNIX_EPOCH};
 
         // Scenario 1: Clock set to exactly UNIX_EPOCH
         let epoch_timestamp = UNIX_EPOCH
@@ -5122,7 +5122,7 @@ mod tests {
     #[test]
     fn now_epoch_boundary_conditions() {
         // Test boundary conditions around UNIX_EPOCH that could trigger edge cases
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, UNIX_EPOCH};
 
         // Test at UNIX_EPOCH boundary
         let epoch_result = UNIX_EPOCH

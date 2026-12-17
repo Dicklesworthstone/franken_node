@@ -1,23 +1,30 @@
-//! Comprehensive crash recovery and persistence conformance testing for FrankensqliteAdapter.
-//!
-//! Tests critical storage functionality that must be bulletproof:
-//! - Crash recovery preserves Tier 1 data and discards ephemeral data
-//! - Replay produces deterministic state reconstruction
-//! - Schema versioning handles migrations correctly
-//! - Authorization controls prevent unauthorized access
-//! - Tier durability guarantees are enforced under all conditions
-//!
-//! This targets the under-tested crash/recovery paths that are critical for data integrity.
+//! Storage conformance for the in-memory model and the file-backed adapter.
+//! Recovery in the model verifies keys in place. The final test also closes
+//! and reopens the durable store to check committed values and audit replay.
 
+use frankenengine_node::storage::durable_adapter::{
+    AdapterWriteBackend, DurableFrankensqliteAdapter,
+};
 use frankenengine_node::storage::frankensqlite_adapter::{
-    AdapterConfig, AdapterError, CallerContext, DurabilityTier, FrankensqliteAdapter,
-    PersistenceClass,
+    AdapterConfig, AdapterError, AuthorizationError, CallerContext, CallerRole, DurabilityTier,
+    FrankensqliteAdapter, PersistenceClass,
 };
 
-const MAX_CRASH_SCENARIOS: usize = 50;
-const MAX_REPLAY_OPERATIONS: usize = 100;
+fn assert_stored(
+    adapter: &mut impl AdapterWriteBackend,
+    caller: &CallerContext,
+    class: PersistenceClass,
+    key: &str,
+    expected: &[u8],
+) {
+    let read = adapter.read(caller, class, key).expect("authorized read");
+    assert!(read.found, "missing {class} entry {key}");
+    assert_eq!(read.key, key);
+    assert_eq!(read.persistence_class, class);
+    assert_eq!(read.value.as_deref(), Some(expected), "{class} entry {key}");
+}
 
-/// Test that crash recovery preserves all Tier 1 data while discarding ephemeral data
+/// Only Tier 1 keys count toward recovery. The in-memory check retains all tiers.
 #[test]
 fn test_crash_recovery_tier_durability_guarantees() {
     // Set up adapter with mixed-tier data
@@ -30,96 +37,62 @@ fn test_crash_recovery_tier_durability_guarantees() {
     let tier2_keys = ["snapshot_1", "crdt_1"];
     let tier3_keys = ["cache_1", "metric_1"];
 
-    // Tier 1: WAL-backed, must survive crash
-    for key in tier1_keys.iter() {
+    for key in tier1_keys {
         adapter
             .write(&caller, PersistenceClass::AuditLog, key, b"tier1_data")
             .expect("Tier 1 write should succeed");
     }
 
-    // Tier 2: Periodic flush, may survive depending on timing
-    for key in tier2_keys.iter() {
+    for key in tier2_keys {
         adapter
             .write(&caller, PersistenceClass::Snapshot, key, b"tier2_data")
             .expect("Tier 2 write should succeed");
     }
 
-    // Tier 3: Ephemeral, should be lost on crash
-    for key in tier3_keys.iter() {
+    for key in tier3_keys {
         adapter
             .write(&caller, PersistenceClass::Cache, key, b"tier3_data")
             .expect("Tier 3 write should succeed");
     }
 
-    // Verify all data is present before crash
-    for key in tier1_keys.iter() {
-        let result = adapter.read(&caller, PersistenceClass::AuditLog, key);
-        assert!(result.is_ok(), "Pre-crash read of {} should succeed", key);
-    }
-    for key in tier2_keys.iter() {
-        let result = adapter.read(&caller, PersistenceClass::Snapshot, key);
-        assert!(result.is_ok(), "Pre-crash read of {} should succeed", key);
-    }
-    for key in tier3_keys.iter() {
-        let result = adapter.read(&caller, PersistenceClass::Cache, key);
-        assert!(result.is_ok(), "Pre-crash read of {} should succeed", key);
-    }
-
-    // Simulate crash and recovery
-    let recovered_count = adapter.crash_recovery();
-    assert!(
-        recovered_count > 0,
-        "Crash recovery should process operations"
-    );
-
-    // CRITICAL ASSERTION: All Tier 1 data must survive
-    for key in tier1_keys.iter() {
-        let result = adapter.read(&caller, PersistenceClass::AuditLog, key);
-        assert!(
-            result.is_ok(),
-            "Tier 1 data '{}' must survive crash recovery",
-            key
-        );
-        match result {
-            Ok(read) if read.found => {
-                assert_eq!(
-                    read.value.as_deref(),
-                    Some(b"tier1_data".as_slice()),
-                    "Tier 1 data '{}' must be intact",
-                    key
-                );
-            }
-            _ => panic!(
-                "Tier 1 data '{}' was lost after crash recovery - durability violation",
-                key
-            ),
+    let verify_tiers = |adapter: &mut FrankensqliteAdapter| {
+        for key in tier1_keys {
+            assert_stored(
+                adapter,
+                &caller,
+                PersistenceClass::AuditLog,
+                key,
+                b"tier1_data",
+            );
         }
-    }
-
-    // Tier 3 (ephemeral / cache) durability under the CURRENT in-memory conformance model:
-    //
-    // `crash_recovery()` is a verify-only operation — it emits a recovery event, counts the
-    // intact Tier 1 keys, and returns that count WITHOUT mutating the shared in-memory store
-    // (see FrankensqliteAdapter::crash_recovery). It does not replay a WAL or reconstruct
-    // state, so it drops no tier. Ephemeral loss is modeled by an adapter *restart* (a fresh
-    // FrankensqliteAdapter whose store starts empty) — per the DurabilityTier::Tier3 doc
-    // "Lost on restart" — NOT by an in-place crash_recovery().
-    //
-    // Consequently, after in-place crash_recovery(), Tier 3 data remains readable in this model.
-    for key in tier3_keys.iter() {
-        let result = adapter.read(&caller, PersistenceClass::Cache, key);
-        assert!(
-            matches!(result, Ok(ref read) if read.found),
-            "Tier 3 data '{}' remains after verify-only crash_recovery() (model retains the store in place)",
-            key
-        );
-    }
+        for key in tier2_keys {
+            assert_stored(
+                adapter,
+                &caller,
+                PersistenceClass::Snapshot,
+                key,
+                b"tier2_data",
+            );
+        }
+        for key in tier3_keys {
+            assert_stored(
+                adapter,
+                &caller,
+                PersistenceClass::Cache,
+                key,
+                b"tier3_data",
+            );
+        }
+    };
+    verify_tiers(&mut adapter);
+    assert_eq!(adapter.crash_recovery(), tier1_keys.len());
+    verify_tiers(&mut adapter);
 
     // Restart model: a freshly constructed adapter carries no ephemeral (Tier 3) data,
     // matching the documented "Lost on restart" semantics for Tier 3.
     let mut restarted = FrankensqliteAdapter::new(AdapterConfig::default())
         .expect("adapter re-creation should succeed");
-    for key in tier3_keys.iter() {
+    for key in tier3_keys {
         let result = restarted.read(&caller, PersistenceClass::Cache, key);
         assert!(
             matches!(result, Ok(ref read) if !read.found),
@@ -135,14 +108,19 @@ fn test_replay_deterministic_state_reconstruction() {
     let config = AdapterConfig::default();
     let caller = CallerContext::system("test", "replay_deterministic");
 
-    // Create sequence of deterministic operations
+    // Out-of-order keys distinguish journal order from key order.
     let operations: Vec<(&str, PersistenceClass, &[u8])> = vec![
-        ("audit_seq_1", PersistenceClass::AuditLog, b"op1"),
-        ("control_state", PersistenceClass::ControlState, b"state1"),
         ("audit_seq_2", PersistenceClass::AuditLog, b"op2"),
+        ("control_state", PersistenceClass::ControlState, b"state1"),
+        ("audit_seq_1", PersistenceClass::AuditLog, b"op1"),
         ("control_state", PersistenceClass::ControlState, b"state2"),
         ("snapshot_1", PersistenceClass::Snapshot, b"snap1"),
         ("audit_seq_3", PersistenceClass::AuditLog, b"op3"),
+    ];
+    let expected = [
+        ("audit_seq_2".to_owned(), true),
+        ("audit_seq_1".to_owned(), true),
+        ("audit_seq_3".to_owned(), true),
     ];
 
     // Execute operations multiple times and verify replay produces identical results
@@ -150,45 +128,25 @@ fn test_replay_deterministic_state_reconstruction() {
         let mut adapter =
             FrankensqliteAdapter::new(config.clone()).expect("adapter creation should succeed");
 
-        // Execute the sequence
-        for (key, class, data) in &operations {
+        for &(key, class, data) in &operations {
             adapter
-                .write(&caller, *class, key, *data)
+                .write(&caller, class, key, data)
                 .expect("write should succeed");
         }
 
-        // Get replay state
-        let replay_results = adapter.replay();
-
-        if iteration == 0 {
-            // Store baseline for comparison
-            continue;
-        }
-
-        // CRITICAL ASSERTION: Replay must be deterministic across runs
-        let first_adapter = FrankensqliteAdapter::new(config.clone()).unwrap();
-        let first_replay = {
-            let mut temp_adapter = first_adapter;
-            for (key, class, data) in &operations {
-                temp_adapter.write(&caller, *class, key, *data).unwrap();
-            }
-            temp_adapter.replay()
-        };
-
-        assert_eq!(
-            replay_results.len(),
-            first_replay.len(),
-            "Replay length must be deterministic"
+        assert_eq!(adapter.replay(), expected, "initial replay {iteration}");
+        assert_eq!(adapter.replay(), expected, "repeated replay {iteration}");
+        let summary = adapter.summary();
+        assert_eq!(summary.replay_count, 2);
+        assert_eq!(summary.replay_mismatches, 0);
+        assert!(!summary.audit_log_truncated);
+        assert_stored(
+            &mut adapter,
+            &caller,
+            PersistenceClass::ControlState,
+            "control_state",
+            b"state2",
         );
-
-        // Verify each replayed operation matches
-        for (i, (result, expected)) in replay_results.iter().zip(first_replay.iter()).enumerate() {
-            assert_eq!(
-                result, expected,
-                "Replay operation {} must be deterministic: got {:?}, expected {:?}",
-                i, result, expected
-            );
-        }
     }
 }
 
@@ -221,18 +179,27 @@ fn test_schema_version_migration_consistency() {
     );
 
     // Simulate crash and recovery - schema version must be preserved
-    adapter.crash_recovery();
+    assert_eq!(adapter.crash_recovery(), 1);
     assert_eq!(
         adapter.schema_version(),
         initial_version,
         "Schema version must be preserved across crash recovery"
     );
 
-    // Data written before migration must still be readable
-    let result = adapter.read(&caller, PersistenceClass::AuditLog, "pre_migration");
-    assert!(
-        matches!(result, Ok(ref read) if read.found),
-        "Pre-migration data must survive version consistency checks"
+    let next = initial_version + 1;
+    adapter.migrate(next, "version bump").expect("migration");
+    assert!(matches!(
+        adapter.migrate(next, "duplicate version"),
+        Err(AdapterError::SchemaMigrationFailed { version, .. }) if version == next
+    ));
+    assert_eq!(adapter.crash_recovery(), 1);
+    assert_eq!(adapter.schema_version(), next);
+    assert_stored(
+        &mut adapter,
+        &caller,
+        PersistenceClass::AuditLog,
+        "pre_migration",
+        b"original",
     );
 }
 
@@ -265,45 +232,72 @@ fn test_authorization_access_controls() {
         )
         .expect("system caller should write to control state");
 
-    // Service caller should have limited write access
-    let service_audit_result = adapter.write(
-        &service_caller,
-        PersistenceClass::AuditLog,
-        "service_key",
-        b"data",
+    let denied = |caller: &str, role, operation: &str, class: &str| {
+        AdapterError::AuthorizationFailed(AuthorizationError::AccessDenied {
+            caller_id: caller.to_owned(),
+            role,
+            operation: operation.to_owned(),
+            class: class.to_owned(),
+        })
+    };
+    assert_eq!(
+        adapter
+            .write(
+                &service_caller,
+                PersistenceClass::AuditLog,
+                "service_key",
+                b"data",
+            )
+            .expect_err("ordinary services cannot append audit records"),
+        denied("service", CallerRole::Service, "write", "audit_log")
     );
-    // Note: Exact authorization rules depend on implementation, this tests that authorization is enforced
-
-    // Read-only caller should never be able to write
-    let readonly_write_result = adapter.write(
-        &readonly_caller,
-        PersistenceClass::Cache,
-        "readonly_key",
-        b"data",
+    assert_eq!(
+        adapter
+            .write(
+                &readonly_caller,
+                PersistenceClass::Cache,
+                "readonly_key",
+                b"data",
+            )
+            .expect_err("read-only callers cannot populate the cache"),
+        denied("readonly", CallerRole::ReadOnly, "write", "cache")
     );
-    assert!(
-        readonly_write_result.is_err(),
-        "Read-only caller must not be able to write"
+    assert_eq!(
+        adapter
+            .read(&readonly_caller, PersistenceClass::AuditLog, "system_key")
+            .expect_err("read-only callers cannot inspect audit records"),
+        denied("readonly", CallerRole::ReadOnly, "read", "audit_log")
     );
 
-    // All callers should be able to read (if authorized for that specific data)
-    let system_read = adapter.read(&system_caller, PersistenceClass::AuditLog, "system_key");
-    assert!(system_read.is_ok(), "System caller should read own data");
-
-    // CRITICAL ASSERTION: Authorization must be enforced consistently
-    let readonly_read = adapter.read(&readonly_caller, PersistenceClass::AuditLog, "system_key");
-    // The result depends on implementation - key point is that authorization is checked
-    match readonly_read {
-        Ok(_) => {
-            // If read is allowed, it should return correct data
-        }
-        Err(AdapterError::AuthorizationFailed(_)) => {
-            // If read is denied, it should be explicit authorization error
-        }
-        Err(other) => {
-            panic!("Unexpected error type for authorization check: {:?}", other);
-        }
+    // Rejected writes must leave both the live store and the journal untouched.
+    for (class, key) in [
+        (PersistenceClass::AuditLog, "service_key"),
+        (PersistenceClass::Cache, "readonly_key"),
+    ] {
+        let read = adapter
+            .read(&system_caller, class, key)
+            .expect("system read");
+        assert!(!read.found);
+        assert_eq!(read.value, None);
     }
+    assert_eq!(adapter.summary().total_writes, 2);
+    assert_eq!(adapter.replay(), [("system_key".to_owned(), true)]);
+    for caller in [&system_caller, &service_caller] {
+        assert_stored(
+            &mut adapter,
+            caller,
+            PersistenceClass::AuditLog,
+            "system_key",
+            b"data",
+        );
+    }
+    assert_stored(
+        &mut adapter,
+        &readonly_caller,
+        PersistenceClass::ControlState,
+        "system_control",
+        b"data",
+    );
 }
 
 /// Test concurrent operations don't corrupt adapter state
@@ -328,51 +322,28 @@ fn test_concurrent_operations_state_integrity() {
     ];
 
     // Execute operations
-    for (key, class, data) in &concurrent_operations {
+    for &(key, class, data) in &concurrent_operations {
         adapter
-            .write(&caller, *class, key, *data)
+            .write(&caller, class, key, data)
             .expect("concurrent write should succeed");
     }
 
-    // State must be consistent - last write wins for same key
-    let final_shared_result = adapter.read(&caller, PersistenceClass::ControlState, "shared_key");
-    assert!(
-        final_shared_result.is_ok(),
-        "Shared key should be readable after concurrent writes"
-    );
-
-    // Audit log should contain all operations as distinct append-only entries.
-    let other_result_a = adapter.read(&caller, PersistenceClass::AuditLog, "other_key_a");
-    let other_result_b = adapter.read(&caller, PersistenceClass::AuditLog, "other_key_b");
-    assert!(
-        matches!(other_result_a, Ok(ref read) if read.found),
-        "First audit append should be readable"
-    );
-    assert!(
-        matches!(other_result_b, Ok(ref read) if read.found),
-        "Second audit append should be readable"
-    );
-
-    // CRITICAL ASSERTION: Crash recovery after concurrent operations must be safe
-    let recovery_count = adapter.crash_recovery();
-
-    // Data must still be accessible after recovery
-    let post_recovery_shared = adapter.read(&caller, PersistenceClass::ControlState, "shared_key");
-    let post_recovery_other_a = adapter.read(&caller, PersistenceClass::AuditLog, "other_key_a");
-    let post_recovery_other_b = adapter.read(&caller, PersistenceClass::AuditLog, "other_key_b");
-
-    assert!(
-        post_recovery_shared.is_ok(),
-        "Shared key must survive crash recovery after concurrent operations"
-    );
-    assert!(
-        post_recovery_other_a.is_ok(),
-        "First audit append must survive crash recovery after concurrent operations"
-    );
-    assert!(
-        post_recovery_other_b.is_ok(),
-        "Second audit append must survive crash recovery after concurrent operations"
-    );
+    // Six writes produce three distinct Tier 1 keys, including the final control value.
+    let verify_entries = |adapter: &mut FrankensqliteAdapter| {
+        assert_stored(
+            adapter,
+            &caller,
+            PersistenceClass::ControlState,
+            "shared_key",
+            b"value_d",
+        );
+        for (key, value) in [("other_key_a", b"other_a"), ("other_key_b", b"other_b")] {
+            assert_stored(adapter, &caller, PersistenceClass::AuditLog, key, value);
+        }
+    };
+    verify_entries(&mut adapter);
+    assert_eq!(adapter.crash_recovery(), 3);
+    verify_entries(&mut adapter);
 }
 
 /// Test adapter summary provides accurate state information
@@ -450,18 +421,11 @@ fn test_adapter_summary_state_accuracy() {
         "Summary schema version must match adapter"
     );
 
-    // After crash recovery, the recovery routine should report processed operations.
-    // NOTE: AdapterSummary no longer exposes a recovery counter, so assert on the
-    // crash_recovery() return value (count of Tier 1 keys processed) directly.
-    let _pre_crash_summary = adapter.summary();
-    let recovery_count = adapter.crash_recovery();
-    let _post_crash_summary = adapter.summary();
-
-    // Recovery should have processed the Tier 1 audit write performed above.
-    assert!(
-        recovery_count > 0,
-        "Summary should reflect crash recovery execution"
-    );
+    assert_eq!(adapter.crash_recovery(), 1);
+    let recovered = adapter.summary();
+    assert_eq!(recovered.writes_by_tier, updated_summary.writes_by_tier);
+    assert_eq!(recovered.total_writes, 3);
+    assert_eq!(recovered.write_failures, 0);
 }
 
 /// Test edge cases and error conditions
@@ -531,69 +495,70 @@ fn test_error_conditions_and_edge_cases() {
     );
 }
 
-/// Comprehensive metamorphic property: operations + crash + recovery should be equivalent to operations + recovery
+/// Committed entries survive a file-backed reopen just as they survive model recovery.
 #[test]
 fn test_crash_recovery_metamorphic_property() {
-    let config = AdapterConfig::default();
     let caller = CallerContext::system("test", "metamorphic_crash");
-
-    // AuditLog is append-only (prod rejects duplicate audit keys), so a second audit
-    // entry uses a distinct key (`key5`) rather than re-appending `key1`. This still
-    // exercises the metamorphic property across a mix of tiers and multiple audit
-    // appends without violating the append-only invariant.
-    let operations: Vec<(&str, PersistenceClass, &[u8])> = vec![
+    let operations: &[(&str, PersistenceClass, &[u8])] = &[
         ("key1", PersistenceClass::AuditLog, b"audit1"),
         ("key2", PersistenceClass::ControlState, b"control1"),
         ("key3", PersistenceClass::Snapshot, b"snap1"),
-        ("key5", PersistenceClass::AuditLog, b"audit2"), // distinct append (append-only: no key reuse)
+        ("key5", PersistenceClass::AuditLog, b"audit2"),
         ("key4", PersistenceClass::Cache, b"cache1"),
     ];
 
-    // Path A: Operations + Crash + Recovery
-    let mut adapter_a = FrankensqliteAdapter::new(config.clone()).unwrap();
-    for (key, class, data) in &operations {
-        adapter_a.write(&caller, *class, key, *data).unwrap();
+    let dir = tempfile::tempdir().expect("private store");
+    let path = dir.path().join("telemetry.db");
+    let mut model = FrankensqliteAdapter::new(AdapterConfig::default()).expect("open model");
+    let mut durable = DurableFrankensqliteAdapter::new(&path).expect("open durable store");
+    for &(key, class, data) in operations {
+        model.write(&caller, class, key, data).expect("model write");
+        durable.write(&caller, class, key, data).expect("commit");
     }
-    adapter_a.crash_recovery();
-    let summary_a = adapter_a.summary();
 
-    // Path B: Operations + Recovery (no explicit crash)
-    let mut adapter_b = FrankensqliteAdapter::new(config.clone()).unwrap();
-    for (key, class, data) in &operations {
-        adapter_b.write(&caller, *class, key, *data).unwrap();
+    // Counters belong to each open handle. Compare them before closing the writer.
+    for summary in [model.summary(), durable.summary()] {
+        assert_eq!(summary.total_writes, operations.len());
+        assert_eq!(summary.write_failures, 0);
+        assert_eq!(summary.writes_by_tier[DurabilityTier::Tier1.label()], 3);
+        assert_eq!(summary.writes_by_tier[DurabilityTier::Tier2.label()], 1);
+        assert_eq!(summary.writes_by_tier[DurabilityTier::Tier3.label()], 1);
+        assert_eq!(summary.schema_version, model.schema_version());
     }
-    // Crash recovery should be idempotent
-    adapter_b.crash_recovery();
-    let summary_b = adapter_b.summary();
+    drop(durable);
 
-    // METAMORPHIC PROPERTY: Both paths should yield equivalent durable state
-    for (key, class, _) in &operations {
-        if *class != PersistenceClass::Cache {
-            // Cache data may be lost
-            let result_a = adapter_a.read(&caller, *class, key);
-            let result_b = adapter_b.read(&caller, *class, key);
-
-            assert_eq!(
-                result_a.is_ok(),
-                result_b.is_ok(),
-                "Read success should be equivalent for key {}",
-                key
-            );
-
-            if let (Ok(data_a), Ok(data_b)) = (result_a, result_b) {
-                assert_eq!(
-                    data_a.value, data_b.value,
-                    "Data should be equivalent after crash recovery for key {}",
-                    key
-                );
-            }
+    let mut reopened = DurableFrankensqliteAdapter::new(&path).expect("reopen committed store");
+    assert_eq!(model.crash_recovery(), 3);
+    assert_eq!(reopened.crash_recovery().expect("recover"), 3);
+    assert_eq!(reopened.crash_recovery().expect("repeat recovery"), 3);
+    assert_eq!(
+        reopened.schema_version().expect("persisted schema version"),
+        i64::from(model.schema_version())
+    );
+    for &(key, class, data) in operations {
+        if class != PersistenceClass::Cache {
+            assert_stored(&mut model, &caller, class, key, data);
+            assert_stored(&mut reopened, &caller, class, key, data);
         }
     }
 
-    // Schema versions should be equivalent
-    assert_eq!(
-        adapter_a.schema_version(),
-        adapter_b.schema_version(),
-        "Schema versions should be equivalent"
+    let journal = [("key1".to_owned(), true), ("key5".to_owned(), true)];
+    assert_eq!(model.replay(), journal);
+    assert_eq!(reopened.replay().expect("replay committed audit"), journal);
+    assert!(matches!(
+        reopened.write(&caller, PersistenceClass::AuditLog, "key1", b"replacement"),
+        Err(AdapterError::WriteFailure { key, reason })
+            if key == "key1" && reason.contains("append-only")
+    ));
+    let refused = reopened.summary();
+    assert_eq!(refused.write_failures, 1);
+    assert_eq!(refused.total_writes, 0);
+    assert_stored(
+        &mut reopened,
+        &caller,
+        PersistenceClass::AuditLog,
+        "key1",
+        b"audit1",
     );
+    assert_eq!(reopened.replay().expect("replay after refusal"), journal);
 }
