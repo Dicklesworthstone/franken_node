@@ -528,19 +528,7 @@ impl DurableEvidenceLedger {
     ///
     /// Returns an I/O error when the store cannot be read.
     pub fn count(&self) -> io::Result<u64> {
-        self.with_connection(|connection| {
-            let rows = connection
-                .query("SELECT COUNT(*) FROM evidence_entries;")
-                .map_err(|err| io::Error::other(format!("count entries: {err}")))?;
-            Ok(rows
-                .first()
-                .and_then(|row| row.values().first())
-                .and_then(|value| match value {
-                    SqliteValue::Integer(count) => u64::try_from(*count).ok(),
-                    _ => None,
-                })
-                .unwrap_or(0))
-        })
+        self.with_connection(count_entries)
     }
 
     /// Newest stored `recorded_at` timestamp, if any entries exist.
@@ -736,7 +724,20 @@ impl Drop for DurableEvidenceSink {
     }
 }
 
-/// Count durably stored entries when the store exists.
+fn count_entries(connection: &Connection) -> io::Result<u64> {
+    let rows = connection
+        .query("SELECT COUNT(*) FROM evidence_entries;")
+        .map_err(|err| io::Error::other(format!("count entries: {err}")))?;
+    match rows.first().and_then(|row| row.values().first()) {
+        Some(SqliteValue::Integer(count)) if *count >= 0 => Ok(count.unsigned_abs()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a nonnegative evidence entry count",
+        )),
+    }
+}
+
+/// Count durably stored entries without creating, migrating or flushing the store.
 ///
 /// Returns `Ok(None)` when no database exists yet, letting callers fall back
 /// to legacy spill counting.
@@ -746,11 +747,71 @@ impl Drop for DurableEvidenceSink {
 /// Returns an I/O error when the database exists but cannot be read.
 pub fn count_durable_entries(state_dir: &Path) -> io::Result<Option<u64>> {
     let db_path = durable_store_path(state_dir);
-    if !db_path.is_file() {
-        return Ok(None);
+    match std::fs::symlink_metadata(&db_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular evidence ledger file",
+            ));
+        }
+        Ok(_) => {}
     }
-    let ledger = DurableEvidenceLedger::open(state_dir)?;
-    Ok(Some(ledger.count()?))
+    let name = db_path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-UTF-8 evidence ledger path",
+        )
+    })?;
+    // A normal writer open can rewrite the database header, moving the very
+    // mtime that ops health-check reports as the last evidence flush. Pin the
+    // file across the read-only VFS open. Pager queries still see the live WAL.
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        std::fs::File::from(open(
+            &db_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(0x0020_0000)
+            .share_mode(0x0000_0003)
+            .open(&db_path)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::File::open(&db_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(
+            "evidence ledger changed type while opening",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return Err(io::Error::other("evidence ledger has multiple links"));
+        }
+    }
+    let identity = fsqlite::FileIdentity::from_file(&file)?
+        .ok_or_else(|| io::Error::other("unavailable evidence ledger file identity"))?;
+    let connection = Connection::open_schema_only_with_expected_identity(name, identity)
+        .map_err(|err| io::Error::other(format!("open evidence ledger read-only: {err}")))?;
+    drop(file);
+    if !schema_is_current(&connection) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing or incompatible evidence ledger schema",
+        ));
+    }
+    count_entries(&connection).map(Some)
 }
 
 #[cfg(test)]
@@ -991,10 +1052,68 @@ mod tests {
         sink.write_all(br#"{"decision_id":"DEC-004"}"#)
             .expect("json");
         sink.write_all(b"\n").expect("newline");
+        let db_path = durable_store_path(&state_dir);
+        let wal_path = state_dir.join(format!("{EVIDENCE_DB_FILE}-wal"));
+        let snapshot = || {
+            [&db_path, &wal_path].map(|path| {
+                let metadata = std::fs::metadata(path).expect("live writer has a database and WAL");
+                (
+                    metadata.modified().expect("mtime"),
+                    std::fs::read(path).expect("read database bytes"),
+                )
+            })
+        };
+        let before = snapshot();
         assert_eq!(
             count_durable_entries(&state_dir).expect("store present"),
             Some(1)
         );
+        assert_eq!(
+            snapshot(),
+            before,
+            "metrics must leave the ledger untouched"
+        );
+        sink.write_all(b"{\"decision_id\":\"DEC-005\"}\n")
+            .expect("append a second live entry");
+        let after = snapshot();
+        assert_eq!(count_durable_entries(&state_dir).unwrap(), Some(2));
+        assert_eq!(snapshot(), after);
+    }
+
+    #[test]
+    fn counting_does_not_initialize_an_unrelated_store_or_fall_back_to_spills() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = durable_store_path(dir.path());
+        let connection = open_tier1_connection(&path).expect("open unrelated database");
+        connection
+            .execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+            .expect("create unrelated table");
+        std::fs::write(dir.path().join("spill.jsonl"), b"{}\n").expect("write legacy spill");
+        let before = std::fs::read(&path).expect("read before");
+        assert!(count_durable_entries(dir.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            connection
+                .query("SELECT name FROM sqlite_master WHERE name LIKE 'evidence_%';")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn counting_refuses_a_link_to_another_projects_ledger() {
+        let owner = tempfile::tempdir().expect("owner");
+        let ledger = DurableEvidenceLedger::open(owner.path()).expect("open real ledger");
+        ledger.append_json(r#"{"units":42}"#).expect("append");
+        let link_dir = tempfile::tempdir().expect("link directory");
+        std::os::unix::fs::symlink(ledger.db_path(), durable_store_path(link_dir.path()))
+            .expect("link db");
+        assert!(count_durable_entries(link_dir.path()).is_err());
+        let alias_dir = tempfile::tempdir().expect("alias directory");
+        std::fs::hard_link(ledger.db_path(), durable_store_path(alias_dir.path()))
+            .expect("hard link db");
+        assert!(count_durable_entries(alias_dir.path()).is_err());
     }
 
     #[test]

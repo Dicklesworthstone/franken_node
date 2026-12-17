@@ -80,11 +80,7 @@ pub(crate) const TRUST_SCAN_DEFAULT_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
 pub(crate) const TRUST_SCAN_HTTP_TIMEOUT_MS_ENV: &str = "FRANKEN_NODE_TRUST_SCAN_HTTP_TIMEOUT_MS";
 #[cfg(feature = "http-client")]
 pub(crate) const TRUST_SCAN_HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const OPS_HEALTH_LEDGER_FILE_CANDIDATES: &[&str] = &[
-    "evidence_spill.jsonl",
-    "durable_evidence_spill.jsonl",
-    "spill.jsonl",
-];
+pub(crate) use frankenengine_node::observability::evidence_ledger_durable::LEGACY_SPILL_FILE_CANDIDATES as OPS_HEALTH_LEDGER_FILE_CANDIDATES;
 
 pub(crate) static OPS_HEALTH_CHECK_PROCESS_START: std::sync::LazyLock<Instant> =
     std::sync::LazyLock::new(Instant::now);

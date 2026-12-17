@@ -171,8 +171,25 @@
       "door": "franken-node ops health-check and doctor",
       "real_inputs": "A project before and after a native execution",
       "effects": "Compare the reported source revision and evidence status with the actual persisted files",
-      "tests": [{"id": "ops_health_check_binds_real_evidence_to_the_pinned_build"}],
-      "gap": "RCH 110 exercised the pinned 9aee3d442 health check with test-support. Prove revision and evidence drift detection on the release binary."
+      "tests": [
+        {"id": "ops_health_check_binds_real_evidence_to_the_pinned_build"},
+        {
+          "id": "tests/test_installed_runtime::test_health_reports_the_selected_build_and_actual_flush",
+          "read_on": "2026-12-17",
+          "scope": "A signed native invoice execution and incident capture produce the evidence. Compare JSON, structured events and plain output with the actual file times and five independent source pins. An empty project cannot pass."
+        },
+        {
+          "id": "tests/test_installed_runtime::test_metrics_does_not_create_a_new_flush",
+          "read_on": "2026-12-17",
+          "scope": "Repeated metrics reads must preserve database, WAL, receipt and incident timestamps and hashes while counting the live evidence."
+        },
+        {
+          "id": "tests/test_installed_runtime::test_health_refuses_borrowed_project_evidence",
+          "read_on": "2026-12-17",
+          "scope": "Separate projects point seven paths into the signed execution workspace. Both commands must report the affected local evidence path as an error."
+        }
+      ],
+      "gap": "Release-perf 845d4e09c moved the ledger timestamp on every metrics read and accepted external evidence via links. Recheck both commands on a matching rebuilt release and independently exercise two product faults."
     },
     {
       "id": "verifier",

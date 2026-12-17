@@ -27,7 +27,6 @@ use frankenengine_node::{observability, ops, runtime, security};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use super::ops_audit::{
     handle_ops_contract_and_transport_audit, handle_ops_dgis_fixture_suite,
@@ -374,8 +373,10 @@ pub(crate) fn handle_ops_compat_corpus_run(args: &OpsCompatCorpusRunArgs) -> Res
 }
 
 pub(crate) fn ops_health_check_report(project_root: &Path) -> Result<OpsHealthCheckReport> {
-    let last_successful_evidence_ledger_flush_timestamp =
-        latest_evidence_ledger_flush_timestamp(project_root)?;
+    Ok(health_from_evidence(&OpsLocalEvidence::read(project_root)?))
+}
+
+fn health_from_evidence(evidence: &OpsLocalEvidence) -> OpsHealthCheckReport {
     let git_sha = option_env!("FRANKEN_NODE_GIT_SHA")
         .unwrap_or("unknown")
         .to_string();
@@ -391,142 +392,239 @@ pub(crate) fn ops_health_check_report(project_root: &Path) -> Result<OpsHealthCh
         }
     }
 
-    Ok(OpsHealthCheckReport {
+    OpsHealthCheckReport {
         schema_version: OPS_HEALTH_CHECK_CLI_SCHEMA_VERSION,
         command: "ops.health-check",
         uptime_seconds: OPS_HEALTH_CHECK_PROCESS_START.elapsed().as_secs(),
         uptime_source: OPS_HEALTH_UPTIME_SOURCE,
-        active_session_count: ops_active_session_count(project_root),
+        active_session_count: evidence.sessions,
         session_count_source: OPS_HEALTH_SESSION_COUNT_SOURCE,
-        pass: last_successful_evidence_ledger_flush_timestamp.is_some() && git_sha != "unknown",
+        pass: evidence.latest.is_some() && git_sha != "unknown",
         pass_source: OPS_HEALTH_PASS_SOURCE,
-        last_successful_evidence_ledger_flush_timestamp,
+        last_successful_evidence_ledger_flush_timestamp: evidence.latest.map(|t| t.to_rfc3339()),
         build_version: env!("CARGO_PKG_VERSION").to_string(),
         // Health remains available for development and single-SHA builds.
         // Only a complete, validated compile-time pair qualifies a campaign.
         source_revision: ops::embedded_source_revision().ok().flatten(),
         sibling_git_shas,
         git_sha,
-    })
-}
-
-pub(crate) fn ops_active_session_count(project_root: &Path) -> usize {
-    persisted_ops_session_count(project_root).unwrap_or(0)
-}
-
-pub(crate) fn persisted_ops_session_count(project_root: &Path) -> Result<usize> {
-    let dir = project_root.join(".franken-node/state/sessions");
-    if !dir.is_dir() {
-        return Ok(0);
     }
-    let mut count = 0usize;
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            count = count.saturating_add(1);
+}
+
+/// One traversal supplies both health and metrics. Archived receipts are still
+/// flush evidence, but only a JSON file immediately below a non-archive day
+/// counts as an active receipt (the same rule as list_active_run_receipts).
+#[derive(Default)]
+struct OpsLocalEvidence {
+    latest: Option<DateTime<Utc>>,
+    sessions: usize,
+    incidents: u64,
+    receipts: u64,
+}
+
+#[derive(Clone, Copy)]
+enum EvidenceTree {
+    Sessions,
+    Incidents,
+    Receipts,
+    ActiveDay,
+    ReceiptHistory,
+}
+
+impl EvidenceTree {
+    fn child(self, name: &Path) -> Option<Self> {
+        match self {
+            Self::Sessions => None,
+            Self::Incidents => Some(Self::Incidents),
+            Self::Receipts if name != Path::new("archive") => Some(Self::ActiveDay),
+            Self::Receipts | Self::ActiveDay | Self::ReceiptHistory => Some(Self::ReceiptHistory),
         }
     }
-    Ok(count)
 }
 
-pub(crate) fn latest_evidence_ledger_flush_timestamp(
-    project_root: &Path,
-) -> Result<Option<String>> {
-    let state_dir = project_root.join(".franken-node/state");
-    if !state_dir.exists() {
-        return Ok(None);
+impl OpsLocalEvidence {
+    fn record(&mut self, tree: EvidenceTree, name: &Path, modified: DateTime<Utc>) {
+        match tree {
+            EvidenceTree::Sessions => {
+                self.sessions = self.sessions.saturating_add(1);
+                return;
+            }
+            EvidenceTree::Incidents => {
+                if name != Path::new(INCIDENT_EVIDENCE_FILE_NAME) {
+                    return;
+                }
+                self.incidents = self.incidents.saturating_add(1);
+            }
+            EvidenceTree::Receipts | EvidenceTree::ActiveDay | EvidenceTree::ReceiptHistory => {
+                if name.extension().is_none_or(|extension| extension != "json") {
+                    return;
+                }
+                if matches!(tree, EvidenceTree::ActiveDay) {
+                    self.receipts = self.receipts.saturating_add(1);
+                }
+            }
+        }
+        self.latest = self.latest.max(Some(modified));
     }
 
-    let mut newest = None;
-    for candidate in OPS_HEALTH_LEDGER_FILE_CANDIDATES {
-        update_newest_modified_from_path(&mut newest, &state_dir.join(candidate))?;
-    }
-    // The durable frankensqlite evidence store is the authoritative sink; its
-    // database file counts as a flush surface alongside the legacy spill files.
-    update_newest_modified_from_path(
-        &mut newest,
-        observability::evidence_ledger_durable::durable_store_path(&state_dir).as_path(),
-    )?;
-    merge_newest_modified(
-        &mut newest,
-        newest_matching_file_mtime(&project_root.join(INCIDENT_EVIDENCE_RELATIVE_DIR), |path| {
-            path.file_name().and_then(|name| name.to_str()) == Some(INCIDENT_EVIDENCE_FILE_NAME)
-        })?,
-    );
-    merge_newest_modified(
-        &mut newest,
-        newest_matching_file_mtime(&state_dir.join("execution-receipts"), |path| {
-            path.extension().and_then(|ext| ext.to_str()) == Some("json")
-        })?,
-    );
+    fn read(project: &Path) -> Result<Self> {
+        let mut snapshot = Self::default();
+        let db_path = observability::evidence_ledger_durable::durable_store_path(Path::new(""));
+        let files = OPS_HEALTH_LEDGER_FILE_CANDIDATES
+            .iter()
+            .map(Path::new)
+            .chain(std::iter::once(db_path.as_path()));
+        let trees = [
+            ("sessions", EvidenceTree::Sessions),
+            ("incidents", EvidenceTree::Incidents),
+            ("execution-receipts", EvidenceTree::Receipts),
+        ];
 
-    Ok(newest.map(|timestamp| DateTime::<Utc>::from(timestamp).to_rfc3339()))
-}
-
-pub(crate) fn update_newest_modified_from_path(
-    newest: &mut Option<SystemTime>,
-    path: &Path,
-) -> Result<()> {
-    if !path.is_file() {
-        return Ok(());
-    }
-
-    let modified = std::fs::metadata(path)
-        .with_context(|| format!("failed reading metadata for {}", path.display()))?
-        .modified()
-        .with_context(|| format!("failed reading mtime for {}", path.display()))?;
-    merge_newest_modified(newest, Some(modified));
-    Ok(())
-}
-
-pub(crate) fn merge_newest_modified(
-    newest: &mut Option<SystemTime>,
-    candidate: Option<SystemTime>,
-) {
-    match (newest.as_ref(), candidate) {
-        (_, None) => {}
-        (None, Some(candidate)) => *newest = Some(candidate),
-        (Some(current), Some(candidate)) if candidate > *current => *newest = Some(candidate),
-        _ => {}
-    }
-}
-
-pub(crate) fn newest_matching_file_mtime<F>(root: &Path, predicate: F) -> Result<Option<SystemTime>>
-where
-    F: Fn(&Path) -> bool + Copy,
-{
-    if !root.exists() {
-        return Ok(None);
-    }
-
-    let mut newest = None;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in
-            std::fs::read_dir(&dir).with_context(|| format!("failed listing {}", dir.display()))?
+        #[cfg(unix)]
         {
-            let entry = entry.with_context(|| format!("failed reading {}", dir.display()))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .with_context(|| format!("failed reading file type for {}", path.display()))?;
-            if file_type.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if !file_type.is_file() || !predicate(&path) {
-                continue;
-            }
-            let modified = entry
-                .metadata()
-                .with_context(|| format!("failed reading metadata for {}", path.display()))?
-                .modified()
-                .with_context(|| format!("failed reading mtime for {}", path.display()))?;
-            merge_newest_modified(&mut newest, Some(modified));
-        }
-    }
+            use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat};
+            use rustix::io::Errno;
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt as _;
 
-    Ok(newest)
+            // Open each component relative to its pinned parent. A swapped
+            // directory must never redirect a pending traversal into a peer.
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            let mut state = openat(CWD, project, flags, Mode::empty())
+                .context("open project directory for local evidence")?;
+            for component in [".franken-node", "state"] {
+                state = match openat(&state, component, flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(Errno::NOENT) => return Ok(snapshot),
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("open local evidence directory {component}"));
+                    }
+                };
+            }
+            let modified = |stat: &rustix::fs::Stat| -> Result<DateTime<Utc>> {
+                let seconds = i64::try_from(i128::from(stat.st_mtime))?;
+                let nanos = u32::try_from(stat.st_mtime_nsec)?;
+                DateTime::from_timestamp(seconds, nanos).context("invalid evidence timestamp")
+            };
+            for name in files {
+                let stat = match statat(&state, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    Err(Errno::NOENT) => continue,
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("inspect local evidence {}", name.display()));
+                    }
+                };
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                    || stat.st_nlink != 1
+                {
+                    anyhow::bail!(
+                        "expected an unaliased local evidence file: {}",
+                        name.display()
+                    );
+                }
+                snapshot.latest = snapshot.latest.max(Some(modified(&stat)?));
+            }
+            for (root, tree) in trees {
+                let directory = match openat(&state, root, flags, Mode::empty()) {
+                    Ok(fd) => Dir::new(fd)?,
+                    Err(Errno::NOENT) => continue,
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("open local evidence directory {root}"));
+                    }
+                };
+                // Hold one descriptor per level, independent of the number
+                // of days, receipts or incidents alongside one another.
+                let mut pending = vec![(directory, tree)];
+                while let Some((dir, kind)) = pending.last_mut() {
+                    let Some(entry) = dir.next() else {
+                        pending.pop();
+                        continue;
+                    };
+                    let entry = entry?;
+                    let bytes = entry.file_name().to_bytes();
+                    if matches!(bytes, b"." | b"..") {
+                        continue;
+                    }
+                    let name = Path::new(OsStr::from_bytes(bytes));
+                    let parent = dir.fd()?;
+                    let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    match FileType::from_raw_mode(stat.st_mode) {
+                        FileType::Directory => {
+                            if let Some(subtree) = kind.child(name) {
+                                let child = openat(parent, name, flags, Mode::empty())?;
+                                pending.push((Dir::new(child)?, subtree));
+                            }
+                        }
+                        FileType::RegularFile => snapshot.record(*kind, name, modified(&stat)?),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            fn local_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+                let metadata = match std::fs::symlink_metadata(path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    result => result
+                        .with_context(|| format!("inspect local evidence {}", path.display()))?,
+                };
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        anyhow::bail!("reparse point in local evidence path: {}", path.display());
+                    }
+                }
+                if metadata.is_symlink() {
+                    anyhow::bail!("symlink in local evidence path: {}", path.display());
+                }
+                Ok(Some(metadata))
+            }
+
+            let mut state = project.to_owned();
+            for component in [".franken-node", "state"] {
+                state.push(component);
+                if local_metadata(&state)?.is_none() {
+                    return Ok(snapshot);
+                }
+            }
+            for name in files {
+                if let Some(metadata) = local_metadata(&state.join(name))? {
+                    if !metadata.is_file() {
+                        anyhow::bail!("expected a local evidence file: {}", name.display());
+                    }
+                    snapshot.latest = snapshot.latest.max(Some(metadata.modified()?.into()));
+                }
+            }
+            for (root, tree) in trees {
+                let mut pending = vec![(state.join(root), tree)];
+                while let Some((dir, kind)) = pending.pop() {
+                    if local_metadata(&dir)?.is_none() {
+                        continue;
+                    }
+                    for entry in std::fs::read_dir(dir)? {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        let name = Path::new(&name);
+                        let file_type = entry.file_type()?;
+                        if file_type.is_dir() {
+                            if let Some(subtree) = kind.child(name) {
+                                pending.push((entry.path(), subtree));
+                            }
+                        } else if file_type.is_file() {
+                            snapshot.record(kind, name, entry.metadata()?.modified()?.into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(snapshot)
+    }
 }
 
 pub(crate) const OPS_ERROR_CLI_SCHEMA_VERSION: &str = "franken-node/ops-error-cli/v1";
@@ -1335,31 +1433,23 @@ pub(crate) fn render_ops_config_audit_report_human(report: &OpsConfigAuditReport
 }
 
 pub(crate) fn ops_metrics_report(project_root: &Path) -> Result<OpsPrometheusMetricsReport> {
-    let health = ops_health_check_report(project_root)?;
+    let evidence = OpsLocalEvidence::read(project_root)?;
+    let health = health_from_evidence(&evidence);
     let state_dir = project_root.join(".franken-node/state");
-    let execution_receipts_root = state_dir.join("execution-receipts");
     let fleet_state_dir = resolve_ops_metrics_fleet_state_dir(project_root)?;
 
     Ok(OpsPrometheusMetricsReport {
         schema_version: OPS_METRICS_CLI_SCHEMA_VERSION,
         command: "ops.metrics",
-        last_successful_evidence_ledger_flush_timestamp_seconds: health
-            .last_successful_evidence_ledger_flush_timestamp
-            .as_deref()
-            .map(parse_rfc3339_timestamp_to_unix_seconds)
-            .transpose()?
+        last_successful_evidence_ledger_flush_timestamp_seconds: evidence
+            .latest
+            .map(|t| u64::try_from(t.timestamp()))
+            .transpose()
+            .context("evidence flush timestamp predates the Unix epoch")?
             .unwrap_or(0),
         evidence_ledger_spill_entries: count_evidence_ledger_spill_entries(&state_dir)?,
-        incident_evidence_files: count_matching_files(
-            &project_root.join(INCIDENT_EVIDENCE_RELATIVE_DIR),
-            |path| {
-                path.file_name().and_then(|name| name.to_str()) == Some(INCIDENT_EVIDENCE_FILE_NAME)
-            },
-        )?,
-        execution_receipts: u64::try_from(
-            list_active_run_receipts(&execution_receipts_root)?.len(),
-        )
-        .unwrap_or(u64::MAX),
+        incident_evidence_files: evidence.incidents,
+        execution_receipts: evidence.receipts,
         fleet_active_quarantines: count_active_fleet_quarantines(&fleet_state_dir)?,
         fleet_node_records: if fleet_state_dir.join("fleet-state.db").is_file() {
             fleet_transport_durable::count_node_statuses(&fleet_state_dir)
@@ -1390,14 +1480,6 @@ pub(crate) fn resolve_ops_metrics_fleet_state_dir(project_root: &Path) -> Result
     }
 
     Ok(project_root.join(".franken-node/state/fleet"))
-}
-
-pub(crate) fn parse_rfc3339_timestamp_to_unix_seconds(raw: &str) -> Result<u64> {
-    let timestamp = DateTime::parse_from_rfc3339(raw)
-        .with_context(|| format!("failed parsing RFC3339 timestamp `{raw}`"))?
-        .timestamp();
-    u64::try_from(timestamp)
-        .with_context(|| format!("timestamp `{raw}` resolved to negative unix seconds"))
 }
 
 pub(crate) fn count_evidence_ledger_spill_entries(state_dir: &Path) -> Result<u64> {
@@ -3379,6 +3461,104 @@ mod ops_metrics_tests {
             "ops metrics CLI health_pass is unlabeled: {rendered}"
         );
         assert!(rendered.contains("franken_node_build_info{version=\""));
+    }
+
+    #[test]
+    fn archived_receipts_set_flush_time_without_inflating_current_counts() -> Result<()> {
+        let project = TempDir::new()?;
+        let root = project.path();
+        let state = root.join(".franken-node/state");
+        let receipts = state.join("execution-receipts");
+        let write = |path: PathBuf, seconds| -> Result<()> {
+            std::fs::create_dir_all(path.parent().context("missing evidence parent")?)?;
+            let file = std::fs::File::create_new(path)?;
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            file.set_modified(time)?;
+            Ok(())
+        };
+        write(receipts.join("2026-03-01/one.json"), 100)?;
+        write(receipts.join("2026-03-02/two.json"), 200)?;
+        write(receipts.join("2026-03-02/older/nested.json"), 300)?;
+        write(receipts.join("archive/three.json"), 400)?;
+        write(receipts.join("archive/2026-03-01/four.json"), 500)?;
+        write(receipts.join("2026-03-01/unfinished.json.tmp"), 600)?;
+        write(state.join("sessions/active"), 700)?;
+        write(state.join("sessions/old/expired"), 800)?;
+        write(state.join("incidents/history/record/evidence.v1.json"), 250)?;
+        write(state.join("incidents/ignored.json"), 900)?;
+        let report = ops_metrics_report(root)?;
+        assert_eq!(report.execution_receipts, 2);
+        assert_eq!(report.incident_evidence_files, 1);
+        assert_eq!(report.health.active_session_count, 1);
+        assert_eq!(
+            report.last_successful_evidence_ledger_flush_timestamp_seconds,
+            500
+        );
+        assert_eq!(
+            report
+                .health
+                .last_successful_evidence_ledger_flush_timestamp
+                .as_deref(),
+            Some("1970-01-01T00:08:20+00:00")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_state_cannot_supply_a_local_health_pass_or_metrics() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let owner = TempDir::new()?;
+        let foreign = owner.path().join(".franken-node/state");
+        for name in [
+            "durable_evidence_spill.jsonl",
+            "spill.jsonl",
+            "evidence_spill.jsonl",
+            "incidents/quarantine/evidence.v1.json",
+            "execution-receipts/2026-03-01/one.json",
+            "sessions/member",
+        ] {
+            let path = foreign.join(name);
+            std::fs::create_dir_all(path.parent().context("missing owner directory")?)?;
+            std::fs::write(path, b"{}\n")?;
+        }
+        let source = ops_metrics_report(owner.path())?;
+        assert_eq!(source.evidence_ledger_spill_entries, 3);
+        assert_eq!(source.health.active_session_count, 1);
+        assert_eq!(source.execution_receipts, 1);
+        assert_eq!(source.incident_evidence_files, 1);
+        for path in [
+            ".franken-node",
+            ".franken-node/state",
+            ".franken-node/state/incidents",
+            ".franken-node/state/sessions",
+            ".franken-node/state/execution-receipts",
+            ".franken-node/state/durable_evidence_spill.jsonl",
+            ".franken-node/state/spill.jsonl",
+            ".franken-node/state/evidence_spill.jsonl",
+        ] {
+            let project = TempDir::new()?;
+            let target = project.path().join(path);
+            std::fs::create_dir_all(target.parent().context("missing link directory")?)?;
+            symlink(owner.path().join(path), target)?;
+            assert!(ops_health_check_report(project.path()).is_err(), "{path}");
+            assert!(ops_metrics_report(project.path()).is_err(), "{path}");
+        }
+
+        let project = TempDir::new()?;
+        let receipts = project
+            .path()
+            .join(".franken-node/state/execution-receipts");
+        std::fs::create_dir_all(&receipts)?;
+        symlink(
+            foreign.join("execution-receipts/2026-03-01"),
+            receipts.join("linked"),
+        )?;
+        let report = ops_metrics_report(project.path())?;
+        assert!(!report.health.pass);
+        assert_eq!(report.execution_receipts, 0);
+        Ok(())
     }
 
     #[test]

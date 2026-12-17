@@ -134,7 +134,7 @@ def project_cli(tmp_path):
     for folder in (project, home):
         folder.mkdir(mode=0o700)
 
-    def invoke(*args, expected=True, cwd=project, owner=home, config=None, human=False):
+    def invoke(*args, expected=True, cwd=project, owner=home, config=None, human=False, event_code=None):
         argv = list(args)
         if not human:
             argv.insert(argv.index("--") if "--" in argv else len(argv), "--json")
@@ -143,7 +143,11 @@ def project_cli(tmp_path):
             capture_output=True, timeout=60, env=cli_environment(owner, tmp_path) | (config or {}),
         )
         assert (result.returncode == 0) is expected, result.stdout[:800] + result.stderr[:800]
-        return result.stdout if human else json.loads(result.stdout)
+        report = result.stdout if human else json.loads(result.stdout)
+        if event_code is not None:
+            event = json.loads(result.stderr)
+            assert event["event_code"] == event_code and event["report"] == report
+        return report
 
     return project, home, invoke
 
@@ -976,6 +980,121 @@ def invoice_capture(native_project):
     assert captured["effect_count"] == 1
     assert captured["verification"]["receipt_binding"] == "authenticated"
     return report, run_public, identity, captured
+
+
+def flush_time(paths):
+    """Render the newest observed filesystem timestamp at its original precision."""
+    seconds, nanos = divmod(max(path.stat().st_mtime_ns for path in paths), 10**9)
+    fraction = f"{nanos:09d}"
+    while fraction.endswith("000"):
+        fraction = fraction[:-3]
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + (
+        f".{fraction}" if fraction else ""
+    ) + "+00:00"
+
+
+def test_health_reports_the_selected_build_and_actual_flush(native_project, invoice_capture, tmp_path):
+    project, _, invoke = native_project
+    empty = tmp_path / "empty project"
+    empty.mkdir()
+    initial = invoke("ops", "health-check", cwd=empty)
+    field = "last_successful_evidence_ledger_flush_timestamp"
+    assert initial["pass"] is False and initial[field] is None
+    assert initial["active_session_count"] == 0
+
+    report, _, _, _ = invoice_capture
+    state = project / ".franken-node/state"
+    (incident,) = (state / "incidents").rglob("evidence.v1.json")
+    receipt = Path(report["receipt_path"])
+    ledger = state / "evidence-ledger.db"
+    expected = flush_time([ledger, receipt, incident])
+    health = invoke("ops", "health-check", "--structured-logs-jsonl", event_code="OPS_HEALTH_CHECK")
+    assert health["schema_version"] == "franken-node/ops-health-check-cli/v1"
+    assert health["command"] == "ops.health-check"
+    assert health["pass"] is True and health[field] == expected
+    plain = invoke("ops", "health-check", human=True)
+    assert "ops health-check: pass=true" in plain and f"{field}={expected}" in plain
+
+    # Read the expected revisions from the source inputs, independently of
+    # the executable. A staged source archive may supply its commit explicitly.
+    node = os.environ.get("FRANKEN_NODE_SOURCE_GIT_SHA") or subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=ROOT, text=True, timeout=15,
+    ).strip()
+    (engine,) = [
+        line.split(":", 1)[1].strip()
+        for line in (ROOT / ".github/workflows/dist.yml").read_text().splitlines()
+        if line.strip().startswith("FRANKEN_ENGINE_REVISION:")
+    ]
+    pins = {"franken_engine": engine}
+    for line in (ROOT / "packaging/source-siblings.tsv").read_text().splitlines():
+        if line and not line.startswith("#"):
+            name, commit = line.split("\t")
+            assert name not in pins
+            pins[name] = commit
+    assert set(pins) == {"franken_engine", "frankentui", "fastapi_rust", "sqlmodel_rust"}
+    for revision in [node, *pins.values()]:
+        assert len(revision) == 40 and bytes.fromhex(revision).hex() == revision
+    for result in (initial, health):
+        assert result["git_sha"] == node
+        assert result["sibling_git_shas"] == pins
+        assert result["source_revision"]["franken_node_commit"] == node
+        assert result["source_revision"]["franken_engine_commit"] == engine
+    assert f"git_sha={node}" in plain
+
+
+def test_metrics_does_not_create_a_new_flush(native_project, invoice_capture):
+    project, _, invoke = native_project
+    state = project / ".franken-node/state"
+    report, _, _, _ = invoice_capture
+    (incident,) = (state / "incidents").rglob("evidence.v1.json")
+    ledger = state / "evidence-ledger.db"
+    files = [ledger, Path(report["receipt_path"]), incident]
+    expected = flush_time(files)
+
+    def snapshot():
+        return {
+            path.name: (path.stat().st_mtime_ns, sha256(path))
+            for path in [*files, state / "evidence-ledger.db-wal"]
+        }
+
+    before = snapshot()
+    field = "last_successful_evidence_ledger_flush_timestamp"
+    for _ in range(2):
+        metrics = invoke("ops", "metrics")
+        assert metrics["health"]["pass"] is True and metrics["health"][field] == expected
+        assert metrics[field + "_seconds"] == max(before[p.name][0] for p in files) // 10**9
+        assert metrics["execution_receipts"] == metrics["incident_evidence_files"] == 1
+        assert metrics["evidence_ledger_spill_entries"] == 1
+        assert snapshot() == before
+        assert invoke("ops", "health-check")[field] == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="creating unprivileged Unix symbolic links")
+def test_health_refuses_borrowed_project_evidence(native_project, invoice_capture, tmp_path):
+    project, _, invoke = native_project
+    state = project / ".franken-node/state"
+    report, _, _, _ = invoice_capture
+    links = {
+        ".franken-node": state.parent,
+        ".franken-node/state": state,
+        ".franken-node/state/evidence-ledger.db": state / "evidence-ledger.db",
+        ".franken-node/state/spill.jsonl": Path(report["receipt_path"]),
+        ".franken-node/state/incidents": state / "incidents",
+        ".franken-node/state/execution-receipts": state / "execution-receipts",
+        ".franken-node/state/sessions": Path(report["receipt_path"]).parent,
+    }
+    for index, (relative, source) in enumerate(links.items()):
+        workspace = tmp_path / f"separate project {index}"
+        link = workspace / relative
+        link.parent.mkdir(parents=True)
+        assert source.exists()
+        link.symlink_to(source, target_is_directory=source.is_dir())
+        for command in ("health-check", "metrics"):
+            refusal = invoke("ops", command, cwd=workspace, expected=False)
+            assert refusal["schema_version"] == "franken-node/ops-error-cli/v1"
+            assert refusal["command"] == f"ops.{command}" and refusal["ok"] is False
+            assert "local evidence" in refusal["error"]
+            assert "pass" not in refusal and "health" not in refusal
 
 
 def test_authenticated_replay_uses_recorded_source_io_and_policy(
