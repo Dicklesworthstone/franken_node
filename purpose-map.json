@@ -62,6 +62,11 @@
       "tests": [
         {"id": "migrate_rewrite_apply_emits_rollback_plan_and_updates_manifest"},
         {
+          "id": "tests/test_installed_runtime::test_rollback_inspects_interrupted_store_creation_without_creating_a_lock",
+          "read_on": "2026-12-17",
+          "scope": "Inspect the empty store observed after an interrupted directory sync. Reject an unknown transaction and a pending record without a lock. Check the directory contents after each command. Release-perf 845d4e09c fails on the empty store."
+        },
+        {
           "id": "tests/test_installed_runtime::test_checked_migration_preserves_operator_edits_and_restores_exact_files",
           "read_on": "2026-12-16",
           "scope": "Release-perf 845d4e09cee0b10837260448c1bee4bf7e1df2cd. Preview and apply both run two programs against Node, Bun and the native runtime. Check the journal against exact CRLF and Unicode bytes, preserve a conflicting edit in the second file, then restore both files and their modes."

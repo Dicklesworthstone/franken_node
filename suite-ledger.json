@@ -79,6 +79,11 @@
       "reason": "Only detector in the installer and benchmark panel for publishing outside the user's PATH. Also rejects a wrong checksum."
     },
     {
+      "match": "tests/test_installed_runtime.py::test_rollback_inspects_interrupted_store_creation_without_creating_a_lock",
+      "action": "keep",
+      "reason": "Reproduces an early SIGKILL during a nine-file migration. Only a genuinely empty store permits a history listing without a lock. Inspection must leave the store untouched."
+    },
+    {
       "match": "tests/test_installed_runtime.py::test_checked_migration_preserves_operator_edits_and_restores_exact_files",
       "action": "keep",
       "reason": "Checks three executable identities, exact test output, the saved journal and atomic refusal of rollback on a conflicting second file. Compares every restored project file and its mode."

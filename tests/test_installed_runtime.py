@@ -327,6 +327,26 @@ def test_init_refreshes_changed_signer_and_preserves_a_revoked_default(native_pr
     assert "REMOTECAP_REVOKED" in invoke(*verify, config=config, expected=False)["error"]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative migration journals require Unix")
+def test_rollback_inspects_interrupted_store_creation_without_creating_a_lock(project_cli):
+    project, _, invoke = project_cli
+    store = project / ".migrate-backup/.franken-rewrite"
+    store.mkdir(parents=True)
+    history = ("migrate", "rollback", project)
+    result = invoke(*history, cwd=project.parent)
+    assert result["status"] == "HISTORY" and result["history"] == []
+    assert result["pending_transaction_id"] is None
+    missing = invoke(*history, "--transaction", "txn-1", "--apply", expected=False)
+    assert missing["status"] == "ERROR" and missing["transaction"] is None
+    assert list(store.iterdir()) == []
+
+    pending = store / "pending.json"
+    pending.write_bytes(b"interrupted journal")
+    blocked = invoke(*history, expected=False)
+    assert blocked["status"] == "ERROR" and "lock" in blocked["errors"][0]
+    assert list(store.iterdir()) == [pending] and pending.read_bytes() == b"interrupted journal"
+
+
 def test_checked_migration_preserves_operator_edits_and_restores_exact_files(project_cli):
     project, _, invoke = project_cli
     binary = release_binary("release-perf")

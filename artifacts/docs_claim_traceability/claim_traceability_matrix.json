@@ -60,7 +60,7 @@
       "claim_kind": "current",
       "source": {
         "path": "README.md",
-        "line": 1410,
+        "line": 1418,
         "claim_text": "| `franken-node fleet status` | Show fleet/quarantine state from the configured store. `activated` is true only when a live coordinator answered. Flags: `--zone`, `--verbose`, `--json`, `--screen` (the operator screen: frankentui summary, node-heartbeat and pending-convergence panels drawn from the same report, width from `COLUMNS`; excludes `--json`). |"
       },
       "command_surfaces": [

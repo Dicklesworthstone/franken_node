@@ -151,15 +151,27 @@ fn open_existing(project: &Path) -> Result<Option<RewriteTransaction>> {
     let Some(store) = existing_directory(&backups, STORE)? else {
         return Ok(None);
     };
-    let lock = File::from(
-        openat(
-            &store,
-            "lock",
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .context("open existing rewrite lock")?,
-    );
+    let lock = match openat(
+        &store,
+        "lock",
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => {
+            // A writer can die after mkdir and before creating its first lock.
+            // An empty directory has no history. Even a single entry (including
+            // a racing lock) requires a fresh inspection under the writer lock.
+            for entry in Dir::read_from(&store)? {
+                ensure!(
+                    matches!(entry?.file_name().to_bytes(), b"." | b".."),
+                    "nonempty rewrite store has no existing lock"
+                );
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(error).context("open existing rewrite lock"),
+    };
     let metadata = lock.metadata()?;
     ensure!(
         metadata.is_file() && metadata.nlink() == 1,
@@ -875,6 +887,51 @@ mod tests {
         fs::create_dir(root.path().join(".migrate-backup")).unwrap();
         assert!(run(root.path(), None, false).history.is_empty());
         assert!(!store(root.path()).exists());
+        let path = store(root.path());
+        fs::create_dir(&path).unwrap();
+        let empty = run(root.path(), None, false);
+        assert_eq!(empty.status, RollbackStatus::History);
+        assert!(empty.history.is_empty() && empty.pending_transaction_id.is_none());
+        for apply in [false, true] {
+            let missing = run(root.path(), Some("txn-1"), apply);
+            assert_eq!(missing.status, RollbackStatus::Error);
+            assert!(missing.transaction.is_none());
+        }
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert_source(root.path(), false);
+        let id = applied(root.path());
+        assert_eq!(
+            run(root.path(), Some(&id), false).status,
+            RollbackStatus::Ready
+        );
+        assert_source(root.path(), true);
+    }
+
+    #[test]
+    fn missing_lock_cannot_hide_staged_or_pending_records() {
+        for name in [PENDING, "txn-1", ".rewrite-stage-1", "unknown"] {
+            let root = fixture();
+            let path = store(root.path());
+            fs::create_dir_all(&path).unwrap();
+            let entry = path.join(name);
+            if name == "txn-1" {
+                fs::create_dir(&entry).unwrap();
+            } else {
+                fs::write(&entry, b"preserve").unwrap();
+            }
+            for (id, apply) in [(None, false), (Some("txn-1"), false), (Some("txn-1"), true)] {
+                let report = run(root.path(), id, apply);
+                assert_eq!(report.status, RollbackStatus::Error, "{name}");
+                assert!(report.errors[0].contains("nonempty rewrite store"));
+            }
+            assert!(!path.join("lock").exists());
+            if name == "txn-1" {
+                assert!(entry.is_dir());
+            } else {
+                assert_eq!(fs::read(entry).unwrap(), b"preserve");
+            }
+            assert_source(root.path(), false);
+        }
     }
 
     #[test]
