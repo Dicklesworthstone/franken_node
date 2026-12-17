@@ -76,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/bootstrap_source.sh --workspace "$PWD" \
-            --engine-ref 4348718af655e4b2c208eff143f32f789cc0eeb2 \
+            --engine-ref dc8c05620be1b5fd0bfeb373b5ba6555c54b717a \
             --receipt "$RUNNER_TEMP/inline-bin-source-inputs.tsv"
 
       - name: Install pinned Rust nightly
@@ -170,7 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/bootstrap_source.sh --workspace "$PWD" \
-            --engine-ref 4348718af655e4b2c208eff143f32f789cc0eeb2 \
+            --engine-ref dc8c05620be1b5fd0bfeb373b5ba6555c54b717a \
             --receipt "$RUNNER_TEMP/inline-pr-source-inputs.tsv"
 
       - name: Install pinned Rust nightly
@@ -260,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/bootstrap_source.sh --workspace "$PWD" \
-            --engine-ref 4348718af655e4b2c208eff143f32f789cc0eeb2 \
+            --engine-ref dc8c05620be1b5fd0bfeb373b5ba6555c54b717a \
             --receipt "$RUNNER_TEMP/inline-source-inputs.tsv"
 
       - name: Install pinned Rust nightly
