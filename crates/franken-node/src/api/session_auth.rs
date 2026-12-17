@@ -5307,39 +5307,43 @@ mod session_auth_boundary_negative_tests {
     #[test]
     fn negative_authenticate_message_enforces_monotonic_sequence_numbers() {
         let mut mgr = malicious_manager();
-        mgr.create_session("s1", b"transcript", 1000, "trace-setup")
-            .expect("session creation");
+        establish_test_session(&mut mgr, "s1");
+        let receive = MessageDirection::Receive;
+        let send = MessageDirection::Send;
+        let first = sign_msg(&mgr, "s1", receive, 0, "first");
+        mgr.process_message("s1", receive, 0, "first", &first, 1_000_001, "first")
+            .expect("first receive");
 
-        // First message succeeds (sequence 0 -> 1)
-        let first_result = mgr.authenticate_message_valid_hmac(
-            "s1",
-            Direction::Receive,
-            b"first-message",
-            1001,
-            "trace-first",
-        );
-        assert!(first_result.is_ok());
+        // Even a freshly authenticated payload cannot reuse a consumed sequence.
+        let duplicate = sign_msg(&mgr, "s1", receive, 0, "second");
+        assert!(matches!(
+            mgr.process_message(
+                "s1",
+                receive,
+                0,
+                "second",
+                &duplicate,
+                1_000_002,
+                "duplicate"
+            ),
+            Err(SessionError::SequenceViolation {
+                direction: MessageDirection::Receive,
+                expected_min: 1,
+                got: 0,
+                ..
+            })
+        ));
+        let session = mgr.get_session("s1").expect("active session");
+        assert_eq!((session.send_seq, session.recv_seq), (0, 1));
 
-        // Try to send message with same or lower sequence number
-        // This should be rejected due to monotonic sequence requirement
-        let second_result = mgr.authenticate_message_valid_hmac(
-            "s1",
-            Direction::Receive,
-            b"duplicate-seq-message",
-            1002,
-            "trace-duplicate-seq",
-        );
-
-        // Should enforce strict monotonicity
-        match second_result {
-            Ok(_) => {
-                // If it succeeds, verify sequence advanced properly
-                let session = mgr.get_session("s1").expect("session exists");
-                assert!(session.recv_seq > 1);
-            }
-            Err(SessionError::SequenceViolation { .. }) => (), // Expected
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
+        let reply = sign_msg(&mgr, "s1", send, 0, "reply");
+        mgr.process_message("s1", send, 0, "reply", &reply, 1_000_003, "reply")
+            .expect("independent send sequence");
+        let next = sign_msg(&mgr, "s1", receive, 1, "second");
+        mgr.process_message("s1", receive, 1, "second", &next, 1_000_004, "next")
+            .expect("next receive");
+        let session = mgr.get_session("s1").expect("active session");
+        assert_eq!((session.send_seq, session.recv_seq), (1, 2));
     }
 
     #[test]
@@ -5626,81 +5630,50 @@ mod session_auth_boundary_negative_tests {
         }
     }
 
-    /// Negative test: HMAC timing attacks and constant-time verification
+    /// Exercise both outcomes on matching transcripts. The optional time ratio
+    /// is a coarse regression check on the whole operation.
     #[test]
     fn negative_hmac_timing_attacks_constant_time() {
         let mut mgr = malicious_manager();
-        mgr.create_session("timing-session", b"timing-handshake", 1000, "timing-setup")
-            .unwrap();
+        let sid = "timing-session";
+        establish_test_session(&mut mgr, sid);
+        let direction = MessageDirection::Receive;
+        let mut valid = std::time::Duration::ZERO;
+        let mut invalid = std::time::Duration::ZERO;
+        for sequence in 0..100 {
+            let payload = format!("timing-payload-{sequence}");
+            let timestamp = 1_000_001 + sequence;
+            let mac = sign_msg(&mgr, sid, direction, sequence, &payload);
+            let mut corrupted = mac;
+            corrupted[0] ^= 0xff;
 
-        // Generate a comparison HMAC for timing measurement.
-        let payload = b"timing-test-payload";
-
-        // Derive the epoch-scoped key for HMAC computation.
-        let signing_key = derive_epoch_key(&mgr.root_secret, mgr.epoch, SESSION_AUTH_DOMAIN);
-
-        let mut mac = HmacSha256::new_from_slice(signing_key.as_bytes()).unwrap();
-        mac.update(MESSAGE_HMAC_PREFIX);
-        mac.update(payload);
-        mac.update(&1u64.to_le_bytes()); // sequence number
-        let legitimate_hmac = mac.finalize().into_bytes();
-
-        // Test timing consistency across valid vs invalid HMACs
-        let mut valid_timings = Vec::new();
-        let mut invalid_timings = Vec::new();
-
-        for i in 0..100 {
-            let test_payload = format!("timing-payload-{}", i).into_bytes();
-
-            // Valid HMAC timing
+            // Rejecting the bad tag must leave the same sequence available.
             let start = std::time::Instant::now();
-            let _result = mgr.authenticate_message(
-                "timing-session",
-                Direction::Receive,
-                &test_payload,
-                &legitimate_hmac,
-                1100 + i,
-                &format!("valid-timing-{}", i),
+            let rejected = mgr.process_message(
+                sid, direction, sequence, &payload, &corrupted, timestamp, "timing",
             );
-            valid_timings.push(start.elapsed());
-
-            // Invalid HMAC timing (flip first byte)
-            let mut invalid_hmac = legitimate_hmac.clone();
-            invalid_hmac[0] ^= 0xFF;
+            invalid += start.elapsed();
+            assert!(matches!(rejected, Err(SessionError::AuthFailed { .. })));
+            assert_eq!(mgr.get_session(sid).unwrap().recv_seq, sequence);
 
             let start = std::time::Instant::now();
-            let _result = mgr.authenticate_message(
-                "timing-session",
-                Direction::Receive,
-                &test_payload,
-                &invalid_hmac,
-                1200 + i,
-                &format!("invalid-timing-{}", i),
+            let accepted = mgr.process_message(
+                sid, direction, sequence, &payload, &mac, timestamp, "timing",
             );
-            invalid_timings.push(start.elapsed());
+            valid += start.elapsed();
+            let message = accepted.expect("authentic transcript");
+            assert_eq!(message.sequence, sequence);
+            assert_eq!(message.verified_mac, mac);
+            assert_eq!(mgr.get_session(sid).unwrap().recv_seq, sequence + 1);
         }
-
-        // Timing difference should be minimal (constant-time verification)
-        if valid_timings.len() > 1 && invalid_timings.len() > 1 {
-            let avg_valid: f64 = valid_timings
-                .iter()
-                .map(|d| d.as_nanos() as f64)
-                .sum::<f64>()
-                / valid_timings.len() as f64;
-            let avg_invalid: f64 = invalid_timings
-                .iter()
-                .map(|d| d.as_nanos() as f64)
-                .sum::<f64>()
-                / invalid_timings.len() as f64;
-
+        if crate::testing::timing_assertions_enabled() {
+            let avg_valid = valid.as_nanos() as f64 / 100.0;
+            let avg_invalid = invalid.as_nanos() as f64 / 100.0;
             let timing_ratio = avg_valid.max(avg_invalid) / avg_valid.min(avg_invalid).max(1.0);
-            if crate::testing::timing_assertions_enabled() {
-                assert!(
-                    timing_ratio < 5.0,
-                    "HMAC verification timing variance too high: {}",
-                    timing_ratio
-                );
-            }
+            assert!(
+                timing_ratio < 5.0,
+                "HMAC verification timing variance too high: {timing_ratio}"
+            );
         }
     }
 
@@ -6290,15 +6263,12 @@ mod session_auth_boundary_negative_tests {
     // Negative-path hardening tests targeting specific vulnerability patterns
     #[test]
     fn negative_ct_eq_bytes_timing_attack_resistance_handshake_mac() {
-        // Verify handshake MAC verification uses ct_eq_bytes for timing attack resistance
         let mut mgr = default_manager();
+        let mut other = default_manager();
         let rs = test_root_secret();
         let epoch = test_epoch();
 
-        // Create valid handshake MAC.
-        // bd-o776s: the handshake MAC binds the session_id, so it must be signed
-        // for the SAME id that result1 establishes ("sess-timing-1"); the original
-        // "sess-timing" never matched and made the valid path fail closed.
+        // Keep the entire signed transcript identical on two fresh managers.
         let valid_mac = sign_handshake(
             "sess-timing-1",
             "client",
@@ -6314,42 +6284,37 @@ mod session_auth_boundary_negative_tests {
         let mut invalid_mac = valid_mac;
         invalid_mac[SIGNATURE_LEN - 1] ^= 0x01;
 
-        // Both verifications should take similar time - no early termination on first byte mismatch
         let start1 = std::time::Instant::now();
-        // Collapse to a bool at the call site so the &mut mgr borrow ends before the next call.
-        let result1_ok = mgr
-            .establish_session(
-                "sess-timing-1".into(),
-                "client".into(),
-                "server".into(),
-                "enc-key".into(),
-                "sign-key".into(),
-                1000,
-                "trace-1".into(),
-                valid_mac,
-            )
-            .is_ok();
+        let result1 = mgr.establish_session(
+            "sess-timing-1".into(),
+            "client".into(),
+            "server".into(),
+            "enc-key".into(),
+            "sign-key".into(),
+            1000,
+            "trace-1".into(),
+            valid_mac,
+        );
         let duration1 = start1.elapsed();
 
         let start2 = std::time::Instant::now();
-        let result2_err = mgr
-            .establish_session(
-                "sess-timing-2".into(),
-                "client".into(),
-                "server".into(),
-                "enc-key".into(),
-                "sign-key".into(),
-                1000,
-                "trace-2".into(),
-                invalid_mac,
-            )
-            .is_err();
+        let result2 = other.establish_session(
+            "sess-timing-1".into(),
+            "client".into(),
+            "server".into(),
+            "enc-key".into(),
+            "sign-key".into(),
+            1000,
+            "trace-1".into(),
+            invalid_mac,
+        );
         let duration2 = start2.elapsed();
 
-        assert!(result1_ok);
-        assert!(result2_err);
+        result1.expect("valid handshake");
+        assert!(matches!(result2, Err(SessionError::AuthFailed { .. })));
+        assert!(other.get_session("sess-timing-1").is_none());
 
-        // Timing ratio should be reasonable (not 100x different like with ==)
+        // This is a coarse check on establishment including state updates.
         let ratio = duration1.as_nanos() as f64 / duration2.as_nanos().max(1) as f64;
         if crate::testing::timing_assertions_enabled() {
             assert!(
@@ -6362,9 +6327,10 @@ mod session_auth_boundary_negative_tests {
 
     #[test]
     fn negative_ct_eq_bytes_timing_attack_resistance_message_mac() {
-        // Verify message MAC verification uses ct_eq_bytes for timing attack resistance
         let mut mgr = default_manager();
+        let mut other = default_manager();
         establish_test_session(&mut mgr, "sess-msg-timing");
+        establish_test_session(&mut other, "sess-msg-timing");
 
         let valid_mac = sign_msg(
             &mgr,
@@ -6378,7 +6344,7 @@ mod session_auth_boundary_negative_tests {
         let mut invalid_mac = valid_mac;
         invalid_mac[0] ^= 0xFF;
 
-        // Both should take constant time regardless of where difference occurs
+        // Both sessions start at sequence zero with the same handshake.
         let start1 = std::time::Instant::now();
         let result1 = mgr.process_message(
             "sess-msg-timing",
@@ -6386,25 +6352,27 @@ mod session_auth_boundary_negative_tests {
             0,
             "payload-hash",
             &valid_mac,
-            2000,
-            "trace-valid",
+            1_000_001,
+            "trace-timing",
         );
         let duration1 = start1.elapsed();
 
         let start2 = std::time::Instant::now();
-        let result2 = mgr.process_message(
+        let result2 = other.process_message(
             "sess-msg-timing",
             MessageDirection::Send,
-            0, // Same sequence (will fail for other reasons after MAC check)
-            "payload-hash-different",
+            0,
+            "payload-hash",
             &invalid_mac,
-            2001,
-            "trace-invalid",
+            1_000_001,
+            "trace-timing",
         );
         let duration2 = start2.elapsed();
 
-        assert!(result1.is_ok());
-        assert!(result2.is_err());
+        assert_eq!(result1.expect("valid message").verified_mac, valid_mac);
+        assert!(matches!(result2, Err(SessionError::AuthFailed { .. })));
+        assert_eq!(mgr.get_session("sess-msg-timing").unwrap().send_seq, 1);
+        assert_eq!(other.get_session("sess-msg-timing").unwrap().send_seq, 0);
 
         // Verify no massive timing difference due to early MAC comparison termination
         let ratio = duration1.as_nanos() as f64 / duration2.as_nanos().max(1) as f64;
