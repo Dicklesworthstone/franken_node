@@ -524,6 +524,11 @@ pub(crate) struct TrustQuarantineCliReport<'a> {
     pub(crate) artifact: &'a str,
     pub(crate) affected_cards: usize,
     pub(crate) fleet_incident_id: &'a str,
+    pub(crate) transport: &'static str,
+    pub(crate) live_control_plane: bool,
+    pub(crate) activated_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) control_plane_url: Option<&'a str>,
     pub(crate) cards: &'a [TrustCard],
 }
 

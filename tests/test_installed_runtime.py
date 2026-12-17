@@ -1,5 +1,7 @@
 """Exercise install, execution, replay and comparison with real release executables."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -10,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import tomllib
 
 import pytest
@@ -114,6 +117,14 @@ def test_offline_release_first_run_and_receipt(tmp_path, packaged_runtime):
     assert saved["exit_code"] == 0
 
 
+def cli_environment(owner, tmp_path):
+    return {
+        "HOME": str(owner), "XDG_STATE_HOME": str(owner / "state"),
+        "XDG_CONFIG_HOME": str(owner / "config"), "XDG_CACHE_HOME": str(owner / "cache"),
+        "TMPDIR": str(tmp_path), "PATH": os.environ["PATH"],
+    }
+
+
 @pytest.fixture
 def project_cli(tmp_path):
     binary = release_binary("release-perf")
@@ -122,17 +133,13 @@ def project_cli(tmp_path):
     for folder in (project, home):
         folder.mkdir(mode=0o700)
 
-    def invoke(*args, expected=True, cwd=project, owner=home):
+    def invoke(*args, expected=True, cwd=project, owner=home, config=None, human=False):
         result = subprocess.run(
-            [binary, *args, "--json"], cwd=cwd, text=True, capture_output=True, timeout=60,
-            env={
-                "HOME": str(owner), "XDG_STATE_HOME": str(owner / "state"),
-                "XDG_CONFIG_HOME": str(owner / "config"), "XDG_CACHE_HOME": str(owner / "cache"),
-                "TMPDIR": str(tmp_path), "PATH": os.environ["PATH"],
-            },
+            [binary, *args, *([] if human else ["--json"])], cwd=cwd, text=True,
+            capture_output=True, timeout=60, env=cli_environment(owner, tmp_path) | (config or {}),
         )
         assert (result.returncode == 0) is expected, result.stdout[:800] + result.stderr[:800]
-        return json.loads(result.stdout)
+        return result.stdout if human else json.loads(result.stdout)
 
     return project, home, invoke
 
@@ -316,10 +323,7 @@ def test_frozen_package_graph_binds_entry_dependency_and_selection(native_projec
             assert review() == reviewed
 
 
-def test_signed_trust_decisions_control_later_native_runs(native_project):
-    from scripts.check_signed_receipt import verify_receipt_chain
-
-    project, _, invoke = native_project
+def invoice_application(project, invoke):
     package = project / "node_modules/price-book"
     package.mkdir(parents=True)
     (project / "package.json").write_text(json.dumps({
@@ -333,7 +337,8 @@ def test_signed_trust_decisions_control_later_native_runs(native_project):
     (project / "index.js").write_text("console.log('Invoice total',require('price-book')*3);\n")
     extension = "npm:price-book"
     execution_receipts = project / ".franken-node/state/execution-receipts"
-    public = bytes.fromhex((project / ".franken-node/keys/receipt-signing.pub").read_text())
+    scan = invoke("trust", "scan", ".")
+    assert scan["created_cards"] == 1 and scan["items"][0]["extension_id"] == extension
 
     def run(denied_by=None):
         before = set(execution_receipts.rglob("*.json"))
@@ -361,13 +366,29 @@ def test_signed_trust_decisions_control_later_native_runs(native_project):
                 for v in report["verdict"]["violations"]
             ] == [(denied_by, extension, "price-book")]
 
-    def digest(value):
-        payload = json.dumps(
-            value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
-        ).encode()
-        return hashlib.sha256(
-            b"decision_receipt_hash_v1:" + len(payload).to_bytes(8, "little") + payload
-        ).hexdigest()
+    return extension, run
+
+
+def canonical_json(value):
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+    ).encode()
+
+
+def framed(payload):
+    return len(payload).to_bytes(8, "little") + payload
+
+
+def decision_hash(value):
+    return hashlib.sha256(b"decision_receipt_hash_v1:" + framed(canonical_json(value))).hexdigest()
+
+
+def test_signed_trust_decisions_control_later_native_runs(native_project):
+    from scripts.check_signed_receipt import verify_receipt_chain
+
+    project, _, invoke = native_project
+    extension, run = invoice_application(project, invoke)
+    public = bytes.fromhex((project / ".franken-node/keys/receipt-signing.pub").read_text())
 
     def exported(name, action):
         rows = json.loads((project / name).read_bytes())
@@ -377,8 +398,6 @@ def test_signed_trust_decisions_control_later_native_runs(native_project):
         assert signed["decision"] == "approved"
         return signed
 
-    scan = invoke("trust", "scan", ".")
-    assert scan["created_cards"] == 1 and scan["items"][0]["extension_id"] == extension
     run()
     quarantine = invoke(
         "trust", "quarantine", "--artifact", extension, "--receipt-out", "quarantine.json",
@@ -408,13 +427,212 @@ def test_signed_trust_decisions_control_later_native_runs(native_project):
         (revoked_receipt, {"command": "trust.revoke", "extension_id": extension},
          revoked, "trust-card:sha256:" + revoked["card_hash"]),
     ]:
-        assert hmac.compare_digest(signed["input_hash"], digest(request)), request
-        assert hmac.compare_digest(signed["output_hash"], digest(result)), request
+        assert hmac.compare_digest(signed["input_hash"], decision_hash(request)), request
+        assert hmac.compare_digest(signed["output_hash"], decision_hash(result)), request
         primary, ledger = signed["evidence_refs"]
         assert primary == evidence
         assert ledger.startswith("ledger:sha256:")
         assert len(bytes.fromhex(ledger.removeprefix("ledger:sha256:"))) == 32
     assert quarantine_receipt["evidence_refs"][1] != revoked_receipt["evidence_refs"][1]
+
+
+@contextmanager
+def fleet_coordinator(tmp_path, project, owner):
+    """Run an isolated coordinator and retain its own request log across shutdown."""
+    token = project / ".franken-node/keys/fleet-control-plane.token"
+    events = tmp_path / "coordinator.jsonl"
+    errors = tmp_path / "coordinator.stderr"
+    with events.open("xb") as stdout, errors.open("xb") as stderr:
+        server = subprocess.Popen(
+            [release_binary("release-perf"), "fleet", "serve", "--bind", "127.0.0.1:0",
+             "--token-file", token, "--generate-token", "--json"],
+            cwd=project, env=cli_environment(owner, tmp_path), stdout=stdout, stderr=stderr,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while b"\n" not in events.read_bytes():
+                assert server.poll() is None and time.monotonic() < deadline, errors.read_text()
+                time.sleep(0.02)
+            ready = json.loads(events.read_bytes().splitlines()[0])
+            assert ready["event_code"] == "FLEET_HTTP_LISTENING"
+            assert ready["token_generated"] and ready["bound_addr"].startswith("127.0.0.1:")
+            if os.name == "posix":
+                assert token.stat().st_mode & 0o777 == 0o600
+            yield {
+                "FRANKEN_NODE_FLEET_CONTROL_PLANE_URL": "http://" + ready["bound_addr"],
+                "FRANKEN_NODE_FLEET_CONTROL_PLANE_TOKEN_PATH": str(token),
+                "FRANKEN_NODE_FLEET_CONVERGENCE_TIMEOUT_SECONDS": "15",
+            }, events
+        finally:
+            if server.poll() is None:
+                server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=5)
+                raise
+
+
+def verify_fleet_release(report, incident, public):
+    """Reconstruct both signed messages using only the wire fields and operator key."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    def fields(*values):
+        return b"".join(framed(value.encode()) for value in values)
+
+    def verify(signature, scope, payload):
+        assert hmac.compare_digest(signature["algorithm"], "ed25519")
+        assert hmac.compare_digest(signature["public_key_hex"], public.hex())
+        assert hmac.compare_digest(signature["trust_scope"], "fleet_" + scope)
+        domain = f"fleet_{scope}_receipt_payload_v1:".encode()
+        digest = hashlib.sha256(domain + framed(payload)).hexdigest()
+        assert hmac.compare_digest(signature["signed_payload_sha256"], digest)
+        key = Ed25519PublicKey.from_public_bytes(public)
+        key.verify(bytes.fromhex(signature["signature_hex"]), payload)
+
+    action = report["action"]
+    operation = action["operation_id"]
+    assert action["success"] and action["action_type"] == "release"
+    receipt = action["receipt"]
+    assert receipt["operation_id"] == operation and receipt["zone_id"] == "all"
+    assert receipt["issuer"] == "cli-fleet-operator"
+    decision = receipt["decision_payload"]
+    assert decision == {
+        "action_type": "release", "incident_id": incident, "scope": {"zone_id": "all"},
+        "reason": "manual release via fleet CLI", "event_code": "FLEET-004",
+    }
+    # Optional extension absent, incident present, then no tenant, node count or severity.
+    body = (fields("release") + b"\x00\x01" + fields(incident, "all") + b"\x00\x00\x00"
+            + fields(decision["reason"], decision["event_code"]))
+    claim = fields(operation, receipt["issuer"], "all", receipt["issued_at"]) + body
+    assert receipt["payload_hash"] == hashlib.sha256(b"fleet_receipt_v1:" + claim).hexdigest()
+    header = fields(operation, receipt["receipt_id"], receipt["issuer"], receipt["issued_at"],
+                    "all", receipt["payload_hash"])
+    verify(receipt["signature"], "decision", b"franken_node_fleet_decision_receipt_v1:" + header + body)
+    convergence = report["convergence_receipt"].copy()
+    signature = convergence.pop("signature")
+    verify(signature, "convergence", canonical_json(convergence))
+    assert convergence["operation_id"] == operation
+    assert convergence["verdict"] == "converged" and not convergence["timed_out"]
+    assert convergence["convergence"] == action["convergence"]
+    assert action["convergence"]["total_nodes"] == action["convergence"]["converged_nodes"] == 1
+
+
+def test_live_fleet_quarantine_and_release_control_member_execution(native_project, tmp_path):
+    from scripts.check_signed_receipt import verify_receipt_chain
+
+    member, _, invoke = native_project
+    coordinator, issuer = tmp_path / "coordinator", tmp_path / "issuer"
+    server_home, issuer_home = tmp_path / "server home", tmp_path / "issuer home"
+    for folder, owner in ((coordinator, server_home), (issuer, issuer_home)):
+        folder.mkdir(mode=0o700)
+        owner.mkdir(mode=0o700)
+        invoke("init", "--profile", "balanced", "--out-dir", ".", cwd=folder, owner=owner)
+
+    def issue(*args, **kwargs):
+        return invoke(*args, cwd=issuer, owner=issuer_home, **kwargs)
+
+    extension, run = invoice_application(member, invoke)
+    invoice_application(issuer, issue)
+    public = bytes.fromhex((issuer / ".franken-node/keys/receipt-signing.pub").read_text())
+    quarantine = ("trust", "quarantine", "--artifact", extension)
+    agent = ("fleet", "agent", "--once", "--node-id", "worker-12", "--zone", "prod")
+    status = ("fleet", "status", "--zone", "all")
+    with fleet_coordinator(tmp_path, coordinator, server_home) as (config, events):
+        url = config["FRANKEN_NODE_FLEET_CONTROL_PLANE_URL"]
+        wrong = issuer_home / "wrong-token"
+        wrong.write_text("e1" * 32)
+        wrong.chmod(0o600)
+        denied = issue(
+            *quarantine, "--receipt-out", "denied.json", expected=False,
+            config=config | {"FRANKEN_NODE_FLEET_CONTROL_PLANE_TOKEN_PATH": str(wrong)},
+        )
+        assert "HTTP 401" in denied["error"] and not (issuer / "denied.json").exists()
+        assert not issue("trust", "card", extension)["active_quarantine"]
+        assert issue(*status, config=config)["state"]["actions"] == []
+        unsafe = invoke(
+            *agent, config=config | {"XDG_STATE_HOME": str(member / "state")}, expected=False,
+        )
+        assert "must remain outside guest filesystem root" in unsafe["error"]
+        run()
+        initial = invoke(*agent, config=config)
+        assert initial["actions_processed"] == 0 and initial["live_control_plane"]
+        published = issue(*quarantine, "--receipt-out", "decision.json", config=config)
+        incident = published["fleet_incident_id"]
+        chain = json.loads((issuer / "decision.json").read_bytes())
+        verify_receipt_chain(chain, public)
+        [signed] = chain
+        assert signed["action_name"] == "quarantine" and signed["decision"] == "approved"
+        pending = issue(*status, config=config)
+        [active] = pending["active_incidents"]
+        assert active["target_id"] == extension and active["incident_id"] == incident
+        assert active["convergence"]["converged_nodes"] == 0 and not pending["stale_nodes"]
+        assert not invoke("trust", "card", extension)["active_quarantine"]
+        applied = invoke(*agent, config=config)
+        assert applied["actions_processed"] == 1 and "inc-" + applied["last_action_id"] == incident
+        assert applied["native_session_drain"]["applied_actions"]["action_count"] == 1
+        assert invoke("trust", "card", extension)["active_quarantine"]
+        run("quarantined")
+
+        # Release waits for agent acknowledgement. Drive the real agent until
+        # the publication arrives without relying on process startup order.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            release = pool.submit(
+                issue, "fleet", "release", "--zone", "all", "--incident", incident, config=config,
+            )
+            deadline = time.monotonic() + 20
+            while True:
+                checkpoint = invoke(*agent, config=config)
+                # Each --once process observes the full history. A second
+                # observation of just the quarantine cannot confirm release.
+                count = checkpoint["native_session_drain"]["applied_actions"]["action_count"]
+                if count == 2 or release.done():
+                    break
+                assert time.monotonic() < deadline, "release publication did not reach the agent"
+                time.sleep(0.05)
+            released = release.result(timeout=20)
+        verify_fleet_release(released, incident, public)
+        assert checkpoint["actions_processed"] == 2
+        assert checkpoint["last_action_id"] == released["action"]["operation_id"]
+        assert checkpoint["native_session_drain"]["applied_actions"]["action_count"] == 2
+        assert not invoke("trust", "card", extension)["active_quarantine"]
+        run()
+        settled = issue(*status, config=config)
+        assert settled["active_incidents"] == [] and settled["status"]["active_quarantines"] == 0
+        [node] = settled["state"]["nodes"]
+        assert (node["node_id"], node["zone_id"]) == ("worker-12", "prod")
+        assert node["applied_actions"] == checkpoint["native_session_drain"]["applied_actions"]
+        human = issue(*quarantine, config=config, human=True)
+
+    # Read the coordinator's durable store after stopping the network service.
+    local = invoke(*status, cwd=coordinator, owner=server_home)
+    assert local["transport"] == "file" and not local["live_control_plane"]
+    assert local["state"]["actions"][:2] == settled["state"]["actions"]
+    [latest] = local["active_incidents"]
+    assert latest["incident_id"] != incident and latest["target_id"] == extension
+    assert f"http-transport incident={latest['incident_id']}" in human
+    assert f"transport=http live_control_plane=true control_plane_url={url}" in human
+    assert "another fleet agent" not in unsafe["error"]
+    for report in (published, pending, released, settled):
+        assert report["transport"] == "http" and report["live_control_plane"] is True
+        assert report["activated_source"] == "http_control_plane_live"
+        assert report["control_plane_url"] == url
+    request = {"command": "trust.quarantine", "artifact": extension}
+    assert hmac.compare_digest(signed["input_hash"], decision_hash(request))
+    assert hmac.compare_digest(signed["output_hash"], decision_hash(published))
+    primary, ledger = signed["evidence_refs"]
+    assert primary == "fleet-incident:" + incident and ledger.startswith("ledger:sha256:")
+    requests = [
+        (row["method"], row["path"], row["status"])
+        for row in map(json.loads, events.read_bytes().splitlines())
+        if row["event_code"] == "FLEET_HTTP_REQUEST"
+    ]
+    assert ("GET", "/v2/fleet/nodes", 401) in requests
+    snapshot = [("GET", f"/v2/fleet/{part}", 200) for part in ("health", "nodes", "state")]
+    publish = ("POST", "/v2/fleet/actions", 201)
+    assert requests.count(publish) == 3
+    assert requests[-7:] == snapshot + snapshot + [publish]
 
 
 def test_authenticated_replay_uses_recorded_source_io_and_policy(native_project, tmp_path):

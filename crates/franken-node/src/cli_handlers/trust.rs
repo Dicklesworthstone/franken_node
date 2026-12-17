@@ -1807,10 +1807,10 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                     Ok(updates) => updates,
                     Err(err) => return trust_fail("trust.quarantine", args.json, err),
                 };
-            let fleet_incident_id =
+            let (fleet_incident_id, transport, control_plane_url) =
                 match append_trust_quarantine_action(Path::new("."), &args.artifact, updates.len())
                 {
-                    Ok(id) => id,
+                    Ok(publication) => publication,
                     Err(err) => return trust_fail("trust.quarantine", args.json, err),
                 };
             if let Err(err) = persist_trust_card_cli_registry(&state) {
@@ -1824,6 +1824,10 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                     "action": "quarantine",
                     "artifact": args.artifact,
                     "fleet_incident_id": fleet_incident_id,
+                    "transport": transport.label(),
+                    "live_control_plane": transport.live(),
+                    "activated_source": transport.activated_source(),
+                    "control_plane_url": control_plane_url,
                     "affected_extensions": updates
                         .iter()
                         .map(|card| card.extension.extension_id.clone())
@@ -1836,6 +1840,10 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
                 artifact: args.artifact.as_str(),
                 affected_cards: updates.len(),
                 fleet_incident_id: fleet_incident_id.as_str(),
+                transport: transport.label(),
+                live_control_plane: transport.live(),
+                activated_source: transport.activated_source(),
+                control_plane_url: control_plane_url.as_deref(),
                 cards: &updates,
             };
             if let Some(ref ctx) = receipt_export_ctx
@@ -1857,10 +1865,16 @@ pub(crate) fn dispatch_trust_command(sub: TrustCommand) -> Result<()> {
             }
             emit_json_or_human(&report, args.json, || {
                 format!(
-                    "quarantine applied: artifact={} affected_cards={}\nfile-transport incident={}\ntransport=file live_control_plane=false\n{}",
+                    "quarantine applied: artifact={} affected_cards={}\n{}-transport incident={}\ntransport={} live_control_plane={}{}\n{}",
                     report.artifact,
                     report.affected_cards,
+                    report.transport,
                     report.fleet_incident_id,
+                    report.transport,
+                    report.live_control_plane,
+                    report
+                        .control_plane_url
+                        .map_or_else(String::new, |url| format!(" control_plane_url={url}")),
                     render_trust_card_list(&updates)
                 )
             })?;

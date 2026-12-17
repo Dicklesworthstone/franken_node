@@ -3208,6 +3208,8 @@ fn trust_quarantine_supports_sha256_artifact_scope() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("quarantine applied: artifact=sha256:deadbeef"));
     assert!(stdout.contains("affected_cards=2"));
+    assert!(stdout.contains("file-transport incident=inc-fleet-op-quarantine-"));
+    assert!(stdout.contains("transport=file live_control_plane=false"));
     assert!(stdout.contains("npm:@acme/auth-guard"));
     assert!(stdout.contains("npm:@beta/telemetry-bridge"));
 
@@ -3234,6 +3236,10 @@ fn trust_quarantine_supports_sha256_artifact_scope() {
     assert_eq!(payload["command"], "trust.quarantine");
     assert_eq!(payload["artifact"], "sha256:deadbeef");
     assert_eq!(payload["affected_cards"], 2);
+    assert_eq!(payload["transport"], "file");
+    assert_eq!(payload["live_control_plane"], false);
+    assert_eq!(payload["activated_source"], "file_transport_not_live");
+    assert!(payload.get("control_plane_url").is_none());
     let json_stdout = String::from_utf8_lossy(&json_output.stdout);
     assert!(
         !json_stdout.contains("quarantine applied:"),
@@ -3880,6 +3886,10 @@ fn trust_quarantine_receipt_export_uses_env_signing_key() {
     assert_eq!(entry.decision_kind, DecisionKind::Quarantine);
     assert_eq!(entry.decision_id, format!("trust-quarantine:{incident}"));
     assert_eq!(entry.payload["artifact"], report["artifact"]);
+    assert_eq!(entry.payload["transport"], "file");
+    assert_eq!(entry.payload["live_control_plane"], false);
+    assert_eq!(entry.payload["activated_source"], "file_transport_not_live");
+    assert_eq!(entry.payload.get("control_plane_url"), Some(&Value::Null));
     let evidence = [
         format!("fleet-incident:{incident}"),
         format!("ledger:sha256:{}", evidence_entry_hash_hex(&entry)),

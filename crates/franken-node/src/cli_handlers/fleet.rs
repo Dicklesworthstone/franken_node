@@ -86,6 +86,15 @@ pub(crate) struct LoadedFleetState {
     pub(crate) control_plane_url: Option<String>,
 }
 
+impl LoadedFleetState {
+    fn same_scope(&self, other: &Self) -> bool {
+        self.transport_kind == other.transport_kind
+            && self.control_plane_url == other.control_plane_url
+            && self.state_dir == other.state_dir
+            && self.convergence_timeout_seconds == other.convergence_timeout_seconds
+    }
+}
+
 pub(crate) const FLEET_CLI_STATUS_SCHEMA_VERSION: &str = "franken-node/fleet-status-cli/v1";
 pub(crate) const FLEET_CLI_DESCRIBE_SCHEMA_VERSION: &str = "franken-node/fleet-describe-cli/v1";
 pub(crate) const FLEET_CLI_ACTION_SCHEMA_VERSION: &str = "franken-node/fleet-action-cli/v1";
@@ -341,18 +350,6 @@ impl FleetTransportHandle {
             Self::Durable(_) => None,
             #[cfg(feature = "http-client")]
             Self::Http(transport) => Some(transport.url().as_str().to_string()),
-        }
-    }
-
-    pub(crate) fn list_stale_nodes(
-        &self,
-        now: DateTime<Utc>,
-        staleness_threshold: Duration,
-    ) -> std::result::Result<Vec<PersistedNodeStatus>, FleetTransportError> {
-        match self {
-            Self::Durable(transport) => transport.list_stale_nodes(now, staleness_threshold),
-            #[cfg(feature = "http-client")]
-            Self::Http(transport) => transport.list_stale_nodes(now, staleness_threshold),
         }
     }
 }
@@ -921,17 +918,40 @@ pub(crate) fn count_active_fleet_revocations(
     u32::try_from(active_revocations).unwrap_or(u32::MAX)
 }
 
-pub(crate) fn load_fleet_state(project_root: &Path) -> Result<LoadedFleetState> {
+fn stale_snapshot_nodes(
+    state: &FleetSharedState,
+    now: DateTime<Utc>,
+    threshold: Duration,
+) -> Result<Vec<PersistedNodeStatus>> {
+    let threshold = chrono::TimeDelta::from_std(threshold)
+        .map_err(|err| FleetTransportError::stale_state(format!("invalid threshold: {err}")))?;
+    let mut stale: Vec<_> = state
+        .nodes
+        .iter()
+        .filter(|node| now.signed_duration_since(node.last_seen) >= threshold)
+        .cloned()
+        .collect();
+    stale.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+    Ok(stale)
+}
+
+// Keep the authenticated handle for any publication based on this read.
+// Resolving the config twice could send an action to a different store.
+fn load_fleet_state(project_root: &Path) -> Result<(LoadedFleetState, FleetTransportHandle)> {
     let (convergence_timeout_seconds, state_dir, transport) = open_fleet_transport(project_root)?;
     let state = transport
         .read_shared_state()
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-    let stale_nodes = transport
-        .list_stale_nodes(Utc::now(), Duration::from_secs(convergence_timeout_seconds))
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    // Both stores return actions and validated node checkpoints together.
+    // A second node read could cross a heartbeat or an application commit.
+    let stale_nodes = stale_snapshot_nodes(
+        &state,
+        Utc::now(),
+        Duration::from_secs(convergence_timeout_seconds),
+    )?;
     let active_incidents = derive_active_fleet_incidents(&state, &stale_nodes);
 
-    Ok(LoadedFleetState {
+    let loaded = LoadedFleetState {
         state_dir,
         convergence_timeout_seconds,
         state,
@@ -939,7 +959,8 @@ pub(crate) fn load_fleet_state(project_root: &Path) -> Result<LoadedFleetState> 
         active_incidents,
         transport_kind: transport.kind(),
         control_plane_url: transport.control_plane_url(),
-    })
+    };
+    Ok((loaded, transport))
 }
 
 pub(crate) fn fleet_status_from_loaded_state(
@@ -1733,7 +1754,7 @@ pub(crate) fn fleet_status_report(
     project_root: &Path,
     requested_zone: &str,
 ) -> Result<FleetCliStatusReport> {
-    let loaded = load_fleet_state(project_root)?;
+    let (loaded, _) = load_fleet_state(project_root)?;
     let status = fleet_status_from_loaded_state(&loaded, requested_zone);
     Ok(FleetCliStatusReport {
         schema_version: FLEET_CLI_STATUS_SCHEMA_VERSION,
@@ -1755,7 +1776,7 @@ pub(crate) fn fleet_describe_report(
     node_id: &str,
     requested_zone: Option<&str>,
 ) -> Result<FleetCliNodeReport> {
-    let loaded = load_fleet_state(project_root)?;
+    let (loaded, _) = load_fleet_state(project_root)?;
     let matching_nodes = loaded.state.matching_nodes(node_id, requested_zone);
     let node = match matching_nodes.as_slice() {
         [] => {
@@ -1902,12 +1923,6 @@ pub(crate) fn wait_for_fleet_cli_convergence(
 )> {
     // Start with the command's first observation, before any republish, so a
     // disappearing node or truncated history cannot escape this attempt.
-    let initial_scope = (
-        loaded.transport_kind.label(),
-        loaded.control_plane_url.clone(),
-        loaded.state_dir.clone(),
-        loaded.convergence_timeout_seconds,
-    );
     let timeout = Duration::from_secs(loaded.convergence_timeout_seconds);
     let mut retained_actions = if require_native_drain {
         loaded.state.actions.clone()
@@ -1929,18 +1944,17 @@ pub(crate) fn wait_for_fleet_cli_convergence(
         None
     };
     let outcome = wait_until_fleet_converged_or_timeout(timeout, || {
-        loaded = load_fleet_state(project_root)
+        let (next, _) = load_fleet_state(project_root)
             .map_err(|err| FleetTransportError::stale_state(err.to_string()))?;
+        if !loaded.same_scope(&next) {
+            return Err(FleetTransportError::stale_state(if require_native_drain {
+                "fleet native drain reconciliation changed its transport, store, or convergence timeout"
+            } else {
+                "fleet reconciliation changed its transport, store, or convergence timeout"
+            }));
+        }
+        loaded = next;
         if require_native_drain {
-            if loaded.transport_kind.label() != initial_scope.0
-                || loaded.control_plane_url != initial_scope.1
-                || loaded.state_dir != initial_scope.2
-                || loaded.convergence_timeout_seconds != initial_scope.3
-            {
-                return Err(FleetTransportError::stale_state(
-                    "fleet native drain reconciliation changed its transport, store, or convergence timeout",
-                ));
-            }
             // A later release, compaction, or rewritten snapshot cannot erase
             // an obligation observed by this reconciliation attempt.
             if !loaded.state.actions.starts_with(&retained_actions) {
@@ -2057,15 +2071,21 @@ pub(crate) fn fleet_release_converged(
 
 pub(crate) fn wait_for_fleet_cli_release_convergence(
     project_root: &Path,
+    mut loaded: LoadedFleetState,
     zone_id: &str,
     incident_id: &str,
     release_action_id: &str,
 ) -> Result<(LoadedFleetState, bool, u64)> {
-    let mut loaded = load_fleet_state(project_root)?;
     let timeout = Duration::from_secs(loaded.convergence_timeout_seconds);
     let outcome = wait_until_fleet_converged_or_timeout(timeout, || {
-        loaded = load_fleet_state(project_root)
+        let (next, _) = load_fleet_state(project_root)
             .map_err(|err| FleetTransportError::stale_state(err.to_string()))?;
+        if !loaded.same_scope(&next) {
+            return Err(FleetTransportError::stale_state(
+                "fleet release changed its transport, store, or convergence timeout",
+            ));
+        }
+        loaded = next;
         Ok(fleet_release_converged(
             &loaded,
             zone_id,
@@ -2354,12 +2374,11 @@ pub(crate) fn append_trust_quarantine_action(
     project_root: &Path,
     artifact: &str,
     affected_cards: usize,
-) -> Result<String> {
-    let loaded = load_fleet_state(project_root)?;
+) -> Result<(String, FleetTransportKind, Option<String>)> {
     // The same transport fleet commands use: the local durable store, or the
     // live coordinator when `[fleet] control_plane_url` is configured, so a
     // quarantine issued on one node reaches every agent polling it.
-    let (_, _, mut transport) = open_fleet_transport(project_root)?;
+    let (loaded, mut transport) = load_fleet_state(project_root)?;
 
     let operation_id = fleet_operation_id("quarantine");
     let incident_id = format!("inc-{operation_id}");
@@ -2380,7 +2399,7 @@ pub(crate) fn append_trust_quarantine_action(
         })
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
 
-    Ok(incident_id)
+    Ok((incident_id, transport.kind(), loaded.control_plane_url))
 }
 
 #[derive(Debug, Clone)]
@@ -2688,7 +2707,7 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
             }
             let identity = fleet_cli_identity();
             let trace = fleet_cli_trace("trace-cli-fleet-release");
-            let loaded = match load_fleet_state(Path::new(".")) {
+            let (loaded, mut transport) = match load_fleet_state(Path::new(".")) {
                 Ok(loaded) => loaded,
                 Err(err) => return fleet_fail("fleet.release", args.json, err),
             };
@@ -2733,10 +2752,6 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
                 Ok(material) => material,
                 Err(err) => return fleet_fail("fleet.release", args.json, err),
             };
-            let (_, state_dir, mut transport) = match open_fleet_transport(Path::new(".")) {
-                Ok(transport) => transport,
-                Err(err) => return fleet_fail("fleet.release", args.json, err),
-            };
             let operation_id = fleet_operation_id("release");
             let release_emitted_at = Utc::now();
             let issued_at = release_emitted_at.to_rfc3339();
@@ -2751,9 +2766,11 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
             }) {
                 return fleet_fail("fleet.release", args.json, err.to_string());
             }
+            drop(transport);
             let (converged_state, timed_out, elapsed_ms) =
                 match wait_for_fleet_cli_release_convergence(
                     Path::new("."),
+                    loaded,
                     &incident.zone_id,
                     &incident.incident_id,
                     &operation_id,
@@ -2817,11 +2834,11 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
                 Ok(report) => report,
                 Err(err) => return fleet_fail("fleet.release", args.json, err),
             };
-            debug_assert_eq!(report.state_dir, state_dir);
+            let state_dir = &report.state_dir;
             // Fleet decisions are recorded beside the fleet state (the
             // project's `.franken-node/state/` for the default layout).
             let _ = record_trust_decision_evidence(
-                state_dir.parent().unwrap_or(&state_dir),
+                state_dir.parent().unwrap_or(state_dir),
                 &format!("fleet-release:{operation_id}"),
                 observability::evidence_ledger::DecisionKind::Release,
                 serde_json::json!({
@@ -2829,6 +2846,10 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
                     "operation_id": operation_id,
                     "incident_id": incident.incident_id,
                     "zone_id": incident.zone_id,
+                    "transport": report.transport,
+                    "live_control_plane": report.live_control_plane,
+                    "activated_source": report.activated_source,
+                    "control_plane_url": report.control_plane_url,
                     "trace_id": trace.trace_id,
                 }),
             );
@@ -2839,15 +2860,11 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
         FleetCommand::Reconcile(args) => {
             let identity = fleet_cli_identity();
             let trace = fleet_cli_trace("trace-cli-fleet-reconcile");
-            let loaded = match load_fleet_state(Path::new(".")) {
+            let (loaded, mut transport) = match load_fleet_state(Path::new(".")) {
                 Ok(loaded) => loaded,
                 Err(err) => return fleet_fail("fleet.reconcile", args.json, err),
             };
             if !loaded.stale_nodes.is_empty() && !loaded.active_incidents.is_empty() {
-                let (_, _, mut transport) = match open_fleet_transport(Path::new(".")) {
-                    Ok(transport) => transport,
-                    Err(err) => return fleet_fail("fleet.reconcile", args.json, err),
-                };
                 let republished_at = Utc::now();
                 for incident in &loaded.active_incidents {
                     if let Err(err) = transport.publish_action(&PersistedFleetActionRecord {
@@ -2867,6 +2884,7 @@ pub(crate) fn dispatch_fleet_command(sub: FleetCommand) -> Result<()> {
                 }
             }
 
+            drop(transport);
             let operation_id = fleet_operation_id("reconcile");
             let (converged_state, timed_out, elapsed_ms, native_drain) =
                 match wait_for_fleet_cli_convergence(
@@ -3136,6 +3154,93 @@ mod fleet_command_tests {
         );
         let incidents = derive_active_fleet_incidents(&state, &[]);
         assert_eq!(incidents[0].convergence.progress_pct, 100);
+    }
+
+    #[test]
+    fn fleet_snapshot_staleness_includes_exact_boundary_and_preserves_zone_identity() {
+        let now = DateTime::parse_from_rfc3339("2026-04-06T01:08:30Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let last_seen = now - chrono::TimeDelta::seconds(120);
+        let node = |zone: &str, id: &str, last_seen| PersistedNodeStatus {
+            zone_id: zone.to_string(),
+            node_id: id.to_string(),
+            last_seen,
+            quarantine_version: 0,
+            health: PersistedNodeHealth::Healthy,
+            applied_actions: None,
+            native_session_drain: None,
+        };
+        let mut state = FleetSharedState {
+            schema_version: control_plane::fleet_transport::FLEET_SHARED_STATE_SCHEMA.to_string(),
+            nodes: Vec::new(),
+            actions: Vec::new(),
+        };
+        let threshold = Duration::from_secs(120);
+        let empty = stale_snapshot_nodes(&state, now, threshold).expect("empty snapshot");
+        assert!(empty.is_empty());
+        assert!(stale_snapshot_nodes(&state, now, Duration::MAX).is_err());
+        state.nodes = vec![
+            node("dev", "worker-b", last_seen),
+            node(
+                "prod",
+                "worker-a",
+                last_seen - chrono::TimeDelta::seconds(1),
+            ),
+            node("prod", "worker-b", last_seen),
+            node(
+                "prod",
+                "worker-c",
+                last_seen + chrono::TimeDelta::nanoseconds(1),
+            ),
+            node("prod", "worker-d", now + chrono::TimeDelta::seconds(1)),
+        ];
+        let stale = stale_snapshot_nodes(&state, now, threshold).expect("stale nodes");
+        let identities: Vec<_> = stale
+            .iter()
+            .map(|node| (node.zone_id.as_str(), node.node_id.as_str()))
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("prod", "worker-a"),
+                ("dev", "worker-b"),
+                ("prod", "worker-b")
+            ]
+        );
+        assert_eq!(state.nodes.len(), 5);
+        assert_eq!(state.nodes[0].node_id, "worker-b");
+    }
+
+    #[test]
+    fn fleet_convergence_requires_the_same_store_and_timeout_across_polls() {
+        let initial = LoadedFleetState {
+            state_dir: PathBuf::from("fleet"),
+            convergence_timeout_seconds: 120,
+            state: FleetSharedState {
+                schema_version: control_plane::fleet_transport::FLEET_SHARED_STATE_SCHEMA
+                    .to_string(),
+                nodes: Vec::new(),
+                actions: Vec::new(),
+            },
+            stale_nodes: Vec::new(),
+            active_incidents: Vec::new(),
+            transport_kind: FleetTransportKind::Http,
+            control_plane_url: Some("http://127.0.0.1:8080".to_string()),
+        };
+        let mut next = initial.clone();
+        assert!(initial.same_scope(&next));
+        next.convergence_timeout_seconds = 121;
+        assert!(!initial.same_scope(&next));
+        next = initial.clone();
+        next.state_dir.push("another");
+        assert!(!initial.same_scope(&next));
+        next = initial.clone();
+        next.control_plane_url = Some("http://127.0.0.1:8081".to_string());
+        assert!(!initial.same_scope(&next));
+        next = initial.clone();
+        next.transport_kind = FleetTransportKind::File;
+        assert!(!initial.same_scope(&next));
     }
 
     #[test]

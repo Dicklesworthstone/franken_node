@@ -100,9 +100,14 @@
       "effects": "Read the durable state and demonstrate enforcement at an agent before and after release",
       "tests": [
         {"id": "fleet_agent_applies_quarantine_actions_to_local_registry"},
-        {"id": "fleet_agent_release_actions_clear_local_quarantine_state"}
+        {"id": "fleet_agent_release_actions_clear_local_quarantine_state"},
+        {
+          "id": "tests/test_installed_runtime::test_live_fleet_quarantine_and_release_control_member_execution",
+          "read_on": "2026-12-17",
+          "scope": "A live loopback coordinator refuses a bad token. Separate operator and member projects publish, enforce and release a dependency quarantine. Verify signatures against the operator key, execute the guest across transitions and reopen durable state after shutdown."
+        }
       ],
-      "gap": "Run fleet_cli_e2e with test-support and check both transitions with a live coordinator."
+      "gap": "Release-perf 845d4e09c applied both transitions but reported file transport on HTTP. Recheck the new report, receipt and coordinator request counts with a fresh binary and run fleet_cli_e2e with test-support."
     },
     {
       "id": "incident",

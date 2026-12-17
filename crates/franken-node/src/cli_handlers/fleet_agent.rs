@@ -1169,7 +1169,7 @@ pub(crate) fn run_fleet_agent(args: &FleetAgentArgs) -> Result<()> {
     #[cfg(feature = "engine")]
     let _native_agent_guard =
         ops::native_session_inventory::acquire_local_native_session_agent(Path::new("."))
-            .context("another fleet agent owns this project's native reconciliation")?;
+            .context("acquire fleet agent ownership for native reconciliation")?;
     let mut reconnect =
         FleetAgentReconnect::new(Duration::from_secs(resolved.reconnect_timeout_secs));
     let (_, _state_dir, mut transport) = loop {
