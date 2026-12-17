@@ -711,6 +711,69 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
     assert run("granted", access, allow=True) == "north,retail 0\n"
 
 
+@pytest.mark.parametrize("frozen", [False, True], ids=["disk", "frozen"])
+@pytest.mark.parametrize("failure", [False, True], ids=["settled", "throw"])
+def test_commonjs_jobs_wait_for_require_and_stop_on_first_failure(native_project, frozen, failure):
+    operator, owner, invoke = native_project
+    guest = operator / "checkout"
+    guest.mkdir()
+    (guest / "package.json").write_text('{"name":"checkout","type":"commonjs"}\n')
+    (guest / "tax.cjs").write_text("module.exports = 7;\n")
+    (guest / "prices.cjs").write_text("""
+        exports.price = 17;
+        process.nextTick(() => {
+            console.log("loaded", module.loaded, exports.price + require("./tax.cjs"));
+            if (exports.reject) throw new Error("account closed");
+        });
+        Promise.resolve().then(() => console.log("settled", module.loaded));
+    """)
+    entry = guest / "index.cjs"
+    entry.write_text("""
+        process.nextTick(() => console.log("entry", module.loaded));
+        try {
+            const prices = require("./prices.cjs");
+            console.log("returned", prices.price);
+            prices.price = 35;
+            prices.reject = %s;
+        } catch (error) {
+            console.log("caught", error.message);
+        }
+        process.nextTick(() => console.log("posted"));
+    """ % json.dumps(failure))
+    expected = "returned 17\nentry true\nloaded true 42\n"
+    if not failure:
+        expected += "posted\nsettled true\n"
+    node = subprocess.run(
+        ["node", entry.name], cwd=guest, text=True, capture_output=True,
+        env=cli_environment(owner, operator.parent), timeout=15,
+    )
+    assert node.returncode == int(failure), node.stderr
+    assert node.stdout == expected
+    assert ("account closed" in node.stderr) is failure
+
+    graph = invoke("verify", "source-graph", guest.name, entry.name)
+    assert {edge["specifier"] for edge in graph["edges"]} == {"./prices.cjs", "./tax.cjs"}
+    options = ("--frozen-modules", "--frozen-module-graph-hash", graph["input_hash"]) if frozen else ()
+    run = invoke(
+        "run", entry.relative_to(operator), "--config", "franken_node.toml",
+        "--runtime", "franken-engine", "--policy", "balanced", *options,
+        expected=not failure,
+        config={"FRANKEN_NODE_RUNTIME_FROZEN_MODULES": str(frozen).lower()},
+    )
+    assert run["dispatch"]["used_fallback_runtime"] is False
+    assert run["dispatch"]["captured_output"]["stdout"] == node.stdout
+    receipt = json.loads(Path(run["receipt_path"]).read_bytes())
+    assert receipt == run["receipt"]
+    assert receipt["exit_code"] == node.returncode
+    if failure:
+        assert "account closed" in receipt["execution_failure"]
+        assert run["dispatch"].get("engine_decision") is None
+    elif frozen:
+        assert receipt["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
+    else:
+        assert receipt.get("native_module_graph") is None
+
+
 def invoice_application(project, invoke):
     package = project / "node_modules/price-book"
     package.mkdir(parents=True)
