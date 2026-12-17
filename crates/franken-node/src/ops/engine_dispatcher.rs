@@ -1302,6 +1302,31 @@ impl NativeSourceGraphHint {
         ))
     }
 
+    /// Scale preparation with the whole dependency graph. A CLI composed
+    /// of small ESM files can spend more time compiling than a single large
+    /// dependency. The entry and non-executable observations do no such work.
+    fn should_prepare_modules(report: &source_graph::SourceGraphReport) -> bool {
+        use frankenengine_engine::module_resolver::ExecutionModuleResolver;
+        use source_graph::SourceLanguage;
+
+        let mut bytes = 0usize;
+        for module in &report.modules {
+            if module.id != report.resolved_entrypoint
+                && module.analyzed
+                && matches!(
+                    module.source_language,
+                    SourceLanguage::JavaScript | SourceLanguage::TypeScript
+                )
+            {
+                bytes = bytes.saturating_add(module.content_bytes);
+                if bytes >= ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn prepare_modules(
         &self,
         root: &Path,
@@ -14583,16 +14608,9 @@ impl EngineDispatcher {
             .as_ref()
             .map(|retained| retained.binding().clone());
         #[cfg(target_os = "linux")]
-        let has_large_dependency = admitted_source_graph.as_ref().is_some_and(|graph| {
-            use frankenengine_engine::module_resolver::ExecutionModuleResolver;
-
-            let report = graph.report();
-            report.modules.iter().any(|module| {
-                module.id != report.resolved_entrypoint
-                    && module.analyzed
-                    && module.content_bytes >= ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES
-            })
-        });
+        let prepare_dependencies = admitted_source_graph
+            .as_ref()
+            .is_some_and(|graph| NativeSourceGraphHint::should_prepare_modules(graph.report()));
         #[cfg(unix)]
         let admitted_source_snapshot = admitted_source_graph
             .filter(|_| trust_requirements.registry_artifact_approval.is_none())
@@ -14643,7 +14661,7 @@ impl EngineDispatcher {
             }
             admitted_source_graph_hash
                 .as_deref()
-                .filter(|_| has_large_dependency)
+                .filter(|_| prepare_dependencies)
                 .and_then(|pin| {
                     hint.prepare_modules(&runtime_evidence_state_root, &product_root, pin)
                 })
@@ -25859,6 +25877,59 @@ mod tests {
                 .to_string()
                 .contains("seed does not match its signed public identity")
         );
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn native_source_graph_hint_counts_only_analyzed_dependency_source() {
+        use frankenengine_engine::module_resolver::ExecutionModuleResolver;
+        use source_graph::{GraphOptions, SourceLanguage};
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let name = "driver.cjs";
+        std::fs::write(root.join(name), "require('./path'); require('./fs');").unwrap();
+        std::fs::write(
+            root.join("path.js"),
+            include_bytes!("../../../../scripts/captures/capture_path.js"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fs.js"),
+            include_bytes!("../../../../scripts/captures/capture_fs.js"),
+        )
+        .unwrap();
+        let paths = RunProjectPaths::resolve(Path::new(name), root).unwrap();
+        let graph = paths
+            .capture_frozen_source(name, GraphOptions::default(), None)
+            .unwrap();
+        let mut report = graph.report().clone();
+        let limit = ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES;
+        assert_eq!(report.modules.len(), 3);
+        assert!(
+            report
+                .modules
+                .iter()
+                .all(|module| module.content_bytes < limit)
+        );
+        assert!(NativeSourceGraphHint::should_prepare_modules(&report));
+        report
+            .modules
+            .sort_by_key(|module| module.id != report.resolved_entrypoint);
+        report.modules[0].content_bytes = usize::MAX;
+        report.modules[1].content_bytes = limit - 1;
+        report.modules[2].content_bytes = 0;
+        assert!(!NativeSourceGraphHint::should_prepare_modules(&report));
+        report.modules[2].content_bytes = 1;
+        assert!(NativeSourceGraphHint::should_prepare_modules(&report));
+        report.modules[2].analyzed = false;
+        assert!(!NativeSourceGraphHint::should_prepare_modules(&report));
+        report.modules[2].analyzed = true;
+        report.modules[2].source_language = SourceLanguage::Json;
+        assert!(!NativeSourceGraphHint::should_prepare_modules(&report));
+        report.modules[2].source_language = SourceLanguage::TypeScript;
+        report.modules[2].content_bytes = usize::MAX;
+        assert!(NativeSourceGraphHint::should_prepare_modules(&report));
     }
 
     #[cfg(all(feature = "engine", target_os = "linux"))]

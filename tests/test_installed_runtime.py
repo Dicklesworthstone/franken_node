@@ -629,10 +629,15 @@ def test_frozen_verifier_dependency_preserves_live_effects_limits_and_replay(nat
     binding = ROOT / "sdk/verifier/bindings/javascript/franken_verifier.mjs"
     shutil.copyfile(binding, project / binding.name)
     entry = project / "admit.mjs"
+    # The small module and the verifier occupy separate authenticated slots.
+    # Even on a hit the small module must observe the current submission.
+    reader = project / "submission.mjs"
+    reader.write_text("""import { readFileSync } from 'node:fs';
+export const envelope = readFileSync('submission.json');
+export const request = JSON.parse(envelope.toString('utf8'));
+""")
     entry.write_text("""import { verifyArtifact, VerifierError, PROTOCOL } from './franken_verifier.mjs';
-import { readFileSync } from 'node:fs';
-const envelope = readFileSync('submission.json');
-const request = JSON.parse(envelope.toString('utf8'));
+import { envelope, request } from './submission.mjs';
 try {
     await verifyArtifact(envelope, request.anchor, request.options);
     throw new Error('unsigned submission accepted');
@@ -670,11 +675,12 @@ try {
     assert not store.exists()
     assert run("ANCHOR_INVALID") == cold
     if sys.platform == "linux":
-        slot, = store.glob("dependency-v1-*.ir3")
-        original = slot.read_bytes()
-        assert 64 < len(original) <= 8 * 1024 * 1024
-        assert slot.stat().st_mode & 0o7777 == 0o600
-        inode = slot.stat().st_ino
+        slots = {path: (path.read_bytes(), path.stat().st_ino)
+                 for path in store.glob("dependency-v1-*.ir3")}
+        assert len(slots) == 2
+        for path, (original, _) in slots.items():
+            assert 64 < len(original) <= 8 * 1024 * 1024
+            assert path.stat().st_mode & 0o7777 == 0o600
     assert run("ANCHOR_INVALID") == cold
     submission.write_text(json.dumps({
         "anchor": "ab" * 32,
@@ -686,18 +692,29 @@ try {
     if sys.platform == "linux":
         # A miss publishes by replacement. A valid hit must reuse the
         # original program across these independently signed workers.
-        assert slot.stat().st_ino == inode
-        damaged = original[:32] + bytes([original[32] ^ 1]) + original[33:]
-        slot.write_bytes(damaged)
+        damaged = {}
+        for path, (original, inode) in slots.items():
+            assert path.stat().st_ino == inode
+            damaged[path] = original[:32] + bytes([original[32] ^ 1]) + original[33:]
+            path.write_bytes(damaged[path])
     assert run(code, FRANKEN_NATIVE_CACHE="0") == changed
     assert run(code, FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY="true") == changed
     refused = invoke(*command, expected=False, config={"FRANKEN_NODE_RUNTIME_MAX_PARSE_TOKENS": "512"})
     assert "token budget exceeded" in refused["error"]
     assert refused["dispatch"]["captured_output"]["stdout"] == ""
     if sys.platform == "linux":
-        assert slot.read_bytes() == damaged
+        for path, invalid in damaged.items():
+            assert path.read_bytes() == invalid
         assert run(code) == changed
-        assert slot.read_bytes() == original
+        for path, (original, _) in slots.items():
+            assert path.read_bytes() == original
+        reader.write_text(reader.read_text().replace("submission.json", "replacement.json"))
+        refused = invoke(*command, expected=False)
+        assert not refused["success"]
+        assert refused["dispatch"]["captured_output"]["stdout"] == ""
+        (project / "replacement.json").write_text(submission.read_text())
+        replacement = run(code)
+        assert replacement[0] != changed[0]
     else:
         assert not store.exists()
 

@@ -8594,10 +8594,11 @@ of these records.
 
 #### Reusing compiled dependencies in a fresh worker
 
-On Linux a frozen application can also reuse the compiler's work for
-imported JavaScript modules of at least 8 KiB. Each launch still admits a
-new session. The worker verifies the graph, resolves the import and checks
-the current permission before looking up a compiled module. The entry
+On Linux a frozen application can also reuse the compiler's work when
+its analyzed JavaScript and TypeScript dependencies total at least 8 KiB.
+The entry point and JSON data do not count toward that threshold.
+Each launch admits a new session. The worker verifies the graph, resolves
+the import and checks the current permission before looking up a compiled module. The entry
 point still goes through the full compiler and produces fresh evidence.
 
 The supervisor derives a separate authentication key for the running
@@ -8617,8 +8618,12 @@ reads the live file and produces a new host-effect receipt.
 These records can contain application literals and function source. They
 stay under `prepared-modules-v1` in the protected runtime evidence root.
 The directory requires mode `0700` and holds 16 replaceable slots of at
-most 8 MiB each, with mode `0600`. A missing, damaged or displaced entry
-causes a fresh compilation. `FRANKEN_NATIVE_CACHE=0`, publisher approval,
+most 8 MiB each, with mode `0600`. Within one graph, dependencies smaller
+than 8 KiB share a single slot with up to 256 programs. The worker publishes
+the group after successful execution and authenticates the whole group
+before reading its index. Larger modules use the other slots individually.
+A missing, damaged or displaced entry causes a fresh compilation.
+`FRANKEN_NATIVE_CACHE=0`, publisher approval,
 child-process containment, replay capture and independent replay bypass
 this store. Other platforms compile directly.
 
