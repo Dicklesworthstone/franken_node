@@ -21,16 +21,8 @@ use std::fmt;
 /// Schema version for isolation mesh reports.
 pub const SCHEMA_VERSION: &str = "isolation-mesh-v1.0";
 
-use crate::capacity_defaults::aliases::MAX_EVENTS;
+use crate::{capacity_defaults::aliases::MAX_EVENTS, push_bounded};
 const MAX_ELEVATION_HISTORY: usize = 256;
-
-fn push_bounded<T>(items: &mut Vec<T>, item: T, cap: usize) {
-    if items.len() >= cap {
-        let overflow = items.len().saturating_sub(cap).saturating_add(1);
-        items.drain(0..overflow.min(items.len()));
-    }
-    items.push(item);
-}
 
 // ---------------------------------------------------------------------------
 // Event codes
@@ -370,8 +362,28 @@ pub struct WorkloadPlacement {
     pub current_rail_id: String,
     pub current_level: IsolationRailLevel,
     pub policy: ElevationPolicy,
+    /// Accepted operation charges and successful promotion overheads.
+    pub latency_consumed_us: u64,
     pub placed_at_ms: u64,
     pub elevation_history: Vec<ElevationRecord>,
+}
+
+impl WorkloadPlacement {
+    fn after_charge(&self, charge_us: u64) -> Result<u64, MeshError> {
+        let limit = if self.policy.preserve_latency_budget {
+            self.policy.latency_budget_us
+        } else {
+            u64::MAX
+        };
+        let available = limit.saturating_sub(self.latency_consumed_us);
+        if self.latency_consumed_us > limit || charge_us > available {
+            return Err(MeshError::LatencyExceeded {
+                budget_us: available,
+                actual_us: charge_us,
+            });
+        }
+        Ok(self.latency_consumed_us + charge_us)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +527,7 @@ impl IsolationMesh {
             current_rail_id: rail_id.to_string(),
             current_level: rail.level,
             policy,
+            latency_consumed_us: 0,
             placed_at_ms: now_ms,
             elevation_history: Vec::new(),
         };
@@ -530,6 +543,23 @@ impl IsolationMesh {
             format!("level={}", rail.level.as_str()),
         );
 
+        Ok(placement)
+    }
+
+    /// Reserve an operation's latency against the same budget as elevation.
+    /// A rejected charge leaves the placement and available budget unchanged.
+    pub fn record_latency(
+        &mut self,
+        workload_id: &str,
+        charge_us: u64,
+    ) -> Result<&WorkloadPlacement, MeshError> {
+        let placement =
+            self.workloads
+                .get_mut(workload_id)
+                .ok_or_else(|| MeshError::UnknownWorkload {
+                    workload_id: workload_id.to_owned(),
+                })?;
+        placement.latency_consumed_us = placement.after_charge(charge_us)?;
         Ok(placement)
     }
 
@@ -584,13 +614,14 @@ impl IsolationMesh {
             });
         }
 
-        // Policy check
-        if let Err(e) =
-            placement
-                .policy
-                .permits_elevation(&current_level, &target_level, target_latency)
-        {
-            let event_code = match &e {
+        // Check the remaining budget before reserving capacity. Only a
+        // committed transition incurs the cost of the new rail.
+        let charge = placement
+            .policy
+            .permits_elevation(&current_level, &target_level, target_latency)
+            .and_then(|()| placement.after_charge(target_latency));
+        let consumed_us = charge.inspect_err(|e| {
+            let event_code = match e {
                 MeshError::LatencyExceeded { .. } => event_codes::MESH_004,
                 _ => event_codes::MESH_003,
             };
@@ -601,8 +632,7 @@ impl IsolationMesh {
                 now_ms,
                 format!("{e}"),
             );
-            return Err(e);
-        }
+        })?;
 
         // SECURITY FIX: Atomic capacity check-and-reserve for elevation
         // Check target capacity and reserve slot atomically to prevent TOCTOU race
@@ -648,6 +678,7 @@ impl IsolationMesh {
             );
             placement.current_rail_id = target_rail_id.to_string();
             placement.current_level = target_level;
+            placement.latency_consumed_us = consumed_us;
             placement.clone()
         };
 
@@ -707,19 +738,33 @@ impl IsolationMesh {
     ) -> Result<(), MeshError> {
         new_topology.validate()?;
 
-        // Ensure all rails that currently host workloads still exist
+        // A topology reload cannot change the isolation level of a live
+        // workload behind the elevation policy or evict an occupied slot.
         for (wid, placement) in &self.workloads {
-            if !new_topology.rails.contains_key(&placement.current_rail_id) {
+            let id = &placement.current_rail_id;
+            let Some(replacement) = new_topology.rails.get(id) else {
                 return Err(MeshError::InvalidTopology {
                     detail: format!(
                         "rail {} still hosts workload {wid}",
                         placement.current_rail_id
                     ),
                 });
+            };
+            if replacement.level != placement.current_level
+                || self
+                    .rail_states
+                    .get(id)
+                    .is_none_or(|state| state.active_count > replacement.capacity)
+            {
+                return Err(MeshError::InvalidTopology {
+                    detail: format!("rail {id} cannot preserve the placement of workload {wid}"),
+                });
             }
         }
 
         // Add state for any new rails; keep state for existing ones
+        self.rail_states
+            .retain(|id, _| new_topology.rails.contains_key(id));
         for rail_id in new_topology.rails.keys() {
             self.rail_states
                 .entry(rail_id.clone())
@@ -1018,6 +1063,37 @@ mod tests {
     }
 
     #[test]
+    fn elevation_and_work_share_a_budget_across_snapshot_restore() {
+        let mut mesh = IsolationMesh::new(test_topology()).unwrap();
+        mesh.place_workload("a", "shared-1", budget_policy(300), 1)
+            .unwrap();
+        mesh.record_latency("a", 51).unwrap();
+        mesh.elevate_workload("a", "proc-1", 2).unwrap();
+        let snapshot = serde_json::to_vec(&mesh).unwrap();
+        let mut restored: IsolationMesh = serde_json::from_slice(&snapshot).unwrap();
+        let before = restored.workloads()["a"].clone();
+        assert_eq!(before.latency_consumed_us, 101);
+        assert_eq!(
+            restored.elevate_workload("a", "sandbox-1", 3),
+            Err(MeshError::LatencyExceeded {
+                budget_us: 199,
+                actual_us: 200,
+            })
+        );
+        assert_eq!(restored.workloads()["a"], before);
+        assert_eq!(restored.rail_states(), mesh.rail_states());
+        assert_eq!(restored.events().last().unwrap().event_code, "MESH_004");
+        let at_limit = restored.record_latency("a", 199).unwrap().clone();
+        assert_eq!(at_limit.latency_consumed_us, 300);
+        assert!(restored.record_latency("a", 1).is_err());
+        assert_eq!(restored.workloads()["a"], at_limit);
+        assert!(matches!(
+            restored.record_latency("missing", 0),
+            Err(MeshError::UnknownWorkload { .. })
+        ));
+    }
+
+    #[test]
     fn latency_budget_allows_cheap_elevation() {
         let mut mesh = IsolationMesh::new(test_topology()).expect("mesh");
         // Budget 100us -- process rail costs 50us
@@ -1096,6 +1172,41 @@ mod tests {
     }
 
     // --- topology reload ---
+
+    #[test]
+    fn reload_cannot_relabel_or_overbook_an_occupied_rail() {
+        let mut mesh = IsolationMesh::new(test_topology()).unwrap();
+        for id in ["one", "two"] {
+            mesh.place_workload(id, "proc-1", permissive_policy(), 1)
+                .unwrap();
+        }
+        let original = serde_json::to_vec(&mesh).unwrap();
+        for (level, capacity) in [
+            (IsolationRailLevel::Shared, 4),
+            (IsolationRailLevel::HardwareIsolated, 4),
+            (IsolationRailLevel::ProcessIsolated, 1),
+        ] {
+            let mut changed = test_topology();
+            let occupied = changed.rails.get_mut("proc-1").unwrap();
+            occupied.level = level;
+            occupied.capacity = capacity;
+            assert!(matches!(
+                mesh.reload_topology(changed, 2),
+                Err(MeshError::InvalidTopology { .. })
+            ));
+            assert_eq!(serde_json::to_vec(&mesh).unwrap(), original);
+        }
+        let mut exact = test_topology();
+        exact.rails.get_mut("proc-1").unwrap().capacity = 2;
+        exact.rails.remove("hw-1");
+        mesh.reload_topology(exact, 3).unwrap();
+        assert!(!mesh.rail_states().contains_key("hw-1"));
+        assert_eq!(mesh.rail_states()["proc-1"].active_count, 2);
+        assert!(matches!(
+            mesh.place_workload("three", "proc-1", permissive_policy(), 4),
+            Err(MeshError::RailAtCapacity { .. })
+        ));
+    }
 
     #[test]
     fn reload_topology_adds_new_rails() {

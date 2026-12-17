@@ -35,9 +35,10 @@ Each workload carries a `TrustProfile` that maps to its minimum initial rail:
 Workloads may only move to **strictly more-restrictive** rails at runtime.
 Downgrades are never permitted. Before any elevation, the mesh verifies:
 
-1. **Policy continuity** (INV-ISOLATION-POLICY-CONTINUITY): every policy
-   rule active on the current rail must also exist on the target rail.
-2. **Mesh connectivity**: the source and target rails must both be available.
+1. **Policy continuity** (INV-ISOLATION-POLICY-CONTINUITY) requires the
+   target to retain each rule's name, scope and deny or audit effect.
+2. **Mesh connectivity** requires both rails to be available and the pair
+   to be free of configured partitions.
 3. **Fail-safe** (INV-ISOLATION-FAIL-SAFE): if any check fails, the
    workload remains on its current rail with no state change.
 
@@ -47,6 +48,13 @@ Latency-sensitive trusted workloads remain on high-performance rails only
 while their cumulative latency budget is not exceeded
 (INV-ISOLATION-BUDGET-BOUND). Budget consumption is tracked per-workload
 and checked on each operation.
+
+The router uses the caller's budget for latency-sensitive workloads and the
+initial rail's default for all others. An accepted operation and the overhead
+of a successful promotion both consume that budget. A rejected operation
+leaves the balance intact. The runtime checks remaining capacity before
+committing a transfer and refuses topology reloads that change an occupied
+rail's level or leave too few slots for its current workloads.
 
 ## Event Codes
 
@@ -79,6 +87,18 @@ and checked on each operation.
 | INV-ISOLATION-FAIL-SAFE         | On error, workload remains on current rail unchanged        |
 
 ## Implementation
+
+The trust-profile entry point is
+`security::isolation_rail_router::mesh::RailRouter`. It validates policies
+and uses `runtime::isolation_mesh::IsolationMesh` for capacity, placement,
+latency and transition history. The separate score-based router remains
+available for risk classification. A placement describes the isolation
+required of an executor. Actual sandbox enforcement requires independent
+evidence from that executor.
+
+Run the integration suite with
+`rch exec -- cargo test -p frankenengine-node --test isolation_hot_elevation`.
+The Python check examines source declarations and Cargo registration.
 
 - **Router**: `crates/franken-node/src/security/isolation_rail_router.rs`
 - **Integration test**: `tests/integration/isolation_hot_elevation.rs`

@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+import tomllib
 from pathlib import Path
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
 
 
 BEAD = "bd-gad3"
@@ -20,6 +22,9 @@ SPEC_FILE = ROOT / "docs/specs/section_10_17/bd-gad3_contract.md"
 ARCH_FILE = ROOT / "docs/architecture/isolation_mesh.md"
 IMPL_FILE = ROOT / "crates/franken-node/src/security/isolation_rail_router.rs"
 SEC_MOD_FILE = ROOT / "crates/franken-node/src/security/mod.rs"
+RUNTIME_MOD_FILE = ROOT / "crates/franken-node/src/runtime/mod.rs"
+MANIFEST = ROOT / "crates/franken-node/Cargo.toml"
+INTEGRATION_PATH = "../../tests/integration/isolation_hot_elevation.rs"
 UNIT_TEST_FILE = ROOT / "tests/test_check_isolation_mesh.py"
 EVIDENCE_FILE = ROOT / "artifacts/section_10_17/bd-gad3/verification_evidence.json"
 SUMMARY_FILE = ROOT / "artifacts/section_10_17/bd-gad3/verification_summary.md"
@@ -59,6 +64,26 @@ def _check(name: str, ok: bool, detail: str = "") -> dict:
     return {"check": name, "passed": ok, "detail": detail or ("ok" if ok else "FAIL")}
 
 
+def default_mesh_target(manifest_text: str) -> bool:
+    """Verify that default Cargo discovery reaches the actual integration suite."""
+    try:
+        targets = tomllib.loads(manifest_text).get("test")
+    except tomllib.TOMLDecodeError:
+        return False
+    if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
+        return False
+    selected = [t for t in targets if t.get("name") == "isolation_hot_elevation"]
+    if len(selected) != 1:
+        return False
+    target = selected[0]
+    return (
+        target.get("path") == INTEGRATION_PATH
+        and target.get("test", True) is True
+        and target.get("harness", True) is True
+        and target.get("required-features", []) == []
+    )
+
+
 def _checks() -> list[dict]:
     checks: list[dict] = []
     impl_src = _read(IMPL_FILE)
@@ -72,6 +97,17 @@ def _checks() -> list[dict]:
         "Security module wired",
         "pub mod isolation_rail_router;" in sec_mod_src,
         "pub mod isolation_rail_router; in security/mod.rs",
+    ))
+    checks.append(_check(
+        "Runtime topology and trust-profile router wired",
+        "pub mod isolation_mesh;" in _read(RUNTIME_MOD_FILE)
+        and "pub mod mesh {" in impl_src
+        and "crate::runtime::isolation_mesh" in impl_src,
+    ))
+    checks.append(_check(
+        "Default Cargo hot-elevation target",
+        default_mesh_target(_read(MANIFEST)) and (MANIFEST.parent / INTEGRATION_PATH).is_file(),
+        INTEGRATION_PATH,
     ))
 
     # -- key types --
@@ -87,7 +123,8 @@ def _checks() -> list[dict]:
         "enum RailRouterError",
     ]
     for token in required_types:
-        checks.append(_check(f"Type '{token}'", token in impl_src, token))
+        declared = re.search(rf"^\s*pub {re.escape(token)}\b", impl_src, re.MULTILINE)
+        checks.append(_check(f"Type '{token}'", declared is not None, token))
 
     # -- key functions --
     required_fns = [
@@ -102,12 +139,13 @@ def _checks() -> list[dict]:
         "fn remove_workload",
     ]
     for token in required_fns:
-        checks.append(_check(f"Fn '{token}'", token in impl_src, token))
+        declared = re.search(rf"^\s*pub {re.escape(token)}\s*\(", impl_src, re.MULTILINE)
+        checks.append(_check(f"Fn '{token}'", declared is not None, token))
 
     # -- isolation levels --
     required_levels = ["Standard", "Elevated", "HighAssurance", "Critical"]
     for level in required_levels:
-        checks.append(_check(f"IsolationRail::{level}", level in impl_src, level))
+        checks.append(_check(f"IsolationRail::{level}", f"IsolationRail::{level}" in impl_src, level))
 
     # -- event codes in impl --
     for code in REQUIRED_EVENT_CODES:
@@ -119,7 +157,7 @@ def _checks() -> list[dict]:
 
     # -- invariants in impl --
     for inv in REQUIRED_INVARIANTS:
-        checks.append(_check(f"Invariant {inv}", inv in impl_src, inv))
+        checks.append(_check(f"Invariant {inv}", inv in impl_src and inv in spec_src, inv))
 
     # -- Rust unit test count --
     test_count = impl_src.count("#[test]")
@@ -157,14 +195,15 @@ def run_all() -> dict:
         "event_codes": REQUIRED_EVENT_CODES,
         "error_codes": REQUIRED_ERROR_CODES,
         "invariants": REQUIRED_INVARIANTS,
-        "mesh_contract": {
-            "monotonic_elevation_only": True,
-            "demotion_forbidden": True,
-            "policy_continuity_preserved": True,
-            "latency_budget_enforced": True,
-            "deterministic_topology": True,
-            "fail_closed_on_unknown": True,
-        },
+        "proof_scope": "static_source_and_cargo_wiring",
+        "mesh_contract": dict.fromkeys((
+            "monotonic_elevation_only",
+            "demotion_forbidden",
+            "policy_continuity_preserved",
+            "latency_budget_enforced",
+            "deterministic_topology",
+            "fail_closed_on_unknown",
+        ), verdict == "PASS"),
     }
 
 

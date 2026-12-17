@@ -15,7 +15,6 @@ pub mod epoch_transition;
 pub mod hardware_planner;
 #[cfg(any(test, feature = "admin-tools"))]
 pub mod incident_lab;
-#[cfg(any(test, feature = "admin-tools"))]
 pub mod isolation_mesh;
 pub mod lane_router;
 pub mod lane_scheduler;

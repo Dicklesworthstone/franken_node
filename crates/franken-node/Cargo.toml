@@ -525,6 +525,10 @@ name = "isolation_rail_router"
 path = "tests/isolation_rail_router.rs"
 
 [[test]]
+name = "isolation_hot_elevation"
+path = "../../tests/integration/isolation_hot_elevation.rs"
+
+[[test]]
 name = "remote_virtual_transport_faults_regressions"
 path = "tests/remote_virtual_transport_faults_regressions.rs"
 

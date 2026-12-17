@@ -650,6 +650,498 @@ impl RailRouter {
     }
 }
 
+/// Trust-profile routing over the runtime mesh. The score router above
+/// classifies risk. This module adds named policy requirements, admission
+/// capacity, and a per-workload latency budget to placement decisions.
+pub mod mesh {
+    use crate::runtime::isolation_mesh::{self as runtime, IsolationRailLevel as Level};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt;
+
+    pub const ISOLATION_RAIL_ASSIGNED: &str = "ISOLATION_RAIL_ASSIGNED";
+    pub const ISOLATION_ELEVATION_START: &str = "ISOLATION_ELEVATION_START";
+    pub const ISOLATION_POLICY_PRESERVED: &str = "ISOLATION_POLICY_PRESERVED";
+    pub const ISOLATION_ELEVATION_COMPLETE: &str = "ISOLATION_ELEVATION_COMPLETE";
+    pub const ISOLATION_BUDGET_CHECK: &str = "ISOLATION_BUDGET_CHECK";
+
+    /// Policy tiers, ordered by the restrictions they require. A placement
+    /// records the required isolation, not proof of OS sandbox installation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum IsolationRail {
+        Standard,
+        Elevated,
+        HighAssurance,
+        Critical,
+    }
+
+    impl IsolationRail {
+        const ALL: [Self; 4] = [
+            Self::Standard,
+            Self::Elevated,
+            Self::HighAssurance,
+            Self::Critical,
+        ];
+
+        fn level(self) -> Level {
+            match self {
+                Self::Standard => Level::Shared,
+                Self::Elevated => Level::ProcessIsolated,
+                Self::HighAssurance => Level::SandboxIsolated,
+                Self::Critical => Level::HardwareIsolated,
+            }
+        }
+
+        fn from_level(level: Level) -> Self {
+            match level {
+                Level::Shared => Self::Standard,
+                Level::ProcessIsolated => Self::Elevated,
+                Level::SandboxIsolated => Self::HighAssurance,
+                Level::HardwareIsolated => Self::Critical,
+            }
+        }
+
+        pub fn can_elevate_to(self, target: Self) -> bool {
+            self.level().can_elevate_to(&target.level())
+        }
+
+        pub fn is_downgrade_to(self, target: Self) -> bool {
+            target.can_elevate_to(self)
+        }
+
+        pub const fn default_latency_budget_us(self) -> u64 {
+            match self {
+                Self::Standard => 10_000,
+                Self::Elevated => 5_000,
+                Self::HighAssurance => 2_000,
+                Self::Critical => 500,
+            }
+        }
+    }
+
+    impl fmt::Display for IsolationRail {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{self:?}")
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TrustProfile {
+        Untrusted,
+        Verified,
+        HighAssurance,
+        PlatformCritical,
+    }
+
+    impl TrustProfile {
+        pub const fn minimum_rail(self) -> IsolationRail {
+            match self {
+                Self::Untrusted => IsolationRail::Standard,
+                Self::Verified => IsolationRail::Elevated,
+                Self::HighAssurance => IsolationRail::HighAssurance,
+                Self::PlatformCritical => IsolationRail::Critical,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Workload {
+        pub id: String,
+        pub trust_profile: TrustProfile,
+        pub latency_sensitive: bool,
+        pub latency_budget_us: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct PolicyRule {
+        pub name: String,
+        pub scope: String,
+        /// A non-denying rule requires an audit observation.
+        pub deny: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RailPolicy {
+        pub rules: BTreeSet<PolicyRule>,
+        pub capacity: usize,
+        pub latency_overhead_us: u64,
+    }
+
+    impl RailPolicy {
+        /// INV-ISOLATION-POLICY-CONTINUITY includes scope and effect, so
+        /// retaining a rule's name alone cannot authorize a transition.
+        pub fn is_subset_of(&self, other: &Self) -> Result<(), RailRouterError> {
+            if let Some(missing) = self.rules.difference(&other.rules).next() {
+                return Err(RailRouterError::PolicyBreak {
+                    missing: missing.clone(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct MeshConfig {
+        pub available_rails: Vec<IsolationRail>,
+        pub rail_policies: BTreeMap<IsolationRail, RailPolicy>,
+        /// A disconnected pair blocks transitions in either direction.
+        pub partitions: BTreeSet<(IsolationRail, IsolationRail)>,
+    }
+
+    impl MeshConfig {
+        pub fn default_mesh() -> Self {
+            use IsolationRail::{Critical, Elevated, HighAssurance, Standard};
+            let mut rail_policies = BTreeMap::new();
+            for rail in IsolationRail::ALL {
+                let rules = [
+                    (Standard, "deny_raw_syscall", "system", true),
+                    (Standard, "audit_capability_use", "audit", false),
+                    (Elevated, "deny_network_egress", "network", true),
+                    (HighAssurance, "deny_filesystem_write", "filesystem", true),
+                    (Critical, "deny_ipc", "ipc", true),
+                ]
+                .into_iter()
+                .filter(|(minimum, ..)| rail >= *minimum)
+                .map(|(_, name, scope, deny)| PolicyRule {
+                    name: name.into(),
+                    scope: scope.into(),
+                    deny,
+                })
+                .collect();
+                rail_policies.insert(
+                    rail,
+                    RailPolicy {
+                        rules,
+                        capacity: crate::capacity_defaults::aliases::MAX_ENTRIES,
+                        latency_overhead_us: 0,
+                    },
+                );
+            }
+            Self {
+                available_rails: IsolationRail::ALL.to_vec(),
+                rail_policies,
+                partitions: BTreeSet::new(),
+            }
+        }
+
+        fn policy(&self, rail: IsolationRail) -> Result<&RailPolicy, RailRouterError> {
+            self.rail_policies
+                .get(&rail)
+                .filter(|_| self.available_rails.contains(&rail))
+                .ok_or(RailRouterError::RailUnavailable { rail })
+        }
+
+        pub fn check_mesh_connectivity(
+            &self,
+            from: IsolationRail,
+            to: IsolationRail,
+        ) -> Result<(), RailRouterError> {
+            self.policy(from)?;
+            self.policy(to)?;
+            if self.partitions.contains(&(from, to)) || self.partitions.contains(&(to, from)) {
+                return Err(RailRouterError::MeshPartition { from, to });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, thiserror::Error)]
+    pub enum RailRouterError {
+        #[error("ERR_ISOLATION_RAIL_UNAVAILABLE {rail}")]
+        RailUnavailable { rail: IsolationRail },
+        #[error("ERR_ISOLATION_ELEVATION_DENIED {from} -> {to}")]
+        ElevationDenied {
+            from: IsolationRail,
+            to: IsolationRail,
+        },
+        #[error("ERR_ISOLATION_POLICY_BREAK missing {missing:?}")]
+        PolicyBreak { missing: PolicyRule },
+        #[error("ERR_ISOLATION_BUDGET_EXCEEDED {charge_us} us requested, {remaining_us} us left")]
+        BudgetExceeded { remaining_us: u64, charge_us: u64 },
+        #[error("ERR_ISOLATION_MESH_PARTITION {from} -> {to}")]
+        MeshPartition {
+            from: IsolationRail,
+            to: IsolationRail,
+        },
+        #[error("ERR_ISOLATION_WORKLOAD_REJECTED {reason}")]
+        WorkloadRejected { reason: String },
+    }
+
+    impl From<runtime::MeshError> for RailRouterError {
+        fn from(error: runtime::MeshError) -> Self {
+            match error {
+                runtime::MeshError::LatencyExceeded {
+                    budget_us,
+                    actual_us,
+                } => Self::BudgetExceeded {
+                    remaining_us: budget_us,
+                    charge_us: actual_us,
+                },
+                error => Self::WorkloadRejected {
+                    reason: error.to_string(),
+                },
+            }
+        }
+    }
+
+    /// A snapshot derived from one runtime placement. Capacity, history and
+    /// budget consumption live only in the runtime mesh.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Placement {
+        pub rail: IsolationRail,
+        pub elevation_count: usize,
+        pub latency_budget_us: u64,
+        pub latency_consumed_us: u64,
+    }
+
+    impl From<&runtime::WorkloadPlacement> for Placement {
+        fn from(value: &runtime::WorkloadPlacement) -> Self {
+            Self {
+                rail: IsolationRail::from_level(value.current_level),
+                elevation_count: value.elevation_history.len(),
+                latency_budget_us: value.policy.latency_budget_us,
+                latency_consumed_us: value.latency_consumed_us,
+            }
+        }
+    }
+
+    impl Placement {
+        pub fn remaining_budget_us(self) -> u64 {
+            self.latency_budget_us
+                .saturating_sub(self.latency_consumed_us)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Serialize)]
+    pub struct MeshProfileReport {
+        pub total_rails: usize,
+        pub total_workloads: usize,
+        pub rail_counts: BTreeMap<String, usize>,
+        pub policy_continuity_enforced: bool,
+        pub hot_elevation_only_stricter: bool,
+        pub budget_bound_enforced: bool,
+        pub fail_safe_on_error: bool,
+    }
+
+    pub struct RailRouter {
+        config: MeshConfig,
+        runtime: runtime::IsolationMesh,
+        events: Vec<runtime::MeshEvent>,
+        changed_on_rejection: bool,
+    }
+
+    fn now_ms() -> u64 {
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+    }
+
+    impl RailRouter {
+        pub fn new(config: MeshConfig) -> Result<Self, RailRouterError> {
+            let baseline = MeshConfig::default_mesh();
+            let mut rails = BTreeMap::new();
+            for &rail in &config.available_rails {
+                let policy = config.policy(rail)?;
+                baseline.policy(rail)?.is_subset_of(policy)?;
+                let rail_id = rail.to_string();
+                let entry = runtime::IsolationRail {
+                    rail_id: rail_id.clone(),
+                    level: rail.level(),
+                    latency_overhead_us: policy.latency_overhead_us,
+                    capacity: policy.capacity,
+                };
+                if rails.insert(rail_id, entry).is_some() {
+                    return Err(RailRouterError::WorkloadRejected {
+                        reason: format!("duplicate rail {rail}"),
+                    });
+                }
+            }
+            Ok(Self {
+                config,
+                runtime: runtime::IsolationMesh::new(runtime::MeshTopology { rails })?,
+                events: Vec::new(),
+                changed_on_rejection: false,
+            })
+        }
+
+        pub fn default_router() -> Self {
+            Self::new(MeshConfig::default_mesh()).expect("the built-in mesh has valid rails")
+        }
+
+        pub fn runtime_mesh(&self) -> &runtime::IsolationMesh {
+            &self.runtime
+        }
+
+        pub fn get_placement(&self, id: &str) -> Option<Placement> {
+            self.runtime.workloads().get(id).map(Placement::from)
+        }
+
+        pub fn events(&self) -> &[runtime::MeshEvent] {
+            &self.events
+        }
+
+        fn observe(&mut self, code: &str, id: &str, rail: IsolationRail, detail: String) {
+            crate::push_bounded(
+                &mut self.events,
+                runtime::MeshEvent {
+                    event_code: code.to_owned(),
+                    workload_id: id.to_owned(),
+                    rail_id: rail.to_string(),
+                    now_ms: now_ms(),
+                    detail,
+                },
+                super::MAX_AUDIT_LOG_ENTRIES,
+            );
+        }
+
+        pub fn assign_workload(
+            &mut self,
+            workload: &Workload,
+        ) -> Result<Placement, RailRouterError> {
+            if workload.id.trim().is_empty() {
+                return Err(RailRouterError::WorkloadRejected {
+                    reason: "empty workload id".into(),
+                });
+            }
+            let rail = workload.trust_profile.minimum_rail();
+            self.config.policy(rail)?;
+            let budget = if workload.latency_sensitive {
+                workload.latency_budget_us
+            } else {
+                rail.default_latency_budget_us()
+            };
+            let placed = self.runtime.place_workload(
+                &workload.id,
+                &rail.to_string(),
+                runtime::ElevationPolicy {
+                    elevation_allowed: true,
+                    max_target_level: Level::HardwareIsolated,
+                    preserve_latency_budget: true,
+                    latency_budget_us: budget,
+                },
+                now_ms(),
+            )?;
+            self.observe(
+                ISOLATION_RAIL_ASSIGNED,
+                &workload.id,
+                rail,
+                format!("budget_us={budget}"),
+            );
+            Ok(Placement::from(&placed))
+        }
+
+        /// INV-ISOLATION-HOT-ELEVATION and INV-ISOLATION-FAIL-SAFE. No
+        /// capacity transfer precedes policy and connectivity validation.
+        pub fn hot_elevate(
+            &mut self,
+            id: &str,
+            to: IsolationRail,
+        ) -> Result<Placement, RailRouterError> {
+            let before =
+                self.get_placement(id)
+                    .ok_or_else(|| RailRouterError::WorkloadRejected {
+                        reason: format!("unknown workload {id}"),
+                    })?;
+            let from = before.rail;
+            if from == to || from.is_downgrade_to(to) {
+                return Err(RailRouterError::ElevationDenied { from, to });
+            }
+            self.config.check_mesh_connectivity(from, to)?;
+            self.observe(ISOLATION_ELEVATION_START, id, from, format!("target={to}"));
+            self.config
+                .policy(from)?
+                .is_subset_of(self.config.policy(to)?)?;
+            let placement = self
+                .runtime
+                .elevate_workload(id, &to.to_string(), now_ms())
+                .inspect_err(|_| {
+                    self.changed_on_rejection |= self.get_placement(id) != Some(before);
+                })?;
+            self.observe(ISOLATION_POLICY_PRESERVED, id, to, format!("source={from}"));
+            self.observe(
+                ISOLATION_ELEVATION_COMPLETE,
+                id,
+                to,
+                format!("source={from}"),
+            );
+            Ok(Placement::from(&placement))
+        }
+
+        /// INV-ISOLATION-BUDGET-BOUND. A failed reservation is observable
+        /// but never charged to a later successful operation.
+        pub fn record_latency(
+            &mut self,
+            id: &str,
+            charge_us: u64,
+        ) -> Result<Placement, RailRouterError> {
+            let result = self
+                .runtime
+                .record_latency(id, charge_us)
+                .map(Placement::from);
+            if let Some(placement) = self.get_placement(id) {
+                self.observe(
+                    ISOLATION_BUDGET_CHECK,
+                    id,
+                    placement.rail,
+                    format!("charge_us={charge_us} accepted={}", result.is_ok()),
+                );
+            }
+            Ok(result?)
+        }
+
+        pub fn remove_workload(&mut self, id: &str) -> Result<Placement, RailRouterError> {
+            Ok(Placement::from(
+                &self.runtime.remove_workload(id, now_ms())?,
+            ))
+        }
+
+        /// Audit the current runtime's placements and transition histories.
+        pub fn mesh_profile_report(&self) -> MeshProfileReport {
+            let workloads = self.runtime.workloads();
+            let mut counts: BTreeMap<String, usize> = self
+                .runtime
+                .topology()
+                .rails
+                .keys()
+                .map(|id| (id.clone(), 0))
+                .collect();
+            for p in workloads.values() {
+                *counts.entry(p.current_rail_id.clone()).or_default() += 1;
+            }
+            let mut transitions = workloads.values().flat_map(|p| &p.elevation_history);
+            let continuity = transitions.clone().all(|step| {
+                let from = self
+                    .config
+                    .policy(IsolationRail::from_level(step.from_level));
+                let to = self.config.policy(IsolationRail::from_level(step.to_level));
+                matches!((from, to), (Ok(a), Ok(b)) if a.is_subset_of(b).is_ok())
+            });
+            let slots_match = counts.iter().all(|(id, count)| {
+                self.runtime
+                    .rail_states()
+                    .get(id)
+                    .is_some_and(|s| s.active_count == *count)
+                    && self
+                        .runtime
+                        .topology()
+                        .rails
+                        .get(id)
+                        .is_some_and(|r| *count <= r.capacity)
+            });
+            MeshProfileReport {
+                total_rails: self.runtime.topology().rails.len(),
+                total_workloads: workloads.len(),
+                rail_counts: counts,
+                policy_continuity_enforced: continuity,
+                hot_elevation_only_stricter: transitions
+                    .all(|s| s.from_level.can_elevate_to(&s.to_level)),
+                budget_bound_enforced: workloads.values().all(|p| {
+                    p.policy.preserve_latency_budget
+                        && p.latency_consumed_us <= p.policy.latency_budget_us
+                }),
+                fail_safe_on_error: slots_match && !self.changed_on_rejection,
+            }
+        }
+    }
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
