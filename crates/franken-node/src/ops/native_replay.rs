@@ -3473,8 +3473,8 @@ mod engine {
     };
     use frankenengine_engine::ast::ParseGoal;
     use frankenengine_engine::baseline_interpreter::{
-        ConsoleEntry, ConsoleLevel, InterpreterConfig, InterpreterCore, InterpreterError,
-        LaneChoice,
+        ConsoleEntry, ConsoleLevel, ExecutionResult, InterpreterConfig, InterpreterCore,
+        InterpreterError, LaneChoice,
     };
     use frankenengine_engine::capability::RuntimeCapability;
     use frankenengine_engine::deterministic_replay::{
@@ -7931,6 +7931,20 @@ mod engine {
             if tick > max_tick {
                 return Err(format!("tick {tick} out of range 0..={max_tick}"));
             }
+            self.reconstruct(|core, module| {
+                core.arm_state_capture_at_tick(tick);
+                core.execute(module)
+            })?
+            .ok_or_else(|| unavailable_snapshot(tick))
+        }
+
+        fn reconstruct(
+            &self,
+            execute: impl FnOnce(
+                &mut InterpreterCore,
+                &Ir3Module,
+            ) -> Result<ExecutionResult, InterpreterError>,
+        ) -> Result<Option<InterpreterStateSnapshot>, String> {
             let mut core = InterpreterCore::new(self.config.clone(), self.trace_id.as_str());
             core.set_entry_flow_label_ceiling(self.entry_flow_label_ceiling.clone());
             if let Some((resolver, hash, context)) = &self.module_resolver {
@@ -7980,8 +7994,7 @@ mod engine {
                     .begin_execution()
                     .map_err(|error| format!("begin offline time-travel host-I/O tape: {error}"))?;
             }
-            core.arm_state_capture_at_tick(tick);
-            let exec = core.execute(&self.ir3).map_err(|error| {
+            let exec = execute(&mut core, &self.ir3).map_err(|error| {
                 format!("offline state reconstruction could not re-execute module: {error}")
             })?;
             if let Some(provider) = &replay_process_provider {
@@ -8045,38 +8058,98 @@ mod engine {
                 );
             }
 
-            match core.take_captured_state() {
-                Some(captured) => Ok(InterpreterStateSnapshot::from_captured(captured)),
-                None => Err(format!(
-                    "interpreter state unavailable at tick {tick}: no instruction boundary landed exactly on that nondeterminism tick"
-                )),
-            }
+            Ok(core
+                .take_captured_state()
+                .map(InterpreterStateSnapshot::from_captured))
         }
     }
 
-    fn checked_robot_inspection_response(
-        prepared: &PreparedTimeTravelCore,
-        tick: u64,
+    fn unavailable_snapshot(tick: u64) -> String {
+        format!(
+            "interpreter state unavailable at tick {tick}: no exact instruction boundary could be captured within the memory budget"
+        )
+    }
+
+    fn robot_inspection_failure(error: String) -> Result<String, String> {
+        serde_json::to_string(&RobotResponse {
+            ok: false,
+            payload: None,
+            error: Some(error),
+        })
+        .map_err(|error| format!("serialize robot inspection failure: {error}"))
+    }
+
+    /// The cursor has already resolved each inspection to a tick. Observe
+    /// those boundaries in one offline execution, regardless of seek order.
+    /// Retain only bounded, redacted lines while the execution is provisional.
+    fn fill_robot_inspections(
+        prepared: Result<PreparedTimeTravelCore, String>,
+        positions: BTreeMap<u64, Vec<usize>>,
+        responses: &mut [String],
         redact_secret_values: bool,
-    ) -> Result<String, String> {
-        // A matching nondeterminism tape alone is insufficient: deterministic
-        // programs have an empty tape even if reconstruction throws or produces
-        // different output. Use the same completed-execution, host-effect and
-        // output checks as non-robot inspection before publishing any snapshot.
-        match prepared.snapshot_at(tick) {
-            Ok(snapshot) => format_robot_inspection_response(tick, &snapshot, redact_secret_values),
-            Err(error) => serde_json::to_string(&RobotResponse {
-                ok: false,
-                payload: None,
-                error: Some(error),
+        mut budget: RobotResponseBudget,
+    ) -> Result<(), String> {
+        let ticks = positions.keys().copied().collect();
+        let copies: BTreeMap<_, _> = positions
+            .iter()
+            .map(|(&tick, slots)| (tick, slots.len()))
+            .collect();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(positions.len());
+        let mut provisional = budget.clone();
+        let verified = prepared.and_then(|prepared| {
+            prepared.reconstruct(|core, module| {
+                core.execute_with_state_captures(module, ticks, move |state| {
+                    let tick = state.tick;
+                    let snapshot = InterpreterStateSnapshot::from_captured(state);
+                    let line =
+                        format_robot_inspection_response(tick, &snapshot, redact_secret_values)
+                            .and_then(|line| {
+                                let count = copies.get(&tick).ok_or_else(|| {
+                                    format!("unexpected robot inspection at tick {tick}")
+                                })?;
+                                provisional.reserve_copies(&line, *count)?;
+                                Ok((tick, line))
+                            });
+                    let more = line.is_ok();
+                    // One entry per distinct tick, including any terminal error.
+                    sender.send(line).is_ok() && more
+                })
             })
-            .map_err(|error| format!("serialize robot inspection failure: {error}")),
+        });
+        // Even a deterministic program with an empty tape can fail after
+        // its first observation. Never publish a prefix on any divergence.
+        let mut lines = match verified {
+            Ok(_) => Ok(receiver
+                .into_iter()
+                .collect::<Result<BTreeMap<_, _>, _>>()?),
+            Err(error) => {
+                drop(receiver);
+                Err(error)
+            }
+        };
+        for (tick, indices) in positions {
+            let line = match &mut lines {
+                Ok(lines) => match lines.remove(&tick) {
+                    Some(line) => line,
+                    None => robot_inspection_failure(unavailable_snapshot(tick))?,
+                },
+                Err(error) => robot_inspection_failure(error.clone())?,
+            };
+            if let Some((&first, rest)) = indices.split_first() {
+                budget.reserve_copies(&line, indices.len())?;
+                for &index in rest {
+                    responses[index] = line.clone();
+                }
+                responses[first] = line;
+            }
         }
+        Ok(())
     }
 
     /// Count the actual outer JSON string encoding without allocating a second
     /// escaped copy. The wire protocol carries response lines as JSON strings;
     /// counting raw line bytes would undercount quotes and control escapes.
+    #[derive(Clone)]
     struct RobotResponseBudget {
         encoded_bytes: usize,
         lines: usize,
@@ -8129,6 +8202,24 @@ mod engine {
             serde_json::to_writer(&mut *self, line)
                 .map_err(|error| format!("bound native time-travel robot output: {error}"))?;
             self.lines += 1;
+            Ok(())
+        }
+
+        fn reserve_copies(&mut self, line: &str, count: usize) -> Result<(), String> {
+            if count == 0 {
+                return Ok(());
+            }
+            let before = self.encoded_bytes;
+            self.reserve_line(line)?;
+            // Every copy after the first includes its own comma. Reuse the
+            // measured JSON string length even for quotes and control escapes.
+            let width = self.encoded_bytes - before + usize::from(self.lines == 1);
+            let extra = width.saturating_mul(count - 1);
+            if extra > self.limit.saturating_sub(self.encoded_bytes) {
+                return Err("native time-travel robot output exceeds its byte limit".to_string());
+            }
+            self.encoded_bytes += extra;
+            self.lines += count - 1;
             Ok(())
         }
     }
@@ -8363,9 +8454,8 @@ mod engine {
                 )
                 .map_err(|error| format!("initialize native time-travel robot cursor: {error}"))?;
                 let debugger = TimeTravelDebugger::new(cursor, build_debugger_events(expected));
-                let prepared_core = PreparedTimeTravelCore::prepare(&payload, expected);
                 let mut session = RobotSession::new(debugger);
-                let mut cached_inspection_lines: BTreeMap<u64, String> = BTreeMap::new();
+                let mut positions = BTreeMap::<u64, Vec<usize>>::new();
                 let mut result = NativeTimeTravelRobotResult {
                     capture_payload_sha256: capture.payload_sha256,
                     baseline,
@@ -8386,61 +8476,34 @@ mod engine {
                         let resolved_tick =
                             tick.unwrap_or_else(|| session.debugger().cursor().current_tick());
                         let max_tick = session.debugger().cursor().total_ticks();
-                        if resolved_tick > max_tick {
-                            let response = RobotResponse {
-                                ok: false,
-                                payload: None,
-                                error: Some(format!(
-                                    "tick {resolved_tick} out of range 0..={max_tick}"
-                                )),
-                            };
-                            serde_json::to_string(&response).map_err(|error| {
-                                format!("serialize robot error response: {error}")
-                            })?
-                        } else if let Some(cached) = cached_inspection_lines.get(&resolved_tick) {
-                            cached.clone()
-                        } else if let Ok(prepared) = &prepared_core {
-                            checked_robot_inspection_response(
-                                prepared,
-                                resolved_tick,
-                                request.redact_secret_values,
-                            )?
-                        } else {
-                            let reason = prepared_core
-                                .as_ref()
-                                .err()
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    format!(
-                                        "interpreter state snapshot unavailable at tick {resolved_tick}"
-                                    )
-                                });
-                            let response = RobotResponse {
-                                ok: false,
-                                payload: None,
-                                error: Some(reason),
-                            };
-                            serde_json::to_string(&response).map_err(|error| {
-                                format!("serialize robot unavailable response: {error}")
-                            })?
+                        if resolved_tick <= max_tick {
+                            // Inspect has no cursor side effects. Keep its exact
+                            // transcript position while navigation continues.
+                            positions
+                                .entry(resolved_tick)
+                                .or_default()
+                                .push(result.responses.len());
+                            result.responses.push(String::new());
+                            continue;
                         }
+                        robot_inspection_failure(format!(
+                            "tick {resolved_tick} out of range 0..={max_tick}"
+                        ))?
                     } else {
                         let raw = session.handle_line(line);
                         redact_robot_response_line(&raw, request.redact_secret_values)?
                     };
                     response_budget.reserve_line(&response_line)?;
-                    if let Ok(RobotRequest::Inspect { tick }) =
-                        serde_json::from_str::<RobotRequest>(line)
-                    {
-                        let resolved_tick =
-                            tick.unwrap_or_else(|| session.debugger().cursor().current_tick());
-                        // Only cache responses already admitted to the bounded
-                        // transcript. Deterministic refusals are cacheable too.
-                        cached_inspection_lines
-                            .entry(resolved_tick)
-                            .or_insert_with(|| response_line.clone());
-                    }
                     result.responses.push(response_line);
+                }
+                if !positions.is_empty() {
+                    fill_robot_inspections(
+                        PreparedTimeTravelCore::prepare(&payload, expected),
+                        positions,
+                        &mut result.responses,
+                        request.redact_secret_values,
+                        response_budget,
+                    )?;
                 }
 
                 Ok(result)
@@ -13996,9 +14059,18 @@ mod engine {
                         "exit" => prepared.expected_exit_code = Some(17),
                         _ => unreachable!(),
                     }
-                    let line = checked_robot_inspection_response(&prepared, 0, true)
-                        .expect("typed reconstruction refusal");
-                    let rejected: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut lines = vec![String::new(); 2];
+                    fill_robot_inspections(
+                        Ok(prepared),
+                        BTreeMap::from([(0, vec![0, 1])]),
+                        &mut lines,
+                        true,
+                        RobotResponseBudget::new(MAX_NATIVE_TIME_TRAVEL_RESPONSE_BYTES),
+                    )
+                    .expect("typed reconstruction refusal");
+                    assert_eq!(lines[0], lines[1]);
+                    let line = &lines[0];
+                    let rejected: serde_json::Value = serde_json::from_str(line).unwrap();
                     assert_eq!(rejected["ok"], false, "{fault}: {line}");
                     assert!(rejected["payload"].is_null(), "{fault}: {line}");
                     assert!(
@@ -14038,6 +14110,25 @@ mod engine {
                 serde_json::to_vec(&Vec::<String>::new()).unwrap().len()
             );
             assert!(empty.reserve_line("").is_err());
+
+            for prefix in [vec![], vec!["first\nline", ""]] {
+                for count in [1, 2, MAX_NATIVE_TIME_TRAVEL_ROBOT_LINES - prefix.len()] {
+                    let mut transcript = prefix.clone();
+                    transcript.extend(std::iter::repeat_n(line, count));
+                    let bytes = serde_json::to_vec(&transcript).unwrap().len();
+                    for limit in [bytes, bytes - 1] {
+                        let mut budget = RobotResponseBudget::new(limit);
+                        for item in &prefix {
+                            budget.reserve_line(item).unwrap();
+                        }
+                        assert_eq!(budget.reserve_copies(line, count).is_ok(), limit == bytes);
+                        if limit == bytes {
+                            assert_eq!(budget.encoded_bytes, bytes);
+                            assert_eq!(budget.lines, transcript.len());
+                        }
+                    }
+                }
+            }
         }
 
         #[test]
@@ -14130,9 +14221,50 @@ mod engine {
                 assert_eq!(first.tick, 0);
                 assert!(!first.registers.iter().any(|slot| slot.value == frozen));
                 assert_eq!(prepared.snapshot_at(end).unwrap(), last);
+                let expected_lines = [
+                    format_robot_inspection_response(end, &last, true).unwrap(),
+                    format_robot_inspection_response(0, &first, true).unwrap(),
+                    format_robot_inspection_response(end, &last, true).unwrap(),
+                ];
+                let positions = BTreeMap::from([(0, vec![1]), (end, vec![0, 2])]);
+                let exact_bytes = serde_json::to_vec(&expected_lines).unwrap().len();
+                let mut responses = vec![String::new(); 3];
+                let overflow = fill_robot_inspections(
+                    PreparedTimeTravelCore::prepare(&payload, expected),
+                    positions.clone(),
+                    &mut responses,
+                    true,
+                    RobotResponseBudget::new(exact_bytes - 1),
+                );
+                assert!(overflow.unwrap_err().contains("byte limit"));
+                assert!(responses.iter().all(String::is_empty));
+                fill_robot_inspections(
+                    PreparedTimeTravelCore::prepare(&payload, expected),
+                    positions.clone(),
+                    &mut responses,
+                    true,
+                    RobotResponseBudget::new(exact_bytes),
+                )
+                .expect("reverse order and duplicate seeks fit exactly");
+                assert_eq!(responses, expected_lines);
                 prepared.expected_trace.deterministic_witness.digest ^= 1;
                 let error = prepared.snapshot_at(0).unwrap_err();
                 assert!(error.contains("deterministic witness"), "{error}");
+                fill_robot_inspections(
+                    Ok(prepared),
+                    positions,
+                    &mut responses,
+                    true,
+                    RobotResponseBudget::new(exact_bytes),
+                )
+                .expect("all provisional replies replaced with typed refusals");
+                for line in responses {
+                    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(reply["ok"], false);
+                    assert!(reply["payload"].is_null());
+                    assert!(line.contains("deterministic witness"));
+                    assert!(!line.contains("FROZEN_ENTRY_VALUE"));
+                }
             });
         }
 

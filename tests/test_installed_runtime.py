@@ -134,12 +134,15 @@ def project_cli(tmp_path):
     for folder in (project, home):
         folder.mkdir(mode=0o700)
 
-    def invoke(*args, expected=True, cwd=project, owner=home, config=None, human=False, event_code=None):
+    def invoke(
+        *args, expected=True, cwd=project, owner=home, config=None,
+        human=False, event_code=None, stdin=None,
+    ):
         argv = list(args)
         if not human:
             argv.insert(argv.index("--") if "--" in argv else len(argv), "--json")
         result = subprocess.run(
-            [binary, *argv], cwd=cwd, text=True,
+            [binary, *argv], cwd=cwd, text=True, input=stdin,
             capture_output=True, timeout=60, env=cli_environment(owner, tmp_path) | (config or {}),
         )
         assert (result.returncode == 0) is expected, result.stdout[:800] + result.stderr[:800]
@@ -1284,6 +1287,99 @@ def test_authenticated_replay_uses_recorded_source_io_and_policy(
     refused = replay(damaged, runtime_key, False)
     assert "integrity" in refused["error"]
     assert "execution_result" not in wrong and "execution_result" not in refused
+
+
+@pytest.mark.parametrize("ext", ["cjs", "mjs"])
+def test_offline_robot_seeks_preserve_captured_modules_and_effects(project_cli, tmp_path, ext):
+    project, _, invoke = project_cli
+    invoke("init", "--profile", "legacy-risky", "--out-dir", ".")
+    entry, helper = project / f"invoice.{ext}", project / f"rates.{ext}"
+    if ext == "cjs":
+        helper.write_text("module.exports = 7;\n")
+        imports = "const fs = require('fs'); const rate = require('./rates.cjs');"
+    else:
+        helper.write_text("export default 7;\n")
+        imports = "import fs from 'fs'; import rate from './rates.mjs';"
+    entry.write_text(imports + """
+const start = performance.now();
+const units = Number(fs.readFileSync('units.txt', 'utf8'));
+const receipt = { subtotal: units * rate, phase: 'priced-order' };
+const priced = performance.now();
+fs.writeFileSync('posted.txt', String(receipt.subtotal));
+receipt.phase = 'posted-order';
+const posted = performance.now();
+console.log(receipt.phase, receipt.subtotal, start <= priced && priced <= posted);
+""")
+    units, output = project / "units.txt", project / "posted.txt"
+    units.write_text("19")
+    run = invoke(
+        "run", entry.name, "--capture-replay", "--frozen-modules",
+        "--policy", "legacy-risky", "--runtime", "franken-engine",
+    )
+    assert run["dispatch"]["captured_output"]["stdout"] == "posted-order 133 true\n"
+    assert output.read_text() == "133"
+    recipient = tmp_path / "offline reviewer"
+    recipient.mkdir(mode=0o700)
+    run_key, runtime_key = recipient / "run.pub", recipient / "runtime.pub"
+    run_key.write_bytes((project / ".franken-node/keys/receipt-signing.pub").read_bytes())
+    identity = run["dispatch"]["runtime_evidence_identity_capture"]
+    runtime_key.write_text(identity["product_root_verification_key_hex"])
+    captured = invoke("incident", "capture", "--from-run", run["receipt"]["receipt_id"])
+    assert captured["effect_count"] == 2
+    exported = invoke("incident", "bundle", "--id", captured["incident_id"], "--verify")
+    bundle = recipient / "invoice.fnbundle"
+    bundle.write_bytes((project / exported["bundle_path"]).read_bytes())
+    helper.write_text("throw new Error('consulted live rates');\n")
+    entry.write_text("throw new Error('consulted live entry');\n")
+    units.write_text("100")
+    output.write_text("operator edit")
+    common = (
+        "incident", "replay", "--bundle", bundle, "--execute", "--require-policy-equivalence",
+        "--trusted-public-key", run_key, "--trusted-run-public-key", run_key,
+        "--trusted-runtime-public-key",
+    )
+    report = invoke(*common, runtime_key, "--inspect-steps", cwd=recipient, owner=recipient)
+    assert report["runtime_origin_verified"] is True
+    for field in ("matched", "decisions_match", "lane_match", "host_effects_match", "ir4_witness_match"):
+        assert report["execution_result"][field] is True, field
+    travel = report["native_time_travel"]
+    assert travel["policy_equivalence_certified"] is True
+    assert travel["total_ticks"] == 3
+    commands = [
+        {"cmd": "inspect", "tick": 3}, {"cmd": "goto", "tick": 2}, {"cmd": "inspect"},
+        {"cmd": "back"}, {"cmd": "inspect"}, {"cmd": "inspect", "tick": 0},
+        {"cmd": "inspect", "tick": 4}, {"cmd": "inspect", "tick": 3}, {"cmd": "inspect"},
+    ]
+
+    def robot(key, expected=True):
+        return invoke(
+            *common, key, "--robot", cwd=recipient, owner=recipient, human=True,
+            stdin="".join(json.dumps(command) + "\n" for command in commands),
+            expected=expected,
+        )
+
+    assert robot(run_key, expected=False) == ""
+    lines = robot(runtime_key).splitlines()
+    assert len(lines) == len(commands)
+    assert lines[0] == lines[7] and lines[4] == lines[8]
+    responses = [json.loads(line) for line in lines]
+    assert responses[6]["ok"] is False and "out of range" in responses[6]["error"]
+    assert responses[1]["payload"]["state"]["tick"] == 2
+    assert responses[3]["payload"]["state"]["tick"] == 1
+    for index, tick in [(0, 3), (2, 2), (4, 1), (5, 0)]:
+        reply = responses[index]
+        assert reply["ok"] is True, reply.get("error")
+        info = reply["payload"]
+        assert info["kind"] == "inspection"
+        assert info["tick"] == info["snapshot"]["tick"] == tick
+        assert "secret_values_redacted" in info
+    assert travel["state_snapshot_verified"] is True
+    assert travel["state_snapshot"] == responses[0]["payload"]["snapshot"]
+    assert "posted-order" in lines[0] and "posted-order" not in lines[2]
+    assert "priced-order" in lines[2] and "priced-order" not in lines[4]
+    assert "priced-order" not in lines[5] and "posted-order" not in lines[5]
+    assert output.read_text() == "operator edit" and units.read_text() == "100"
+    assert not (recipient / "posted.txt").exists()
 
 
 @pytest.fixture(scope="module")
