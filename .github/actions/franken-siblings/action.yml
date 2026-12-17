@@ -27,7 +27,7 @@ runs:
         set -euo pipefail
         bash "$GITHUB_WORKSPACE/scripts/bootstrap_source.sh" \
           --workspace "$GITHUB_WORKSPACE" \
-          --engine-ref 57defacef4dbc176db22ceb0816a5eda485d280d \
+          --engine-ref 1608c6d9a8f96fcb0644bc648df0a9b0e5a540ae \
           --receipt "$RUNNER_TEMP/sibling-revisions.txt"
         cat "$RUNNER_TEMP/sibling-revisions.txt"
     - name: Retain pinned source inputs in native workflow logs
