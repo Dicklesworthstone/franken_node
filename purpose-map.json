@@ -182,10 +182,15 @@
       "real_inputs": "Exported signed artifacts and an independently selected verification key",
       "effects": "Recompute the original result from bytes and reject a changed artifact",
       "tests": [
+        {
+          "id": "tests/test_installed_runtime::test_standalone_verifier_binds_export_run_and_runtime",
+          "read_on": "2026-12-17",
+          "scope": "A native invoice run is signed and exported with a separate publisher key. The standalone release verifier checks three pinned authorities and the signed file-read timeline from an empty recipient directory. The Python SDK reads the same bytes. Each swapped key and a changed receipt identifier is refused."
+        },
         {"id": "signed_session_cli_requires_the_callers_anchor_and_a_real_signature"},
         {"id": "signed_session_cli_rejects_step_reordering_splicing_truncation_and_payload_edits"}
       ],
-      "gap": "Exercise the standalone SDK on a signed export from the installed product."
+      "gap": "Rebuild the verifier against the pinned source and demonstrate two independent product faults caught by the installed test."
     },
     {
       "id": "performance",

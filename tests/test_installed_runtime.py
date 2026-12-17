@@ -21,22 +21,23 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def release_binary(profile):
-    explicit = os.environ.get("FRANKEN_NODE_BIN")
+def release_binary(profile, name="franken-node"):
+    override = {"franken-node": "FRANKEN_NODE_BIN", "franken-verifier": "FRANKEN_VERIFIER_BIN"}[name]
+    explicit = os.environ.get(override)
     if explicit:
         binary = shutil.which(explicit)
-        assert binary, f"FRANKEN_NODE_BIN is not executable: {explicit}"
+        assert binary, f"{override} is not executable: {explicit}"
         executable = Path(binary).resolve(strict=True)
         assert executable.is_file() and os.access(executable, os.X_OK), (
-            f"FRANKEN_NODE_BIN must select a regular executable file: {explicit}"
+            f"{override} must select a regular executable file: {explicit}"
         )
         return executable
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
-    for build in (profile, "release"):
-        binary = target / build / "franken-node"
+    for build in dict.fromkeys((profile, "release")):
+        binary = target / build / name
         if binary.is_file() and os.access(binary, os.X_OK):
             return binary.resolve(strict=True)
-    pytest.skip(f"build {profile} or set FRANKEN_NODE_BIN to a release executable")
+    pytest.skip(f"build {name} with {profile} or set {override} to a release executable")
 
 
 def sha256(path):
@@ -941,7 +942,8 @@ def test_live_fleet_quarantine_and_release_control_member_execution(native_proje
     assert requests[-7:] == snapshot + snapshot + [publish]
 
 
-def test_authenticated_replay_uses_recorded_source_io_and_policy(native_project, tmp_path):
+@pytest.fixture
+def invoice_capture(native_project):
     project, home, invoke = native_project
     entry = project / "report.js"
     data = project / "prices.txt"
@@ -957,23 +959,36 @@ def test_authenticated_replay_uses_recorded_source_io_and_policy(native_project,
     )
     assert report["dispatch"]["captured_output"]["stdout"] == "Invoice total 495\n"
     assert report["receipt"]["runtime_used"] == "franken_engine"
-    run_id = report["receipt"]["receipt_id"]
+    receipt = json.loads(Path(report["receipt_path"]).read_bytes())
+    assert receipt == report["receipt"]
+    run_id = receipt["receipt_id"]
     # Pin the operator's public keys before exporting the incident. The
     # recipient has an empty state directory and no original signing keys.
-    recipient = tmp_path / "recipient"
-    recipient.mkdir(mode=0o700)
-    run_key = recipient / "run.pub"
-    run_key.write_bytes((project / ".franken-node/keys/receipt-signing.pub").read_bytes())
+    run_public = (project / ".franken-node/keys/receipt-signing.pub").read_text().strip()
     captures = home / "state/franken-node/runtime-evidence/identity-captures"
-    (identity,) = captures.glob("*.json")
-    runtime_key = recipient / "runtime.pub"
-    runtime_key.write_text(json.loads(identity.read_bytes())["product_root_verification_key_hex"])
-    assert runtime_key.read_text().strip() != run_key.read_text().strip()
+    (capture_path,) = captures.glob("*.json")
+    identity = json.loads(capture_path.read_bytes())
+    assert identity == report["dispatch"]["runtime_evidence_identity_capture"]
+    assert not hmac.compare_digest(identity["product_root_verification_key_hex"], run_public)
     captured = invoke("incident", "capture", "--from-run", run_id)
     assert captured["receipt_id"] == run_id
     assert captured["native_replay_available"] is True
     assert captured["effect_count"] == 1
     assert captured["verification"]["receipt_binding"] == "authenticated"
+    return report, run_public, identity, captured
+
+
+def test_authenticated_replay_uses_recorded_source_io_and_policy(
+    native_project, invoice_capture, tmp_path,
+):
+    project, _, invoke = native_project
+    _, run_public, identity, captured = invoice_capture
+    entry, data = project / "report.js", project / "prices.txt"
+    recipient = tmp_path / "recipient"
+    recipient.mkdir(mode=0o700)
+    run_key, runtime_key = recipient / "run.pub", recipient / "runtime.pub"
+    run_key.write_text(run_public + "\n")
+    runtime_key.write_text(identity["product_root_verification_key_hex"])
     exported = invoke("incident", "bundle", "--id", captured["incident_id"], "--verify")
     assert exported["source_authenticated"] is True
     assert exported["run_origin_authenticated"] is True
@@ -1016,6 +1031,96 @@ def test_authenticated_replay_uses_recorded_source_io_and_policy(native_project,
     refused = replay(damaged, runtime_key, False)
     assert "integrity" in refused["error"]
     assert "execution_result" not in wrong and "execution_result" not in refused
+
+
+@pytest.fixture(scope="module")
+def standalone_verifier():
+    return release_binary("release", "franken-verifier")
+
+
+def test_standalone_verifier_binds_export_run_and_runtime(
+    standalone_verifier, native_project, invoice_capture, tmp_path,
+):
+    from sdk.verifier.bindings.python.franken_verifier import verify_artifact
+
+    project, _, invoke = native_project
+    report, run_key, identity, captured = invoice_capture
+    receipt = report["receipt"]
+    runtime_key = identity["product_root_verification_key_hex"]
+    # Give the exporter its own key. Substituting it for the original run
+    # authority must fail even when the export itself is correctly signed.
+    publisher = tmp_path / "incident publisher"
+    publisher.mkdir(mode=0o700)
+    invoke("init", "--profile", "balanced", "--out-dir", ".", cwd=publisher, owner=publisher)
+    signing_key = publisher / ".franken-node/keys/receipt-signing.key"
+    export_key = signing_key.with_suffix(".pub").read_text().strip()
+    assert len({export_key, run_key, runtime_key}) == 3
+    exported = invoke(
+        "incident", "bundle", "--id", captured["incident_id"], "--verify",
+        "--receipt-signing-key", signing_key,
+    )
+    artifact = (project / exported["bundle_path"]).read_bytes()
+    recipient = tmp_path / "offline auditor"
+    recipient.mkdir(mode=0o700)
+
+    def audit(data, exporter=export_key, run=run_key, runtime=runtime_key, refusal=None):
+        result = subprocess.run(
+            [standalone_verifier, "verify", "--format", "incident-bundle", "--timeline-from", "1",
+             "--trusted-key-hex", exporter, "--trusted-run-key-hex", run,
+             "--trusted-runtime-key-hex", runtime],
+            input=data, capture_output=True, timeout=30, cwd=recipient,
+            env=cli_environment(recipient, recipient),
+        )
+        assert result.returncode == (1 if refusal else 0), (result.stdout[:600], result.stderr[:600])
+        verdict = json.loads(result.stdout)
+        assert verdict["schema_version"] == "franken-verifier-cli/v1"
+        if refusal:
+            assert verdict["verdict"] == "rejected"
+            assert verdict["error"]["code"] == refusal
+            assert "scope" not in verdict and "facts" not in verdict
+        return verdict
+
+    checked = audit(artifact)
+    assert checked["verdict"] == "verified"
+    assert checked["format"] == "incident-bundle"
+    assert checked["scope"] == "authenticated_runtime_incident"
+    assert hmac.compare_digest(checked["artifact_sha256"], hashlib.sha256(artifact).hexdigest())
+    facts = checked["facts"]
+    assert facts["incident_id"] == captured["incident_id"]
+    assert hmac.compare_digest(facts["signer_public_key_hex"], export_key)
+    assert facts["run_origin"]["receipt_id"] == receipt["receipt_id"]
+    assert hmac.compare_digest(facts["run_origin"]["receipt_hash"], receipt["receipt_hash"])
+    assert hmac.compare_digest(facts["run_origin"]["signer_public_key_hex"], run_key)
+    assert hmac.compare_digest(facts["runtime_origin"]["session_nonce"], identity["session_nonce"])
+    assert facts["runtime_origin"]["product_root_key_id"] == identity["product_root_key_id"]
+    assert hmac.compare_digest(
+        facts["native_capture"]["payload_sha256"], receipt["native_replay_payload_sha256"],
+    )
+    assert facts["native_capture"]["host_io_exchange_count"] == facts["event_count"] == 1
+    [effect] = report["dispatch"]["host_effect_ledger"]["entries"]
+    page = facts["timeline_page"]
+    assert page["first_sequence"] == 1 and page["next_sequence"] is None
+    [event] = page["events"]
+    assert event["sequence_number"] == 1
+    assert event["effect"] == {
+        "effect_kind": "fs_read", "outcome": "allowed",
+        "chain_hash": effect["chain_hash"], "receipt_hash": effect["receipt_hash"],
+    }
+
+    audit(artifact, exporter=run_key, refusal="SIGNER_UNTRUSTED")
+    audit(artifact, run=export_key, refusal="RUN_ORIGIN_SIGNATURE_INVALID")
+    audit(artifact, runtime=run_key, refusal="RUNTIME_ORIGIN_SIGNER_UNTRUSTED")
+    original = receipt["receipt_id"].encode("ascii")
+    assert original in artifact
+    altered = original[:-1] + (b"0" if original[-1:] != b"0" else b"1")
+    audit(artifact.replace(original, altered), refusal="INTEGRITY_MISMATCH")
+    assert not list(recipient.iterdir())
+    # Exercise the SDK's own protocol checks with the real executable, too.
+    verified = verify_artifact(
+        artifact, export_key, verifier=standalone_verifier, trusted_run_public_key_hex=run_key,
+        trusted_runtime_public_key_hex=runtime_key, timeline_from=1,
+    )
+    assert verified == checked
 
 
 def test_verify_signed_release_archive_and_reject_changed_bytes(tmp_path, packaged_runtime):
