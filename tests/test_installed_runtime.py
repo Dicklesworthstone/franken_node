@@ -171,7 +171,7 @@ def test_watchdog_preserves_guest_arguments_and_signed_policy(native_project, tm
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from scripts.bench_installed_apps import verify_records
 
-    project, owner, _ = native_project
+    project, owner, invoke = native_project
     binary = release_binary("release-perf")
     entry = project / "daily report.cjs"
     entry.write_text("console.log(JSON.stringify(process.argv.slice(2)));\n")
@@ -229,6 +229,31 @@ def test_watchdog_preserves_guest_arguments_and_signed_policy(native_project, tm
         verify_records(state, public, "another report.cjs", 1)
     with pytest.raises(ValueError, match="invalid native ledger signature"):
         verify_records(state, bytes([public[0] ^ 1]) + public[1:], entry.name, 1)
+
+    # Force real rotation while preserving both signed ledger records. The
+    # content-derived ID can cause either receipt to be archived first.
+    output = invoke(
+        "run", *arguments, output="stdout",
+        config={
+            "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true",
+            "FRANKEN_NODE_OBSERVABILITY_MAX_RECEIPTS": "1",
+        },
+    )
+    assert json.loads(output) == guest
+    receipts = state / "execution-receipts"
+    active, = receipts.glob("*/*.json")
+    archived, = receipts.glob("archive/*/*.json")
+    assert active.stem != archived.stem
+    verified = verify_records(state, public, entry.name, 2)
+    assert verified["receipt_hashes"] == {
+        path.stem: json.loads(path.read_bytes())["receipt_hash"] for path in (active, archived)
+    }
+
+    duplicate = receipts / archived.relative_to(receipts / "archive")
+    duplicate.parent.mkdir(exist_ok=True)
+    shutil.copyfile(archived, duplicate)
+    with pytest.raises(ValueError, match="duplicate native receipt"):
+        verify_records(state, public, entry.name, 2)
 
 
 def verify_remote_capability(token, material):

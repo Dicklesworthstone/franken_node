@@ -25,11 +25,13 @@ import json
 import os
 import random
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import tomllib
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import NamedTuple
 
@@ -256,24 +258,45 @@ def matches(observed: dict, expected: dict, minimum: int, oracle: bytes | None =
     )
 
 
+def _record_paths(root: Path, *, include_archive: bool) -> dict[Path, Path]:
+    """Map the original day/id to its one physical file, including receipt rotation."""
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("incomplete native receipt or ledger history")
+    paths = {}
+    for day in root.iterdir():
+        if day.is_symlink() or not day.is_dir():
+            raise ValueError("unexpected native history directory")
+        if include_archive and day.name == "archive":
+            entries = _record_paths(day, include_archive=False).items()
+        else:
+            if date.fromisoformat(day.name).isoformat() != day.name:
+                raise ValueError("invalid native history day")
+            entries = ((path.relative_to(root), path) for path in day.iterdir())
+        for relative, path in entries:
+            if relative in paths:
+                raise ValueError("duplicate native receipt in active and archived history")
+            info = path.lstat()
+            if path.suffix != ".json" or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("unexpected native history file")
+            paths[relative] = path
+    return paths
+
+
 def verify_records(state: Path, public_key: bytes, entry: str, launches: int) -> dict:
     """Verify every ledger with the init key and bind it to its execution receipt."""
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     key = Ed25519PublicKey.from_public_bytes(public_key)
-    receipts = state / "execution-receipts"
-    records = state / "run-ledgers"
-    paths = {path.relative_to(receipts) for path in receipts.glob("*/*.json")}
-    if not paths or len(paths) != launches or paths != {
-        path.relative_to(records) for path in records.glob("*/*.json")
-    }:
+    receipts = _record_paths(state / "execution-receipts", include_archive=True)
+    records = _record_paths(state / "run-ledgers", include_archive=False)
+    if not receipts or len(receipts) != launches or receipts.keys() != records.keys():
         raise ValueError("incomplete native receipt or ledger history")
     hashes = {}
     graph_pins = set()
-    for path in sorted(paths):
-        receipt = json.loads((receipts / path).read_bytes())
-        record = json.loads((records / path).read_bytes())
+    for path in sorted(receipts):
+        receipt = json.loads(receipts[path].read_bytes())
+        record = json.loads(records[path].read_bytes())
         signature = bytes.fromhex(record.pop("record_signature"))
         signed = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
                             allow_nan=False).encode()
@@ -283,6 +306,10 @@ def verify_records(state: Path, public_key: bytes, entry: str, launches: int) ->
             raise ValueError("invalid native ledger signature") from exc
         if (
             receipt["receipt_id"] != path.stem or path.stem in hashes
+            or record["receipt_id"] != path.stem or record["app_path"] != entry
+            or record["receipt_path"] != f".franken-node/state/execution-receipts/{path.as_posix()}"
+            or receipt["end_time_utc"][:10] != path.parent.name
+            or record["policy_mode"] != "balanced"
             or receipt != record["receipt_snapshot"] or receipt["receipt_hash"] != record["receipt_hash"]
             or receipt["runtime_used"] != "franken_engine" or receipt["exit_code"] != 0
             or receipt["app_path"] != entry or receipt["policy_mode"] != "balanced"
