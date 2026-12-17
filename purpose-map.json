@@ -19,8 +19,8 @@
       "tests": [
         {
           "id": "tests/test_installed_runtime::test_offline_release_first_run_and_receipt",
-          "read_on": "2026-12-15",
-          "scope": "Offline install on Linux, release-local 9698003ac22702e0f763588885622daf03073c06. Checks the installed bytes, generated profile, native dispatch, totals and on-disk receipt.",
+          "read_on": "2026-12-17",
+          "scope": "Offline install on Linux, release-perf 845d4e09cee0b10837260448c1bee4bf7e1df2cd. Checks the installed bytes, generated profile, native dispatch, totals and on-disk receipt.",
           "proof": {
             "breaks": ["installer-checksum", "installer-prefix"],
             "caught": ["installer-checksum", "installer-prefix"],
@@ -202,12 +202,17 @@
         {
           "id": "tests/test_installed_runtime::test_standalone_verifier_binds_export_run_and_runtime",
           "read_on": "2026-12-17",
-          "scope": "A native invoice run is signed and exported with a separate publisher key. The standalone release verifier checks three pinned authorities and the signed file-read timeline from an empty recipient directory. The Python SDK reads the same bytes. Each swapped key and a changed receipt identifier is refused."
+          "scope": "A native invoice run is signed and exported with a separate publisher key. From an empty recipient directory the standalone verifier and the public Python SDK check three pinned authorities and the signed file-read timeline. Both interfaces must refuse each swapped key and a changed receipt identifier with the expected error code, message and exit status.",
+          "proof": {
+            "breaks": ["sdk-run-anchor", "sdk-refusal"],
+            "caught": ["sdk-run-anchor", "sdk-refusal"],
+            "report": "suite-sabotage.json"
+          }
         },
         {"id": "signed_session_cli_requires_the_callers_anchor_and_a_real_signature"},
         {"id": "signed_session_cli_rejects_step_reordering_splicing_truncation_and_payload_edits"}
       ],
-      "gap": "Rebuild the verifier against the pinned source and demonstrate two independent product faults caught by the installed test."
+      "gap": "Both SDK faults were caught with the verifier binary identified in suite-sabotage.json. Its source revision is unconfirmed. Rebuild the verifier against the pinned source and recheck both interfaces."
     },
     {
       "id": "performance",
@@ -219,8 +224,8 @@
       "tests": [
         {
           "id": "tests/test_installed_runtime::test_live_triad_signed_report_and_independent_replay",
-          "read_on": "2026-12-15",
-          "scope": "Release-perf d6929765dbe7ecbdc64a37bb12f137b056dc05d3, Node 26.3.0 and Bun 1.4.5. Checks three observations per runtime per workload, the persisted signed report, independent replay and refusal of a changed observation.",
+          "read_on": "2026-12-17",
+          "scope": "Release-perf 845d4e09cee0b10837260448c1bee4bf7e1df2cd, Node 26.15.0 and Bun 1.4.5. Checks three observations per runtime per workload, the persisted signed report, independent replay and refusal of a changed observation.",
           "proof": {
             "breaks": ["triad-bun", "triad-signature"],
             "caught": ["triad-bun", "triad-signature"],

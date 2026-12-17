@@ -1,7 +1,7 @@
 """Exercise install, execution, replay and comparison with real release executables."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
 import hashlib
 import hmac
 import json
@@ -1522,7 +1522,7 @@ def standalone_verifier():
 def test_standalone_verifier_binds_export_run_and_runtime(
     standalone_verifier, native_project, invoice_capture, tmp_path,
 ):
-    from sdk.verifier.bindings.python.franken_verifier import verify_artifact
+    from sdk.verifier.bindings.python.franken_verifier import VerifierError, verify_artifact
 
     project, _, invoke = native_project
     report, run_key, identity, captured = invoice_capture
@@ -1544,6 +1544,13 @@ def test_standalone_verifier_binds_export_run_and_runtime(
     recipient = tmp_path / "offline auditor"
     recipient.mkdir(mode=0o700)
 
+    def sdk_audit(data, exporter, run, runtime):
+        with chdir(recipient):
+            return verify_artifact(
+                data, exporter, verifier=standalone_verifier, trusted_run_public_key_hex=run,
+                trusted_runtime_public_key_hex=runtime, timeline_from=1,
+            )
+
     def audit(data, exporter=export_key, run=run_key, runtime=runtime_key, refusal=None):
         result = subprocess.run(
             [standalone_verifier, "verify", "--format", "incident-bundle", "--timeline-from", "1",
@@ -1559,6 +1566,12 @@ def test_standalone_verifier_binds_export_run_and_runtime(
             assert verdict["verdict"] == "rejected"
             assert verdict["error"]["code"] == refusal
             assert "scope" not in verdict and "facts" not in verdict
+            with pytest.raises(VerifierError) as rejected:
+                sdk_audit(data, exporter, run, runtime)
+            assert rejected.value.code == refusal
+            assert rejected.value.exit_code == result.returncode
+            assert str(rejected.value) == verdict["error"]["message"]
+            assert rejected.value.stderr == result.stderr
         return verdict
 
     checked = audit(artifact)
@@ -1595,13 +1608,9 @@ def test_standalone_verifier_binds_export_run_and_runtime(
     assert original in artifact
     altered = original[:-1] + (b"0" if original[-1:] != b"0" else b"1")
     audit(artifact.replace(original, altered), refusal="INTEGRITY_MISMATCH")
+    # A previous rejection must not poison a later verification.
+    assert sdk_audit(artifact, export_key, run_key, runtime_key) == checked
     assert not list(recipient.iterdir())
-    # Exercise the SDK's own protocol checks with the real executable, too.
-    verified = verify_artifact(
-        artifact, export_key, verifier=standalone_verifier, trusted_run_public_key_hex=run_key,
-        trusted_runtime_public_key_hex=runtime_key, timeline_from=1,
-    )
-    assert verified == checked
 
 
 def test_verify_signed_release_archive_and_reject_changed_bytes(tmp_path, packaged_runtime):

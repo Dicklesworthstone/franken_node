@@ -1,8 +1,15 @@
 {
- "out": "proof-final",
- "recorded_on": "2026-12-15",
- "source_report_sha256": "f18f18939f8d402bbf98e3ba52a15b682ec9fb48bbe0f460003cf2c2fdf81744",
- "scope": "sabotage_check.py on isolated copies, mounted at the original paths in a network-isolated Linux sandbox. Each named test ran three times per fault. The comparison panel used the four default test files below.",
+ "out": "panel-verified",
+ "recorded_on": "2026-12-17",
+ "source_report_sha256": "32908c7d9698b90020a6a6b0d217413dac09164784a032b26ea876d7ae6f43e5",
+ "scope": "sabotage_check.py on isolated copies, mounted at the original paths in a network-isolated Linux sandbox. Three named trials per fault. The four-file panel had 91 stable passes, 30 baseline failures on the earlier runtime and one Windows-only skip. Only tests passing in both baseline runs could detect a regression in the panel. Verifier source revision unconfirmed.",
+ "executables": {
+  "franken-node": "release-perf 845d4e09cee0b10837260448c1bee4bf7e1df2cd",
+  "franken-node_sha256": "13177dd3629de1e921af36eec986776af33021cdb3e2ad37aa09a5ab13e73592",
+  "franken-verifier_sha256": "9dc1f7da4c9654ab2ecac2be1b9fa56f6e0f188cd6e09669d33f61291a3aec78",
+  "node": "26.15.0",
+  "bun": "1.4.5"
+ },
  "panel": [
   "tests/test_installed_runtime.py",
   "tests/test_bench_runtime_vs_node.py",
@@ -13,11 +20,14 @@
   "installer-checksum": "Omit offline sidecar verification.",
   "installer-prefix": "Install into libexec instead of bin under the chosen prefix.",
   "triad-bun": "Publish Node samples as Bun samples without changing the reported interval.",
-  "triad-signature": "Replace the signature bytes with zeros."
+  "triad-signature": "Replace the signature bytes with zeros.",
+  "sdk-run-anchor": "Pass the publisher key in place of the run key.",
+  "sdk-refusal": "Replace the verifier's rejection code with PROTOCOL_INVALID."
  },
  "restored_sha256": {
   "install.sh": "80f6b03f495ccdae3403c8140ab85bdbae62f3288da7ea21a0ee3d83e415ed86",
-  "scripts/bench_runtime_vs_node.py": "5dbbb1675c3fa9640081a429d0f1a306dc28e00aee114c0510e43088995eb888"
+  "scripts/bench_runtime_vs_node.py": "5dbbb1675c3fa9640081a429d0f1a306dc28e00aee114c0510e43088995eb888",
+  "sdk/verifier/bindings/python/franken_verifier.py": "ed499f1b73b9ce1258c7764a7c413f9d7270fa3828931f3f7f8b0f8d23ac3172"
  },
  "runs": 3,
  "breaks": [
@@ -66,7 +76,7 @@
      "failed": 3,
      "runs": 3,
      "reached": true,
-     "message": "E AssertionError: assert None == '/tmp/pytest-of-ubuntu/pytest-0/test_offline_release_first_run0/home/.local/bin/franken-node'"
+     "message": "E AssertionError: assert '/opt/refs/franken-node' == '/tmp/pytest-.../franken-node'"
     }
    },
    "suite": {
@@ -96,7 +106,7 @@
      "failed": 3,
      "runs": 3,
      "reached": true,
-     "message": "E AssertionError: {'contradictions': ['workload_compute_loop.franken_vs_bun_ratio_ci95:[0.8072865003539779, 0.9705130319298662]!=recompu...2"
+     "message": "E AssertionError: {'contradictions': ['workload_compute_loop.franken_vs_bun_ratio_ci95:[0.5210168656361113, 0.9905103616694308]!=recompu...]"
     }
    },
    "suite": {
@@ -144,6 +154,58 @@
    },
    "left_behind": null,
    "withdrawn": []
+  },
+  {
+   "id": "sdk-run-anchor",
+   "file": "franken_verifier.py",
+   "claim": "Forward the independently supplied run key to the installed verifier.",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_standalone_verifier_binds_export_run_and_runtime": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: assert 'RUN_ORIGIN_SIGNATURE_INVALID' == 'RUNTIME_ORIG...NER_UNTRUSTED'"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": ["tests.test_installed_runtime::test_standalone_verifier_binds_export_run_and_runtime"],
+    "gone": [],
+    "reached": true,
+    "real": ["tests.test_installed_runtime::test_standalone_verifier_binds_export_run_and_runtime"]
+   },
+   "left_behind": null,
+   "withdrawn": []
+  },
+  {
+   "id": "sdk-refusal",
+   "file": "franken_verifier.py",
+   "claim": "Keep the verifier rejection code distinct from a broken protocol.",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_standalone_verifier_binds_export_run_and_runtime": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: assert 'PROTOCOL_INVALID' == 'SIGNER_UNTRUSTED'"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": ["tests.test_installed_runtime::test_standalone_verifier_binds_export_run_and_runtime"],
+    "gone": [],
+    "reached": true,
+    "real": ["tests.test_installed_runtime::test_standalone_verifier_binds_export_run_and_runtime"]
+   },
+   "left_behind": null,
+   "withdrawn": []
   }
  ],
  "baseline": {
@@ -157,13 +219,49 @@
    "failed": 0,
    "runs": 3
   },
+  "test_standalone_verifier_binds_export_run_and_runtime": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 3
+  },
   "suite": {
-   "pass": 63,
-   "fail": 0,
-   "skip": 23,
-   "passed_both_runs": 63,
-   "left_out": [],
-   "match_real": 2
+   "pass": 91,
+   "fail": 30,
+   "skip": 1,
+   "passed_both_runs": 91,
+   "left_out": [
+    "tests.test_installed_runtime::test_async_storage_keeps_invoice_scopes_across_shared_settlement[cjs]",
+    "tests.test_installed_runtime::test_async_storage_keeps_invoice_scopes_across_shared_settlement[mjs]",
+    "tests.test_installed_runtime::test_commonjs_jobs_wait_for_require_and_stop_on_first_failure[settled-disk]",
+    "tests.test_installed_runtime::test_commonjs_jobs_wait_for_require_and_stop_on_first_failure[settled-frozen]",
+    "tests.test_installed_runtime::test_commonjs_jobs_wait_for_require_and_stop_on_first_failure[throw-disk]",
+    "tests.test_installed_runtime::test_commonjs_jobs_wait_for_require_and_stop_on_first_failure[throw-frozen]",
+    "tests.test_installed_runtime::test_conditional_package_capture_execution_and_replay[cjs-node-addons-module-sync]",
+    "tests.test_installed_runtime::test_conditional_package_capture_execution_and_replay[mjs-module-sync-node-addons]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[None-disk]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[None-frozen]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[microtask-disk]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[microtask-frozen]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[module-disk]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[module-frozen]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[tick-disk]",
+    "tests.test_installed_runtime::test_dynamic_import_delivers_jobs_before_ticks[tick-frozen]",
+    "tests.test_installed_runtime::test_ed25519_grants_survive_rechecks_and_reject_wrong_authority",
+    "tests.test_installed_runtime::test_fleet_metrics_preserve_the_live_database_and_zone_boundaries",
+    "tests.test_installed_runtime::test_health_refuses_borrowed_project_evidence",
+    "tests.test_installed_runtime::test_health_reports_the_selected_build_and_actual_flush",
+    "tests.test_installed_runtime::test_init_refreshes_changed_signer_and_preserves_a_revoked_default",
+    "tests.test_installed_runtime::test_live_fleet_quarantine_and_release_control_member_execution",
+    "tests.test_installed_runtime::test_metrics_does_not_create_a_new_flush",
+    "tests.test_installed_runtime::test_offline_robot_seeks_preserve_captured_modules_and_effects[cjs]",
+    "tests.test_installed_runtime::test_offline_robot_seeks_preserve_captured_modules_and_effects[mjs]",
+    "tests.test_installed_runtime::test_process_module_scheduling_and_shape_permissions[disk-cjs]",
+    "tests.test_installed_runtime::test_process_module_scheduling_and_shape_permissions[disk-mjs]",
+    "tests.test_installed_runtime::test_process_module_scheduling_and_shape_permissions[frozen-cjs]",
+    "tests.test_installed_runtime::test_process_module_scheduling_and_shape_permissions[frozen-mjs]",
+    "tests.test_installed_runtime::test_signed_trust_decisions_control_later_native_runs"
+   ],
+   "match_real": 3
   }
  },
  "final": {
@@ -211,9 +309,27 @@
    "only_other_tests_failed_on": [],
    "covered_by": {}
   },
+  "test_standalone_verifier_binds_export_run_and_runtime": {
+   "tags": [],
+   "noticed": ["sdk-run-anchor", "sdk-refusal"],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  },
   "suite_sole_detectors": {
    "tests.test_installed_runtime::test_offline_release_first_run_and_receipt": [
     "installer-prefix"
+   ],
+   "tests.test_installed_runtime::test_standalone_verifier_binds_export_run_and_runtime": [
+    "sdk-run-anchor",
+    "sdk-refusal"
    ]
   }
  }
