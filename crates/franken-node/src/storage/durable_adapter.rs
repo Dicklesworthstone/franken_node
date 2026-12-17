@@ -38,6 +38,68 @@ use sha2::{Digest, Sha256};
 const DURABLE_ADAPTER_SCHEMA_VERSION: i64 = 1;
 const AUDIT_JOURNAL_TABLE: &str = "adapter_audit_journal";
 
+/// Pin an existing file across a read-only VFS open. A normal writer open can
+/// rewrite the header and move the mtime reported by the health check. The
+/// schema-only API reads rows through the pager, including the live WAL.
+pub(crate) fn open_metrics_connection(db_path: &Path) -> io::Result<Option<Connection>> {
+    match std::fs::symlink_metadata(db_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular database file for metrics",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let name = db_path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-UTF-8 database path for metrics",
+        )
+    })?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        std::fs::File::from(open(
+            db_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(0x0020_0000)
+            .share_mode(0x0000_0003)
+            .open(db_path)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::File::open(db_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(
+            "database changed type while opening for metrics",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return Err(io::Error::other("database has multiple links"));
+        }
+    }
+    let identity = fsqlite::FileIdentity::from_file(&file)?
+        .ok_or_else(|| io::Error::other("unavailable database file identity"))?;
+    let connection = Connection::open_schema_only_with_expected_identity(name, identity)
+        .map_err(|err| io::Error::other(format!("open {} read-only: {err}", db_path.display())))?;
+    drop(file);
+    Ok(Some(connection))
+}
+
 /// Open the exact file selected by the caller. A lossy path can alias a
 /// different database and an in-memory connection cannot retain evidence.
 pub(crate) fn open_tier1_connection(path: &Path) -> io::Result<Connection> {

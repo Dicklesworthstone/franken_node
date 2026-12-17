@@ -12,11 +12,11 @@ use frankenengine_node::cli::{
     OpsValidationReadinessArgs,
 };
 use frankenengine_node::config::{self, CliOverrides, Profile};
+use frankenengine_node::control_plane::fleet_transport::{FLEET_ACTION_LOG_FILE, FLEET_NODE_DIR};
 #[cfg(test)]
-use frankenengine_node::control_plane::fleet_transport::FleetTargetKind as PersistedFleetTargetKind;
 use frankenengine_node::control_plane::fleet_transport::{
-    FLEET_ACTION_LOG_FILE, FLEET_NODE_DIR, FleetAction as PersistedFleetAction,
-    FleetActionRecord as PersistedFleetActionRecord,
+    FleetAction as PersistedFleetAction, FleetActionRecord as PersistedFleetActionRecord,
+    FleetTargetKind as PersistedFleetTargetKind,
 };
 use frankenengine_node::control_plane::fleet_transport_durable;
 use frankenengine_node::tools::{
@@ -1437,6 +1437,13 @@ pub(crate) fn ops_metrics_report(project_root: &Path) -> Result<OpsPrometheusMet
     let health = health_from_evidence(&evidence);
     let state_dir = project_root.join(".franken-node/state");
     let fleet_state_dir = resolve_ops_metrics_fleet_state_dir(project_root)?;
+    let fleet = match fleet_transport_durable::fleet_metric_counts(&fleet_state_dir)? {
+        Some(counts) => counts,
+        None => fleet_transport_durable::FleetMetricCounts {
+            active_quarantines: count_legacy_fleet_quarantines(&fleet_state_dir)?,
+            node_records: count_matching_files(&fleet_state_dir.join(FLEET_NODE_DIR), |_| true)?,
+        },
+    };
 
     Ok(OpsPrometheusMetricsReport {
         schema_version: OPS_METRICS_CLI_SCHEMA_VERSION,
@@ -1450,13 +1457,8 @@ pub(crate) fn ops_metrics_report(project_root: &Path) -> Result<OpsPrometheusMet
         evidence_ledger_spill_entries: count_evidence_ledger_spill_entries(&state_dir)?,
         incident_evidence_files: evidence.incidents,
         execution_receipts: evidence.receipts,
-        fleet_active_quarantines: count_active_fleet_quarantines(&fleet_state_dir)?,
-        fleet_node_records: if fleet_state_dir.join("fleet-state.db").is_file() {
-            fleet_transport_durable::count_node_statuses(&fleet_state_dir)
-                .map_err(|err| anyhow::anyhow!(err.to_string()))?
-        } else {
-            count_matching_files(&fleet_state_dir.join(FLEET_NODE_DIR), |_| true)?
-        },
+        fleet_active_quarantines: fleet.active_quarantines,
+        fleet_node_records: fleet.node_records,
         health,
     })
 }
@@ -1517,15 +1519,7 @@ pub(crate) fn count_newline_delimited_records(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
-pub(crate) fn count_active_fleet_quarantines(fleet_state_dir: &Path) -> Result<u64> {
-    // bd-reality-20260820-w0fc6.3: actions are authoritative in the durable
-    // fleet database now; fall back to the legacy JSONL reader only when the
-    // database has not been created yet.
-    if fleet_state_dir.join("fleet-state.db").is_file() {
-        return fleet_transport_durable::count_active_quarantine_actions(fleet_state_dir)
-            .map_err(|err| anyhow::anyhow!(err.to_string()));
-    }
-
+fn count_legacy_fleet_quarantines(fleet_state_dir: &Path) -> Result<u64> {
     let actions_path = fleet_state_dir.join(FLEET_ACTION_LOG_FILE);
     if !actions_path.is_file() {
         return Ok(0);
@@ -1534,35 +1528,21 @@ pub(crate) fn count_active_fleet_quarantines(fleet_state_dir: &Path) -> Result<u
     let file = std::fs::File::open(&actions_path)
         .with_context(|| format!("failed opening {}", actions_path.display()))?;
     let reader = std::io::BufReader::new(file);
-    let mut active_incidents = BTreeSet::new();
-    for (line_index, line) in std::io::BufRead::lines(reader).enumerate() {
-        let line = line.with_context(|| format!("failed reading {}", actions_path.display()))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record: PersistedFleetActionRecord =
+    let records = std::io::BufRead::lines(reader)
+        .enumerate()
+        .filter(|(_, line)| !line.as_ref().is_ok_and(|text| text.trim().is_empty()))
+        .map(|(line_index, line)| {
+            let line =
+                line.with_context(|| format!("failed reading {}", actions_path.display()))?;
             serde_json::from_str(&line).with_context(|| {
                 format!(
                     "failed parsing fleet action log {} line {}",
                     actions_path.display(),
                     line_index.saturating_add(1)
                 )
-            })?;
-        match record.action {
-            PersistedFleetAction::Quarantine { incident_id, .. } => {
-                active_incidents.insert(incident_id);
-            }
-            PersistedFleetAction::Release { incident_id, .. } => {
-                active_incidents.remove(&incident_id);
-            }
-            #[cfg(feature = "control-plane")]
-            PersistedFleetAction::Revoke { .. } => {}
-            PersistedFleetAction::PolicyUpdate { .. }
-            | PersistedFleetAction::NativeSessionHold { .. }
-            | PersistedFleetAction::NativeSessionResume { .. } => {}
-        }
-    }
-    Ok(u64::try_from(active_incidents.len()).unwrap_or(u64::MAX))
+            })
+        });
+    fleet_transport_durable::count_quarantine_history(records)
 }
 
 pub(crate) fn count_matching_files<F>(root: &Path, predicate: F) -> Result<u64>

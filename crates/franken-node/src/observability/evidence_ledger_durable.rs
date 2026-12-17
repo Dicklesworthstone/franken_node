@@ -33,7 +33,7 @@ use fsqlite::{Connection, SqliteValue};
 use crate::observability::evidence_ledger::{
     EvidenceEntry, evidence_entry_hash_hex, sign_chained_evidence_entry,
 };
-use crate::storage::durable_adapter::open_tier1_connection;
+use crate::storage::durable_adapter::{open_metrics_connection, open_tier1_connection};
 
 /// Historical spill-file candidates, oldest convention first. Shared with the
 /// ops metrics readers so legacy counting and one-time import agree.
@@ -747,64 +747,9 @@ fn count_entries(connection: &Connection) -> io::Result<u64> {
 /// Returns an I/O error when the database exists but cannot be read.
 pub fn count_durable_entries(state_dir: &Path) -> io::Result<Option<u64>> {
     let db_path = durable_store_path(state_dir);
-    match std::fs::symlink_metadata(&db_path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular evidence ledger file",
-            ));
-        }
-        Ok(_) => {}
-    }
-    let name = db_path.to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "non-UTF-8 evidence ledger path",
-        )
-    })?;
-    // A normal writer open can rewrite the database header, moving the very
-    // mtime that ops health-check reports as the last evidence flush. Pin the
-    // file across the read-only VFS open. Pager queries still see the live WAL.
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags, open};
-        std::fs::File::from(open(
-            &db_path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?)
+    let Some(connection) = open_metrics_connection(&db_path)? else {
+        return Ok(None);
     };
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        std::fs::File::options()
-            .read(true)
-            .custom_flags(0x0020_0000)
-            .share_mode(0x0000_0003)
-            .open(&db_path)?
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = std::fs::File::open(&db_path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::other(
-            "evidence ledger changed type while opening",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if metadata.nlink() != 1 {
-            return Err(io::Error::other("evidence ledger has multiple links"));
-        }
-    }
-    let identity = fsqlite::FileIdentity::from_file(&file)?
-        .ok_or_else(|| io::Error::other("unavailable evidence ledger file identity"))?;
-    let connection = Connection::open_schema_only_with_expected_identity(name, identity)
-        .map_err(|err| io::Error::other(format!("open evidence ledger read-only: {err}")))?;
-    drop(file);
     if !schema_is_current(&connection) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

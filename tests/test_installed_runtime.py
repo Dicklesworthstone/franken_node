@@ -830,6 +830,85 @@ def verify_fleet_release(report, incident, public):
     assert action["convergence"]["total_nodes"] == action["convergence"]["converged_nodes"] == 1
 
 
+def release_with_agent(issue, invoke, agent, incident, config):
+    """Wait for a live acknowledgement independent of process startup order."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        release = pool.submit(
+            issue, "fleet", "release", "--zone", "all", "--incident", incident, config=config,
+        )
+        deadline = time.monotonic() + 20
+        while True:
+            checkpoint = invoke(*agent, config=config)
+            # Each --once process observes the full history. A second
+            # observation of just the quarantine cannot confirm release.
+            count = checkpoint["native_session_drain"]["applied_actions"]["action_count"]
+            if count == 2 or release.done():
+                break
+            assert time.monotonic() < deadline, "release publication did not reach the agent"
+            time.sleep(0.05)
+        released = release.result(timeout=20)
+    assert checkpoint["actions_processed"] == 2
+    assert checkpoint["last_action_id"] == released["action"]["operation_id"]
+    assert checkpoint["native_session_drain"]["applied_actions"]["action_count"] == 2
+    return released, checkpoint
+
+
+def test_fleet_metrics_preserve_the_live_database_and_zone_boundaries(native_project, tmp_path):
+    project, _, invoke = native_project
+    extension, _ = invoice_application(project, invoke)
+    public = bytes.fromhex((project / ".franken-node/keys/receipt-signing.pub").read_text())
+    agent = ("fleet", "agent", "--once", "--node-id", "branch-3", "--zone", "prod")
+    assert invoke(*agent)["actions_processed"] == 0
+    fleet = project / ".franken-node/state/fleet"
+    files = [fleet / "fleet-state.db", fleet / "fleet-state.db-wal"]
+
+    def snapshot():
+        return [(file.stat().st_mtime_ns, sha256(file)) for file in files]
+
+    def check_counts(active):
+        before = snapshot()
+        observed = invoke("ops", "metrics")
+        assert observed["fleet_active_quarantines"] == active
+        assert observed["fleet_node_records"] == 1
+        text = invoke("ops", "metrics", human=True).splitlines()
+        assert f"franken_node_fleet_active_quarantines {active}" in text
+        assert "franken_node_fleet_node_records 1" in text
+        return snapshot() == before
+
+    unchanged = [check_counts(0)]
+    quarantine = invoke("trust", "quarantine", "--artifact", extension)
+    incident = quarantine["fleet_incident_id"]
+    unchanged.append(check_counts(1))
+    released, _ = release_with_agent(
+        invoke, invoke, agent, incident, {"FRANKEN_NODE_FLEET_CONVERGENCE_TIMEOUT_SECONDS": "15"},
+    )
+    verify_fleet_release(released, incident, public)
+    unchanged.append(check_counts(0))
+
+    # Replay the action history into independent legacy projects
+    # with a second affected zone. Only the original zone receives the release.
+    first, release = released["state"]["actions"]
+    second = {
+        **first, "action_id": first["action_id"] + "-eu",
+        "action": {**first["action"], "zone_id": "eu"},
+    }
+    counts = []
+    for expected, actions in [(2, [first, second]), (1, [first, second, release])]:
+        other = tmp_path / f"outlets-{expected}"
+        other.mkdir(mode=0o700)
+        invoke("init", "--profile", "balanced", "--out-dir", ".", cwd=other)
+        log = other / ".franken-node/state/fleet/actions.jsonl"
+        log.write_text("".join(json.dumps(row) + "\n" for row in actions))
+        legacy = invoke("ops", "metrics", cwd=other)
+        assert not log.with_name("fleet-state.db").exists()
+        imported = invoke("fleet", "status", "--zone", "all", cwd=other)
+        assert imported["status"]["active_quarantines"] == expected
+        assert log.with_name("fleet-state.db").is_file()
+        durable = invoke("ops", "metrics", cwd=other)
+        counts.append((legacy["fleet_active_quarantines"], durable["fleet_active_quarantines"]))
+    assert (counts, unchanged) == ([(2, 2), (1, 1)], [True, True, True])
+
+
 def test_live_fleet_quarantine_and_release_control_member_execution(native_project, tmp_path):
     from scripts.check_signed_receipt import verify_receipt_chain
 
@@ -886,27 +965,8 @@ def test_live_fleet_quarantine_and_release_control_member_execution(native_proje
         assert invoke("trust", "card", extension)["active_quarantine"]
         run("quarantined")
 
-        # Release waits for agent acknowledgement. Drive the real agent until
-        # the publication arrives without relying on process startup order.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            release = pool.submit(
-                issue, "fleet", "release", "--zone", "all", "--incident", incident, config=config,
-            )
-            deadline = time.monotonic() + 20
-            while True:
-                checkpoint = invoke(*agent, config=config)
-                # Each --once process observes the full history. A second
-                # observation of just the quarantine cannot confirm release.
-                count = checkpoint["native_session_drain"]["applied_actions"]["action_count"]
-                if count == 2 or release.done():
-                    break
-                assert time.monotonic() < deadline, "release publication did not reach the agent"
-                time.sleep(0.05)
-            released = release.result(timeout=20)
+        released, checkpoint = release_with_agent(issue, invoke, agent, incident, config)
         verify_fleet_release(released, incident, public)
-        assert checkpoint["actions_processed"] == 2
-        assert checkpoint["last_action_id"] == released["action"]["operation_id"]
-        assert checkpoint["native_session_drain"]["applied_actions"]["action_count"] == 2
         assert not invoke("trust", "card", extension)["active_quarantine"]
         run()
         settled = issue(*status, config=config)

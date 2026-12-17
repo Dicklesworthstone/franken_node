@@ -28,7 +28,8 @@ use frankenengine_node::control_plane::fleet_transport::{
     fleet_native_session_holds, validate_guarded_fleet_policy_publication, validate_node_status,
 };
 use frankenengine_node::control_plane::fleet_transport_durable::{
-    DurableFleetTransport, FleetMutationExecution, count_active_quarantine_actions,
+    DurableFleetTransport, FleetMetricCounts, FleetMutationExecution,
+    count_active_quarantine_actions, count_node_statuses, fleet_metric_counts,
 };
 use fsqlite::compat::TransactionExt;
 use fsqlite::{Connection, SqliteValue};
@@ -3782,6 +3783,53 @@ fn legacy_jsonl_layout_imports_once_and_rollback_restores_import() {
     let actions = rolled_back.list_actions().expect("list");
     assert_eq!(actions.len(), 1, "legacy record restored exactly once");
     assert_eq!(actions[0].action_id, "legacy-1");
+}
+
+#[test]
+fn metrics_keep_identically_named_incidents_in_distinct_zones() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    assert_eq!(fleet_metric_counts(dir.path())?, None);
+    let mut transport = DurableFleetTransport::new(dir.path())?;
+    transport.initialize()?;
+    let mut remote = sample_action("q-b", "incident");
+    let FleetAction::Quarantine { zone_id, .. } = &mut remote.action else {
+        anyhow::bail!("expected a quarantine before assigning the second zone");
+    };
+    *zone_id = "zone-b".to_owned();
+    transport.upsert_node_status(&sample_node("worker-1"))?;
+    transport.upsert_node_status(&sample_node("worker-2"))?;
+    transport.publish_action(&sample_action("q-a", "incident"))?;
+    transport.publish_action(&remote)?;
+    let paths = [
+        dir.path().join(FLEET_DB_FILE),
+        dir.path().join(format!("{FLEET_DB_FILE}-wal")),
+    ];
+    let snapshot = || -> std::io::Result<_> {
+        paths
+            .iter()
+            .map(|path| Ok((std::fs::metadata(path)?.modified()?, std::fs::read(path)?)))
+            .collect::<std::io::Result<Vec<_>>>()
+    };
+    for active_quarantines in [2, 1] {
+        if active_quarantines == 1 {
+            transport.publish_action(&release_action("r-a", "incident"))?;
+        }
+        let before = snapshot()?;
+        assert_eq!(
+            fleet_metric_counts(dir.path())?,
+            Some(FleetMetricCounts {
+                active_quarantines,
+                node_records: 2,
+            })
+        );
+        assert_eq!(
+            count_active_quarantine_actions(dir.path())?,
+            active_quarantines
+        );
+        assert_eq!(count_node_statuses(dir.path())?, 2);
+        assert_eq!(snapshot()?, before, "observing the fleet must not flush it");
+    }
+    Ok(())
 }
 
 #[test]

@@ -1942,7 +1942,7 @@ fn probe_fleet_active_quarantines(fleet_state_dir: &Path) -> u64 {
     let Ok(raw) = fs::read_to_string(actions_path) else {
         return 0;
     };
-    let mut active = std::collections::BTreeSet::new();
+    let mut active = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1962,14 +1962,26 @@ fn probe_fleet_active_quarantines(fleet_state_dir: &Path) -> u64 {
             .get("incident_id")
             .and_then(serde_json::Value::as_str)
         {
+            let zone = action
+                .get("zone_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("all");
             if kind.contains("quarantine") {
-                active.insert(incident_id.to_owned());
-            } else if kind.contains("release") {
-                active.remove(incident_id);
+                if let Some(ids) = active.get_mut(zone) {
+                    ids.insert(incident_id.to_owned());
+                } else {
+                    active.insert(zone.to_owned(), [incident_id.to_owned()].into());
+                }
+            } else if kind.contains("release")
+                && let Some(ids) = active.get_mut(zone)
+            {
+                ids.remove(incident_id);
             }
         }
     }
-    u64::try_from(active.len()).unwrap_or(u64::MAX)
+    active.values().fold(0_u64, |total, ids| {
+        total.saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX))
+    })
 }
 
 /// Probe `<workspace_root>/.franken-node/` for live incidents, safe-mode containment,
@@ -3077,7 +3089,11 @@ mod tests {
         fs::create_dir_all(state.join("fleet")).expect("fleet dir");
         fs::write(
             state.join("fleet/actions.jsonl"),
-            "{\"action\":{\"type\":\"quarantine\",\"incident_id\":\"INC-Q-1\"}}\n",
+            concat!(
+                "{\"action\":{\"type\":\"quarantine\",\"incident_id\":\"INC-Q-1\"}}\n",
+                "{\"action\":{\"kind\":\"quarantine\",\"zone_id\":\"east\",\"incident_id\":\"INC-Q-1\"}}\n",
+                "{\"action\":{\"kind\":\"release\",\"zone_id\":\"east\",\"incident_id\":\"INC-Q-1\"}}\n",
+            ),
         )
         .expect("fleet actions");
         fs::create_dir_all(state.join("deployments/default")).expect("deploy dir");

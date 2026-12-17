@@ -268,9 +268,9 @@ fn snapshot_conflict_backoff(attempt: u32) -> Duration {
 
 const BUSY_TIMEOUT_MILLIS: u64 = 5_000;
 
-fn text(value: &SqliteValue, column: &str) -> Result<String, FleetTransportError> {
+fn text<'a>(value: &'a SqliteValue, column: &str) -> Result<&'a str, FleetTransportError> {
     match value {
-        SqliteValue::Text(text) => Ok(text.to_string()),
+        SqliteValue::Text(text) => Ok(text.as_str()),
         other => Err(FleetTransportError::serialization(format!(
             "column {column}: expected text, got {other:?}"
         ))),
@@ -282,7 +282,7 @@ fn parse_row_json<T: serde::de::DeserializeOwned>(
     column: &str,
 ) -> Result<T, FleetTransportError> {
     let raw = text(value, column)?;
-    serde_json::from_str(&raw)
+    serde_json::from_str(raw)
         .map_err(|err| FleetTransportError::serialization(format!("column {column}: {err}")))
 }
 
@@ -293,7 +293,7 @@ fn parse_action_row(value: &SqliteValue) -> Result<FleetActionRecord, FleetTrans
             "stored fleet action exceeds {MAX_ACTION_RECORD_BYTES} bytes"
         )));
     }
-    let record: FleetActionRecord = serde_json::from_str(&raw)
+    let record: FleetActionRecord = serde_json::from_str(raw)
         .map_err(|err| FleetTransportError::serialization(format!("column action_json: {err}")))?;
     validate_action_record(&record)?;
     Ok(record)
@@ -406,10 +406,6 @@ impl DurableFleetTransport {
     #[must_use]
     pub fn legacy_action_log(&self) -> PathBuf {
         self.state_dir.join(FLEET_ACTION_LOG_FILE)
-    }
-
-    fn open_tier1_connection(db_path: &Path) -> Result<Connection, FleetTransportError> {
-        Self::open_tier1_connection_with_deadline(db_path, None)
     }
 
     fn open_tier1_connection_with_deadline(
@@ -922,6 +918,15 @@ impl DurableFleetTransport {
     fn query_actions(
         connection: &Connection,
     ) -> Result<Vec<FleetActionRecord>, FleetTransportError> {
+        Self::action_records(connection)?.collect()
+    }
+
+    fn action_records(
+        connection: &Connection,
+    ) -> Result<
+        impl Iterator<Item = Result<FleetActionRecord, FleetTransportError>>,
+        FleetTransportError,
+    > {
         // The committed sequence matches the file log's append order. Issuer
         // clocks cannot reorder a quarantine relative to its release.
         let rows = connection
@@ -936,9 +941,12 @@ impl DurableFleetTransport {
                 "stored fleet action snapshot exceeds {MAX_ACTION_LOG_ENTRIES} entries"
             )));
         }
-        rows.iter()
-            .map(|row| parse_action_row(&row.values()[0]))
-            .collect()
+        Ok(rows.into_iter().map(|row| {
+            let value = row.values().first().ok_or_else(|| {
+                FleetTransportError::serialization("missing fleet action in stored snapshot")
+            })?;
+            parse_action_row(value)
+        }))
     }
 
     fn query_nodes(connection: &Connection) -> Result<Vec<NodeStatus>, FleetTransportError> {
@@ -1071,7 +1079,7 @@ impl DurableFleetTransport {
                         "stored guarded policy receipt exceeds its byte bound",
                     ));
                 }
-                let mut receipt: FleetGuardedPolicyReceipt = serde_json::from_str(&raw)
+                let mut receipt: FleetGuardedPolicyReceipt = serde_json::from_str(raw)
                     .map_err(|error| FleetTransportError::serialization(error.to_string()))?;
                 receipt.validate()?;
                 if receipt.already_published
@@ -1267,7 +1275,7 @@ impl DurableFleetTransport {
                 if raw.len() > MAX_GUARDED_POLICY_RECEIPT_BYTES {
                     return Err(FleetTransportError::serialization("stored guarded resume exceeds its byte bound"));
                 }
-                let mut receipt: FleetGuardedResumeReceipt = serde_json::from_str(&raw)
+                let mut receipt: FleetGuardedResumeReceipt = serde_json::from_str(raw)
                     .map_err(|error| FleetTransportError::serialization(error.to_string()))?;
                 receipt.validate()?;
                 if receipt.already_resumed
@@ -1315,7 +1323,7 @@ impl DurableFleetTransport {
             if raw.len() > MAX_GUARDED_POLICY_RECEIPT_BYTES {
                 return Err(FleetTransportError::serialization("stored guarded policy exceeds its byte bound"));
             }
-            let publication: FleetGuardedPolicyReceipt = serde_json::from_str(&raw)
+            let publication: FleetGuardedPolicyReceipt = serde_json::from_str(raw)
                 .map_err(|error| FleetTransportError::serialization(error.to_string()))?;
             publication.validate()?;
             match (publication.guard.certified_epoch, request.guard.certified_epoch) {
@@ -1532,7 +1540,7 @@ impl DurableFleetTransport {
                 "durable epoch commit exceeds its byte bound",
             ));
         }
-        let commit: SignedFleetEpochCommit = serde_json::from_str(&raw)
+        let commit: SignedFleetEpochCommit = serde_json::from_str(raw)
             .map_err(|error| FleetTransportError::serialization(error.to_string()))?;
         commit.verify(key)?;
         if commit.certificate.committed_epoch != epoch {
@@ -1967,11 +1975,17 @@ impl DurableFleetTransport {
 ///
 /// Returns [`FleetTransportError::Io`] when the store cannot be opened.
 pub fn count_node_statuses(state_dir: &Path) -> Result<u64, FleetTransportError> {
-    let db_path = state_dir.join(FLEET_DB_FILE);
-    if !db_path.is_file() {
-        return Ok(0);
-    }
-    let connection = DurableFleetTransport::open_tier1_connection(&db_path)?;
+    open_metrics_store(state_dir)?
+        .as_ref()
+        .map_or(Ok(0), node_count)
+}
+
+fn open_metrics_store(state_dir: &Path) -> Result<Option<Connection>, FleetTransportError> {
+    crate::storage::durable_adapter::open_metrics_connection(&state_dir.join(FLEET_DB_FILE))
+        .map_err(|err| FleetTransportError::io(err.to_string()))
+}
+
+fn node_count(connection: &Connection) -> Result<u64, FleetTransportError> {
     let table = connection
         .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fleet_nodes';")
         .map_err(|err| FleetTransportError::io(err.to_string()))?;
@@ -1982,9 +1996,43 @@ pub fn count_node_statuses(state_dir: &Path) -> Result<u64, FleetTransportError>
         .query("SELECT COUNT(*) FROM fleet_nodes;")
         .map_err(|err| FleetTransportError::io(err.to_string()))?;
     match rows.first().and_then(|row| row.values().first()) {
-        Some(SqliteValue::Integer(value)) => Ok(u64::try_from(*value).unwrap_or(u64::MAX)),
-        _ => Ok(0),
+        Some(SqliteValue::Integer(value)) if *value >= 0 => Ok(value.unsigned_abs()),
+        _ => Err(FleetTransportError::io("invalid fleet node count")),
     }
+}
+
+/// Local fleet metrics read from the same committed database snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FleetMetricCounts {
+    pub active_quarantines: u64,
+    pub node_records: u64,
+}
+
+/// Return `None` only when there is no durable fleet database, so the caller
+/// can read the legacy logs without mixing the two stores.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be read or an action is invalid.
+pub fn fleet_metric_counts(
+    state_dir: &Path,
+) -> Result<Option<FleetMetricCounts>, FleetTransportError> {
+    let Some(connection) = open_metrics_store(state_dir)? else {
+        return Ok(None);
+    };
+    // Plain BEGIN defaults to concurrent mode in fsqlite. Pin a read
+    // snapshot explicitly, without asking the pager for a writer lease.
+    connection
+        .execute("BEGIN DEFERRED;")
+        .map_err(|err| FleetTransportError::io(err.to_string()))?;
+    let counts = FleetMetricCounts {
+        active_quarantines: active_quarantine_count(&connection)?,
+        node_records: node_count(&connection)?,
+    };
+    connection
+        .commit_transaction()
+        .map_err(|err| FleetTransportError::io(err.to_string()))?;
+    Ok(Some(counts))
 }
 
 impl FleetTransport for DurableFleetTransport {
@@ -2180,33 +2228,48 @@ const META_SCHEMA_VERSION: &str = "schema_version";
 
 /// Count active quarantine incidents directly from the durable store.
 ///
-/// Mirrors `main.rs::count_active_fleet_quarantines` semantics over the
-/// durable store: replay actions in append order, add on Quarantine, remove
-/// on Release, and count the surviving incident set. Replaces direct
-/// `actions.jsonl` parsing in the ops metrics readers.
+/// Replay committed actions in append order. An incident ID belongs to
+/// its zone, so a release in another zone must leave this hold active.
 ///
 /// # Errors
 ///
 /// Returns [`FleetTransportError::Io`] when the store cannot be opened or
 /// [`FleetTransportError::Serialization`] when a stored action is corrupt.
 pub fn count_active_quarantine_actions(state_dir: &Path) -> Result<u64, FleetTransportError> {
-    let db_path = state_dir.join(FLEET_DB_FILE);
-    if !db_path.is_file() {
-        return Ok(0);
-    }
-    let connection = DurableFleetTransport::open_tier1_connection(&db_path)?;
-    let rows = connection
-        .query("SELECT action_json FROM fleet_actions ORDER BY seq ASC;")
-        .map_err(|err| FleetTransportError::io(err.to_string()))?;
+    open_metrics_store(state_dir)?
+        .as_ref()
+        .map_or(Ok(0), active_quarantine_count)
+}
+
+fn active_quarantine_count(connection: &Connection) -> Result<u64, FleetTransportError> {
+    count_quarantine_history(DurableFleetTransport::action_records(connection)?)
+}
+
+/// Count distinct active (zone, incident) pairs in either a legacy file log
+/// or the durable action table. Both readers must preserve publication order.
+///
+/// # Errors
+///
+/// Returns the first record error without counting a partial history.
+pub fn count_quarantine_history<E>(
+    records: impl IntoIterator<Item = Result<FleetActionRecord, E>>,
+) -> Result<u64, E> {
     let mut active_incidents = std::collections::BTreeSet::new();
-    for row in &rows {
-        let record: FleetActionRecord = parse_row_json(&row.values()[0], "action_json")?;
-        match record.action {
-            FleetAction::Quarantine { incident_id, .. } => {
-                active_incidents.insert(incident_id);
+    for record in records {
+        match record?.action {
+            FleetAction::Quarantine {
+                zone_id,
+                incident_id,
+                ..
+            } => {
+                active_incidents.insert((zone_id, incident_id));
             }
-            FleetAction::Release { incident_id, .. } => {
-                active_incidents.remove(&incident_id);
+            FleetAction::Release {
+                zone_id,
+                incident_id,
+                ..
+            } => {
+                active_incidents.remove(&(zone_id, incident_id));
             }
             FleetAction::PolicyUpdate { .. }
             | FleetAction::NativeSessionHold { .. }
