@@ -543,6 +543,16 @@ impl AdmittedSourceGraphWire {
         &self.input_hash
     }
 
+    /// Only a report without an inline capsule can leave the authenticated
+    /// worker channel as a reusable supervisor hint. In particular, never
+    /// duplicate captured source or manifest bytes in an advisory cache.
+    pub(crate) fn is_probe_only(&self) -> bool {
+        self.capsule_base64.is_none()
+            && self.reprobe_capsule_bytes.is_some_and(|bytes| {
+                bytes > MAX_ADMITTED_WIRE_CAPSULE_BYTES && bytes <= MAX_CAPSULE_BYTES
+            })
+    }
+
     pub(crate) fn entrypoint(&self) -> &str {
         &self.entrypoint
     }
@@ -643,6 +653,11 @@ impl AdmittedSourceGraphWire {
         if expected_graph_hash.is_some_and(|pin| pin != self.input_hash) {
             return None;
         }
+        if self.reprobe_capsule_bytes.is_some()
+            && (!self.is_probe_only() || expected_graph_hash.is_none())
+        {
+            return None;
+        }
         validate_entrypoint(entrypoint).ok()?;
         let mut canonical_options = expected_options.clone();
         canonical_options.canonicalize_conditions().ok()?;
@@ -704,13 +719,7 @@ impl AdmittedSourceGraphWire {
 
         let mut recorded = match (self.capsule_base64, self.reprobe_capsule_bytes) {
             (Some(payload), None) => Self::inline_inputs(&payload, &self.capsule_digest, &report)?,
-            (None, Some(size))
-                if size > MAX_ADMITTED_WIRE_CAPSULE_BYTES
-                    && size <= MAX_CAPSULE_BYTES
-                    && expected_graph_hash == Some(report.input_hash.as_str()) =>
-            {
-                Self::reprobe_inputs(project, &report)?
-            }
+            (None, Some(_)) => Self::reprobe_inputs(project, &report)?,
             _ => return None,
         };
         let (selected, _, directory_operand) =

@@ -8578,6 +8578,32 @@ record sends the worker through normal compilation. Application sources,
 live exports, file contents, permission decisions and receipts stay out
 of these records.
 
+#### Rechecking a large application on launch
+
+The supervisor captures the application's dependency graph before it
+admits a native session. For a frozen graph whose capsule exceeds 256 KiB,
+the worker receives the report, capsule length and digest. It opens the
+project itself, checks the file contents, manifests, symlink targets,
+metadata and missing paths, and reconstructs the capsule digest. The
+graph must match the supervisor's pin. If the shortcut fails, the worker
+runs the full scanner against that same pin.
+
+On Linux, the supervisor can also reuse the analysis from a previous
+launch. It authenticates a signed report before decoding it, then checks
+the current graph options, any operator pin and every live observation.
+Changing a dependency or creating a previously absent file causes a fresh
+scan. The report contains paths, hashes and resolution details. Source
+bytes stay in the separately retained forensic capsule.
+
+The protected runtime evidence directory holds up to 64 replaceable
+`native-source-graph-v1-*.hint` files of at most 512 KiB each. Each
+signature binds the report to the running executable and project entry.
+A damaged or unavailable hint costs a scan. Set `FRANKEN_NATIVE_CACHE=0`
+to disable cross-launch reuse. Publisher approvals, replay capture and
+child-process containment bypass these hints. Each launch still checks
+current policy and trust, signs a new admission before spawning the
+worker, journals effects and publishes its own outcome and receipts.
+
 #### A filesystem import has two distinct checks
 
 ```js

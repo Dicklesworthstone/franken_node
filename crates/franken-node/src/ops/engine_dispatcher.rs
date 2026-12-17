@@ -1208,6 +1208,179 @@ fn private_native_factory_directory(protected_root: &Path) -> Option<PathBuf> {
         .then_some(path)
 }
 
+/// A shortcut through the supervisor's syntax scan, never through admission.
+/// The only reusable data is the source-free report produced by the same
+/// executable. Both processes still open the current project independently.
+/// Sixty-four replaceable slots bound storage to 32 MiB per protected root.
+#[cfg(all(feature = "engine", target_os = "linux"))]
+struct NativeSourceGraphHint {
+    key: [u8; 32],
+    restored_with: Option<ed25519_dalek::VerifyingKey>,
+}
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
+impl NativeSourceGraphHint {
+    const LIMIT: usize = 512 * 1024;
+    const DOMAIN: &[u8] = b"franken-node:native-source-graph-hint:v1:";
+
+    fn enabled() -> bool {
+        !std::env::var_os("FRANKEN_NATIVE_CACHE").is_some_and(|value| {
+            matches!(
+                value.to_string_lossy().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "disable" | "no"
+            )
+        })
+    }
+
+    fn for_launch(paths: &RunProjectPaths) -> Option<Self> {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::MetadataExt as _;
+
+        // Inspect the running inode even during an install-path replacement.
+        // Bind dirty rebuilds of the same source revision separately too.
+        let exe = std::fs::metadata("/proc/self/exe").ok()?;
+        let identity = serde_json::to_vec(&(
+            env!("FRANKEN_NODE_GIT_SHA"),
+            exe.dev(),
+            exe.ino(),
+            exe.len(),
+            exe.ctime(),
+            exe.ctime_nsec(),
+            exe.mtime(),
+            exe.mtime_nsec(),
+            paths.project_root(),
+            paths.entrypoint(),
+            paths.targets_package_main(),
+        ))
+        .ok()?;
+        Some(Self {
+            key: Sha256::digest(identity).into(),
+            restored_with: None,
+        })
+    }
+
+    fn path(&self, root: &Path) -> PathBuf {
+        root.join(format!(
+            "native-source-graph-v1-{:02x}.hint",
+            self.key[0] % 64
+        ))
+    }
+
+    fn private_file(meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        meta.is_file()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o7777 == 0o600
+            && meta.nlink() == 1
+            && meta.len() <= Self::LIMIT as u64
+    }
+
+    fn message(&self, payload: &[u8]) -> Vec<u8> {
+        use sha2::{Digest as _, Sha256};
+
+        [Self::DOMAIN, &self.key, &Sha256::digest(payload)].concat()
+    }
+
+    fn restore(
+        &mut self,
+        protected_root: &Path,
+        paths: &RunProjectPaths,
+        entrypoint: &str,
+        options: &source_graph::GraphOptions,
+        pin: Option<&str>,
+    ) -> Option<source_graph::CapturedModuleGraph> {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::MetadataExt as _;
+
+        validate_runtime_evidence_protected_root(protected_root, paths.project_root()).ok()?;
+        let file = std::fs::File::from(
+            open(
+                self.path(protected_root),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?,
+        );
+        let meta = file.metadata().ok()?;
+        if !Self::private_file(&meta) || meta.len() <= 64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != meta.len() {
+            return None;
+        }
+        // Authenticate the exact bytes before parsing a single path. Never
+        // accept a key from the hint or create a missing signing identity.
+        let keys = std::fs::symlink_metadata(protected_root.join("keys")).ok()?;
+        if !keys.is_dir()
+            || keys.uid() != rustix::process::geteuid().as_raw()
+            || keys.mode() & 0o7777 != 0o700
+        {
+            return None;
+        }
+        let verifying_key = load_runtime_evidence_product_root(
+            &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+        )
+        .ok()?
+        .verifying_key();
+        let (signature, payload) = bytes.split_at(64);
+        let signature = ed25519_dalek::Signature::from_slice(signature).ok()?;
+        verifying_key
+            .verify_strict(&self.message(payload), &signature)
+            .ok()?;
+        let snapshot: source_graph::capsule::AdmittedSourceGraphWire =
+            serde_json::from_slice(payload).ok()?;
+        // Directory pins require the ordinary file-first selection and its
+        // error precedence. The cached report can prove only the file case.
+        if !snapshot.is_probe_only()
+            || snapshot.entrypoint() != entrypoint
+            || pin.is_some_and(|expected| expected != snapshot.input_hash())
+        {
+            return None;
+        }
+        let authenticated_pin = snapshot.input_hash().to_owned();
+        let graph =
+            paths.restore_frozen_source(snapshot, entrypoint, options, Some(&authenticated_pin))?;
+        self.restored_with = Some(verifying_key);
+        Some(graph)
+    }
+
+    /// Advisory only. A torn write or a competing launch replacing this
+    /// slot loses a scan shortcut, never an inventory record or a capsule.
+    fn store(
+        &self,
+        protected_root: &Path,
+        signer: &ed25519_dalek::SigningKey,
+        snapshot: &source_graph::capsule::AdmittedSourceGraphWire,
+    ) -> Option<()> {
+        use ed25519_dalek::Signer as _;
+
+        if !snapshot.is_probe_only() || snapshot.entrypoint() == "." {
+            return None;
+        }
+        let path = self.path(protected_root);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if Self::private_file(&meta) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        // A fixed slice bounds allocation even for a graph whose many
+        // distinct routes do not fit. No output file exists on overflow.
+        let mut bytes = vec![0_u8; Self::LIMIT];
+        let mut payload = &mut bytes[64..];
+        serde_json::to_writer(&mut payload, snapshot).ok()?;
+        let length = Self::LIMIT - payload.len();
+        let signed = signer.sign(&self.message(&bytes[64..length]));
+        bytes[..64].copy_from_slice(&signed.to_bytes());
+        let mut staged = tempfile::NamedTempFile::new_in(protected_root).ok()?;
+        staged.write_all(&bytes[..length]).ok()?;
+        staged.persist(&path).ok()?;
+        Some(())
+    }
+}
+
 // The worker's cache controls are private implementation details. An exact
 // environment grant must still observe the original value or its absence.
 #[cfg(feature = "engine")]
@@ -14231,6 +14404,20 @@ impl EngineDispatcher {
         let fleet_policy_sha256 = fleet_policy
             .map(crate::ops::native_session_inventory::fleet_policy_observation_digest)
             .transpose()?;
+        // Keep replay, publisher approvals and child-process containment on
+        // their independent capture paths. A reusable report has no policy,
+        // authority, live exports, guest source bytes or receipt material.
+        #[cfg(target_os = "linux")]
+        let mut source_hint = if config.runtime.frozen_modules == Some(true)
+            && process_spawn_admission.is_none()
+            && !capture_replay
+            && trust_requirements.registry_artifact_approval.is_none()
+            && NativeSourceGraphHint::enabled()
+        {
+            NativeSourceGraphHint::for_launch(project_paths)
+        } else {
+            None
+        };
         // Retain the admitted source owner before the worker can enter guest
         // code. The worker rechecks its own authority and must recapture the
         // same graph; a changed live project cannot silently replace this
@@ -14258,13 +14445,26 @@ impl EngineDispatcher {
                     .revalidate_source_graph()
                     .context("reauthenticate publisher source before native-session admission")?
             } else {
-                project_paths
-                    .capture_frozen_source(
+                let options = native_graph_options(&config.runtime);
+                let pin = config.runtime.frozen_module_graph_hash.as_deref();
+                #[cfg(target_os = "linux")]
+                let restored = source_hint.as_mut().and_then(|hint| {
+                    hint.restore(
+                        admission_ticket.existing_protected_root()?,
+                        project_paths,
                         entrypoint,
-                        native_graph_options(&config.runtime),
-                        config.runtime.frozen_module_graph_hash.as_deref(),
+                        &options,
+                        pin,
                     )
-                    .context("capture frozen source before native-session admission")?
+                });
+                #[cfg(not(target_os = "linux"))]
+                let restored = None;
+                match restored {
+                    Some(graph) => graph,
+                    None => project_paths
+                        .capture_frozen_source(entrypoint, options, pin)
+                        .context("capture frozen source before native-session admission")?,
+                }
             };
             anyhow::ensure!(
                 graph.report().options.script_entry == config.runtime.script_entry,
@@ -14355,6 +14555,17 @@ impl EngineDispatcher {
             }
             .to_actionable()
         })?;
+        #[cfg(target_os = "linux")]
+        if let Some(hint) = source_hint {
+            if let Some(key) = hint.restored_with {
+                anyhow::ensure!(
+                    key == product_root_verifying_key,
+                    "native source graph signing authority changed before admission"
+                );
+            } else if let Some(snapshot) = admitted_source_snapshot.as_ref() {
+                let _ = hint.store(&runtime_evidence_state_root, &product_root, snapshot);
+            }
+        }
         let expected_evidence_capture = runtime_evidence_grant.capture.clone();
         // Snapshot the advisory control-hint pages before inventory admission
         // so even a drain fence published between admission and monitor spawn
@@ -25528,6 +25739,125 @@ mod tests {
                 .to_string()
                 .contains("seed does not match its signed public identity")
         );
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn native_source_graph_hint_reuses_only_authenticated_live_inputs() {
+        use source_graph::{GraphOptions, capsule};
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("keys"))
+            .unwrap();
+        let signer = load_or_create_runtime_evidence_product_root(
+            &root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
+        )
+        .unwrap();
+        let name = "driver.cjs";
+        std::fs::write(project.path().join(name), "require('./parser');").unwrap();
+        let dependency = project.path().join("parser.js");
+        let source = format!("/*{}*/ module.exports = 1;", "private text".repeat(24576));
+        std::fs::write(&dependency, &source).unwrap();
+        let paths = RunProjectPaths::resolve(Path::new(name), project.path()).unwrap();
+        let options = GraphOptions::default();
+        let original = paths
+            .capture_frozen_source(name, options.clone(), None)
+            .unwrap();
+        let report = original.report().clone();
+        let capsule = capsule::encode(&original).unwrap();
+        let snapshot =
+            capsule::AdmittedSourceGraphWire::from_graph_and_capsule(original, &capsule).unwrap();
+        let hint = NativeSourceGraphHint::for_launch(&paths).unwrap();
+        let slot = hint.path(root);
+        let lookup = |options: &GraphOptions, pin: Option<&str>| {
+            let mut reader = NativeSourceGraphHint::for_launch(&paths).unwrap();
+            let result = reader.restore(root, &paths, name, options, pin);
+            assert_eq!(
+                reader.restored_with,
+                result.as_ref().map(|_| signer.verifying_key())
+            );
+            result
+        };
+        assert!(lookup(&options, None).is_none());
+        hint.store(root, &signer, &snapshot).unwrap();
+        let stored = std::fs::read(&slot).unwrap();
+        let payload = std::str::from_utf8(&stored[64..]).unwrap();
+        assert!(!payload.contains("capsule_base64"));
+        assert!(!payload.contains("private text"));
+        for pin in [None, Some(report.input_hash.as_str())] {
+            let restored = lookup(&options, pin).expect("exact same inputs");
+            assert_eq!(restored.report(), &report);
+            assert_eq!(capsule::encode(&restored).unwrap().bytes(), capsule.bytes());
+        }
+        assert!(lookup(&options, Some(&format!("sha256:{}", "0".repeat(64)))).is_none());
+        let custom = GraphOptions {
+            additional_conditions: vec!["production".into()],
+            ..options.clone()
+        };
+        assert!(lookup(&custom, None).is_none());
+
+        // Same slot, distinct running image/project identity. A signature
+        // over just the serialized report would still verify.
+        let mut other = NativeSourceGraphHint::for_launch(&paths).unwrap();
+        other.key[31] ^= 1;
+        assert_eq!(other.path(root), slot);
+        assert!(other.restore(root, &paths, name, &options, None).is_none());
+        let other_signer = ed25519_dalek::SigningKey::from_bytes(&[0x5e; 32]);
+        hint.store(root, &other_signer, &snapshot).unwrap();
+        assert!(lookup(&options, None).is_none());
+        for length in [0, 64, stored.len() - 1] {
+            std::fs::write(&slot, &stored[..length]).unwrap();
+            assert!(lookup(&options, None).is_none());
+        }
+        std::fs::write(&slot, vec![0_u8; NativeSourceGraphHint::LIMIT + 1]).unwrap();
+        assert!(lookup(&options, None).is_none());
+        assert!(hint.store(root, &signer, &snapshot).is_none());
+        let mut changed = stored.clone();
+        changed[0] ^= 1;
+        std::fs::write(&slot, changed).unwrap();
+        assert!(lookup(&options, None).is_none());
+        std::fs::write(&slot, &stored).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(lookup(&options, None).is_none());
+        assert!(hint.store(root, &signer, &snapshot).is_none());
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&dependency, source.replace("= 1", "= 2")).unwrap();
+        assert!(lookup(&options, None).is_none());
+        std::fs::write(&dependency, &source).unwrap();
+        assert!(lookup(&options, None).is_some());
+
+        // The resolver previously observed an absent extensionless file.
+        // Once present, a fresh scan must select it instead of parser.js.
+        std::fs::write(project.path().join("parser"), "module.exports = 3;").unwrap();
+        assert!(lookup(&options, None).is_none());
+        let current = paths
+            .capture_frozen_source(name, options.clone(), None)
+            .unwrap();
+        assert_ne!(current.report().input_hash, report.input_hash);
+        assert!(
+            current
+                .report()
+                .modules
+                .iter()
+                .any(|m| m.id.path == "parser")
+        );
+        let small = capsule::encode(&current).unwrap();
+        let inline =
+            capsule::AdmittedSourceGraphWire::from_graph_and_capsule(current, &small).unwrap();
+        assert!(hint.store(root, &signer, &inline).is_none());
+        assert_eq!(std::fs::read(&slot).unwrap(), stored);
+
+        std::fs::hard_link(&slot, root.join("alias")).unwrap();
+        assert!(hint.store(root, &signer, &snapshot).is_none());
+        let other_root = tempfile::tempdir().unwrap();
+        symlink(&slot, hint.path(other_root.path())).unwrap();
+        assert!(hint.store(other_root.path(), &signer, &snapshot).is_none());
+        assert_eq!(std::fs::read(&slot).unwrap(), stored);
     }
 
     #[cfg(all(feature = "engine", target_os = "linux"))]

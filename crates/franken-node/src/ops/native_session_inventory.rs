@@ -3960,6 +3960,13 @@ pub(crate) struct NativeSessionAdmissionTicket {
 }
 
 impl NativeSessionAdmissionTicket {
+    /// A lookup may only start from the existing inventory on which we
+    /// checked the fence. A first launch has no such root.
+    #[cfg(target_os = "linux")]
+    pub(super) fn existing_protected_root(&self) -> Option<&Path> {
+        self.protected_root.as_deref()
+    }
+
     fn bare(generation: u64) -> Self {
         Self {
             generation,
