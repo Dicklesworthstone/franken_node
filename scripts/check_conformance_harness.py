@@ -10,14 +10,13 @@ Usage:
 """
 
 import json
-import os
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts.check_inline_lib_tests import run_inline_module_gate
 from scripts.lib.test_logger import configure_test_logging
 
 
@@ -42,21 +41,19 @@ REQUIRED_REAL_HARNESS_TOKENS = [
 ]
 
 
-def rust_test_command() -> list[str]:
-    toolchain = os.environ.get("RUSTUP_TOOLCHAIN", "nightly")
-    return [
-        "rch", "exec", "--",
-        "env", f"RUSTUP_TOOLCHAIN={toolchain}",
-        "cargo", "test", "-p", "frankenengine-node",
-        "--lib", "--features", "advanced-features",
-        "--", "conformance::protocol_harness",
-    ]
-
-
-def extract_rust_test_summary(stdout: str, stderr: str) -> str:
-    lines = f"{stdout}\n{stderr}".strip().splitlines()
-    summaries = [line.strip() for line in lines if "test result:" in line]
-    return summaries[-1] if summaries else ""
+HARNESS_FILTER = "conformance::protocol_harness::"
+REQUIRED_PUBLICATION_TESTS = tuple(
+    f"{HARNESS_FILTER}tests::{name}" for name in (
+        "passing_connector_allowed",
+        "failing_connector_blocked",
+        "valid_override_allows_publication",
+        "override_at_exact_expiry_blocks_fail_closed",
+        "partial_override_scope_blocks_when_second_failure_is_uncovered",
+        "connector_id_mismatch_blocks",
+        "override_with_blank_authorizer_blocks_even_when_scope_matches",
+        "harness_mixed_results",
+    )
+)
 
 
 def check_harness_impl() -> dict:
@@ -109,19 +106,9 @@ def check_override_support() -> dict:
 
 def check_rust_tests() -> dict:
     """HARNESS-TESTS: Rust unit tests pass."""
-    try:
-        result = subprocess.run(
-            rust_test_command(),
-            capture_output=True, text=True, timeout=3600, cwd=str(ROOT),
-        )
-        summary = extract_rust_test_summary(result.stdout, result.stderr)
-        return {
-            "id": "HARNESS-TESTS",
-            "status": "PASS" if result.returncode == 0 else "FAIL",
-            "details": {"summary": summary},
-        }
-    except Exception as e:
-        return {"id": "HARNESS-TESTS", "status": "FAIL", "details": {"error": str(e)}}
+    return run_inline_module_gate(
+        ROOT, "HARNESS-TESTS", HARNESS_FILTER, required_tests=REQUIRED_PUBLICATION_TESTS,
+    )
 
 
 def check_ci_workflow() -> dict:

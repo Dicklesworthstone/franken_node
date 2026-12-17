@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Unit tests for check_conformance_harness.py."""
 
+import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import check_conformance_harness as ch
-
-MOCKED_HARNESS_TESTS = {
-    "id": "HARNESS-TESTS",
-    "status": "PASS",
-    "details": {"summary": "mocked"},
-}
+from scripts.check_inline_lib_tests import inline_module_command, libtest_result
 
 
 class TestCheckHarnessImpl(unittest.TestCase):
@@ -34,38 +29,72 @@ class TestCheckOverrideSupport(unittest.TestCase):
 
 class TestRustTestCommand(unittest.TestCase):
     def test_targets_real_feature_gated_protocol_harness_tests(self):
-        command = ch.rust_test_command()
-        self.assertIn("RUSTUP_TOOLCHAIN=nightly", command)
+        command = inline_module_command(ch.ROOT, ch.HARNESS_FILTER)
+        self.assertEqual(command[:5], ["rch", "exec", "--require-remote", "--", "env"])
+        with (ch.ROOT / "rust-toolchain.toml").open("rb") as source:
+            pin = tomllib.load(source)["toolchain"]["channel"]
+        self.assertRegex(pin, r"^nightly-\d{4}-\d{2}-\d{2}$")
+        self.assertIn(f"RUSTUP_TOOLCHAIN={pin}", command)
+        self.assertIn("RUSTFLAGS=--cfg franken_node_inline_tests", command)
+        self.assertIn("--locked", command)
         self.assertIn("--lib", command)
-        self.assertIn("advanced-features", command)
-        self.assertEqual(command[-1], "conformance::protocol_harness")
+        features = command[command.index("--features") + 1].split(",")
+        self.assertIn("extended-surfaces", features)
+        with (ch.ROOT / "crates/franken-node/Cargo.toml").open("rb") as source:
+            self.assertIn("advanced-features", tomllib.load(source)["features"]["extended-surfaces"])
+        self.assertEqual(command[-3:], ["conformance::protocol_harness::", "--", "--format=pretty"])
 
 
 class TestCheckRustTests(unittest.TestCase):
-    def test_extracts_stderr_only_cargo_summary(self):
-        fake_result = SimpleNamespace(
-            returncode=0,
-            stdout="[RCH] remote ts2\n",
-            stderr=(
-                "running 4 tests\n"
-                "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
-            ),
-        )
-        with patch.object(ch.subprocess, "run", return_value=fake_result):
-            result = ch.check_rust_tests()
+    # Parser inputs are independent of the gate's required-name list.
+    TRANSCRIPT = """running 8 tests
+test conformance::protocol_harness::tests::passing_connector_allowed ... ok
+test conformance::protocol_harness::tests::failing_connector_blocked ... ok
+test conformance::protocol_harness::tests::valid_override_allows_publication ... ok
+test conformance::protocol_harness::tests::override_at_exact_expiry_blocks_fail_closed ... ok
+test conformance::protocol_harness::tests::partial_override_scope_blocks_when_second_failure_is_uncovered ... ok
+test conformance::protocol_harness::tests::connector_id_mismatch_blocks ... ok
+test conformance::protocol_harness::tests::override_with_blank_authorizer_blocks_even_when_scope_matches ... ok
+test conformance::protocol_harness::tests::harness_mixed_results ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out
+"""
 
+    def parse(self, stdout, stderr):
+        return libtest_result(
+            "HARNESS-TESTS", subprocess.CompletedProcess(["cargo", "test"], 0, stdout, stderr),
+            required_tests=ch.REQUIRED_PUBLICATION_TESTS, only_passes_under=ch.HARNESS_FILTER,
+        )
+
+    def test_extracts_stderr_only_cargo_summary(self):
+        result = self.parse("[RCH] remote ts2\n", self.TRANSCRIPT)
         self.assertEqual(result["status"], "PASS")
         self.assertEqual(
             result["details"]["summary"],
-            "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out",
         )
 
     def test_uses_last_summary_across_stdout_and_stderr(self):
-        summary = ch.extract_rust_test_summary(
-            "test result: ok. 1 passed; 0 failed\n",
-            "test result: ok. 2 passed; 0 failed\n",
-        )
-        self.assertEqual(summary, "test result: ok. 2 passed; 0 failed")
+        other = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 208 filtered out"
+        result = self.parse(self.TRANSCRIPT, other)
+        self.assertEqual(result["details"]["summary"], other)
+        self.assertEqual(result["status"], "FAIL", "a second summary is ambiguous")
+
+    def test_exit_zero_cannot_hide_missing_or_out_of_scope_publication_checks(self):
+        for line in self.TRANSCRIPT.splitlines():
+            if line.startswith("test conformance::"):
+                with self.subTest(lost=line):
+                    changed = self.TRANSCRIPT.replace(line, line.replace("tests::", "old::"))
+                    self.assertEqual(self.parse(changed, "")["status"], "FAIL")
+        for output in (
+            "",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 208 filtered out",
+            self.TRANSCRIPT.splitlines()[-1],
+            self.TRANSCRIPT.replace("8 passed", "9 passed") + "test other::case ... ok\n",
+            self.TRANSCRIPT.replace("0 ignored", "1 ignored")
+            + "test conformance::protocol_harness::tests::extra ... ignored\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(self.parse(output, "")["status"], "FAIL")
 
 
 class TestCheckCIWorkflow(unittest.TestCase):
@@ -103,32 +132,21 @@ class TestCheckEvidence(unittest.TestCase):
 
 
 class TestSelfTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report = ch.self_test()
+
     def test_verdict_pass(self):
-        with patch.object(
-            ch,
-            "check_rust_tests",
-            return_value=MOCKED_HARNESS_TESTS,
-        ):
-            result = ch.self_test()
-        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(self.report["verdict"], "PASS", self.report["checks"])
+        rust = next(row for row in self.report["checks"] if row["id"] == "HARNESS-TESTS")
+        self.assertGreaterEqual(rust["details"]["observed_passes"], 8)
+        self.assertEqual(rust["details"]["missing_tests"], [])
 
     def test_all_checks_present(self):
-        with patch.object(
-            ch,
-            "check_rust_tests",
-            return_value=MOCKED_HARNESS_TESTS,
-        ):
-            result = ch.self_test()
-        self.assertGreaterEqual(result["summary"]["total_checks"], 8)
+        self.assertGreaterEqual(self.report["summary"]["total_checks"], 8)
 
     def test_no_failures(self):
-        with patch.object(
-            ch,
-            "check_rust_tests",
-            return_value=MOCKED_HARNESS_TESTS,
-        ):
-            result = ch.self_test()
-        self.assertEqual(result["summary"]["failing_checks"], 0)
+        self.assertEqual(self.report["summary"]["failing_checks"], 0)
 
 
 if __name__ == "__main__":

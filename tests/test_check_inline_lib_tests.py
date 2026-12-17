@@ -20,6 +20,7 @@ from check_inline_lib_tests import (  # noqa: E402
     build_shard_plan,
     classify_outcome,
     evaluate,
+    inline_module_command,
     inline_test_names,
     libtest_result,
     main,
@@ -247,6 +248,17 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
 
 
 class InlineLibShardPlanTest(unittest.TestCase):
+    def test_inline_gate_rejects_an_unpinned_or_malformed_worker_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for value in ('"nightly"', '"stable"', '"nightly-2026"', '""', '42'):
+                with self.subTest(channel=value):
+                    (root / "rust-toolchain.toml").write_text(
+                        f"[toolchain]\nchannel = {value}\n", encoding="utf-8"
+                    )
+                    with self.assertRaises(ValueError):
+                        inline_module_command(root, "connector::")
+
     def test_module_gate_requires_named_passes_and_a_matching_summary(self) -> None:
         modules = ("connector::health_gate", "connector::rollout_state")
         health = "test connector::health_gate::tests::all_pass_gate_passes ... ok\n"

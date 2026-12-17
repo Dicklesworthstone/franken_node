@@ -374,6 +374,7 @@ def libtest_result(
     *,
     modules: Sequence[str] = (),
     required_tests: Sequence[str] = (),
+    only_passes_under: str | None = None,
 ) -> dict[str, object]:
     """Require passing rows for every requested module and test, even on exit zero."""
     output = result.stdout + "\n" + result.stderr
@@ -385,6 +386,11 @@ def libtest_result(
         if not any(name.startswith(f"{module}::") and len(name) > len(module) + 2 for name in passing)
     ]
     missing_tests = sorted(set(required_tests).difference(passing))
+    unexpected = [
+        name for name, status in rows
+        if only_passes_under is not None
+        and (status != "ok" or not name.startswith(only_passes_under))
+    ]
     summaries = [
         line.strip() for line in strip_ansi(output).splitlines()
         if line.strip().startswith("test result:")
@@ -398,6 +404,7 @@ def libtest_result(
         and bool(passing)
         and not missing
         and not missing_tests
+        and not unexpected
         and len(rows) == len(observed)
         and "FAILED" not in observed.values()
         and len(summaries) == 1
@@ -416,23 +423,39 @@ def libtest_result(
             "duplicate_rows": len(rows) - len(observed),
             "missing_modules": missing,
             "missing_tests": missing_tests,
+            "unexpected_rows": unexpected,
         },
     }
 
 
-def run_inline_module_gate(
-    root: Path, check_id: str, test_filter: str, *required_modules: str
-) -> dict[str, object]:
-    """Run only the library harness. The ordinary Cargo lane compiles its tests out."""
+def inline_module_command(root: Path, test_filter: str) -> list[str]:
+    """Keep the worker on the workspace compiler even with a shell override."""
+    with (root / "rust-toolchain.toml").open("rb") as source:
+        channel = tomllib.load(source)["toolchain"]["channel"]
+    if not isinstance(channel, str) or not re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}", channel):
+        raise ValueError("the inline test lane requires the pinned nightly toolchain")
     command = shard_command(test_filter, False, "rch", DEFAULT_OVERRIDE_CFG)
+    command.insert(command.index("cargo"), f"RUSTUP_TOOLCHAIN={channel}")
+    return [*command, "--", "--format=pretty"]
+
+
+def run_inline_module_gate(
+    root: Path, check_id: str, test_filter: str, *required_modules: str,
+    required_tests: Sequence[str] = (),
+) -> dict[str, object]:
+    """Run the inline harness. Named contracts require only passing rows in scope."""
     try:
         result = subprocess.run(
-            [*command, "--", "--format=pretty"],
+            inline_module_command(root, test_filter),
             cwd=root, capture_output=True, text=True, timeout=3600, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as exc:
         return {"id": check_id, "status": "FAIL", "details": {"error": str(exc)}}
-    return libtest_result(check_id, result, modules=required_modules or (test_filter.rstrip(":"),))
+    return libtest_result(
+        check_id, result, modules=required_modules or (test_filter.rstrip(":"),),
+        required_tests=required_tests,
+        only_passes_under=test_filter if required_tests else None,
+    )
 
 
 def libtest_details(report: dict[str, object]) -> tuple[bool, str]:
