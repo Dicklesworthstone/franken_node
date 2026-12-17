@@ -6,6 +6,7 @@ import json
 import runpy
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,8 +158,11 @@ class TestLegacySectionGate(unittest.TestCase):
             [sys.executable, str(path), "--json"], cwd=ROOT, timeout=30,
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(legacy_mod.script_result(path, result)["status"], "PASS")
-        report = json.loads(result.stdout)
+        self.assertEqual(legacy_mod.report_result(path, result.stdout)["status"], "PASS")
+        try:
+            report = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            self.fail(f"rollout planner must emit JSON: {exc}")
         checks = report["checks"]
         denied = dict(checks[0], status="FAIL")
         for code, output in (
@@ -166,6 +170,7 @@ class TestLegacySectionGate(unittest.TestCase):
             (0, ""),
             (0, "not json"),
             (0, "[]"),
+            (0, '{"verdict":"FAIL",' + result.stdout.lstrip()[1:]),
             (0, json.dumps({"verdict": "PASS"})),
             (0, json.dumps(dict(report, verdict="FAIL"))),
             (0, json.dumps(dict(report, gate="other"))),
@@ -174,10 +179,11 @@ class TestLegacySectionGate(unittest.TestCase):
             (0, json.dumps(dict(report, checks=[denied, *checks[1:]]))),
             (0, json.dumps(dict(report, checks=[checks[1], *checks[1:]]))),
             (0, json.dumps(dict(report, summary=dict(report["summary"], failing_checks=1)))),
+            (0, json.dumps(dict(report, summary=dict(report["summary"], failing_checks=False)))),
         ):
             with self.subTest(code=code, output=output[:100]):
-                invalid = subprocess.CompletedProcess(result.args, code, output, "")
-                self.assertEqual(legacy_mod.script_result(path, invalid)["status"], "FAIL")
+                rejected = legacy_mod.report_result(path, output, returncode=code)
+                self.assertEqual(rejected["status"], "FAIL")
 
     def test_missing_test_file_cannot_silently_shrink_the_gate(self) -> None:
         absent = "tests/absent_migration_contract.py"
@@ -200,7 +206,25 @@ class TestLegacySectionGate(unittest.TestCase):
     def test_legacy_evidence_checks_all_section_beads(self) -> None:
         result = legacy_mod.check_evidence()
         self.assertEqual(set(result["details"]), set(legacy_mod.EVIDENCE_DIRS))
-        self.assertIn(result["status"], ("PASS", "FAIL"))
+        self.assertEqual(result["status"], "PASS", result)
+
+    def test_archived_evidence_must_match_each_bead_and_its_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = Path("artifacts/section_10_3")
+            for bead in legacy_mod.EVIDENCE_DIRS:
+                path = evidence / bead / "verification_evidence.json"
+                (root / path).parent.mkdir(parents=True)
+                (root / path).write_bytes((ROOT / path).read_bytes())
+            self.assertEqual(legacy_mod.check_evidence(root)["status"], "PASS")
+            path = evidence / "bd-2a0" / "verification_evidence.json"
+            swapped = evidence / "bd-3dn" / "verification_evidence.json"
+            for data in (b"{", (ROOT / swapped).read_bytes(),
+                         (ROOT / path).read_bytes().replace(b'"PASS"', b'"FAIL"', 1)):
+                (root / path).write_bytes(data)
+                result = legacy_mod.check_evidence(root)
+                self.assertEqual(result["status"], "FAIL")
+                self.assertEqual([b for b, ok in result["details"].items() if not ok], ["bd-2a0"])
 
     def test_legacy_json_cli_output_parseable(self) -> None:
         proc = subprocess.run(

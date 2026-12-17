@@ -32,29 +32,27 @@ SECTION_SCRIPTS = [
     {"bead": "bd-3f9", "name": "Failure Replay", "script": "scripts/check_failure_replay.py"},
 ]
 
-SECTION_TESTS = [
-    "tests/test_check_project_scanner.py",
-    "tests/test_check_risk_scorer.py",
-    "tests/test_check_rewrite_engine.py",
-    "tests/test_check_migration_validation.py",
-    "tests/test_check_rollout_planner.py",
-    "tests/test_check_confidence_report.py",
-    "tests/test_check_migrate_report.py",
-    "tests/test_check_failure_replay.py",
-]
-
-EVIDENCE_DIRS = ["bd-2a0", "bd-33x", "bd-2ew", "bd-2st", "bd-3dn", "bd-12f", "bd-hg1", "bd-3f9"]
+SECTION_TESTS = [f"tests/test_{Path(entry['script']).name}" for entry in SECTION_SCRIPTS]
+EVIDENCE_DIRS = [entry["bead"] for entry in SECTION_SCRIPTS]
 
 
-def script_result(path: Path, result: subprocess.CompletedProcess[str]) -> dict:
-    if result.returncode:
-        return {"status": "FAIL", "error": f"{path.name} exited {result.returncode}"}
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate report key")
+    return fields
+
+
+def report_result(path: Path, payload: str, *, returncode: int = 0) -> dict:
+    if returncode:
+        return {"status": "FAIL", "error": f"{path.name} exited {returncode}"}
     try:
-        report = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
+        report = json.loads(payload, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
         return {"status": "FAIL", "error": f"{path.name} returned invalid JSON: {exc}"}
     expected = path.stem.removeprefix("check_") + "_verification"
     checks = report.get("checks") if isinstance(report, dict) else None
+    summary = report.get("summary") if isinstance(report, dict) else None
     if (not isinstance(checks, list) or not checks
             or report.get("section") != "10.3" or report.get("gate") != expected
             or report.get("verdict") != "PASS"
@@ -62,7 +60,9 @@ def script_result(path: Path, result: subprocess.CompletedProcess[str]) -> dict:
                        and isinstance(row.get("id"), str) and row["id"].strip()
                        for row in checks)
             or len({row["id"] for row in checks}) != len(checks)
-            or report.get("summary") != {
+            or not isinstance(summary, dict)
+            or not all(type(count) is int for count in summary.values())
+            or summary != {
                 "total_checks": len(checks), "passing_checks": len(checks), "failing_checks": 0,
             }):
         return {"status": "FAIL", "error": f"{path.name} has incomplete or failing checks"}
@@ -82,7 +82,7 @@ def run_script(script_path: str) -> dict:
             cwd=str(ROOT),
             check=False,
         )
-        return script_result(full_path, result)
+        return report_result(full_path, result.stdout, returncode=result.returncode)
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         return {"status": "FAIL", "error": str(e)}
 
@@ -142,12 +142,21 @@ def run_tests(test_files: list[str]) -> dict:
         return {"status": "FAIL", "error": str(e)}
 
 
-def check_evidence() -> dict:
+def check_evidence(root: Path = ROOT) -> dict:
+    """Validate archived verdicts independently of today's live executions."""
     check = {"status": "PASS", "details": {}}
-    for bead in EVIDENCE_DIRS:
-        ev = (ROOT / "artifacts" / "section_10_3" / bead / "verification_evidence.json").exists()
-        check["details"][bead] = ev
-        if not ev:
+    for entry in SECTION_SCRIPTS:
+        bead = entry["bead"]
+        path = root / "artifacts" / "section_10_3" / bead / "verification_evidence.json"
+        valid = False
+        if path.is_file() and not path.is_symlink():
+            try:
+                report = report_result(Path(entry["script"]), path.read_text(encoding="utf-8"))
+                valid = report["status"] == "PASS"
+            except (OSError, UnicodeError):
+                pass
+        check["details"][bead] = valid
+        if not valid:
             check["status"] = "FAIL"
     return check
 
