@@ -1,6 +1,7 @@
 //! CLI handlers for `franken-node remotecap` (`issue`, `verify`, `use`, `invoke`, `revoke`).
 
 use anyhow::{Context, Result};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 #[cfg(all(feature = "engine", feature = "http-client"))]
 use frankenengine_node::{
     config::{self, CliOverrides},
@@ -10,7 +11,7 @@ use frankenengine_node::{
     security::{
         remote_cap::{
             CapabilityGate, CapabilityProvider, RemoteCap, RemoteCapError, RemoteOperation,
-            RemoteScope,
+            RemoteScope, derive_ed25519_signing_key,
         },
         revocation_freshness::{SafetyTier, registry_revocation_freshness_denial},
     },
@@ -23,6 +24,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 #[cfg(all(feature = "engine", feature = "http-client"))]
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::cli::{
     RemoteCapCommand, RemoteCapInvokeArgs, RemoteCapIssueArgs, RemoteCapRevokeArgs,
@@ -40,61 +42,56 @@ use crate::{
     project_ledger_dir,
 };
 
-pub(crate) fn resolve_remotecap_signing_key() -> Result<String> {
+pub(crate) fn resolve_remotecap_signing_key() -> Result<SigningKey> {
     resolve_remotecap_signing_key_for(Path::new("."))
 }
 
 /// `FRANKEN_NODE_REMOTECAP_KEY`, else the key `init` provisioned under
 /// `project_root` (bd-reality-20260923-26n9r.11).
-pub(crate) fn resolve_remotecap_signing_key_for(project_root: &Path) -> Result<String> {
-    let env_val = std::env::var("FRANKEN_NODE_REMOTECAP_KEY").ok();
-    resolve_remotecap_signing_key_with_env(project_root, env_val.as_deref())
+pub(crate) fn resolve_remotecap_signing_key_for(project_root: &Path) -> Result<SigningKey> {
+    match std::env::var("FRANKEN_NODE_REMOTECAP_KEY") {
+        Ok(key) => {
+            let key = Zeroizing::new(key);
+            resolve_remotecap_signing_key_with_env(project_root, Some(key.as_str()))
+        }
+        Err(std::env::VarError::NotPresent) => {
+            resolve_remotecap_signing_key_with_env(project_root, None)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("FRANKEN_NODE_REMOTECAP_KEY must be UTF-8")
+        }
+    }
 }
 
 pub(crate) fn resolve_remotecap_signing_key_with_env(
     project_root: &Path,
     env_val: Option<&str>,
-) -> Result<String> {
-    match env_val {
-        Some(key) if !key.trim().is_empty() => return Ok(key.to_string()),
-        Some(_) => {
-            #[cfg(test)]
-            {
-                return Ok(["franken-node", "dev", "remotecap", "key"].join("-"));
-            }
-            #[cfg(not(test))]
-            {
-                anyhow::bail!(
-                    "FRANKEN_NODE_REMOTECAP_KEY environment variable is empty - production deployments require an explicit signing key"
-                )
-            }
-        }
-        None => {}
+) -> Result<SigningKey> {
+    if let Some(key) = env_val {
+        anyhow::ensure!(
+            !key.trim().is_empty(),
+            "FRANKEN_NODE_REMOTECAP_KEY environment variable is empty - production deployments require an explicit signing key"
+        );
+        return Ok(derive_ed25519_signing_key(key)?);
     }
     let key_path = project_root.join(REMOTECAP_SIGNING_KEY_RELATIVE_PATH);
     match crate::bounded_read(&key_path, 4096) {
         Ok(raw) => {
-            let key = String::from_utf8(raw).with_context(|| {
+            let raw = Zeroizing::new(raw);
+            let key = std::str::from_utf8(&raw).with_context(|| {
                 format!("RemoteCap signing key {} is not UTF-8", key_path.display())
             })?;
             let key = key.trim();
             if key.is_empty() {
                 anyhow::bail!("RemoteCap signing key {} is empty", key_path.display());
             }
-            Ok(key.to_string())
+            Ok(derive_ed25519_signing_key(key)?)
         }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(test)]
-            {
-                Ok(["franken-node", "dev", "remotecap", "key"].join("-"))
-            }
-            #[cfg(not(test))]
-            {
-                anyhow::bail!(
-                    "FRANKEN_NODE_REMOTECAP_KEY is not set and no RemoteCap signing key exists at {}; run `franken-node init` to provision one",
-                    key_path.display()
-                )
-            }
+            anyhow::bail!(
+                "FRANKEN_NODE_REMOTECAP_KEY is not set and no RemoteCap signing key exists at {}; run `franken-node init` to provision one",
+                key_path.display()
+            )
         }
         Err(source) => Err(source).with_context(|| {
             format!(
@@ -202,22 +199,24 @@ pub(crate) fn remotecap_cli_replay_store_path() -> PathBuf {
 }
 
 pub(crate) fn remotecap_cli_capability_gate(
-    signing_key: &str,
+    verifying_key: VerifyingKey,
     cap: &RemoteCap,
 ) -> Result<CapabilityGate> {
-    remotecap_cli_capability_gate_at(signing_key, cap, &remotecap_cli_replay_store_path())
+    remotecap_cli_capability_gate_at(verifying_key, cap, &remotecap_cli_replay_store_path())
 }
 
 pub(crate) fn remotecap_cli_capability_gate_at(
-    signing_key: &str,
+    verifying_key: VerifyingKey,
     cap: &RemoteCap,
     replay_store_path: &Path,
 ) -> Result<CapabilityGate> {
     if cap.is_single_use() {
-        CapabilityGate::with_durable_replay_store(signing_key, replay_store_path)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))
+        Ok(CapabilityGate::with_ed25519_and_replay_store(
+            verifying_key,
+            replay_store_path,
+        )?)
     } else {
-        CapabilityGate::try_new(signing_key).map_err(|err| anyhow::anyhow!(err.to_string()))
+        Ok(CapabilityGate::with_ed25519_verifying_key(verifying_key))
     }
 }
 
@@ -807,10 +806,7 @@ pub(crate) fn handle_remotecap_issue(args: &RemoteCapIssueArgs) -> Result<()> {
         Ok(signing_key) => signing_key,
         Err(err) => return remotecap_fail("remotecap.issue", args.json, err),
     };
-    let provider = match CapabilityProvider::try_new(&signing_key) {
-        Ok(provider) => provider,
-        Err(err) => return remotecap_fail("remotecap.issue", args.json, err),
-    };
+    let provider = CapabilityProvider::with_ed25519_signing_key(signing_key);
     let scope = RemoteScope::new(operations, endpoint_prefixes);
 
     // Issuing a capability is always Dangerous-tier: it requires a recorded
@@ -958,7 +954,7 @@ pub(crate) fn handle_remotecap_use(args: &RemoteCapUseArgs) -> Result<()> {
         Ok(signing_key) => signing_key,
         Err(err) => return remotecap_fail("remotecap.use", args.json, err),
     };
-    let mut gate = match remotecap_cli_capability_gate(&signing_key, &cap) {
+    let mut gate = match remotecap_cli_capability_gate(signing_key.verifying_key(), &cap) {
         Ok(gate) => gate,
         Err(err) => return remotecap_fail("remotecap.use", args.json, err),
     };
@@ -1070,9 +1066,9 @@ pub(crate) fn handle_remotecap_invoke(args: &RemoteCapInvokeArgs) -> Result<()> 
     let signing = load_receipt_signing_material(receipt_key_path)?.context(
         "remotecap invoke requires a receipt signing key before dispatch; initialize the project or pass --receipt-signing-key",
     )?;
-    let signing_key = resolve_remotecap_signing_key_for(&project_root)?;
+    let verifying_key = resolve_remotecap_signing_key_for(&project_root)?.verifying_key();
     let mut gate = remotecap_cli_capability_gate_at(
-        &signing_key,
+        verifying_key,
         &cap,
         &project_root.join(remotecap_cli_replay_store_path()),
     )?;
@@ -1317,7 +1313,7 @@ pub(crate) fn handle_remotecap_verify(args: &RemoteCapVerifyArgs) -> Result<()> 
         Ok(signing_key) => signing_key,
         Err(err) => return remotecap_fail("remotecap.verify", args.json, err),
     };
-    let mut gate = match remotecap_cli_capability_gate(&signing_key, &cap) {
+    let mut gate = match remotecap_cli_capability_gate(signing_key.verifying_key(), &cap) {
         Ok(gate) => gate,
         Err(err) => return remotecap_fail("remotecap.verify", args.json, err),
     };
@@ -1379,11 +1375,15 @@ pub(crate) fn handle_remotecap_revoke(args: &RemoteCapRevokeArgs) -> Result<()> 
         Ok(signing_key) => signing_key,
         Err(err) => return remotecap_fail("remotecap.revoke", args.json, err),
     };
-    let mut gate = match CapabilityGate::try_new(&signing_key) {
-        Ok(gate) => gate,
-        Err(err) => return remotecap_fail("remotecap.revoke", args.json, err),
-    };
+    let mut gate = CapabilityGate::with_ed25519_verifying_key(signing_key.verifying_key());
     let audit_event = gate.revoke(&cap, now_epoch_secs, &args.trace_id);
+    if !audit_event.allowed {
+        return remotecap_fail(
+            "remotecap.revoke",
+            args.json,
+            audit_event.denial_code.as_deref().unwrap_or("REMOTECAP_REVOKE_REFUSED"),
+        );
+    }
 
     if let Err(err) = revoke_remotecap_cli_token_at(&remotecap_cli_state_path(), cap.token_id()) {
         return remotecap_fail("remotecap.revoke", args.json, err);

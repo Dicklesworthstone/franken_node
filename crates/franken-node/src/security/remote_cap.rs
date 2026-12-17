@@ -13,14 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
-// bd-1vjbv: Modernized Ed25519 signature verification imports
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use rand; // For jitter in lock timeout backoff
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "http-client")]
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::capacity_defaults::aliases::MAX_AUDIT_LOG_ENTRIES;
 use crate::push_bounded;
@@ -1582,10 +1583,30 @@ pub struct RemoteCapAuditEvent {
     pub denial_code: Option<String>,
 }
 
+#[derive(Clone)]
+enum CapabilitySigner {
+    SharedSecret(Zeroizing<String>),
+    Ed25519(Arc<SigningKey>),
+}
+
+/// Derive a dedicated RemoteCap seed from the operator's key material.
+/// The UTF-8 bytes are the input even when the file contains printable hex.
+/// Validate before extraction so a weak or missing key still fails closed.
+pub fn derive_ed25519_signing_key(material: &str) -> Result<SigningKey, RemoteCapError> {
+    validate_secret_material(material, "signing")?;
+    let kdf = Hkdf::<Sha256>::new(Some(b"franken-node.remotecap.v1"), material.as_bytes());
+    let mut seed = Zeroizing::new([0u8; 32]);
+    kdf.expand(b"ed25519-signing-key", &mut *seed)
+        .map_err(|_| RemoteCapError::CryptoEngineUnavailable {
+            detail: "RemoteCap signing key derivation failed".to_owned(),
+        })?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
 /// Controlled capability issuer.
 #[derive(Clone)]
 pub struct CapabilityProvider {
-    signing_secret: String,
+    signer: CapabilitySigner,
     audit_log: Arc<Mutex<Vec<RemoteCapAuditEvent>>>,
 }
 
@@ -1613,9 +1634,18 @@ impl CapabilityProvider {
     pub fn new(signing_secret: &str) -> Result<Self, RemoteCapError> {
         validate_secret_material(signing_secret, "signing")?;
         Ok(Self {
-            signing_secret: signing_secret.to_string(),
+            signer: CapabilitySigner::SharedSecret(Zeroizing::new(signing_secret.to_owned())),
             audit_log: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Issue Ed25519 tokens for gates configured with the matching public key.
+    #[must_use]
+    pub fn with_ed25519_signing_key(key: SigningKey) -> Self {
+        Self {
+            signer: CapabilitySigner::Ed25519(Arc::new(key)),
+            audit_log: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     /// Fallible constructor alias for `CapabilityProvider::new`.
@@ -1673,13 +1703,19 @@ impl CapabilityProvider {
             self.record_issue_denial(issuer_identity, now_epoch_secs, trace_id, error.code());
             return Err(error);
         }
-        validate_secret_material(&self.signing_secret, "signing")?;
+        let audit_denial = |error: &RemoteCapError| {
+            self.record_issue_denial(issuer_identity, now_epoch_secs, trace_id, error.code());
+        };
+        if let CapabilitySigner::SharedSecret(secret) = &self.signer {
+            validate_secret_material(secret, "signing").inspect_err(audit_denial)?;
+        }
 
         let expires_at_epoch_secs = now_epoch_secs.saturating_add(ttl_secs);
         let normalized_scope = RemoteScope::new(scope.operations, scope.endpoint_prefixes);
         normalized_scope
             .validate_endpoint_prefixes()
-            .map_err(|detail| RemoteCapError::InvalidScope { detail })?;
+            .map_err(|detail| RemoteCapError::InvalidScope { detail })
+            .inspect_err(audit_denial)?;
         let token_id = token_id_hash(
             issuer_identity,
             &normalized_scope,
@@ -1697,7 +1733,16 @@ impl CapabilityProvider {
             &normalized_scope,
             single_use,
         );
-        let signature = keyed_digest(&self.signing_secret, &unsigned_payload)?;
+        let signature = match &self.signer {
+            CapabilitySigner::SharedSecret(secret) => {
+                keyed_digest(secret, &unsigned_payload).inspect_err(audit_denial)?
+            }
+            CapabilitySigner::Ed25519(key) => {
+                use ed25519_dalek::Signer as _;
+                let signature = key.sign(&ed25519_message(&unsigned_payload));
+                hex::encode(signature.to_bytes())
+            }
+        };
 
         let cap = RemoteCap {
             token_id: token_id.clone(),
@@ -2156,6 +2201,24 @@ impl CapabilityGate {
         now_epoch_secs: u64,
         trace_id: &str,
     ) -> RemoteCapAuditEvent {
+        // Revocation needs a genuine token, including when it was already
+        // consumed or expired. It must never authorize a network operation.
+        if let Err(error) = self.authenticate(cap) {
+            let event = build_audit_event(
+                "REMOTECAP_REVOKE_REFUSED",
+                "RC_CAP_REVOKE_REFUSED",
+                Some(cap.token_id.clone()),
+                Some(cap.issuer_identity.clone()),
+                None,
+                None,
+                trace_id.to_owned(),
+                now_epoch_secs,
+                false,
+                Some(error.code().to_owned()),
+            );
+            self.push_audit(event.clone());
+            return event;
+        }
         // bd-z5k66: bind the record to the capability's own expiry so it can be
         // retired when — and only when — `authorize_network` would reject the
         // same token as `Expired` anyway. Until then it is never evicted.
@@ -2358,62 +2421,7 @@ impl CapabilityGate {
             return Err(err);
         }
 
-        if self.verifying_key.is_none()
-            && let Err(err) = validate_secret_material(&self.verification_secret, "verification")
-        {
-            self.push_audit(build_audit_event(
-                "REMOTECAP_DENIED",
-                "RC_CHECK_DENIED",
-                Some(cap.token_id.clone()),
-                Some(cap.issuer_identity.clone()),
-                Some(operation),
-                Some(endpoint.to_string()),
-                trace_id.to_string(),
-                now_epoch_secs,
-                false,
-                Some(err.code().to_string()),
-            ));
-            return Err(err);
-        }
-
-        if let Err(detail) = cap.scope.validate_endpoint_prefixes() {
-            let err = RemoteCapError::InvalidScope { detail };
-            self.push_audit(build_audit_event(
-                "REMOTECAP_DENIED",
-                "RC_CHECK_DENIED",
-                Some(cap.token_id.clone()),
-                Some(cap.issuer_identity.clone()),
-                Some(operation),
-                Some(endpoint.to_string()),
-                trace_id.to_string(),
-                now_epoch_secs,
-                false,
-                Some(err.code().to_string()),
-            ));
-            return Err(err);
-        }
-
-        let payload = canonical_payload(
-            &cap.token_id,
-            &cap.issuer_identity,
-            cap.issued_at_epoch_secs,
-            cap.expires_at_epoch_secs,
-            &cap.scope,
-            cap.single_use,
-        );
-
-        // bd-1vjbv: Modernized signature verification - support both HMAC (legacy) and Ed25519 (modern)
-        let signature_valid = if let Some(verifying_key) = &self.verifying_key {
-            // Modern Ed25519 signature verification
-            Self::verify_ed25519_signature(&cap.signature, &payload, verifying_key)
-        } else {
-            // Legacy HMAC verification for backwards compatibility
-            let expected_signature = keyed_digest(&self.verification_secret, &payload)?;
-            constant_time_eq(&cap.signature, &expected_signature)
-        };
-
-        if !signature_valid {
-            let err = RemoteCapError::InvalidSignature;
+        if let Err(err) = self.authenticate(cap) {
             self.push_audit(build_audit_event(
                 "REMOTECAP_DENIED",
                 "RC_CHECK_DENIED",
@@ -2689,6 +2697,36 @@ impl CapabilityGate {
         push_bounded(&mut self.audit_log, event, MAX_AUDIT_LOG_ENTRIES);
     }
 
+    // Authenticity alone grants no authority. The configured gate selects
+    // the scheme, never the untrusted token or the length of its signature.
+    fn authenticate(&self, cap: &RemoteCap) -> Result<(), RemoteCapError> {
+        if self.verifying_key.is_none() {
+            validate_secret_material(&self.verification_secret, "verification")?;
+        }
+        cap.scope
+            .validate_endpoint_prefixes()
+            .map_err(|detail| RemoteCapError::InvalidScope { detail })?;
+        let payload = canonical_payload(
+            &cap.token_id,
+            &cap.issuer_identity,
+            cap.issued_at_epoch_secs,
+            cap.expires_at_epoch_secs,
+            &cap.scope,
+            cap.single_use,
+        );
+        let valid = if let Some(key) = &self.verifying_key {
+            Self::verify_ed25519_signature(&cap.signature, &payload, key)
+        } else {
+            let expected = keyed_digest(&self.verification_secret, &payload)?;
+            constant_time_eq(&cap.signature, &expected)
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(RemoteCapError::InvalidSignature)
+        }
+    }
+
     fn verify_ed25519_signature(
         signature_hex: &str,
         payload: &str,
@@ -2708,12 +2746,18 @@ impl CapabilityGate {
 
         // Verify directly with the pre-parsed VerifyingKey to avoid re-parsing
         // overhead (~6µs Edwards point decompression per call).
-        let mut message = Vec::with_capacity(b"remote_cap_ed25519_v1:".len() + payload.len());
-        message.extend_from_slice(b"remote_cap_ed25519_v1:");
-        message.extend_from_slice(payload.as_bytes());
-
-        verifying_key.verify_strict(&message, &signature).is_ok()
+        verifying_key
+            .verify_strict(&ed25519_message(payload), &signature)
+            .is_ok()
     }
+}
+
+fn ed25519_message(payload: &str) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"remote_cap_ed25519_v1:";
+    let mut message = Vec::with_capacity(DOMAIN.len() + payload.len());
+    message.extend_from_slice(DOMAIN);
+    message.extend_from_slice(payload.as_bytes());
+    message
 }
 
 #[allow(clippy::too_many_arguments)]
