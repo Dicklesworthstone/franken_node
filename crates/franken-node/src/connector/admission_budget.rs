@@ -5,29 +5,6 @@
 
 use std::collections::BTreeMap;
 
-/// Maximum budget violation dimensions to track per check.
-/// Since we check exactly 5 dimensions, this provides safety margin.
-const MAX_VIOLATIONS: usize = 10;
-
-/// Maximum audit records per admission check.
-/// Since we generate exactly 5 records, this provides safety margin.
-const MAX_AUDIT_RECORDS: usize = 10;
-
-/// Push item to vector with bounded capacity to prevent memory exhaustion.
-/// When capacity is exceeded, removes oldest entries to maintain the limit.
-fn push_bounded<T>(items: &mut Vec<T>, item: T, cap: usize) {
-    if cap == 0 {
-        items.clear();
-        return;
-    }
-    if items.len() >= cap {
-        let overflow = items.len().saturating_sub(cap).saturating_add(1);
-        let safe_overflow = overflow.min(items.len());
-        items.drain(0..safe_overflow);
-    }
-    items.push(item);
-}
-
 /// Budget limits for a single peer.
 #[derive(Debug, Clone)]
 pub struct AdmissionBudget {
@@ -56,6 +33,9 @@ pub struct PeerUsage {
     pub bytes_used: u64,
     pub symbols_used: u64,
     pub failed_auth_count: u32,
+    /// Once the counter saturates, distinguish exactly MAX from more than
+    /// MAX, including across a budget change or a stateless recheck.
+    pub failed_auth_overflowed: bool,
     pub inflight_decode_count: u32,
     pub decode_cpu_ms: u64,
 }
@@ -266,9 +246,9 @@ impl AdmissionBudgetTracker {
     /// Record a failed auth attempt for a peer.
     pub fn record_failed_auth(&mut self, peer_id: &str) -> Result<(), AdmissionError> {
         let usage = self.peers.entry(peer_id.to_string()).or_default();
+        usage.failed_auth_overflowed |= usage.failed_auth_count == u32::MAX;
         usage.failed_auth_count = usage.failed_auth_count.saturating_add(1);
-        // bd-rltwu fix: Change >= to > so configured maximum is ALLOWED, rejection starts at max+1
-        if usage.failed_auth_count > self.budget.max_failed_auth {
+        if usage.failed_auth_overflowed || usage.failed_auth_count > self.budget.max_failed_auth {
             return Err(AdmissionError::AuthExceeded {
                 peer_id: peer_id.to_string(),
                 count: usage.failed_auth_count,
@@ -281,16 +261,14 @@ impl AdmissionBudgetTracker {
     /// Record an inflight decode starting.
     pub fn record_decode_start(&mut self, peer_id: &str) -> Result<(), AdmissionError> {
         let usage = self.peers.entry(peer_id.to_string()).or_default();
-        let attempted_count = usage.inflight_decode_count.saturating_add(1);
-        // bd-rltwu fix: Change >= to > so configured maximum is ALLOWED, rejection starts at max+1
-        if attempted_count > self.budget.max_inflight_decode {
+        if usage.inflight_decode_count >= self.budget.max_inflight_decode {
             return Err(AdmissionError::InflightExceeded {
                 peer_id: peer_id.to_string(),
-                count: attempted_count,
+                count: usage.inflight_decode_count.saturating_add(1),
                 limit: self.budget.max_inflight_decode,
             });
         }
-        usage.inflight_decode_count = attempted_count;
+        usage.inflight_decode_count += 1;
         Ok(())
     }
 
@@ -312,146 +290,9 @@ impl AdmissionBudgetTracker {
         trace_id: &str,
         timestamp: &str,
     ) -> (AdmissionVerdict, Vec<BudgetCheckRecord>) {
-        let usage = self
-            .peers
-            .get(&request.peer_id)
-            .cloned()
-            .unwrap_or_default();
-        let mut violations = Vec::new();
-        let mut records = Vec::new();
-
-        // Dimension 1: bytes
-        let bytes_after = usage.bytes_used.saturating_add(request.bytes_requested);
-        let bytes_ok = bytes_after <= self.budget.max_bytes;
-        push_bounded(
-            &mut records,
-            BudgetCheckRecord {
-                peer_id: request.peer_id.clone(),
-                timestamp: timestamp.to_string(),
-                dimension: "bytes".into(),
-                usage_before: usage.bytes_used,
-                requested: request.bytes_requested,
-                limit: self.budget.max_bytes,
-                verdict: if bytes_ok { "PASS" } else { "FAIL" }.into(),
-            },
-            MAX_AUDIT_RECORDS,
-        );
-        if !bytes_ok {
-            push_bounded(&mut violations, BudgetDimension::Bytes, MAX_VIOLATIONS);
-        }
-
-        // Dimension 2: symbols
-        let symbols_after = usage.symbols_used.saturating_add(request.symbols_requested);
-        let symbols_ok = symbols_after <= self.budget.max_symbols;
-        push_bounded(
-            &mut records,
-            BudgetCheckRecord {
-                peer_id: request.peer_id.clone(),
-                timestamp: timestamp.to_string(),
-                dimension: "symbols".into(),
-                usage_before: usage.symbols_used,
-                requested: request.symbols_requested,
-                limit: self.budget.max_symbols,
-                verdict: if symbols_ok { "PASS" } else { "FAIL" }.into(),
-            },
-            MAX_AUDIT_RECORDS,
-        );
-        if !symbols_ok {
-            push_bounded(&mut violations, BudgetDimension::Symbols, MAX_VIOLATIONS);
-        }
-
-        // Dimension 3: failed_auth (current count, no increment from request)
-        let auth_ok = usage.failed_auth_count <= self.budget.max_failed_auth;
-        push_bounded(
-            &mut records,
-            BudgetCheckRecord {
-                peer_id: request.peer_id.clone(),
-                timestamp: timestamp.to_string(),
-                dimension: "failed_auth".into(),
-                usage_before: usage.failed_auth_count as u64,
-                requested: 0,
-                limit: self.budget.max_failed_auth as u64,
-                verdict: if auth_ok { "PASS" } else { "FAIL" }.into(),
-            },
-            MAX_AUDIT_RECORDS,
-        );
-        if !auth_ok {
-            push_bounded(&mut violations, BudgetDimension::FailedAuth, MAX_VIOLATIONS);
-        }
-
-        // Dimension 4: inflight_decode (current count + 1 for this request)
-        let inflight_ok = usage.inflight_decode_count < self.budget.max_inflight_decode;
-        push_bounded(
-            &mut records,
-            BudgetCheckRecord {
-                peer_id: request.peer_id.clone(),
-                timestamp: timestamp.to_string(),
-                dimension: "inflight_decode".into(),
-                usage_before: usage.inflight_decode_count as u64,
-                requested: 0,
-                limit: self.budget.max_inflight_decode as u64,
-                verdict: if inflight_ok { "PASS" } else { "FAIL" }.into(),
-            },
-            MAX_AUDIT_RECORDS,
-        );
-        if !inflight_ok {
-            push_bounded(
-                &mut violations,
-                BudgetDimension::InflightDecode,
-                MAX_VIOLATIONS,
-            );
-        }
-
-        // Dimension 5: decode_cpu
-        let cpu_after = usage
-            .decode_cpu_ms
-            .saturating_add(request.decode_cpu_estimate_ms);
-        let cpu_ok = cpu_after <= self.budget.max_decode_cpu_ms;
-        push_bounded(
-            &mut records,
-            BudgetCheckRecord {
-                peer_id: request.peer_id.clone(),
-                timestamp: timestamp.to_string(),
-                dimension: "decode_cpu".into(),
-                usage_before: usage.decode_cpu_ms,
-                requested: request.decode_cpu_estimate_ms,
-                limit: self.budget.max_decode_cpu_ms,
-                verdict: if cpu_ok { "PASS" } else { "FAIL" }.into(),
-            },
-            MAX_AUDIT_RECORDS,
-        );
-        if !cpu_ok {
-            push_bounded(&mut violations, BudgetDimension::DecodeCpu, MAX_VIOLATIONS);
-        }
-
-        let admitted = violations.is_empty();
-
-        let remaining = RemainingBudget {
-            bytes_remaining: self.budget.max_bytes.saturating_sub(usage.bytes_used),
-            symbols_remaining: self.budget.max_symbols.saturating_sub(usage.symbols_used),
-            failed_auth_remaining: self
-                .budget
-                .max_failed_auth
-                .saturating_sub(usage.failed_auth_count),
-            inflight_decode_remaining: self
-                .budget
-                .max_inflight_decode
-                .saturating_sub(usage.inflight_decode_count),
-            decode_cpu_remaining: self
-                .budget
-                .max_decode_cpu_ms
-                .saturating_sub(usage.decode_cpu_ms),
-        };
-
-        let verdict = AdmissionVerdict {
-            peer_id: request.peer_id.clone(),
-            admitted,
-            violated_dimensions: violations,
-            remaining,
-            trace_id: trace_id.to_string(),
-        };
-
-        (verdict, records)
+        let empty = PeerUsage::default();
+        let usage = self.peers.get(&request.peer_id).unwrap_or(&empty);
+        self.budget.evaluate(usage, request, trace_id, timestamp)
     }
 
     /// Admit a request: check all dimensions and, if admitted, update usage.
@@ -499,13 +340,97 @@ impl AdmissionBudgetTracker {
 
     /// Snapshot all peer usage, sorted by peer_id for determinism.
     pub fn snapshot(&self) -> Vec<(String, PeerUsage)> {
-        let mut result: Vec<(String, PeerUsage)> = self
-            .peers
+        self.peers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        result.sort_by(|a, b| a.0.cmp(&b.0));
-        result
+            .collect()
+    }
+}
+
+impl AdmissionBudget {
+    fn evaluate(
+        &self,
+        usage: &PeerUsage,
+        request: &AdmissionRequest,
+        trace_id: &str,
+        timestamp: &str,
+    ) -> (AdmissionVerdict, Vec<BudgetCheckRecord>) {
+        let failures = if usage.failed_auth_overflowed {
+            u64::from(u32::MAX) + 1
+        } else {
+            u64::from(usage.failed_auth_count)
+        };
+        // The same five inputs drive both the decision and the audit. Each
+        // request needs one available decoder, even before record_decode_start.
+        let checks = [
+            (
+                BudgetDimension::Bytes,
+                usage.bytes_used,
+                request.bytes_requested,
+                self.max_bytes,
+            ),
+            (
+                BudgetDimension::Symbols,
+                usage.symbols_used,
+                request.symbols_requested,
+                self.max_symbols,
+            ),
+            (
+                BudgetDimension::FailedAuth,
+                failures,
+                0,
+                u64::from(self.max_failed_auth),
+            ),
+            (
+                BudgetDimension::InflightDecode,
+                u64::from(usage.inflight_decode_count),
+                1,
+                u64::from(self.max_inflight_decode),
+            ),
+            (
+                BudgetDimension::DecodeCpu,
+                usage.decode_cpu_ms,
+                request.decode_cpu_estimate_ms,
+                self.max_decode_cpu_ms,
+            ),
+        ];
+        let mut violations = Vec::new();
+        let mut records = Vec::with_capacity(checks.len());
+        for (dimension, usage_before, requested, limit) in checks {
+            // A saturated sum would admit MAX + 1 when the limit is MAX.
+            let allowed = usage_before
+                .checked_add(requested)
+                .is_some_and(|total| total <= limit);
+            records.push(BudgetCheckRecord {
+                peer_id: request.peer_id.clone(),
+                timestamp: timestamp.to_string(),
+                dimension: dimension.label().into(),
+                usage_before,
+                requested,
+                limit,
+                verdict: if allowed { "PASS" } else { "FAIL" }.into(),
+            });
+            if !allowed {
+                violations.push(dimension);
+            }
+        }
+        let remaining = RemainingBudget {
+            bytes_remaining: self.max_bytes.saturating_sub(usage.bytes_used),
+            symbols_remaining: self.max_symbols.saturating_sub(usage.symbols_used),
+            failed_auth_remaining: u64::from(self.max_failed_auth).saturating_sub(failures) as u32,
+            inflight_decode_remaining: self
+                .max_inflight_decode
+                .saturating_sub(usage.inflight_decode_count),
+            decode_cpu_remaining: self.max_decode_cpu_ms.saturating_sub(usage.decode_cpu_ms),
+        };
+        let verdict = AdmissionVerdict {
+            peer_id: request.peer_id.clone(),
+            admitted: violations.is_empty(),
+            violated_dimensions: violations,
+            remaining,
+            trace_id: trace_id.to_string(),
+        };
+        (verdict, records)
     }
 }
 
@@ -518,12 +443,7 @@ pub fn check_admission_stateless(
     timestamp: &str,
 ) -> Result<(AdmissionVerdict, Vec<BudgetCheckRecord>), AdmissionError> {
     validate_budget(budget)?;
-    let mut tracker = AdmissionBudgetTracker {
-        budget: budget.clone(),
-        peers: BTreeMap::new(),
-    };
-    tracker.peers.insert(request.peer_id.clone(), usage.clone());
-    Ok(tracker.check_admission(request, trace_id, timestamp))
+    Ok(budget.evaluate(usage, request, trace_id, timestamp))
 }
 
 #[cfg(test)]
@@ -1164,6 +1084,55 @@ mod tests {
                 .0
                 .admitted
         );
+    }
+
+    #[test]
+    fn exact_maximum_and_overflow_have_distinct_admission_records() {
+        let mut limits = budget();
+        limits.max_failed_auth = u32::MAX;
+        limits.max_inflight_decode = u32::MAX;
+        let mut tracker = AdmissionBudgetTracker::new(limits).unwrap();
+        let peer = "branch-17";
+        tracker.peers.insert(
+            peer.to_string(),
+            PeerUsage {
+                failed_auth_count: u32::MAX - 1,
+                inflight_decode_count: u32::MAX - 1,
+                ..PeerUsage::default()
+            },
+        );
+        let req = request(peer, 1, 1, 1);
+        tracker.record_failed_auth(peer).unwrap();
+        let (verdict, records) = tracker.check_admission(&req, "trace", "start");
+        assert!(verdict.admitted);
+        assert_eq!(records[2].usage_before, u64::from(u32::MAX));
+        assert_eq!(records[2].verdict, "PASS");
+        assert_eq!(records[3].requested, 1);
+        assert_eq!(records[3].verdict, "PASS");
+        tracker.record_decode_start(peer).unwrap();
+        assert!(matches!(
+            tracker.record_decode_start(peer),
+            Err(AdmissionError::InflightExceeded { .. })
+        ));
+        tracker.record_decode_complete(peer);
+        assert!(tracker.check_admission(&req, "trace", "retry").0.admitted);
+        assert!(matches!(
+            tracker.record_failed_auth(peer),
+            Err(AdmissionError::AuthExceeded { .. })
+        ));
+        let (verdict, records) = tracker.admit(&req, "trace", "denied");
+        assert!(!verdict.admitted);
+        assert_eq!(verdict.violated_dimensions, [BudgetDimension::FailedAuth]);
+        assert_eq!(records[2].usage_before, u64::from(u32::MAX) + 1);
+        assert_eq!(records[2].verdict, "FAIL");
+        let usage = tracker.get_usage(peer);
+        assert_eq!(usage.bytes_used, 0);
+        assert_eq!(usage.inflight_decode_count, u32::MAX - 1);
+        let (again, _) =
+            check_admission_stateless(&req, &usage, tracker.budget(), "trace", "later").unwrap();
+        assert!(!again.admitted);
+        tracker.reset_peer(peer);
+        assert!(tracker.admit(&req, "trace", "new").0.admitted);
     }
 
     #[test]

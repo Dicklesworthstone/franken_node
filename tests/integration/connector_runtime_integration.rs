@@ -26,10 +26,20 @@
 
 #![forbid(unsafe_code)]
 
+mod admission_budget_enforcement;
+mod anti_amplification_harness;
+mod artifact_replay_hooks;
+mod control_channel_replay;
 #[cfg(feature = "control-plane")]
 mod execution_planner_determinism;
+mod frame_decode_guardrails;
+#[cfg(feature = "control-plane")]
+mod lease_service_contract;
+mod overlapping_lease_conflicts;
 #[path = "../conformance/placement_policy_schema.rs"]
 mod placement_policy_schema;
+#[cfg(feature = "control-plane")]
+mod region_owned_lifecycle;
 
 use std::collections::HashMap;
 use std::sync::Mutex;

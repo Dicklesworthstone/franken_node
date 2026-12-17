@@ -24,7 +24,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_CHILD_REGION_IDS: usize = 4096;
@@ -371,7 +372,10 @@ fn invalid_task_id_reason(task_id: &str) -> Option<&'static str> {
 }
 
 /// An execution region that owns child tasks and enforces quiescence on close.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The live owner is unique. A serialized region is a snapshot and cannot
+/// signal completion on behalf of the original child.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Region {
     pub id: RegionId,
     pub kind: RegionKind,
@@ -384,6 +388,10 @@ pub struct Region {
     pub child_region_ids: Vec<RegionId>,
     pub closed: bool,
     pub quiescence_budget_ms: u64,
+    #[serde(skip)]
+    notify_parent: Option<Arc<AtomicBool>>,
+    #[serde(skip)]
+    child_closures: Vec<(RegionId, Arc<AtomicBool>)>,
 }
 
 impl Region {
@@ -404,6 +412,8 @@ impl Region {
             child_region_ids: Vec::new(),
             closed: false,
             quiescence_budget_ms,
+            notify_parent: None,
+            child_closures: Vec::new(),
         })
     }
 
@@ -415,7 +425,10 @@ impl Region {
         kind: RegionKind,
         quiescence_budget_ms: u64,
     ) -> Result<Region, RegionError> {
-        if self.child_region_ids.len() >= MAX_CHILD_REGION_IDS {
+        if self.closed {
+            return Err(RegionError::AlreadyClosed { region_id: self.id });
+        }
+        if self.child_region_ids.len().max(self.child_closures.len()) >= MAX_CHILD_REGION_IDS {
             return Err(RegionError::CapacityExceeded {
                 region_id: self.id,
                 resource: "child_regions".to_string(),
@@ -423,6 +436,7 @@ impl Region {
             });
         }
         let child_cx = self.cx.child()?;
+        let closed = Arc::new(AtomicBool::new(false));
         let child = Region {
             id: next_region_id()?,
             kind,
@@ -434,9 +448,11 @@ impl Region {
             child_region_ids: Vec::new(),
             closed: false,
             quiescence_budget_ms,
+            notify_parent: Some(Arc::clone(&closed)),
+            child_closures: Vec::new(),
         };
-        let child_id = child.id;
-        self.child_region_ids.push(child_id);
+        self.child_region_ids.push(child.id);
+        self.child_closures.push((child.id, closed));
         Ok(child)
     }
 
@@ -512,13 +528,34 @@ impl Region {
         }
     }
 
-    /// Close this region, draining all tasks and enforcing quiescence.
+    fn first_open_child(&self) -> Option<RegionId> {
+        // Only a live, matching handle proves closure. Dropping a child or
+        // loading a snapshot without its handles must never certify a drain.
+        for (index, (id, closed)) in self.child_closures.iter().enumerate() {
+            if self.child_region_ids.get(index) != Some(id) || !closed.load(Ordering::Acquire) {
+                return Some(*id);
+            }
+        }
+        self.child_region_ids
+            .get(self.child_closures.len())
+            .copied()
+    }
+
+    /// Close this region after its children, draining its own tasks.
     ///
+    /// If a child is still open the caller can close it and retry. No
+    /// parent tasks enter the drain phase until every child has finished.
     /// Tasks that are still running after the drain phase are force-terminated.
     /// Returns a `CloseResult` with the quiescence outcome.
     pub fn close(&mut self) -> Result<CloseResult, RegionError> {
         if self.closed {
             return Err(RegionError::AlreadyClosed { region_id: self.id });
+        }
+        if let Some(child_region_id) = self.first_open_child() {
+            return Err(RegionError::ChildStillOpen {
+                region_id: self.id,
+                child_region_id,
+            });
         }
 
         let start = Instant::now();
@@ -638,6 +675,9 @@ impl Region {
         }
 
         self.closed = true;
+        if let Some(closed) = &self.notify_parent {
+            closed.store(true, Ordering::Release);
+        }
 
         Ok(CloseResult {
             region_id: self.id,
@@ -649,11 +689,13 @@ impl Region {
         })
     }
 
-    /// Returns true if all tasks are in a terminal state (completed or force-terminated).
+    /// All children have closed and every local task is in a terminal state.
     pub fn is_quiescent(&self) -> bool {
-        self.tasks
-            .iter()
-            .all(|t| matches!(t.state, TaskState::Completed | TaskState::ForceTerminated))
+        self.first_open_child().is_none()
+            && self
+                .tasks
+                .iter()
+                .all(|t| matches!(t.state, TaskState::Completed | TaskState::ForceTerminated))
     }
 
     /// Returns the number of active (non-terminal) tasks.
@@ -750,6 +792,56 @@ mod tests {
 
         region.complete_task("task-2").unwrap();
         assert!(region.is_quiescent());
+    }
+
+    #[test]
+    fn region_close_requires_original_descendants_in_leaf_first_order() {
+        let mut root = Region::new_root(test_cx(), 5000).unwrap();
+        let mut child = root.open_child(RegionKind::Rollout, 1000).unwrap();
+        let mut leaf = child.open_child(RegionKind::Fencing, 0).unwrap();
+        leaf.register_task("renew-lease").unwrap();
+        let mut copy: Region = serde_json::from_slice(&serde_json::to_vec(&leaf).unwrap()).unwrap();
+        assert_eq!(copy.close().unwrap().tasks_force_terminated, 1);
+        assert!(!root.is_quiescent());
+        assert!(!child.is_quiescent());
+        assert_eq!(
+            child.close().unwrap_err(),
+            RegionError::ChildStillOpen {
+                region_id: child.id,
+                child_region_id: leaf.id,
+            }
+        );
+        assert_eq!(leaf.active_task_count(), 1);
+        let closed = std::thread::spawn(move || leaf.close().unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(closed.tasks_force_terminated, 1);
+        assert!(child.is_quiescent());
+        assert!(!root.is_quiescent());
+        child.close().unwrap();
+        assert!(root.is_quiescent());
+        root.close().unwrap();
+        assert!(root.closed);
+    }
+
+    #[test]
+    fn region_close_cannot_substitute_a_dropped_child_or_a_detached_snapshot() {
+        let mut root = Region::new_root(test_cx(), 5000).unwrap();
+        let mut child = root.open_child(RegionKind::HealthGate, 1000).unwrap();
+        child.register_task("health-check").unwrap();
+        let expected = RegionError::ChildStillOpen {
+            region_id: root.id,
+            child_region_id: child.id,
+        };
+        let mut snapshot: Region =
+            serde_json::from_slice(&serde_json::to_vec(&root).unwrap()).unwrap();
+        drop(child);
+        assert_eq!(root.close().unwrap_err(), expected);
+        assert_eq!(snapshot.close().unwrap_err(), expected);
+        root.child_region_ids.clear();
+        assert_eq!(root.close().unwrap_err(), expected);
+        assert!(!root.is_quiescent());
+        assert!(!root.closed);
     }
 
     #[test]
