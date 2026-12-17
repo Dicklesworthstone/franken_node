@@ -4912,7 +4912,7 @@ fn serialize_project_admissions(tx: &mut Transaction<'_>, scopes: &BTreeSet<&Pat
     if keys.is_empty() {
         return Ok(());
     }
-    let nonce = uuid::Uuid::now_v7().to_string();
+    let nonce = SqliteValue::Text(uuid::Uuid::now_v7().to_string().into());
     let mut sql = String::from(
         "INSERT INTO native_session_admission_serialization(project_root, transaction_nonce) VALUES ",
     );
@@ -4924,8 +4924,8 @@ fn serialize_project_admissions(tx: &mut Transaction<'_>, scopes: &BTreeSet<&Pat
         let base = idx * 2 + 1;
         use std::fmt::Write as _;
         let _ = write!(sql, "(?{base}, ?{})", base + 1);
-        params.push(SqliteValue::Text(key.to_owned().into()));
-        params.push(SqliteValue::Text(nonce.clone().into()));
+        params.push(SqliteValue::from(key));
+        params.push(nonce.clone());
     }
     sql.push_str(
         " ON CONFLICT(project_root) DO UPDATE SET transaction_nonce = excluded.transaction_nonce;",
@@ -4973,7 +4973,7 @@ fn latest_drain_unchecked_table(
     let rows = tx.query_with_params(
         "SELECT drain_id, generation, state_json FROM native_session_drains
          WHERE project_root = ?1 ORDER BY generation DESC LIMIT 1;",
-        &[SqliteValue::Text(key.to_owned().into())],
+        &[SqliteValue::from(key)],
     )?;
     let Some(row) = rows.first() else {
         return Ok(None);
@@ -4995,6 +4995,54 @@ fn latest_drain_unchecked_table(
     }
     validate_stored_drain(&drain)?;
     Ok(Some(drain))
+}
+
+/// Find the enclosing owners with history in this transaction. One unrelated
+/// fleet poll should not force a separate SELECT for every absent ancestor.
+/// Only project names are materialized here (at most 128 components). Read
+/// and validate each latest census separately, in nearest-owner order, so
+/// a large history cannot accumulate its JSON payloads in memory.
+fn visit_enclosing_drains(
+    tx: &Transaction<'_>,
+    project_root: &Path,
+    mut visit: impl FnMut(StoredNativeSessionDrain) -> Result<()>,
+) -> Result<()> {
+    let keys = project_root
+        .ancestors()
+        .map(project_key)
+        .collect::<Result<Vec<_>>>()?;
+    let mut sql = String::from(
+        "SELECT DISTINCT project_root FROM native_session_drains WHERE project_root IN (",
+    );
+    let mut params = Vec::with_capacity(keys.len());
+    for (index, &key) in keys.iter().enumerate() {
+        use std::fmt::Write as _;
+        if index != 0 {
+            sql.push(',');
+        }
+        write!(sql, "?{}", index + 1)?;
+        params.push(SqliteValue::from(key));
+    }
+    sql.push_str(");");
+    let rows = tx.query_with_params(&sql, &params)?;
+    let mut owners = BTreeSet::<&str>::new();
+    for row in &rows {
+        let [SqliteValue::Text(owner)] = row.values() else {
+            bail!("native-session drain project is invalid");
+        };
+        owners.insert(owner.as_ref());
+    }
+    for key in keys {
+        if owners.remove(key) {
+            let drain = latest_drain_unchecked_table(tx, Path::new(key), key)?
+                .context("native-session drain disappeared during admission snapshot")?;
+            visit(drain)?;
+        }
+    }
+    if !owners.is_empty() {
+        bail!("native-session drain owner disagrees with its admission scope");
+    }
+    Ok(())
 }
 
 fn validate_stored_drain(drain: &StoredNativeSessionDrain) -> Result<()> {
@@ -5071,18 +5119,6 @@ fn compaction_protected_sessions(
     Ok(protected)
 }
 
-fn require_open_admission(drain: Option<&StoredNativeSessionDrain>) -> Result<u64> {
-    if let Some(drain) = drain
-        && drain.fence_held
-    {
-        bail!(
-            "native-session admission is fenced by local fleet drain {}",
-            drain.drain_id
-        );
-    }
-    Ok(drain.map_or(0, |drain| drain.generation))
-}
-
 /// Admission revisions cover the selected root and every enclosing owner.
 /// Each retained generation increases monotonically, so their checked sum
 /// detects a drain-and-release cycle even when a child's generation is larger.
@@ -5100,15 +5136,13 @@ fn admission_scope_state_with_drains(
     }
     let mut generation = Some(0_u64);
     let mut held_fence = None;
-    for scope in project_root.ancestors() {
-        let key = project_key(scope)?;
-        if let Some(drain) = latest_drain_unchecked_table(tx, scope, key)? {
-            generation = generation.and_then(|value| value.checked_add(drain.generation));
-            if drain.fence_held && held_fence.is_none() {
-                held_fence = Some(drain.drain_id);
-            }
+    visit_enclosing_drains(tx, project_root, |drain| {
+        generation = generation.and_then(|value| value.checked_add(drain.generation));
+        if drain.fence_held && held_fence.is_none() {
+            held_fence = Some(drain.drain_id);
         }
-    }
+        Ok(())
+    })?;
     Ok((generation, held_fence))
 }
 
@@ -5395,11 +5429,15 @@ fn enforce_reference_admission_at(protected_root: &Path, project_root: &Path) ->
         };
         let mut tx = connection.transaction()?;
         if drains_table_has_rows(&tx)? {
-            for scope in project_root.ancestors() {
-                let key = project_key(scope)?;
-                let drain = latest_drain_unchecked_table(&tx, scope, key)?;
-                require_open_admission(drain.as_ref())?;
-            }
+            visit_enclosing_drains(&tx, project_root, |drain| {
+                if drain.fence_held {
+                    bail!(
+                        "native-session admission is fenced by local fleet drain {}",
+                        drain.drain_id
+                    );
+                }
+                Ok(())
+            })?;
         }
         tx.commit()?;
         protect_sidecars(protected_root)?;
@@ -16375,6 +16413,91 @@ mod tests {
         let deep = (0..129).fold(project, |path, _| path.join("x"));
         assert!(admission_ticket_at(&root, &deep).is_err());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn enclosing_drain_query_matches_exact_lookups_at_the_scope_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        ensure_runtime_evidence_directory(&root, true).unwrap();
+        let connection = open_inventory(&root, true).unwrap().unwrap();
+        let mut tx = connection.transaction().unwrap();
+        let parent = temp.path().join("team '42' %_Ω");
+        let child = parent.join("unit");
+        let mut leaf = child.clone();
+        while leaf.components().count() < 128 {
+            leaf.push("dept");
+        }
+        let insert = |project: &Path, generation: i64, held: bool| {
+            let drain = StoredNativeSessionDrain {
+                drain_id: uuid::Uuid::now_v7().to_string(),
+                project_root: project.to_owned(),
+                generation: u64::try_from(generation).unwrap(),
+                node_id: "agent-7".to_owned(),
+                zone_id: "prod".to_owned(),
+                session_nonces: Vec::new(),
+                actions: actions(1),
+                fence_held: held,
+                maintenance_hold_ids: Vec::new(),
+                actions_applied: !held,
+                census_signature_hex: None,
+                attested_checkpoint: None,
+            };
+            tx.execute_with_params(
+                "INSERT INTO native_session_drains(drain_id, project_root, generation, state_json)
+                 VALUES (?1, ?2, ?3, ?4);",
+                &[
+                    SqliteValue::from(drain.drain_id.as_str()),
+                    SqliteValue::from(project_key(project).unwrap()),
+                    SqliteValue::Integer(generation),
+                    SqliteValue::Text(serde_json::to_string(&drain).unwrap().into()),
+                ],
+            )
+            .unwrap();
+            drain.drain_id
+        };
+        let compare = |project: &Path| {
+            // The unbatched point lookup is independent of DISTINCT and IN.
+            let mut expected = Vec::new();
+            for scope in project.ancestors() {
+                if let Some(row) =
+                    latest_drain_unchecked_table(&tx, scope, project_key(scope).unwrap()).unwrap()
+                {
+                    expected.push((row.drain_id, row.generation, row.fence_held));
+                }
+            }
+            let mut found = Vec::new();
+            visit_enclosing_drains(&tx, project, |row| {
+                found.push((row.drain_id, row.generation, row.fence_held));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(found, expected);
+            admission_scope_state_with_drains(&tx, project, true).unwrap()
+        };
+        insert(&parent.join("unit-two"), 1, true);
+        assert_eq!(compare(&temp.path().join("unrelated")), (Some(0), None));
+        let old = insert(&parent, 1, true);
+        insert(&parent, 3, false);
+        tx.execute_with_params(
+            "UPDATE native_session_drains SET state_json = '{}' WHERE drain_id = ?1;",
+            &[SqliteValue::from(old.as_str())],
+        )
+        .unwrap();
+        assert_eq!(compare(&leaf), (Some(3), None));
+        let ancestor = insert(&parent, 4, true);
+        let nearest = insert(&child, 7, true);
+        assert_eq!(compare(&leaf), (Some(11), Some(nearest)));
+        insert(&child, 8, false);
+        assert_eq!(compare(&leaf), (Some(12), Some(ancestor.clone())));
+        insert(&child, i64::MAX, false);
+        insert(&leaf, i64::MAX, false);
+        assert_eq!(compare(&leaf), (None, Some(ancestor)));
+        tx.commit().unwrap();
+        drop(tx);
+        drop(connection);
+        assert!(enforce_reference_admission_at(&root, &leaf).is_err());
+        assert!(enforce_reference_admission_at(&root, &temp.path().join("unrelated")).is_ok());
     }
 
     #[test]
