@@ -16,18 +16,6 @@ mod tests {
         event_codes,
     };
 
-    fn push_bounded<T>(items: &mut Vec<T>, item: T, cap: usize) {
-        if cap == 0 {
-            items.clear();
-            return;
-        }
-        if items.len() >= cap {
-            let overflow = items.len().saturating_sub(cap).saturating_add(1);
-            items.drain(0..overflow.min(items.len()));
-        }
-        items.push(item);
-    }
-
     fn safe_metrics() -> PredictedMetrics {
         PredictedMetrics {
             latency_ms: 200,
@@ -1865,25 +1853,23 @@ mod perf_module_extreme_adversarial_negative_tests {
             "Overall throughput too low: {:.1} ops/sec",
             total_ops_per_sec
         );
-        // bd-o776s: resource-exhaustion protection means the decision log is BOUNDED
-        // and does NOT grow to the full batch size. Prod caps `decision_log` at
-        // MAX_DECISION_LOG_ENTRIES (4096) via `push_bounded`, so after 100k
-        // submissions `decision_count()` is the cap, not `massive_batch_size`.
-        // Asserting equality with the batch size would contradict the very
-        // protection this test verifies; assert the count is bounded well below it
-        // (a regression to unbounded growth would make this == massive_batch_size).
-        let decisions = gate.inner().decision_count() as u64;
-        assert!(
-            decisions > 0 && decisions < massive_batch_size,
-            "decision log must be bounded below the batch size (resource-exhaustion \
-             protection), got {decisions} for a batch of {massive_batch_size}"
-        );
+        // Submission 0 is a no-op, 1 advances 64 to 65, and the rest have
+        // stale preconditions. Check every retained ID after many wraps.
+        assert_eq!(gate.inner().applied_count(), 1);
+        assert_eq!(gate.inner().decision_count(), 4096);
+        for (index, record) in (massive_batch_size - 4096..).zip(gate.inner().decision_log()) {
+            assert_eq!(record.proposal_id, format!("massive_batch_{index:06}"));
+            assert!(matches!(
+                record.decision,
+                GovernorDecision::Rejected(RejectionReason::InvalidProposal(_))
+            ));
+        }
 
         // System should remain responsive after massive batch
         let post_batch_candidate = OptimizationProposal {
             proposal_id: "post_massive_batch".to_string(),
             knob: RuntimeKnob::ConcurrencyLimit,
-            old_value: 64,
+            old_value: 65,
             new_value: 128,
             predicted: PredictedMetrics {
                 latency_ms: 200,
@@ -1896,9 +1882,15 @@ mod perf_module_extreme_adversarial_negative_tests {
         };
 
         let post_start = std::time::Instant::now();
-        let _decision = gate.submit(post_batch_candidate);
+        let decision = gate.submit(post_batch_candidate);
         let post_duration = post_start.elapsed();
 
+        assert_eq!(decision, GovernorDecision::Approved);
+        assert_eq!(gate.inner().decision_count(), 4096);
+        assert_eq!(
+            gate.inner().decision_log().back().unwrap().proposal_id,
+            "post_massive_batch"
+        );
         assert!(
             post_duration < std::time::Duration::from_millis(100),
             "System should remain responsive after massive batch: {:?}",

@@ -2324,27 +2324,9 @@ mod tests {
             trace_flags: 0,
         };
 
-        // Reset state for clean test
-        {
-            let mut state = fleet_lease_state()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.leases.clear();
-            // NOTE(bd-yom8c): FleetLeaseState no longer stores separate
-            // `fencing_operations`/`coordination_history` collections — only `leases`
-            // plus the sequence counters remain. Resetting the counters preserves the
-            // original "clean state" intent.
-            state.next_lease_seq = 1;
-            state.next_fencing_seq = 1;
-            state.next_coordination_seq = 1;
-        }
-
-        // Test lease request validation with edge case inputs.
-        // NOTE(bd-yom8c): the request type is now `LeaseAcquireRequest { resource, ttl_seconds }`
-        // — the holder is sourced from the authenticated identity (`admin`), not the request body,
-        // and `duration_seconds: u64` is now `ttl_seconds: u32`. The former "empty holder" case
-        // (which can no longer be expressed) is repurposed to a whitespace-only resource, which is
-        // trimmed to empty and rejected — preserving the original "should be rejected" intent.
+        // Only accepted operations allocate a token. Lease acquisition and
+        // fencing share the same sequence, even across authentication methods.
+        let mut next_token = 1;
         let lease_edge_cases = [
             // Valid minimal lease
             LeaseAcquireRequest {
@@ -2366,7 +2348,7 @@ mod tests {
                 resource: "resource-1".to_string(),
                 ttl_seconds: 0,
             },
-            // Excessive duration (should be clamped or accepted)
+            // The complete u32 duration fits the timestamp representation.
             LeaseAcquireRequest {
                 resource: "resource-1".to_string(),
                 ttl_seconds: u32::MAX,
@@ -2388,52 +2370,30 @@ mod tests {
             },
         ];
 
-        let mut successful_leases = Vec::new();
-        let mut failed_leases = Vec::new();
-
+        let mut expected = BTreeMap::new();
         for (i, lease_req) in lease_edge_cases.iter().enumerate() {
             let result = acquire_lease(&lease_admin, &trace, lease_req);
-
-            match i {
-                0 | 5 | 6 | 7 => {
-                    // Valid cases should succeed (including unicode, long names, special chars)
-                    assert!(
-                        result.is_ok(),
-                        "Lease case {} should succeed: {:?}",
-                        i,
-                        result
-                    );
-                    if let Ok(lease) = result {
-                        successful_leases.push(lease);
-                    }
-                }
-                1 | 2 | 3 => {
-                    // Invalid cases should fail (empty holder/resource, zero duration)
-                    assert!(
-                        result.is_err(),
-                        "Lease case {} should fail: {:?}",
-                        i,
-                        result
-                    );
-                    failed_leases.push(i);
-                }
-                4 => {
-                    // Excessive duration case - might succeed with clamping or fail
-                    match result {
-                        Ok(lease) => {
-                            // If it succeeds, duration should be clamped to reasonable value
-                            assert!(lease.data.resource.len() > 0, "Should have valid resource");
-                            successful_leases.push(lease);
-                        }
-                        Err(_) => {
-                            // Rejection is also acceptable for excessive duration
-                            failed_leases.push(i);
-                        }
-                    }
-                }
-                _ => {}
+            if matches!(i, 1..=3) {
+                assert!(matches!(result, Err(ApiError::BadRequest { .. })));
+                continue;
             }
+            let response = result.expect("valid acquisition");
+            assert!(response.ok);
+            let lease = response.data;
+            assert!(!lease.lease_id.is_empty());
+            assert_eq!(lease.holder, lease_admin.principal);
+            assert_eq!(lease.resource, lease_req.resource);
+            assert_eq!(lease.fencing_token, next_token);
+            next_token += 1;
+            let start = chrono::DateTime::parse_from_rfc3339(&lease.acquired_at).unwrap();
+            let end = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).unwrap();
+            assert_eq!(
+                end - start,
+                chrono::Duration::seconds(i64::from(lease_req.ttl_seconds))
+            );
+            assert!(expected.insert(lease.lease_id.clone(), lease).is_none());
         }
+        assert_eq!(expected.len(), 5);
 
         // Test fencing operation validation with edge cases
         let fencing_edge_cases = [
@@ -2475,37 +2435,20 @@ mod tests {
             },
         ];
 
-        let mut successful_fences = Vec::new();
-        let mut failed_fences = Vec::new();
-
         for (i, fence_req) in fencing_edge_cases.iter().enumerate() {
             let result = execute_fence(&admin, &trace, fence_req);
-
-            match i {
-                0 | 3 | 4 | 5 => {
-                    // Valid cases should succeed
-                    assert!(
-                        result.is_ok(),
-                        "Fence case {} should succeed: {:?}",
-                        i,
-                        result
-                    );
-                    if let Ok(fence) = result {
-                        successful_fences.push(fence);
-                    }
-                }
-                1 | 2 => {
-                    // Invalid cases should fail (empty target/reason)
-                    assert!(
-                        result.is_err(),
-                        "Fence case {} should fail: {:?}",
-                        i,
-                        result
-                    );
-                    failed_fences.push(i);
-                }
-                _ => {}
+            if matches!(i, 1 | 2) {
+                assert!(matches!(result, Err(ApiError::BadRequest { .. })));
+                continue;
             }
+            let response = result.expect("valid fence");
+            assert!(response.ok);
+            let fence = response.data;
+            assert_eq!(fence.target_node, fence_req.target_node.trim());
+            assert_eq!(fence.action, fence_req.action);
+            assert_eq!(fence.status, FencingStatus::Completed);
+            assert_eq!(fence.fencing_token, next_token);
+            next_token += 1;
         }
 
         // Test all fencing actions
@@ -2522,37 +2465,20 @@ mod tests {
                 reason: format!("Testing {:?} action", action),
             };
 
-            let result = execute_fence(&admin, &trace, &action_req);
-            assert!(
-                result.is_ok(),
-                "All fencing actions should be supported: {:?}",
-                action
-            );
-
-            if let Ok(fence) = result {
-                assert_eq!(fence.data.action, action);
-                assert_eq!(fence.data.status, FencingStatus::Completed);
-            }
+            let fence = execute_fence(&admin, &trace, &action_req).expect("supported action");
+            assert_eq!(fence.data.action, action);
+            assert_eq!(fence.data.status, FencingStatus::Completed);
+            assert_eq!(fence.data.fencing_token, next_token);
+            next_token += 1;
         }
+        assert_eq!(next_token, 13);
 
-        // Test list leases functionality with populated state
-        let list_result = list_leases(&lease_admin, &trace);
-        assert!(list_result.is_ok(), "Should be able to list leases");
-
-        if let Ok(lease_list) = list_result {
-            assert!(lease_list.data.len() >= 0, "Should return lease list");
-
-            // Verify lease list structure
-            for lease in &lease_list.data {
-                assert!(
-                    !lease.lease_id.is_empty(),
-                    "Listed lease should have valid ID"
-                );
-                assert!(
-                    !lease.holder.is_empty(),
-                    "Listed lease should have valid holder"
-                );
-            }
+        let listed = list_leases(&lease_admin, &trace).expect("list after fencing");
+        assert!(listed.ok);
+        assert_eq!(listed.data.len(), expected.len());
+        for lease in listed.data {
+            assert_eq!(expected.remove(&lease.lease_id).as_ref(), Some(&lease));
         }
+        assert!(expected.is_empty());
     }
 }
