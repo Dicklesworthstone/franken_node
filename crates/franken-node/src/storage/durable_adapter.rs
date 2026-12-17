@@ -414,18 +414,19 @@ impl AdapterWriteBackend for crate::storage::frankensqlite_adapter::Frankensqlit
     }
 }
 
-impl AdapterWriteBackend for DurableFrankensqliteAdapter {
-    fn write(
+impl DurableFrankensqliteAdapter {
+    fn write_with_entry_limit(
         &mut self,
         caller: &CallerContext,
         class: PersistenceClass,
         key: &str,
         value: &[u8],
+        entry_limit: usize,
     ) -> Result<WriteResult, AdapterError> {
         check_authorization(caller, "write", class).map_err(AdapterError::AuthorizationFailed)?;
         let start = Instant::now();
         let tier = class.tier();
-        let class_label = class.label().to_string();
+        let class_label = class.label();
 
         if key.len() > MAX_STORE_KEY_BYTES {
             return Err(self.record_failure(
@@ -448,31 +449,23 @@ impl AdapterWriteBackend for DurableFrankensqliteAdapter {
             ));
         }
 
-        let class_column = class.label().to_string();
-
         self.with_connection(|connection| {
-            // Append-only audit semantics: duplicate AuditLog keys are a
-            // contract violation, checked transactionally.
+            let failure = |reason: String| self.record_failure(class, key, reason);
             let mut tx = connection
                 .transaction()
-                .map_err(|err| AdapterError::WriteFailure {
-                    key: key.to_string(),
-                    reason: format!("begin transaction: {err}"),
-                })?;
-
-            if matches!(class, PersistenceClass::AuditLog) {
+                .map_err(|err| failure(format!("begin transaction: {err}")))?;
+            let identity = [
+                SqliteValue::Text(class_label.into()),
+                SqliteValue::Text(key.into()),
+            ];
+            let audit = class == PersistenceClass::AuditLog;
+            if audit {
                 let existing = tx
                     .query_with_params(
                         "SELECT key FROM adapter_store WHERE class = ?1 AND key = ?2;",
-                        &[
-                            SqliteValue::Text(class_column.clone().into()),
-                            SqliteValue::Text(key.to_string().into()),
-                        ],
+                        &identity,
                     )
-                    .map_err(|err| AdapterError::WriteFailure {
-                        key: key.to_string(),
-                        reason: format!("duplicate probe failed: {err}"),
-                    })?;
+                    .map_err(|err| failure(format!("duplicate probe failed: {err}")))?;
                 if !existing.is_empty() {
                     return Err(self.record_failure(
                         class,
@@ -482,69 +475,84 @@ impl AdapterWriteBackend for DurableFrankensqliteAdapter {
                 }
             }
 
-            // Capacity: count rows for NEW keys before inserting.
-            let count_rows = tx
-                .query("SELECT COUNT(*) FROM adapter_store;")
-                .map_err(|err| AdapterError::WriteFailure {
-                    key: key.to_string(),
-                    reason: format!("capacity probe failed: {err}"),
-                })?;
-            let current_count = match count_rows.first().and_then(|row| row.values().first()) {
-                Some(SqliteValue::Integer(count)) => usize::try_from(*count).unwrap_or(usize::MAX),
-                _ => 0,
+            // A mutable replacement consumes no slot. Probe by updating the
+            // composite key inside this transaction, even at the entry limit.
+            let [class_value, key_value] = identity;
+            let row = [
+                SqliteValue::Blob(value.to_vec().into()),
+                SqliteValue::Text(now_rfc3339().into()),
+                class_value,
+                key_value,
+            ];
+            let updated = if audit {
+                0
+            } else {
+                tx.execute_with_params(
+                    "UPDATE adapter_store SET value = ?1, updated_at = ?2
+                     WHERE class = ?3 AND key = ?4;",
+                    &row,
+                )
+                .map_err(|err| failure(format!("update failed: {err}")))?
             };
-            if current_count >= MAX_STORE_ENTRIES {
-                return Err(self.record_failure(
-                    class,
-                    key,
-                    format!("store entry capacity {MAX_STORE_ENTRIES} reached for new key"),
-                ));
+            if updated > 1 {
+                return Err(failure(format!(
+                    "update matched {updated} rows for one key"
+                )));
+            }
+            if updated == 0 {
+                let counts = tx
+                    .query("SELECT COUNT(*) FROM adapter_store;")
+                    .map_err(|err| failure(format!("capacity probe failed: {err}")))?;
+                let [count] = counts.as_slice() else {
+                    return Err(failure("missing or ambiguous store entry count".into()));
+                };
+                let [SqliteValue::Integer(count)] = count.values() else {
+                    return Err(failure("invalid store entry count".into()));
+                };
+                let count = usize::try_from(*count)
+                    .map_err(|_| failure("store entry count out of range".into()))?;
+                if count >= entry_limit {
+                    return Err(failure(format!(
+                        "store entry capacity {entry_limit} reached for new key"
+                    )));
+                }
+                let inserted = tx
+                    .execute_with_params(
+                        "INSERT INTO adapter_store(value, updated_at, class, key)
+                         VALUES (?1, ?2, ?3, ?4);",
+                        &row,
+                    )
+                    .map_err(|err| failure(format!("insert failed: {err}")))?;
+                if inserted != 1 {
+                    return Err(failure(format!("store insert affected {inserted} rows")));
+                }
             }
 
-            tx.execute_with_params(
-                "INSERT INTO adapter_store(class, key, value, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(class, key) DO UPDATE SET
-                    value = excluded.value,
-                    updated_at = excluded.updated_at;",
-                &[
-                    SqliteValue::Text(class_column.clone().into()),
-                    SqliteValue::Text(key.to_string().into()),
-                    SqliteValue::Blob(value.to_vec().into()),
-                    SqliteValue::Text(now_rfc3339().into()),
-                ],
-            )
-            .map_err(|err| AdapterError::WriteFailure {
-                key: key.to_string(),
-                reason: format!("insert failed: {err}"),
-            })?;
-
-            if matches!(class, PersistenceClass::AuditLog) {
+            if audit {
+                // A journal entry can outlive a damaged or missing store row.
+                // Its unique key must still prevent rewriting prior evidence.
                 let digest = Sha256::digest(value);
-                tx.execute_with_params(
-                    "INSERT INTO adapter_audit_journal(class, key, value_sha256, recorded_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(key) DO UPDATE SET
-                        value_sha256 = excluded.value_sha256,
-                        recorded_at = excluded.recorded_at;",
-                    &[
-                        SqliteValue::Text(class_column.into()),
-                        SqliteValue::Text(key.to_string().into()),
-                        SqliteValue::Text(hex::encode(digest).into()),
-                        SqliteValue::Text(now_rfc3339().into()),
-                    ],
-                )
-                .map_err(|err| AdapterError::WriteFailure {
-                    key: key.to_string(),
-                    reason: format!("journal insert failed: {err}"),
-                })?;
+                let [_, recorded_at, class_value, key_value] = row;
+                let appended = tx
+                    .execute_with_params(
+                        "INSERT INTO adapter_audit_journal(class, key, value_sha256, recorded_at)
+                         VALUES (?1, ?2, ?3, ?4);",
+                        &[
+                            class_value,
+                            key_value,
+                            SqliteValue::Text(hex::encode(digest).into()),
+                            recorded_at,
+                        ],
+                    )
+                    .map_err(|err| failure(format!("journal insert failed: {err}")))?;
+                if appended != 1 {
+                    return Err(failure(format!("journal insert affected {appended} rows")));
+                }
             }
 
             // The commit is the durability boundary under WAL/FULL.
-            tx.commit().map_err(|err| AdapterError::WriteFailure {
-                key: key.to_string(),
-                reason: format!("commit failed: {err}"),
-            })?;
+            tx.commit()
+                .map_err(|err| failure(format!("commit failed: {err}")))?;
             Ok(())
         })?;
 
@@ -560,7 +568,7 @@ impl AdapterWriteBackend for DurableFrankensqliteAdapter {
         }
         self.emit_event(
             event_codes::FRANKENSQLITE_WRITE_SUCCESS,
-            &class_label,
+            class_label,
             format!(
                 "key={}, tier={tier}, latency_us={latency}",
                 sanitize_log_key(key)
@@ -574,6 +582,18 @@ impl AdapterWriteBackend for DurableFrankensqliteAdapter {
             tier,
             latency_us: latency,
         })
+    }
+}
+
+impl AdapterWriteBackend for DurableFrankensqliteAdapter {
+    fn write(
+        &mut self,
+        caller: &CallerContext,
+        class: PersistenceClass,
+        key: &str,
+        value: &[u8],
+    ) -> Result<WriteResult, AdapterError> {
+        self.write_with_entry_limit(caller, class, key, value, MAX_STORE_ENTRIES)
     }
 
     fn read(
@@ -626,7 +646,8 @@ impl DurableFrankensqliteAdapter {
     /// fail-closed exactly like the in-memory model.
     /// # Errors
     ///
-    /// Returns [`AdapterError::WriteFailure`] when the journal is unreadable.
+    /// Returns [`AdapterError::WriteFailure`] when the query fails or
+    /// [`AdapterError::ReadFailure`] for a malformed journal record.
     pub fn replay(&mut self) -> Result<Vec<(String, bool)>, AdapterError> {
         self.replay_count.fetch_add(1, Ordering::Relaxed);
         let pairs = self.with_connection(|connection| {
@@ -644,21 +665,21 @@ impl DurableFrankensqliteAdapter {
                 })?;
             let mut results = Vec::with_capacity(rows.len());
             for row in &rows {
-                let values = row.values();
-                let key = match values.first() {
-                    Some(SqliteValue::Text(text)) => text.to_string(),
-                    _ => continue,
+                let [SqliteValue::Text(key), SqliteValue::Text(expected), value] = row.values()
+                else {
+                    return Err(AdapterError::ReadFailure {
+                        key: String::new(),
+                        reason: "malformed audit journal record".to_string(),
+                    });
                 };
-                let expected = match values.get(1) {
-                    Some(SqliteValue::Text(text)) => text.to_string(),
-                    _ => continue,
+                let ok = match value {
+                    SqliteValue::Blob(bytes) => constant_time_eq_hex(
+                        expected.as_str(),
+                        &hex::encode(Sha256::digest(bytes.as_ref())),
+                    ),
+                    _ => false,
                 };
-                let actual = match values.get(2) {
-                    Some(SqliteValue::Blob(bytes)) => hex::encode(Sha256::digest(bytes.as_ref())),
-                    _ => String::new(),
-                };
-                let ok = constant_time_eq_hex(&expected, &actual);
-                results.push((key, ok));
+                results.push((key.to_string(), ok));
             }
             Ok(results)
         })?;
@@ -1432,6 +1453,131 @@ fn introspect_connection_schema(
 mod sqlmodel_schema_tests {
     use super::*;
     use crate::storage::frankensqlite_adapter::PersistenceClass;
+
+    #[test]
+    fn durable_full_store_replaces_only_the_requested_mutable_key() {
+        let dir = tempfile::tempdir().expect("private store");
+        let path = dir.path().join("telemetry.db");
+        let caller = CallerContext::system("storage", "capacity");
+        let mut adapter = DurableFrankensqliteAdapter::new(&path).expect("open");
+        let audit = PersistenceClass::AuditLog;
+        let control = PersistenceClass::ControlState;
+        let snapshot = PersistenceClass::Snapshot;
+        // Use the real transaction with a small limit so this probe needs
+        // only three WAL commits to reach the last slot.
+        for (class, value) in [(audit, b"a"), (control, b"b"), (snapshot, b"c")] {
+            adapter
+                .write_with_entry_limit(&caller, class, "shared", value, 3)
+                .expect("one new slot per class");
+        }
+        for (class, key) in [
+            (PersistenceClass::Cache, "shared"),
+            (control, "other"),
+            (audit, "other"),
+        ] {
+            assert!(matches!(
+                adapter.write_with_entry_limit(&caller, class, key, b"too many", 3),
+                Err(AdapterError::WriteFailure { reason, .. })
+                    if reason.contains("capacity 3 reached")
+            ));
+        }
+        assert!(matches!(
+            adapter.write_with_entry_limit(&caller, audit, "shared", b"changed", 3),
+            Err(AdapterError::WriteFailure { reason, .. }) if reason.contains("append-only")
+        ));
+        for _ in 0..2 {
+            adapter
+                .write_with_entry_limit(&caller, control, "shared", b"new", 3)
+                .expect("mutable update and same-value retry need no slot");
+        }
+        let summary = adapter.summary();
+        assert_eq!(summary.total_writes, 5);
+        assert_eq!(summary.write_failures, 4);
+        drop(adapter);
+
+        let mut reopened = DurableFrankensqliteAdapter::new(&path).expect("reopen");
+        for (class, value) in [
+            (audit, b"a".as_slice()),
+            (control, b"new"),
+            (snapshot, b"c"),
+        ] {
+            let result = reopened.read(&caller, class, "shared").expect("read");
+            assert_eq!(result.value.as_deref(), Some(value));
+        }
+        assert_eq!(reopened.crash_recovery().unwrap(), 2);
+        assert_eq!(reopened.replay().unwrap(), [("shared".to_string(), true)]);
+        assert!(!reopened.read(&caller, control, "other").unwrap().found);
+    }
+
+    fn seed_journal_only(adapter: &DurableFrankensqliteAdapter, digest: SqliteValue) {
+        adapter
+            .with_connection(|conn| {
+                let mut tx = conn.transaction().expect("begin seeding journal");
+                tx.execute_with_params(
+                    "INSERT INTO adapter_audit_journal(class, key, value_sha256, recorded_at)
+                     VALUES ('audit_log', 'orphan', ?1, '2026-01-01T00:00:00Z');",
+                    &[digest],
+                )
+                .expect("seed evidence without a corresponding data row");
+                tx.commit().expect("persist journal");
+                Ok(())
+            })
+            .expect("seed journal");
+    }
+
+    #[test]
+    fn durable_orphaned_audit_commitment_survives_rejected_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.db");
+        let mut adapter = DurableFrankensqliteAdapter::new(&path).unwrap();
+        let caller = CallerContext::system("storage", "audit");
+        let audit = PersistenceClass::AuditLog;
+        let digest = hex::encode(Sha256::digest(b"original"));
+        seed_journal_only(&adapter, SqliteValue::Text(digest.clone().into()));
+        assert_eq!(adapter.replay().unwrap(), [("orphan".to_owned(), false)]);
+        assert!(matches!(
+            adapter.write(&caller, audit, "orphan", b"replacement"),
+            Err(AdapterError::WriteFailure { key, .. }) if key == "orphan"
+        ));
+        assert_eq!(adapter.summary().write_failures, 1);
+        assert!(!adapter.read(&caller, audit, "orphan").unwrap().found);
+        adapter
+            .write(&caller, audit, "valid", b"next")
+            .expect("the preceding transaction rolled back");
+        drop(adapter);
+        let mut reopened = DurableFrankensqliteAdapter::new(&path).unwrap();
+        assert_eq!(
+            reopened.replay().unwrap(),
+            [("orphan".to_owned(), false), ("valid".to_owned(), true)]
+        );
+        reopened
+            .with_connection(|conn| {
+                let rows = conn
+                    .query("SELECT value_sha256 FROM adapter_audit_journal WHERE key = 'orphan';")
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].values(), [SqliteValue::Text(digest.into())]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn durable_replay_cannot_drop_malformed_evidence_or_match_missing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut missing = DurableFrankensqliteAdapter::new(dir.path().join("missing.db")).unwrap();
+        seed_journal_only(&missing, SqliteValue::Text("".into()));
+        assert_eq!(missing.replay().unwrap(), [("orphan".to_owned(), false)]);
+        assert_eq!(missing.summary().replay_mismatches, 1);
+
+        let mut malformed =
+            DurableFrankensqliteAdapter::new(dir.path().join("malformed.db")).unwrap();
+        seed_journal_only(&malformed, SqliteValue::Blob(vec![0xff; 32].into()));
+        assert!(matches!(
+            malformed.replay(),
+            Err(AdapterError::ReadFailure { reason, .. }) if reason.contains("malformed")
+        ));
+    }
 
     #[test]
     fn durable_adapter_sqlmodel_ddl_roundtrips_and_reopens_drift_free() {
