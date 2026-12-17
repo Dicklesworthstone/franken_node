@@ -519,6 +519,27 @@ pub fn verify_lockstep_evidence(project: &Path, report_path: &Path) -> Result<St
     }
 }
 
+/// Check a specific installed transaction and a signed validation of the
+/// current project, without opening a rollout store or running project code.
+/// The validator authenticates the complete captured tree, including the
+/// journal. A passing small cohort does not authorize a rollout transition.
+#[cfg(target_os = "linux")]
+pub fn verify_applied_rewrite(
+    project: &Path,
+    transaction_id: &str,
+    journal_sha256: &str,
+    report_path: &Path,
+) -> anyhow::Result<(super::rollback::HistoryEntry, cohort::CohortConfidence)> {
+    use anyhow::Context as _;
+
+    let raw = read_lockstep_file(report_path).context("read signed migration validation")?;
+    super::rollback::with_pinned_applied(project, transaction_id, journal_sha256, |entry| {
+        // Never dispatch to the unsigned single-entry lockstep format here.
+        let confidence = cohort::assess(project, &raw).map_err(anyhow::Error::msg)?;
+        Ok((entry, confidence))
+    })
+}
+
 enum LockstepEvidence {
     Passed(String),
     Measured(cohort::CohortConfidence),

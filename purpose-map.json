@@ -67,12 +67,17 @@
           "scope": "Release-perf 845d4e09cee0b10837260448c1bee4bf7e1df2cd. Preview and apply both run two programs against Node, Bun and the native runtime. Check the journal against exact CRLF and Unicode bytes, preserve a conflicting edit in the second file, then restore both files and their modes."
         },
         {
+          "id": "tests/test_installed_runtime::test_signed_rewrite_verification_and_pinned_rollback",
+          "read_on": "2026-12-17",
+          "scope": "Install a checked rewrite, independently verify the signed three-runtime report and project digest, and check the installed transaction with verify migration. Reject a changed signer, report, test, source mode or journal digest. Restore under the same pin and reject the rolled-back transaction. Release-perf 845d4e09c reaches verification and rejects the new flag."
+        },
+        {
           "id": "tests/test_migration_rollout/TestMigrationRollout::test_rollout_rollback_action",
           "read_on": "2026-12-15",
           "not_real": ["Checks rollout state alone. Does not compare the restored source tree."]
         }
       ],
-      "gap": "Exercise the separate verify migration command on signed evidence and demonstrate two independent migration faults."
+      "gap": "Run the signed migration and pinned rollback checks on a release with both CLI paths, then demonstrate two independent migration faults."
     },
     {
       "id": "trust",

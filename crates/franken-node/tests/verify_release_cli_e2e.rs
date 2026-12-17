@@ -854,6 +854,73 @@ fn verify_compatibility_accepts_previous_major_compat_version() {
 }
 
 #[test]
+fn verify_migration_never_substitutes_a_local_lane_for_a_signed_rewrite() {
+    let temp = TempDir::new().expect("project");
+    write_text_fixture(&temp.path().join("dist/billing.js"), "module.exports = 17;");
+    write_text_fixture(&temp.path().join("audit.json"), r#"{"files_checked":1}"#);
+    write_authoritative_migration_record(
+        temp.path(),
+        "txn_billing",
+        serde_json::json!({
+            "schema_version": "franken-node/migration-evidence/v1",
+            "migration_id": "txn_billing",
+            "project_root": temp.path().display().to_string(),
+            "status": "applied",
+            "validation_record_path": "audit.json",
+            "post_conditions": ["dist/billing.js"],
+        }),
+    );
+    let base = ["verify", "migration", "txn-Billing", "--json"];
+    let local = run_cli_in_dir(temp.path(), &base);
+    assert_eq!(parse_json_stdout(&local)["verdict"], "PASS");
+    let pin = "19".repeat(32);
+    for (flags, code) in [
+        (vec!["--attestation", "absent.json"], 2),
+        (vec!["--journal-sha256", pin.as_str()], 2),
+        (
+            vec![
+                "--attestation",
+                "absent.json",
+                "--journal-sha256",
+                pin.as_str(),
+            ],
+            1,
+        ),
+    ] {
+        let args = [&base[..], &flags].concat();
+        let output = run_cli_in_dir(temp.path(), &args);
+        assert_eq!(output.status.code(), Some(code));
+        let payload = parse_json_stdout(&output);
+        assert_eq!(payload["schema_version"], "verifier-cli-contract-v1");
+        assert_eq!(payload["verdict"], if code == 2 { "ERROR" } else { "FAIL" });
+        assert_eq!(payload["exit_code"], code);
+        assert_eq!(
+            payload["details"]["record_kind"],
+            "signed_rewrite_validation"
+        );
+        assert_eq!(payload["details"]["migration_id"], "txn-Billing");
+        assert_eq!(payload["details"]["post_conditions_met"], false);
+        assert_eq!(payload["details"]["live_rewrite"], false);
+        assert_eq!(payload["details"]["rollout_authorized"], false);
+    }
+    let human = run_cli_in_dir(
+        temp.path(),
+        &[
+            "verify",
+            "migration",
+            "txn-Billing",
+            "--attestation",
+            "absent.json",
+        ],
+    );
+    assert_eq!(human.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.contains("requires both --attestation and --journal-sha256"));
+    assert!(stderr.contains("live_rewrite=false source=local_evidence_record"));
+    assert!(!temp.path().join(".migrate-backup").exists());
+}
+
+#[test]
 fn verify_migration_reads_state_record_and_checks_post_conditions() {
     let temp = TempDir::new().expect("temp dir");
     let artifact_path = temp.path().join("dist/server.js");

@@ -136,17 +136,21 @@ def project_cli(tmp_path):
 
     def invoke(
         *args, expected=True, cwd=project, owner=home, config=None,
-        human=False, event_code=None, stdin=None,
+        output="json", event_code=None, stdin=None,
     ):
         argv = list(args)
-        if not human:
+        assert output in ("json", "stdout", "stderr")
+        if output == "json":
             argv.insert(argv.index("--") if "--" in argv else len(argv), "--json")
         result = subprocess.run(
             [binary, *argv], cwd=cwd, text=True, input=stdin,
             capture_output=True, timeout=60, env=cli_environment(owner, tmp_path) | (config or {}),
         )
         assert (result.returncode == 0) is expected, result.stdout[:800] + result.stderr[:800]
-        report = result.stdout if human else json.loads(result.stdout)
+        if output == "json":
+            report = json.loads(result.stdout)
+        else:
+            report = result.stderr if output == "stderr" else result.stdout
         if event_code is not None:
             event = json.loads(result.stderr)
             assert event["event_code"] == event_code and event["report"] == report
@@ -432,6 +436,158 @@ def test_checked_migration_preserves_operator_edits_and_restores_exact_files(pro
     assert restored["transaction"] == {**transaction, "state": "ROLLED_BACK"}
     assert sha256(journal / "rolled-back.json") == transaction["journal_sha256"]
     assert snapshot() == original
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native rewrite transactions require Linux")
+def test_signed_rewrite_verification_and_pinned_rollback(project_cli):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    project, owner, invoke = project_cli
+    node, bun = shutil.which("node"), shutil.which("bun")
+    if not node or not bun:
+        pytest.skip("signed validation requires both live reference runtimes")
+    binary = release_binary("release-perf")
+    invoke("init", "--profile", "balanced", "--out-dir", ".", "--no-state")
+    (project / "package.json").write_text(json.dumps({
+        "name": "invoice-report", "version": "1.0.0", "main": "billing.js",
+        "engines": {"node": ">=20"},
+    }))
+    (project / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{}}\n')
+    source = project / "billing.js"
+    original = b"const path=require('path');\r\nmodule.exports=id=>path.basename(id);\r\n"
+    source.write_bytes(original)
+    source.chmod(0o750)
+    case = project / "billing.test.js"
+    test_source = b"console.log(require('./billing')('/paid/invoice-204'));\n"
+    case.write_bytes(test_source)
+
+    key = Ed25519PrivateKey.generate()
+    seed = owner / "validation.seed"
+    with os.fdopen(os.open(seed, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as stream:
+        stream.write(key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption(),
+        ))
+    public = key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+    ).hex()
+    anchor = project / ".franken-node/keys/migration-validation.pub"
+    anchor.parent.mkdir(parents=True, exist_ok=True)
+    anchor.write_text(public + "\n")
+
+    def migrate(*args, expected=True):
+        return invoke("migrate", *args, cwd=project.parent, expected=expected)
+
+    def snapshot():
+        return {
+            path.relative_to(project): (path.stat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in project.rglob("*")
+        }
+
+    result = migrate("autopilot", project, "--execute", "--bun-bin", bun, "--apply")
+    transaction = result["checked_rewrite"]["transaction"]
+    identity, pin = transaction["transaction_id"], transaction["journal_sha256"]
+    journal = project / ".migrate-backup/.franken-rewrite" / identity
+    assert transaction["files"] == 1 and pin == sha256(journal / "applied.json")
+    assert source.read_bytes() == original.replace(b"'path'", b"'node:path'")
+    installed = snapshot()
+
+    report = owner / "installed.signed.json"
+    attested = migrate(
+        "validate", project, "--execute", "--attest", "--bun-bin", bun,
+        "--signing-key", seed, "--out", report,
+    )
+    assert attested["signer_public_key"] == public
+    envelope = json.loads(report.read_bytes())
+    raw = envelope["report_json"].encode()
+    message = (
+        b"franken-node/migration-validation-attestation/v1\0"
+        + len(raw).to_bytes(8, "little") + raw
+    )
+    key.public_key().verify(bytes.fromhex(envelope["signature"]), message)
+    signed = json.loads(raw)
+    # Rebuild the input commitment from disk, including the installed
+    # journal, key and permissions. This project has no symlinks or .git.
+    captured = hashlib.sha256(b"franken-node/native-validation-input/v1\0")
+    for path, (mode, content) in sorted(installed.items()):
+        parts = (
+            os.fsencode(path), (mode & 0o777).to_bytes(4, "little"),
+            b"d" if content is None else b"f", content or b"",
+        )
+        for part in parts:
+            captured.update(len(part).to_bytes(8, "little"))
+            captured.update(part)
+    assert captured.hexdigest() == signed["candidate_input_sha256"] == signed["input_sha256"]
+    assert signed["total_tests"] == signed["passed"] == 1
+    assert signed["cases"][0]["test"] == case.name
+    for role, executable in (("node", Path(node)), ("bun", Path(bun)), ("native", binary)):
+        assert signed[role + "_runtime"]["sha256"] == sha256(executable)
+        observation = signed["cases"][0][role]
+        assert observation["exit_code"] == 0
+        assert observation["stdout"]["sha256"] == hashlib.sha256(b"invoice-204\n").hexdigest()
+
+    def verify(path=report, digest=pin, expected=True):
+        before = snapshot()
+        verdict = invoke(
+            "verify", "migration", identity, "--attestation", path, "--journal-sha256", digest,
+            expected=expected,
+        )
+        assert snapshot() == before
+        assert verdict["schema_version"] == "verifier-cli-contract-v1"
+        assert verdict["verdict"] == ("PASS" if expected else "FAIL")
+        details = verdict["details"]
+        assert details["migration_id"] == identity
+        assert details["post_conditions_met"] is expected
+        assert details["live_rewrite"] is details["rollout_authorized"] is False
+        return verdict
+
+    passed = verify()["details"]
+    assert passed["transaction"] == {**transaction, "state": "APPLIED"}
+    confidence = passed["validation"]
+    assert confidence["evidence_sha256"] == sha256(report)
+    assert confidence["candidate_input_sha256"] == signed["candidate_input_sha256"]
+    assert confidence["matched_tests"] == confidence["total_tests"] == 1
+    assert 0.20 < confidence["wilson_lower_95"] < 0.21
+    assert confidence["independent_sampling_verified"] is False
+    human = invoke(
+        "verify", "migration", identity, "--attestation", report, "--journal-sha256", pin,
+        output="stderr",
+    )
+    assert all(value in human for value in (identity, pin, sha256(report), "1/1", "live_rewrite=false"))
+
+    foreign = Ed25519PrivateKey.generate()
+    other = owner / "different-issuer.json"
+    other.write_text(json.dumps({
+        **envelope,
+        "public_key": foreign.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+        ).hex(),
+        "signature": foreign.sign(message).hex(),
+    }))
+    assert "authentication refused" in verify(other, expected=False)["reason"]
+    other.write_text(json.dumps({**envelope, "report_json": envelope["report_json"] + " "}))
+    assert "signature verification failed" in verify(other, expected=False)["reason"]
+    # The rewritten file is intact, but a different test inventory invalidates the signed tree.
+    case.write_bytes(test_source + b"// edited after signing\n")
+    assert "cohort admission refused" in verify(expected=False)["reason"]
+    case.write_bytes(test_source)
+    source.chmod(0o700)
+    assert "not intact" in verify(expected=False)["reason"]
+    source.chmod(0o750)
+
+    wrong = ("0" if pin[0] != "0" else "1") + pin[1:]
+    assert "journal differs" in verify(digest=wrong, expected=False)["reason"]
+    rollback = ("rollback", project, "--transaction", identity, "--journal-sha256")
+    for actions in ((), ("--apply",)):
+        refused = migrate(*rollback, wrong, *actions, expected=False)
+        assert refused["status"] == "ERROR" and "journal differs" in refused["errors"][0]
+        assert snapshot() == installed
+    assert migrate(*rollback, pin)["status"] == "READY"
+    assert verify()["details"] == passed and snapshot() == installed
+    assert migrate(*rollback, pin, "--apply")["status"] == "ROLLED_BACK"
+    assert source.read_bytes() == original and source.stat().st_mode & 0o777 == 0o750
+    assert sha256(journal / "rolled-back.json") == pin
+    assert "applied rewrite" in verify(expected=False)["reason"]
 
 
 def test_frozen_package_graph_binds_entry_dependency_and_selection(native_project):
@@ -1079,7 +1235,7 @@ def test_fleet_metrics_preserve_the_live_database_and_zone_boundaries(native_pro
         observed = invoke("ops", "metrics")
         assert observed["fleet_active_quarantines"] == active
         assert observed["fleet_node_records"] == 1
-        text = invoke("ops", "metrics", human=True).splitlines()
+        text = invoke("ops", "metrics", output="stdout").splitlines()
         assert f"franken_node_fleet_active_quarantines {active}" in text
         assert "franken_node_fleet_node_records 1" in text
         return snapshot() == before
@@ -1183,7 +1339,7 @@ def test_live_fleet_quarantine_and_release_control_member_execution(native_proje
         [node] = settled["state"]["nodes"]
         assert (node["node_id"], node["zone_id"]) == ("worker-12", "prod")
         assert node["applied_actions"] == checkpoint["native_session_drain"]["applied_actions"]
-        human = issue(*quarantine, config=config, human=True)
+        human = issue(*quarantine, config=config, output="stdout")
 
     # Read the coordinator's durable store after stopping the network service.
     local = invoke(*status, cwd=coordinator, owner=server_home)
@@ -1281,7 +1437,7 @@ def test_health_reports_the_selected_build_and_actual_flush(native_project, invo
     assert health["schema_version"] == "franken-node/ops-health-check-cli/v1"
     assert health["command"] == "ops.health-check"
     assert health["pass"] is True and health[field] == expected
-    plain = invoke("ops", "health-check", human=True)
+    plain = invoke("ops", "health-check", output="stdout")
     assert "ops health-check: pass=true" in plain and f"{field}={expected}" in plain
 
     # Read the expected revisions from the source inputs, independently of
@@ -1485,7 +1641,7 @@ console.log(receipt.phase, receipt.subtotal, start <= priced && priced <= posted
 
     def robot(key, expected=True):
         return invoke(
-            *common, key, "--robot", cwd=recipient, owner=recipient, human=True,
+            *common, key, "--robot", cwd=recipient, owner=recipient, output="stdout",
             stdin="".join(json.dumps(command) + "\n" for command in commands),
             expected=expected,
         )

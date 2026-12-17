@@ -1538,6 +1538,11 @@ pub struct MigrateRollbackArgs {
     #[arg(long)]
     pub transaction: Option<String>,
 
+    /// Require the journal SHA-256 retained from the reviewed transaction.
+    /// Checked under the writer lock for both preview and restore.
+    #[arg(long, requires = "transaction")]
+    pub journal_sha256: Option<String>,
+
     /// Restore this transaction after complete preflight. Without it, preview only.
     #[arg(long, requires = "transaction")]
     pub apply: bool,
@@ -1560,6 +1565,7 @@ mod rollback_cli_tests {
         };
         assert_eq!(args.project_path, PathBuf::from("project"));
         assert!(args.transaction.is_none());
+        assert!(args.journal_sha256.is_none());
         assert!(!args.apply);
         assert!(args.json);
     }
@@ -1591,6 +1597,33 @@ mod rollback_cli_tests {
             error.kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
+    }
+
+    #[test]
+    fn rollback_pin_requires_the_selected_transaction_even_for_preview() {
+        let pin = "f1".repeat(32);
+        let mut argv = vec![
+            "franken-node",
+            "migrate",
+            "rollback",
+            "project",
+            "--journal-sha256",
+            &pin,
+        ];
+        let error = Cli::try_parse_from(argv.iter().copied()).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        argv.extend(["--transaction", "txn-Summer-6"]);
+        let Command::Migrate(MigrateCommand::Rollback(args)) =
+            Cli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(args.transaction.as_deref(), Some("txn-Summer-6"));
+        assert_eq!(args.journal_sha256, Some(pin));
+        assert!(!args.apply);
     }
 
     #[test]
@@ -2361,6 +2394,15 @@ pub struct VerifyMigrationArgs {
     /// `verifier-cli-contract-v1` instead of a human clap error.
     #[arg(default_value = "")]
     pub migration_id: String,
+
+    /// Verify a signed `migrate validate --attest` report for an installed
+    /// Linux rewrite. Use the exact transaction ID and --journal-sha256.
+    #[arg(long)]
+    pub attestation: Option<PathBuf>,
+
+    /// Reviewed journal SHA-256 from the applied rewrite. Requires --attestation.
+    #[arg(long)]
+    pub journal_sha256: Option<String>,
 
     /// Emit structured JSON output.
     #[arg(long)]

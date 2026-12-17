@@ -76,6 +76,46 @@ a private temporary file, file fsync, no-clobber publication and directory
 fsync. The producer rechecks the captured source tree and public key before
 signing/publishing. Existing reports are never overwritten.
 
+## Verify an installed rewrite
+
+On Linux, retain the exact `transaction_id` and `journal_sha256` from the
+`checked_rewrite.transaction` object returned by `migrate autopilot --apply`.
+Keep those values outside the project as `TXN` and `PIN`. A preview or an
+unchanged candidate has no new transaction to verify. Install the trusted
+validator public key as described above before measuring the installed tree.
+
+Choose a new absolute path outside the project for `REPORT`. Run the following
+in the project root, replacing the executable and seed paths with your own.
+
+```sh
+franken-node migrate validate . --attest --execute \
+  --bun-bin /installed/bun --signing-key /private/validator/migration.seed \
+  --out "$REPORT" --json
+
+franken-node verify migration "$TXN" --journal-sha256 "$PIN" \
+  --attestation "$REPORT" --json
+```
+
+Only the first command executes project tests. The second takes the existing
+rewrite lock and checks the exact transaction, canonical journal digest,
+preimages and current source contents and modes. It checks the signature with
+the project's independently installed public key and verifies the signed
+observations against a fresh capture. An edited test, pending recovery,
+completed rollback or signed regression fails verification. Supplying only
+one of the two evidence options is an error. Neither option allows a fallback
+to a local lane record or an unsigned lockstep report.
+
+`details.validation` reports the signed envelope digest, candidate input
+digest, test counts and conditional Wilson interval. A small passing suite
+can verify even when it lacks the statistical confidence for promotion.
+Verification always reports `rollout_authorized=false`. A change to rollout
+state changes the captured tree and requires fresh validation.
+
+To preview restoration of the same transaction, run
+`franken-node migrate rollback . --transaction "$TXN" --journal-sha256 "$PIN" --json`.
+Add `--apply` only when you intend to restore files. The rollback command
+checks the retained journal digest under the same lock as restoration.
+
 ## Attest an original-to-candidate migration
 
 Use `--migrated-project` to compare Node and Bun on the original tree with

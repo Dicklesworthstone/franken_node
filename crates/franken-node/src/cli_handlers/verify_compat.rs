@@ -1314,6 +1314,88 @@ pub(crate) fn emit_verify_module(args: &VerifyModuleArgs) -> i32 {
     emit_verify_output("verify module", &payload, args.json)
 }
 
+fn verify_installed_rewrite(
+    project_root: &Path,
+    args: &VerifyMigrationArgs,
+) -> VerifyContractOutput {
+    let command = "verify migration";
+    let mut details = serde_json::Map::from_iter([
+        ("migration_id".into(), serde_json::json!(args.migration_id)),
+        (
+            "record_kind".into(),
+            serde_json::json!("signed_rewrite_validation"),
+        ),
+        (
+            "project_root".into(),
+            serde_json::json!(project_root.display().to_string()),
+        ),
+        ("post_conditions_met".into(), serde_json::json!(false)),
+        ("rollout_authorized".into(), serde_json::json!(false)),
+    ]);
+    let (Some(report), Some(pin)) = (&args.attestation, &args.journal_sha256) else {
+        return build_verify_output_with_details(
+            command,
+            args.compat_version,
+            "ERROR",
+            "error",
+            2,
+            "signed rewrite verification requires both --attestation and --journal-sha256",
+            Some(details.into()),
+        );
+    };
+    details.insert(
+        "record_path".into(),
+        serde_json::json!(report.display().to_string()),
+    );
+    details.insert("journal_sha256".into(), serde_json::json!(pin));
+    #[cfg(target_os = "linux")]
+    let failure = match frankenengine_node::migration::rollout::verify_applied_rewrite(
+        project_root,
+        &args.migration_id,
+        pin,
+        report,
+    ) {
+        Ok((entry, confidence)) => {
+            details.insert("status".into(), serde_json::json!("applied"));
+            details.insert(
+                "authority".into(),
+                serde_json::json!("project_validation_key"),
+            );
+            details.insert("post_conditions_met".into(), serde_json::json!(true));
+            details.insert("transaction".into(), serde_json::json!(entry));
+            details.insert("validation".into(), serde_json::json!(confidence));
+            return build_verify_output_with_details(
+                command,
+                args.compat_version,
+                "PASS",
+                "pass",
+                0,
+                format!(
+                    "applied rewrite {} matches journal {} and signed validation {} ({}/{} tests matched)",
+                    entry.transaction_id,
+                    entry.journal_sha256,
+                    confidence.evidence_sha256,
+                    confidence.matched_tests,
+                    confidence.total_tests,
+                ),
+                Some(details.into()),
+            );
+        }
+        Err(error) => format!("signed rewrite verification failed: {error:#}"),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let failure = "signed rewrite verification requires Linux";
+    build_verify_output_with_details(
+        command,
+        args.compat_version,
+        "FAIL",
+        "fail",
+        1,
+        failure,
+        Some(details.into()),
+    )
+}
+
 pub(crate) fn emit_verify_migration(args: &VerifyMigrationArgs) -> i32 {
     if args.migration_id.trim().is_empty() {
         let payload = build_verify_output(
@@ -1360,6 +1442,13 @@ pub(crate) fn emit_verify_migration(args: &VerifyMigrationArgs) -> i32 {
             return emit_verify_output("verify migration", &payload, args.json);
         }
     };
+
+    // Native transaction IDs are exact, including case and hyphens. An
+    // explicit request must never fall back to a normalized local lane.
+    if args.attestation.is_some() || args.journal_sha256.is_some() {
+        let payload = verify_installed_rewrite(&project_root, args);
+        return emit_verify_output("verify migration", &payload, args.json);
+    }
 
     let record_path = match resolve_verify_migration_record_path(&project_root, &normalized) {
         Ok(path) => path,

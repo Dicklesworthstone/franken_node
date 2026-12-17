@@ -1392,11 +1392,19 @@ pub(crate) fn dispatch_migrate_command(sub: MigrateCommand) -> Result<()> {
             }
             #[cfg(target_os = "linux")]
             {
-                let report = migration::rollback::run(
-                    &args.project_path,
-                    args.transaction.as_deref(),
-                    args.apply,
-                );
+                let report = match (args.transaction.as_deref(), args.journal_sha256.as_deref()) {
+                    (Some(id), Some(pin)) => {
+                        migration::rollback::run_pinned(&args.project_path, id, pin, args.apply)
+                    }
+                    (None, Some(_)) => {
+                        return migrate_fail(
+                            "migrate.rollback",
+                            args.json,
+                            "a journal pin requires --transaction",
+                        );
+                    }
+                    (id, None) => migration::rollback::run(&args.project_path, id, args.apply),
+                };
                 if let Err(err) =
                     emit_json_or_human(&report, args.json, || migration::rollback::render(&report))
                 {

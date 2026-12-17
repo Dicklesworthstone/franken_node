@@ -25,7 +25,7 @@
      lockstep syscall audit, and native `--execute` replay fail closed explicitly
      rather than silently bypassing containment.
 
-## Machine-Checked Gate Matrix (26 Files, 406 Occurrences)
+## Machine-Checked Gate Matrix (27 Files, 409 Occurrences)
 
 The Linux and Not-Linux columns count the polarity of each Linux predicate.
 An odd number of enclosing `not(...)` operators makes it negative, including
@@ -39,10 +39,11 @@ inside `any(...)` or `all(...)`. The strict check compares both counts.
 | `crates/franken-node/src/cli_handlers/migrate.rs` | 19 | 12 | 7 | `migration_linux_only` | `fail_closed_non_linux` | Linux-only `migrate kit-plan` tree-tx/capsule/minimize imports and `migrate autopilot`/`rollback` fail-closed dispatch on non-Linux. |
 | `crates/franken-node/src/cli_handlers/ops.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Resolves current executable via `/proc/self/exe` on Linux with `std::env::current_exe()` fallback on non-Linux for self-hash calculation. |
 | `crates/franken-node/src/cli_handlers/run.rs` | 4 | 2 | 2 | `kernel_and_containment` | `cross_platform_fallback` | Linux resolves the native worker via `/proc/self/exe`. Other targets use `std::env::current_exe()`. All receipt publishers lock the receipt root across rotation. Linux, Android and Apple use an atomic no-replace rename. Other targets check for an existing archive entry under the publisher lock before renaming. |
+| `crates/franken-node/src/cli_handlers/verify_compat.rs` | 2 | 1 | 1 | `migration_linux_only` | `fail_closed_non_linux` | Linux checks signed validation against a pinned transaction. Other targets refuse this request before local lane lookup. |
 | `crates/franken-node/src/lib.rs` | 1 | 1 | 0 | `linux_only_test` | `linux_only_test` | Single Linux-specific unit test (`#[cfg(target_os = "linux")] #[test]`). |
 | `crates/franken-node/src/migration/mod.rs` | 86 | 54 | 32 | `migration_linux_only` | `fail_closed_non_linux` | Linux `openat2`/dirfd group-commit rewrite transactions, containment smoke runner, and paired `#[cfg(not(target_os = "linux"))]` fail-closed stubs. |
 | `crates/franken-node/src/migration/report_attestation.rs` | 6 | 6 | 0 | `migration_linux_only` | `fail_closed_non_linux` | Attestation signing tied to Linux migration execution receipts; caller `migration/mod.rs` fails closed on non-Linux. |
-| `crates/franken-node/src/migration/rollout.rs` | 17 | 14 | 3 | `migration_linux_only` | `fail_closed_non_linux` | Applied rewrite transaction binding for rollout stages; paired `not(target_os = "linux")` branches reject unsupported rewrite-bound promotion. |
+| `crates/franken-node/src/migration/rollout.rs` | 18 | 15 | 3 | `migration_linux_only` | `fail_closed_non_linux` | Linux supports transaction binding for rollout stages and read-only verification of an applied rewrite. Other platforms reject bound promotion and signed rewrite verification. |
 | `crates/franken-node/src/migration/rollout_cohort.rs` | 5 | 4 | 1 | `migration_linux_only` | `fail_closed_non_linux` | Validation-suite cohort evaluation on Linux with `not(target_os = "linux")` refusal. |
 | `crates/franken-node/src/migration/rollout_signing_tests.rs` | 2 | 2 | 0 | `linux_only_test` | `linux_only_test` | Linux-only rollout signing unit tests. |
 | `crates/franken-node/src/migration/rollout_store.rs` | 1 | 1 | 0 | `linux_only_test` | `linux_only_test` | Includes `rollout_signing_tests.rs` under `#[cfg(all(test, target_os = "linux"))]`. |

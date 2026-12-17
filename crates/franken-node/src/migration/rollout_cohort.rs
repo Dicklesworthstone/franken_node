@@ -430,6 +430,67 @@ mod admission_tests {
     }
 
     #[test]
+    fn applied_rewrite_verification_requires_a_current_signed_pass_and_never_recovers() {
+        use super::super::super::rewrite_transaction::{Edit, RewriteTransaction};
+        use super::super::super::rollback;
+        use super::super::verify_applied_rewrite;
+
+        let root = project(1);
+        let output = tempfile::tempdir().unwrap();
+        let app = root.path().join("billing.js");
+        fs::write(&app, b"before").unwrap();
+        let receipt = RewriteTransaction::open(root.path())
+            .unwrap()
+            .apply_with_receipt(&[Edit {
+                path: "billing.js",
+                before: b"before",
+                after: b"installed",
+            }])
+            .unwrap()
+            .unwrap();
+        let id = &receipt.transaction_id;
+        let pin = &receipt.journal_sha256;
+        let report = fixture(root.path());
+        let path = write_report(&report, output.path());
+        let verify = || verify_applied_rewrite(root.path(), id, pin, &path);
+        let (entry, confidence) = verify().unwrap();
+        assert_eq!(&entry.transaction_id, id);
+        assert_eq!(entry.files, 1);
+        assert_eq!(confidence.matched_tests, 1);
+        assert!(confidence.wilson_lower_95 < 0.21);
+        assert_eq!(
+            confidence.candidate_input_sha256,
+            report.candidate_input_sha256
+        );
+
+        fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+        let unsigned = verify().unwrap_err();
+        assert!(unsigned.to_string().contains("authentication refused"));
+        let mut regression = report;
+        regression.verdict = "FAIL".into();
+        regression.passed = 0;
+        regression.failed = 1;
+        regression.native_divergences = 1;
+        regression.cases[0].outcome = CaseOutcome::NativeDivergence;
+        regression.cases[0].native.as_mut().unwrap().exit_code = Some(8);
+        regression.cases[0].divergences = vec!["native:unsuccessful_exit".into()];
+        write_report(&regression, output.path());
+        let failure = verify().unwrap_err();
+        assert!(failure.to_string().contains("authenticated cohort FAIL"));
+        assert_eq!(fs::read(&app).unwrap(), b"installed");
+        assert_eq!(
+            rollback::run_pinned(root.path(), id, pin, true).status,
+            rollback::RollbackStatus::RolledBack
+        );
+        // Even a fresh signature over a passing, now restored project
+        // cannot turn the old transaction back into an applied rewrite.
+        write_report(&fixture(root.path()), output.path());
+        let restored = verify().unwrap_err();
+        assert!(restored.to_string().contains("applied rewrite"));
+        assert_eq!(fs::read(&app).unwrap(), b"before");
+    }
+
+    #[test]
     fn signed_cohort_binds_nonzero_exit_expectations_and_reconstructs_native_regressions() {
         // Constructed signed wire evidence tests admission, not live runtimes.
         let root = project(1);

@@ -111,6 +111,17 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_pin(pin: &str) -> Result<()> {
+    ensure!(
+        pin.len() == 64
+            && pin
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "rollback journal pin must be a lowercase SHA-256 digest"
+    );
+    Ok(())
+}
+
 fn existing_directory(parent: &File, name: &str) -> Result<Option<File>> {
     match openat(
         parent,
@@ -212,6 +223,15 @@ impl Selected {
             files: self.journal.records.len(),
             journal_sha256: digest(&serde_json::to_vec(&self.journal)?),
         })
+    }
+
+    fn pinned_entry(&self, pin: &str) -> Result<HistoryEntry> {
+        let entry = self.history_entry()?;
+        ensure!(
+            pin == entry.journal_sha256,
+            "rollback journal differs from the bound recovery plan; no source files changed"
+        );
+        Ok(entry)
     }
 }
 
@@ -413,6 +433,46 @@ pub fn run_pinned(project: &Path, id: &str, journal_sha256: &str, apply: bool) -
     run_checked(project, Some(id), apply, Some(journal_sha256))
 }
 
+/// Inspect a fully installed rewrite while retaining the existing writer lock.
+/// A rollback preview may accept a mix of original and rewritten files. A
+/// verifier must see the rewritten state of every target, with no pending work.
+/// Never initialize the store or start recovery on this path.
+pub fn with_pinned_applied<T>(
+    project: &Path,
+    id: &str,
+    journal_sha256: &str,
+    inspect: impl FnOnce(HistoryEntry) -> Result<T>,
+) -> Result<T> {
+    validate_id(id)?;
+    validate_pin(journal_sha256)?;
+    let project = project.canonicalize().context("resolve rewrite project")?;
+    let transaction = open_existing(&project)?.context("no native rewrite transaction history")?;
+    let mut reader = JournalReader::new();
+    ensure!(
+        reader.read(&transaction.store, PENDING)?.is_none(),
+        "a rewrite transaction is pending"
+    );
+    let selected = select(&transaction, id, None, &mut reader)?
+        .context("transaction has no committed journal")?;
+    let entry = selected.pinned_entry(journal_sha256)?;
+    ensure!(
+        entry.state == TransactionState::Applied && entry.files > 0,
+        "verification requires a nonempty applied rewrite"
+    );
+    if let Some(request) = &selected.journal.request {
+        request.check_project(&project)?;
+    }
+    for file in preflight(&transaction, &selected.journal) {
+        ensure!(
+            file.preflight_state == SourceState::Rewritten,
+            "rewrite target {:?} is not intact: {}",
+            file.path,
+            file.error.as_deref().unwrap_or("original state observed")
+        );
+    }
+    inspect(entry)
+}
+
 fn run_checked(
     project: &Path,
     id: Option<&str>,
@@ -436,14 +496,8 @@ fn run_checked(
             "applying rollback requires an explicit transaction ID"
         );
         if let Some(pin) = journal_pin {
-            ensure!(
-                id.is_some()
-                    && pin.len() == 64
-                    && pin
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-                "rollback journal pin must be a lowercase SHA-256 digest"
-            );
+            ensure!(id.is_some(), "a journal pin requires a transaction ID");
+            validate_pin(pin)?;
         }
         if let Some(id) = id {
             validate_id(id)?;
@@ -468,13 +522,10 @@ fn run_checked(
         };
         let selected = select(&transaction, id, pending.as_ref(), &mut reader)?
             .context("transaction has neither an applied nor a recoverable journal")?;
-        let entry = selected.history_entry()?;
-        if let Some(pin) = journal_pin {
-            ensure!(
-                pin == entry.journal_sha256,
-                "rollback journal differs from the bound recovery plan; no source files changed"
-            );
-        }
+        let entry = match journal_pin {
+            Some(pin) => selected.pinned_entry(pin)?,
+            None => selected.history_entry()?,
+        };
         report.transaction = Some(entry);
         if selected.state == TransactionState::RolledBack {
             // Retrying an old ID must NEVER undo later independent edits or a
@@ -660,6 +711,34 @@ mod tests {
     }
 
     #[test]
+    fn pinned_inspection_holds_the_writer_lock_and_refuses_a_partially_restored_tree() {
+        let root = fixture();
+        let id = applied(root.path());
+        let pin = digest(&fs::read(store(root.path()).join(&id).join("applied.json")).unwrap());
+        let inspected = with_pinned_applied(root.path(), &id, &pin, |entry| {
+            let blocked = run_pinned(root.path(), &id, &pin, true);
+            assert_eq!(blocked.status, RollbackStatus::Error);
+            assert!(blocked.errors[0].contains("another rewrite holds the project lock"));
+            assert_source(root.path(), true);
+            Ok(entry)
+        })
+        .unwrap();
+        assert_eq!(inspected.transaction_id, id);
+        assert_eq!(inspected.files, 2);
+
+        fs::write(root.path().join("b.js"), b"before-b-private").unwrap();
+        let preview = run_pinned(root.path(), &id, &pin, false);
+        assert_eq!(preview.status, RollbackStatus::Ready);
+        let error = with_pinned_applied(root.path(), &id, &pin, Ok).unwrap_err();
+        assert!(error.to_string().contains("original state observed"));
+        assert_eq!(
+            fs::read(root.path().join("a.js")).unwrap(),
+            b"after-a-private"
+        );
+        assert!(!store(root.path()).join(PENDING).exists());
+    }
+
+    #[test]
     fn pinned_rollback_restores_the_reviewed_journal_and_modes() {
         let root = fixture();
         let id = applied(root.path());
@@ -750,6 +829,8 @@ mod tests {
             .transaction
             .unwrap()
             .journal_sha256;
+        let error = with_pinned_applied(root.path(), &pending.session, &pin, Ok).unwrap_err();
+        assert!(error.to_string().contains("pending"));
         assert_eq!(
             run_pinned(root.path(), &pending.session, &"0".repeat(64), true).status,
             RollbackStatus::Error
@@ -922,12 +1003,15 @@ mod tests {
         for missing in [false, true] {
             let root = fixture();
             let id = applied(root.path());
+            let pin = digest(&fs::read(store(root.path()).join(&id).join("applied.json")).unwrap());
             let backup = root.path().join(".migrate-backup/b.js");
             if missing {
                 fs::rename(&backup, root.path().join("saved-backup")).unwrap();
             } else {
                 fs::write(&backup, "corrupt").unwrap();
             }
+            let error = with_pinned_applied(root.path(), &id, &pin, Ok).unwrap_err();
+            assert!(error.to_string().contains("b.js"));
             assert_eq!(
                 run(root.path(), Some(&id), true).status,
                 RollbackStatus::Conflict
