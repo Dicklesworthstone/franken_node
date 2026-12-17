@@ -221,9 +221,12 @@ impl ClaimCompiler {
             };
         }
 
-        // Evidence URIs must be well-formed and canonicalized before hashing.
-        let mut evidence_uris = Vec::with_capacity(claim.evidence_uris.len());
-        for uri in &claim.evidence_uris {
+        // Validate even the discarded prefix. The signed contract retains the
+        // last 128 links in input order, so only those need owned strings.
+        let count = claim.evidence_uris.len();
+        let first_retained = count.saturating_sub(MAX_EVIDENCE_URIS_PER_CLAIM);
+        let mut evidence_uris = Vec::with_capacity(count.min(MAX_EVIDENCE_URIS_PER_CLAIM));
+        for (index, uri) in claim.evidence_uris.iter().enumerate() {
             let Some(uri) = normalize_evidence_uri(uri) else {
                 return CompilationResult::Rejected {
                     claim_id: claim.claim_id.clone(),
@@ -231,11 +234,9 @@ impl ClaimCompiler {
                     error_code: error_codes::ERR_CLAIM_UNVERIFIABLE.to_string(),
                 };
             };
-            push_bounded(
-                &mut evidence_uris,
-                uri.to_string(),
-                MAX_EVIDENCE_URIS_PER_CLAIM,
-            );
+            if index >= first_retained {
+                evidence_uris.push(uri.to_owned());
+            }
         }
 
         // Compile: produce executable evidence contract
@@ -619,88 +620,111 @@ fn compute_snapshot_digest(
 #[cfg(test)]
 mod negative_tests {
     use super::*;
-    use std::collections::BTreeMap;
+
+    fn claim(count: usize) -> ExternalClaim {
+        ExternalClaim {
+            claim_id: "alpha".into(),
+            claim_text: "Signed 🚀".into(),
+            source_id: " org ".into(),
+            evidence_uris: (0..count).map(|i| format!(" \turn:proof:{i}\r ")).collect(),
+        }
+    }
+
+    pub(super) fn compiled(count: usize, now: u64) -> CompiledContract {
+        let compiler = ClaimCompiler::new(CompilerConfig::new("test-signer", "test-key", now));
+        let CompilationResult::Compiled { contract, .. } = compiler.compile(&claim(count)) else {
+            panic!("valid evidence rejected for {count} URIs");
+        };
+        contract
+    }
 
     #[test]
-    #[should_panic(expected = "memory exhaustion")]
-    fn negative_evidence_uris_unbounded_push_during_compilation() {
-        // Tests Vec::push without push_bounded - found at line 243: evidence.evidence_uris.push(uri);
-        // This could allow memory exhaustion via unbounded evidence URI accumulation
-        let config = CompilerConfig::new("test-signer", "test-key", 1000000000);
-        let _compiler = ClaimCompiler::new(config);
-
-        // Simulate excessive evidence URI accumulation
-        let mut evidence = ExternalClaim {
-            claim_id: "test-claim".to_string(),
-            claim_text: "boundary test claim".to_string(),
-            evidence_uris: Vec::new(),
-            source_id: "test".to_string(),
-        };
-
-        // Memory exhaustion simulation - unbounded push
-        for i in 0..1_000_000 {
-            evidence.evidence_uris.push(format!("uri_{}", i));
-            if evidence.evidence_uris.capacity() > 100_000 {
-                panic!("memory exhaustion");
+    fn compilation_bounds_owned_storage_and_signs_the_ordered_suffix() {
+        for count in [1_usize, 127, 128, 129, 65_537] {
+            let contract = compiled(count, 1000);
+            assert!(contract.evidence_uris.capacity() <= 128);
+            let expected: Vec<_> = (count.saturating_sub(128)..count)
+                .map(|i| format!("urn:proof:{i}"))
+                .collect();
+            assert_eq!(contract.evidence_uris, expected);
+            if count == 65_537 {
+                // Independent Python hashlib SHA-256 vectors for v1 using
+                // little-endian u64 lengths and UTF-8 byte strings.
+                assert_eq!(
+                    contract.contract_digest,
+                    "ac34d6e138f628142e15333babef979f673b3aff5dff389a0ee913c5b3f86af5"
+                );
+                assert_eq!(
+                    contract.signature,
+                    "6987604e17dd03f4567e71005d59f0d5aef818e04ffdb8a5ca8f074bb449ca69"
+                );
             }
         }
     }
 
     #[test]
-    #[should_panic(expected = "overflow")]
-    fn negative_scoreboard_entry_loop_index_overflow_in_formatting() {
-        // Tests loop index overflow potential - found at lines 515, 555 in scoreboard formatting
-        // Loop indices without saturating_add could overflow on large datasets
-        let config = CompilerConfig::new("test-signer", "test-key", 1000000000);
-        let _compiler = ClaimCompiler::new(config);
-
-        // Simulate massive scoreboard entry count
-        let mut entries = BTreeMap::new();
-        let _large_count = u32::MAX as usize;
-
-        // This would overflow standard += 1 index arithmetic
-        let mut index = u32::MAX - 5;
-        for i in 0..10 {
-            if index == u32::MAX {
-                panic!("overflow");
-            }
-            index = index.saturating_add(1);
-            entries.insert(
-                format!("entry_{}", i),
-                ScoreboardEntry {
-                    entry_id: format!("entry_{}", i),
-                    claim_id: "test".to_string(),
-                    trust_score: 100,
-                    evidence_link: "link".to_string(),
-                    signed_digest: "digest".to_string(),
-                    published_at_epoch_ms: 1000000000,
-                },
+    fn invalid_links_in_either_discarded_or_retained_evidence_reject_the_claim() {
+        let compiler = ClaimCompiler::new(CompilerConfig::new("test-signer", "test-key", 1000));
+        for index in [0, 1, 2, 129] {
+            let mut input = claim(130);
+            input.evidence_uris[index] = "urn:bad\0link".into();
+            assert_eq!(
+                compiler.compile(&input),
+                CompilationResult::Rejected {
+                    claim_id: "alpha".into(),
+                    reason: ClaimRejectionReason::Unverifiable,
+                    error_code: error_codes::ERR_CLAIM_UNVERIFIABLE.into(),
+                }
             );
         }
     }
 
     #[test]
-    fn negative_evidence_age_boundary_condition_with_expiry_semantics() {
-        // Tests expiry boundary semantics - should use >= not > for fail-closed
-        // Evidence age calculation could have boundary condition bugs
-        let config = CompilerConfig::new("test-signer", "test-key", 1000000000);
-
-        // Test exact boundary condition
-        let expires_at_epoch_ms: u64 = 1000000000; // Expires exactly at current time
-
-        // With fail-closed semantics, this should be treated as expired
-        // Using > would incorrectly allow this; >= correctly rejects
-        let is_expired_fail_closed = config.now_epoch_ms >= expires_at_epoch_ms;
-        let is_expired_vulnerable = config.now_epoch_ms > expires_at_epoch_ms;
-
-        assert!(
-            is_expired_fail_closed,
-            "Fail-closed: should be expired at exact boundary"
+    fn default_scoreboard_limit_signs_every_index_and_rejects_an_extra_entry_atomically() {
+        let board =
+            ScoreboardPipeline::new(ScoreboardConfig::new("test-signer", "test-key", 1000, 1));
+        let mut batch = vec![compiled(1, 1000); 1024];
+        let snapshot = board.build_snapshot("board", &batch).expect("at limit");
+        assert_eq!(snapshot.entries.len(), 1024);
+        for i in 0..1024 {
+            let id = format!("board-entry-{i}");
+            let entry = &snapshot.entries[&id];
+            assert_eq!(entry.entry_id, id);
+            assert_eq!(entry.evidence_link, "urn:proof:0");
+        }
+        assert_eq!(
+            snapshot.entries["board-entry-1023"].signed_digest,
+            "905bf8cba64846799e89edf0eea729ef1cd55c4a60a71da8d8d1fcb6fea102ea"
         );
-        assert!(
-            !is_expired_vulnerable,
-            "Vulnerable version incorrectly allows boundary"
+        assert_eq!(
+            snapshot.snapshot_digest,
+            "972b84bfd9aa59a225b2a300a9976e458006bef231244a0d0736313d4d0b658b"
         );
+        assert!(matches!(
+            board.publish("board", &batch),
+            ScoreboardUpdateResult::Published {
+                entry_count: 1024,
+                ..
+            }
+        ));
+        batch.push(compiled(1, 999));
+        assert!(matches!(
+            board.publish("board", &batch),
+            ScoreboardUpdateResult::Rejected {
+                reason: ScoreboardRejectionReason::RateLimited,
+                ..
+            }
+        ));
+        assert!(board.build_snapshot("board", &batch).is_none());
+        batch.swap_remove(0);
+        assert!(matches!(
+            board.publish("board", &batch),
+            ScoreboardUpdateResult::Rejected {
+                reason: ScoreboardRejectionReason::StaleEvidence,
+                ..
+            }
+        ));
+        assert!(board.build_snapshot("board", &batch).is_none());
     }
 
     #[test]
@@ -2732,37 +2756,26 @@ mod claim_compiler_boundary_negative_tests {
     }
 
     #[test]
-    fn test_saturating_arithmetic_counter_protection() {
-        // Claim compiler uses saturating arithmetic - test overflow protection
-        let test_cases = vec![
-            (0usize, 1usize),
-            (usize::MAX - 1, 1usize),
-            (usize::MAX, 1usize),
-            (100usize, 50usize),
-        ];
-
-        for (items_len, cap) in test_cases {
-            // Simulate the overflow calculation pattern from line 19
-            let overflow_simulation = items_len.saturating_sub(cap).saturating_add(1);
-
-            // Verify no integer overflow occurs
-            assert!(overflow_simulation <= items_len.saturating_add(1));
-
-            if items_len >= cap {
-                assert!(overflow_simulation > 0);
-            } else {
-                assert_eq!(overflow_simulation, 1);
+    fn maximum_publish_limit_does_not_drive_snapshot_allocation() {
+        let config = ScoreboardConfig::new("test-signer", "test-key", u64::MAX, u64::MAX)
+            .with_max_contracts_per_publish(usize::MAX);
+        let board = ScoreboardPipeline::new(config);
+        let contracts = [super::negative_tests::compiled(1, 1)];
+        let snapshot = board.build_snapshot("board", &contracts).expect("fresh");
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(
+            snapshot.snapshot_digest,
+            "4bf83b865f15a0a88cf0f5a641a59a450a01fb90b0175d668e94963b970a5025"
+        );
+        let expired = [super::negative_tests::compiled(1, 0)];
+        assert!(board.build_snapshot("board", &expired).is_none());
+        assert!(matches!(
+            board.publish("board", &expired),
+            ScoreboardUpdateResult::Rejected {
+                reason: ScoreboardRejectionReason::StaleEvidence,
+                ..
             }
-        }
-
-        // Test with extreme values that could cause overflow in raw arithmetic
-        let extreme_len = usize::MAX;
-        let small_cap = 10usize;
-        let safe_overflow = extreme_len.saturating_sub(small_cap).saturating_add(1);
-
-        // Should not panic or wrap around
-        assert!(safe_overflow <= usize::MAX);
-        assert!(safe_overflow > small_cap);
+        ));
     }
 
     #[test]
@@ -2819,86 +2832,63 @@ mod claim_compiler_boundary_negative_tests {
 
     #[test]
     fn test_fail_closed_expiry_boundary_semantics() {
-        // Claim compiler checks evidence age with >= - test fail-closed boundary behavior
-        let max_age_ms = 86400000u64; // 24 hours
-        let base_time = 1000000000u64;
+        let max_age_ms = 86_400_000_u64;
+        let base_time = 1_000_000_000_u64;
+        let board = ScoreboardPipeline::new(ScoreboardConfig::new(
+            "test-signer",
+            "test-key",
+            base_time,
+            max_age_ms,
+        ));
 
         let test_cases = vec![
             (base_time - max_age_ms - 1, true),  // Clearly expired (stale)
             (base_time - max_age_ms, true),      // Exactly at boundary (expired)
             (base_time - max_age_ms + 1, false), // Just within bounds (fresh)
             (base_time - 1, false),              // Recent (fresh)
-            (base_time, false),                  // Current time (fresh)
+            (base_time, false),
+            (base_time + 1000, false),
+            (u64::MAX, false),
         ];
 
         for (evidence_timestamp, should_be_stale) in test_cases {
-            let evidence_age = base_time.saturating_sub(evidence_timestamp);
-
-            // Fail-closed semantics: >= rejects at boundary (line 459 pattern)
-            let is_stale = evidence_age >= max_age_ms;
-
+            let contracts = [super::negative_tests::compiled(1, evidence_timestamp)];
             assert_eq!(
-                is_stale, should_be_stale,
-                "Evidence age check failed for timestamp {} (age: {}, max: {})",
-                evidence_timestamp, evidence_age, max_age_ms
+                board.build_snapshot("board", &contracts).is_none(),
+                should_be_stale,
+                "timestamp {evidence_timestamp}"
             );
-        }
-
-        // Test overflow protection in age calculation
-        let underflow_cases = vec![
-            (base_time + 1000, base_time), // Future timestamp
-            (u64::MAX, base_time),         // Far future
-        ];
-
-        for (future_timestamp, current_time) in underflow_cases {
-            let safe_age = current_time.saturating_sub(future_timestamp);
-            assert_eq!(safe_age, 0, "Future timestamps should result in zero age");
-
-            let is_stale = safe_age >= max_age_ms;
-            assert!(!is_stale, "Future evidence should not be considered stale");
+            let outcome = board.publish("board", &contracts);
+            if should_be_stale {
+                assert!(matches!(
+                    outcome,
+                    ScoreboardUpdateResult::Rejected {
+                        reason: ScoreboardRejectionReason::StaleEvidence,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(outcome, ScoreboardUpdateResult::Published { .. }));
+            }
         }
     }
 
     #[test]
     fn test_length_casting_u64_conversion_safety() {
-        // Claim compiler uses len_u64 for length conversions - test safe casting
-        fn len_u64_safe(len: usize) -> u64 {
-            // Simulate the len_u64 function from line 302
-            len as u64 // Note: this could overflow on 64-bit systems where usize > u64::MAX
-        }
-
-        let test_lengths = vec![0usize, 1usize, 1000usize, u32::MAX as usize, usize::MAX];
-
-        for len in test_lengths {
-            let converted = len_u64_safe(len);
-
-            // On most systems usize fits in u64, but test the boundary
-            if len <= u64::MAX as usize {
-                assert_eq!(converted, len as u64);
-            }
-
-            // Test usage in length-prefixed hashing (lines 307, 321, 611)
-            let len_bytes = converted.to_le_bytes();
-            assert_eq!(len_bytes.len(), 8, "u64 should serialize to 8 bytes");
-
-            // Verify round-trip conversion
-            let recovered = u64::from_le_bytes(len_bytes);
-            assert_eq!(recovered, converted, "Length encoding should be reversible");
-        }
-
-        // Test with extreme collections that could trigger overflow
-        let extreme_sizes = vec![
-            0usize,
+        for size in [
+            0_usize,
+            1,
+            1000,
             u32::MAX as usize / 2,
             u32::MAX as usize,
             #[cfg(target_pointer_width = "64")]
             (u32::MAX as usize * 2),
-        ];
-
-        for size in extreme_sizes {
-            let safe_u64_len = len_u64_safe(size);
-            // Should not panic, and should handle large sizes gracefully
-            assert!(safe_u64_len <= u64::MAX);
+            usize::MAX,
+        ] {
+            let bytes = len_u64(size).to_le_bytes();
+            let mut native = [0_u8; 8];
+            native[..size_of::<usize>()].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(bytes, native);
         }
     }
 
