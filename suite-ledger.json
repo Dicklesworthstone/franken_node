@@ -8,6 +8,12 @@
   },
   "entries": [
     {
+      "match": "tests/test_check_inline_lib_tests.py::InlineLibShardReceiptTest::test_resume_skips_previously_passed_shard",
+      "action": "rename",
+      "to": "tests/test_check_inline_lib_tests.py::InlineLibShardReceiptTest::test_resume_requires_the_latest_verified_shard_and_actual_transcripts",
+      "reason": "A verified pass still skips the rerun. A bare pass flag, a superseded result, changed sources, or a modified transcript now requires fresh execution."
+    },
+    {
       "match": "tests/test_check_substrate_gate.py::TestManifestSchemaInvalid::test_manifest_empty_substrates_no_substrate_checks",
       "action": "rename",
       "to": "tests/test_check_substrate_gate.py::TestManifestSchemaInvalid::test_manifest_empty_substrates_fails_even_on_empty_diff",

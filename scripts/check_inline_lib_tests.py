@@ -39,6 +39,10 @@ LIBTEST_SUCCESS_RE = re.compile(
 FN_HEADER_RE = re.compile(r"\bfn\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\b")
 MACRO_HEADER_RE = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*")
 TEST_ATTR_RE = re.compile(r"#\s*\[\s*(?:[\w:]+::)?test(?:\s*\([^)]*\))?\s*\]")
+RUST_BOUNDARY_RE = re.compile(r"""[{};'"#]|/[*/]|r#*"|[bc]r#*"|b'""")
+RUST_COMMENT_RE = re.compile(r"/\*|\*/")
+RUST_STRING_RE = re.compile(r'["\\]')
+RUST_CHAR_RE = re.compile(r"""'(?:[^'\\\n]|\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\n]))'""")
 DEFAULT_OVERRIDE_CFG = "franken_node_inline_tests"
 DEFAULT_MAX_TESTS_PER_SHARD = 500
 DEFAULT_SHARD_TIMEOUT_SECONDS = 1800
@@ -814,106 +818,79 @@ def readme_documents_inline_lane_compiled_out(readme: Path) -> bool:
 def find_nested_inner_tests_in_file(path: Path) -> list[str]:
     """Return `<path>:<line>` entries for `#[test]` attributes nested inside a Rust `fn` body."""
     src = path.read_text(encoding="utf-8")
-    n = len(src)
+    if not TEST_ATTR_RE.search(src):
+        return []
     i = 0
     line = 1
+    counted = 0
     stack: list[str] = []
     header_buf: list[str] = []
     findings: list[str] = []
 
-    while i < n:
-        ch = src[i]
-        if ch == "\n":
-            line += 1
-            header_buf.append(" ")
-            i += 1
+    # Keep whole spans between structural tokens. Only an opening brace
+    # needs a header, and only a finding needs a source line number.
+    while boundary := RUST_BOUNDARY_RE.search(src, i):
+        token = boundary.group()
+        start = boundary.start()
+        if token in ("}", ";"):
+            if token == "}" and stack:
+                stack.pop()
+            header_buf.clear()
+            i = boundary.end()
             continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "/":
-            while i < n and src[i] != "\n":
-                i += 1
+        header_buf.append(src[i:start])
+        i = boundary.end()
+        if token == "//":
+            i = src.find("\n", i)
+            if i < 0:
+                break
             continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+        if token == "/*":
             depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if src[i] == "\n":
-                    line += 1
-                elif src[i] == "/" and i + 1 < n and src[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                    continue
-                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                    continue
-                i += 1
+            while depth:
+                marker = RUST_COMMENT_RE.search(src, i)
+                if marker is None:
+                    return findings
+                depth += 1 if marker.group() == "/*" else -1
+                i = marker.end()
             header_buf.append(" ")
             continue
-        if ch in ("r", "b", "c"):
-            j = i
-            if src[j] in ("b", "c") and j + 1 < n and src[j + 1] == "r":
-                j += 2
-            elif src[j] == "r":
-                j += 1
+        if token in ("'", "b'"):
+            char = RUST_CHAR_RE.match(src, i - 1)
+            if char:
+                i = char.end()
             else:
-                j = -1
-            if j != -1:
-                hashes = 0
-                while j < n and src[j] == "#":
-                    hashes += 1
-                    j += 1
-                if j < n and src[j] == '"':
-                    j += 1
-                    closing = '"' + ("#" * hashes)
-                    end = src.find(closing, j)
-                    if end == -1:
-                        line += src[j:].count("\n")
-                        break
-                    line += src[j:end].count("\n")
-                    i = end + len(closing)
-                    header_buf.append(' "" ')
-                    continue
-        if ch == "'" or (ch == "b" and i + 1 < n and src[i + 1] == "'"):
-            q = i if ch == "'" else i + 1
-            if q + 1 < n:
-                if src[q + 1] == "\\":
-                    k = q + 2
-                    while k < n and src[k] not in ("'", "\n") and k - q <= 12:
-                        k += 1
-                    if k < n and src[k] == "'":
-                        i = k + 1
-                        continue
-                elif src[q + 2 : q + 3] == "'" and src[q + 1] != "\n":
-                    i = q + 3
-                    continue
-            if ch == "'":
-                header_buf.append(ch)
-                i += 1
-                continue
-        if ch == '"':
-            i += 1
-            while i < n:
-                if src[i] == "\n":
-                    line += 1
-                elif src[i] == "\\":
-                    if i + 1 < n and src[i + 1] == "\n":
-                        line += 1
-                    i += 2
-                    continue
-                elif src[i] == '"':
-                    i += 1
+                header_buf.append(token)  # lifetime or label
+            continue
+        if token == '"':
+            while marker := RUST_STRING_RE.search(src, i):
+                i = marker.end()
+                if marker.group() == '"':
                     break
-                i += 1
+                i += 1  # the character after this backslash is escaped
+            else:
+                return findings
             header_buf.append(' "" ')
             continue
-        if ch == "#" and "fn" in stack and "macro" not in stack:
-            match = TEST_ATTR_RE.match(src, i)
-            if match:
+        if token.endswith('"'):
+            # r, br and cr prefixes have the same closing hash count.
+            closing = '"' + token[token.index("r") + 1:-1]
+            end = src.find(closing, i)
+            if end < 0:
+                break
+            i = end + len(closing)
+            header_buf.append(' "" ')
+            continue
+        if token == "#":
+            if "fn" in stack and "macro" not in stack and (match := TEST_ATTR_RE.match(src, start)):
+                line += src.count("\n", counted, start)
+                counted = start
                 findings.append(f"{path}:{line}")
-                line += match.group(0).count("\n")
                 i = match.end()
-                continue
-        if ch == "{":
+            else:
+                header_buf.append(token)
+            continue
+        if token == "{":
             hdr = "".join(header_buf)
             if MACRO_HEADER_RE.search(hdr):
                 stack.append("macro")
@@ -922,20 +899,6 @@ def find_nested_inner_tests_in_file(path: Path) -> list[str]:
             else:
                 stack.append("other")
             header_buf.clear()
-            i += 1
-            continue
-        if ch == "}":
-            if stack:
-                stack.pop()
-            header_buf.clear()
-            i += 1
-            continue
-        if ch == ";":
-            header_buf.clear()
-            i += 1
-            continue
-        header_buf.append(ch)
-        i += 1
     return findings
 
 

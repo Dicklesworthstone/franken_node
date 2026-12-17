@@ -759,6 +759,26 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
             self.assertEqual(len(bad["nested_inner_tests"]), 1)
             self.assertIn("nested.rs:5", bad["nested_inner_tests"][0])
 
+            other = src_dir / "spans.rs"
+            other.write_text(
+                "pub fn /* split */ r#outer<'a>(label: &'a str) {\n"
+                '    let raw = br##" // }\n#[test]\n"##;\n'
+                '    let msg = cr#"#[test] }"#;\n'
+                "    let _ = ('\\u{7d}', b'}', '\\'', '\"');\n"
+                '    let s = "\\" }\\\n#[test]";\n'
+                '    /* } /* fn foo() { */ \n#[test] */\n'
+                '    macro_rules! wrap { () => {{ #[test] fn hidden() {} }}; }\n'
+                '    // } #[test]\n'
+                '    #[tokio::test]\n'
+                '    async fn one() {}\n'
+                '    if true { # [ test ] fn two() {} }\n'
+                '}\n'
+                '#[test] fn outside() {}\n',
+                encoding="utf-8",
+            )
+            findings = preflight(cargo_toml, lib_rs)["nested_inner_tests"]
+            self.assertEqual(findings, [f"{nested}:5", f"{other}:13", f"{other}:15"])
+
     def test_run_shards_collects_observed_results_from_stderr_stream(self) -> None:
         plan = build_shard_plan(
             LIST_OUTPUT + "\nperf::timing::tests::manual_timing_probe: test\n",
