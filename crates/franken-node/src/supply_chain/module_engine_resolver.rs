@@ -3023,6 +3023,7 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             import 'buffer';
             export { join } from 'node:path';
             import('node:events');
+            import { nextTick } from 'node:process';
         "#,
         );
         let graph = capture(root.path(), "app.mjs", GraphOptions::default()).unwrap();
@@ -3032,7 +3033,7 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
         assert_eq!(graph.report().modules.len(), 1);
         let resolver = CapturedEngineResolver::new(graph, &pin).ok().unwrap();
         assert_eq!(resolver.summary().graph_input_hash, pin);
-        assert_eq!(resolver.summary().modules, 4);
+        assert_eq!(resolver.summary().modules, 5);
         let policy = CapabilityPolicyHook::new(BTreeSet::from([
             RuntimeCapability::ModuleLoad,
             RuntimeCapability::Builtin,
@@ -3049,6 +3050,7 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             ("buffer", NativeBuiltinModule::Buffer),
             ("node:path", NativeBuiltinModule::Path),
             ("node:events", NativeBuiltinModule::Events),
+            ("node:process", NativeBuiltinModule::Process),
         ] {
             let delivered = resolver
                 .resolve(&request(name, ImportStyle::Import), &context(), &policy)
@@ -3070,6 +3072,8 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             ("buffer", ImportStyle::Require),
             ("node:buffer", ImportStyle::Import),
             ("events", ImportStyle::Import),
+            ("node:process", ImportStyle::Require),
+            ("process", ImportStyle::Import),
         ] {
             assert_eq!(
                 resolver

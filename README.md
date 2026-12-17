@@ -6782,6 +6782,13 @@ add filesystem, network, or spawn capabilities. The current engine provides
 still be unpopulated. Required/imported modules use their independent engine
 lowering policy and do not inherit this entrypoint grant.
 
+The `process` and `node:process` module exports are narrower than the global
+object. Use `require('node:process').nextTick` or
+`import { nextTick } from 'node:process'` to schedule callbacks. The scheduler
+checks timer permission. Reading `argv` or `execArgv` on the module object
+checks process metadata permission when the getter runs. Importing the
+module grants no access to the host environment, exit or signal operations.
+
 ### Pass arguments explicitly
 
 A library can request process metadata without mentioning `process` in

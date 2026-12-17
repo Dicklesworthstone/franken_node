@@ -134,8 +134,11 @@ def project_cli(tmp_path):
         folder.mkdir(mode=0o700)
 
     def invoke(*args, expected=True, cwd=project, owner=home, config=None, human=False):
+        argv = list(args)
+        if not human:
+            argv.insert(argv.index("--") if "--" in argv else len(argv), "--json")
         result = subprocess.run(
-            [binary, *args, *([] if human else ["--json"])], cwd=cwd, text=True,
+            [binary, *argv], cwd=cwd, text=True,
             capture_output=True, timeout=60, env=cli_environment(owner, tmp_path) | (config or {}),
         )
         assert (result.returncode == 0) is expected, result.stdout[:800] + result.stderr[:800]
@@ -440,7 +443,10 @@ def test_frozen_package_graph_binds_entry_dependency_and_selection(native_projec
 def test_conditional_package_capture_execution_and_replay(
     native_project, tmp_path, ext, external, internal,
 ):
-    project, _, invoke = native_project
+    operator, _, invoke = native_project
+    # An initialized root always requires captured sources. Use a separate
+    # guest package for the disk loader before its first receipt is written.
+    project = operator / "shop"
     package = project / "node_modules/price-book"
     package.mkdir(parents=True)
     entry = project / f"invoice.{ext}"
@@ -463,7 +469,7 @@ def test_conditional_package_capture_execution_and_replay(
         path.with_suffix("." + ext).write_text(f"{export}{value};\n")
 
     capsule = tmp_path / "invoice.capsule"
-    graph = invoke("verify", "source-graph", ".", entry.name, "--write-source-capsule", capsule)
+    graph = invoke("verify", "source-graph", project.name, entry.name, "--write-source-capsule", capsule)
     assert graph.pop("capsule_closure_verified") is True
     assert Path(graph.pop("capsule_path")) == capsule
     raw = capsule.read_bytes()
@@ -479,29 +485,97 @@ def test_conditional_package_capture_execution_and_replay(
         "#tax": (f"tax.{ext}", [{"kind": "condition", "value": internal}]),
     }
 
-    options = ("--policy", "balanced", "--runtime", "franken-engine")
+    options = (
+        entry.relative_to(operator), "--config", "franken_node.toml",
+        "--policy", "balanced", "--runtime", "franken-engine",
+    )
     frozen = ("--frozen-modules", "--frozen-module-graph-hash", graph["input_hash"])
     for mode in [(), frozen]:
-        run = invoke("run", entry.name, *options, *mode)
+        run = invoke(
+            "run", *options, *mode,
+            config={"FRANKEN_NODE_RUNTIME_FROZEN_MODULES": str(bool(mode)).lower()},
+        )
         assert run["dispatch"]["used_fallback_runtime"] is False
         assert run["dispatch"]["captured_output"]["stdout"] == "126\n"
         if mode:
             assert run["receipt"]["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
+        else:
+            assert run["receipt"].get("native_module_graph") is None
 
     # Moving default ahead of a built-in changes the live winner. The
     # operator's old pin must still reproduce its original selection offline.
     manifest.write_text(json.dumps({
         "exports": {"default": f"./old.{ext}", external: f"./unit.{ext}"},
     }))
-    denied = invoke("run", entry.name, *options, *frozen, expected=False)
+    denied = invoke("run", *options, *frozen, expected=False)
     assert "ERR_MODULE_REGISTRY_PIN_MISMATCH" in json.dumps(denied)
-    changed = invoke("run", entry.name, *options)
+    changed = invoke("run", *options, "--frozen-modules")
     assert changed["dispatch"]["captured_output"]["stdout"] == "16\n"
     replay = invoke(
         "verify", "source-graph", "--replay-source-capsule", capsule,
         "--expected-capsule-hash", digest,
     )
     assert replay == graph
+
+
+@pytest.mark.parametrize("ext", ["cjs", "mjs"])
+@pytest.mark.parametrize("frozen", [False, True], ids=["disk", "frozen"])
+def test_process_module_scheduling_and_shape_permissions(native_project, ext, frozen):
+    operator, _, invoke = native_project
+    if ext == "cjs":
+        load = "const proc = require('process'); const tick = require('node:process').nextTick;"
+    else:
+        load = "import proc, { nextTick as tick } from 'node:process';"
+
+    def run(name, body, allow=False, expected=True):
+        # A fresh package per invocation keeps the live loader distinct from
+        # the automatic capture required once operator files exist in a root.
+        guest = operator / name
+        guest.mkdir()
+        (guest / "package.json").write_text(json.dumps({"name": name}))
+        entry = guest / f"report.{ext}"
+        entry.write_text(load + "\n" + body + "\n")
+        report = invoke(
+            "run", entry.relative_to(operator), "--config", "franken_node.toml",
+            "--runtime", "franken-engine", "--policy", "balanced", "--", "north", "retail",
+            expected=expected,
+            config={
+                "FRANKEN_NODE_RUNTIME_FROZEN_MODULES": str(frozen).lower(),
+                "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": str(allow).lower(),
+            },
+        )
+        dispatch = report["dispatch"]
+        assert dispatch["used_fallback_runtime"] is False
+        receipt = report["receipt"]
+        assert receipt["process_shape_read_allowed"] is allow
+        assert dispatch["invocation_settings"]["process_shape_read_allowed"] is allow
+        assert json.loads(Path(report["receipt_path"]).read_bytes()) == receipt
+        if expected:
+            assert receipt["exit_code"] == 0
+            assert bool(receipt.get("native_module_graph")) is frozen
+        else:
+            # A typed failure retains the invocation grant, with no
+            # completed engine decision or successful graph attribution.
+            assert receipt["exit_code"] == 1
+            assert dispatch.get("engine_decision") is None
+            assert receipt.get("native_module_graph") is None
+            assert "builtin:UtilProcessArgv" in report["error"]
+            assert "builtin:UtilProcessArgv" in receipt["execution_failure"]
+        return dispatch["captured_output"]["stdout"]
+
+    output = run("scheduling", """
+        console.log(proc.nextTick === tick, typeof proc.env, typeof proc.exit, typeof proc.kill);
+        tick((price) => {
+            console.log(price + 3);
+            proc.nextTick(() => console.log('nested'));
+        }, 39);
+        tick(() => console.log('second'));
+        console.log('sync');
+    """)
+    assert output == "true undefined undefined undefined\nsync\n42\nsecond\nnested\n"
+    access = "console.log(proc.argv.slice(2).join(','), proc.execArgv.length);"
+    assert run("denied", access, expected=False) == ""
+    assert run("granted", access, allow=True) == "north,retail 0\n"
 
 
 def invoice_application(project, invoke):
