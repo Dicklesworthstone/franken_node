@@ -241,7 +241,7 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
             },
         },
     }
-    evaluate = MOD.evaluate_native_parse_negative
+    evaluate = MOD.evaluate_native_negative
     assert evaluate(case, 1, json.dumps(body), "", False) == (
         True, "negative_matched:parse:SyntaxError"
     )
@@ -312,6 +312,11 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
     )
     assert evaluate(case, 1, json.dumps(body), "", False)[0]
     edited = json.loads(json.dumps(body))
+    edited["dispatch"]["invocation_settings"]["guest_exception"] = {
+        "origin": "intrinsic", "name": "SyntaxError"
+    }
+    assert not evaluate(case, 1, json.dumps(edited), "", False)[0]
+    edited = json.loads(json.dumps(body))
     edited["dispatch"]["host_effect_ledger"]["effect_count"] = False
     assert not evaluate(case, 1, json.dumps(edited), "", False)[0]
     for key, value in [
@@ -324,6 +329,53 @@ def test_native_parse_negatives_require_parser_evidence_and_no_guest_activity() 
         body["host_effect_ledger"] = changed
         body["dispatch"]["host_effect_ledger"] = changed
         assert not evaluate(case, 1, json.dumps(body), "", False)[0], key
+
+    # Exercise the transition to a runtime negative on the same invocation.
+    # Neither a parser marker nor a matching diagnostic suffices.
+    runtime = {"flags": [], "negative": {"phase": "runtime", "type": "TypeError"}}
+    settings = body["dispatch"]["invocation_settings"]
+    body["receipt"]["execution_failure"] = body["error"] = (
+        "Native execution failed: interpreter: uncaught exception: ReferenceError: TypeError"
+    )
+    body["captured_output"] = body["dispatch"]["captured_output"] = {
+        "stdout": "TypeError\n", "stderr": "ReferenceError\n"
+    }
+    identity = {
+        "producer_id": "session-4",
+        "verification_key": {"inner": [7] * 32},
+        "key_provenance": {"key_id": "session-4"},
+    }
+    body["dispatch"]["runtime_evidence_identity_capture"] = {
+        "evidence_verification_identity": identity,
+    }
+    ledger["signature"].update(identity)
+    body["host_effect_ledger"] = body["dispatch"]["host_effect_ledger"] = ledger
+    settings["guest_exception"] = {"origin": "intrinsic", "name": "TypeError"}
+    assert not evaluate(runtime, 1, json.dumps(body), "", False)[0]
+    del body["refusal_stage"], settings["parser_refusal"]
+    assert evaluate(runtime, 1, json.dumps(body), "", False) == (
+        True, "negative_matched:runtime:TypeError"
+    )
+    for kind in (None, {}, {"origin": "public_constructor", "name": "TypeError"},
+                 {"origin": "intrinsic", "name": "ReferenceError"}):
+        edited = json.loads(json.dumps(body))
+        edited["dispatch"]["invocation_settings"]["guest_exception"] = kind
+        assert not evaluate(runtime, 1, json.dumps(edited), "", False)[0]
+    for key, value in [
+        ("runtime_evidence_identity_capture", {}),
+        ("captured_output", empty), ("host_effect_ledger", None),
+        ("used_fallback_runtime", True), ("terminated_by_signal", True),
+    ]:
+        edited = json.loads(json.dumps(body))
+        edited["dispatch"][key] = value
+        assert not evaluate(runtime, 1, json.dumps(edited), "", False)[0], key
+    for key, value in [
+        ("effect_count", False), ("entries", [{}]), ("failed_count", 1), ("denied_count", 1),
+        ("signature", {**ledger["signature"], "producer_id": "other"}),
+    ]:
+        changed = {**ledger, key: value}
+        body["host_effect_ledger"] = body["dispatch"]["host_effect_ledger"] = changed
+        assert not evaluate(runtime, 1, json.dumps(body), "", False)[0], key
 
 
 def test_registry_diagnostics_distinguish_admission_refusals_without_scoring_them() -> None:
@@ -357,7 +409,44 @@ def test_guest_stdout_and_signals_cannot_satisfy_runtime_negatives() -> None:
     case = {"flags": [], "negative": {"phase": "runtime", "type": "TypeError"}}
     assert not MOD.evaluate_outcome(case, 1, "TypeError", "unrelated failure", False)[0]
     assert not MOD.evaluate_outcome(case, -9, "", "TypeError", False)[0]
-    assert MOD.evaluate_outcome(case, 1, "", "TypeError: invalid operand", False)[0]
+    assert not MOD.evaluate_outcome(case, 1, "", "TypeError: invalid operand", False)[0]
+    assert MOD.evaluate_outcome(
+        case, 1, "", "TypeError: invalid operand", False, runtime_exception="TypeError"
+    )[0]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="live Node reference required")
+@pytest.mark.parametrize("module", [False, True])
+def test_reference_exception_identity_ignores_messages_and_guest_output(
+    tmp_path: Path, module: bool
+) -> None:
+    project = tmp_path / "cases"
+    project.mkdir()
+    case = {
+        "flags": ["module"] if module else [],
+        "path": Path("invoice.js"),
+        "negative": {"phase": "runtime", "type": "ReferenceError"},
+    }
+    for index, (source, passed) in enumerate([
+        ("throw new ReferenceError('TypeError');", True),
+        ("throw new TypeError('ReferenceError');", False),
+        ("console.error('ReferenceError'); throw new TypeError('stopped');", False),
+        ("const e = new TypeError(); e.name = 'ReferenceError'; throw e;", False),
+        ("throw Object.create(ReferenceError.prototype);", False),
+        ("throw 'ReferenceError: forged';", False),
+        ("throw new Proxy({}, {getPrototypeOf() { throw new ReferenceError(); }});", False),
+        ("let amount = amount;", True),
+        ("42;", False),
+    ]):
+        entry = MOD.stage_case(project, index, case, source.encode())
+        assert MOD.run_node_case("node", project, entry, case, 5)[0] is passed, source
+    case["negative"]["type"] = "SyntaxError"
+    entry = MOD.stage_case(project, 40, case, b"const broken = ;")
+    assert MOD.run_node_case("node", project, entry, case, 5) == (
+        False, "invalid_negative_failure:reference_parse_failed"
+    )
+    entry = MOD.stage_case(project, 41, case, b"throw new SyntaxError('at runtime');")
+    assert MOD.run_node_case("node", project, entry, case, 5)[0]
 
 
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])

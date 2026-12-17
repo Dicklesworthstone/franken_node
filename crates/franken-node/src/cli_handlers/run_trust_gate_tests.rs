@@ -1489,6 +1489,8 @@ mod run_trust_gate_tests {
                 files: BTreeSet::from(["report.txt".to_owned()]),
             }),
             parser_refusal: None,
+            #[cfg(feature = "engine")]
+            guest_exception: None,
         };
         let failure = anyhow::anyhow!("guest failed after invocation");
 

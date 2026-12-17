@@ -7582,6 +7582,12 @@ pub struct NativeInvocationSettings {
     pub filesystem_write_policy: Option<FilesystemWritePolicyReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser_refusal: Option<NativeParserRefusal>,
+    /// Terminal diagnostic from the failed guest's interpreter. Omitted on
+    /// success, parser refusals and failures without a verified effect ledger.
+    #[cfg(feature = "engine")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_exception:
+        Option<Box<frankenengine_engine::baseline_interpreter::GuestExceptionClass>>,
 }
 
 impl NativeInvocationSettings {
@@ -7594,6 +7600,8 @@ impl NativeInvocationSettings {
             process_shape_read_allowed: decision.process_shape_read_allowed?,
             filesystem_write_policy: decision.filesystem_write_policy.clone(),
             parser_refusal: None,
+            #[cfg(feature = "engine")]
+            guest_exception: None,
         })
     }
 }
@@ -15598,7 +15606,7 @@ impl EngineDispatcher {
                 schema_version,
                 nonce: response_nonce,
                 message,
-                invocation_settings,
+                mut invocation_settings,
                 telemetry_report,
                 host_effect_ledger,
                 native_replay,
@@ -15615,6 +15623,9 @@ impl EngineDispatcher {
                     .and_then(|settings| settings.parser_refusal);
                 if let Some(stage) = refusal
                     && (!no_host_effects_admitted
+                        || invocation_settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.guest_exception.is_some())
                         || stage.requires_empty_ledger() != host_effect_ledger.is_some()
                         || host_effect_ledger
                             .as_ref()
@@ -15694,6 +15705,13 @@ impl EngineDispatcher {
                     }
                     None => (None, String::new()),
                 };
+                if (host_effect_ledger.is_none()
+                    || !output_note.is_empty()
+                    || !replay_note.is_empty())
+                    && let Some(settings) = &mut invocation_settings
+                {
+                    settings.guest_exception = None;
+                }
                 let dispatch_error = EngineDispatchError::EngineExecutionError {
                     app_path: app_path_buf,
                     error_message: format!("{message}{evidence_note}{output_note}{replay_note}"),
@@ -16782,6 +16800,7 @@ impl EngineDispatcher {
             parser_budget,
             execution_limits,
             parser_refusal: None,
+            guest_exception: None,
             filesystem_write_policy: None,
             process_shape_read_allowed: ambient_authority_grant
                 == AmbientAuthorityGrant::TrustedProcessShape,
@@ -17381,6 +17400,13 @@ impl EngineDispatcher {
                         _ => None,
                     };
                     let mut settings = invocation_settings;
+                    if host_effect_ledger.is_some() {
+                        settings.guest_exception = error
+                            .post_cell_failure()
+                            .and_then(|failure| failure.guest_exception.as_ref())
+                            .cloned()
+                            .map(Box::new);
+                    }
                     if let frankenengine_engine::execution_orchestrator::OrchestratorError::Parse(
                         failure,
                     ) = &error
@@ -22852,6 +22878,8 @@ mod tests {
             process_shape_read_allowed: true,
             filesystem_write_policy: None,
             parser_refusal: None,
+            #[cfg(feature = "engine")]
+            guest_exception: None,
         }
     }
 

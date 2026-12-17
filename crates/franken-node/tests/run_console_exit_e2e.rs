@@ -6561,6 +6561,48 @@ fn native_empty_file_modules_preserve_typed_imports_and_commonjs_values() {
 }
 
 #[test]
+fn failed_run_reports_guest_exception_identity_separately_from_console_and_message() {
+    let args = ["--script", "--frozen-modules", "--json"];
+    for (source, expected) in [
+        (
+            "console.error('ReferenceError'); const e = new TypeError('RangeError'); \
+             e.name = 'SyntaxError'; throw e;",
+            serde_json::json!({"origin": "intrinsic", "name": "TypeError"}),
+        ),
+        (
+            "function InvalidInvoice() {} throw new InvalidInvoice();",
+            serde_json::json!({"origin": "public_constructor", "name": "InvalidInvoice"}),
+        ),
+        (
+            "let amount = amount;",
+            serde_json::json!({"origin": "intrinsic", "name": "ReferenceError"}),
+        ),
+        ("throw '[object InvalidInvoice]';", Value::Null),
+        ("throw { name: 'TypeError', message: 'bad' };", Value::Null),
+        ("let missing = ;", Value::Null),
+    ] {
+        let (_dir, outcome) = run_app(source, &args);
+        assert_eq!(outcome.exit_code, Some(1), "{source}: {}", outcome.stderr);
+        let evidence: Value = serde_json::from_str(&outcome.stdout).expect("native failure JSON");
+        assert_eq!(evidence["success"], false, "{source}");
+        let dispatch = &evidence["dispatch"];
+        assert_eq!(dispatch["runtime"], "franken_engine");
+        assert_eq!(
+            dispatch["invocation_settings"]["guest_exception"], expected,
+            "{source}: {}",
+            evidence["error"]
+        );
+        if !expected.is_null() {
+            assert!(dispatch["host_effect_ledger"]["signature"].is_object());
+            assert!(evidence.get("refusal_stage").is_none());
+        }
+        if source.starts_with("console.error") {
+            assert_eq!(evidence["captured_output"]["stderr"], "ReferenceError\n");
+        }
+    }
+}
+
+#[test]
 fn native_passive_eval_metadata_cannot_open_an_execution_or_loading_path() {
     let run = |source: &str| {
         run_project_target_with_setup(&[("app.js", source)], "app.js", |_, command| {

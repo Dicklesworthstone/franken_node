@@ -13,9 +13,9 @@ Purpose (bd-reality-20260923-26n9r.6):
   displace a case from the original language sample.
 - Every selected case runs against BOTH live `node` (verifying harness
   validity) and `franken-node run --policy <profile> --runtime franken-engine
-  --frozen-modules --console-only`. Script cases also select `--script` so
-  both engines use a global environment. Parse negatives request the native JSON failure envelope
-  so a guest exception or resource limit cannot stand in for a parser error.
+  --frozen-modules`. Script cases also select `--script` so both engines use
+  a global environment. Parse and runtime negatives request the native JSON
+  failure envelope. Other cases compare console output.
 - Negative tests require non-zero exit AND a matching error class (never
   counting capability denials or panics as passing SyntaxError/TypeError tests).
 - Never claims full-suite conformance (`full_suite_claim_allowed: false`).
@@ -53,6 +53,33 @@ SUMMARY_REF = "artifacts/compat/test262_language_slice.json"
 CASE_LOG_REF = oracle.DEFAULT_L2_CASE_LOG_REF
 SETUP_TIMEOUT_SECS = 30
 ASYNC_DONE_SENTINEL = "__TEST262_ASYNC_DONE__"
+# Observe the terminal object before Node renders it. A message, a mutable
+# name or guest output can contain the name of a different error. Preloading
+# keeps the source, entry path, Script global and Module goal unchanged.
+NODE_EXCEPTION_OBSERVER = """'use strict';
+const { writeFileSync } = require('node:fs');
+const { isNativeError, isProxy } = require('node:util').types;
+const { getPrototypeOf, getOwnPropertyDescriptor: descriptor } = Object;
+const builtins = [Error, EvalError, RangeError, ReferenceError, SyntaxError,
+                  TypeError, URIError, AggregateError, globalThis.SuppressedError]
+    .filter(Boolean).map(C => [C.prototype, C.name]);
+process.once('uncaughtExceptionMonitor', error => {
+    if (error === null || typeof error !== 'object' || isProxy(error)) return;
+    const proto = getPrototypeOf(error);
+    let name;
+    if (isNativeError(error)) {
+        for (let i = 0; i < builtins.length; ++i) {
+            if (builtins[i][0] === proto) name = builtins[i][1];
+        }
+    } else {
+        const ctor = descriptor(globalThis, 'Test262Error')?.value;
+        if (typeof ctor === 'function' && !isProxy(ctor) &&
+            descriptor(ctor, 'prototype')?.value === proto) name = 'Test262Error';
+    }
+    if (name) writeFileSync(__filename + '.result', name, {flag: 'wx'});
+});
+"""
+
 # Test262's detachArrayBuffer.js delegates to a host operation. Capture
 # the intrinsics before a test can shadow them. A zero-byte transfer
 # detaches the actual backing store, including every existing view.
@@ -426,6 +453,8 @@ def evaluate_outcome(
     stdout: str,
     stderr: str,
     timed_out: bool,
+    *,
+    runtime_exception: str | None = None,
 ) -> tuple[bool, str]:
     if timed_out:
         return False, "timeout"
@@ -438,10 +467,16 @@ def evaluate_outcome(
             return False, f"unexpected_exit_0_expected_{expected_type}"
         if returncode is None or returncode < 0:
             return False, "invalid_negative_failure:abnormal_exit"
+        if phase == "runtime" and returncode == 1 and runtime_exception:
+            if runtime_exception == expected_type:
+                return True, f"negative_matched:runtime:{expected_type}"
+            return False, f"negative_mismatch:expected_{expected_type}_got_{runtime_exception}"
         # A guest can print an exception name before an unrelated failure.
         observed = classify_error(returncode, stderr, "", False)
         if observed in ("panic", "capability_or_policy_denied", "cli_or_harness_error", "parser_limit"):
             return False, f"invalid_negative_failure:{observed}"
+        if phase == "runtime" and observed == expected_type:
+            return False, "invalid_negative_failure:missing_runtime_exception"
         if expected_type and observed == expected_type:
             return True, f"negative_matched:{phase}:{expected_type}"
         return False, f"negative_mismatch:expected_{expected_type}_got_{observed}"
@@ -452,6 +487,53 @@ def evaluate_outcome(
     if "async" in flags and ASYNC_DONE_SENTINEL not in stdout.splitlines():
         return False, "async_missing_done_sentinel"
     return True, "ok"
+
+
+def run_node_case(
+    node: str, project: Path, entry: str, case: dict[str, Any], timeout: float
+) -> tuple[bool, str]:
+    """Keep normal Node termination and collect runtime brands outside stderr."""
+    phase = (case["negative"] or {}).get("phase")
+    module = "module" in case["flags"]
+    if module:
+        check_args, run_args = ["--check", entry], [entry]
+    else:
+        read = "const fs=require('fs'),vm=require('vm'); "
+        args = "(fs.readFileSync(process.argv[1],'utf8'), {filename: process.argv[1]});"
+        check_args = ["-e", read + "new vm.Script" + args, entry]
+        run_args = ["-e", read + "vm.runInThisContext" + args, entry]
+
+    deadline = time.monotonic() + timeout
+
+    def invoke(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [node, *args], cwd=project, capture_output=True, text=True,
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+
+    observer = None
+    try:
+        if phase == "runtime":
+            # A parse failure must never qualify as a runtime SyntaxError.
+            if invoke(check_args).returncode != 0:
+                return False, "invalid_negative_failure:reference_parse_failed"
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=project.parent, suffix=".cjs", delete=False
+            ) as script:
+                script.write(NODE_EXCEPTION_OBSERVER)
+                observer = Path(script.name)
+            run_args = ["--require", str(observer), *run_args]
+        result = invoke(check_args if phase == "parse" else run_args)
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    observed = None
+    if observer and result.returncode == 1:
+        record = Path(str(observer) + ".result")
+        if record.is_file() and not record.is_symlink() and record.stat().st_size <= 64:
+            observed = record.read_text(encoding="utf-8")
+    return evaluate_outcome(
+        case, result.returncode, result.stdout, result.stderr, False, runtime_exception=observed
+    )
 
 
 def native_failure_envelope(stdout: str) -> dict[str, Any]:
@@ -503,14 +585,39 @@ def has_ledger_signature(ledger: dict[str, Any]) -> bool:
     )
 
 
-def evaluate_native_parse_negative(
+def valid_runtime_ledger(ledger: Any, dispatch: dict[str, Any]) -> bool:
+    """The native parent authenticates the ledger. Check both JSON views and the signer."""
+    identity = dispatch.get("runtime_evidence_identity_capture")
+    if not isinstance(identity, dict) or not isinstance(ledger, dict) or not has_ledger_signature(ledger):
+        return False
+    fields = ("producer_id", "verification_key", "key_provenance")
+    signer = {k: ledger["signature"].get(k) for k in fields}
+    return (
+        ledger.get("schema_version") == "host-effect-ledger-v3.0"
+        and isinstance(ledger.get("trace_id"), str)
+        and bool(ledger["trace_id"].strip())
+        and json.dumps(ledger, sort_keys=True)
+        == json.dumps(dispatch.get("host_effect_ledger"), sort_keys=True)
+        and all(signer.values())
+        and json.dumps(signer, sort_keys=True)
+        == json.dumps(identity.get("evidence_verification_identity"), sort_keys=True)
+        and isinstance(ledger.get("entries"), list)
+        and all(type(ledger.get(k)) is int for k in (
+            "effect_count", "allowed_count", "denied_count", "failed_count"
+        ))
+        and ledger["effect_count"] == ledger["allowed_count"] == len(ledger["entries"])
+        and ledger["denied_count"] == ledger["failed_count"] == 0
+    )
+
+
+def evaluate_native_negative(
     case: dict[str, Any],
     returncode: int | None,
     stdout: str,
     stderr: str,
     timed_out: bool,
 ) -> tuple[bool, str]:
-    """Require a native parser refusal before considering the reported error class."""
+    """Match the negative phase against a persisted native failure."""
     if timed_out or returncode == 0:
         return evaluate_outcome(case, returncode, stdout, stderr, timed_out)
     if "panicked at" in stderr or "RUST_BACKTRACE" in stderr:
@@ -542,6 +649,46 @@ def evaluate_native_parse_negative(
     stage = body.get("refusal_stage")
     if stage in ("frozen_module_parse_limit", "entry_parse_limit", "traced_entry_parse_limit"):
         return False, "invalid_negative_failure:parser_limit"
+    settings = dispatch.get("invocation_settings")
+    console = body.get("captured_output")
+    ledger = body.get("host_effect_ledger")
+    if not (
+        isinstance(settings, dict)
+        and settings.get("parser_refusal") == stage
+        and valid_parser_budget(receipt.get("parser_budget"))
+        and valid_parser_budget(settings.get("parser_budget"))
+        and receipt["parser_budget"] == settings.get("parser_budget")
+        and valid_unselected_limits(settings.get("execution_limits"))
+        and valid_unselected_limits(receipt.get("execution_limits"))
+        and receipt.get("execution_limits") == settings["execution_limits"]
+        and isinstance(settings.get("process_shape_read_allowed"), bool)
+        and receipt.get("process_shape_read_allowed") is settings["process_shape_read_allowed"]
+        and isinstance(console, dict)
+        and all(isinstance(console.get(k), str) for k in ("stdout", "stderr"))
+        and console == dispatch.get("captured_output")
+        and dispatch.get("engine_decision") is None
+        and dispatch.get("native_replay") is None
+        and receipt.get("interruption_evidence") is None
+        and receipt.get("incident_capture") is None
+        and receipt.get("native_replay_payload_sha256") is None
+    ):
+        return False, "invalid_negative_failure:inconsistent_native_failure"
+    exception = settings.get("guest_exception")
+    if (case["negative"] or {}).get("phase") == "runtime":
+        if stage is not None or not isinstance(exception, dict):
+            return False, "invalid_negative_failure:missing_runtime_exception"
+        if not valid_runtime_ledger(ledger, dispatch):
+            return False, "invalid_negative_failure:invalid_runtime_ledger"
+        name = exception.get("name")
+        if not (
+            (exception.get("origin") == "public_constructor" and name == "Test262Error")
+            or (exception.get("origin") == "intrinsic" and name in (
+                "Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError",
+                "TypeError", "URIError", "AggregateError", "SuppressedError",
+            ))
+        ):
+            return False, "invalid_negative_failure:unrecognized_exception_class"
+        return evaluate_outcome(case, returncode, "", error, False, runtime_exception=name)
     matched, detail = evaluate_outcome(case, returncode, "", error, False)
     if not matched:
         return False, detail
@@ -549,9 +696,7 @@ def evaluate_native_parse_negative(
         return False, "invalid_negative_failure:inconsistent_parser_stage"
     if stage in ("entry_parse", "traced_entry_parse") and "Native execution failed: parse:" not in error:
         return False, "invalid_negative_failure:inconsistent_parser_stage"
-    settings = dispatch.get("invocation_settings")
     empty_console = {"stdout": "", "stderr": ""}
-    ledger = body.get("host_effect_ledger")
     if stage == "traced_entry_parse":
         # The parent validates the ledger signature against the protected
         # session identity. Check that the CLI preserved that exact empty
@@ -576,22 +721,8 @@ def evaluate_native_parse_negative(
         return False, "invalid_negative_failure:unexpected_parser_ledger"
     if not (
         stage in ("frozen_module_parse", "entry_parse", "traced_entry_parse")
-        and isinstance(settings, dict)
-        and settings.get("parser_refusal") == stage
-        and valid_parser_budget(receipt.get("parser_budget"))
-        and valid_parser_budget(settings.get("parser_budget"))
-        and receipt["parser_budget"] == settings.get("parser_budget")
-        and valid_unselected_limits(settings.get("execution_limits"))
-        and valid_unselected_limits(receipt.get("execution_limits"))
-        and receipt.get("execution_limits") == settings["execution_limits"]
-        and isinstance(settings.get("process_shape_read_allowed"), bool)
-        and receipt.get("process_shape_read_allowed") is settings["process_shape_read_allowed"]
-        and body.get("captured_output") == dispatch.get("captured_output") == empty_console
-        and dispatch.get("engine_decision") is None
-        and dispatch.get("native_replay") is None
-        and receipt.get("interruption_evidence") is None
-        and receipt.get("incident_capture") is None
-        and receipt.get("native_replay_payload_sha256") is None
+        and exception is None
+        and console == empty_console
     ):
         return False, "invalid_negative_failure:missing_native_parser_refusal"
     return True, detail
@@ -885,35 +1016,10 @@ def main() -> int:
         source_bytes = script.encode("utf-8")
         source_digest = hashlib.sha256(source_bytes).hexdigest()
         entry = stage_case(proj, number, case, source_bytes)
-        parse_negative = (case["negative"] or {}).get("phase") == "parse"
-
-        # Node compiles parse negatives without invoking their bodies. Module
-        # goals use a private ESM package, scripts use the reference VM Script goal.
-        if module:
-            node_args = ["--check", entry] if parse_negative else [entry]
-        else:
-            node_args = [
-                "-e",
-                "const fs=require('fs'),vm=require('vm'); "
-                + ("new vm.Script" if parse_negative else "vm.runInThisContext")
-                + "(fs.readFileSync(process.argv[1],'utf8'), {filename: process.argv[1]});",
-                entry,
-            ]
+        typed_negative = (case["negative"] or {}).get("phase") in ("parse", "runtime")
         case_start = time.monotonic()
-        node_timed_out = False
-        try:
-            node_proc = subprocess.run(
-                [args.node_bin, *node_args],
-                cwd=str(proj),
-                capture_output=True,
-                text=True,
-                timeout=args.timeout_secs,
-            )
-            node_rc, node_out, node_err = node_proc.returncode, node_proc.stdout, node_proc.stderr
-        except subprocess.TimeoutExpired:
-            node_timed_out = True
-            node_rc, node_out, node_err = None, "", "timeout"
-        node_pass, node_detail = evaluate_outcome(case, node_rc, node_out, node_err, node_timed_out)
+        node_pass, node_detail = run_node_case(args.node_bin, proj, entry, case, args.timeout_secs)
+        node_timed_out = node_detail == "timeout"
 
         # 2. Live franken-node execution (relative path inside cwd project root).
         fn_timed_out = False
@@ -932,7 +1038,7 @@ def main() -> int:
                     # requirement regardless of where operator files reside.
                     "--frozen-modules",
                     *([] if module else ["--script"]),
-                    "--json" if parse_negative else "--console-only",
+                    "--json" if typed_negative else "--console-only",
                     entry,
                 ],
                 cwd=str(proj),
@@ -946,9 +1052,9 @@ def main() -> int:
             fn_timed_out = True
             fn_rc, fn_out, fn_err = None, "", "timeout"
         fn_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        evaluate = evaluate_native_parse_negative if parse_negative else evaluate_outcome
+        evaluate = evaluate_native_negative if typed_negative else evaluate_outcome
         fn_pass, fn_detail = evaluate(case, fn_rc, fn_out, fn_err, fn_timed_out)
-        failure = native_failure_envelope(fn_out) if parse_negative else {}
+        failure = native_failure_envelope(fn_out) if typed_negative else {}
         diagnostic = failure.get("error") or fn_err
         trace = hashlib.sha256(
             f"{test262_commit}:{case['test_id']}:{source_digest}:{franken_prov['binary_sha256']}".encode()
