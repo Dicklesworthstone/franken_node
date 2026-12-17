@@ -3051,7 +3051,10 @@ fn spawn_caught_native_engine_worker<T: Send + 'static>(
     thread::JoinHandle<()>,
     std::sync::mpsc::Receiver<NativeEngineWorkerOutcome<T>>,
 )> {
-    let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+    // Exactly one result, including after a panic. One slot lets the worker
+    // finish before the supervisor receives it. An unbounded channel reserves
+    // a block of these large outcomes for the first (and only) send.
+    let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
     let worker = spawn_native_engine_worker(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(worker));
         let outcome = match outcome {
@@ -3879,7 +3882,7 @@ fn spawn_native_session_request_writer(
     commands: std::sync::mpsc::SyncSender<NativeSessionControlCommand>,
     receiver: std::sync::mpsc::Receiver<NativeSessionControlCommand>,
 ) -> io::Result<NativeSessionRequestWriter> {
-    let (sender, outcome) = std::sync::mpsc::channel();
+    let (sender, outcome) = std::sync::mpsc::sync_channel(1);
     let release_requested = Arc::new(AtomicBool::new(false));
     let release_for_worker = Arc::clone(&release_requested);
     let worker = thread::Builder::new()
@@ -11412,7 +11415,7 @@ fn run_command_capture_output(cmd: &mut Command) -> io::Result<Output> {
         mut stream: impl Read + Send + 'static,
         label: &'static str,
     ) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut buf = Vec::new();
             let mut temp_buf = [0u8; 8192];
@@ -13549,7 +13552,7 @@ impl EngineDispatcher {
             thread::JoinHandle<()>,
             mpsc::Receiver<std::result::Result<BoundedPipeRead, String>>,
         )> {
-            let (sender, receiver) = mpsc::channel();
+            let (sender, receiver) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
                 .name(format!("franken-node-native-{label}-reader"))
                 .spawn(move || {
@@ -26057,6 +26060,54 @@ exec "$2" pinned-worker-image"#,
         assert!(rendered.contains("worker startup"));
         assert!(rendered.contains("synthetic thread resource exhaustion"));
         assert!(rendered.contains("deep-http.js"));
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_worker_finishes_before_a_delayed_receive_and_releases_abandoned_results() {
+        use std::sync::mpsc::{self, TryRecvError};
+        use std::time::{Duration, Instant};
+
+        for abandon in [false, true] {
+            let payload = Arc::new(vec![0xa5_u8; 64 * 1024]);
+            let output = Arc::clone(&payload);
+            let (release, start) = mpsc::sync_channel(1);
+            let (worker, outcomes) =
+                spawn_caught_native_engine_worker(Arc::new(AtomicBool::new(false)), move || {
+                    start.recv_timeout(Duration::from_secs(5)).unwrap();
+                    output
+                })
+                .unwrap();
+            let receiver = if abandon {
+                drop(outcomes);
+                None
+            } else {
+                Some(outcomes)
+            };
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if !worker.is_finished() {
+                drop(receiver);
+                worker.join().unwrap();
+                panic!("worker waited for a terminal receiver");
+            }
+            worker.join().unwrap();
+            if let Some(receiver) = receiver {
+                let NativeEngineWorkerOutcome::Completed(received) = receiver.try_recv().unwrap()
+                else {
+                    panic!("worker lost the completed result");
+                };
+                assert!(Arc::ptr_eq(&received, &payload));
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(TryRecvError::Disconnected)
+                ));
+            }
+            assert_eq!(Arc::strong_count(&payload), 1);
+        }
     }
 
     #[cfg(feature = "engine")]
