@@ -1147,7 +1147,7 @@ enum CreateRequireFactory {
 /// Bundlers commonly emit `var` for immutable loaders. Those declarations also
 /// need an uninterrupted initialization prelude and reads after initialization;
 /// a hoisted function must not run before the loader it closes over exists.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct CreateRequireBindings<'source> {
     factories: BTreeMap<&'source str, CreateRequireFactory>,
     commonjs_factories: BTreeMap<&'source str, usize>,
@@ -1169,6 +1169,7 @@ struct CreateRequireBindings<'source> {
     filename_origin: bool,
 }
 
+#[derive(PartialEq, Eq)]
 struct CreateRequireFilename<'source> {
     available_after: usize,
     declaration: usize,
@@ -1176,12 +1177,14 @@ struct CreateRequireFilename<'source> {
     previous: Option<&'source str>,
 }
 
+#[derive(PartialEq, Eq)]
 struct LoaderInitialization {
     declaration_name: usize,
     available_after: usize,
     in_prelude: bool,
 }
 
+#[derive(PartialEq, Eq)]
 struct MetadataResolverBinding {
     kind: LoadKind,
     declaration_name: usize,
@@ -4335,6 +4338,9 @@ fn scan(
     let mut tree = parser
         .parse(input.as_bytes(), None)
         .ok_or_else(|| error("ERR_MODULE_GRAPH_PARSER", "parser did not return a tree"))?;
+    // Byte exclusion is only valid on the exact bytes that produced this
+    // tree. In particular a successful recovery still needs the full walk.
+    let original_syntax = matches!(input, Cow::Borrowed(_)) && !tree.root_node().has_error();
     let mut reexport_attributes = BTreeMap::new();
     if tree.root_node().has_error()
         && language == SourceLanguage::JavaScript
@@ -4403,7 +4409,81 @@ fn scan(
             false,
         ));
     }
+    scan_tree(
+        &tree,
+        text,
+        language,
+        budget,
+        &reexport_attributes,
+        original_syntax,
+    )
+}
+
+/// An exclusion test for complete, already parsed JavaScript statement
+/// blocks with no loader bindings. A positive spelling only means "walk".
+/// Every call, identifier and diagnostic in the JavaScript visitor below
+/// needs a loader or intrinsic spelling, import/export syntax, a computed
+/// key, an escape, JSX or dynamic scope. Never infer a route from bytes.
+///
+/// The cursor visits nested or disjoint ranges in source order. Remember
+/// the first obstruction in the enclosing block. Its prefix is clear, and
+/// a nested block containing the obstruction also needs the full walk.
+/// Thus deeply nested blocks cannot make this scan quadratic.
+#[derive(Default)]
+struct BlockScan {
+    obstruction: Option<usize>,
+}
+
+impl BlockScan {
+    fn inert(&mut self, block: Node<'_>, source: &[u8]) -> bool {
+        let range = block.byte_range();
+        if range.len() < 64 {
+            return false;
+        }
+        if let Some(at) = self.obstruction
+            && range.start <= at
+        {
+            return range.end <= at;
+        }
+        let bytes = &source[range.clone()];
+        for (index, byte) in bytes.iter().enumerate() {
+            let tail = &bytes[index..];
+            let walk = match byte {
+                b'[' | b'\\' | b'<' | b'`' => true,
+                b'i' => tail.starts_with(b"import"),
+                b'e' => tail.starts_with(b"export") || tail.starts_with(b"eval"),
+                b'r' => tail.starts_with(b"require"),
+                b'm' => tail.starts_with(b"module"),
+                b'c' => tail.starts_with(b"createRequire"),
+                b'F' => tail.starts_with(b"Function"),
+                b'w' => tail.starts_with(b"with"),
+                _ => false,
+            };
+            if walk {
+                self.obstruction = Some(range.start + index);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn scan_tree(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    language: SourceLanguage,
+    budget: &mut Budget,
+    reexport_attributes: &BTreeMap<usize, import_attributes::ReexportAttributes>,
+    original_syntax: bool,
+) -> Result<Scan> {
+    let bytes = text.as_bytes();
     let bindings = CreateRequireBindings::discover(tree.root_node(), text)?;
+    // Any alias can make a seemingly ordinary identifier a loader, even
+    // before its declaration. Include every field in this emptiness test.
+    let plain_blocks = original_syntax
+        && language == SourceLanguage::JavaScript
+        && bindings == CreateRequireBindings::default();
+    let mut blocks = BlockScan::default();
     let mut strings = ConstStringBindings::default();
     let mut strings_discovered = false;
     let mut filename_bindings = None;
@@ -4432,11 +4512,11 @@ fn scan(
         let node = cursor.node();
         let erased = language.is_typescript()
             && (*type_context.last().expect("root context") || erased_region(node));
-        let in_enum =
-            *enum_context.last().expect("root context") || node.kind() == "enum_declaration";
+        let syntax = node.kind();
+        let in_enum = *enum_context.last().expect("root context") || syntax == "enum_declaration";
         let mut issue = None;
         let mut lookup_paths = false;
-        let request = match node.kind() {
+        let request = match syntax {
             "import_specifier" | "export_specifier" => {
                 external = namespace_names(node, node.start_byte() < before_source);
                 None
@@ -5141,7 +5221,16 @@ fn scan(
                 message,
             });
         }
-        if cursor.goto_first_child() {
+        if plain_blocks && syntax == "statement_block" && blocks.inert(node, bytes) {
+            // Tree-sitter includes this block in descendant_count. Charge the
+            // remaining cursor steps, stopping at the first over-budget node.
+            let remaining = node.descendant_count() - 1;
+            if remaining > MAX_AST_NODES - budget.ast_nodes {
+                budget.ast_nodes = MAX_AST_NODES + 1;
+                return Err(limit());
+            }
+            budget.ast_nodes += remaining;
+        } else if cursor.goto_first_child() {
             type_context.push(erased);
             enum_context.push(in_enum);
             continue;
@@ -10321,6 +10410,138 @@ if (false) { import.meta.resolve('./unused.node'); }
         assert_eq!(g.report.edges.len(), 2);
         assert!(g.report.fully_resolved);
         assert_eq!(g.report.edges[1].kind, LoadKind::DynamicImport);
+    }
+
+    #[test]
+    fn block_scan_matches_full_walk_on_commander_and_verifier_sdk() {
+        for (path, count, first, last) in [
+            (
+                "tests/fixtures/migrate_corpora/commander_command_v12_1_0.js",
+                10,
+                "node:events",
+                "./suggestSimilar",
+            ),
+            (
+                "sdk/verifier/bindings/javascript/franken_verifier.mjs",
+                5,
+                "node:child_process",
+                "node:fs",
+            ),
+        ] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let text = std::fs::read_to_string(root.join(path)).unwrap();
+            let (loads, notices, analyzed) = compare_block_walks(&text);
+            assert!(analyzed && notices.is_empty(), "{path}: {notices:?}");
+            assert_eq!(loads.len(), count, "{path}");
+            assert_eq!(loads[0].specifier.as_deref(), Some(first));
+            assert_eq!(loads[count - 1].specifier.as_deref(), Some(last));
+        }
+    }
+
+    fn compare_block_walks(text: &str) -> Scan {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let walk = |original, used| {
+            let mut budget = Budget {
+                ast_nodes: used,
+                ..Budget::default()
+            };
+            let result = scan_tree(
+                &tree,
+                text,
+                SourceLanguage::JavaScript,
+                &mut budget,
+                &BTreeMap::new(),
+                original,
+            );
+            (
+                result,
+                budget.ast_nodes,
+                budget.sites,
+                budget.search_path_bytes,
+            )
+        };
+        let full = walk(false, 0);
+        assert_eq!(walk(true, 0), full);
+        let exact = MAX_AST_NODES - full.1;
+        assert_eq!(walk(true, exact), walk(false, exact));
+        for start in [exact + 1, MAX_AST_NODES - 8] {
+            let fast = walk(true, start);
+            assert_eq!(fast, walk(false, start));
+            assert_eq!(fast.0.unwrap_err().code, "ERR_MODULE_GRAPH_LIMIT");
+        }
+        full.0.unwrap()
+    }
+
+    #[test]
+    fn block_scan_preserves_loader_aliases_and_nested_diagnostics() {
+        let plain =
+            "const label = record.name.trim(); record.total += label.length + record.entries;";
+        for (binding, call, specifier) in [
+            ("", "require('./direct.cjs')", "./direct.cjs"),
+            ("", "module['re' + 'quire']('./computed')", "./computed"),
+            ("", "import('./dynamic.mjs')", "./dynamic.mjs"),
+            ("", "require.resolve('./entry.js')", "./entry.js"),
+            ("const fetcher = require;", "fetcher('./a')", "./a"),
+            ("const locate = require.resolve;", "locate('./b')", "./b"),
+        ] {
+            let text = format!(
+                "{binding} function load(record) {{ if (record.left) {{ {plain} }}
+                 if (record.right) {{ {plain} return {call}; }} {{ {plain} }} }}"
+            );
+            let (loads, _, _) = compare_block_walks(&text);
+            assert_eq!(loads.len(), 1, "{text}");
+            assert_eq!(loads[0].specifier.as_deref(), Some(specifier));
+        }
+        for body in [
+            "return eval(record.code);",
+            "return Function(record.code);",
+            "return createRequire(record.name);",
+            r#"return record["create\x52equire"];"#,
+            "return module[record.method];",
+            "return import.meta;",
+            "return <Widget />;",
+            "return require;",
+        ] {
+            let text = format!("function decode(record) {{ {plain} {body} }}");
+            let (_, notices, _) = compare_block_walks(&text);
+            assert!(!notices.is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn block_scan_advances_past_each_obstruction_in_source_order() {
+        let inner =
+            "const name = record.name.trim(); record.total += name.length + record.entries;";
+        let text = format!(
+            "{{ {{ {inner} }} {{ {inner} eval(record.code); }} {{ {inner} }} }}
+             {{ {inner} require('./tail'); }}"
+        );
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&text, None).unwrap();
+        let root = tree.root_node();
+        let group = root.named_child(0).unwrap();
+        let mut blocks = BlockScan::default();
+        assert!(!blocks.inert(group, text.as_bytes()));
+        assert_eq!(blocks.obstruction, text.find("eval"));
+        for index in 0..3 {
+            assert_eq!(
+                blocks.inert(group.named_child(index).unwrap(), text.as_bytes()),
+                index != 1
+            );
+        }
+        assert!(!blocks.inert(root.named_child(1).unwrap(), text.as_bytes()));
+        assert_eq!(blocks.obstruction, text.find("require"));
+        let (loads, notices, _) = compare_block_walks(&text);
+        assert_eq!(loads[0].specifier.as_deref(), Some("./tail"));
+        assert_eq!(notices[0].code, "DYNAMIC_CODE_OR_LOADER");
     }
 
     #[test]
