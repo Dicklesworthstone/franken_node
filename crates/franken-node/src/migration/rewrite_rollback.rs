@@ -542,6 +542,12 @@ fn run_checked(
         if selected.state == TransactionState::RolledBack {
             // Retrying an old ID must NEVER undo later independent edits or a
             // subsequent migration. This describes the receipt, not live state.
+            if apply {
+                // A failed archive sync leaves the rename visible. Complete
+                // both directory barriers before acknowledging an apply retry.
+                let session = directory(&transaction.store, Path::new(id), false)?;
+                transaction.sync_archive(&session)?;
+            }
             report.status = RollbackStatus::AlreadyRolledBack;
             return Ok(());
         }
@@ -572,20 +578,22 @@ fn run_checked(
             return Ok(());
         }
         if pending.is_none() {
-            // Persist intent before touching even one source. The writer's
-            // recovery protocol already converges monotonically to originals.
+            // Recovery rechecks the selected journal and syncs its directory
+            // before touching any source, for both new and resumed rollbacks.
             let encoded = serde_json::to_vec(&selected.journal)?;
             ensure!(
                 encoded.len() <= MAX_JOURNAL_BYTES,
                 "rollback journal exceeds metadata budget"
             );
-            transaction.publish_journal(&encoded)?;
+            transaction.rename_pending_journal(&encoded)?;
             report.pending_transaction_id = Some(id.to_owned());
         }
         ensure!(
-            transaction.recover_pending().context(
-                "rollback incomplete; preserve the pending journal and backups for recovery"
-            )?,
+            transaction
+                .recover_selected(Some(&selected.journal))
+                .context(
+                    "rollback incomplete; preserve the pending journal and backups for recovery"
+                )?,
             "rollback pending journal unexpectedly disappeared"
         );
         report.status = RollbackStatus::RolledBack;
@@ -640,7 +648,7 @@ pub fn render(report: &RollbackReport) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Edit;
+    use super::super::{Edit, take_durability_log};
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1004,8 +1012,15 @@ mod tests {
             RollbackStatus::RolledBack
         );
         fs::write(root.path().join("a.js"), "later user work").unwrap();
+        let _ = take_durability_log();
+        assert_eq!(
+            run(root.path(), Some(&id), false).status,
+            RollbackStatus::AlreadyRolledBack
+        );
+        assert!(take_durability_log().is_empty());
         let report = run(root.path(), Some(&id), true);
         assert_eq!(report.status, RollbackStatus::AlreadyRolledBack);
+        assert_eq!(take_durability_log(), ["archive", "archive"]);
         assert!(report.files.is_empty());
         assert_eq!(
             fs::read_to_string(root.path().join("a.js")).unwrap(),
@@ -1321,7 +1336,14 @@ mod tests {
             // Skip destructors and completion archival at real process exit.
             std::process::exit(73);
         }
-        for (count, original_writer) in [(0, false), (1, false), (2, false), (1, true)] {
+        for (count, original_writer) in [
+            (0, false),
+            (1, false),
+            (2, false),
+            (0, true),
+            (1, true),
+            (2, true),
+        ] {
             let root = fixture();
             let id = applied(root.path());
             let path = module_path!().split_once("::").map_or("", |(_, path)| path);
@@ -1335,7 +1357,9 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let _ = take_durability_log();
             let preview = run(root.path(), Some(&id), false);
+            assert!(take_durability_log().is_empty());
             assert_eq!(preview.status, RollbackStatus::Ready, "{preview:#?}");
             assert_eq!(
                 preview.transaction.unwrap().state,
@@ -1358,6 +1382,10 @@ mod tests {
                     RollbackStatus::RolledBack
                 );
             }
+            let mut expected = vec!["journal"];
+            expected.extend(std::iter::repeat_n("file", 2 - count));
+            expected.extend(["dir", "archive", "archive"]);
+            assert_eq!(take_durability_log(), expected);
             assert_source(root.path(), false);
             assert!(!store(root.path()).join(PENDING).exists());
         }

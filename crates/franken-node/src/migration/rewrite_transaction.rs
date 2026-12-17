@@ -270,6 +270,11 @@ thread_local! {
     static EXIT_BEFORE_RENAME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+fn take_durability_log() -> Vec<&'static str> {
+    DURABILITY_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
 fn record_barrier(kind: &'static str) {
     #[cfg(test)]
     DURABILITY_LOG.with(|log| log.borrow_mut().push(kind));
@@ -1497,6 +1502,13 @@ impl RewriteTransaction {
     /// Publish the pending journal and make its directory entry durable at once:
     /// no source may be replaced until the journal is on stable storage.
     fn publish_journal(&self, encoded: &[u8]) -> Result<()> {
+        self.rename_pending_journal(encoded)?;
+        durable_sync(&self.store, "journal")
+    }
+
+    // The caller must sync the store before changing sources. Rollback does
+    // this in recovery so a retry also covers a crash just after the rename.
+    fn rename_pending_journal(&self, encoded: &[u8]) -> Result<()> {
         let mut staged = stage(&self.store, encoded, 0o600)?;
         renameat_with(
             &self.store,
@@ -1506,7 +1518,7 @@ impl RewriteTransaction {
             RenameFlags::NOREPLACE,
         )?;
         staged.installed = true;
-        durable_sync(&self.store, "journal")
+        Ok(())
     }
 
     fn flush_dirty(&self) -> Result<()> {
@@ -1593,12 +1605,20 @@ impl RewriteTransaction {
     fn archive(&self, journal: &Journal, name: &str) -> Result<()> {
         let session = directory(&self.store, Path::new(&journal.session), false)?;
         renameat_with(&self.store, PENDING, &session, name, RenameFlags::NOREPLACE)?;
+        self.sync_archive(&session)
+    }
+
+    fn sync_archive(&self, session: &File) -> Result<()> {
         // Both directory entries changed; persist the retirement itself.
-        durable_sync(&session, "archive")?;
+        durable_sync(session, "archive")?;
         durable_sync(&self.store, "archive")
     }
 
     fn recover_pending(&self) -> Result<bool> {
+        self.recover_selected(None)
+    }
+
+    fn recover_selected(&self, expected: Option<&Journal>) -> Result<bool> {
         let Some(pending) = read_optional(&self.store, OsStr::new(PENDING), MAX_JOURNAL_BYTES)?
         else {
             return Ok(false);
@@ -1606,9 +1626,22 @@ impl RewriteTransaction {
         let journal: Journal = serde_json::from_slice(&pending.bytes)
             .context("decode bounded pending rewrite journal")?;
         Self::validate_journal(&journal)?;
+        if let Some(expected) = expected {
+            ensure!(
+                expected == &journal,
+                "pending rewrite changed after preflight"
+            );
+        }
         // Verify the session exists and is not a symlink before any restoration.
         let session = directory(&self.store, Path::new(&journal.session), false)?;
+        // A visible pending entry can be the result of an interrupted publish.
+        // Make its name durable before the first restoration, even on retry.
+        durable_sync(&self.store, "journal")?;
         let packed_session = (journal.schema_version == PACKED_JOURNAL_VERSION).then_some(&session);
+        if let Some(dir) = packed_session {
+            // A previous attempt may already have moved the last staged image.
+            self.dirty.borrow_mut().mark(dir)?;
+        }
         let mut errors = Vec::new();
         for (index, record) in journal.records.iter().enumerate().rev() {
             let restored = (|| -> Result<()> {
@@ -1626,7 +1659,9 @@ impl RewriteTransaction {
                     record.before_bytes,
                     Some(record.mode),
                 ) {
-                    return Ok(());
+                    // The matching bytes could have been restored immediately
+                    // before a crash, with the rename still awaiting fsync.
+                    return self.dirty.borrow_mut().mark(&parent);
                 }
                 ensure!(
                     verify_image(
@@ -1878,7 +1913,7 @@ impl RewriteTransaction {
         })();
         self.pack.take();
         if let Err(error) = result {
-            return match self.recover_pending() {
+            return match self.recover_selected(Some(&journal)) {
                 Ok(true) => {
                     Err(error.context("rewrite installation failed; original sources restored"))
                 }
@@ -1998,7 +2033,7 @@ impl RewriteTransaction {
             self.archive(&journal, "applied.json")
         })();
         if let Err(error) = result {
-            return match self.recover_pending() {
+            return match self.recover_selected(Some(&journal)) {
                 Ok(true) => {
                     Err(error.context("rewrite installation failed; original sources restored"))
                 }
@@ -2130,10 +2165,6 @@ mod tests {
         assert!(!pending(root.path()).exists());
     }
 
-    fn take_durability_log() -> Vec<&'static str> {
-        DURABILITY_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
-    }
-
     #[test]
     fn apply_issues_durability_barriers_in_journal_protocol_order() {
         let root = project();
@@ -2171,9 +2202,86 @@ mod tests {
         }
         let _ = take_durability_log();
         let _transaction = RewriteTransaction::open(root.path()).unwrap();
-        // One restored source (b.js was never replaced), its directory flushed,
-        // then the journal archived durably.
-        assert_eq!(take_durability_log(), ["file", "dir", "archive", "archive"]);
+        // Reconfirm intent, restore a.js, flush the shared parent once, then
+        // persist both halves of the journal rename. b.js was never replaced.
+        assert_eq!(
+            take_durability_log(),
+            ["journal", "file", "dir", "archive", "archive"]
+        );
+        assert_original(root.path());
+    }
+
+    #[test]
+    fn packed_recovery_reflushes_every_rename_parent_after_the_last_restoration() {
+        let root = project();
+        fs::create_dir(root.path().join("lib")).unwrap();
+        fs::write(root.path().join("lib/c.js"), b"before-c").unwrap();
+        let [a, b] = edits();
+        let plan = [
+            a,
+            b,
+            Edit {
+                path: "lib/c.js",
+                before: b"before-c",
+                after: b"after-c",
+            },
+        ];
+        let inodes = || {
+            plan.iter()
+                .map(|edit| fs::metadata(root.path().join(edit.path)).unwrap().ino())
+                .collect::<Vec<_>>()
+        };
+        {
+            let tx = RewriteTransaction::open(root.path()).unwrap();
+            let journal = tx
+                .prepare_bound_plan(&plan, &[], &[], PACKED_JOURNAL_VERSION, None)
+                .unwrap();
+            for index in 0..plan.len() {
+                tx.install(&journal, index).unwrap();
+            }
+            tx.flush_dirty().unwrap();
+            let session = directory(&tx.store, Path::new(&journal.session), false).unwrap();
+            for (record, edit) in journal.records.iter().zip(&plan).rev() {
+                tx.replace_image(
+                    Some(&session),
+                    record,
+                    &record.after_sha256,
+                    record.after_bytes,
+                    edit.before,
+                )
+                .unwrap();
+            }
+            // Drop all accumulated directory handles before flushing any.
+        }
+        assert!(pending(root.path()).exists());
+        let originals = inodes();
+        let _ = take_durability_log();
+        drop(RewriteTransaction::open(root.path()).unwrap());
+        assert_eq!(
+            take_durability_log(),
+            ["journal", "dir", "dir", "dir", "archive", "archive"]
+        );
+        assert_eq!(inodes(), originals);
+        assert_original(root.path());
+        assert_eq!(fs::read(root.path().join("lib/c.js")).unwrap(), b"before-c");
+        assert!(!pending(root.path()).exists());
+    }
+
+    #[test]
+    fn changed_pending_journal_cannot_replace_the_preflight_selection() {
+        let root = project();
+        let tx = RewriteTransaction::open(root.path()).unwrap();
+        let journal = tx.prepare(&edits()).unwrap();
+        tx.install(&journal, 0).unwrap();
+        let mut different = journal.clone();
+        different.records.reverse();
+        let _ = take_durability_log();
+        let error = tx.recover_selected(Some(&different)).unwrap_err();
+        assert!(error.to_string().contains("changed after preflight"));
+        assert!(take_durability_log().is_empty());
+        assert!(pending(root.path()).exists());
+        assert_eq!(fs::read(root.path().join("a.js")).unwrap(), b"after-a");
+        assert!(tx.recover_selected(Some(&journal)).unwrap());
         assert_original(root.path());
     }
 
