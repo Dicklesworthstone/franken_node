@@ -4281,11 +4281,17 @@ impl NativeSessionRequestDelivery {
             .lock()
             .map_err(|_| io::Error::other("native-session control route poisoned"))?;
         // A fresh Unix socket usually accepts an ordinary request at once.
-        // Bound the supervisor's work to one small, nonblocking attempt. If
-        // the kernel takes only a prefix, the owned writer sends the suffix
-        // before any controls. The original buffer stays zeroizing throughout.
+        // Keep small requests free of extra syscalls. For a larger module
+        // graph, try at most 64 KiB and at most half the reported send
+        // buffer. SO_SNDBUF is a sizing hint, never a promise of capacity.
+        // Only a complete nonblocking write selects the direct route. On a
+        // short write the owned writer sends the suffix before any controls.
+        // The original buffer stays zeroizing throughout.
         #[cfg(target_os = "linux")]
-        let sent = if request.len() <= 2 * NATIVE_SESSION_PIPE_READ_BYTES
+        let sent = if (request.len() <= 16 * 1024
+            || (request.len() <= 64 * 1024
+                && nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::SndBuf)
+                    .is_ok_and(|capacity| request.len() <= capacity / 2)))
             && stream.set_nonblocking(true).is_ok()
         {
             let sent = match stream.write(&request) {
@@ -21413,6 +21419,9 @@ mod tests {
         let short = "96516f3c4e74303d6a81a723b8286a3d6842964b610890e30b57eb2f1314e1a4";
         let boundary = "9685fa5c80f9c19c9391f0b777bce6f456f008d2e7d0cbdf0ef7592021be72b4";
         let long = "bb11d0138369036460e254e179416ad77a100d82f96998562a45c9b3ee3e8e52";
+        let graph = "79e68abb89e1ffd7ce8080916edb0bb5489516d21974d88fd9976c16644d5bdb";
+        let maximum = "d3d778530d66499713f897075c33ba9ff06a9929f0044603beb2f6f01f7db517";
+        let over = "2e2775041651c71effd8c855f242c3ebbadb67cc647d340b5f9ec5c40c54cb69";
         let cancel = NativeSessionControlCommand::Cancel;
         let admission = NativeSessionControlCommand::DurableEffectAdmitted {
             sequence: 71,
@@ -21423,7 +21432,15 @@ mod tests {
             (16384, 0, true, boundary),
             (16384, 2048, false, boundary),
             (16384, 4096, false, boundary),
-            (16385, 0, false, long),
+            // Linux reports twice the requested SO_SNDBUF. At 16 KiB
+            // the next byte must fall back even if it would otherwise fit.
+            (16385, 16384, false, long),
+            (16385, 65536, true, long),
+            // Measured frame length for the unmodified uuid v5 command.
+            (56092, 32768, false, graph),
+            (56092, 65536, true, graph),
+            (65536, 65536, true, maximum),
+            (65537, 131072, false, over),
         ] {
             let (parent, mut worker) = UnixStream::pair().unwrap();
             worker
