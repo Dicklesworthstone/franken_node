@@ -37,6 +37,22 @@ pub const MAX_CAPSULE_BYTES: usize = PREFIX_BYTES + MAX_HEADER_BYTES + MAX_CAPTU
 #[cfg(any(feature = "engine", test))]
 pub(crate) const MAX_ADMITTED_WIRE_CAPSULE_BYTES: usize = 256 * 1024;
 
+/// Count the code the scanner analyzed, excluding manifests, JSON payloads,
+/// declarations and resolution-only observations. The supervisor also uses
+/// this selection, minus the entrypoint, for dependency compilation.
+#[cfg(any(feature = "engine", test))]
+pub(crate) fn analyzed_programs(modules: &[SourceModule]) -> impl Iterator<Item = &SourceModule> {
+    use super::SourceLanguage;
+
+    modules.iter().filter(|module| {
+        module.analyzed
+            && matches!(
+                module.source_language,
+                SourceLanguage::JavaScript | SourceLanguage::TypeScript
+            )
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -515,7 +531,7 @@ impl AdmittedSourceGraphWire {
                 mappings: edge.mappings,
             });
         }
-        let inline = encoded.bytes().len() <= MAX_ADMITTED_WIRE_CAPSULE_BYTES;
+        let inline = !Self::prefer_live_inputs(encoded.bytes().len(), &report.modules);
         Some(Self {
             capsule_digest: encoded.digest().to_owned(),
             capsule_base64: inline
@@ -543,13 +559,26 @@ impl AdmittedSourceGraphWire {
         &self.input_hash
     }
 
+    /// Small modules together can require a substantial scan. Reuse the
+    /// signed report and re-read their bytes instead of sending a second,
+    /// base64-encoded copy of the retained capsule through the socket.
+    fn prefer_live_inputs(bytes: usize, modules: &[SourceModule]) -> bool {
+        const MIN_ANALYZED_BYTES: usize = 8 * 1024;
+        bytes > MAX_ADMITTED_WIRE_CAPSULE_BYTES
+            || analyzed_programs(modules)
+                .map(|module| module.content_bytes)
+                .fold(0, usize::saturating_add)
+                >= MIN_ANALYZED_BYTES
+    }
+
     /// Only a report without an inline capsule can leave the authenticated
     /// worker channel as a reusable supervisor hint. In particular, never
     /// duplicate captured source or manifest bytes in an advisory cache.
     pub(crate) fn is_probe_only(&self) -> bool {
         self.capsule_base64.is_none()
             && self.reprobe_capsule_bytes.is_some_and(|bytes| {
-                bytes > MAX_ADMITTED_WIRE_CAPSULE_BYTES && bytes <= MAX_CAPSULE_BYTES
+                (PREFIX_BYTES..=MAX_CAPSULE_BYTES).contains(&bytes)
+                    && Self::prefer_live_inputs(bytes, &self.modules)
             })
     }
 
@@ -862,6 +891,46 @@ mod tests {
             .expect("must reject capsule")
             .code
             .into()
+    }
+
+    #[test]
+    fn admitted_wire_rechecks_analyzed_code_at_the_inline_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "capture.cjs";
+        let options = GraphOptions::default();
+        let program = include_bytes!("../../../../scripts/captures/capture_path.js");
+        for size in [8191, 8192, 8193] {
+            let mut source = program.to_vec();
+            source.resize(size, b' ');
+            put(root.path(), name, &source);
+            let graph = capture(root.path(), name, options.clone()).unwrap();
+            let capsule = encode(&graph).unwrap();
+            let pin = graph.report().input_hash.clone();
+            assert!(capsule.bytes().len() < MAX_ADMITTED_WIRE_CAPSULE_BYTES);
+            let wire = AdmittedSourceGraphWire::from_graph_and_capsule(graph, &capsule).unwrap();
+            assert_eq!(wire.capsule_base64.is_some(), size < 8192);
+            assert_eq!(wire.is_probe_only(), size >= 8192);
+            let verify = |wire: AdmittedSourceGraphWire| {
+                wire.verify_live_and_reconstruct(root.path(), name, &options, Some(&pin))
+            };
+            let restored = verify(wire.clone()).unwrap();
+            assert_eq!(encode(&restored).unwrap().bytes(), capsule.bytes());
+            if size >= 8192 {
+                assert!(
+                    wire.clone()
+                        .verify_live_and_reconstruct(root.path(), name, &options, None)
+                        .is_none()
+                );
+                let mut wrong_size = wire.clone();
+                wrong_size.reprobe_capsule_bytes = Some(capsule.bytes().len() + 1);
+                assert!(verify(wrong_size).is_none());
+            }
+            // Same length, different bytes. Neither transport can authorize
+            // the new file against the original pin.
+            source[size - 1] = b'\n';
+            put(root.path(), name, source);
+            assert!(verify(wire).is_none());
+        }
     }
 
     #[test]

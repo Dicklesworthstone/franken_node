@@ -379,9 +379,9 @@ struct NativeSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     module_preparation: Option<NativeModulePreparation>,
     /// Optional bounded snapshot of the supervisor-captured frozen source graph
-    /// and its `FNSGCAP1` commitment. Larger capsules omit source bytes
-    /// from IPC. The worker verifies every recorded input
-    /// probe against live disk (`O_NOFOLLOW | O_DIRECTORY`) and recomputes
+    /// and its `FNSGCAP1` commitment. Larger capsules and graphs with at
+    /// least 8 KiB of analyzed code omit source bytes from IPC. The worker
+    /// verifies each probe against live disk (`O_NOFOLLOW | O_DIRECTORY`) and recomputes
     /// `input_hash`, falling back to full live `source_graph::capture` on any
     /// mismatch.
     #[cfg(unix)]
@@ -1307,24 +1307,12 @@ impl NativeSourceGraphHint {
     /// dependency. The entry and non-executable observations do no such work.
     fn should_prepare_modules(report: &source_graph::SourceGraphReport) -> bool {
         use frankenengine_engine::module_resolver::ExecutionModuleResolver;
-        use source_graph::SourceLanguage;
 
-        let mut bytes = 0usize;
-        for module in &report.modules {
-            if module.id != report.resolved_entrypoint
-                && module.analyzed
-                && matches!(
-                    module.source_language,
-                    SourceLanguage::JavaScript | SourceLanguage::TypeScript
-                )
-            {
-                bytes = bytes.saturating_add(module.content_bytes);
-                if bytes >= ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES {
-                    return true;
-                }
-            }
-        }
-        false
+        source_graph::capsule::analyzed_programs(&report.modules)
+            .filter(|module| module.id != report.resolved_entrypoint)
+            .map(|module| module.content_bytes)
+            .fold(0, usize::saturating_add)
+            >= ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES
     }
 
     fn prepare_modules(
@@ -25930,6 +25918,20 @@ mod tests {
         report.modules[2].source_language = SourceLanguage::TypeScript;
         report.modules[2].content_bytes = usize::MAX;
         assert!(NativeSourceGraphHint::should_prepare_modules(&report));
+
+        let capsule = source_graph::capsule::encode(&graph).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let snapshot =
+            source_graph::capsule::AdmittedSourceGraphWire::from_graph_and_capsule(graph, &capsule)
+                .unwrap();
+        assert!(snapshot.is_probe_only(), "count both small dependencies");
+        let restored = paths
+            .restore_frozen_source(snapshot, name, &GraphOptions::default(), Some(&pin))
+            .unwrap();
+        assert_eq!(
+            source_graph::capsule::encode(&restored).unwrap().bytes(),
+            capsule.bytes()
+        );
     }
 
     #[cfg(all(feature = "engine", target_os = "linux"))]

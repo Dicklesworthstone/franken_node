@@ -8630,9 +8630,11 @@ this store. Other platforms compile directly.
 #### Rechecking a large application on launch
 
 The supervisor captures the application's dependency graph before it
-admits a native session. For a frozen graph whose capsule exceeds 256 KiB,
-the worker receives the report, capsule length and digest. It opens the
-project itself, checks the file contents, manifests, symlink targets,
+admits a native session. When a frozen graph contains at least 8 KiB of
+analyzed JavaScript or TypeScript, or its capsule exceeds 256 KiB, the
+worker receives the report, capsule length and digest. The code total
+includes the entrypoint and all analyzed dependencies. The worker opens
+the project itself, checks the file contents, manifests, symlink targets,
 metadata and missing paths, and reconstructs the capsule digest. The
 graph must match the supervisor's pin. If the shortcut fails, the worker
 runs the full scanner against that same pin.

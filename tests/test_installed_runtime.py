@@ -673,8 +673,19 @@ try {
     submission.write_text(json.dumps({"anchor": "invalid", "options": {"format": "signed-session"}}))
     cold = run("ANCHOR_INVALID", FRANKEN_NATIVE_CACHE="0")
     assert not store.exists()
+    assert not list(store.parent.glob("native-source-graph-v1-*.hint"))
     assert run("ANCHOR_INVALID") == cold
     if sys.platform == "linux":
+        hint, = store.parent.glob("native-source-graph-v1-*.hint")
+        signed = hint.read_bytes()
+        hint_inode = hint.stat().st_ino
+        assert 64 < len(signed) <= 512 * 1024
+        assert hint.stat().st_mode & 0o7777 == 0o600
+        graph = json.loads(signed[64:])
+        assert "capsule_base64" not in graph
+        assert "unsigned submission accepted" not in signed[64:].decode()
+        assert binding.stat().st_size < graph["reprobe_capsule_bytes"] <= 256 * 1024
+        assert graph["input_hash"] == cold[0]
         slots = {path: (path.read_bytes(), path.stat().st_ino)
                  for path in store.glob("dependency-v1-*.ir3")}
         assert len(slots) == 2
@@ -692,6 +703,9 @@ try {
     if sys.platform == "linux":
         # A miss publishes by replacement. A valid hit must reuse the
         # original program across these independently signed workers.
+        assert hint.stat().st_ino == hint_inode and hint.read_bytes() == signed
+        bad_hint = bytes([signed[0] ^ 1]) + signed[1:]
+        hint.write_bytes(bad_hint)
         damaged = {}
         for path, (original, inode) in slots.items():
             assert path.stat().st_ino == inode
@@ -699,6 +713,13 @@ try {
             path.write_bytes(damaged[path])
     assert run(code, FRANKEN_NATIVE_CACHE="0") == changed
     assert run(code, FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY="true") == changed
+    if sys.platform == "linux":
+        assert hint.read_bytes() == bad_hint
+        assert run(code) == changed
+        assert hint.read_bytes() == signed and hint.stat().st_ino != hint_inode
+        for path, (original, _) in slots.items():
+            assert path.read_bytes() == original
+            path.write_bytes(damaged[path])
     refused = invoke(*command, expected=False, config={"FRANKEN_NODE_RUNTIME_MAX_PARSE_TOKENS": "512"})
     assert "token budget exceeded" in refused["error"]
     assert refused["dispatch"]["captured_output"]["stdout"] == ""
@@ -715,6 +736,7 @@ try {
         (project / "replacement.json").write_text(submission.read_text())
         replacement = run(code)
         assert replacement[0] != changed[0]
+        assert json.loads(hint.read_bytes()[64:])["input_hash"] == replacement[0]
     else:
         assert not store.exists()
 
