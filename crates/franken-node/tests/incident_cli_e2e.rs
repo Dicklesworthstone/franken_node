@@ -498,7 +498,7 @@ fn incident_bundle_accepts_explicit_evidence_path_and_writes_bundle() {
     assert_eq!(payload["incident_id"], "INC-E2E-001");
     let saved = read_bundle_from_path_with_trusted_key(&output_path, Some(&trusted_key_id))
         .expect("verify the bundle written by the receipt-producing invocation");
-    assert_eq!(payload["bundle_id"], saved.bundle_id);
+    assert_eq!(payload["bundle_id"], saved.bundle_id.to_string());
     assert_eq!(payload["integrity_hash"], saved.integrity_hash);
     assert_eq!(payload["timeline_event_count"], saved.timeline.len());
     let [mut signed]: [SignedReceipt; 1] = serde_json::from_slice(
