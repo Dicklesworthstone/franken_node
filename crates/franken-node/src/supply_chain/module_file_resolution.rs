@@ -3882,20 +3882,7 @@ mod tests {
         put(root.path(), "old/value.mjs", b"old");
         put(root.path(), "new/value.mjs", b"new");
         link(root.path(), "alias", "old");
-        let directory = File::open(root.path()).unwrap();
-        let mut resolver = Resolver {
-            entries: BTreeMap::from([("".into(), Rc::new(Entry::Directory(Some(directory))))]),
-            manifests: BTreeMap::new(),
-            scopes: BTreeMap::new(),
-            packages: PackageCache::default(),
-            captured: 0,
-            conditions: Vec::new(),
-            mappings: Vec::new(),
-            symlink_policy: SymlinkPolicy::Contained,
-            sealed: false,
-            observed: BTreeSet::new(),
-            url_lookup: false,
-        };
+        let mut resolver = Resolver::new(root.path(), &[], SymlinkPolicy::Contained).unwrap();
         assert!(matches!(
             resolver.probe("alias/absent.mjs").unwrap().as_ref(),
             Entry::Missing
@@ -3923,24 +3910,22 @@ mod tests {
             linked_error(root.path(), "app.js", "./expanding"),
             "ERR_MODULE_SYMLINK_LOOP"
         );
-        let mut resolver = Resolver {
-            entries: BTreeMap::from([(
-                "".into(),
-                Rc::new(Entry::Directory(Some(File::open(root.path()).unwrap()))),
-            )]),
-            manifests: BTreeMap::new(),
-            scopes: BTreeMap::new(),
-            packages: PackageCache::default(),
-            captured: MAX_CAPTURE,
-            conditions: Vec::new(),
-            mappings: Vec::new(),
-            symlink_policy: SymlinkPolicy::Contained,
-            sealed: false,
-            observed: BTreeSet::new(),
-            url_lookup: false,
-        };
-        assert!(resolver.probe("expanding").is_err());
+        let mut resolver = Resolver::new(root.path(), &[], SymlinkPolicy::Contained).unwrap();
+        resolver.captured = MAX_CAPTURE;
+        assert!(matches!(
+            resolver.probe("expanding"),
+            Err(err) if err.code == "ERR_MODULE_RESOLUTION_LIMIT"
+        ));
+        assert_eq!(resolver.captured, MAX_CAPTURE);
         assert!(!resolver.entries.contains_key("expanding"));
+
+        fs::create_dir(root.path().join("dir")).unwrap();
+        link(root.path(), "exact", "dir");
+        resolver.captured = MAX_CAPTURE - "dir".len();
+        assert!(resolver.is_directory("exact").unwrap());
+        assert_eq!(resolver.captured, MAX_CAPTURE);
+        assert!(resolver.is_directory("exact").unwrap());
+        assert_eq!(resolver.captured, MAX_CAPTURE);
     }
 
     #[test]
